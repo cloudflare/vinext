@@ -886,8 +886,10 @@ export function Slot({
   if (element === UNMATCHED_SLOT) {
     notFound();
   }
+  // An element that renders nothing still reaches its files' stylesheets.
+  const stylesheets = renderStylesheets?.(id);
   if (element === null) {
-    return null;
+    return stylesheets ?? null;
   }
   if (page === true) recordPageEntry?.(id, elements);
 
@@ -905,7 +907,6 @@ export function Slot({
     ) : (
       content
     );
-  const stylesheets = renderStylesheets?.(id);
   return stylesheets ? (
     <>
       {stylesheets}
