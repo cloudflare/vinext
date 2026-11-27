@@ -60,6 +60,7 @@ async function resolveFallbackShellGeneratedParams<TRoute extends AppPageDispatc
         paramNames: keptParamNames,
         memo,
         rootParamNames: options.route.rootParamNames ?? [],
+        routePattern: options.route.pattern,
       }),
     );
   } catch (paramsError) {

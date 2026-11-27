@@ -991,6 +991,7 @@ async function resolveAppPageParamMatchingAdmission<TRoute extends AppPageDispat
       generateStaticParams: options.generateStaticParams,
       params,
       rootParamNames: route.rootParamNames ?? [],
+      routePattern: route.pattern,
       routeParamNames: {
         optionalCatchAllParamNames: route.pattern
           .split("/")
@@ -1441,6 +1442,7 @@ async function assertEnsureStaticNavigationStaticParams<TRoute extends AppPageDi
     generateStaticParams: options.generateStaticParams,
     params: options.staticParamsValidationParams ?? options.params,
     rootParamNames: route.rootParamNames ?? [],
+    routePattern: route.pattern,
   });
   if (generated === null) throw createMissingGspErrorInStaticRoute(page);
   if (generated.staticParams.length === 0) throw createEmptyStaticParamsError();
