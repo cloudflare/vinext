@@ -2883,11 +2883,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // unrewritten Pages render may become a snapshot.
       headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, isRewritten ? "1" : "0");
     }
-    const markedResponse = new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
+    const markedResponse = preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
     return markPagesResponse(markedResponse);
   };
   const staticPagesFallbackResponse = await renderPagesForMatchKind("static");

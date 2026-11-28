@@ -276,6 +276,44 @@ describe("Pages Worker request stage", () => {
     await expect(response.text()).resolves.toBe("stored");
   });
 
+  it("returns a cache replay's body unread when middleware and next.config add headers", async () => {
+    mocks.runMiddleware.mockResolvedValue({
+      continue: true,
+      responseHeaders: new Headers({ "x-middleware": "1" }),
+    });
+    mocks.configHeaders.push({
+      source: "/en/page",
+      headers: [{ key: "x-config", value: "1" }],
+    });
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stored"));
+        controller.close();
+      },
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "Content-Type": "text/html" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-middleware")).toBe("1");
+    expect(response.headers.get("x-config")).toBe("1");
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe("stored");
+  });
+
   // A Node multi-stage adapter can keep a `#fragment` sent on the request
   // line; Next.js never shows one to middleware or a page.
   it("drops a request-line fragment before middleware and dispatch", async () => {
