@@ -174,6 +174,20 @@ describe("response start tracing", () => {
     await expect(response.text()).resolves.toBe("cached");
   });
 
+  it("records no response start for a cached empty body", async () => {
+    recordedSpans.length = 0;
+    const response = traceCachedResponseStart(
+      new Response(new Uint8Array(), { headers: { "Content-Length": "0" } }),
+      "HIT",
+      { kind: "app-page", isRscRequest: false },
+      "GET",
+    );
+
+    expect(isFullyBufferedBody(response)).toBe(true);
+    await response.arrayBuffer();
+    expect(recordedSpans).toEqual([]);
+  });
+
   it("records no response start for a cached HEAD response", () => {
     recordedSpans.length = 0;
     const response = traceCachedResponseStart(

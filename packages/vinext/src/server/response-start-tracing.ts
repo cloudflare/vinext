@@ -95,7 +95,14 @@ export function traceCachedResponseStart(
   const isTracedResponse =
     kind === "app-route-handler" ||
     (kind === "app-page" && props !== null && Reflect.get(props, "isRscRequest") === false);
-  if (isTracedResponse && response.body && requestMethod?.toUpperCase() !== "HEAD") {
+  // A stored empty body writes no chunk, so Next.js starts no response for it.
+  // Without a stored length the body can't be known to be empty unread.
+  if (
+    isTracedResponse &&
+    response.body &&
+    requestMethod?.toUpperCase() !== "HEAD" &&
+    response.headers.get("content-length")?.trim() !== "0"
+  ) {
     frameworkTracer.trace(createResponseStartSpanDescriptor(), () => undefined);
   }
   return markFullyBufferedBody(response);
