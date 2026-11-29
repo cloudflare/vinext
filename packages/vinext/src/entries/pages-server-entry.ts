@@ -15,6 +15,10 @@ import { type ResolvedNextConfig } from "../config/next-config.js";
 import { isProxyFile } from "../server/middleware.js";
 import { findFileWithExts } from "./pages-entry-helpers.js";
 import { hasExportedName } from "../build/report.js";
+import {
+  DEV_PAGES_FONT_OWNERS_ID,
+  PAGES_FONT_OWNER_MANIFEST_ID,
+} from "../plugins/font-owner-manifest.js";
 
 const _requestContextShimPath = resolveEntryPath("../shims/request-context.js", import.meta.url);
 const _middlewareRuntimePath = resolveEntryPath("../server/middleware-runtime.js", import.meta.url);
@@ -23,6 +27,7 @@ const _pagesI18nPath = resolveEntryPath("../server/pages-i18n.js", import.meta.u
 const _pagesDataRoutePath = resolveEntryPath("../server/pages-data-route.js", import.meta.url);
 const _pagesDefault404Path = resolveEntryPath("../server/pages-default-404.js", import.meta.url);
 const _pagesApiRoutePath = resolveEntryPath("../server/pages-api-route.js", import.meta.url);
+const _requestErrorLogPath = resolveEntryPath("../server/request-error-log.js", import.meta.url);
 const _serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import.meta.url);
 const _queryUtilsPath = resolveEntryPath("../utils/query.js", import.meta.url);
 const _pagesPageHandlerPath = resolveEntryPath("../server/pages-page-handler.js", import.meta.url);
@@ -80,6 +85,11 @@ async function getPagesRouteData(
 }
 
 type GeneratePagesServerEntryOptions = {
+  /**
+   * Read each page's font owners from the dev module graph rather than the
+   * build's Pages font manifest.
+   */
+  devFontOwners?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
   prerenderSecret?: string;
@@ -150,10 +160,13 @@ export async function generatePagesRequestEntry(
       deviceSizes: nextConfig?.images?.deviceSizes,
       imageSizes: nextConfig?.images?.imageSizes,
       qualities: nextConfig?.images?.qualities,
+      localPatterns: nextConfig?.images?.localPatterns,
       dangerouslyAllowSVG: nextConfig?.images?.dangerouslyAllowSVG,
       dangerouslyAllowLocalIP: nextConfig?.images?.dangerouslyAllowLocalIP,
       contentDispositionType: nextConfig?.images?.contentDispositionType,
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
+      minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
+      maximumResponseBody: nextConfig?.images?.maximumResponseBody,
     },
   });
   const instrumentationImportCode = instrumentationPath
@@ -189,6 +202,7 @@ export function __ensureInstrumentation(ctx) {
     isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
     module: middlewareModule,
     request,
+    restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -221,11 +235,14 @@ export const vinextConfig = ${vinextConfigJson};
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 
+// The Worker request stage strips basePath before calling this, so the data
+// path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
+// is the page path "/docs/_next/data/...", not a data request.
 export function normalizeDataRequest(request) {
   return __normalizePagesDataRequest(
     request,
     buildId,
-    vinextConfig.basePath,
+    "",
     __shouldAddTrailingSlashToPagesDataPath(
       hasMiddleware,
       vinextConfig.trailingSlash,
@@ -285,6 +302,7 @@ export function generatePagesResponseEntry(
   middlewarePath: string | null,
   instrumentationPath: string | null,
   prerenderSecret?: string,
+  devFontOwners = false,
 ): Promise<string> {
   return generateServerEntry(
     pagesDir,
@@ -294,6 +312,7 @@ export function generatePagesResponseEntry(
     instrumentationPath,
     [],
     {
+      devFontOwners,
       includeMiddlewareRuntime: false,
       prerenderSecret,
     },
@@ -310,6 +329,7 @@ export async function generateServerEntry(
   options: GeneratePagesServerEntryOptions = {},
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
+  const devFontOwners = options.devFontOwners === true;
   const prerenderSecret = options.prerenderSecret;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
@@ -427,10 +447,13 @@ export async function generateServerEntry(
       deviceSizes: nextConfig?.images?.deviceSizes,
       imageSizes: nextConfig?.images?.imageSizes,
       qualities: nextConfig?.images?.qualities,
+      localPatterns: nextConfig?.images?.localPatterns,
       dangerouslyAllowSVG: nextConfig?.images?.dangerouslyAllowSVG,
       dangerouslyAllowLocalIP: nextConfig?.images?.dangerouslyAllowLocalIP,
       contentDispositionType: nextConfig?.images?.contentDispositionType,
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
+      minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
+      maximumResponseBody: nextConfig?.images?.maximumResponseBody,
     },
   });
 
@@ -515,6 +538,7 @@ export async function runMiddleware(request, ctx, options) {
     isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
     module: middlewareModule,
     request,
+    restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -553,6 +577,20 @@ import { safeJsonStringify } from "vinext/html";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from ${JSON.stringify(_queryUtilsPath)};
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
+${
+  devFontOwners
+    ? `// The modules whose fonts a page's document carries: its own and _app's.
+// The resolved virtual id's URL form: import analysis rewrites only literals.
+function _getFontOwners(routePattern) {
+  return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_PAGES_FONT_OWNERS_ID}?page=`)} + encodeURIComponent(routePattern)).then((m) => m.default);
+}`
+    : `import __vinextPagesFontOwners from ${JSON.stringify(PAGES_FONT_OWNER_MANIFEST_ID)};
+// The modules whose fonts a page's document carries: its own and _app's.
+// null carries every font.
+function _getFontOwners(routePattern) {
+  return __vinextPagesFontOwners ? (__vinextPagesFontOwners.routes[routePattern] ?? []) : null;
+}`
+}
 import { sanitizeDestination as sanitizeDestinationLocal } from ${JSON.stringify(resolveEntryPath("../config/config-matchers.js", import.meta.url))};
 import { runWithExecutionContext as _runWithExecutionContext } from ${JSON.stringify(_requestContextShimPath)};
 ${middlewareRuntimeImportCode}
@@ -560,6 +598,7 @@ import { buildRouteTrie as _buildRouteTrie, trieMatch as _trieMatch } from ${JSO
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { handlePagesApiRoute as __handlePagesApiRoute } from ${JSON.stringify(_pagesApiRoutePath)};
+import { logRequestError as __logRequestError } from ${JSON.stringify(_requestErrorLogPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath, buildNextDataNotFoundResponse as __buildNextDataNotFoundResponse } from ${JSON.stringify(_pagesDataRoutePath)};
 import { buildDefaultPagesNotFoundResponse as __buildDefaultPagesNotFoundResponse } from ${JSON.stringify(_pagesDefault404Path)};
 import { createPagesPageHandler as __createPagesPageHandler } from ${JSON.stringify(_pagesPageHandlerPath)};
@@ -586,11 +625,14 @@ export const buildId = ${buildIdJson};
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
 export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+// The Worker request stage strips basePath before calling this, so the data
+// path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
+// is the page path "/docs/_next/data/...", not a data request.
 export function normalizeDataRequest(request) {
   return __normalizePagesDataRequest(
     request,
     buildId,
-    vinextConfig.basePath,
+    "",
     __shouldAddTrailingSlashToPagesDataPath(
       hasMiddleware,
       vinextConfig.trailingSlash,
@@ -625,6 +667,7 @@ export const pageRoutes = [
 ${pageRouteEntries.join(",\n")}
 ];
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
+export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);
 const _errorPageRoute = {
   pattern: "/_error",
@@ -727,22 +770,23 @@ function __createRenderPage() {
   getSSRHeadHTML: typeof getSSRHeadHTML === "function" ? getSSRHeadHTML : undefined,
   setDocumentInitialHead: typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
   flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
-  getFontLinks() {
-    try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks() : []; } catch { return []; }
+  getFontOwners: _getFontOwners,
+  getFontLinks(owners) {
+    try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks(owners) : []; } catch { return []; }
   },
-  getFontStyles() {
+  getFontStyles(owners) {
     try {
       const styles = [];
-      if (typeof _getSSRFontStylesGoogle === "function") styles.push(..._getSSRFontStylesGoogle());
-      if (typeof _getSSRFontStylesLocal === "function") styles.push(..._getSSRFontStylesLocal());
+      if (typeof _getSSRFontStylesGoogle === "function") styles.push(..._getSSRFontStylesGoogle(owners));
+      if (typeof _getSSRFontStylesLocal === "function") styles.push(..._getSSRFontStylesLocal(owners));
       return styles;
     } catch { return []; }
   },
-  getFontPreloads() {
+  getFontPreloads(owners) {
     try {
       const preloads = [];
-      if (typeof _getSSRFontPreloadsGoogle === "function") preloads.push(..._getSSRFontPreloadsGoogle());
-      if (typeof _getSSRFontPreloadsLocal === "function") preloads.push(..._getSSRFontPreloadsLocal());
+      if (typeof _getSSRFontPreloadsGoogle === "function") preloads.push(..._getSSRFontPreloadsGoogle(owners));
+      if (typeof _getSSRFontPreloadsLocal === "function") preloads.push(..._getSSRFontPreloadsLocal(owners));
       return preloads;
     } catch { return []; }
   },
@@ -808,7 +852,7 @@ export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin,
     trustedRevalidateOrigin,
     url,
     reportRequestError(error, routePattern) {
-      console.error("[vinext] API error:", error);
+      __logRequestError("[vinext] API error:", error);
       return _reportRequestError(
         error,
         { path: url, method: request.method, headers: Object.fromEntries(request.headers.entries()) },

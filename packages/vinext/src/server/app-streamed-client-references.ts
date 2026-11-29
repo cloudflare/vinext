@@ -16,6 +16,12 @@
  * own, or after the shell's stylesheets when none does. Its scripts link as the
  * Flight stream names it.
  *
+ * A module the render reads only after its shell has flushed, such as a page's
+ * under loading.js, would only get a preload, and React would reveal it
+ * unstyled. Next.js links each rendered segment's CSS, its Client Components'
+ * included, whether they render or not, so a render links the stylesheets of
+ * the references its rendered route files import statically the same way.
+ *
  * plugin-rsc hints a client module's scripts without the render's nonce, which
  * a nonce-based CSP blocks, and always as anonymous, so under
  * `crossOrigin: "use-credentials"` the browser fetches the module the page
@@ -32,6 +38,7 @@ import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { getOrCreateAls } from "vinext/shims/internal/als-registry";
 import type { RouteClientReferenceSet } from "./app-client-reference-preloader.js";
 import { escapeHtmlAttr } from "./html.js";
+import { tagPromiseWithRequest } from "./isolate-shared-promise.js";
 import type { AssetCrossOrigin } from "./pages-client-assets.js";
 
 type AssetDeps = { js: string[]; css: string[] };
@@ -45,9 +52,12 @@ export type StreamedClientReferences = {
   /** next.config's crossOrigin for the assets it links; "" when unset. */
   crossOrigin: AssetCrossOrigin;
   streamed: ReadonlySet<string>;
-  /** Each of the route's references' position in import order. */
+  /** Each of the route's references' position in the order its stylesheets link. */
   positions: ReadonlyMap<string, number>;
-  /** Streamed references whose stylesheets aren't linked yet, in import order. */
+  /**
+   * Streamed and linked references (see `RouteClientReferenceSet`) whose
+   * stylesheets aren't linked yet, in the order `positions` gives.
+   */
   unlinked: string[];
   linkedStylesheets: Set<string>;
 };
@@ -89,8 +99,8 @@ function linkStylesheets(hrefs: readonly string[], render: StreamedClientReferen
 }
 
 /**
- * Before reference `id` links its stylesheets, link those of the streamed
- * references that come before it in import order.
+ * Before reference `id` links its stylesheets, link those of the streamed and
+ * linked references that come before it in import order.
  */
 function linkStreamedStylesheetsBefore(render: StreamedClientReferences, id: string): void {
   const position = render.positions.get(id);
@@ -122,7 +132,8 @@ export function wrapClientReferenceRequire(
     }
   });
   // One promise per reference, which React's Flight client tracks the
-  // module's load state on.
+  // module's load state on. Every render in the isolate awaits it, so it
+  // carries the tag of the request that starts the load.
   const loads = new Map<string, Promise<unknown>>();
   const wrapped: ClientReferenceRequire = (id) => {
     // The Flight client asks for a module as it reads the row naming it.
@@ -134,28 +145,30 @@ export function wrapClientReferenceRequire(
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
-      loading = Promise.all([load(id), loader?.()]).then(
-        ([mod, exports]) =>
-          new Proxy(mod as object, {
-            get(target, key, receiver) {
-              const render = renderStorage.getStore();
-              if (render) {
-                // A streamed reference reads its exports past plugin-rsc's
-                // module proxy, which would link its stylesheets here.
-                if (exports !== undefined && render.streamed.has(id)) {
-                  return Reflect.get(exports as object, key);
+      loading = tagPromiseWithRequest(
+        Promise.all([load(id), loader?.()]).then(
+          ([mod, exports]) =>
+            new Proxy(mod as object, {
+              get(target, key, receiver) {
+                const render = renderStorage.getStore();
+                if (render) {
+                  // A streamed reference reads its exports past plugin-rsc's
+                  // module proxy, which would link its stylesheets here.
+                  if (exports !== undefined && render.streamed.has(id)) {
+                    return Reflect.get(exports as object, key);
+                  }
+                  linkStreamedStylesheetsBefore(render, id);
+                  // plugin-rsc links the module's assets as it's read, after this.
+                  const deps = referenceDeps.get(id);
+                  if (deps && key in target) {
+                    linkStylesheets(deps.css, render);
+                    if (hintsScripts(render)) linkScripts(deps, render);
+                  }
                 }
-                linkStreamedStylesheetsBefore(render, id);
-                // plugin-rsc links the module's assets as it's read, after this.
-                const deps = referenceDeps.get(id);
-                if (deps && key in target) {
-                  linkStylesheets(deps.css, render);
-                  if (hintsScripts(render)) linkScripts(deps, render);
-                }
-              }
-              return Reflect.get(target, key, receiver);
-            },
-          }),
+                return Reflect.get(target, key, receiver);
+              },
+            }),
+        ),
       );
       loads.set(id, loading);
     }
@@ -163,6 +176,28 @@ export function wrapClientReferenceRequire(
   };
   Object.defineProperty(wrapped, WRAPPED, { value: true });
   globalThis.__vite_rsc_client_require__ = wrapped;
+}
+
+/**
+ * The route's references in the order their stylesheets link: import order,
+ * with the linked references in their own order (a boundary may preload one a
+ * page imports last first), each in a place one of them had.
+ */
+function stylesheetOrder(route: RouteClientReferenceSet | undefined): string[] {
+  if (!route) return [];
+  const linked = new Set(route.linked);
+  let next = 0;
+  return route.references.map((id) => (linked.has(id) ? route.linked[next++]! : id));
+}
+
+// The references whose stylesheets a render links, rendered or not.
+function unlinkedReferences(
+  route: RouteClientReferenceSet | undefined,
+  streamed: ReadonlySet<string>,
+): string[] {
+  if (!route) return [];
+  const linked = new Set(route.linked);
+  return stylesheetOrder(route).filter((id) => streamed.has(id) || linked.has(id));
 }
 
 export function createStreamedClientReferences(
@@ -175,22 +210,23 @@ export function createStreamedClientReferences(
     nonce,
     crossOrigin,
     streamed,
-    positions: new Map(route?.references.map((id, index) => [id, index])),
-    unlinked: route?.references.filter((id) => streamed.has(id)) ?? [],
+    positions: new Map(stylesheetOrder(route).map((id, index) => [id, index])),
+    unlinked: unlinkedReferences(route, streamed),
     linkedStylesheets: new Set(),
   };
 }
 
 /**
  * Forget the stylesheets a discarded render linked, so the render that
- * replaces it links them again.
+ * replaces it, from `route`'s references, links them again.
  */
 export function resetStreamedClientReferences(
   render: StreamedClientReferences | null,
   route: RouteClientReferenceSet | undefined,
 ): void {
   if (!render) return;
-  render.unlinked = route?.references.filter((id) => render.streamed.has(id)) ?? [];
+  render.positions = new Map(stylesheetOrder(route).map((id, index) => [id, index]));
+  render.unlinked = unlinkedReferences(route, render.streamed);
   render.linkedStylesheets.clear();
 }
 
@@ -203,8 +239,8 @@ export function runWithStreamedClientReferences<R>(
 }
 
 /**
- * The `<head>` links of the streamed stylesheets a render's shell left
- * unlinked, those of streamed references after every reference it rendered.
+ * The `<head>` links of the stylesheets a render's shell left unlinked, those
+ * of streamed and linked references after every reference it rendered.
  */
 export function renderStreamedStylesheets(render: StreamedClientReferences): string {
   const hrefs = new Set<string>();
