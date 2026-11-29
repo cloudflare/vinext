@@ -70,7 +70,8 @@ Hard constraints:
 Caching and rendering:
 
 - Store exactly what Next.js stores: never less, never more. A fix that makes Vinext cache less than Next.js is a bug in the fix, not a "fail-safe" divergence.
-- Every caching feature must work on a `--warm-cache` deploy with no build prerender. Don't make the `prerender` step do extra work to close a gap.
+- Every caching feature must work on a `--warm-cache` deploy with no build prerender. Not breaking warming isn't enough: the runtime and warm-up path must produce everything the feature stores, with build prerender at most an extra producer. Cover it in the warm-cache e2e where applicable: add the page to `examples/response-store-demo` and its assertions to `tests/e2e/cloudflare-workers/cache-prewarm.spec.ts`. On same-repo PRs, Deploy Examples deploys that app with `--warm-cache` on the KV, Response Store and Workers Cache backends and runs the spec.
+- Don't make the `prerender` step do extra work to close a gap. Decide from route config, the current render or the Workers Cache deploy probe. When a Next.js behavior only comes from a build render (a build error, a "static to dynamic at runtime" 500), accept a different status or output, but still store exactly what Next.js stores.
 - Don't add a deploy probe, manifest or extra build step for the Workers Response Store or the core ISR backends (KV, memory). Only Workers Cache has a deploy probe.
 - No two-pass renders. Buffer a whole document only for renders no client waits on (background regeneration, warm-ups, conditional revalidations), never live requests.
 - Vinext only owns the headers it sends. Don't add machinery against an app's own Cache-Control.
@@ -80,6 +81,12 @@ Caching and rendering:
 
 Performance:
 
+- **Fix the bug, but pay for it in the right place.** When the right fix adds work to the hot path (what every request runs: cache hits, static assets, ordinary page and RSC requests) or to dev and build startup, it is held to this bar:
+  - Fine as is: cheap checks gated on route or request metadata the path already has, and feature code loaded with a dynamic import only when the feature is in use ("Performance Best Practices" in `AGENTS.md`).
+  - Justify in the PR body: any other new per-request work. Show the cheaper placements you ruled out (after the cache lookup, behind a route flag, at build time) and why each doesn't fix the bug.
+  - Maintainer decision: an extra storage or network round trip on a cache hit, or a measurable dev cold start or build time regression. Look for a placement that avoids it before asking.
+  - Never for a speculative review finding with no reproduction.
+- **`generateStaticParams` runs as late as possible.** Generators are app code that can be slow or fetch. Call them after the cache lookup, only for routes whose config needs the check, and never memoize their results per isolate (see "Caching and rendering"). Running them on cache misses that didn't run them before is allowed when the fix needs it; say which requests in the PR body. Running them on a cache hit is a maintainer decision.
 - A perf fix needs a measurable end-to-end gain. Micro-benchmark wins don't count.
 - For changes that affect builds or dev (plugins, transforms, dependency optimization), put before/after medians of build time and dev cold start, main against the branch, in the PR body. Skip this for request-time runtime changes.
 
@@ -120,7 +127,7 @@ When the run is part of an automated fix workflow with no chat:
 
 ### Asking the Maintainers
 
-Some decisions belong to the maintainers: a new dependency, a public API change, a choice between Next.js parity and what the issue or a reviewer asks for, and scope creep (section 7). When one comes up and you have a tool to ask the maintainers, ask with the options and your recommendation, then carry on with the answer. There is no cap on questions, but ask only for decisions like these, never to confirm a step. Without such a tool, stop as the sections below say.
+Some decisions belong to the maintainers: a new dependency, a public API change, a choice between Next.js parity and what the issue or a reviewer asks for, a hot-path cost section 4 reserves for them, and scope creep (section 7). When one comes up and you have a tool to ask the maintainers, ask with the options and your recommendation, then carry on with the answer. There is no cap on questions, but ask only for decisions like these, never to confirm a step. Without such a tool, stop as the sections below say.
 
 ### The First Fix
 
