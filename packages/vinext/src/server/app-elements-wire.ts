@@ -141,6 +141,17 @@ export type AppElementsSlotBinding = Readonly<{
    * (reuseActiveSegmentInDefaultSlot)
    */
   refreshPathname?: string;
+  /**
+   * The browser query of that navigation, `""` or starting with `?`, recorded
+   * with `refreshPathname`. A slot an earlier page left keeps rendering with
+   * that page's query, so its refresh asks for it again: Next.js refetches a
+   * reused segment at its canonical URL, query included, and renders it with
+   * the search it was rendered with (`refreshState.canonicalUrl`,
+   * `refreshState.renderedSearch`).
+   * Ref: packages/next/src/client/components/segment-cache/render-tree.ts
+   * (reuseActiveSegmentInDefaultSlot)
+   */
+  refreshSearch?: string;
   slotId: string;
   state: AppElementsSlotBindingState;
 }>;
@@ -162,22 +173,59 @@ export function isSameOriginRefreshPathname(value: unknown): value is string {
 }
 
 /**
- * Records the pathname a response was fetched for on each active slot it
- * rendered. Slots that already carry one keep it: they came from an earlier
- * response through a client merge. Returns the same elements when nothing
- * changes, and a shallow copy otherwise, so a cached payload is not mutated.
+ * Whether a value is a browser query a refresh can append to a refresh
+ * pathname: empty, or `?` followed by no `#` and no control character.
+ */
+export function isRefreshSearch(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value === "") return true;
+  if (!value.startsWith("?")) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f || value[index] === "#") return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a value is a refresh pathname followed by an optional refresh
+ * query, as `resolveActiveRoutePaths` joins them.
+ */
+export function isSameOriginRefreshPath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const queryIndex = value.indexOf("?");
+  if (queryIndex === -1) return isSameOriginRefreshPathname(value);
+  return (
+    isSameOriginRefreshPathname(value.slice(0, queryIndex)) &&
+    isRefreshSearch(value.slice(queryIndex))
+  );
+}
+
+/**
+ * Records the URL a response was fetched for, its pathname and its query, on
+ * each active slot it rendered. Slots that already carry one keep it: they
+ * came from an earlier response through a client merge. Returns the same
+ * elements when nothing changes, and a shallow copy otherwise, so a cached
+ * payload is not mutated.
  */
 export function bindAppElementsSlotRefreshPathname(
   elements: AppElements,
   refreshPathname: string,
+  refreshSearch = "",
 ): AppElements {
   const bindings = elements[APP_SLOT_BINDINGS_KEY];
-  if (!Array.isArray(bindings) || !isSameOriginRefreshPathname(refreshPathname)) return elements;
+  if (
+    !Array.isArray(bindings) ||
+    !isSameOriginRefreshPathname(refreshPathname) ||
+    !isRefreshSearch(refreshSearch)
+  ) {
+    return elements;
+  }
   let changed = false;
   const bound = (bindings as readonly AppElementsSlotBinding[]).map((binding) => {
     if (binding.state !== "active" || binding.refreshPathname !== undefined) return binding;
     changed = true;
-    return { ...binding, refreshPathname };
+    return { ...binding, refreshPathname, ...(refreshSearch !== "" ? { refreshSearch } : {}) };
   });
   return changed ? { ...elements, [APP_SLOT_BINDINGS_KEY]: bound } : elements;
 }
@@ -663,12 +711,23 @@ function parseSlotBindings(
       );
     }
 
+    const refreshSearch = entry.refreshSearch;
+    if (
+      refreshSearch !== undefined &&
+      (refreshPathname === undefined || !isRefreshSearch(refreshSearch))
+    ) {
+      throw new Error(
+        "[vinext] Invalid __slotBindings in App Router payload: expected refresh queries",
+      );
+    }
+
     slotBindings.push({
       ...(activeRouteId !== undefined ? { activeRouteId } : {}),
       ...(interceptionId !== undefined ? { interceptionId } : {}),
       ...(interceptionSourceMatchedUrl !== undefined ? { interceptionSourceMatchedUrl } : {}),
       ownerLayoutId,
       ...(refreshPathname !== undefined ? { refreshPathname } : {}),
+      ...(refreshSearch !== undefined && refreshSearch !== "" ? { refreshSearch } : {}),
       slotId,
       state,
     });

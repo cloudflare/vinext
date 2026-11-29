@@ -779,9 +779,11 @@ async function decodeSupplementalRefresh(
   );
   // The slots it rendered are refetched at the URL it was fetched from, like
   // the slots a navigation commits.
+  const targetUrl = new URL(targetPathname, window.location.origin);
   return bindAppElementsSlotRefreshPathname(
     elements,
-    stripBasePath(new URL(targetPathname, window.location.origin).pathname, __basePath),
+    stripBasePath(targetUrl.pathname, __basePath),
+    targetUrl.search,
   );
 }
 
@@ -1532,7 +1534,11 @@ function BrowserRoot({
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
   const initialMetadata = AppElementsWire.readMetadata(
-    bindAppElementsSlotRefreshPathname(resolvedElements, initialNavigationSnapshot.pathname),
+    bindAppElementsSlotRefreshPathname(
+      resolvedElements,
+      initialNavigationSnapshot.pathname,
+      initialNavigationSnapshot.search,
+    ),
   );
   const [treeStateValue, setTreeStateValue] = useState<
     AppRouterState | Promise<AppRouterState> | MpaNavigationState

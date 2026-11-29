@@ -51,6 +51,7 @@ export {
   buildOutgoingAppPayload,
   compareAppElementsSlotIds,
   isAppElementsRecord,
+  isSameOriginRefreshPath,
   isSameOriginRefreshPathname,
   normalizeAppElementsSlotBindings,
   normalizeAppElements,

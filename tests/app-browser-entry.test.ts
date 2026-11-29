@@ -7123,7 +7123,7 @@ describe("app browser entry previousNextUrl helpers", () => {
     for (const activeRoutePaths of [
       ["detail-page"],
       ["//other-origin.example/detail-page"],
-      ["/detail-page?stale=1"],
+      ["/detail-page?stale=1#top"],
       ["/detail-page#stale"],
       ["/detail-page\\stale"],
       ["/detail-page\0stale"],
