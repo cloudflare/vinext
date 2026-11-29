@@ -6,7 +6,11 @@ import {
   convertSegmentsToRouteParts,
   type AppRoute,
 } from "../routing/app-router.js";
-import { findSlotPageTreePosition } from "../routing/app-route-graph.js";
+import {
+  findSlotPageTreePosition,
+  interceptLayoutSlotModuleList,
+  interceptLayoutSlotModulePaths,
+} from "../routing/app-route-graph.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
@@ -299,6 +303,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
         for (const loadingPath of ir.loadingPaths ?? []) {
           imports.getLazyLoaderVar(loadingPath);
         }
+        for (const modulePath of interceptLayoutSlotModulePaths(ir)) {
+          imports.getLazyLoaderVar(modulePath);
+        }
       }
     }
     for (const ir of route.siblingIntercepts ?? []) {
@@ -325,6 +332,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       for (const loadingPath of ir.loadingPaths ?? []) {
         imports.getLazyLoaderVar(loadingPath);
       }
+      for (const modulePath of interceptLayoutSlotModulePaths(ir)) {
+        imports.getLazyLoaderVar(modulePath);
+      }
     }
   }
 }
@@ -338,6 +348,33 @@ function lazyLoaderArray(
   imports: ImportAllocator,
 ): string {
   return `[${filePaths.map((filePath) => (filePath ? imports.getLazyLoaderVar(filePath) : "null")).join(", ")}]`;
+}
+
+/**
+ * The slots an intercepting route's layouts render beside its page: which
+ * prop of each layout the page goes in, and for every other slot its layout
+ * and its segments' count, with their modules flattened as
+ * interceptLayoutSlotModuleList orders them (see InterceptLayoutSlot).
+ */
+function interceptLayoutSlotFields(
+  ir: Pick<AppRoute["siblingIntercepts"][number], "layoutPageSlots" | "layoutSlots">,
+  imports: ImportAllocator,
+): string {
+  const slots = ir.layoutSlots ?? [];
+  const modulePaths = interceptLayoutSlotModuleList(ir);
+  return [
+    `interceptLayoutPageSlots: ${JSON.stringify(ir.layoutPageSlots ?? [])}`,
+    `interceptLayoutSlots: ${JSON.stringify(
+      slots.map((slot) => ({
+        isDefault: slot.isDefault,
+        layoutIndex: slot.layoutIndex,
+        name: slot.name,
+        segmentCount: slot.segments.length,
+      })),
+    )}`,
+    `interceptLayoutSlotModules: ${moduleArray(modulePaths.length)}`,
+    `__loadInterceptLayoutSlotModules: ${lazyLoaderArray(modulePaths, imports)}`,
+  ].join(", ");
 }
 
 function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string[] {
@@ -373,6 +410,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
       interceptLayouts: ${moduleArray(ir.layoutPaths.length)},
       __loadInterceptLayouts: ${lazyLoaderArray(ir.layoutPaths, imports)},
       interceptLayoutSegments: ${JSON.stringify(ir.layoutSegments ?? [])},
+      ${interceptLayoutSlotFields(ir, imports)},
       interceptBranchSegments: ${JSON.stringify(ir.branchSegments ?? [])},
       interceptLoadings: ${moduleArray(ir.loadingPaths?.length ?? 0)},
       __loadInterceptLoadings: ${lazyLoaderArray(ir.loadingPaths ?? [], imports)},
@@ -408,6 +446,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
           interceptLayouts: ${moduleArray(ir.layoutPaths.length)},
           __loadInterceptLayouts: ${lazyLoaderArray(ir.layoutPaths, imports)},
           interceptLayoutSegments: ${JSON.stringify(ir.layoutSegments ?? [])},
+          ${interceptLayoutSlotFields(ir, imports)},
           interceptBranchSegments: ${JSON.stringify(ir.branchSegments ?? [])},
           interceptLoadings: ${moduleArray(ir.loadingPaths?.length ?? 0)},
           __loadInterceptLoadings: ${lazyLoaderArray(ir.loadingPaths ?? [], imports)},

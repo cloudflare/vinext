@@ -84,6 +84,19 @@ type InterceptingRoute = {
   /** Parameter names for dynamic segments */
   params: string[];
   /**
+   * The parallel slots of the intercepting route's own layouts that the
+   * intercepting page doesn't render in: for each, the page at the same path
+   * below that slot or, failing it, the slot's `default`, with the slot
+   * layouts on the way. A layout gets `children` only when it declares it.
+   * See resolveInterceptLayoutSlots.
+   */
+  layoutSlots?: InterceptLayoutSlot[];
+  /**
+   * For each of `layoutPaths`, the prop the intercepting page's branch goes
+   * in: its `@slot` name below that layout, or `children`.
+   */
+  layoutPageSlots?: string[];
+  /**
    * The `default` file of the directory holding a slot intercept's `@slot`
    * directory, which a render of the whole intercepting route shows in the
    * owner's children.
@@ -95,6 +108,66 @@ type InterceptingRoute = {
    */
   slotId?: string;
 };
+
+/**
+ * One parallel slot of an intercepting route's layout, besides the one the
+ * intercepting page renders in.
+ */
+export type InterceptLayoutSlot = {
+  /** Index into the intercept's `layoutPaths` of the layout that receives it. */
+  layoutIndex: number;
+  /** The layout prop: the `@slot` name, or `children`. */
+  name: string;
+  /** The page or `default` the slot renders. */
+  modulePath: string;
+  /** Whether `modulePath` is the slot's `default` rather than a page. */
+  isDefault: boolean;
+  /**
+   * The slot's segments down to that file, outermost first, each with the
+   * layout, loading, error and not-found files it holds.
+   */
+  segments: InterceptLayoutSlotSegment[];
+};
+
+/** The convention files one segment of an intercept layout's slot holds. */
+export type InterceptLayoutSlotSegment = {
+  errorPath: string | null;
+  layoutPath: string | null;
+  loadingPath: string | null;
+  notFoundPath: string | null;
+};
+
+/** The order a slot segment's files take in the flattened module list. */
+export const INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES = [
+  "layoutPath",
+  "errorPath",
+  "loadingPath",
+  "notFoundPath",
+] as const;
+
+/** The files the slots of an intercepting route's layouts render. */
+export function interceptLayoutSlotModulePaths(intercept: {
+  layoutSlots?: readonly Pick<InterceptLayoutSlot, "modulePath" | "segments">[];
+}): string[] {
+  return interceptLayoutSlotModuleList(intercept).filter((file): file is string => file !== null);
+}
+
+/**
+ * The files the slots of an intercepting route's layouts render, as the
+ * manifest loads them: for each slot, each segment's files in
+ * INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES order (null where it has none), then
+ * its page or default.
+ */
+export function interceptLayoutSlotModuleList(intercept: {
+  layoutSlots?: readonly Pick<InterceptLayoutSlot, "modulePath" | "segments">[];
+}): (string | null)[] {
+  return (intercept.layoutSlots ?? []).flatMap((slot) => [
+    ...slot.segments.flatMap((segment) =>
+      INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES.map((file) => segment[file]),
+    ),
+    slot.modulePath,
+  ]);
+}
 
 type ParallelSlot = {
   /** Graph-owned semantic slot identity. Required on AppRouteGraphParallelSlot. */
@@ -2949,6 +3022,109 @@ function matchInterceptConvention(name: string): { prefix: string; convention: s
  * Collect page.tsx files inside an intercepting route directory tree
  * and compute their target URL patterns.
  */
+/**
+ * The slots each layout of an intercepting route renders beside the
+ * intercepting page. Next.js renders an intercepting route like any route
+ * tree: a layout that holds `@sidebar` and `@panel` gets both as props, the
+ * page in its own slot and, in every other one, the page at the same path
+ * below it or else its `default`. `children` is a slot only when the layout's
+ * folder declares it, with a page, a `default` or a route below it
+ * (vercel/next.js#97184), so a layout of named slots alone gets no `children`.
+ * Ref: test/e2e/app-dir/interception-dynamic-segment ("should omit undeclared
+ * children and preserve parent state").
+ */
+function resolveInterceptLayoutSlots(
+  layoutPaths: readonly string[],
+  page: string,
+  matcher: ValidFileMatcher,
+): { layoutPageSlots: string[]; layoutSlots: InterceptLayoutSlot[] } {
+  const slots: InterceptLayoutSlot[] = [];
+  const layoutPageSlots: string[] = [];
+  const pageDir = path.dirname(page);
+  for (const [layoutIndex, layoutPath] of layoutPaths.entries()) {
+    const layoutDir = path.dirname(layoutPath);
+    const relative = path.relative(layoutDir, pageDir).split(path.sep).filter(Boolean);
+    const ownSlot = relative[0]?.startsWith("@") ? relative[0].slice(1) : "children";
+    layoutPageSlots.push(ownSlot);
+    // The path below the slot the page renders in, which every other slot
+    // renders its own page at.
+    const remainder = ownSlot === "children" ? relative : relative.slice(1);
+    const slotDirs = readSubdirectories(layoutDir)
+      .filter((name) => name.startsWith("@"))
+      .map((name) => ({ dir: path.join(layoutDir, name), name: name.slice(1) }));
+    if (ownSlot !== "children" && declaresChildren(layoutDir, matcher)) {
+      slotDirs.push({ dir: layoutDir, name: "children" });
+    }
+    for (const slot of slotDirs) {
+      if (slot.name === ownSlot) continue;
+      const pageDirOfSlot = path.join(slot.dir, ...remainder);
+      const slotPage = findFile(pageDirOfSlot, "page", matcher);
+      const modulePath = slotPage ?? findFile(slot.dir, "default", matcher);
+      if (!modulePath) continue;
+      const segmentDirs = [slot.dir];
+      if (slotPage) {
+        let dir = slot.dir;
+        for (const segment of remainder) {
+          dir = path.join(dir, segment);
+          segmentDirs.push(dir);
+        }
+      }
+      const segments = segmentDirs
+        // The children slot's root folder is the layout's own segment.
+        .filter((dir) => !(slot.name === "children" && dir === layoutDir))
+        .map((dir) => ({
+          errorPath: findFile(dir, "error", matcher),
+          layoutPath: findFile(dir, "layout", matcher),
+          loadingPath: findFile(dir, "loading", matcher),
+          notFoundPath: findFile(dir, "not-found", matcher),
+        }));
+      slots.push({
+        isDefault: slotPage === null,
+        layoutIndex,
+        modulePath,
+        name: slot.name,
+        segments,
+      });
+    }
+  }
+  return { layoutPageSlots, layoutSlots: slots };
+}
+
+/**
+ * Whether a folder declares a `children` slot: a page or `default` of its
+ * own, or an ordinary route folder below it (not `@slot`, private or
+ * interception) that reaches a page or `default`, through deeper slots too.
+ * A layout alone is only structure (vercel/next.js#97184).
+ */
+function declaresChildren(dir: string, matcher: ValidFileMatcher): boolean {
+  if (findFile(dir, "page", matcher) || findFile(dir, "default", matcher)) return true;
+  return readSubdirectories(dir).some(
+    (name) =>
+      !name.startsWith("@") &&
+      !name.startsWith("_") &&
+      !INTERCEPT_PATTERNS.some((pattern) => name.startsWith(pattern.prefix)) &&
+      reachesPageOrDefault(path.join(dir, name), matcher),
+  );
+}
+
+function reachesPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean {
+  if (findFile(dir, "page", matcher) || findFile(dir, "default", matcher)) return true;
+  return readSubdirectories(dir).some(
+    (name) =>
+      !name.startsWith("_") &&
+      !INTERCEPT_PATTERNS.some((pattern) => name.startsWith(pattern.prefix)) &&
+      reachesPageOrDefault(path.join(dir, name), matcher),
+  );
+}
+
+function readSubdirectories(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+}
+
 function collectInterceptingPages(
   currentDir: string,
   interceptRoot: string,
@@ -3071,6 +3247,7 @@ function collectInterceptingPages(
         pagePath: page,
         sourcePageSegments: path.relative(appDir, path.dirname(page)).split("/").filter(Boolean),
         params: targetPattern.params,
+        ...resolveInterceptLayoutSlots(layoutPaths, page, matcher),
       });
     }
   }

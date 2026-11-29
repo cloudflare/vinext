@@ -1009,6 +1009,95 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // Next.js renders an intercepting route's layout with all of its slots: its
+  // page in its own slot, every other slot's page at the same path or else its
+  // default, and `children` only when the folder declares it
+  // (vercel/next.js#97184). Ported from
+  // test/e2e/app-dir/interception-dynamic-segment ("should omit undeclared
+  // children and preserve parent state").
+  it("records the slots an intercepting route's layout renders beside its page", async () => {
+    await withTempDir("vinext-app-intercept-layout-slots-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const marker = path.join(appDir, "@modal", "(.)test-nested");
+      for (const dir of [
+        path.join(marker, "@sidebar", "deeper"),
+        path.join(marker, "@panel", "deeper"),
+        path.join(appDir, "test-nested"),
+        path.join(appDir, "@modal"),
+        path.join(appDir, "with-children", "@modal", "(.)open", "@info"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "@modal", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "test-nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@sidebar", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@sidebar", "deeper", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@panel", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@panel", "deeper", "page.tsx"), EMPTY_PAGE);
+      const open = path.join(appDir, "with-children", "@modal", "(.)open");
+      await writeFile(path.join(appDir, "with-children", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "with-children", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "with-children", "@modal", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "@info", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const intercepts = routes
+        .find((route) => route.pattern === "/")!
+        .parallelSlots.find((slot) => slot.name === "modal")!.interceptingRoutes;
+      const relative = (file: string) => path.relative(appDir, file);
+      const slotsOf = (pagePath: string) => {
+        const intercept = intercepts.find((ir) => relative(ir.pagePath) === pagePath)!;
+        return {
+          pageSlots: intercept.layoutPageSlots,
+          slots: intercept.layoutSlots?.map((slot) => ({
+            ...slot,
+            modulePath: relative(slot.modulePath),
+            segments: slot.segments.length,
+          })),
+        };
+      };
+
+      // No page, default or route folder declares children: the layout gets
+      // its page in @sidebar and @panel's default, and no children.
+      expect(slotsOf("@modal/(.)test-nested/@sidebar/page.tsx")).toEqual({
+        pageSlots: ["sidebar"],
+        slots: [
+          {
+            isDefault: true,
+            layoutIndex: 0,
+            modulePath: "@modal/(.)test-nested/@panel/default.tsx",
+            name: "panel",
+            segments: 1,
+          },
+        ],
+      });
+      // At /test-nested/deeper, @sidebar renders its own deeper page.
+      expect(slotsOf("@modal/(.)test-nested/@panel/deeper/page.tsx").slots).toEqual([
+        expect.objectContaining({
+          isDefault: false,
+          modulePath: "@modal/(.)test-nested/@sidebar/deeper/page.tsx",
+          name: "sidebar",
+        }),
+      ]);
+
+      const withChildren = routes
+        .find((route) => route.pattern === "/with-children")!
+        .parallelSlots.flatMap((slot) => slot.interceptingRoutes)
+        .find((ir) => relative(ir.pagePath) === "with-children/@modal/(.)open/page.tsx")!;
+      // A page in the layout's own folder goes in children, beside @info.
+      expect(withChildren.layoutPageSlots).toEqual(["children"]);
+      expect(withChildren.layoutSlots?.map((slot) => [slot.name, slot.isDefault])).toEqual([
+        ["info", true],
+      ]);
+    });
+  });
+
   it("allows (..) intercepting routes in route groups with one visible parent segment", async () => {
     // Next.js validates the normalized intercepting route: /(group) is root,
     // but /shop/(group) has one visible segment and can climb to /.

@@ -32,9 +32,11 @@ import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import {
   buildAppPageElements,
   createAppPageSourcePage,
+  createInterceptLayoutSlotProps,
   createAppPageTreePath,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
+  type AppPageInterceptLayoutSlot,
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageRouteWiringRoute,
@@ -249,6 +251,11 @@ export type AppPageInterceptOptions<TModule extends AppPageModule = AppPageModul
   interceptUnauthorizedTreePositions?: readonly number[] | null;
   interceptErrors?: readonly (AppPageErrorModule | null | undefined)[] | null;
   interceptErrorTreePositions?: readonly number[] | null;
+  /** For each intercept layout, the prop its page's branch goes in. */
+  interceptLayoutPageSlots?: readonly string[] | null;
+  /** The other slots of the intercept layouts, with their modules flattened. */
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+  interceptLayoutSlotModules?: readonly unknown[] | null;
   interceptNotFounds?: readonly (TModule | null | undefined)[] | null;
   interceptNotFoundTreePositions?: readonly number[] | null;
   interceptPage?: TModule | null;
@@ -1114,13 +1121,27 @@ export async function buildPageElements<
           interceptLayoutSegments,
           effectiveParams,
         );
-        element = createElement(
-          LayoutComponent,
-          withUseCacheLayoutMarker(LayoutComponent, {
-            params: makeThenableParams(interceptLayoutParams),
-          }),
-          element,
-        );
+        // The page's branch goes in the slot it renders in, the layout's
+        // other slots beside it, as in a slot intercept's layouts.
+        const branchProp = opts?.interceptLayoutPageSlots?.[layoutIndex] ?? "children";
+        const layoutProps = withUseCacheLayoutMarker(LayoutComponent, {
+          params: makeThenableParams(interceptLayoutParams),
+          ...createInterceptLayoutSlotProps(
+            {
+              layoutSlotModules: opts?.interceptLayoutSlotModules ?? null,
+              layoutSlots: opts?.interceptLayoutSlots ?? null,
+            },
+            layoutIndex,
+            {
+              params: makeThenableParams(interceptLayoutParams),
+              searchParams: pageProps.searchParams,
+            },
+          ),
+        });
+        element =
+          branchProp === "children"
+            ? createElement(LayoutComponent, layoutProps, element)
+            : createElement(LayoutComponent, { ...layoutProps, [branchProp]: element });
       }
     }
     return pageSlot
@@ -1276,7 +1297,10 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
       forbiddenModules: opts.interceptForbiddens ?? null,
       forbiddenTreePositions: opts.interceptForbiddenTreePositions ?? null,
       layoutModules: opts.interceptLayouts || null,
+      layoutPageSlots: opts.interceptLayoutPageSlots ?? null,
       layoutSegments: opts.interceptLayoutSegments ?? null,
+      layoutSlotModules: opts.interceptLayoutSlotModules ?? null,
+      layoutSlots: opts.interceptLayoutSlots ?? null,
       loadingModules: opts.interceptLoadings || null,
       loadingTreePositions: opts.interceptLoadingTreePositions ?? null,
       metadataOutlet: interceptMetadataOutlet ?? null,

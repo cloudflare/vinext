@@ -1,3 +1,4 @@
+import type { AppPageInterceptLayoutSlot } from "./app-page-route-wiring.js";
 import { buildRouteTrie, trieMatchRaw } from "../routing/route-trie.js";
 import {
   extractRawRoutePatternParams,
@@ -72,6 +73,10 @@ type AppRscInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
   /** The `default` file of the directory holding the slot, if any. */
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
@@ -118,6 +123,10 @@ type AppRscSiblingInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
   params: readonly string[];
 };
 
@@ -232,6 +241,10 @@ type AppRscInterceptLookupEntry = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
   __loadState: AppRscInterceptLoadState;
@@ -926,6 +939,10 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             interceptErrors: intercept.interceptErrors,
             interceptErrorTreePositions: intercept.interceptErrorTreePositions,
             __loadInterceptErrors: intercept.__loadInterceptErrors,
+            interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+            interceptLayoutSlots: intercept.interceptLayoutSlots,
+            interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+            __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
             ownerDefault: intercept.ownerDefault,
             __loadOwnerDefault: intercept.__loadOwnerDefault,
             __loadState: {
@@ -989,6 +1006,10 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
           interceptErrors: intercept.interceptErrors,
           interceptErrorTreePositions: intercept.interceptErrorTreePositions,
           __loadInterceptErrors: intercept.__loadInterceptErrors,
+          interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+          interceptLayoutSlots: intercept.interceptLayoutSlots,
+          interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+          __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
           __loadState: {
             page: intercept.page,
             pageLoading: null,

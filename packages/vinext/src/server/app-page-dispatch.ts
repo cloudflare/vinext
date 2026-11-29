@@ -1,3 +1,4 @@
+import type { AppPageInterceptLayoutSlot } from "./app-page-route-wiring.js";
 import { type ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
@@ -223,6 +224,9 @@ type AppPageDispatchIntercept<TPage = unknown> = {
   interceptUnauthorizedTreePositions?: readonly number[] | null;
   interceptErrors?: readonly unknown[] | null;
   interceptErrorTreePositions?: readonly number[] | null;
+  interceptLayoutPageSlots?: readonly string[] | null;
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+  interceptLayoutSlotModules?: readonly unknown[] | null;
   matchedParams: AppPageParams;
   sourceMatchedParams?: AppPageParams;
   ownerDefault?: unknown;
@@ -254,6 +258,9 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptUnauthorizedTreePositions?: readonly number[] | null;
   interceptErrors?: readonly unknown[] | null;
   interceptErrorTreePositions?: readonly number[] | null;
+  interceptLayoutPageSlots?: readonly string[] | null;
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+  interceptLayoutSlotModules?: readonly unknown[] | null;
   interceptNotFounds?: readonly unknown[] | null;
   interceptNotFoundTreePositions?: readonly number[] | null;
   interceptOwnerDefault?: unknown;
@@ -831,6 +838,9 @@ function toInterceptOptions(
     interceptUnauthorizedTreePositions: intercept.interceptUnauthorizedTreePositions,
     interceptErrors: intercept.interceptErrors,
     interceptErrorTreePositions: intercept.interceptErrorTreePositions,
+    interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+    interceptLayoutSlots: intercept.interceptLayoutSlots,
+    interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
     interceptNotFounds: intercept.interceptNotFounds,
     interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
     interceptPage: intercept.page,

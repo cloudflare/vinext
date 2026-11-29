@@ -236,12 +236,34 @@ export type AppPageRouteWiringRoute<
   templates?: readonly (TModule | null | undefined)[] | null;
 };
 
+/**
+ * A parallel slot of an intercepting route's layout besides the one its page
+ * renders in: the layout it belongs to, its prop, whether it shows the slot's
+ * `default`, and how many segments it has. In the flattened module list each
+ * segment takes four entries (layout, error, loading, not-found, null where it
+ * has none) and the page or default follows (see InterceptLayoutSlot in
+ * routing/app-route-graph.ts).
+ */
+export type AppPageInterceptLayoutSlot = {
+  isDefault: boolean;
+  layoutIndex: number;
+  name: string;
+  segmentCount: number;
+};
+
+const INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES = 4;
+
 export type AppPageSlotOverride<TModule extends AppPageModule = AppPageModule> = {
   branchSegments?: readonly string[] | null;
   /** Route-matcher-resolved semantic branch, aligned with the flattened branch. */
   identitySegments?: readonly AppPageSemanticSegment[] | null;
   layoutSegments?: readonly (readonly string[])[] | null;
   layoutModules?: readonly (TModule | null | undefined)[] | null;
+  /** For each of `layoutModules`, the prop the page's branch goes in. */
+  layoutPageSlots?: readonly string[] | null;
+  /** The other slots of `layoutModules`, and their modules flattened. */
+  layoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+  layoutSlotModules?: readonly unknown[] | null;
   loadingModules?: readonly (TModule | null | undefined)[] | null;
   loadingTreePositions?: readonly number[] | null;
   /**
@@ -339,6 +361,58 @@ type BuildAppPageRouteElementOptions<
  * attaches the slot's own boundaries inside that layout, so they never catch it.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
  */
+/**
+ * The props an intercepting route's layout takes for its slots besides the
+ * one its page renders in: each slot's page at the same path, or its
+ * `default`, wrapped in that slot's layouts, as Next.js renders every slot
+ * of a layout in the route tree. Ref: test/e2e/app-dir/interception-dynamic-segment
+ * ("should omit undeclared children and preserve parent state").
+ */
+export function createInterceptLayoutSlotProps(
+  override: Pick<AppPageSlotOverride, "layoutSlotModules" | "layoutSlots"> | null | undefined,
+  layoutIndex: number,
+  props: { params: unknown; searchParams?: unknown },
+): Record<string, ReactNode> {
+  const slots = override?.layoutSlots ?? [];
+  const modules = override?.layoutSlotModules ?? [];
+  const slotProps: Record<string, ReactNode> = {};
+  let offset = 0;
+  for (const slot of slots) {
+    const moduleCount = slot.segmentCount * INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES + 1;
+    const slotModules = modules.slice(offset, offset + moduleCount) as (AppPageModule | null)[];
+    offset += moduleCount;
+    if (slot.layoutIndex !== layoutIndex) continue;
+    const Component = getDefaultExport(slotModules[moduleCount - 1]);
+    if (!Component) continue;
+    let element: ReactNode = slot.isDefault ? (
+      <Component params={props.params} />
+    ) : (
+      <Component params={props.params} searchParams={props.searchParams} />
+    );
+    // Each segment, innermost first, as Next.js nests them per segment:
+    // layout > error > loading > not-found > the segment below.
+    for (let index = slot.segmentCount - 1; index >= 0; index--) {
+      const base = index * INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES;
+      const [layoutModule, errorModule, loadingModule, notFoundModule] = slotModules.slice(
+        base,
+        base + INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES,
+      );
+      const NotFound = getDefaultExport(notFoundModule);
+      if (NotFound)
+        element = <NotFoundBoundary fallback={<NotFound />}>{element}</NotFoundBoundary>;
+      const Loading = getDefaultExport(loadingModule);
+      if (Loading) element = <Suspense fallback={<Loading />}>{element}</Suspense>;
+      const ErrorComponent = getErrorBoundaryExport(errorModule as AppPageErrorModule | null);
+      if (ErrorComponent)
+        element = <ErrorBoundary fallback={ErrorComponent}>{element}</ErrorBoundary>;
+      const Layout = getDefaultExport(layoutModule);
+      if (Layout) element = <Layout params={props.params}>{element}</Layout>;
+    }
+    slotProps[slot.name] = element;
+  }
+  return slotProps;
+}
+
 function createSlotLayoutElement(
   LayoutComponent: AppPageComponent,
   props: Readonly<Record<string, unknown>>,
@@ -1932,11 +2006,11 @@ export function buildAppPageElements<
     }
     const branchLayouts = new Map<
       number,
-      { component: AppPageComponent; params: AppPageParams }[]
+      { component: AppPageComponent; overrideLayoutIndex?: number; params: AppPageParams }[]
     >();
     const addBranchLayout = (
       treePosition: number,
-      entry: { component: AppPageComponent; params: AppPageParams },
+      entry: { component: AppPageComponent; overrideLayoutIndex?: number; params: AppPageParams },
     ) => {
       const entries = branchLayouts.get(treePosition) ?? [];
       entries.push(entry);
@@ -1955,6 +2029,7 @@ export function buildAppPageElements<
         if (!component) continue;
         addBranchLayout(treePosition, {
           component,
+          overrideLayoutIndex: layoutIndex,
           params: resolveSlotLayoutParams(branchSegments, treePosition, slotParams),
         });
       }
@@ -2101,11 +2176,25 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
+        // An intercepting route's layout takes its page's branch in the slot
+        // it renders in, and its other slots beside it (see
+        // createInterceptLayoutSlotProps).
+        const overrideLayoutIndex = layoutEntry.overrideLayoutIndex;
+        const branchProp =
+          overrideLayoutIndex === undefined
+            ? "children"
+            : (slotOverride?.layoutPageSlots?.[overrideLayoutIndex] ?? "children");
         slotElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
             params: options.makeThenableParams(layoutEntry.params),
-            children: slotElement,
+            ...(overrideLayoutIndex === undefined
+              ? {}
+              : createInterceptLayoutSlotProps(slotOverride, overrideLayoutIndex, {
+                  params: options.makeThenableParams(layoutEntry.params),
+                  searchParams: options.searchParams,
+                })),
+            [branchProp]: slotElement,
           }),
           targetIndex >= 0 ? targetIndex : undefined,
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),

@@ -35,6 +35,7 @@ import {
   type AppPageSlotOverride,
   buildAppPageElements,
   createAppPageLayoutEntries,
+  createInterceptLayoutSlotProps,
   probeAppPageLayout,
   resolveAppPageChildSegments,
   resolveAppPageLoadingModuleAtOrAbove,
@@ -6874,5 +6875,102 @@ describe("app page route wiring helpers", () => {
     expect(rootTemplatePos).toBeLessThan(groupLayoutPos);
     expect(groupLayoutPos).toBeLessThan(groupTemplatePos);
     expect(groupTemplatePos).toBeLessThan(pagePos);
+  });
+});
+
+// Next.js renders an intercepting route's layout with all of its slots. Ported
+// from test/e2e/app-dir/interception-dynamic-segment ("should omit undeclared
+// children and preserve parent state").
+describe("createInterceptLayoutSlotProps", () => {
+  it("renders each other slot's page or default, in its slot layouts, for its layout only", async () => {
+    const PanelDefault = () => createElement("p", null, "panel default");
+    const SidebarLayout = ({ children }: { children?: React.ReactNode }) =>
+      createElement("aside", null, children);
+    const SidebarPage = ({ searchParams }: { searchParams?: Record<string, string> }) =>
+      createElement("p", null, `sidebar ${searchParams?.q ?? ""}`);
+    const Outer = () => createElement("p", null, "outer");
+    const props = createInterceptLayoutSlotProps(
+      {
+        layoutSlotModules: [
+          // @panel: one segment with nothing, then its default.
+          null,
+          null,
+          null,
+          null,
+          { default: PanelDefault },
+          // @sidebar: one segment with a layout, then its page.
+          { default: SidebarLayout },
+          null,
+          null,
+          null,
+          { default: SidebarPage },
+          // Another layout's slot.
+          null,
+          null,
+          null,
+          null,
+          { default: Outer },
+        ],
+        layoutSlots: [
+          { isDefault: true, layoutIndex: 1, name: "panel", segmentCount: 1 },
+          { isDefault: false, layoutIndex: 1, name: "sidebar", segmentCount: 1 },
+          { isDefault: true, layoutIndex: 0, name: "outer", segmentCount: 1 },
+        ],
+      },
+      1,
+      { params: makeThenableParams({}), searchParams: { q: "1" } },
+    );
+    expect(Object.keys(props)).toEqual(["panel", "sidebar"]);
+    // No `children`: the layout declares none, so the page's branch goes in
+    // its own slot instead.
+    const Layout = (layoutProps: Record<string, React.ReactNode>) =>
+      createElement(
+        "div",
+        null,
+        Object.keys(layoutProps).sort().join(","),
+        layoutProps.panel,
+        layoutProps.sidebar,
+      );
+    expect(await renderHtml(createElement(Layout, props))).toBe(
+      "<div>panel,sidebar<p>panel default</p><aside><p>sidebar 1</p></aside></div>",
+    );
+  });
+
+  // An intercepting route renders on soft navigations only, from the RSC
+  // payload, where a server component's notFound() reaches the client and the
+  // slot's own boundary catches it there.
+  it("wraps a slot in its segments' boundaries, innermost last", async () => {
+    const { ErrorBoundary, NotFoundBoundary } =
+      await import("../packages/vinext/src/shims/error-boundary.js");
+    const PanelDefault = () => createElement("p", null, "panel");
+    const PanelError = () => createElement("p", null, "panel error");
+    const PanelLoading = () => createElement("p", null, "panel loading");
+    const PanelNotFound = () => createElement("p", null, "panel not found");
+    const props = createInterceptLayoutSlotProps(
+      {
+        layoutSlotModules: [
+          null,
+          { default: PanelError },
+          { default: PanelLoading },
+          { default: PanelNotFound },
+          { default: PanelDefault },
+        ],
+        layoutSlots: [{ isDefault: true, layoutIndex: 0, name: "panel", segmentCount: 1 }],
+      },
+      0,
+      { params: makeThenableParams({}) },
+    );
+    type Wrapper = React.ReactElement<{
+      children: React.ReactNode;
+      fallback: React.ReactNode | React.ComponentType;
+    }>;
+    const errorBoundary = props.panel as Wrapper;
+    expect(errorBoundary.type).toBe(ErrorBoundary);
+    expect(errorBoundary.props.fallback).toBe(PanelError);
+    const suspense = errorBoundary.props.children as Wrapper;
+    expect((suspense.props.fallback as React.ReactElement).type).toBe(PanelLoading);
+    const notFoundBoundary = suspense.props.children as Wrapper;
+    expect(notFoundBoundary.type).toBe(NotFoundBoundary);
+    expect((notFoundBoundary.props.fallback as React.ReactElement).type).toBe(PanelNotFound);
   });
 });
