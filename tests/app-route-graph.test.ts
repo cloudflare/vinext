@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vite-plus/test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
@@ -686,6 +687,33 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-override-page/@team/admins/page.tsx"),
       );
       expect(team?.routeSegments).toEqual(["admins"]);
+    });
+
+    it("picks a slot's root page in the same order as its sub-pages", async () => {
+      // Next.js 16.4.6 Turbopack renders the first route group by name, and an
+      // @children page over the slot's direct page, whatever order the file
+      // system lists the folders in.
+      for (const reverse of [false, true]) {
+        const readdirSync = fs.readdirSync;
+        const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((...args: unknown[]) => {
+          const entries = (readdirSync as (...a: unknown[]) => unknown[])(...args);
+          return reverse ? [...entries].reverse() : entries;
+        }) as typeof fs.readdirSync);
+        try {
+          const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+          const team = (pattern: string) =>
+            findRoute(graph.routes, pattern).parallelSlots.find((slot) => slot.name === "team");
+
+          expect(team("/slot-root-groups")?.pagePath).toBe(
+            canonical(appDir, "slot-root-groups/@team/(a)/page.tsx"),
+          );
+          expect(team("/slot-root-children")?.pagePath).toBe(
+            canonical(appDir, "slot-root-children/@team/@children/page.tsx"),
+          );
+        } finally {
+          spy.mockRestore();
+        }
+      }
     });
 
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {

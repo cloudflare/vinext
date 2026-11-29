@@ -2580,19 +2580,30 @@ export function patternsStructurallyEquivalent(
  * are not transparent and are therefore not searched.
  */
 function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | null {
-  // Fast path: direct page.tsx at slot root.
+  // The same order as findSlotSubPages: Next.js 16.4.6 Turbopack inserts a
+  // folder's own page as `children`, an `@children` subtree replaces it, and
+  // route groups, transparent in the URL, never replace it and are read in
+  // folder-name order (app_structure.rs).
+  const subDirs = readDirEntriesCached(slotDir, matcher)
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+  if (subDirs.includes("@children")) {
+    const childrenPage = findSlotRootPage(path.join(slotDir, "@children"), matcher);
+    if (childrenPage) return childrenPage;
+  }
+
   const directPage = findFile(slotDir, "page", matcher);
   if (directPage) return directPage;
 
-  // Walk route-group subdirectories (transparent in the URL).
-  const entries = readDirEntriesCached(slotDir, matcher);
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (!entry.name.startsWith("(") || !entry.name.endsWith(")")) continue;
-    const found = findSlotRootPage(path.join(slotDir, entry.name), matcher);
+  for (const name of subDirs.filter(isRouteGroupName).sort(compareFolderNames)) {
+    const found = findSlotRootPage(path.join(slotDir, name), matcher);
     if (found) return found;
   }
   return null;
+}
+
+function isRouteGroupName(name: string): boolean {
+  return name.startsWith("(") && name.endsWith(")");
 }
 
 /**
