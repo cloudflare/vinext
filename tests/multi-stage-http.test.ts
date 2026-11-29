@@ -3,15 +3,16 @@ import fs from "node:fs";
 import { request as sendHttpRequest } from "node:http";
 import { createServer } from "node:net";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import {
   createHttpStageCacheAdapter,
   KNOWN_ROUTE_FALLBACK_MARKER,
 } from "./fixtures/multi-stage-http/http-stage-cache.runtime";
+import { packageBin } from "./package-bin.js";
 
 const ROOT = process.cwd();
 const FIXTURE_ROOT = path.join(ROOT, "tests/fixtures/multi-stage-http");
-const VP_CLI = path.join(ROOT, "node_modules/.bin/vp");
+const VP_CLI = packageBin(ROOT, "vite-plus", "vp");
 const READY_PREFIX = "VINEXT_HTTP_STAGE_READY:";
 const STAGE_TOKEN = "multi-stage-http-test-token";
 
@@ -221,7 +222,7 @@ beforeAll(async () => {
     fs.symlinkSync(path.join(ROOT, "tests/fixtures/pages-basic/node_modules"), fixtureNodeModules);
     createdNodeModules = true;
   }
-  const buildOutput = await spawnAndWait(VP_CLI, ["build"]);
+  const buildOutput = await spawnAndWait(process.execPath, [VP_CLI, "build"]);
   const manifestPath = path.join(FIXTURE_ROOT, "dist/server/.vite/manifest.json");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`HTTP stage build did not emit a server manifest\n${buildOutput}`);
@@ -399,6 +400,80 @@ describe("generic HTTP multi-stage transport", () => {
       expect(anonymousBody).toContain('data-draft-mode="false"');
       expect(renderToken(anonymousBody)).toBe(anonymousTokens.get(url));
     }
+  });
+
+  // Next.js writes middleware response headers before the handler runs and
+  // appends the handler's Set-Cookie afterwards, so the browser keeps the
+  // handler's cookie when middleware refreshes the same one.
+  it.each([
+    { action: "logout", status: 200, session: /^session=; / },
+    { action: "rotate", status: 200, session: /^session=rotated; / },
+    { action: "redirect", status: 307, session: /^session=; / },
+  ])(
+    "orders a response-stage route handler's $action cookie after middleware's refresh of it",
+    async ({ action, status, session }) => {
+      const res = await fetch(`${requestServer.origin}/api/session-refresh?action=${action}`, {
+        headers: { cookie: "session=old" },
+        redirect: "manual",
+      });
+      expect(res.status).toBe(status);
+      const sessionCookies = res.headers
+        .getSetCookie()
+        .filter((cookie) => cookie.startsWith("session="));
+      expect(sessionCookies).toHaveLength(2);
+      expect(sessionCookies[0]).toMatch(/^session=old; .*Max-Age=600/);
+      expect(sessionCookies[1]).toMatch(session);
+    },
+  );
+
+  it("orders a hybrid Pages API route's cookie after middleware's refresh of it", async () => {
+    const res = await fetch(`${requestServer.origin}/api/session-logout`, {
+      headers: { cookie: "session=old" },
+    });
+    expect(res.status).toBe(200);
+    const sessionCookies = res.headers
+      .getSetCookie()
+      .filter((cookie) => cookie.startsWith("session="));
+    expect(sessionCookies).toHaveLength(2);
+    expect(sessionCookies[0]).toMatch(/^session=old; .*Max-Age=600/);
+    expect(sessionCookies[1]).toMatch(/^session=; /);
+  });
+
+  it("keeps a response-stage route handler's authentication challenges after middleware's", async () => {
+    const res = await fetch(`${requestServer.origin}/api/auth-challenge`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("proxy-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("x-auth-source")).toBe("middleware");
+  });
+
+  it("resolves config header collisions with response-stage Route Handlers by runtime", async () => {
+    const results = [];
+    for (const pathname of ["/api/config-header-collision", "/api/config-header-collision/edge"]) {
+      const res = await fetch(`${requestServer.origin}${pathname}`);
+      await res.text();
+      results.push({
+        pathname,
+        collision: res.headers.get("x-config-collision"),
+        challenge: res.headers.get("www-authenticate"),
+      });
+    }
+    expect(results).toEqual([
+      {
+        pathname: "/api/config-header-collision",
+        collision: "config",
+        challenge: "Bearer realm=config, Basic realm=handler",
+      },
+      {
+        pathname: "/api/config-header-collision/edge",
+        collision: "config, handler",
+        challenge: "Bearer realm=config, Basic realm=handler",
+      },
+    ]);
   });
 
   it("clears stale shared-cache policy when an admitted response becomes private", () => {

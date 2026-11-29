@@ -1,7 +1,7 @@
 /**
  * Prefetch cache eviction tests.
  *
- * Verifies that storePrefetchResponse() sweeps expired entries before
+ * Verifies that prefetchRscResponse() sweeps expired entries before
  * falling back to FIFO eviction, preventing expired entries from wasting
  * cache slots on link-heavy pages.
  *
@@ -28,10 +28,14 @@ import {
   VINEXT_RSC_REDIRECT_TYPE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { appendRscCompletionMetadata } from "../packages/vinext/src/server/rsc-completion-metadata.js";
-import type { PrefetchCacheEntry } from "../packages/vinext/src/shims/navigation.js";
+import {
+  NEXT_ROUTER_STATE_TREE_HEADER,
+  VINEXT_INTERCEPTION_CONTEXT_HEADER,
+} from "../packages/vinext/src/server/app-rsc-vary.js";
+import { decodeBrowserRouteManifest } from "../packages/vinext/src/routing/browser-route-manifest.js";
+import type { PrefetchCacheEntry } from "../packages/vinext/src/shims/app-router-navigation.js";
 
-type Navigation = typeof import("../packages/vinext/src/shims/navigation.js");
-let storePrefetchResponse: Navigation["storePrefetchResponse"];
+type Navigation = typeof import("../packages/vinext/src/shims/app-router-navigation.js");
 let consumePrefetchResponse: Navigation["consumePrefetchResponse"];
 let getPrefetchCache: Navigation["getPrefetchCache"];
 let getPrefetchedUrls: Navigation["getPrefetchedUrls"];
@@ -44,6 +48,7 @@ let restoreRscResponse: Navigation["restoreRscResponse"];
 let resolveCachedRscResponseTtlMs: Navigation["resolveCachedRscResponseTtlMs"];
 let prefetchRscResponse: Navigation["prefetchRscResponse"];
 let invalidatePrefetchCache: Navigation["invalidatePrefetchCache"];
+let invalidateDynamicPrefetchCache: Navigation["invalidateDynamicPrefetchCache"];
 let disableNavigationResponsePrefetchCacheReuse: Navigation["disableNavigationResponsePrefetchCacheReuse"];
 let hasPrefetchCacheEntryForNavigation: Navigation["hasPrefetchCacheEntryForNavigation"];
 let hasSearchAgnosticPrefetchShellForRoute: Navigation["hasSearchAgnosticPrefetchShellForRoute"];
@@ -71,8 +76,7 @@ beforeEach(async () => {
     dispatchEvent: () => {},
   };
   vi.resetModules();
-  const nav = await import("../packages/vinext/src/shims/navigation.js");
-  storePrefetchResponse = nav.storePrefetchResponse;
+  const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
   consumePrefetchResponse = nav.consumePrefetchResponse;
   getPrefetchCache = nav.getPrefetchCache;
   getPrefetchedUrls = nav.getPrefetchedUrls;
@@ -85,6 +89,7 @@ beforeEach(async () => {
   resolveCachedRscResponseTtlMs = nav.resolveCachedRscResponseTtlMs;
   prefetchRscResponse = nav.prefetchRscResponse;
   invalidatePrefetchCache = nav.invalidatePrefetchCache;
+  invalidateDynamicPrefetchCache = nav.invalidateDynamicPrefetchCache;
   disableNavigationResponsePrefetchCacheReuse = nav.disableNavigationResponsePrefetchCacheReuse;
   hasPrefetchCacheEntryForNavigation = nav.hasPrefetchCacheEntryForNavigation;
   hasSearchAgnosticPrefetchShellForRoute = nav.hasSearchAgnosticPrefetchShellForRoute;
@@ -209,7 +214,7 @@ describe("prefetch cache eviction", () => {
   it("full router.prefetch uses the contextual trailing-slash path", async () => {
     vi.stubEnv("__VINEXT_TRAILING_SLASH", "true");
     vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/navigation.js");
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
     const fetch = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
         new Response("flight", { headers: { "content-type": "text/x-component" } }),
@@ -238,7 +243,7 @@ describe("prefetch cache eviction", () => {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
     vi.stubEnv("__VINEXT_TRAILING_SLASH", "false");
     vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/navigation.js");
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
     const fetch = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
         new Response("flight", { headers: { "content-type": "text/x-component" } }),
@@ -268,7 +273,7 @@ describe("prefetch cache eviction", () => {
       },
     ];
     vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/navigation.js");
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
     const fetch = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
         new Response("flight", { headers: { "content-type": "text/x-component" } }),
@@ -287,6 +292,683 @@ describe("prefetch cache eviction", () => {
     expect(headers.get("next-router-prefetch")).toBe("1");
     expect(headers.get("next-router-segment-prefetch")).toBe("1");
     expect(headers.get("x-vinext-rsc-render-mode")).toBe("prefetch-loading-shell");
+  });
+
+  it("automatic router.prefetch never renders the page of a dynamically rendered route", async () => {
+    // Next.js's automatic prefetch of a route it renders dynamically sends only
+    // the route tree when there is no loading boundary, search params or not.
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    navigation.appRouterInstance.prefetch("/dashboard?tab=usage");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(navigation.getPrefetchCache().size).toBe(2);
+    for (const [, init] of fetch.mock.calls) {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("next-router-prefetch")).toBe("1");
+      expect(headers.get("x-vinext-rsc-render-mode")).toBe("prefetch-loading-shell");
+    }
+    for (const entry of navigation.getPrefetchCache().values()) {
+      expect(entry.cacheForNavigation).toBe(false);
+    }
+  });
+
+  it("router.prefetch keeps a full prefetch whose page rendered dynamically for the static window", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", {
+          headers: {
+            "content-type": "text/x-component",
+            [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "0",
+          },
+        }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const cacheKey = AppElementsWire.encodeCacheKey(toRscUrlString(fetch.mock.calls[0]![0]), null);
+    await waitForPrefetchSetup(
+      () => navigation.getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded",
+    );
+    expect(navigation.getPrefetchCache().get(cacheKey)).toMatchObject({
+      cacheForNavigation: false,
+      outcome: "cache-seeded",
+    });
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await settlePrefetchSetup();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("router.prefetch kind full that joins a pending automatic prefetch keeps it reusable", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    let respond!: () => void;
+    const fetch = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          respond = () =>
+            resolve(
+              new Response("flight", {
+                headers: {
+                  "content-type": "text/x-component",
+                  [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "0",
+                },
+              }),
+            );
+        }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    navigation.appRouterInstance.prefetch("/dashboard", { kind: "full" });
+    await settlePrefetchSetup();
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    respond();
+    const cacheKey = AppElementsWire.encodeCacheKey(toRscUrlString(fetch.mock.calls[0]![0]), null);
+    await waitForPrefetchSetup(
+      () => navigation.getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded",
+    );
+    expect(navigation.getPrefetchCache().get(cacheKey)?.cacheForNavigation).toBe(true);
+  });
+
+  it("router.prefetch kind full reads a recent navigation's visited response instead of fetching", async () => {
+    // Ported from Next.js: test/e2e/app-dir/segment-cache/force-stale/force-stale.test.ts
+    // ("during a "full" prefetch, read from bfcache before issuing new prefetch request")
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const now = 1_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("fresh", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const visitedResponse = {
+      buffer: new TextEncoder().encode("visited").buffer,
+      contentType: "text/x-component",
+      dynamicStaleTimeSeconds: 0,
+      paramsHeader: null,
+      renderedPathAndSearch: null,
+      url: "/dynamic.rsc",
+    };
+    let navigatedAt = now - navigation.PREFETCH_CACHE_TTL;
+    const readVisitedResponseForFullPrefetch = vi.fn(() => ({
+      navigatedAt,
+      response: visitedResponse,
+    }));
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn(), readVisitedResponseForFullPrefetch },
+    };
+
+    // Past the static stale time of the navigation: fetch as usual.
+    navigation.appRouterInstance.prefetch("/dynamic", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    navigation.invalidatePrefetchCache();
+
+    // Within it, the visited response fulfills the prefetch, even though its
+    // dynamic stale time of zero rules out a navigation reuse.
+    navigatedAt = now - navigation.PREFETCH_CACHE_TTL + 1;
+    navigation.appRouterInstance.prefetch("/dynamic", { kind: "full" });
+    await settlePrefetchSetup();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledTimes(2);
+    const consumed = navigation.consumePrefetchResponse(
+      toRscUrlString(fetch.mock.calls[0]![0]),
+      null,
+      null,
+    );
+    expect(consumed).not.toBeNull();
+    expect(consumed?.expiresAt).toBe(navigatedAt + navigation.PREFETCH_CACHE_TTL);
+    await expect(navigation.restoreRscResponse(consumed!).text()).resolves.toBe("visited");
+  });
+
+  it("router.prefetch skips a URL a navigation would serve from its visited response", async () => {
+    // Ported from Next.js:
+    // test/e2e/app-dir/segment-cache/optimistic-route-cache-keying-regression/optimistic-route-cache-keying-regression.test.ts
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("fresh", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const now = 1_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    let navigationFreshUntil: number | null = now + 1_000;
+    const readVisitedResponseForFullPrefetch = vi.fn(() => ({
+      navigatedAt: now,
+      navigationFreshUntil,
+      response: {
+        buffer: new TextEncoder().encode("visited").buffer,
+        contentType: "text/x-component",
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: "/dynamic.rsc",
+      },
+    }));
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn(), readVisitedResponseForFullPrefetch },
+    };
+
+    const onInvalidate = vi.fn();
+    navigation.appRouterInstance.prefetch("/dynamic", { onInvalidate });
+    await vi.waitFor(() => expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledTimes(1));
+    expect(fetch).not.toHaveBeenCalled();
+
+    // Its subscriber hears when a navigation stops reusing the response.
+    expect(onInvalidate).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(onInvalidate).toHaveBeenCalledTimes(1), { timeout: 3_000 });
+
+    // Or when the visited responses are cleared, such as by a Server Action's
+    // dynamic revalidation, and only then.
+    navigationFreshUntil = now + 500;
+    const onClearedInvalidate = vi.fn();
+    navigation.appRouterInstance.prefetch("/dynamic", { onInvalidate: onClearedInvalidate });
+    await vi.waitFor(() => expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledTimes(2));
+    navigation.invalidateVisitedResponsePrefetches();
+    expect(onClearedInvalidate).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(onClearedInvalidate).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
+
+    // Once a navigation wouldn't reuse it, the prefetch fetches.
+    navigationFreshUntil = null;
+    navigation.appRouterInstance.prefetch("/dynamic");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("router.prefetch kind full fetches when the byte budget evicts the visited response it seeded", async () => {
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const now = 1_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("fresh", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const readVisitedResponseForFullPrefetch = vi.fn(() => ({
+      navigatedAt: now,
+      response: {
+        buffer: new ArrayBuffer(navigation.MAX_PREFETCH_CACHE_SIZE + 1024 * 1024),
+        contentType: "text/x-component",
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: "/dynamic.rsc",
+      },
+    }));
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn(), readVisitedResponseForFullPrefetch },
+    };
+
+    navigation.appRouterInstance.prefetch("/dynamic", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("router.prefetch waits for the route manifest and resolves interception from the call-time URL", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/feed";
+    location.href = "http://localhost/feed";
+    let loaded = false;
+    let releaseManifest!: () => void;
+    const manifestLoad = new Promise<void>((resolve) => {
+      releaseManifest = resolve;
+    }).then(() => {
+      runtime.bootstrap.routeManifest = decodeBrowserRouteManifest({
+        graphVersion: "graph:test",
+        routes: [],
+        layouts: [],
+        slotBindings: [],
+        interceptions: [
+          {
+            id: "interception:slot:modal:/feed->/photos/:id",
+            ownerLayoutId: "layout:/feed",
+            slotId: "slot:modal:/feed",
+            sourcePatternParts: ["feed"],
+            targetPatternParts: ["photos", ":id"],
+            targetRouteId: "route:/photos/:id",
+          },
+        ],
+        interceptionsBySlotId: [],
+        rootBoundaries: [],
+      });
+      loaded = true;
+      return true;
+    });
+    const runtime = {
+      bootstrap: { routeManifest: null as unknown, rsc: undefined },
+      functions: { navigate: vi.fn(), loadRouteManifest: () => (loaded ? null : manifestLoad) },
+    };
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = runtime;
+
+    appRouterInstance.prefetch("/photos/42", { kind: "full" });
+    location.pathname = "/elsewhere";
+    location.href = "http://localhost/elsewhere";
+    await settlePrefetchSetup();
+    expect(fetch).not.toHaveBeenCalled();
+
+    releaseManifest();
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const headers = new Headers(fetch.mock.calls[0]![1]?.headers);
+    expect(headers.get(VINEXT_INTERCEPTION_CONTEXT_HEADER)).toBe("/feed");
+  });
+
+  // Before the manifest loads, an entry's kept source rides on every
+  // prefetch. Once it shows nothing intercepts the target, the prefetch goes
+  // without it, so shared caches can answer it.
+  it("router.prefetch drops a kept source once the route manifest shows nothing intercepts the target", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/photos/1";
+    location.href = "http://localhost/photos/1";
+    let loaded = false;
+    let releaseManifest!: () => void;
+    const manifestLoad = new Promise<void>((resolve) => {
+      releaseManifest = resolve;
+    }).then(() => {
+      runtime.bootstrap.routeManifest = decodeBrowserRouteManifest({
+        graphVersion: "graph:test",
+        routes: [],
+        layouts: [],
+        slotBindings: [],
+        interceptions: [
+          {
+            id: "interception:slot:modal:/feed->/photos/:id",
+            ownerLayoutId: "layout:/feed",
+            slotId: "slot:modal:/feed",
+            sourcePatternParts: ["feed"],
+            targetPatternParts: ["photos", ":id"],
+            targetRouteId: "route:/photos/:id",
+          },
+        ],
+        interceptionsBySlotId: [],
+        rootBoundaries: [],
+      });
+      loaded = true;
+      return true;
+    });
+    const runtime = {
+      bootstrap: { routeManifest: null as unknown, rsc: undefined },
+      functions: {
+        getPrefetchRouterState: () => ({
+          pathAndSearch: "/photos/1",
+          routeId: "route:/photos/1",
+          routeMiss: false,
+          sourceInterceptionContext: "/feed",
+        }),
+        loadRouteManifest: () => (loaded ? null : manifestLoad),
+        navigate: vi.fn(),
+      },
+    };
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = runtime;
+
+    appRouterInstance.prefetch("/about", { kind: "full" });
+    await settlePrefetchSetup();
+    expect(fetch).not.toHaveBeenCalled();
+
+    releaseManifest();
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(
+      new Headers(fetch.mock.calls[0]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBeNull();
+  });
+
+  it("router.prefetch sends no interception context from an unmatched URL's not-found page", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/feed/missing";
+    location.href = "http://localhost/feed/missing";
+    let routeMiss = true;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: {
+        routeManifest: decodeBrowserRouteManifest({
+          graphVersion: "graph:test",
+          routes: [],
+          layouts: [],
+          slotBindings: [],
+          interceptions: [
+            {
+              id: "interception:slot:modal:/feed->/photos/:id",
+              ownerLayoutId: "layout:/feed",
+              slotId: "slot:modal:/feed",
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", ":id"],
+              targetRouteId: "route:/photos/:id",
+            },
+          ],
+          interceptionsBySlotId: [],
+          rootBoundaries: [],
+        }),
+        rsc: undefined,
+      },
+      functions: {
+        getPrefetchRouterState: () => ({
+          pathAndSearch: "/feed/missing",
+          routeId: "route:/feed/missing",
+          routeMiss,
+        }),
+        navigate: vi.fn(),
+      },
+    };
+
+    appRouterInstance.prefetch("/photos/42", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const headers = new Headers(fetch.mock.calls[0]![1]?.headers);
+    expect(headers.get(VINEXT_INTERCEPTION_CONTEXT_HEADER)).toBeNull();
+    expect(JSON.parse(decodeURIComponent(headers.get(NEXT_ROUTER_STATE_TREE_HEADER)!))).toEqual({
+      pathAndSearch: "/feed/missing",
+      routeId: "route:/feed/missing",
+    });
+
+    routeMiss = false;
+    appRouterInstance.prefetch("/photos/43", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    expect(
+      new Headers(fetch.mock.calls[1]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBe("/feed/missing");
+  });
+
+  // A navigation to that target loads its document, so its prefetch keeps no
+  // context when the root layout has a slot besides `children`.
+  it("router.prefetch sends no interception context from a not-found page when the root layout has a slot", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/feed/missing";
+    location.href = "http://localhost/feed/missing";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: {
+        routeManifest: decodeBrowserRouteManifest({
+          graphVersion: "graph:test",
+          routes: [],
+          layouts: [],
+          slotBindings: [
+            {
+              id: "route:/photos/:id::slot:modal:/",
+              ownerLayoutId: "layout:/",
+              routeId: "route:/photos/:id",
+              routeSegments: null,
+              slotId: "slot:modal:/",
+              state: "default",
+            },
+          ],
+          interceptions: [
+            {
+              id: "interception:slot:modal:/:slug->/photos/:id",
+              ownerLayoutId: "layout:/:slug",
+              slotId: "slot:modal:/:slug",
+              sourcePatternParts: [":slug"],
+              targetPatternParts: ["photos", ":id"],
+              targetRouteId: "route:/photos/:id",
+            },
+          ],
+          interceptionsBySlotId: [],
+          rootBoundaries: [],
+        }),
+        rsc: undefined,
+      },
+      functions: {
+        getPrefetchRouterState: () => ({
+          pathAndSearch: "/feed/missing",
+          routeId: "route:/feed/missing",
+          routeMiss: true,
+        }),
+        navigate: vi.fn(),
+      },
+    };
+
+    appRouterInstance.prefetch("/photos/42", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(
+      new Headers(fetch.mock.calls[0]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBeNull();
+  });
+
+  // An intercept opened from an unmatched URL's not-found page keeps
+  // /_not-found as its entry's source, which its navigations send, so its
+  // prefetches to a target an intercept can match send it too, as Next.js
+  // prefetches with the `Next-Url` it navigates with.
+  it("router.prefetch sends the source an intercepted entry keeps to targets it can intercept", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/photos/1";
+    location.href = "http://localhost/photos/1";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: {
+        routeManifest: decodeBrowserRouteManifest({
+          graphVersion: "graph:test",
+          routes: [],
+          layouts: [],
+          slotBindings: [],
+          interceptions: [
+            {
+              id: "interception:slot:modal:/->/photos/:id",
+              ownerLayoutId: "layout:/",
+              slotId: "slot:modal:/",
+              sourcePatternParts: [],
+              targetPatternParts: ["photos", ":id"],
+              targetRouteId: "route:/photos/:id",
+            },
+            {
+              id: "interception:slot:modal:/->/files/:slug+",
+              ownerLayoutId: "layout:/",
+              slotId: "slot:modal:/",
+              sourcePatternParts: [],
+              targetPatternParts: ["files", ":slug+"],
+              targetRouteId: "route:/files/:slug+",
+            },
+          ],
+          interceptionsBySlotId: [],
+          rootBoundaries: [],
+        }),
+        rsc: undefined,
+      },
+      functions: {
+        getPrefetchRouterState: () => ({
+          pathAndSearch: "/photos/1",
+          routeId: "route:/photos/1",
+          routeMiss: false,
+          sourceInterceptionContext: "/_not-found",
+        }),
+        navigate: vi.fn(),
+      },
+    };
+
+    appRouterInstance.prefetch("/photos/2", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const headers = new Headers(fetch.mock.calls[0]![1]?.headers);
+    expect(headers.get(VINEXT_INTERCEPTION_CONTEXT_HEADER)).toBe("/_not-found");
+    expect(JSON.parse(decodeURIComponent(headers.get(NEXT_ROUTER_STATE_TREE_HEADER)!))).toEqual({
+      pathAndSearch: "/photos/1",
+      routeId: "route:/photos/1",
+    });
+
+    // Nothing intercepts `/about`, so its prefetch stays a plain one that
+    // shared caches answer, as Next.js's server drops `Next-Url` there.
+    appRouterInstance.prefetch("/about", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    expect(
+      new Headers(fetch.mock.calls[1]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBeNull();
+
+    // A middleware rewrite can add the target's missing dynamic segment, so
+    // `/photos` keeps the source.
+    appRouterInstance.prefetch("/photos", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 3);
+    expect(
+      new Headers(fetch.mock.calls[2]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBe("/_not-found");
+
+    // A rewrite can add a required catch-all's segments as well.
+    appRouterInstance.prefetch("/files", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 4);
+    expect(
+      new Headers(fetch.mock.calls[3]![1]?.headers).get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    ).toBe("/_not-found");
+  });
+
+  // A sibling intercept's tree stops at the interception marker, so Next.js
+  // prefetches from the owner's path (`/` at the root), not the target URL. It
+  // decides which targets intercept; those prefetch with the source the entry
+  // keeps.
+  it("router.prefetch intercepts from an intercepting route's own tree path", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const location = (globalThis as any).window.location;
+    location.pathname = "/photos/1";
+    location.href = "http://localhost/photos/1";
+    let sourceInterceptionContext: string | null = "/feed";
+    let sourcePathname: string | null = "/";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: {
+        routeManifest: decodeBrowserRouteManifest({
+          graphVersion: "graph:test",
+          routes: [],
+          layouts: [],
+          slotBindings: [],
+          interceptions: [
+            {
+              id: "interception:slot:modal:/:slug->/about",
+              ownerLayoutId: "layout:/:slug",
+              slotId: "slot:modal:/:slug",
+              sourcePatternParts: [":slug"],
+              targetPatternParts: ["about"],
+              targetRouteId: "route:/about",
+            },
+            {
+              id: "interception:slot:modal:/->/photos/:id",
+              ownerLayoutId: "layout:/",
+              slotId: "slot:modal:/",
+              sourcePatternParts: [],
+              targetPatternParts: ["photos", ":id"],
+              targetRouteId: "route:/photos/:id",
+            },
+          ],
+          interceptionsBySlotId: [],
+          rootBoundaries: [],
+        }),
+        rsc: undefined,
+      },
+      functions: {
+        getPrefetchRouterState: () => ({
+          pathAndSearch: "/photos/1",
+          routeId: "route:/photos/1",
+          routeMiss: false,
+          sourceInterceptionContext,
+          sourcePathname,
+        }),
+        navigate: vi.fn(),
+      },
+    };
+    const prefetchedContext = async (href: string) => {
+      getPrefetchCache().clear();
+      const calls = fetch.mock.calls.length;
+      appRouterInstance.prefetch(href, { kind: "full" });
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === calls + 1);
+      return new Headers(fetch.mock.calls[calls]![1]?.headers).get(
+        VINEXT_INTERCEPTION_CONTEXT_HEADER,
+      );
+    };
+
+    // The tree path `/` intercepts no `/about`, which the URL's `[slug]` would.
+    expect(await prefetchedContext("/about")).toBeNull();
+    expect(await prefetchedContext("/photos/2")).toBe("/feed");
+
+    // A slot intercept sends its source to every target.
+    sourcePathname = null;
+    expect(await prefetchedContext("/about")).toBe("/feed");
+
+    sourceInterceptionContext = null;
+    expect(await prefetchedContext("/about")).toBe("/photos/1");
+  });
+
+  it("router.prefetch skips the request when the route manifest fails to load", async () => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const loadRouteManifest = vi.fn(() => Promise.resolve(false));
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn(), loadRouteManifest },
+    };
+
+    appRouterInstance.prefetch("/photos/42", { kind: "full" });
+    await settlePrefetchSetup();
+
+    expect(loadRouteManifest).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("router.prefetch calls onInvalidate once when the prefetched response is invalidated", async () => {
@@ -452,6 +1134,86 @@ describe("prefetch cache eviction", () => {
     expect(pingVisibleLinks).not.toHaveBeenCalled();
   });
 
+  it("keeps route-tree, static and full prefetches across a dynamic-only invalidation", () => {
+    const cache = getPrefetchCache();
+    const prefetched = getPrefetchedUrls();
+    const snapshot = {
+      buffer: new TextEncoder().encode("flight").buffer,
+      contentType: "text/x-component",
+      paramsHeader: null,
+      renderedPathAndSearch: null,
+      url: "/static.rsc",
+    };
+    const dynamicSnapshot = { ...snapshot, dynamicStaleTimeSeconds: 30 };
+    const entries: Record<string, PrefetchCacheEntry> = {
+      "/visited.rsc": { cacheForNavigation: true, outcome: "cache-seeded", snapshot, timestamp: 0 },
+      "/static.rsc": {
+        cacheForNavigation: true,
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot,
+        timestamp: 0,
+      },
+      "/dynamic.rsc": {
+        cacheForNavigation: true,
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot: dynamicSnapshot,
+        timestamp: 0,
+      },
+      "/pending.rsc": {
+        cacheForNavigation: true,
+        outcome: "pending",
+        prefetchKind: "navigation",
+        timestamp: 0,
+      },
+      "/learning.rsc": {
+        cacheForNavigation: false,
+        dynamicStaleTime: "learning-only",
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot: dynamicSnapshot,
+        timestamp: 0,
+      },
+      "/learning-static.rsc": {
+        cacheForNavigation: false,
+        dynamicStaleTime: "learning-only",
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot,
+        timestamp: 0,
+      },
+      "/route-tree.rsc": {
+        cacheForNavigation: false,
+        outcome: "cache-seeded",
+        prefetchKind: "route-tree",
+        snapshot: dynamicSnapshot,
+        timestamp: 0,
+      },
+      "/full.rsc": {
+        cacheForNavigation: true,
+        dynamicStaleTime: "full-prefetch",
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot: dynamicSnapshot,
+        timestamp: 0,
+      },
+    };
+    const invalidated: string[] = [];
+    for (const [key, entry] of Object.entries(entries)) {
+      entry.onInvalidateCallbacks = new Set([() => invalidated.push(key)]);
+      cache.set(key, entry);
+      prefetched.add(key);
+    }
+
+    invalidateDynamicPrefetchCache();
+
+    const kept = ["/static.rsc", "/learning-static.rsc", "/route-tree.rsc", "/full.rsc"];
+    expect([...cache.keys()]).toEqual(kept);
+    expect(prefetched).toEqual(new Set(kept));
+    expect(invalidated).toEqual(["/visited.rsc", "/dynamic.rsc", "/pending.rsc", "/learning.rsc"]);
+  });
+
   it("reuses a prefetched response only when mounted-slot context matches", () => {
     const cache = getPrefetchCache();
     const prefetched = getPrefetchedUrls();
@@ -613,8 +1375,8 @@ describe("prefetch cache eviction", () => {
   });
 
   it("allows separate interception-context entries for the same RSC URL", () => {
-    storePrefetchResponse("/photos/42.rsc", new Response("feed"), "/feed");
-    storePrefetchResponse("/photos/42.rsc", new Response("gallery"), "/gallery");
+    prefetchRscResponse("/photos/42.rsc", Promise.resolve(new Response("feed")), "/feed");
+    prefetchRscResponse("/photos/42.rsc", Promise.resolve(new Response("gallery")), "/gallery");
 
     const feedKey = AppElementsWire.encodeCacheKey("/photos/42.rsc", "/feed");
     const galleryKey = AppElementsWire.encodeCacheKey("/photos/42.rsc", "/gallery");
@@ -2328,7 +3090,10 @@ describe("prefetch cache eviction", () => {
       url: largeRscUrl,
     });
 
-    storePrefetchResponse(largeRscUrl, new Response("x"));
+    prefetchRscResponse(
+      largeRscUrl,
+      Promise.resolve(new Response("x", { headers: { "content-type": "text/x-component" } })),
+    );
     await waitForPrefetchSetup(
       () =>
         getPrefetchCache().get(largeRscUrl)?.outcome === "cache-seeded" &&
@@ -2351,7 +3116,7 @@ describe("prefetch cache eviction", () => {
   // Regression for issue #1490: experimental.staleTimes.static should be
   // honored as the prefetch cache freshness window. The plugin injects
   // `process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME` (in seconds) at
-  // build time; navigation.ts reads it when computing PREFETCH_CACHE_TTL.
+  // build time; app-router-navigation.ts reads it when computing PREFETCH_CACHE_TTL.
   describe("staleTimes (#1490)", () => {
     const ORIGINAL_TTL_ENV = process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME;
     const ORIGINAL_DYNAMIC_TTL_ENV = process.env.__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME;
@@ -2372,14 +3137,14 @@ describe("prefetch cache eviction", () => {
     it("uses 30s when __NEXT_CLIENT_ROUTER_STATIC_STALETIME is unset", async () => {
       delete process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME;
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
       expect(nav.PREFETCH_CACHE_TTL).toBe(30_000);
     });
 
     it("converts seconds from __NEXT_CLIENT_ROUTER_STATIC_STALETIME into ms", async () => {
       process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "180";
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
       expect(nav.PREFETCH_CACHE_TTL).toBe(180_000);
     });
 
@@ -2387,7 +3152,7 @@ describe("prefetch cache eviction", () => {
       process.env.__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME = "30";
       process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "180";
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
 
       expect(nav.DYNAMIC_NAVIGATION_CACHE_TTL).toBe(30_000);
       expect(nav.PREFETCH_CACHE_TTL).toBe(180_000);
@@ -2396,7 +3161,7 @@ describe("prefetch cache eviction", () => {
     it("treats a freshly prefetched entry as reusable up to the configured TTL", async () => {
       process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "180";
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
 
       const cache = nav.getPrefetchCache();
       const prefetched = nav.getPrefetchedUrls();
@@ -2422,7 +3187,7 @@ describe("prefetch cache eviction", () => {
     it("treats a stale entry as expired once the configured TTL elapses", async () => {
       process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "180";
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
 
       const cache = nav.getPrefetchCache();
       const prefetched = nav.getPrefetchedUrls();
@@ -2454,7 +3219,7 @@ describe("prefetch cache eviction", () => {
       process.env.__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME = "0";
       process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "300";
       vi.resetModules();
-      const nav = await import("../packages/vinext/src/shims/navigation.js");
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
 
       const rscUrl = "/dashboard.rsc";
       const now = 1_000_000;
@@ -2481,6 +3246,84 @@ describe("prefetch cache eviction", () => {
       expect(entry?.expiresAt).toBe(now);
       expect(nav.hasPrefetchCacheEntryForNavigation(rscUrl, null, null)).toBe(false);
       expect(nav.consumePrefetchResponse(rscUrl, null, null)).toBeNull();
+    });
+
+    it("keeps a learning-only full prefetch whose page rendered dynamically for the static window", async () => {
+      // Next.js prefetches only the route tree of a page it renders
+      // dynamically and keeps it for STATIC_STALETIME_MS; the page is fetched
+      // on navigation whatever staleTimes.dynamic is.
+      process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME = "300";
+      vi.resetModules();
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const now = 1_000_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const prefetch = (rscUrl: string, headers: Record<string, string>) => {
+        nav.prefetchRscResponse(
+          rscUrl,
+          Promise.resolve(
+            new Response("flight", { headers: { "content-type": "text/x-component", ...headers } }),
+          ),
+          null,
+          null,
+          undefined,
+          {
+            cacheForNavigation: true,
+            dynamicStaleTime: "learning-only",
+            fallbackTtlMs: nav.PREFETCH_CACHE_TTL,
+          },
+        );
+        return nav.getPrefetchCache().get(rscUrl);
+      };
+
+      for (const seconds of ["0", "30"]) {
+        const rscUrl = `/dynamic-${seconds}.rsc`;
+        const entry = prefetch(rscUrl, { [VINEXT_DYNAMIC_STALE_TIME_HEADER]: seconds });
+        await entry?.pending;
+        expect(entry?.cacheForNavigation).toBe(false);
+        expect(entry?.expiresAt).toBe(now + 300_000);
+        expect(nav.hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, null)).toBe(true);
+        expect(nav.consumePrefetchResponse(rscUrl, null, null)).toBeNull();
+      }
+
+      // A static render stays reusable by a navigation.
+      const staticEntry = prefetch("/static.rsc", {});
+      await staticEntry?.pending;
+      expect(staticEntry?.cacheForNavigation).toBe(true);
+      expect(staticEntry?.expiresAt).toBe(now + 300_000);
+      expect(nav.consumePrefetchResponse("/static.rsc", null, null)).not.toBeNull();
+    });
+
+    it("discards a learning-only prefetch only from the same mounted-slot context", async () => {
+      vi.resetModules();
+      const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const rscUrl = "/dashboard.rsc?_rsc=slot-a";
+      nav.prefetchRscResponse(
+        rscUrl,
+        Promise.resolve(
+          new Response("flight", {
+            headers: {
+              "content-type": "text/x-component",
+              [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "0",
+            },
+          }),
+        ),
+        null,
+        "slot-a",
+        undefined,
+        { cacheForNavigation: true, dynamicStaleTime: "learning-only" },
+      );
+      const entry = nav.getPrefetchCache().get(rscUrl);
+      await entry?.pending;
+      expect(entry?.cacheForNavigation).toBe(false);
+
+      expect(
+        nav.discardLearningOnlyPrefetchCacheEntry("/dashboard.rsc?_rsc=slot-b", null, "slot-b"),
+      ).toBe(false);
+      expect(nav.getPrefetchCache().get(rscUrl)).toBe(entry);
+      expect(
+        nav.discardLearningOnlyPrefetchCacheEntry("/dashboard.rsc?_rsc=other", null, "slot-a"),
+      ).toBe(true);
+      expect(nav.getPrefetchCache().has(rscUrl)).toBe(false);
     });
   });
 

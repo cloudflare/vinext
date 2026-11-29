@@ -20,7 +20,12 @@ import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { APP_FIXTURE_DIR, createIsolatedFixture } from "./helpers.js";
+import {
+  APP_FIXTURE_DIR,
+  createIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+} from "./helpers.js";
 
 const CLOUDFLARE_NODE_MODULES = path.resolve(
   import.meta.dirname,
@@ -47,7 +52,7 @@ async function waitForCondition(
 
 describe("closeAfterResponseWithBody on the Cloudflare Workers runtime", () => {
   let root = "";
-  let worker: { url: Promise<URL>; dispose(): Promise<void> } | undefined;
+  let worker: WorkerdWorker | undefined;
   let baseUrl = "";
 
   beforeAll(async () => {
@@ -57,17 +62,20 @@ describe("closeAfterResponseWithBody on the Cloudflare Workers runtime", () => {
       // createIsolatedFixture swaps in a plain workspace node_modules symlink
       // (here, cf-app-basic's, for @cloudflare/vite-plugin + wrangler), which
       // drops app-basic's own `file:./__test_packages__/*` local packages.
-      // Exclude the four routes that depend on those — unrelated to this
+      // Exclude the routes that depend on those — unrelated to this
       // regression — so the rest of the fixture still builds.
       (src) =>
         !src.includes(`${path.sep}app${path.sep}context-dedup-test`) &&
+        !src.includes(`${path.sep}app${path.sep}optimize-imports-client-barrel`) &&
         !src.includes(`${path.sep}app${path.sep}nextjs-compat${path.sep}node-modules-css`) &&
         !src.includes(
           `${path.sep}app${path.sep}nextjs-compat${path.sep}dynamic${path.sep}out-of-root-package`,
         ) &&
         !src.includes(
           `${path.sep}app${path.sep}nextjs-compat${path.sep}dynamic${path.sep}node-modules-call-site`,
-        ),
+        ) &&
+        !src.includes(`${path.sep}app${path.sep}tsconfig-exact-path`) &&
+        !src.includes(`${path.sep}pages${path.sep}tsconfig-exact-path-pages`),
       CLOUDFLARE_NODE_MODULES,
     );
     // app-basic has no wrangler config of its own (it's normally only used
@@ -145,35 +153,12 @@ export const config = { matcher: ["/robots.txt"] };
     });
     await builder.buildApp();
 
-    const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
-    const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
-      unstable_startWorker(options: {
-        config: string;
-        dev: {
-          remote: false;
-          persist: false;
-          logLevel: "none";
-          watch: false;
-          server: { port: 0 };
-        };
-      }): Promise<{ url: Promise<URL>; dispose(): Promise<void> }>;
-    };
-    worker = await wrangler.unstable_startWorker({
-      config: path.join(root, "dist/server/wrangler.json"),
-      dev: {
-        remote: false,
-        persist: false,
-        logLevel: "none",
-        watch: false,
-        server: { port: 0 },
-      },
-    });
-    await worker.url;
-    baseUrl = (await worker.url).origin;
+    worker = await startWorkerdWorker(root, path.join(root, "dist/server/wrangler.json"));
+    baseUrl = worker.baseUrl;
   }, 180_000);
 
   afterAll(async () => {
-    await worker?.dispose();
+    await worker?.teardown();
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
 

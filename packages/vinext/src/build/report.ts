@@ -26,7 +26,6 @@ import type { ESTree } from "vite";
 import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { findDir } from "../utils/project.js";
-import type { LayoutBuildClassification } from "./layout-classification-types.js";
 import type { PrerenderResult } from "./prerender.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -388,6 +387,20 @@ function isStaticMatcherConditions(value: unknown): value is Array<Record<string
 }
 
 /**
+ * Extracts the value of `export const <name> = true` or `= false`.
+ * Handles TypeScript annotations/assertions.
+ * Returns null if the export is absent or not a boolean literal.
+ */
+export function extractExportConstBoolean(code: string, name: string): boolean | null {
+  const initializer = findExportedConstInitializer(code, name);
+  if (initializer === null) return null;
+  const expression = unwrapStaticExpression(initializer);
+  return expression.type === "Literal" && typeof expression.value === "boolean"
+    ? expression.value
+    : null;
+}
+
+/**
  * Extracts the numeric value of `export const <name> = <number|false>`.
  * Supports integers, decimals, negative values, `Infinity`, and `false`.
  * `false` is returned as `Infinity` because `export const revalidate = false`
@@ -627,55 +640,6 @@ function propertyName(key: PropertyKey): string | null {
   if (key.type === "Identifier") return key.name;
   if (key.type === "Literal" && typeof key.value === "string") return key.value;
   return null;
-}
-
-// ─── Layout segment config classification ────────────────────────────────────
-
-/**
- * Classifies a layout file by its segment config exports (`dynamic`, `revalidate`).
- *
- * Returns a tagged `LayoutBuildClassification` carrying both the decision and
- * the specific segment-config field that produced it. `{ kind: "absent" }`
- * means no segment config is present and the caller should defer to the next
- * layer (module graph analysis).
- *
- * Unlike page classification, positive `revalidate` values are not meaningful
- * for layout skip decisions — ISR is a page-level concept. Only the extremes
- * (`revalidate = 0` → dynamic, `revalidate = Infinity` → static) are decisive.
- */
-export function classifyLayoutSegmentConfig(code: string): LayoutBuildClassification {
-  const program = parseRouteModule(code);
-  const dynamicValue = program ? extractExportConstStringFromProgram(program, "dynamic") : null;
-  if (dynamicValue === "force-dynamic") {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "dynamic", value: "force-dynamic" },
-    };
-  }
-  if (dynamicValue === "force-static" || dynamicValue === "error") {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "dynamic", value: dynamicValue },
-    };
-  }
-
-  const revalidateValue = program
-    ? extractExportConstNumberFromProgram(program, "revalidate")
-    : null;
-  if (revalidateValue === Infinity) {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "revalidate", value: Infinity },
-    };
-  }
-  if (revalidateValue === 0) {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "revalidate", value: 0 },
-    };
-  }
-
-  return { kind: "absent" };
 }
 
 // ─── Route classification ─────────────────────────────────────────────────────

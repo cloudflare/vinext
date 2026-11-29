@@ -2,7 +2,13 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 
 import { deriveCachePolicy, edgeCacheControl, representationAge } from "./cache-policy";
 import { IsolateNegativeCache } from "./isolate-negative-cache";
-import type { CacheMetadataStub, PurgeReservation } from "./metadata-do";
+import { MAX_R2_CAS_ATTEMPTS, isRetryableR2Error, waitBeforeR2Retry } from "./r2-concurrency";
+import type {
+  CacheMetadataStub,
+  PurgeReservation,
+  RefreshedRevision,
+  TombstoneDrainResult,
+} from "./metadata-do";
 
 type RevalidatorDescriptor = {
   id: string;
@@ -20,6 +26,21 @@ export type SerializableValue =
 export type ResponseStorePutOptions = {
   /** @internal Collapse overlapping framework writes for the same cache key. */
   coalesce?: boolean;
+  /**
+   * @internal The revision a stale read or a miss returned
+   * (`X-Workers-Response-Store-Revision`) that this write refreshes or fills. While another
+   * write of that revision is published and fresh, and the key hasn't been invalidated or
+   * purged since, the write is dropped instead of replacing (and purging) it, and returns
+   * `{ backingStoreUpdated: false, edgePurgeAccepted: false }`. A value that isn't a
+   * non-negative integer is ignored.
+   */
+  replacesRevision?: number;
+  /**
+   * @internal With `replacesRevision`: tags the caller checks itself when reading (soft
+   * tags), and the `getTagExpiration()` of those tags that the stale read saw. Once they
+   * have expired since, the write isn't dropped. A malformed value leaves an ordinary write.
+   */
+  replacesTagExpiration?: { tags: string[]; expiration: number };
   revalidator?: RevalidatorDescriptor;
   purgeExisting?: boolean;
   /**
@@ -91,6 +112,8 @@ type EntryMetadata = {
 
 export type CandidateMetadata = EntryMetadata & {
   fenceTags: string[];
+  /** When the response's generation started (`GENERATED_AT_HEADER`). */
+  generatedAt?: number;
 };
 
 export type StoredEntry = EntryMetadata & {
@@ -98,6 +121,8 @@ export type StoredEntry = EntryMetadata & {
   cacheKey: string;
   activeRevision: number;
   latestRevision: number;
+  /** Set on entries read from R2, whose metadata records only whether a revalidator exists. */
+  hasRevalidator?: boolean;
 };
 
 export type RefreshCandidate = Pick<
@@ -140,12 +165,23 @@ type StoreResult = {
   published: boolean;
   entry: StoredEntry | null;
   response?: Response;
+  /** The revision a published refresh replaced. */
+  replacedRevision?: number;
+  /** When the published response's generation started, if the write said. */
+  generatedAt?: number;
+  /** When it was published, on this isolate's clock. */
+  publishedAt?: number;
+  /** The metadata DO published it stale, or expired. */
+  publishedStale?: true;
+  /** When its own cache policy, derived on this isolate's clock, made it stale. */
+  policyFreshUntil?: number;
 };
 
 type PublicationResult = {
   edgePurgeRequired: boolean;
   entry: StoredEntry | null;
   published: boolean;
+  publishedStale?: true;
 };
 
 type EdgeCacheOperation = "purge" | "invalidate";
@@ -166,6 +202,7 @@ export type WorkersResponseStoreEnv = {
 export type WorkersResponseStoreProps = {
   versionId?: string;
   locationHint?: ResponseStoreLocationHint;
+  purgeBatchWindow?: number;
   revalidator?: RevalidationService;
   shards?: number;
 };
@@ -205,6 +242,7 @@ export type ResponseStoreServiceInvocation = {
   versionId: string;
   revalidator: RevalidationService;
   locationHint?: ResponseStoreLocationHint;
+  purgeBatchWindow?: number;
   shards?: number;
 };
 
@@ -226,6 +264,16 @@ export function getWorkersResponseStore(
   return binding({ props });
 }
 
+// An entrypoint method that returns another RPC call's result object as is ends as canceled
+// (client disconnected) in Workers analytics, although its caller receives the result. The
+// entrypoints that forward a mutation answer a copy.
+export function copyMutationResult({
+  backingStoreUpdated,
+  edgePurgeAccepted,
+}: ResponseStoreMutationResult): ResponseStoreMutationResult {
+  return { backingStoreUpdated, edgePurgeAccepted };
+}
+
 export class ResponseStoreService extends WorkerEntrypoint<
   WorkersResponseStoreEnv,
   ResponseStoreServiceProps
@@ -245,34 +293,34 @@ export class ResponseStoreService extends WorkerEntrypoint<
     return this.getStore(invocation).getTagExpiration(tags);
   }
 
-  put(
+  async put(
     request: Request,
     response: Response,
     options: ResponseStorePutOptions,
     invocation: ResponseStoreServiceInvocation,
   ): Promise<ResponseStoreMutationResult> {
-    return this.getStore(invocation).put(request, response, options);
+    return copyMutationResult(await this.getStore(invocation).put(request, response, options));
   }
 
-  refresh(
+  async refresh(
     options: ResponseStoreRefreshOptions,
     invocation: ResponseStoreServiceInvocation,
   ): Promise<ResponseStoreMutationResult> {
-    return this.getStore(invocation).refresh(options);
+    return copyMutationResult(await this.getStore(invocation).refresh(options));
   }
 
-  invalidate(
+  async invalidate(
     options: ResponseStoreInvalidateOptions,
     invocation: ResponseStoreServiceInvocation,
   ): Promise<ResponseStoreMutationResult> {
-    return this.getStore(invocation).invalidate(options);
+    return copyMutationResult(await this.getStore(invocation).invalidate(options));
   }
 
-  purge(
+  async purge(
     options: ResponseStorePurgeOptions,
     invocation: ResponseStoreServiceInvocation,
   ): Promise<ResponseStoreMutationResult> {
-    return this.getStore(invocation).purge(options);
+    return copyMutationResult(await this.getStore(invocation).purge(options));
   }
 }
 
@@ -287,17 +335,130 @@ const MISS_HEADERS = {
   "X-Workers-Response-Store": "MISS",
 };
 
+// A miss carries the revision it read, 0 for none, so a write filling it can pass it as
+// `replacesRevision`.
+function missResponse(revision?: number): Response {
+  return new Response("Workers Response Store miss", {
+    status: 404,
+    headers:
+      revision === undefined
+        ? MISS_HEADERS
+        : { ...MISS_HEADERS, "X-Workers-Response-Store-Revision": String(revision) },
+  });
+}
+
+const ENTITY_TAG = String.raw`(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"`;
+const CURRENT_ENTITY_TAG = new RegExp(`^${ENTITY_TAG}$`);
+// A list may hold empty members (RFC 9110 5.6.1.2).
+const ENTITY_TAG_LIST = new RegExp(
+  `^[ \\t,]*${ENTITY_TAG}(?:[ \\t]*,[ \\t,]*${ENTITY_TAG})*[ \\t,]*$`,
+);
+const OPAQUE_TAG = /"([^"]*)"/g;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// IMF-fixdate and the obsolete RFC 850 and asctime formats (RFC 9110 5.6.7).
+const HTTP_DATES = [
+  /^(?<weekday>Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/,
+  /^(?<weekday>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/,
+  /^(?<weekday>Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?<month>[A-Z][a-z]{2}) (?<day>[ \d]\d) (?<time>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/,
+];
+
+function parseHttpDate(value: string | null): number {
+  const groups = HTTP_DATES.map((format) => format.exec(value ?? "")?.groups).find(Boolean);
+  if (!groups) return Number.NaN;
+  const month = MONTHS.indexOf(groups.month);
+  const day = Number(groups.day);
+  const [hours, minutes, seconds] = groups.time.split(":").map(Number);
+  let year = Number(groups.year);
+  // RFC 850's two-digit year is the latest one whose date is not more than 50 years ahead.
+  if (groups.year.length === 2) {
+    const now = new Date();
+    year += now.getUTCFullYear() - (now.getUTCFullYear() % 100);
+    const limit = new Date(now);
+    limit.setUTCFullYear(now.getUTCFullYear() + 50);
+    if (Date.UTC(year, month, day, hours, minutes, seconds) > limit.getTime()) year -= 100;
+  }
+  // A leap second (60) is valid: check the calendar without it, then place it inside the
+  // preceding second, so it stays before the next minute.
+  const date = new Date(Date.UTC(year, month, day, hours, minutes, Math.min(seconds, 59)));
+  // Impossible dates and times, and the wrong weekday, are invalid rather than rolled over.
+  // HTTP-date years are 1900 or later (RFC 5322 3.3); Date.UTC maps 0-99 to 1900-1999.
+  return month >= 0 &&
+    year >= 1900 &&
+    seconds <= 60 &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hours &&
+    date.getUTCMinutes() === minutes &&
+    date.toUTCString().startsWith(groups.weekday.slice(0, 3))
+    ? date.getTime() + (seconds === 60 ? 999 : 0)
+    : Number.NaN;
+}
+
+// Whether a revalidation's validators match the response the store would send, so Cloudflare
+// needs a 304 to keep its copy: a 200 repeating the cached ETag doesn't reliably replace it.
+// https://developers.cloudflare.com/cache/concepts/revalidation/#origin-requirements-for-revalidation
+// If-None-Match uses the weak comparison and, when present, decides alone (RFC 9110 13.1.2-3).
+// Preconditions only apply to a 2xx response (RFC 9110 13.2.1), and a malformed validator
+// leaves the response unchanged.
+function isNotModified(request: Request, response: Response): boolean {
+  if (response.status < 200 || response.status > 299) return false;
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (ifNoneMatch !== null) {
+    // Optional whitespace is only SP and HTAB (RFC 9110 5.6.3).
+    if (/^[ \t]*\*[ \t]*$/.test(ifNoneMatch)) return true;
+    const etag = response.headers.get("ETag") ?? "";
+    if (!CURRENT_ENTITY_TAG.test(etag) || !ENTITY_TAG_LIST.test(ifNoneMatch)) return false;
+    const [, current] = [...etag.matchAll(OPAQUE_TAG)][0];
+    return [...ifNoneMatch.matchAll(OPAQUE_TAG)].some(([, tag]) => tag === current);
+  }
+  const ifModifiedSince = parseHttpDate(request.headers.get("If-Modified-Since"));
+  const lastModified = parseHttpDate(response.headers.get("Last-Modified"));
+  return Number.isFinite(ifModifiedSince) && Number.isFinite(lastModified)
+    ? lastModified <= ifModifiedSince
+    : false;
+}
+
+function notModifiedResponse(response: Response): Response {
+  void response.body?.cancel().catch(() => {});
+  const headers = new Headers(response.headers);
+  // Content-Digest covers the message content, which a 304 has none of (RFC 9530 2).
+  for (const name of [
+    "Content-Digest",
+    "Content-Encoding",
+    "Content-Length",
+    "Content-Range",
+    "Content-Type",
+    "Transfer-Encoding",
+  ]) {
+    headers.delete(name);
+  }
+  return new Response(null, { status: 304, statusText: "Not Modified", headers });
+}
+
 const BACKGROUND_REVALIDATION_LEASE_MS = 30_000;
 const CACHE_PURGE_BATCH_SIZE = 100;
 const PURGE_TOMBSTONE_BATCH_SIZE = 400;
 const REFRESH_CONCURRENCY = 6;
 const ISOLATE_MISS_CACHE_CAPACITY = 1_024;
 const ISOLATE_MISS_CACHE_TTL_MS = 1_000;
-const MAX_R2_CAS_ATTEMPTS = 3;
 const MAX_CACHE_TAG_HEADER_BYTES = 16 * 1024;
 const R2_CUSTOM_METADATA_SAFE_BYTES = 7 * 1024;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const AGE_BASIS_HEADER = "X-Workers-Response-Store-Age-Basis";
+/**
+ * @internal When a response's generation started (ms since epoch), on a put or a
+ * revalidator's response. Like Next.js "use cache", the entry is published stale if its
+ * tags were invalidated after that, and expired if they were purged, or an `expire` deadline
+ * passed, after it. Its freshness and stale-while-revalidate windows also count from then.
+ * A value that isn't a positive finite number is ignored, a fractional one is rounded down,
+ * and one in the future, e.g. from a skewed clock, counts as when the Store received it. It
+ * isn't stored.
+ */
+const GENERATED_AT_HEADER = "X-Workers-Response-Store-Generated-At";
+
+function generatedAtFromResponse(response: Response): number | undefined {
+  const value = Math.floor(Number(response.headers.get(GENERATED_AT_HEADER) ?? undefined));
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, Date.now()) : undefined;
+}
 const STORAGE_LAYOUT_VERSION = "r2-v2";
 const pendingPuts = new Map<string, Promise<StoreResult>>();
 const pendingR2Reads = new Map<string, Promise<boolean>>();
@@ -305,6 +466,18 @@ const entryReads = new IsolateNegativeCache<string>(
   ISOLATE_MISS_CACHE_CAPACITY,
   ISOLATE_MISS_CACHE_TTL_MS,
 );
+
+export function validateResponseStorePurgeBatchWindow(
+  purgeBatchWindow: number | undefined,
+): number | undefined {
+  if (
+    purgeBatchWindow !== undefined &&
+    (!Number.isSafeInteger(purgeBatchWindow) || purgeBatchWindow <= 0)
+  ) {
+    throw new TypeError("Workers Response Store purgeBatchWindow must be a positive integer");
+  }
+  return purgeBatchWindow;
+}
 
 export function validateResponseStoreShards(shards: number | undefined): number | undefined {
   if (shards !== undefined && (!Number.isSafeInteger(shards) || shards <= 1)) {
@@ -427,6 +600,10 @@ async function readBodyPrefix(
   };
 }
 
+function hasRevalidator(entry: StoredEntry): boolean {
+  return entry.hasRevalidator ?? entry.revalidator !== null;
+}
+
 function purgeTagForEntry(entry: Pick<StoredEntry, "keyHash">): string {
   return `runtime-cache-${entry.keyHash}`;
 }
@@ -472,6 +649,55 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
   WorkersResponseStoreProps
 > {
   private readonly shardCount = validateResponseStoreShards(this.ctx.props?.shards) ?? 1;
+  private readonly purgeBatchWindowMs = (() => {
+    const seconds = validateResponseStorePurgeBatchWindow(this.ctx.props?.purgeBatchWindow);
+    return seconds === undefined ? undefined : seconds * 1000;
+  })();
+
+  /** With `purgeBatchWindow`, when the metadata DO sends edge work queued now. */
+  private edgeFlushAt(): number | undefined {
+    return this.purgeBatchWindowMs === undefined ? undefined : Date.now() + this.purgeBatchWindowMs;
+  }
+
+  /**
+   * Purge the edge copy a put replaced. With `purgeBatchWindow`, queue the purge for the
+   * metadata DO to send with the rest of the window's edge work instead; a failed queue sends it
+   * now.
+   */
+  private async purgeReplacedEdgeCopy(
+    metadata: CacheMetadataStub,
+    entry: StoredEntry,
+  ): Promise<boolean> {
+    const edgeFlushAt = this.edgeFlushAt();
+    if (edgeFlushAt === undefined) return this.updateEdgeCacheByTags([purgeTagForEntry(entry)]);
+    let scheduled: boolean;
+    try {
+      scheduled = await metadata.queueEdgePurge(entry.keyHash, entry.activeRevision, edgeFlushAt);
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          message: "Workers Response Store edge purge could not be queued",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return this.updateEdgeCacheByTags([purgeTagForEntry(entry)]);
+    }
+    if (scheduled) return true;
+    // The purge is queued, but no alarm will send it.
+    if (!(await this.updateEdgeCacheByTags([purgeTagForEntry(entry)]))) return false;
+    await metadata
+      .markTombstonesEdgePurged([
+        {
+          keyHash: entry.keyHash,
+          cacheKey: entry.cacheKey,
+          objectKey: "",
+          revision: entry.activeRevision,
+        },
+      ])
+      // Left unmarked, the next flush sends it again.
+      .catch(() => {});
+    return true;
+  }
 
   private getVersionId(): string {
     const versionId = this.ctx.props?.versionId ?? this.env.CF_VERSION_METADATA?.id;
@@ -610,20 +836,33 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
   }
 
   /**
-   * Update drained entries' edge responses. Stale entries with a revalidator
-   * are invalidated, so Workers Cache keeps serving them while it refetches.
-   * Tombstones are purged, as are stale entries the Store cannot regenerate,
-   * so their next read reaches R2 and sees `BLOB-STALE`.
+   * Update drained entries' edge responses, and return the entries whose request was accepted, so
+   * a retry sends only the rest. Stale entries with a revalidator are invalidated, so Workers Cache
+   * keeps serving them while it refetches. Tombstones are purged, as are stale entries the Store
+   * cannot regenerate, so their next read reaches R2 and sees `BLOB-STALE`.
    */
-  async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<boolean> {
-    const invalidated = entries.filter((entry) => entry.edgeInvalidate);
-    const purged = entries.filter((entry) => !entry.edgeInvalidate);
+  async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
     const accepted = await Promise.all([
-      !purged.length || this.updateEdgeCacheByTags(purged.map(purgeTagForEntry)),
-      !invalidated.length ||
-        this.updateEdgeCacheByTags(invalidated.map(purgeTagForEntry), "invalidate"),
+      this.updateEntryEdges(entries.filter((entry) => !entry.edgeInvalidate)),
+      this.updateEntryEdges(
+        entries.filter((entry) => entry.edgeInvalidate),
+        "invalidate",
+      ),
     ]);
-    return accepted.every(Boolean);
+    return accepted.flat();
+  }
+
+  private async updateEntryEdges(
+    entries: PurgedEntry[],
+    operation: EdgeCacheOperation = "purge",
+  ): Promise<PurgedEntry[]> {
+    const accepted: PurgedEntry[] = [];
+    for (const batch of batches(entries, CACHE_PURGE_BATCH_SIZE)) {
+      if (await this.updateEdgeCache({ tags: batch.map(purgeTagForEntry) }, operation)) {
+        accepted.push(...batch);
+      }
+    }
+    return accepted;
   }
 
   private async purgePendingEdgeEntries(
@@ -636,10 +875,9 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         tombstoneSequence,
       );
       if (!entries.length) return true;
-      if (!(await this.purgeR2TombstoneEdges(entries))) {
-        return false;
-      }
-      await metadata.markTombstonesEdgePurged(entries);
+      const accepted = await this.purgeR2TombstoneEdges(entries);
+      if (accepted.length) await metadata.markTombstonesEdgePurged(accepted);
+      if (accepted.length < entries.length) return false;
     }
   }
 
@@ -697,6 +935,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       freshUntil,
       swrUntil,
       revalidator: null,
+      hasRevalidator: metadata.noRevalidator !== "1",
       expiryBehavior: metadata.expiryBehavior === "miss" ? "miss" : "regenerate",
       cacheTags: [],
       activeRevision: latestRevision,
@@ -706,6 +945,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
 
   private async readR2Metadata(cacheKey: CacheKey): Promise<{
     entry: StoredEntry | null;
+    missRevision?: number;
     object?: R2ObjectBody;
   }> {
     const object = await this.env.CACHE_BODIES.get(this.r2ObjectKey(cacheKey.keyHash));
@@ -713,11 +953,22 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     if (!entry && object) {
       await object.body.cancel();
     }
-    return { entry, ...(entry && object ? { object } : {}) };
+    // Only a read of R2 knows the revision it missed: none, or a tombstone's.
+    const missRevision = !object
+      ? 0
+      : !entry && object.customMetadata?.tombstoned === "1"
+        ? metadataInteger(object.customMetadata.latestRevision)
+        : undefined;
+    return {
+      entry,
+      ...(!entry && missRevision !== undefined ? { missRevision } : {}),
+      ...(entry && object ? { object } : {}),
+    };
   }
 
   private async readR2MetadataCached(cacheKey: CacheKey): Promise<{
     entry: StoredEntry | null;
+    missRevision?: number;
     object?: R2ObjectBody;
   }> {
     const readKey = this.entryReadKey(cacheKey.keyHash);
@@ -740,10 +991,19 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       () => true,
     );
     pendingR2Reads.set(readKey, pending);
+    // Later reads of this key await the pending read. workerd drops a canceled
+    // call's I/O, so keep this call alive until the read is cleared from the map.
+    let cleared!: () => void;
+    this.ctx.waitUntil(
+      new Promise<void>((resolve) => {
+        cleared = resolve;
+      }),
+    );
     try {
       return await read;
     } finally {
       if (pendingR2Reads.get(readKey) === pending) pendingR2Reads.delete(readKey);
+      cleared();
     }
   }
 
@@ -755,29 +1015,45 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     expectedEtag?: string | null,
   ): Promise<boolean> {
     let etag: string | null | undefined = expectedEtag;
+    let failure: Error | undefined;
 
-    // A conditional PUT can lose to another revision between HEAD and PUT.
-    // Retry against the winner's ETag, but never spin indefinitely under load.
+    // A conditional PUT can lose to another revision between HEAD and PUT, and R2 rate-limits
+    // concurrent writes of one key. Back off and retry against the winner's ETag, but never spin
+    // indefinitely under load.
     for (let attempt = 0; attempt < MAX_R2_CAS_ATTEMPTS; attempt++) {
-      if (etag === undefined) {
-        const current = await this.env.CACHE_BODIES.head(objectKey);
-        const currentRevision = metadataInteger(current?.customMetadata?.latestRevision);
-        if (currentRevision !== undefined && currentRevision >= revision) return false;
-        etag = current?.etag ?? null;
-      }
+      if (attempt > 0) await waitBeforeR2Retry(attempt);
+      try {
+        if (etag === undefined) {
+          const current = await this.env.CACHE_BODIES.head(objectKey);
+          const currentRevision = metadataInteger(current?.customMetadata?.latestRevision);
+          // A PUT whose response was lost can still have landed: its own revision means published.
+          if (currentRevision !== undefined && currentRevision >= revision) {
+            return currentRevision === revision;
+          }
+          etag = current?.etag ?? null;
+        }
 
-      const stored = await this.env.CACHE_BODIES.put(objectKey, body, {
-        onlyIf: etag === null ? { etagDoesNotMatch: "*" } : { etagMatches: etag },
-        customMetadata,
-      });
-      if (stored) return true;
+        const stored = await this.env.CACHE_BODIES.put(objectKey, body, {
+          onlyIf: etag === null ? { etagDoesNotMatch: "*" } : { etagMatches: etag },
+          customMetadata,
+        });
+        if (stored) return true;
+        failure = undefined;
+      } catch (error) {
+        if (!isRetryableR2Error(error)) throw error;
+        failure = error;
+      }
       etag = undefined;
     }
 
     const current = await this.env.CACHE_BODIES.head(objectKey);
     const currentRevision = metadataInteger(current?.customMetadata?.latestRevision);
-    if (currentRevision !== undefined && currentRevision >= revision) return false;
-    throw new Error(`R2 revision ${revision} could not be published after concurrent writes`);
+    if (currentRevision !== undefined && currentRevision >= revision) {
+      return currentRevision === revision;
+    }
+    throw (
+      failure ?? new Error(`R2 revision ${revision} could not be published after concurrent writes`)
+    );
   }
 
   private async writeR2Response(
@@ -802,6 +1078,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         swrUntil: String(entry.swrUntil),
         latestRevision: String(entry.activeRevision),
         ...(entry.expiryBehavior === "miss" ? { expiryBehavior: "miss" } : {}),
+        ...(hasRevalidator(entry) ? {} : { noRevalidator: "1" }),
       };
       if (customMetadataSize(customMetadata) > R2_CUSTOM_METADATA_SAFE_BYTES) {
         const responseMetadata = new TextEncoder().encode(
@@ -817,6 +1094,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
           swrUntil: String(entry.swrUntil),
           latestRevision: String(entry.activeRevision),
           ...(entry.expiryBehavior === "miss" ? { expiryBehavior: "miss" } : {}),
+          ...(hasRevalidator(entry) ? {} : { noRevalidator: "1" }),
         };
       }
       return await this.writeR2Revision(
@@ -886,7 +1164,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     headers.set("Age", String(representationAge(createdAt, initialAge, now)));
     headers.set(
       "Cloudflare-CDN-Cache-Control",
-      edgeCacheControl(entry.freshUntil, entry.swrUntil, now),
+      edgeCacheControl(entry.freshUntil, entry.swrUntil, now, hasRevalidator(entry)),
     );
     headers.set("Cache-Tag", cacheTagHeader(entry));
     headers.set("X-Workers-Response-Store", now < entry.freshUntil ? "BLOB-FRESH" : "BLOB-STALE");
@@ -968,24 +1246,29 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     reservation?: WriteReservation,
     cacheTags = cacheTagsFromResponse(response),
     expectedR2Etag?: string | null,
+    replaces?: RefreshedRevision,
+    // A put's own, read when it was admitted.
+    generatedAt = generatedAtFromResponse(response),
   ): Promise<StoreResult> {
     const cacheKey = reservation ?? (await this.deriveCacheKey(request));
     const write = reservation ?? (await this.reserveWrite(metadata, cacheKey, cacheTags));
     const { keyHash, objectKey: reservationObjectKey, revision } = write;
 
     let publication: PublicationResult;
+    let publishedAt: number;
     let body: ArrayBuffer;
     let policy: ReturnType<typeof deriveCachePolicy>;
     try {
       const now = Date.now();
-      policy = deriveCachePolicy(response.headers, now);
+      policy = deriveCachePolicy(response.headers, now, generatedAt);
       const responseHeaders = [...response.headers].filter(([name]) => {
         const lower = name.toLowerCase();
         return (
           lower !== "age" &&
           lower !== "cache-tag" &&
           lower !== "cf-cache-status" &&
-          lower !== "content-length"
+          lower !== "content-length" &&
+          lower !== GENERATED_AT_HEADER.toLowerCase()
         );
       });
       const candidate: CandidateMetadata = {
@@ -998,6 +1281,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         revalidator: revalidator ?? null,
         expiryBehavior,
         cacheTags,
+        ...(generatedAt !== undefined ? { generatedAt } : {}),
       };
 
       // RPC-transferred Response streams do not retain the fixed-length marker
@@ -1010,7 +1294,9 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         candidate,
         write.claimId,
         reservationObjectKey,
+        replaces,
       );
+      publishedAt = Date.now();
     } catch (error) {
       await this.releaseFailedWrite(metadata, write);
       throw error;
@@ -1036,9 +1322,14 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
           expectedR2Etag !== undefined ? expectedR2Etag : write.r2ObjectAbsent ? null : undefined,
         );
       } catch (error) {
+        const edgeFlushAt = this.edgeFlushAt();
         const reconciliation = await metadata
-          .invalidatePublishedRevision(publication.entry.keyHash, publication.entry.activeRevision)
-          .catch((reconciliationError) => ({
+          .invalidatePublishedRevision(
+            publication.entry.keyHash,
+            publication.entry.activeRevision,
+            edgeFlushAt,
+          )
+          .catch((reconciliationError): TombstoneDrainResult => ({
             failures: [
               reconciliationError instanceof Error
                 ? reconciliationError.message
@@ -1048,7 +1339,8 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
             purged: [],
           }));
         const reconciliationFailures = reconciliation.failures.map((failure) => new Error(failure));
-        if (reconciliation.purged.length) {
+        // With `purgeBatchWindow`, the metadata DO purges the edge with the window's batch.
+        if (reconciliation.purged.length && !reconciliation.edgeFlushScheduled) {
           try {
             if (await this.updateEdgeCacheByTags(reconciliation.purged.map(purgeTagForEntry))) {
               await metadata.markTombstonesEdgePurged(reconciliation.purged);
@@ -1079,6 +1371,11 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       edgePurgeRequired: publication.edgePurgeRequired,
       published: true,
       entry,
+      ...(replaces ? { replacedRevision: replaces.revision } : {}),
+      ...(generatedAt !== undefined ? { generatedAt } : {}),
+      publishedAt,
+      ...(publication.publishedStale ? { publishedStale: true } : {}),
+      policyFreshUntil: policy.freshUntil,
       ...(stored && entry
         ? {
             response: this.createStoredResponse(
@@ -1204,7 +1501,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     const entry = r2Read.entry;
     const expectedR2Etag = r2Read.object?.etag;
     if (!entry) {
-      return new Response("Workers Response Store miss", { status: 404, headers: MISS_HEADERS });
+      return missResponse(r2Read.missRevision);
     }
 
     const now = Date.now();
@@ -1212,13 +1509,15 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     // (both background SWR and blocking expiry). Return its fresh replacement
     // instead of starting another SWR cycle. A fresh R2 revision can still fill
     // the edge immediately; unconditional reads retain the stale fast path.
+    // An entry without a revalidator is served stale until its writer replaces it.
     const revalidateStale =
+      hasRevalidator(entry) &&
       now >= entry.freshUntil &&
       (request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since"));
     if (now < entry.swrUntil && !revalidateStale) {
       const stored = await this.readStoredResponse(entry, now, r2Read?.object);
       if (stored) {
-        if (now < entry.freshUntil) {
+        if (now < entry.freshUntil || !hasRevalidator(entry)) {
           return stored;
         }
 
@@ -1235,19 +1534,22 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     await r2Read?.object?.body.cancel().catch(() => {});
     // The writer asked for a miss instead of a regeneration once the entry expires.
     if (now >= entry.swrUntil && entry.expiryBehavior === "miss") {
-      return new Response("Workers Response Store miss", { status: 404, headers: MISS_HEADERS });
+      return missResponse(entry.activeRevision);
     }
     const metadata = this.getMetadata(keyHash);
     let regenerated: StoreResult;
+    let lostClaim = false;
     if (revalidateStale && now < entry.swrUntil) {
       const result = await this.revalidateEntry(metadata, entry, expectedR2Etag);
-      if (!result?.published) {
-        // Another cache location or an unconditional stale read owns the claim.
-        // A claim that expired mid-render also cannot return its old R2 body.
-        // Fail this callback so Workers Cache retains stale and can retry.
-        throw new Error("Cache entry revalidation is already in progress or was superseded");
-      }
-      regenerated = result;
+      // Another cache location or an unconditional stale read owns the claim, or a claim
+      // that expired mid-render lost to its replacement. Answer with the committed entry,
+      // read again below: the replacement once it is published, else the stale entry,
+      // which Workers Cache keeps serving and revalidates on its next request, as it does
+      // after an error, without the Worker throwing for every revalidation that loses.
+      lostClaim = !result?.published;
+      regenerated = result?.published
+        ? result
+        : { edgePurgeRequired: false, published: false, entry };
     } else {
       const regeneration = await metadata.reserveRegeneration(
         keyHash,
@@ -1256,7 +1558,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         now,
       );
       if (!regeneration) {
-        return new Response("Workers Response Store miss", { status: 404, headers: MISS_HEADERS });
+        return missResponse();
       }
       regenerated = await this.regenerateEntry(
         metadata,
@@ -1279,13 +1581,26 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     let response = regenerated.response;
     if (!response) {
       const winner = await this.readR2Metadata(cacheKey);
-      if (winner.entry) {
+      const readAt = Date.now();
+      // A lost claim never serves an entry past its stale window, e.g. after a long render or
+      // an `invalidate({ expire: 0 })`: Workers Cache keeps its copy, as for any failure.
+      if (winner.entry && (!lostClaim || readAt < winner.entry.swrUntil)) {
         response =
-          (await this.readStoredResponse(winner.entry, Date.now(), winner.object)) ?? undefined;
+          (await this.readStoredResponse(winner.entry, readAt, winner.object)) ?? undefined;
+      } else {
+        await winner.object?.body.cancel().catch(() => {});
       }
     }
     if (!response) {
+      if (lostClaim) {
+        throw new Error("Cache entry revalidation is already in progress or was superseded");
+      }
       throw new Error("The committed cache body is unavailable");
+    }
+    // A lost claim answers with the revision Workers Cache already holds until the replacement
+    // is published.
+    if (lostClaim && isNotModified(request, response)) {
+      return notModifiedResponse(response);
     }
 
     return response;
@@ -1300,11 +1615,34 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     response: Response,
     options: ResponseStorePutOptions = {},
   ): Promise<ResponseStoreMutationResult> {
+    // Read on admission, so any later wait counts towards the response's age.
+    const generatedAt = generatedAtFromResponse(response);
     const cacheKey = await this.deriveCacheKey(request);
     const { keyHash } = cacheKey;
     const metadata = this.getMetadata(keyHash);
     const cacheTags = cacheTagsFromResponse(response);
     const pendingPutKey = `${this.getVersionId()}:${this.shardCount}:${keyHash}:${Boolean(options.purgeExisting)}`;
+    const tagExpiration = options.replacesTagExpiration;
+    const validTagExpiration =
+      tagExpiration === undefined ||
+      (Array.isArray(tagExpiration?.tags) &&
+        tagExpiration.tags.every((tag) => typeof tag === "string") &&
+        Number.isFinite(tagExpiration.expiration));
+    const replacesRevision =
+      Number.isSafeInteger(options.replacesRevision) &&
+      options.replacesRevision! >= 0 &&
+      validTagExpiration
+        ? options.replacesRevision
+        : undefined;
+    const replaces: RefreshedRevision | undefined =
+      replacesRevision === undefined
+        ? undefined
+        : {
+            revision: replacesRevision,
+            ...(tagExpiration
+              ? { tags: tagExpiration.tags, tagExpiration: tagExpiration.expiration }
+              : {}),
+          };
     let reservation: WriteReservation | undefined;
     if (options.coalesce) {
       for (;;) {
@@ -1339,6 +1677,31 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
           continue;
         }
         if (result?.published && result.entry) {
+          // A leader no newer than the revision this refresh read, e.g. one published before
+          // an invalidate(), can't stand in for it. Behind another refresh of that revision,
+          // only the metadata DO knows whether the key was invalidated since: it drops a
+          // duplicate before any R2 call. Any other leader stands in, as for any coalesced write.
+          if (
+            replaces !== undefined &&
+            (result.entry.activeRevision <= replaces.revision ||
+              result.replacedRevision === replaces.revision)
+          ) {
+            break;
+          }
+          // A leader that is stale can't stand in for a write generated after it. The metadata
+          // DO's publication says whether it landed stale, by its own clock. One that went stale
+          // since, e.g. while its edge purge ran, did so by its cache policy, derived in this
+          // isolate (pending puts are per isolate), so on this clock. A write without
+          // `generatedAt` is dated at publication; two such writes coalesce as before.
+          if (
+            (result.publishedStale ||
+              (result.policyFreshUntil ?? Number.POSITIVE_INFINITY) <= Date.now()) &&
+            (generatedAt !== undefined || result.generatedAt !== undefined) &&
+            (generatedAt ?? Number.POSITIVE_INFINITY) >
+              (result.generatedAt ?? result.publishedAt ?? Number.POSITIVE_INFINITY)
+          ) {
+            break;
+          }
           const objectKey = reservation.objectKey;
           await metadata
             .finishPendingObjects([objectKey])
@@ -1348,7 +1711,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
             backingStoreUpdated: true,
             edgePurgeAccepted:
               options.purgeExisting && result.edgePurgeRequired
-                ? await this.updateEdgeCacheByTags([purgeTagForEntry(result.entry)])
+                ? await this.purgeReplacedEdgeCopy(metadata, result.entry)
                 : true,
           };
         }
@@ -1368,9 +1731,23 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         options.expiryBehavior === "miss" ? "miss" : "regenerate",
         reservation,
         cacheTags,
+        undefined,
+        replaces,
+        generatedAt,
       );
     })();
-    if (options.coalesce) pendingPuts.set(pendingPutKey, write);
+    let cleared = () => {};
+    if (options.coalesce) {
+      pendingPuts.set(pendingPutKey, write);
+      // Later coalesced puts of this key await the write, and treat a published
+      // one as their own. workerd drops a canceled call's I/O, so keep this call
+      // alive until the write is cleared from the map.
+      this.ctx.waitUntil(
+        new Promise<void>((resolve) => {
+          cleared = resolve;
+        }),
+      );
+    }
     try {
       const result = await write;
       if (!result.published || !result.entry) {
@@ -1380,13 +1757,14 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         backingStoreUpdated: true,
         edgePurgeAccepted:
           options.purgeExisting && result.edgePurgeRequired
-            ? await this.updateEdgeCacheByTags([purgeTagForEntry(result.entry)])
+            ? await this.purgeReplacedEdgeCopy(metadata, result.entry)
             : true,
       };
     } finally {
       if (options.coalesce && pendingPuts.get(pendingPutKey) === write) {
         pendingPuts.delete(pendingPutKey);
       }
+      cleared();
     }
   }
 
@@ -1496,10 +1874,11 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         ? undefined
         : invalidatedAt + Math.ceil(options.expire * 1000);
     const selectors = { tags: options.tags, pathPrefixes: options.pathPrefixes };
+    const edgeFlushAt = this.edgeFlushAt();
     const { failures, reservations } = await this.drainReservations(
       await Promise.allSettled(
         this.getMetadataShards().map((metadata) =>
-          metadata.invalidateMatching(selectors, invalidatedAt, expiresAt),
+          metadata.invalidateMatching(selectors, invalidatedAt, expiresAt, edgeFlushAt),
         ),
       ),
     );
@@ -1549,7 +1928,10 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     return { failures, reservations };
   }
 
-  /** Update the edge responses of drained entries, collecting failures. */
+  /**
+   * Update the edge responses of drained entries, collecting failures. With `purgeBatchWindow`, a
+   * metadata DO that scheduled its alarm sends its own with the window's batch instead.
+   */
   private async updatePendingEdges(
     reservations: { metadata: CacheMetadataStub; reservation: PurgeReservation }[],
     failures: unknown[],
@@ -1557,7 +1939,9 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     let edgePurgeAccepted = true;
     const acknowledged = await Promise.allSettled(
       reservations
-        .filter(({ reservation }) => reservation.pendingTombstones > 0)
+        .filter(
+          ({ reservation }) => reservation.pendingTombstones > 0 && !reservation.edgeFlushScheduled,
+        )
         .map(({ metadata, reservation }) =>
           this.purgePendingEdgeEntries(metadata, reservation.tombstoneSequence),
         ),
@@ -1578,9 +1962,13 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     }
 
     const invalidatedAt = Date.now();
+    // A purge of everything is one edge request, so it isn't queued.
+    const edgeFlushAt = options.purgeEverything ? undefined : this.edgeFlushAt();
     const { failures, reservations } = await this.drainReservations(
       await Promise.allSettled(
-        this.getMetadataShards().map((metadata) => metadata.purgeMatching(options, invalidatedAt)),
+        this.getMetadataShards().map((metadata) =>
+          metadata.purgeMatching(options, invalidatedAt, edgeFlushAt),
+        ),
       ),
     );
     let edgePurgeAccepted = true;

@@ -3,6 +3,7 @@ import {
   executeMiddleware,
   runGeneratedMiddleware,
 } from "../packages/vinext/src/server/middleware-runtime.js";
+import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import type { NextRequest } from "../packages/vinext/src/shims/server.js";
 
 describe("middleware pathname matching", () => {
@@ -1282,5 +1283,140 @@ describe("middleware rewrite carrying x-middleware-next", () => {
 
     expect(result.continue).toBe(false);
     expect(result.redirectUrl).toBe("/elsewhere");
+  });
+});
+
+describe("middleware message headers", () => {
+  // Next.js drops `ipcForbiddenHeaders` and `content-length` from every
+  // middleware response before using its headers, so middleware that copies
+  // the request's headers onto its response can't set what frames the reply:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  const messageHeaders = {
+    "Content-Length": "5",
+    "Content-Encoding": "gzip",
+    "Transfer-Encoding": "chunked",
+    Connection: "close",
+    "Keep-Alive": "timeout=5",
+    Keepalive: "true",
+    "Accept-Encoding": "br",
+    Expect: "100-continue",
+  };
+  const headers = { ...messageHeaders, "x-pathname": "/search" };
+
+  function expectNoMessageHeaders(target: Headers | undefined) {
+    expect(target?.get("x-pathname")).toBe("/search");
+    for (const name of Object.keys(messageHeaders)) {
+      expect(target?.has(name)).toBe(false);
+    }
+  }
+
+  async function run(
+    handler: (request: Request) => Response | Promise<Response>,
+    isDataRequest?: boolean,
+  ) {
+    return executeMiddleware({
+      isProxy: false,
+      isDataRequest,
+      module: { default: handler },
+      request: new Request("http://localhost:3000/search"),
+    });
+  }
+
+  it("does not stage them from NextResponse.next()", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run(() => NextResponse.next({ headers }));
+
+    expect(result.continue).toBe(true);
+    expectNoMessageHeaders(result.responseHeaders);
+  });
+
+  it("does not stage them from NextResponse.rewrite()", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run((request) =>
+      NextResponse.rewrite(new URL("/rewritten", request.url), { headers }),
+    );
+
+    expect(result.continue).toBe(true);
+    expect(result.rewriteUrl).toBe("/rewritten");
+    expectNoMessageHeaders(result.responseHeaders);
+  });
+
+  it("drops them from a redirect", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run((request) =>
+      NextResponse.redirect(new URL("/elsewhere", request.url), { headers }),
+    );
+
+    expect(result.redirectUrl).toBe("/elsewhere");
+    expectNoMessageHeaders(result.responseHeaders);
+    expectNoMessageHeaders(result.response?.headers);
+  });
+
+  it("drops them from a data request's soft redirect", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run(
+      (request) => NextResponse.redirect(new URL("/elsewhere", request.url), { headers }),
+      true,
+    );
+
+    expect(result.response?.headers.get("x-nextjs-redirect")).toBe("/elsewhere");
+    expectNoMessageHeaders(result.response?.headers);
+  });
+
+  it("drops them from middleware's own response", async () => {
+    const result = await run(() => new Response("blocked", { status: 403, headers }));
+
+    expect(result.continue).toBe(false);
+    expectNoMessageHeaders(result.response?.headers);
+    await expect(result.response?.text()).resolves.toBe("blocked");
+  });
+});
+
+describe("middleware origin", () => {
+  const i18nConfig = {
+    defaultLocale: "en",
+    domains: [{ defaultLocale: "fr", domain: "example.fr" }],
+    locales: ["en", "fr"],
+  };
+
+  async function observe(request: Request, middlewareOrigin?: string) {
+    let seen: { domain?: string; url: string } | undefined;
+    const run = () =>
+      executeMiddleware({
+        i18nConfig,
+        isProxy: false,
+        module: {
+          default(req: NextRequest) {
+            seen = { domain: req.nextUrl.domainLocale?.domain, url: req.url };
+          },
+        },
+        request,
+      });
+    if (middlewareOrigin) {
+      await runWithExecutionContext({ middlewareOrigin, waitUntil() {} }, run);
+    } else {
+      await run();
+    }
+    return seen;
+  }
+
+  it("runs on a server-owned origin with the requested host's domain locale", async () => {
+    const request = new Request("http://example.fr/about", { headers: { host: "example.fr" } });
+    expect(await observe(request, "http://localhost:3000")).toEqual({
+      domain: "example.fr",
+      url: "http://localhost:3000/about",
+    });
+  });
+
+  it("keeps the request URL's host for the domain locale without a server origin", async () => {
+    // A trusted X-Forwarded-Host keeps the request origin, while Host can
+    // still name the upstream.
+    const request = new Request("http://example.fr/about", {
+      headers: { host: "origin.internal" },
+    });
+    expect(await observe(request)).toEqual({
+      domain: "example.fr",
+      url: "http://example.fr/about",
+    });
   });
 });

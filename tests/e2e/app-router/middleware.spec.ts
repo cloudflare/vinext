@@ -192,6 +192,44 @@ test.describe("Middleware-guarded interception slot owner", () => {
       });
     }
   });
+
+  // Next.js never rejects a request over its `Next-Url`, so a context that
+  // names no canonical source is treated as absent and the target renders on
+  // its own.
+  test("renders the target directly for an unusable interception context", async ({ request }) => {
+    for (const source of ["/admin?x=1", "/admin#x", "//admin", "/admin/%zz", "/admin/.."]) {
+      const response = await request.get(`${BASE}/photos/1`, {
+        headers: interceptionHeaders(source),
+      });
+      const body = await response.text();
+      expect({
+        source,
+        status: response.status(),
+        cacheControl: response.headers()["cache-control"],
+        rendersPhotoPage: body.includes(`"data-testid":"photo-page"`),
+        rendersAdminModal: body.includes(`"data-testid":"admin-photo-modal"`),
+        rendersAdminLayout: body.includes(`"data-testid":"admin-layout"`),
+        exposesOwner: body.includes("Protected admin content"),
+      }).toEqual({
+        source,
+        status: 200,
+        cacheControl: expect.stringContaining("no-store"),
+        rendersPhotoPage: true,
+        rendersAdminModal: false,
+        rendersAdminLayout: false,
+        exposesOwner: false,
+      });
+    }
+
+    const feed = await request.get(`${BASE}/photos/1`, {
+      headers: interceptionHeaders("/feed?x=1"),
+    });
+    const feedBody = await feed.text();
+    expect(feed.status()).toBe(200);
+    expect(feedBody).toContain(`"data-testid":"photo-page"`);
+    expect(feedBody).not.toContain(`"data-testid":"photo-modal"`);
+    expect(feedBody).not.toContain(`"data-testid":"feed-layout"`);
+  });
 });
 
 test.describe("encoded App route parity", () => {
@@ -255,6 +293,28 @@ test.describe("encoded App route parity", () => {
       expect(response.status()).toBe(200);
       expect(await response.text()).toContain('["a%2561","b%2Fc"]');
     }
+  });
+
+  // Next.js 16.2.7 routes a rewrite destination exactly like a direct request
+  // to it, so an encoded static segment does not name the literal one.
+  test("routes middleware rewrite destinations on their raw static segments", async () => {
+    const literal = await getRawPath("/encoded-parity/rewrite-any/member/bob/settings");
+    expect(literal.status).toBe(200);
+    expect(literal.body).toContain("settings for bob");
+    expect(literal.body).not.toContain("tab settings");
+
+    const encoded = await getRawPath("/encoded-parity/rewrite-any/member/bob/%73ettings");
+    expect(encoded.status).toBe(200);
+    expect(encoded.body).toContain("tab settings for bob");
+
+    const forceDynamic = await getRawPath("/encoded-parity/rewrite-any/sibling/%6Cive");
+    expect(forceDynamic.status).toBe(200);
+    expect(forceDynamic.body).toContain("dynamic sibling live");
+    expect(forceDynamic.body).not.toContain("forced dynamic page");
+
+    const unmatched = await getRawPath("/encoded-parity/rewrite-any/%6Dember/bob/settings");
+    expect(unmatched.status).toBe(404);
+    expect(unmatched.body).not.toContain("settings for bob");
   });
 
   test("dynamicParams=false only accepts the encoded literal static value", async () => {

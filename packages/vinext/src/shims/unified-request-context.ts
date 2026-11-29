@@ -17,6 +17,7 @@ import {
   markFullyBufferedBody,
   preserveFullyBufferedBodyMetadata,
 } from "../server/fully-buffered-response.js";
+import { deferUntilStreamConsumed } from "../server/defer-until-stream-consumed.js";
 
 import type {
   CacheState,
@@ -30,6 +31,7 @@ import type {
   RootParamsState,
   VinextHeadersShimState,
 } from "./request-state-types.js";
+import type { FetchDedupeEntry } from "./fetch-cache-state.js";
 
 export { markFullyBufferedBody, preserveFullyBufferedBodyMetadata };
 
@@ -48,15 +50,32 @@ export type UnifiedRequestContext = {
   // ── request-context.ts ─────────────────────────────────────────────
   /** Cloudflare Workers ExecutionContext, or null on Node.js dev. */
   executionContext: ExecutionContextLike | null;
+  /**
+   * The host's client-connection signal for the incoming request, before any
+   * clone follows it. Null for requests vinext creates itself (regeneration).
+   */
+  requestSignal: AbortSignal | null;
 
   // ── cache-for-request.ts ──────────────────────────────────────────
   /** Per-request cache for cacheForRequest(). Keyed by factory function reference. */
   // oxlint-disable-next-line @typescript-eslint/no-explicit-any
   requestCache: WeakMap<(...args: any[]) => any, unknown>;
 
+  // ── server/app-page-route-head-ref.ts ─────────────────────────────
+  /** The page heads this request's route trees render, by the id in their props. */
+  appPageRouteHeads: Map<string, () => unknown>;
+
   // ── next/server after() ───────────────────────────────────────────
   /** Shared lifecycle state for work deferred until the response closes. */
   afterContext: AfterRequestContext;
+
+  // ── headers.ts ────────────────────────────────────────────────────
+  /**
+   * Draft-mode state of the headers context this request last cleared. The
+   * render can outlive its headers context (cleared once the response body
+   * closes), and so do after() callbacks; cache bypasses keep reading this.
+   */
+  draftModeAtHeadersClear: boolean;
 } & VinextHeadersShimState &
   I18nState &
   NavigationState &
@@ -74,6 +93,18 @@ export type AfterRequestContext = {
   pendingPromises: number;
   completion: Promise<void> | null;
   resolveCompletion: (() => void) | null;
+  /** Where promise-form `after()` work goes instead of the request's `waitUntil`. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /** Reports a failed `after()` task, besides logging it. */
+  onTaskError?: (error: unknown) => void;
+  /** Discards `after()` callbacks registered from now on. */
+  cancelled?: boolean;
+  /**
+   * The fetch dedupe maps this request's renders used, including those of
+   * nested scopes, released once the response closes. `null` once released:
+   * fetches from then on are not memoized.
+   */
+  fetchDedupeMaps?: Set<Map<string, FetchDedupeEntry[]>> | null;
 };
 
 // ---------------------------------------------------------------------------
@@ -107,7 +138,8 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
   return {
     headersContext: null,
     actionRevalidationKind: 0,
-    cacheLifeSink: null,
+    isOnDemandRevalidate: false,
+    pendingCdnTagInvalidations: [],
     pendingRevalidatedTags: new Set<string>(),
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,
@@ -124,22 +156,24 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     serverContext: null,
     serverInsertedHTMLCallbacks: [],
     requestScopedCacheLife: null,
-    unstableCacheObservations: new Map(),
     unstableCacheRevalidation: "foreground",
     _privateCache: null,
-    cacheableFetchUrls: new Set<string>(),
     currentRequestTags: [],
     currentFetchSoftTags: [],
     currentFetchCacheMode: null,
     currentFetchRevalidate: null,
     currentForceDynamicFetchDefault: false,
+    isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,
     executionContext: _getInheritedExecutionContext(), // inherits from standalone ALS if present
+    requestSignal: null,
     requestCache: new WeakMap(),
+    appPageRouteHeads: new Map(),
+    draftModeAtHeadersClear: false,
     afterContext: {
       callbacks: [],
       responseClosed: false,
@@ -193,6 +227,7 @@ function startAfterCallback(ctx: UnifiedRequestContext, callback: () => unknown)
     .then(callback)
     .catch((error) => {
       console.error("[vinext] after() task failed:", error);
+      state.onTaskError?.(error);
     })
     .finally(() => {
       state.pendingCallbacks -= 1;
@@ -202,6 +237,7 @@ function startAfterCallback(ctx: UnifiedRequestContext, callback: () => unknown)
 
 /** Queue a callback until response close, or start it immediately once closed. */
 export function queueAfterCallback(ctx: UnifiedRequestContext, callback: () => unknown): void {
+  if (ctx.afterContext.cancelled) return;
   ensureAfterCompletion(ctx);
   if (ctx.afterContext.responseClosed) {
     startAfterCallback(ctx, callback);
@@ -236,6 +272,32 @@ export function bindRequestContextSnapshot<T>(
 }
 
 /**
+ * Drop the request's fetch dedupe entries once its response is done. Each entry
+ * keeps an unread branch of a fetch response, and on workerd that branch's
+ * stream holds the request's async context frame, whose storage holds this
+ * context through a strong handle: left in place, the entries would keep the
+ * context and its responses alive for the life of the isolate.
+ */
+function releaseFetchDedupeEntries(ctx: UnifiedRequestContext): void {
+  const maps = ctx.afterContext.fetchDedupeMaps;
+  ctx.afterContext.fetchDedupeMaps = null;
+  if (!maps) return;
+  for (const entriesByUrl of maps) {
+    for (const entries of entriesByUrl.values()) {
+      for (const entry of entries) {
+        // Callers that joined before the release still share the response;
+        // the last of them takes the kept branch (see dedupeFetch).
+        if (entry.waiters > 0) continue;
+        const body = entry.response?.body;
+        if (body && !body.locked) body.cancel().catch(() => {});
+        entry.response = null;
+      }
+    }
+    entriesByUrl.clear();
+  }
+}
+
+/**
  * Release function-form `after()` work once the response body has closed.
  * All queued callbacks start together, matching Next.js' unbounded PromiseQueue.
  */
@@ -243,6 +305,7 @@ export async function closeAfterResponse(ctx: UnifiedRequestContext): Promise<vo
   const state = ctx.afterContext;
   if (!state.responseClosed) {
     state.responseClosed = true;
+    releaseFetchDedupeEntries(ctx);
     const callbacks = state.callbacks.splice(0);
     for (const callback of callbacks) startAfterCallback(ctx, callback);
     finishAfterCallbacksIfIdle(ctx);
@@ -291,16 +354,13 @@ export function closeAfterResponseWithBody(
   }
 
   if (isFullyBufferedBody(response) && !requiresResponseCloseTracking(ctx)) {
+    // The body is complete, so the render is done with its fetches.
+    releaseFetchDedupeEntries(ctx);
     return response;
   }
 
-  const passthrough = new TransformStream<Uint8Array, Uint8Array>();
-  void response.body.pipeTo(passthrough.writable).then(
-    () => void closeAfterResponse(ctx),
-    () => void closeAfterResponse(ctx),
-  );
-
-  const wrapped = new Response(passthrough.readable, {
+  const body = deferUntilStreamConsumed(response.body, () => void closeAfterResponse(ctx));
+  const wrapped = new Response(body, {
     status: response.status,
     statusText: response.statusText,
     headers: response.headers,
@@ -382,13 +442,14 @@ export function runWithUnifiedStateMutation<T>(
   ensureRenderDynamicLatch(parentCtx);
   const childCtx = { ...parentCtx };
   // NOTE: This is a shallow clone. Object/array fields (afterContext, pendingSetCookies,
-  // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren), Set
+  // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
+  // pendingCdnTagInvalidations), Set
   // fields (renderRequestApiUsage, pendingRevalidatedTags, pendingRevalidations,
-  // cacheableFetchUrls, dynamicFetchUrls),
-  // Map fields (unstableCacheObservations, _privateCache),
+  // dynamicFetchUrls),
+  // Map fields (_privateCache, appPageRouteHeads),
   // requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,
-  // requestScopedCacheLife, renderDynamicLatch, cacheLifeSink) still share references with
+  // requestScopedCacheLife, renderDynamicLatch) still share references with
   // the parent until replaced. requestCache is intentionally shared — nested
   // scopes within the same request should see the same cached values.
   // renderDynamicLatch must stay shared: dynamic usage in an isolated child
