@@ -71,7 +71,7 @@ After the fix and focused validation pass, spawn one independent review sub-agen
 2. Before triggering, check `gh run list --workflow bigbonk.yml` for a run in progress for this PR (its title is the PR's title; runs for other PRs don't matter). If one is, wait for its review first.
 3. Watch CI in parallel. If CI goes red, fix it before the next round.
 4. Watch for the first new ask-bonk comment or new PR review posted after the trigger, and address it the moment it lands. Don't re-trigger a silent run before 10 minutes. If a run's log goes quiet for several minutes, cancel it and re-trigger. A posted verdict wins over a later "cancelled" notice.
-5. Handle every finding as "Review Findings" below. Reply to each declined finding directly on its review comment (`gh api repos/<owner>/<repo>/pulls/<n>/comments/<id>/replies -f body=...`, or a reply in the review's thread), never in the trigger comment. Post the replies before the trigger, then re-trigger on the new head right away. A decline doesn't end the loop.
+5. Handle every finding as "Review Findings" below. Reply to each declined inline finding directly on its review comment (`gh api repos/<owner>/<repo>/pulls/<n>/comments/<id>/replies -f body=...`). A declined finding that appears only in a review body has no comment to reply to, so answer it in one ordinary PR comment that quotes it. Never put a decline in the trigger comment. Post the replies before the trigger, then re-trigger on the new head right away. A decline doesn't end the loop.
 6. Continue until the latest review on the latest head approves or reports no actionable findings. There is no round cap while findings stay in scope.
 7. After a stack rebase, re-trigger only PRs whose own diff changed (compare `git patch-id --stable`). A rebased PR with an identical diff keeps its LGTM.
 8. If Bonk pushes whitespace-only `pnpm-lock.yaml` commits, revert them. On a fork PR whose lockfile differs from main, merge main into the branch before re-triggering.
@@ -80,7 +80,7 @@ If a contributor pushes to the branch mid-review, don't adopt their change becau
 
 ## 6. Review Findings
 
-Handle sub-agent, Bonk and clanky findings as "Review Findings" in `references/rules.md` says. Reply to each finding directly on its review comment, before the next trigger, and raise out-of-scope findings and scope creep with the user.
+Handle sub-agent, Bonk and clanky findings as "Review Findings" in `references/rules.md` says. Reply to declined PR findings as step 5 of "Big Bonk Loop" says, before the next trigger. Sub-agent findings get no PR reply. Raise out-of-scope findings and scope creep with the user.
 
 ## 7. Mark Ready
 
