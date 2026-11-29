@@ -8,6 +8,20 @@ import { NextResponse, type NextRequest } from "next/server";
  * for #1520.
  */
 export async function middleware(request: NextRequest) {
+  // Protects public/members only/ the way a decoded-form scoped matcher would.
+  if (request.nextUrl.pathname.startsWith("/members%20only/")) {
+    return new NextResponse("blocked by middleware", { status: 403 });
+  }
+  if (
+    request.nextUrl.pathname.startsWith("/external-credentials/") &&
+    request.headers.has("x-test-strip-credentials")
+  ) {
+    // Withhold first-party credentials from the external config rewrite.
+    const headers = new Headers(request.headers);
+    headers.delete("authorization");
+    headers.delete("cookie");
+    return NextResponse.next({ request: { headers } });
+  }
   if (/^\/api\/browser-cache(?:-pages)?-bot-blocked$/.test(request.nextUrl.pathname)) {
     return request.headers.get("user-agent")?.toLowerCase().includes("gptbot")
       ? new NextResponse(null, { status: 403 })
@@ -41,6 +55,10 @@ export async function middleware(request: NextRequest) {
     response.cookies.set("stage-cookie", visitorId);
     response.headers.set("x-cdn-stage-visitor", visitorId);
     return response;
+  }
+  // A pathname comparison, as in the Next.js authentication guide.
+  if (request.nextUrl.pathname === "/encoded-parity/sibling/guarded") {
+    return new NextResponse("blocked by middleware", { status: 403 });
   }
   if (request.nextUrl.pathname === "/%61dmin") {
     return NextResponse.rewrite(new URL("/admin", request.url));
@@ -77,6 +95,14 @@ export async function middleware(request: NextRequest) {
     request.nextUrl.pathname.startsWith("/cdn-stage-pages/")
   ) {
     response.headers.set("x-cdn-stage-visitor", visitorId);
+  }
+  // Middleware response headers cannot be added to a WebSocket upgrade (#4661).
+  if (request.nextUrl.pathname.startsWith("/api/websocket-upgrade")) {
+    response.headers.set("x-websocket-middleware", "applied");
+    // The edge API route on `?cookie` returns this same cookie.
+    if (request.nextUrl.searchParams.has("cookie")) {
+      response.headers.append("Set-Cookie", "websocket-upgrade=1; Path=/");
+    }
   }
   if (
     request.nextUrl.pathname.startsWith("/api/draft-isr/") &&

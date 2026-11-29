@@ -7,6 +7,7 @@ import {
   assertSupportedAppRouteHandlerResponse,
   buildAppRouteCacheValue,
   buildRouteHandlerCachedResponse,
+  stripAppRouteHandlerRouteMissMarker,
 } from "./app-route-handler-response.js";
 import { markKnownDynamicAppRoute } from "./app-route-handler-runtime.js";
 import { resolveAppRouteHandlerSpecialError } from "./app-route-handler-policy.js";
@@ -38,6 +39,7 @@ type ReadAppRouteHandlerCacheOptions = {
   handlerFn: AppRouteHandlerFunction;
   i18n?: NextI18nConfig | null;
   trailingSlash?: boolean;
+  skipTrailingSlashRedirect?: boolean;
   isAutoHead: boolean;
   appendResponseLink?: boolean;
   isrDebug?: AppRouteDebugLogger;
@@ -131,6 +133,7 @@ export async function readAppRouteHandlerCacheResponse(
                     handlerFn: options.handlerFn,
                     i18n: options.i18n,
                     trailingSlash: options.trailingSlash,
+                    skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
                     markDynamicUsage: options.markDynamicUsage,
                     params: options.params === null ? null : makeThenableParams(options.params),
                     request: new Request(options.requestUrl, { method: "GET" }),
@@ -139,7 +142,7 @@ export async function readAppRouteHandlerCacheResponse(
                   }),
                 };
               } catch (error) {
-                if (resolveAppRouteHandlerSpecialError(error, options.requestUrl)) {
+                if (resolveAppRouteHandlerSpecialError(error)) {
                   return { specialError: error };
                 }
                 throw error;
@@ -169,8 +172,9 @@ export async function readAppRouteHandlerCacheResponse(
             options.cleanPathname,
             options.getCollectedFetchTags(),
           );
+          // The body's producer may have set headers while completing.
           const routeCacheValue = await buildAppRouteCacheValue(
-            completed.response,
+            stripAppRouteHandlerRouteMissMarker(completed.response),
             response.headers.get("Cache-Control") ?? undefined,
           );
           await options.isrSet(routeKey, routeCacheValue, {

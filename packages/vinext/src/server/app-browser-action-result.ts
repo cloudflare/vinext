@@ -88,8 +88,34 @@ function createServerActionHttpFallbackError(status: number): (Error & { digest:
   return Object.assign(error, { digest });
 }
 
-export function normalizeServerActionThrownValue(data: unknown, responseStatus: number): unknown {
-  return createServerActionHttpFallbackError(responseStatus) ?? data;
+export async function normalizeServerActionThrownValue(
+  data: unknown,
+  responseStatus: number,
+): Promise<unknown> {
+  const fallbackError = createServerActionHttpFallbackError(responseStatus);
+  if (fallbackError) return fallbackError;
+  // A failed action's result is a rejected promise, as in Next.js, so the
+  // thrown value is its rejection.
+  try {
+    await data;
+  } catch (error) {
+    return error;
+  }
+  return data;
+}
+
+/**
+ * Settle an action call with its result: the returned value, or a throw of the
+ * value it failed with. Runs even when the response hands the page to a hard
+ * navigation, which does not always replace the document.
+ */
+export async function resolveServerActionReturnValue(
+  returnValue: AppBrowserServerActionResult<unknown>["returnValue"] | undefined,
+): Promise<unknown> {
+  if (!returnValue) return undefined;
+  // A failed action's thrown value may still be settling.
+  if (!returnValue.ok) throw await returnValue.data;
+  return returnValue.data;
 }
 
 export function shouldSyncServerActionHttpFallbackHead<TRoot>(

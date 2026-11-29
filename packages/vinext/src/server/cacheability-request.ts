@@ -5,6 +5,7 @@ import {
   type RouteCacheabilityOutcome,
   type RouteCacheabilityState,
 } from "vinext/shims/cacheability-classification";
+import { hasSharedCacheCredentials } from "vinext/shims/cdn-cache";
 import {
   applyCdnResponseBuildIdentityHeaders,
   applyCdnResponseHeaders,
@@ -16,9 +17,12 @@ import {
   readCdnResponsePolicyHeaderName,
 } from "./cache-control.js";
 import {
+  NEXT_ROUTER_STALE_TIME_HEADER,
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  VINEXT_STALE_TIME_PENDING_HEADER,
 } from "./headers.js";
 import { isVinextRscVaryField } from "./app-rsc-vary.js";
 import { workerCapabilityMatches } from "./worker-prerender-discovery.js";
@@ -42,6 +46,7 @@ import {
   type CacheabilityRepresentation,
 } from "./cacheability-manifest.js";
 import { applyResponseStagePolicyHeaders } from "./response-stage-policy.js";
+import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 type CacheabilityProbeRouteState =
   | "dynamic"
@@ -195,10 +200,7 @@ export function createWorkerCacheabilityAdmissionContext(
   options?: { applyCompletedResponsePolicy?: boolean },
 ): ExecutionContextLike {
   const identity = cacheabilityRequestIdentity(request, trustedRepresentation);
-  const credentialedRequest =
-    request.headers.has("authorization") ||
-    request.headers.has("cookie") ||
-    request.headers.has("proxy-authorization");
+  const credentialedRequest = hasSharedCacheCredentials(request.headers);
   const routePathname = identity
     ? cacheabilityRoutePathname(
         resolvedRoutePathname ?? new URL(request.url).pathname,
@@ -605,19 +607,49 @@ function responseWithCachePolicy(
   body: BodyInit | null,
   outcome: RouteCacheabilityOutcome | null,
   browserCacheControl?: string,
+  completedRender?: Pick<RouteCacheabilityOutcome, "headers" | "staleTimeSeconds" | "status">,
 ): Response {
   const headers = new Headers(response.headers);
   if (typeof body === "string") headers.delete("Content-Length");
+  // The response already carries middleware's headers, which win over the
+  // render's, as on a fresh render or an ISR replay.
+  for (const [name, value] of Object.entries(completedRender?.headers ?? {})) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  const cacheControl = outcome?.cacheable === true ? outcome.cacheControl : undefined;
   applyCdnResponseHeaders(
     headers,
-    outcome?.cacheable === true && outcome.cacheControl
-      ? { cacheControl: outcome.cacheControl, tags: outcome.tags, browserCacheControl }
+    cacheControl
+      ? { cacheControl, tags: outcome?.tags, browserCacheControl }
       : { cacheControl: NO_STORE_CACHE_CONTROL, browserCacheControl },
   );
+  if (cacheControl && completedRender) {
+    // The stored response carries its completed render's client stale time,
+    // as an ISR replay does, in place of the live stream's pending marker.
+    // Middleware's value wins, as on a replay.
+    headers.delete(VINEXT_STALE_TIME_PENDING_HEADER);
+    if (
+      completedRender.staleTimeSeconds !== undefined &&
+      !headers.has(NEXT_ROUTER_STALE_TIME_HEADER)
+    ) {
+      headers.set(
+        NEXT_ROUTER_STALE_TIME_HEADER,
+        String(Math.floor(completedRender.staleTimeSeconds)),
+      );
+    }
+  }
+  const status = completedRender?.status ?? response.status;
+  // A completed status replaces a streamed 200 only for a page's special
+  // error, and the request stage sends its 401, 403 or 404 to a Link's
+  // segment prefetch as a 200.
+  const completed = completedRender?.status;
+  if (completed === 401 || completed === 403 || completed === 404) {
+    headers.set(VINEXT_SPECIAL_ERROR_STATUS_HEADER, String(completed));
+  }
   return new Response(body, {
     headers,
-    status: response.status,
-    statusText: response.statusText,
+    status,
+    statusText: status === response.status ? response.statusText : "",
   });
 }
 
@@ -916,6 +948,9 @@ async function finalizeWorkerCacheabilityAdmission(
       : captured.body,
     outcome,
     browserCacheControl,
+    // The body is complete, so the response can take the status and stale
+    // time its render resolved, as Next.js sends a buffered cache entry.
+    rendererOutcome ?? undefined,
   );
 }
 
@@ -927,6 +962,9 @@ export async function finalizeWorkerCacheabilityResponse(
   if (!state) return response;
 
   if (state.mode === "admit") {
+    // An upgrade is never cached, and rebuilding it drops its webSocket. A
+    // probe still answers with its envelope.
+    if (isWebSocketUpgradeResponse(response)) return response;
     return finalizeWorkerCacheabilityAdmission(response, state);
   }
 

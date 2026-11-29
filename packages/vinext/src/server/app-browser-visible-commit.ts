@@ -1,8 +1,9 @@
 import type { ClientNavigationRenderSnapshot } from "vinext/shims/navigation";
-import type { RouteManifest } from "../routing/app-route-graph.js";
+import type { BrowserRouteManifest } from "../routing/browser-route-manifest.js";
 import { mergeElements } from "vinext/shims/slot";
 import { resolveAppPageRouteStateKey } from "./app-page-segment-state.js";
 import {
+  APP_ROUTE_HEAD_ID_PREFIX,
   AppElementsWire,
   normalizeAppElementsSlotBindings,
   type AppElements,
@@ -36,6 +37,7 @@ type VisibleCommitDecision = {
   preserveAbsentSlots: boolean;
   preserveElementIds: readonly string[];
   preservePreviousSlotIds: readonly string[];
+  retainedElementIds: readonly string[];
   trace: NavigationTrace;
 };
 type HardNavigateCommitDecision = {
@@ -198,6 +200,19 @@ function reduceApprovedVisibleCommitState(
             const targetBinding =
               action.slotBindings.find((binding) => binding.slotId === slotId) ??
               state.slotBindings.find((binding) => binding.slotId === slotId);
+            // A refresh installs fresh layouts, but a slot its payload left out
+            // for this state to keep stays as it is shown, as Next.js keeps a
+            // default segment's content, while its owner renders for the same
+            // params.
+            if (action.operation.lane === "refresh") {
+              const ownerLayoutId = targetBinding?.ownerLayoutId;
+              return (
+                !Object.hasOwn(action.elements, slotId) &&
+                ownerLayoutId != null &&
+                state.bfcacheIds[ownerLayoutId] !== undefined &&
+                action.bfcacheIds[ownerLayoutId] === state.bfcacheIds[ownerLayoutId]
+              );
+            }
             return (
               targetBinding?.ownerLayoutId !== null &&
               targetBinding?.ownerLayoutId !== undefined &&
@@ -219,15 +234,23 @@ function reduceApprovedVisibleCommitState(
                 .map((binding) => binding.slotId),
             )
           : new Set<string>();
-      const effectivePreservePreviousSlotIds = preservePreviousSlotIds.filter(
-        (slotId) => !suppliedActiveSlotIds.has(slotId),
+      // Elements the payload left for this state to keep stay whatever the
+      // lane: the commit gate checked the state holds each one unchanged.
+      const retainedElementIds = commit.decision.retainedElementIds;
+      const retainedSlotIds = retainedElementIds.filter(
+        (id) => AppElementsWire.isSlotId(id) && !preservePreviousSlotIds.includes(id),
       );
+      const effectivePreservePreviousSlotIds = [
+        ...preservePreviousSlotIds.filter((slotId) => !suppliedActiveSlotIds.has(slotId)),
+        ...retainedSlotIds,
+      ];
       const previousBfcacheIdentities = createBfcacheSegmentIdentityMap({
         elements: state.elements,
       });
-      const preservePreviousBfcacheIdIds = effectivePreservePreviousSlotIds.filter(
-        (id) => previousBfcacheIdentities[id] !== undefined,
-      );
+      const preservePreviousBfcacheIdIds = [
+        ...effectivePreservePreviousSlotIds,
+        ...retainedElementIds.filter((id) => !AppElementsWire.isSlotId(id)),
+      ].filter((id) => previousBfcacheIdentities[id] !== undefined);
       const hmrPreservedSlotOwnerLayoutIds =
         action.operation.lane === "hmr"
           ? bfcacheCompatiblePreserveElementIds.filter((id) =>
@@ -239,24 +262,43 @@ function reduceApprovedVisibleCommitState(
               }),
             )
           : [];
-      const hmrPreserveElementIds =
+      const hmrPreservesRoute =
         action.operation.lane === "hmr" &&
         state.routeId === action.routeId &&
-        Object.hasOwn(state.elements, state.routeId)
-          ? [state.routeId, ...hmrPreservedSlotOwnerLayoutIds]
-          : hmrPreservedSlotOwnerLayoutIds;
+        Object.hasOwn(state.elements, state.routeId);
+      // The kept route renders its head and its boundary fallbacks from
+      // separate entries, so a payload without them (a boundary error's)
+      // keeps the ones the route had.
+      const hmrRouteHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${state.routeId}`;
+      const hmrPreserveElementIds = hmrPreservesRoute
+        ? [
+            state.routeId,
+            ...Object.keys(state.elements).filter(
+              (id) =>
+                (id === hmrRouteHeadId ||
+                  AppElementsWire.isRouteFallbackIdFor(id, state.routeId)) &&
+                !Object.hasOwn(action.elements, id),
+            ),
+            ...hmrPreservedSlotOwnerLayoutIds,
+          ]
+        : hmrPreservedSlotOwnerLayoutIds;
       const hmrUniquePreserveElementIds =
         hmrPreserveElementIds.length > 1
           ? [...new Set(hmrPreserveElementIds)]
           : hmrPreserveElementIds;
-      const preserveElementIds =
+      const lanePreserveElementIds =
         action.operation.lane === "hmr"
           ? hmrUniquePreserveElementIds
           : bfcacheCompatiblePreserveElementIds;
+      const preserveElementIds =
+        retainedElementIds.length === 0
+          ? lanePreserveElementIds
+          : [...new Set([...lanePreserveElementIds, ...retainedElementIds])];
       // Next stores a server template's rendered seed on the persistent layout
       // router. The template's child-segment state key may change to remount
-      // client state without replacing that seed. Compare only params bound by
-      // the template's own route prefix; refresh/HMR or a changed owner param
+      // client state without replacing that seed, so only the element is kept:
+      // its identity follows the destination. Compare only params bound by the
+      // template's own route prefix; refresh/HMR or a changed owner param
       // still installs fresh server output.
       const preserveTemplateIds =
         action.reuseCurrentBfcacheIds &&
@@ -273,14 +315,11 @@ function reduceApprovedVisibleCommitState(
                 ),
             )
           : [];
-      const mergedPreserveElementIds =
-        preserveTemplateIds.length === 0
-          ? preserveElementIds
-          : [...new Set([...preserveElementIds, ...preserveTemplateIds])];
       const mergedElements = mergeElements(state.elements, action.elements, {
         clearAbsentSlots: action.type === "traverse" || !action.reuseCurrentBfcacheIds,
         preserveAbsentSlots: action.reuseCurrentBfcacheIds && commit.decision.preserveAbsentSlots,
-        preserveElementIds: mergedPreserveElementIds,
+        preserveElementIds,
+        preserveElementSeedIds: preserveTemplateIds,
         preservePreviousSlotIds: effectivePreservePreviousSlotIds,
       });
       return commitVisibleRouterState(
@@ -296,7 +335,6 @@ function reduceApprovedVisibleCommitState(
           elements: mergedElements,
           interception: action.interception,
           interceptionContext: action.interceptionContext,
-          layoutFlags: mergeLayoutFlags(state.layoutFlags, action.layoutFlags, preserveElementIds),
           layoutIds: action.layoutIds,
           navigationSnapshot: action.navigationSnapshot,
           previousNextUrl: action.previousNextUrl,
@@ -326,7 +364,7 @@ function resolvePendingNavigationCommitDecision(options: {
   activeNavigationId: number;
   currentState: AppRouterState;
   pending: PendingNavigationCommit;
-  routeManifest?: RouteManifest | null;
+  routeManifest?: BrowserRouteManifest | null;
   startedNavigationId: number;
   targetHref: string;
 }): CommitDecision {
@@ -343,6 +381,7 @@ function resolvePendingNavigationCommitDecision(options: {
         decision.preserveElementIds,
         decision.preserveAbsentSlots,
         decision.preservePreviousSlotIds,
+        decision.retainedElementIds,
       );
     default: {
       const _exhaustive: never = decision;
@@ -356,28 +395,16 @@ function createVisibleCommitDecision(
   preserveElementIds: readonly string[] = [],
   preserveAbsentSlots: boolean = false,
   preservePreviousSlotIds: readonly string[] = [],
+  retainedElementIds: readonly string[] = [],
 ): VisibleCommitDecision {
   return {
     disposition: "commit",
     preserveAbsentSlots,
     preserveElementIds: [...preserveElementIds],
     preservePreviousSlotIds: [...preservePreviousSlotIds],
+    retainedElementIds: [...retainedElementIds],
     trace,
   };
-}
-
-function mergeLayoutFlags(
-  previousFlags: AppRouterState["layoutFlags"],
-  nextFlags: AppRouterState["layoutFlags"],
-  preserveElementIds: readonly string[],
-): AppRouterState["layoutFlags"] {
-  const merged: Record<string, "s" | "d"> = { ...nextFlags };
-  for (const id of preserveElementIds) {
-    if (Object.hasOwn(merged, id)) continue;
-    const value = previousFlags[id];
-    if (value) merged[id] = value;
-  }
-  return merged;
 }
 
 function createApprovedVisibleCommit(options: {
@@ -454,7 +481,7 @@ function addCommitTransactionTrace(
 export function approveHmrVisibleCommit(options: {
   currentState: AppRouterState;
   pending: PendingNavigationCommit;
-  routeManifest?: RouteManifest | null;
+  routeManifest?: BrowserRouteManifest | null;
   targetHref: string;
 }): CommitApproval {
   const { currentState, pending } = options;
@@ -488,7 +515,7 @@ export function approvePendingNavigationCommit(options: {
   activeNavigationId: number;
   currentState: AppRouterState;
   pending: PendingNavigationCommit;
-  routeManifest?: RouteManifest | null;
+  routeManifest?: BrowserRouteManifest | null;
   startedNavigationId: number;
   targetHref: string;
 }): CommitApproval {
@@ -539,7 +566,7 @@ export async function resolveAndClassifyNavigationCommit(options: {
   payloadOrigin: AppNavigationPayloadOrigin;
   previousNextUrl?: string | null;
   renderId: number;
-  routeManifest?: RouteManifest | null;
+  routeManifest?: BrowserRouteManifest | null;
   startedNavigationId: number;
   targetHref: string;
   type: "navigate" | "replace" | "traverse";

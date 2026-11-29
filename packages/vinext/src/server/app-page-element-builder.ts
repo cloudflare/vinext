@@ -1,15 +1,32 @@
-import { Suspense, createElement } from "react";
+import { Fragment, Suspense, cache, createElement } from "react";
 import { makeThenableParams } from "vinext/shims/thenable-params";
-import { withUseCachePageMarker } from "vinext/shims/internal/app-page-props-cache-key";
+import {
+  withUseCachePageMarker,
+  withUseCacheLayoutMarker,
+} from "vinext/shims/internal/app-page-props-cache-key";
 import { ClientPageRoot } from "vinext/shims/client-page-root";
 import {
+  ErrorBoundary,
+  ForbiddenBoundary,
+  NotFoundBoundary,
+  UnauthorizedBoundary,
+} from "vinext/shims/error-boundary";
+import {
+  collectAppPageSearchParams,
+  hasAppPageDynamicMetadata,
   prepareAppPageHead,
   resolveActiveParallelRouteHeadInputs,
+  resolveInterceptHeadFileMetadata,
+  resolveInterceptLayoutsBesidePage,
+  slotInterceptKeepsSourceHead,
+  type ActiveParallelRouteHeadInput,
+  type AppPageHeadModule,
+  type AppPagePreparedRouteHead,
   type ApplyAppPageFileBasedMetadata,
 } from "./app-page-head.js";
 import {
-  resolveHttpAccessFallbackMetadata,
-  resolveHttpAccessFallbackViewport,
+  createRouteNotFoundHeadPlanOptions,
+  recoverAppPageRouteHead,
 } from "./app-page-http-access-fallback-metadata.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import {
@@ -19,6 +36,7 @@ import {
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
   type AppPageModule,
+  type AppPageRouteHead,
   type AppPageRouteWiringRoute,
   type AppPageSlotOverride,
 } from "./app-page-route-wiring.js";
@@ -27,6 +45,7 @@ import {
   isAppPageRouteGroupSegment,
   resolveAppPagePatternStateKey,
   resolveAppPageRouteStateKey,
+  resolveAppPageSemanticSegmentStateKey,
   type AppPageSemanticSegment,
 } from "./app-page-segment-state.js";
 import {
@@ -35,21 +54,30 @@ import {
   traceGetLayoutOrPageModule,
 } from "./app-page-tracing.js";
 import { AppElementsWire, type AppElements } from "./app-elements.js";
-import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
-import { resolveAppPageSpecialError } from "./app-page-execution.js";
+import { parseMountedSlotsHeader } from "./app-mounted-slots-header.js";
+import type { AppPageParams } from "./app-page-boundary.js";
+import {
+  resolveOwnerLevelAccessFile,
+  toWholeInterceptingRouteRender,
+} from "./app-page-whole-intercepting-route.js";
+import { tagAppPagePageError, tagAppPageSlotError } from "./app-page-execution.js";
 import { sanitizeErrorForClient } from "./app-rsc-errors.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
-import { matchRoutePattern } from "../routing/route-pattern.js";
+import { resolveSlotParamOverrides } from "./app-page-navigation-params.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
-import type { AppLayoutParamAccessTracker } from "./app-layout-param-observation.js";
 import { createAppPageRenderIdentity } from "./app-page-render-identity.js";
 import {
-  createAppPageSearchParamsObserver,
+  createAppPageMetadataSearchParamsObserver,
   makeObservedAppPageSearchParamsThenable,
 } from "./app-page-search-params-observation.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
-import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
+import {
+  createAppPageRouteHeadRef,
+  resolveAppPageRouteHeadRef,
+  type AppPageRouteHeadRef,
+} from "./app-page-route-head-ref.js";
+import { resolveAppPageBranchParams } from "./app-page-params.js";
 import {
   createAppPageRenderDependency,
   invokeAppComponent,
@@ -60,6 +88,83 @@ import {
   type AppPageRenderDependency,
 } from "./app-render-dependency.js";
 import { isPromiseLike } from "../utils/promise.js";
+import type { AppRouteFonts } from "vinext/shims/route-fonts";
+
+type SiblingInterceptPageOutcome =
+  | { error: unknown }
+  | { result: React.ReactNode | Promise<React.ReactNode> }
+  | { suspended: true };
+
+/**
+ * A sibling intercepting page that renders beside its intercepting layouts,
+ * as Next.js renders each segment. The source route's layouts wait for the
+ * page, so `Starter` invokes it ahead of the layouts, even when one of them
+ * never renders its children, and `Outlet` renders its result where the
+ * innermost layout renders its children.
+ */
+function createSiblingInterceptPageSlot(
+  invokePage: () => React.ReactNode | Promise<React.ReactNode>,
+  releaseRenderDependency: () => void,
+): { Outlet: AppPageComponent; Starter: AppPageComponent } {
+  let outcome: SiblingInterceptPageOutcome | null = null;
+  function Starter(): null {
+    try {
+      const result = invokePage();
+      // A layout that leaves out its children never renders the result.
+      if (isPromiseLike(result)) Promise.resolve(result).catch(() => {});
+      outcome = { result };
+    } catch (error) {
+      if (!isAppRenderSuspension(error)) {
+        outcome = { error };
+      } else {
+        // Like Next.js, which reads the page's data only inside the
+        // intercepting layouts' children, the outlet retries a use()
+        // suspension there, under their Suspense boundaries and loading UI.
+        // A layout that never renders its children never retries the page, so
+        // release its render dependency here, as loading UI does.
+        void Promise.resolve().then(releaseRenderDependency);
+        outcome = { suspended: true };
+      }
+    }
+    return null;
+  }
+  function readOutcome(
+    current: SiblingInterceptPageOutcome,
+  ): React.ReactNode | Promise<React.ReactNode> {
+    if ("error" in current) throw current.error;
+    return "result" in current ? current.result : invokePage();
+  }
+  function Outlet(): React.ReactNode | Promise<React.ReactNode> {
+    // The starter renders ahead of the layouts and never suspends, so it has
+    // settled the outcome by the time the outlet renders.
+    return outcome ? readOutcome(outcome) : invokePage();
+  }
+  return {
+    Outlet: Outlet as unknown as AppPageComponent,
+    Starter: Starter as unknown as AppPageComponent,
+  };
+}
+
+/** How many leading layouts two branches of one slot have in common. */
+function countSharedLeadingLayouts(
+  visibleLayouts: readonly unknown[] | null | undefined,
+  hiddenLayouts: readonly unknown[] | null | undefined,
+): number {
+  const visible = visibleLayouts ?? [];
+  const hidden = hiddenLayouts ?? [];
+  let count = 0;
+  while (count < visible.length && count < hidden.length && visible[count] === hidden[count]) {
+    count++;
+  }
+  return count;
+}
+
+async function AppPageInterceptMetadataOutlet(props: {
+  head: AppPageRouteHeadRef<{ interceptOutlet: Promise<null> }>;
+}): Promise<null> {
+  return resolveAppPageRouteHeadRef(props.head).interceptOutlet;
+}
+AppPageInterceptMetadataOutlet.displayName = "Vinext.InterceptMetadataOutlet";
 
 function resolveInterceptLayoutParams(
   branchSegments: readonly string[],
@@ -135,9 +240,33 @@ export type AppPageInterceptOptions<TModule extends AppPageModule = AppPageModul
   interceptNotFoundBranchSegments?: readonly string[] | null;
   interceptNotFound?: TModule | null;
   interceptNotFoundTreePosition?: number | null;
+  interceptForbiddens?: readonly (TModule | null | undefined)[] | null;
+  interceptForbiddenTreePositions?: readonly number[] | null;
+  interceptUnauthorizeds?: readonly (TModule | null | undefined)[] | null;
+  interceptUnauthorizedTreePositions?: readonly number[] | null;
+  interceptErrors?: readonly (AppPageErrorModule | null | undefined)[] | null;
+  interceptErrorTreePositions?: readonly number[] | null;
+  interceptNotFounds?: readonly (TModule | null | undefined)[] | null;
+  interceptNotFoundTreePositions?: readonly number[] | null;
   interceptPage?: TModule | null;
   interceptParams?: AppPageParams | null;
   interceptSlotId?: string | null;
+  /**
+   * The render is of the source route beneath its intercepted target, not of
+   * the current route. A slot intercept then renders only what Next.js renders
+   * for the intercepting route, and leaves the rest for the client to keep.
+   */
+  rendersInterceptionSource?: boolean;
+  /**
+   * With `rendersInterceptionSource`, the source shares none of the
+   * intercepting route's tree, as a page in a sibling route group does. The
+   * route is then the slot's owner, and renders that tree whole, as Next.js
+   * does: its `default` (`interceptOwnerDefault`) in its children, the other
+   * slots' defaults, and the intercepting route's head, with nothing left for
+   * the client to keep.
+   */
+  rendersWholeInterceptingRoute?: boolean;
+  interceptOwnerDefault?: TModule | null;
   interceptSlotKey?: string | null;
   interceptSourceMatchedUrl?: string | null;
   interceptSourcePageSegments?: readonly string[] | null;
@@ -162,12 +291,31 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   observePageSearchParamsAccess?: boolean;
   /** The route is `dynamic = "force-static"`, so pages read an empty query. */
   isForceStatic?: boolean;
+  /** The render can never be stored (see buildAppPageElements). */
+  isUncacheableRender?: boolean;
+  /** A loading shell without a loading boundary is the route tree (see buildAppPageElements). */
+  routeTreeOnlyPrefetchShell?: boolean;
+  /** Layouts the navigating client holds (see buildAppPageElements). */
+  mountedLayouts?: ReadonlySet<string> | null;
   /** Observe page metadata `searchParams` access for cache-safety classification. */
   observeMetadataSearchParamsAccess?: boolean;
   /** Whether generated metadata may stream into the response body. */
   serveStreamingMetadata?: boolean;
+  /**
+   * Wait for streamed metadata in `<head>`, for a document rendered whole
+   * before it's written, such as a background regeneration. Next.js does this
+   * for every static or ISR render. Its errors still reach the route's
+   * boundaries through the outlet.
+   */
+  placeStreamedMetadataInHead?: boolean;
   /** Whether streamed render errors must be sanitized for client transport. */
   isProduction?: boolean;
+  /**
+   * Receives the route's head once this render starts resolving it, so a
+   * special-error fallback after the render can reuse it rather than calling
+   * generateMetadata() again.
+   */
+  onHeadPrepared?: (head: AppPagePreparedRouteHead) => void;
 };
 
 export type BuildPageElementsOptions<
@@ -190,7 +338,6 @@ export type BuildPageElementsOptions<
   rootUnauthorizedModule?: TModule | null;
   /** File-based metadata routes (favicon, manifest, sitemap, etc.). */
   metadataRoutes: readonly MetadataFileRoute[];
-  layoutParamAccess?: AppLayoutParamAccessTracker;
   /**
    * Configured next.config `basePath`. Threaded through `resolveAppPageHead`
    * so file-based metadata route URLs emitted in <head> are prefixed.
@@ -200,29 +347,9 @@ export type BuildPageElementsOptions<
   trailingSlash?: boolean;
   /** Serialized next.config `htmlLimitedBots` regexp source. */
   htmlLimitedBots?: string;
+  /** The font rules and preloads the payload carries for a client navigation. */
+  routeFonts?: AppRouteFonts | null;
   scriptNonce?: string;
-};
-
-type AppPageNavigationParamModule = {
-  default?: unknown;
-};
-
-type AppPageNavigationParamSlot = {
-  default?: AppPageNavigationParamModule | null;
-  page?: AppPageNavigationParamModule | null;
-  slotPatternParts?: readonly string[] | null;
-  slotParamNames?: readonly string[] | null;
-};
-
-type AppPageNavigationParamRoute = {
-  params?: readonly string[] | null;
-  slots?: Readonly<Record<string, AppPageNavigationParamSlot>> | null;
-};
-
-type AppPageNavigationParamInterceptOptions = {
-  interceptPage?: unknown;
-  interceptParams?: AppPageParams | null;
-  interceptSlotKey?: string | null;
 };
 
 /**
@@ -246,7 +373,6 @@ export async function buildPageElements<
   TErrorModule extends AppPageErrorModule = AppPageErrorModule,
 >(options: BuildPageElementsOptions<TModule, TErrorModule>): Promise<AppElements> {
   const {
-    route,
     params,
     routePath,
     displayPathname = routePath,
@@ -257,7 +383,23 @@ export async function buildPageElements<
     rootUnauthorizedModule,
     metadataRoutes,
   } = options;
-  const slotParamOverrides = resolveSlotParamOverrides(route, routePath);
+  const rendersWholeInterceptingRoute =
+    options.pageRequest.opts?.rendersInterceptionSource === true &&
+    options.pageRequest.opts.rendersWholeInterceptingRoute === true;
+  // The intercepting route's tree stops at the slot owner's folder, and shows
+  // every slot but the intercepted one in its default state, whatever the
+  // owner's own pathname matches there.
+  const route = rendersWholeInterceptingRoute
+    ? toWholeInterceptingRouteRender(
+        options.route,
+        options.pageRequest.opts?.interceptSlotKey,
+        options.pageRequest.opts?.interceptOwnerDefault ?? null,
+      )
+    : options.route;
+  const slotParamOverrides = resolveSlotParamOverrides(
+    route,
+    resolveSlotParamsPathname(routePath, options.pageRequest.opts),
+  );
   const {
     opts,
     searchParams,
@@ -267,8 +409,13 @@ export async function buildPageElements<
     observeMetadataSearchParamsAccess = false,
     observePageSearchParamsAccess = false,
     isForceStatic = false,
+    isUncacheableRender = false,
+    routeTreeOnlyPrefetchShell = false,
+    mountedLayouts = null,
     serveStreamingMetadata,
+    placeStreamedMetadataInHead = false,
     isProduction = process.env.NODE_ENV === "production",
+    onHeadPrepared,
   } = pageRequest;
 
   const pageModule: AppPageModule | null | undefined = route.page;
@@ -280,7 +427,9 @@ export async function buildPageElements<
     opts?.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY && !!opts?.interceptPage;
   const effectivePageModule = isSiblingIntercept
     ? (opts!.interceptPage as AppPageModule | null | undefined)
-    : pageModule;
+    : rendersWholeInterceptingRoute
+      ? opts?.interceptOwnerDefault
+      : pageModule;
   // Resolve the component that will actually render. For a sibling intercept
   // this is the intercepting page's own default export — we deliberately do
   // NOT fall back to the source route's page component. Silently rendering a
@@ -290,9 +439,14 @@ export async function buildPageElements<
   // to `pageModule?.default` since `effectivePageModule === pageModule`.
   const EffectivePageComponent = effectivePageModule?.default;
   const effectiveParams = isSiblingIntercept ? (opts!.interceptParams ?? params) : params;
+  // A whole intercepting route's tree reaches its page through the slot, so
+  // its source page is the intercepting page's, without the slot's own
+  // segment, as Next.js reports it.
   const sourcePageSegments = isSiblingIntercept
     ? opts?.interceptSourcePageSegments
-    : route.routeSegments;
+    : rendersWholeInterceptingRoute && opts?.interceptSourcePageSegments
+      ? opts.interceptSourcePageSegments.filter((segment) => !segment.startsWith("@"))
+      : route.routeSegments;
   const semanticPageIdentity = isSiblingIntercept
     ? route.ids?.route && opts?.interceptGraphId && opts.interceptTargetPatternParts
       ? {
@@ -307,26 +461,44 @@ export async function buildPageElements<
       : null
     : undefined;
 
-  const hasPageModule = !!pageModule;
+  const hasPageModule = !!pageModule && !rendersWholeInterceptingRoute;
   const renderIdentity = createAppPageRenderIdentity({
     displayPathname,
     matchedRoutePathname: routePath,
     targetMatchedPathname: routePath,
     interceptionContext: opts?.interceptionContext ?? null,
-    interceptSourceMatchedUrl: opts?.interceptSourceMatchedUrl ?? null,
+    // The whole intercepting route keeps nothing of its source, so it is the
+    // target's own render, which the client commits as a normal navigation.
+    // Its source's pathname names another route, whose entries it never
+    // shares.
+    interceptSourceMatchedUrl: rendersWholeInterceptingRoute
+      ? null
+      : (opts?.interceptSourceMatchedUrl ?? null),
     // Sibling intercepts are full-page replacements with no slot proof.
     // Passing null here makes the payload carry interception:null so the
     // client planner commits the result as a normal navigation rather than
     // attempting slot-preservation validation (which would fail — the
     // synthetic __page slot has no real slot binding in the component tree).
-    interceptSlotId: isSiblingIntercept ? null : (opts?.interceptSlotId ?? null),
+    interceptSlotId:
+      isSiblingIntercept || rendersWholeInterceptingRoute ? null : (opts?.interceptSlotId ?? null),
   });
 
   // Surface a clear "no default export" error for whichever page will render:
-  // the source route page on a normal request, or the intercepting page for a
-  // sibling intercept. Without the `isSiblingIntercept` arm, an intercepting
-  // page missing its default export would silently render the source page.
-  if ((hasPageModule || isSiblingIntercept) && !EffectivePageComponent) {
+  // the source route page on a normal request, the intercepting page for a
+  // sibling intercept, or the owner's `default` for the whole intercepting
+  // route. Without the `isSiblingIntercept` arm, an intercepting page missing
+  // its default export would silently render the source page. An owner
+  // without a `default` file renders nothing in its children. The whole
+  // intercepting route's own page is its intercepting page, which would
+  // otherwise leave its slot to the slot's default.
+  const rendersOwnerDefault = rendersWholeInterceptingRoute && !!effectivePageModule;
+  const wholeRouteInterceptPage = rendersWholeInterceptingRoute
+    ? (opts?.interceptPage as AppPageModule | null | undefined)
+    : null;
+  if (
+    ((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
+    (wholeRouteInterceptPage && !wholeRouteInterceptPage.default)
+  ) {
     let noExportRootLayout: string | null = null;
     const noExportLayoutIds = route.layouts.map((_, index) =>
       AppElementsWire.encodeLayoutId(
@@ -359,6 +531,9 @@ export async function buildPageElements<
           rootLayoutTreePath: noExportRootLayout,
           routeId: renderIdentity.routeId,
           sourcePage: createAppPageSourcePage(sourcePageSegments),
+          wholeInterceptionSource: rendersWholeInterceptingRoute
+            ? renderIdentity.interceptionContext
+            : null,
         }),
         [renderIdentity.routeId]: createElement("div", null, "Page has no default export"),
       };
@@ -393,6 +568,10 @@ export async function buildPageElements<
               effectiveParams,
             ),
           ),
+          layoutsBesidePage: resolveInterceptLayoutsBesidePage(
+            opts?.interceptLayoutSegments,
+            opts?.interceptBranchSegments,
+          ),
           pageModule: effectivePageModule ?? null,
           params: effectiveParams,
           routeSegments: opts?.interceptSourcePageSegments ?? route.routeSegments ?? [],
@@ -419,19 +598,122 @@ export async function buildPageElements<
         ownerTreePosition: route.routeSegments?.length ?? 0,
       }
     : null;
+  // A slot intercept keeps the source route's head when a page comes before
+  // its slot on Next.js's findHeadInCache walk, such as the source page in
+  // `children`; otherwise the intercepting render heads the route, as a
+  // sibling intercept, which replaces `children`, always does. The server
+  // still resolves a hidden intercept's metadata, and its MetadataOutlet
+  // throws the intercept's errors, such as notFound(), inside the slot.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/router-reducer/reducers/find-head-in-cache.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+  const isSlotIntercept = opts?.interceptPage != null && !isSiblingIntercept;
+  const interceptSlotKey = isSlotIntercept ? (opts?.interceptSlotKey ?? null) : null;
+  const sourceParallelRouteInputs = interceptSlotKey
+    ? resolveActiveParallelRouteHeadInputs({
+        layoutTreePositions: route.layoutTreePositions,
+        params,
+        routeSegments: route.routeSegments ?? [],
+        slotParams: slotParamOverrides,
+        slots: route.slots ?? null,
+      })
+    : null;
+  const keepsSourceHead =
+    interceptSlotKey !== null &&
+    sourceParallelRouteInputs !== null &&
+    slotInterceptKeepsSourceHead({
+      interceptSlotKey,
+      route,
+      sourceParallelRoutes: sourceParallelRouteInputs,
+    });
+  const headParallelRouteInputs =
+    keepsSourceHead && sourceParallelRouteInputs
+      ? sourceParallelRouteInputs
+      : activeParallelRouteHeadInputs;
   const parallelRoutes = [
     ...(primaryParallelRouteHeadInput ? [primaryParallelRouteHeadInput.head] : []),
-    ...activeParallelRouteHeadInputs.map((input) => input.head),
+    ...headParallelRouteInputs.map((input) => input.head),
   ];
-  const metadataSearchParamsObserver = observeMetadataSearchParamsAccess
-    ? createAppPageSearchParamsObserver()
-    : undefined;
-  const preparedHead = prepareAppPageHead({
+  // The intercept continues its slot's branch past the layouts it shares with
+  // the visible branch, which resolves them once for both: the slot's own
+  // layout and any layout above both pages, like `@modal/feed/layout.tsx`
+  // over `@modal/feed/page.tsx` and `@modal/feed/(.)photo/page.tsx`.
+  const interceptHeadInput =
+    keepsSourceHead && interceptSlotKey
+      ? activeParallelRouteHeadInputs.find((input) => input.slotKey === interceptSlotKey)
+      : undefined;
+  const interceptSlotIndex = interceptHeadInput
+    ? headParallelRouteInputs.findIndex((input) => input.slotKey === interceptSlotKey)
+    : -1;
+  const hiddenParallelRoutes = interceptHeadInput
+    ? [
+        {
+          parallelRouteIndex:
+            interceptSlotIndex === -1
+              ? -1
+              : interceptSlotIndex + (primaryParallelRouteHeadInput ? 1 : 0),
+          route: interceptHeadInput.head,
+          sharedLayoutCount:
+            interceptSlotIndex === -1
+              ? 0
+              : countSharedLeadingLayouts(
+                  headParallelRouteInputs[interceptSlotIndex].head.layoutModules,
+                  interceptHeadInput.head.layoutModules,
+                ),
+        },
+      ]
+    : null;
+  // A slot intercept that heads the route still throws its own metadata
+  // errors in its page's segment, inside the slot, as Next.js's MetadataOutlet
+  // does in the subtree a navigation renders.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/walk-tree-with-flight-router-state.tsx
+  const outletSlotIndex =
+    interceptSlotKey !== null && !keepsSourceHead
+      ? headParallelRouteInputs.findIndex((input) => input.slotKey === interceptSlotKey)
+      : -1;
+  const outletParallelRouteIndex =
+    outletSlotIndex === -1 ? null : outletSlotIndex + (primaryParallelRouteHeadInput ? 1 : 0);
+  // Beneath a slot intercept, Next.js renders the intercepting route's tree:
+  // the layouts down to the slot's owner and the intercepting branch, with a
+  // default in every other slot. The client keeps the source page and the
+  // other slots it already shows, and the source's head when that heads the
+  // route, so none of them runs here, under the intercepted target's request.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/router-reducer/ppr-navigations.ts
+  const retainedSourceHead =
+    opts?.rendersInterceptionSource === true && interceptSlotKey !== null
+      ? resolveInterceptionSourceHead({
+          interceptSlotKey,
+          parallelRouteHeadInputs: activeParallelRouteHeadInputs,
+          route,
+        })
+      : null;
+  if (opts?.rendersInterceptionSource === true && isSlotIntercept && retainedSourceHead === null) {
+    throw new Error(
+      `[vinext] Missing the intercepted slot ${String(interceptSlotKey)} on ${route.pattern}`,
+    );
+  }
+  const metadataSearchParamsObserver = createAppPageMetadataSearchParamsObserver(
+    observeMetadataSearchParamsAccess,
+  );
+  const headFileMetadata = resolveInterceptHeadFileMetadata({
+    interceptParams: opts?.interceptParams ?? null,
+    interceptSourceMatchedUrl: opts?.interceptSourceMatchedUrl ?? null,
+    interceptSourcePageSegments: opts?.interceptSourcePageSegments ?? null,
+    isSiblingIntercept,
+    // Beneath its source, the render is of the intercepting tree; rendered
+    // whole, the intercept's tree heads the route only when no page comes first.
+    interceptSlotKey: retainedSourceHead || !keepsSourceHead ? interceptSlotKey : null,
+    metadataRoutes,
+    params,
+    route,
+  });
+  const sourceHeadOptions = {
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath ?? "",
+    ...headFileMetadata,
+    hiddenParallelRoutes,
     layoutModules: route.layouts,
     layoutTreePositions: route.layoutTreePositions,
-    metadataRoutes,
+    outletParallelRouteIndex,
     pageModule: isSiblingIntercept ? null : (effectivePageModule ?? null),
     parallelRoutes,
     params: effectiveParams,
@@ -439,126 +721,87 @@ export async function buildPageElements<
     routeSegments: route.routeSegments ?? null,
     searchParams,
     searchParamsObserver: metadataSearchParamsObserver,
-  });
-  const { hasDynamicMetadata, pageSearchParams } = preparedHead;
+  };
+  // The intercepting page's own errors still reach its outlet in the slot.
+  const headOptions = retainedSourceHead
+    ? {
+        ...sourceHeadOptions,
+        hiddenParallelRoutes: null,
+        layoutModules: retainedSourceHead.layoutModules,
+        layoutTreePositions: retainedSourceHead.layoutTreePositions,
+        outletParallelRouteIndex: 0,
+        // The whole intercepting route's children are the owner's default,
+        // whose metadata Next.js resolves as that tree's page.
+        pageModule: rendersWholeInterceptingRoute ? (effectivePageModule ?? null) : null,
+        parallelRoutes: [retainedSourceHead.interceptInput.head],
+      }
+    : sourceHeadOptions;
+  const retainsInterceptionSource =
+    headOptions !== sourceHeadOptions && !rendersWholeInterceptingRoute;
+  const retainsSourceHead = retainsInterceptionSource && keepsSourceHead;
+  const hasDynamicMetadata = hasAppPageDynamicMetadata(headOptions);
+  const { pageSearchParams } = collectAppPageSearchParams(searchParams);
   const streamGeneratedHead =
     serveStreamingMetadata ??
     shouldServeStreamingMetadata(
       pageRequest.request.headers.get("user-agent") ?? "",
       options.htmlLimitedBots,
     );
-  const metadataPlacement = hasDynamicMetadata && streamGeneratedHead ? "body" : "head";
-  // Streaming HTML and Flight responses share the unresolved promise between
-  // the Suspense tag branch and its in-boundary error outlet. Late navigation
-  // signals remain encoded in the Flight digest; response headers are only an
-  // early optimization and must not make generated metadata block navigation.
-  const shouldDeferMetadata = metadataPlacement === "body";
-  const streamingMetadata = shouldDeferMetadata
-    ? isProduction
-      ? preparedHead.metadata.catch((error) => {
-          throw sanitizeErrorForClient(error, "production");
-        })
-      : preparedHead.metadata
-    : null;
-  // Viewport resolution can keep us below from wiring the paired outlet for
-  // another event-loop turn. Observe an early metadata rejection immediately;
-  // the original promise remains rejected for the real outlet consumer.
-  void streamingMetadata?.catch(() => null);
+  const metadataPlacement =
+    hasDynamicMetadata && streamGeneratedHead && !placeStreamedMetadataInHead ? "body" : "head";
 
-  const resolveNotFoundFallbackPlanOptions = () => {
-    const routeBoundaryModule = route.notFound;
-    const parentBoundary = resolveAppPageParentHttpAccessBoundary({
-      layoutIndex: route.layouts.length,
-      rootForbiddenModule,
-      rootNotFoundModule,
-      rootUnauthorizedModule,
-      routeForbiddenModules: route.forbiddens,
-      routeNotFoundModules: route.notFounds,
-      routeUnauthorizedModules: route.unauthorizeds,
-      statusCode: 404,
-    });
-    const boundaryModule = routeBoundaryModule ?? parentBoundary.module;
-    const boundaryTreePosition = routeBoundaryModule
-      ? route.notFoundTreePosition
-      : parentBoundary.layoutIndex === null
-        ? null
-        : route.layoutTreePositions?.[parentBoundary.layoutIndex];
-    const boundaryParams =
-      boundaryModule && boundaryTreePosition != null
-        ? resolveAppPageSegmentParams(
-            route.routeSegments ?? [],
-            boundaryTreePosition,
-            effectiveParams,
-          )
-        : {};
-    return {
-      boundaryModule,
-      boundaryParams,
-      boundaryRouteSegments: (route.routeSegments ?? []).slice(0, boundaryTreePosition ?? 0),
-      errorConvention: "not-found" as const,
-      layoutModules: route.layouts,
-      layoutTreePositions: route.layoutTreePositions,
-      parallelBranches: activeParallelRouteHeadInputs,
-      params: effectiveParams,
-      primaryParallelBranch: primaryParallelRouteHeadInput,
-      routeSegments: route.routeSegments ?? null,
-    };
-  };
-
-  let viewportErrorOutlet: Promise<never> | null = null;
-  let metadataErrorOutlet: Promise<never> | null = null;
-  const resolveMetadataErrorTags = async (error: unknown) => {
-    const specialError = resolveAppPageSpecialError(error);
-    if (specialError?.kind !== "http-access-fallback") return null;
-
-    // Next resolves the not-found metadata convention for every HTTP access
-    // fallback. Errors from that fallback tag branch are suppressed because
-    // the original digest is still rethrown by the paired outlet.
-    return resolveHttpAccessFallbackMetadata({
+  const toClientError = (error: unknown) =>
+    isProduction ? sanitizeErrorForClient(error, "production") : error;
+  // generateMetadata() and generateViewport() run when Flight first renders the
+  // head, inside the render rather than before it, as in Next.js. React's
+  // cache() memoises a value per Flight request, so the head, its streamed body
+  // tags and its error outlet share one resolution, and the cache() loaders it
+  // calls share their values with the page. A separate render (a PPR warm-up,
+  // a revalidation) gets its own.
+  const resolveHead = cache((): AppPageRouteHead & { interceptOutlet: Promise<null> } => {
+    const preparedHead = prepareAppPageHead(headOptions);
+    // Errors from the not-found fallback are suppressed because the original
+    // digest is still rethrown by the paired outlet.
+    const recoveredHead = recoverAppPageRouteHead(preparedHead, {
       applyFileBasedMetadata: options.applyFileBasedMetadata,
       basePath: options.basePath ?? "",
-      ...resolveNotFoundFallbackPlanOptions(),
-      metadataRoutes,
+      ...headFileMetadata,
+      // The not-found head recovers from the same branches as the visible
+      // head: the source tree's, when a slot intercept keeps the source head.
+      resolvePlanOptions: () =>
+        createRouteNotFoundHeadPlanOptions(
+          retainedSourceHead
+            ? {
+                parallelBranches: [retainedSourceHead.interceptInput],
+                params: effectiveParams,
+                primaryParallelBranch: null,
+                rootNotFoundModule,
+                route: retainedSourceHead.notFoundRoute,
+              }
+            : {
+                parallelBranches: headParallelRouteInputs,
+                params: effectiveParams,
+                primaryParallelBranch: primaryParallelRouteHeadInput,
+                rootNotFoundModule,
+                route,
+              },
+        ),
       routePath: route.pattern,
-    }).catch(() => null);
-  };
-  const [resolvedMetadata, resolvedViewport] = await Promise.all([
-    shouldDeferMetadata
-      ? Promise.resolve(null)
-      : preparedHead.metadata.catch((error) => {
-          metadataErrorOutlet = Promise.reject(
-            isProduction ? sanitizeErrorForClient(error, "production") : error,
-          );
-          void metadataErrorOutlet.catch(() => null);
-          return resolveMetadataErrorTags(error);
-        }),
-    preparedHead.viewport.catch(async (error) => {
-      const specialError = resolveAppPageSpecialError(error);
-
-      viewportErrorOutlet = Promise.reject(
-        isProduction ? sanitizeErrorForClient(error, "production") : error,
-      );
-      void viewportErrorOutlet.catch(() => null);
-      return specialError?.kind === "http-access-fallback"
-        ? resolveHttpAccessFallbackViewport(resolveNotFoundFallbackPlanOptions()).catch(() => ({}))
-        : {};
-    }),
-  ]);
-  const streamingMetadataTags = shouldDeferMetadata
-    ? preparedHead.metadata.catch(resolveMetadataErrorTags)
-    : null;
-  const streamingMetadataOutletInputs = [
-    streamingMetadata,
-    metadataErrorOutlet,
-    viewportErrorOutlet,
-  ]
-    .filter((promise) => promise !== null)
-    .map((promise) => Promise.resolve(promise));
-  const streamingMetadataOutlet =
-    streamingMetadataOutletInputs.length > 0
-      ? Promise.all(streamingMetadataOutletInputs).then(() => null)
-      : null;
-  void streamingMetadataOutlet?.catch(() => null);
+    });
+    onHeadPrepared?.({ ...recoveredHead, metadataPlacement });
+    // Late navigation signals reach the client through the outlet's Flight
+    // digest, inside the route's boundaries.
+    const outlet = preparedHead.routeErrors.then(null, (error: unknown) => {
+      throw toClientError(error);
+    });
+    void outlet.catch(() => null);
+    // A slot intercept's own signals reach its outlet inside the slot instead.
+    const interceptOutlet = preparedHead.hiddenErrors.then(null, (error: unknown) => {
+      throw toClientError(error);
+    });
+    void interceptOutlet.catch(() => null);
+    return { ...recoveredHead, interceptOutlet, outlet };
+  });
 
   const pageProps: Record<string, unknown> = { params: makeThenableParams(effectiveParams) };
   const pageTreePosition = (sourcePageSegments ?? route.routeSegments ?? []).length;
@@ -580,13 +823,16 @@ export async function buildPageElements<
   const hasEmptyClientPageSearchParams =
     isForceStatic || (isProduction && process.env.__NEXT_CONFIG_OUTPUT === "export");
   const pageRenderDependency =
-    EffectivePageComponent && !isReactOwnedAppComponent(EffectivePageComponent)
+    !retainsInterceptionSource &&
+    EffectivePageComponent &&
+    !isReactOwnedAppComponent(EffectivePageComponent)
       ? createAppPageRenderDependency()
       : null;
   const createPageElement = (
     PageComponent: AppPageComponent,
     props: Readonly<Record<string, unknown>>,
     renderDependency?: AppPageRenderDependency | null,
+    tagError?: (error: unknown) => unknown,
   ) => {
     if (searchParams && isAppClientReference(PageComponent)) {
       // Like Next.js's ClientPageRoot, a client page gets `searchParams` where
@@ -617,6 +863,23 @@ export async function buildPageElements<
       return createElement(PageComponent, withUseCachePageMarker(PageComponent, invocationProps));
     }
 
+    return createElement(
+      createPageInvoker(
+        PageComponent,
+        props,
+        renderDependency,
+        tagError,
+      ) as unknown as AppPageComponent,
+    );
+  };
+  // A server page's invocation, which releases its render dependency and tags
+  // what the page throws with where it renders.
+  const createPageInvoker = (
+    PageComponent: AppPageComponent,
+    props: Readonly<Record<string, unknown>>,
+    renderDependency?: AppPageRenderDependency | null,
+    tagError?: (error: unknown) => unknown,
+  ) => {
     const PageInvoker = () => {
       const invocationProps: Record<string, unknown> = { ...props };
       if (searchParams) {
@@ -631,6 +894,7 @@ export async function buildPageElements<
         const result = invokeAppComponent(
           PageComponent,
           withUseCachePageMarker(PageComponent, invocationProps),
+          tagError,
         );
         if (isPromiseLike(result)) {
           if (renderDependency) {
@@ -641,13 +905,19 @@ export async function buildPageElements<
             // an ancestor Suspense boundary into a blocking render.
             void Promise.resolve().then(() => renderDependency.release());
           }
-          return Promise.resolve(result).then((resolvedResult) =>
-            renderDependency
-              ? renderAfterAppDependencies(
-                  resolvedResult as React.ReactNode,
-                  renderDependency.resultDependencies,
-                )
-              : (resolvedResult as React.ReactNode),
+          return Promise.resolve(result).then(
+            (resolvedResult) =>
+              renderDependency
+                ? renderAfterAppDependencies(
+                    resolvedResult as React.ReactNode,
+                    renderDependency.resultDependencies,
+                  )
+                : (resolvedResult as React.ReactNode),
+            tagError === undefined
+              ? undefined
+              : (error: unknown) => {
+                  throw tagError(error);
+                },
           );
         }
         renderDependency?.release();
@@ -671,28 +941,57 @@ export async function buildPageElements<
           throw error;
         }
         renderDependency?.release();
-        throw error;
+        throw tagError === undefined ? error : tagError(error);
       }
     };
-    return createElement(PageInvoker as unknown as AppPageComponent);
+    return PageInvoker;
   };
   const pageSearchParamsThenable = searchParams ? makeThenableParams(pageSearchParams) : undefined;
 
-  const mountedSlotIds = mountedSlotsHeader ? new Set(mountedSlotsHeader.split(" ")) : null;
+  const mountedSlots = parseMountedSlotsHeader(mountedSlotsHeader);
 
-  const slotOverrides = buildSlotOverrides(route, params, routePath, opts);
+  // Next.js renders a page's MetadataOutlet in the page's own segment, so a
+  // slot intercept's generateMetadata() signal reaches the intercepting route's
+  // boundaries inside the slot, and the source page stays beside it.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+  const interceptMetadataOutlet =
+    headOptions.hiddenParallelRoutes || headOptions.outletParallelRouteIndex !== null
+      ? (() => {
+          const outlet = createElement(AppPageInterceptMetadataOutlet, {
+            head: createAppPageRouteHeadRef(resolveHead),
+          });
+          return streamGeneratedHead ? createElement(Suspense, { fallback: null }, outlet) : outlet;
+        })()
+      : null;
+  const slotOverrides = buildSlotOverrides(route, params, routePath, opts, interceptMetadataOutlet);
   // For sibling intercepts, wrap the intercepting page in any layouts that
   // live under the interception marker directory (interceptLayouts). In Next.js
   // the intercepting route's segment layouts wrap the intercepting page; the
   // slot-based path handles this inside buildSlotOverrides/app-page-route-wiring,
   // but sibling intercepts bypass that path entirely. We apply the wrapping here
   // so a layout.tsx adjacent to the (.) / (..) / (...) marker dir is respected.
-  const createSiblingInterceptElement = (): ReturnType<typeof createElement> | null => {
-    let element: ReturnType<typeof createElement> | null =
-      isSiblingIntercept && EffectivePageComponent
-        ? createPageElement(EffectivePageComponent, pageProps, pageRenderDependency)
+  // The head's error outlet renders beside the intercepting page, as Next.js's
+  // MetadataOutlet does in the page segment, so the intercepting route's own
+  // boundaries catch its generateMetadata() errors too.
+  const createSiblingInterceptElement = (
+    metadataOutlet: React.ReactNode,
+  ): ReturnType<typeof createElement> | null => {
+    if (!isSiblingIntercept || !EffectivePageComponent) return null;
+    const pageSlot =
+      pageRenderDependency && opts?.interceptLayouts?.some((layoutModule) => layoutModule?.default)
+        ? createSiblingInterceptPageSlot(
+            createPageInvoker(EffectivePageComponent, pageProps, pageRenderDependency),
+            pageRenderDependency.release,
+          )
         : null;
-    if (!isSiblingIntercept || element === null) return element;
+    let element: ReturnType<typeof createElement> = createElement(
+      Fragment,
+      null,
+      pageSlot
+        ? createElement(pageSlot.Outlet)
+        : createPageElement(EffectivePageComponent, pageProps, pageRenderDependency),
+      metadataOutlet,
+    );
 
     const layoutIndexesByTreePosition = new Map<number, number[]>();
     for (const [index, layoutModule] of (opts?.interceptLayouts ?? []).entries()) {
@@ -708,8 +1007,53 @@ export async function buildPageElements<
       const treePosition = opts?.interceptLoadingTreePositions?.[index];
       if (treePosition !== undefined) loadingIndexesByTreePosition.set(treePosition, index);
     }
+    // Each not-found.tsx in the intercepting route, and its nearest
+    // forbidden.tsx and unauthorized.tsx, belong to their own segments, as in
+    // Next.js, so they catch the intercepting page's signals inside that
+    // segment's layout, before the source route's boundaries. Innermost first,
+    // in Next.js's per-segment order: NotFound, then Forbidden, then
+    // Unauthorized.
+    const notFoundsByTreePosition = new Map<number, NonNullable<TModule["default"]>>();
+    for (const [index, notFoundModule] of (opts?.interceptNotFounds ?? []).entries()) {
+      const treePosition = opts?.interceptNotFoundTreePositions?.[index];
+      if (notFoundModule?.default && treePosition !== undefined) {
+        notFoundsByTreePosition.set(treePosition, notFoundModule.default);
+      }
+    }
+    const accessBoundaries = [
+      ...(opts?.interceptForbiddens ?? []).map(
+        (module, index) =>
+          [module, opts?.interceptForbiddenTreePositions?.[index], ForbiddenBoundary] as const,
+      ),
+      ...(opts?.interceptUnauthorizeds ?? []).map(
+        (module, index) =>
+          [
+            module,
+            opts?.interceptUnauthorizedTreePositions?.[index],
+            UnauthorizedBoundary,
+          ] as const,
+      ),
+    ];
+    const accessBoundaryTreePositions = accessBoundaries.flatMap(([module, treePosition]) =>
+      module?.default && treePosition != null ? [treePosition] : [],
+    );
+    // Its error.tsx files, outside those, catch its page's errors and its
+    // generateMetadata() errors inside their own segments too.
+    const errorsByTreePosition = new Map<number, NonNullable<AppPageErrorModule["default"]>>();
+    for (const [index, errorModule] of (opts?.interceptErrors ?? []).entries()) {
+      const treePosition = opts?.interceptErrorTreePositions?.[index];
+      if (errorModule?.default && treePosition !== undefined) {
+        errorsByTreePosition.set(treePosition, errorModule.default);
+      }
+    }
     const treePositions = Array.from(
-      new Set([...layoutIndexesByTreePosition.keys(), ...loadingIndexesByTreePosition.keys()]),
+      new Set([
+        ...layoutIndexesByTreePosition.keys(),
+        ...loadingIndexesByTreePosition.keys(),
+        ...accessBoundaryTreePositions,
+        ...notFoundsByTreePosition.keys(),
+        ...errorsByTreePosition.keys(),
+      ]),
     ).sort((left, right) => left - right);
 
     for (let index = treePositions.length - 1; index >= 0; index--) {
@@ -719,6 +1063,31 @@ export async function buildPageElements<
         loadingIndex === undefined ? null : opts?.interceptLoadings?.[loadingIndex]?.default;
       if (LoadingComponent) {
         element = createElement(Suspense, { fallback: createElement(LoadingComponent) }, element);
+      }
+      const NotFoundComponent = notFoundsByTreePosition.get(treePosition);
+      if (NotFoundComponent) {
+        element = createElement(NotFoundBoundary, {
+          fallback: createElement(NotFoundComponent),
+          // oxlint-disable-next-line react/no-children-prop
+          children: element,
+        });
+      }
+      for (const [module, boundaryTreePosition, AccessBoundary] of accessBoundaries) {
+        const FallbackComponent = module?.default;
+        if (!FallbackComponent || boundaryTreePosition !== treePosition) continue;
+        element = createElement(AccessBoundary, {
+          fallback: createElement(FallbackComponent),
+          // oxlint-disable-next-line react/no-children-prop
+          children: element,
+        });
+      }
+      const ErrorComponent = errorsByTreePosition.get(treePosition);
+      if (ErrorComponent) {
+        element = createElement(ErrorBoundary, {
+          fallback: ErrorComponent,
+          // oxlint-disable-next-line react/no-children-prop
+          children: element,
+        });
       }
 
       const layoutIndexes = layoutIndexesByTreePosition.get(treePosition) ?? [];
@@ -742,26 +1111,49 @@ export async function buildPageElements<
         );
         element = createElement(
           LayoutComponent,
-          { params: makeThenableParams(interceptLayoutParams) },
+          withUseCacheLayoutMarker(LayoutComponent, {
+            params: makeThenableParams(interceptLayoutParams),
+          }),
           element,
         );
       }
     }
-    return element;
+    return pageSlot
+      ? createElement(Fragment, null, createElement(pageSlot.Starter), element)
+      : element;
   };
 
   return traceCreateComponentTree(() => {
     if (effectivePageModule) {
       traceGetLayoutOrPageModule(APP_PAGE_SEGMENT_KEY, () => effectivePageModule);
     }
-    const siblingInterceptElement = createSiblingInterceptElement();
     return buildAppPageElements({
-      element: isSiblingIntercept
-        ? siblingInterceptElement
-        : EffectivePageComponent
-          ? createPageElement(EffectivePageComponent, pageProps, pageRenderDependency)
-          : null,
-      createPageElement,
+      element:
+        !isSiblingIntercept && !retainsInterceptionSource && EffectivePageComponent
+          ? createPageElement(
+              EffectivePageComponent,
+              pageProps,
+              pageRenderDependency,
+              tagAppPagePageError,
+            )
+          : rendersWholeInterceptingRoute
+            ? // Without a `default`, Next.js renders nothing in the
+              // intercepting route's children. The keyed fragment keeps the
+              // entry apart from a loading shell's, which carries no page.
+              createElement(Fragment, { key: "default" })
+            : null,
+      renderElementWithMetadataOutlet:
+        isSiblingIntercept && EffectivePageComponent ? createSiblingInterceptElement : null,
+      createPageElement(component, props, slotLayoutIndex, slotNotFoundBoundary) {
+        return createPageElement(
+          component,
+          props,
+          null,
+          slotLayoutIndex === undefined
+            ? undefined
+            : (error) => tagAppPageSlotError(error, slotLayoutIndex, slotNotFoundBoundary),
+        );
+      },
       // Fall back to vinext's built-in default global error module so that
       // uncaught client render errors are caught by the route-level
       // <ErrorBoundary> wrapper in app-page-route-wiring.tsx, mirroring
@@ -769,25 +1161,40 @@ export async function buildPageElements<
       globalErrorModule:
         globalErrorModule ?? (DEFAULT_GLOBAL_ERROR_MODULE as unknown as TErrorModule),
       isRscRequest,
+      isUncacheableRender,
+      routeTreeOnlyPrefetchShell,
       interceptionId: opts?.interceptionId ?? null,
-      layoutParamAccess: options.layoutParamAccess,
-      mountedSlotIds,
+      interceptionSourceRetention: retainsInterceptionSource
+        ? {
+            ownerTreePosition: retainedSourceHead?.ownerTreePosition ?? null,
+            retainsHead: retainsSourceHead,
+            retainsPage: EffectivePageComponent != null,
+          }
+        : null,
+      mountedLayouts,
+      mountedSlots,
       makeThenableParams,
       matchedParams: params,
       pageRenderDependency,
       metadataPlacement,
-      resolvedMetadata,
+      resolveHead,
       resolvedMetadataPathname: routePath,
-      resolvedViewport,
+      routeFonts: options.routeFonts ?? null,
       scriptNonce: options.scriptNonce,
-      streamingMetadata,
-      streamingMetadataOutlet,
       streamingMetadataOutletSuspended: streamGeneratedHead,
-      streamingMetadataTags,
       renderIdentity,
       routePath,
       semanticPageIdentity,
       semanticInterceptionTargetRouteId: opts?.interceptTargetRouteGraphId ?? null,
+      siblingInterceptSegmentKeys: isSiblingIntercept
+        ? resolveSiblingInterceptSegmentKeys(
+            sourcePageSegments,
+            route.routeSegments,
+            opts,
+            params,
+            effectiveParams,
+          )
+        : null,
       sourcePageSegments,
       rootNotFoundModule: rootNotFoundModule ?? null,
       rootForbiddenModule: rootForbiddenModule ?? null,
@@ -797,8 +1204,33 @@ export async function buildPageElements<
       slotOverrides,
       renderMode,
       trailingSlash: options.trailingSlash,
+      wholeInterceptionSource: rendersWholeInterceptingRoute
+        ? renderIdentity.interceptionContext
+        : null,
     });
   });
+}
+
+/**
+ * The pathname a route's slots take their own params from. Beneath a slot
+ * intercept the route renders for the source, under the target's URL, and the
+ * client keeps the source's other slots as the source's own render gave them,
+ * with params from the source's pathname. It stays as the client sent it, the
+ * form the payload's route identity takes too.
+ */
+function resolveSlotParamsPathname(
+  routePath: string,
+  opts: AppPageInterceptOptions | null | undefined,
+): string {
+  if (
+    opts?.rendersInterceptionSource !== true ||
+    !opts.interceptSourceMatchedUrl ||
+    !opts.interceptSlotKey ||
+    opts.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY
+  ) {
+    return routePath;
+  }
+  return opts.interceptSourceMatchedUrl.split("?")[0];
 }
 
 /**
@@ -811,15 +1243,16 @@ export async function buildPageElements<
  *    slot-scoped params, which `app-page-route-wiring` then hands to the
  *    slot page instead of the route's matched params.
  *
- * `routePath` is the already-normalized request pathname (basePath stripped,
- * RSC suffix removed). Re-parsing `request.url` here would re-introduce the
- * basePath and silently break the match for any app that configures one.
+ * `routePath` is the already-normalized request pathname (basePath stripped).
+ * Re-parsing `request.url` here would re-introduce the basePath and silently
+ * break the match for any app that configures one.
  */
 function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends AppPageErrorModule>(
   route: AppPageBuildRoute<TModule, TErrorModule>,
   routeParams: AppPageParams,
   routePath: string,
   opts?: AppPageInterceptOptions<TModule> | null,
+  interceptMetadataOutlet?: React.ReactNode,
 ): Readonly<Record<string, AppPageSlotOverride<TModule>>> | null {
   const overrides: Record<string, AppPageSlotOverride<TModule>> = {};
 
@@ -835,26 +1268,98 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
         opts.interceptSourcePageSegments,
         opts.interceptSlotKey,
       ),
+      forbiddenModules: opts.interceptForbiddens ?? null,
+      forbiddenTreePositions: opts.interceptForbiddenTreePositions ?? null,
       layoutModules: opts.interceptLayouts || null,
       layoutSegments: opts.interceptLayoutSegments ?? null,
       loadingModules: opts.interceptLoadings || null,
       loadingTreePositions: opts.interceptLoadingTreePositions ?? null,
+      metadataOutlet: interceptMetadataOutlet ?? null,
+      notFoundModules: opts.interceptNotFounds ?? null,
+      notFoundTreePositions: opts.interceptNotFoundTreePositions ?? null,
       pageModule: opts.interceptPage,
       params: opts.interceptParams || routeParams,
       routeSegments: resolveInterceptedSlotSegments(
         opts.interceptSourcePageSegments,
         opts.interceptSlotKey,
       ),
+      unauthorizedModules: opts.interceptUnauthorizeds ?? null,
+      unauthorizedTreePositions: opts.interceptUnauthorizedTreePositions ?? null,
+      errorModules: opts.interceptErrors ?? null,
+      errorTreePositions: opts.interceptErrorTreePositions ?? null,
     };
   }
 
-  const slotParamOverrides = resolveSlotParamOverrides(route, routePath);
+  const slotParamOverrides = resolveSlotParamOverrides(
+    route,
+    resolveSlotParamsPathname(routePath, opts),
+  );
   for (const [slotKey, params] of Object.entries(slotParamOverrides ?? {})) {
     const existing = overrides[slotKey];
     overrides[slotKey] = existing ? { ...existing, params: existing.params ?? params } : { params };
   }
 
   return Object.keys(overrides).length > 0 ? overrides : null;
+}
+
+/**
+ * The state key of each segment a sibling intercept's levels retain, from the
+ * app root down to the segment its element renders, so its Activity lists key
+ * like Next.js's for the intercepting route: the marker segment carries its
+ * marker, and a dynamic marker segment keys per value. The intercepting
+ * route's own layouts and boundaries render inside its page element, so the
+ * levels stop above the first of them.
+ */
+export function resolveSiblingInterceptSegmentKeys(
+  sourcePageSegments: readonly string[] | null | undefined,
+  routeSegments: readonly string[] | null | undefined,
+  opts: AppPageInterceptOptions | null | undefined,
+  routeParams: AppPageParams,
+  interceptParams: AppPageParams,
+): readonly string[] | null {
+  if (!sourcePageSegments || !routeSegments) return null;
+  const markerIndex = sourcePageSegments.findIndex((segment) =>
+    APP_PAGE_INTERCEPTION_MARKER_TRAVERSALS.some(({ prefix }) => segment.startsWith(prefix)),
+  );
+  if (markerIndex < 0) return null;
+  // The levels above the marker are the rendered route's own spine. Only key
+  // them by the intercepting route when that spine is exactly the marker's
+  // parent directory; any other source keeps its route template keys.
+  if (
+    routeSegments.length !== markerIndex ||
+    routeSegments.some((segment, index) => segment !== sourcePageSegments[index])
+  ) {
+    return null;
+  }
+  // Intercept tree positions count from the directory that owns the marker.
+  const branchTreePositions = [
+    ...(opts?.interceptLayouts ?? []).flatMap((layoutModule, index) =>
+      layoutModule?.default ? [opts?.interceptLayoutSegments?.[index]?.length ?? 0] : [],
+    ),
+    ...(opts?.interceptLoadingTreePositions ?? []),
+    ...(opts?.interceptNotFoundTreePositions ?? []),
+    ...(opts?.interceptForbiddenTreePositions ?? []),
+    ...(opts?.interceptUnauthorizedTreePositions ?? []),
+    ...(opts?.interceptErrorTreePositions ?? []),
+  ];
+  const segmentCount = Math.max(
+    markerIndex,
+    Math.min(sourcePageSegments.length, markerIndex + Math.min(...branchTreePositions) - 1),
+  );
+  return sourcePageSegments.slice(0, segmentCount).map((segment, index) => {
+    const marker =
+      index === markerIndex
+        ? APP_PAGE_INTERCEPTION_MARKER_TRAVERSALS.find(({ prefix }) => segment.startsWith(prefix))
+        : undefined;
+    return resolveAppPageSemanticSegmentStateKey(
+      {
+        marker: marker?.prefix ?? null,
+        paramSource: "route",
+        segment: marker ? segment.slice(marker.prefix.length) : segment,
+      },
+      index < markerIndex ? routeParams : interceptParams,
+    );
+  });
 }
 
 export const APP_PAGE_INTERCEPTION_MARKER_TRAVERSALS = [
@@ -988,94 +1493,97 @@ export function resolveInterceptedSlotSegments(
   return routeSegments;
 }
 
-export function resolveSlotParamOverrides(
-  route: AppPageNavigationParamRoute,
-  routePath: string,
-): Readonly<Record<string, AppPageParams>> | null {
-  const overrides: Record<string, AppPageParams> = {};
-  const slots = route.slots;
-  if (slots) {
-    let urlParts: string[] | null = null;
-    const routeParamSet = collectParamNameSet(route.params);
-    for (const [slotKey, slot] of Object.entries(slots)) {
-      const patternParts = slot.slotPatternParts;
-      const paramNames = slot.slotParamNames;
-      if (!patternParts || patternParts.length === 0) continue;
-      // Skip when every slot param is already a route param — the route's
-      // matched params already carry the values the slot page expects.
-      // Empty `paramNames` (slot pattern has no dynamic markers) also skips:
-      // there's nothing to extract, so the route's matched params suffice.
-      if (paramNames && paramNames.every((name) => routeParamSet.has(name))) continue;
-
-      if (urlParts === null) {
-        urlParts = routePath.split("/").filter(Boolean);
-      }
-      const matched = matchRoutePattern(urlParts, patternParts);
-      if (!matched) continue;
-
-      overrides[slotKey] = matched;
-    }
-  }
-
-  return Object.keys(overrides).length > 0 ? overrides : null;
+/**
+ * The not-found file nearest the intercepted slot's owner, at or above it: the
+ * route's own when it sits there, or else the deepest segment's, which can sit
+ * on a segment without a layout.
+ */
+function resolveRetainedSourceNotFound<TModule>(
+  route: {
+    notFound?: TModule | null;
+    notFoundTreePosition?: number | null;
+    segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
+    segmentNotFoundTreePositions?: readonly number[] | null;
+  },
+  ownerTreePosition: number | undefined,
+): { notFound: TModule | null; notFoundTreePosition: number | null } {
+  if (ownerTreePosition === undefined) return { notFound: null, notFoundTreePosition: null };
+  const { file, treePosition } = resolveOwnerLevelAccessFile(
+    route.notFound,
+    route.notFoundTreePosition,
+    route.segmentNotFounds,
+    route.segmentNotFoundTreePositions,
+    ownerTreePosition,
+  );
+  return { notFound: file, notFoundTreePosition: treePosition };
 }
 
-function mergeAppPageParams(target: AppPageParams, source: AppPageParams): void {
-  for (const [key, value] of Object.entries(source)) {
-    target[key] = value;
-  }
-}
+/** The parts of a route the head of a render of an interception's source reads. */
+type InterceptionSourceHeadRoute<TModule> = {
+  layoutTreePositions?: readonly number[] | null;
+  layouts: readonly (TModule | null | undefined)[];
+  notFound?: TModule | null;
+  notFoundTreePosition?: number | null;
+  notFounds?: readonly (TModule | null | undefined)[] | null;
+  routeSegments?: readonly string[] | null;
+  segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
+  segmentNotFoundTreePositions?: readonly number[] | null;
+  slots?: Readonly<
+    Record<
+      string,
+      { layoutIndex?: number; name?: string | null; ownerTreePosition?: number | null }
+    >
+  > | null;
+};
 
-function isDefaultExportModule(module: unknown): module is AppPageNavigationParamModule {
-  return typeof module === "object" && module !== null;
-}
-
-function hasDefaultExport(module: unknown): boolean {
-  if (!isDefaultExportModule(module)) return false;
-  return module?.default !== null && module?.default !== undefined;
-}
-
-export function resolveAppPageNavigationParams(
-  route: AppPageNavigationParamRoute,
-  routeParams: AppPageParams,
-  routePath: string,
-  opts?: AppPageNavigationParamInterceptOptions | null,
-): AppPageParams {
-  const navigationParams: AppPageParams = { ...routeParams };
-  const slotParamOverrides = resolveSlotParamOverrides(route, routePath);
-
-  for (const [slotKey, slot] of Object.entries(route.slots ?? {})) {
-    const isInterceptedSlot =
-      opts?.interceptSlotKey === slotKey &&
-      opts.interceptSlotKey !== SIBLING_PAGE_INTERCEPT_SLOT_KEY &&
-      hasDefaultExport(opts.interceptPage);
-    // A slot is considered active here if it exports a default component (page or fallback).
-    // This is distinct from the optimistic-routing path (which keys off manifest bindings)
-    // and the route graph (which keys off pagePath existence), but functionally equivalent
-    // for param extraction today since default-only slots do not specify pattern parts.
-    if (!isInterceptedSlot && !hasDefaultExport(slot.page) && !hasDefaultExport(slot.default)) {
-      continue;
-    }
-
-    mergeAppPageParams(
-      navigationParams,
-      isInterceptedSlot
-        ? (opts?.interceptParams ?? routeParams)
-        : // Fallback to routeParams when slotParamOverrides missing — the slot
-          // is active but contributes no new params (all its param names are
-          // already route params, or the slot has no pattern parts). Merging
-          // routeParams here is a deliberate no-op that keeps the loop uniform.
-          (slotParamOverrides?.[slotKey] ?? routeParams),
-    );
-  }
-
-  return navigationParams;
-}
-
-function collectParamNameSet(params: readonly string[] | undefined | null): Set<string> {
-  const set = new Set<string>();
-  if (params) {
-    for (const name of params) set.add(name);
-  }
-  return set;
+/**
+ * The head of a render of an interception's source beneath its intercepted
+ * target (`rendersInterceptionSource`), which Next.js resolves from the
+ * intercepting route's tree: the layouts down to the slot's owner and the
+ * intercepted slot's branch, not the segments and the other slots the client
+ * keeps. Its not-found head recovers from that branch and the not-found files at or above the owner. A
+ * whole intercepting route's fallbacks head with it too, when its render threw
+ * before its own head started. Null when the route doesn't have the slot.
+ */
+export function resolveInterceptionSourceHead<
+  TModule extends AppPageHeadModule,
+  TRoute extends InterceptionSourceHeadRoute<TModule>,
+>(options: {
+  interceptSlotKey: string;
+  /** The route's slot branches with the intercept in its slot (resolveActiveParallelRouteHeadInputs). */
+  parallelRouteHeadInputs: readonly ActiveParallelRouteHeadInput<TModule>[];
+  route: TRoute;
+}): {
+  interceptInput: ActiveParallelRouteHeadInput<TModule>;
+  layoutModules: TRoute["layouts"];
+  layoutTreePositions: readonly number[] | null;
+  notFoundRoute: TRoute;
+  ownerTreePosition: number | undefined;
+} | null {
+  const { interceptSlotKey, route } = options;
+  const interceptInput = options.parallelRouteHeadInputs.find(
+    (input) => input.slotKey === interceptSlotKey,
+  );
+  const slot = route.slots?.[interceptSlotKey];
+  const layoutIndex = slot?.layoutIndex;
+  if (!interceptInput || layoutIndex === undefined) return null;
+  const layoutCount = (layoutIndex >= 0 ? layoutIndex : route.layouts.length - 1) + 1;
+  const layoutModules = route.layouts.slice(0, layoutCount);
+  const layoutTreePositions = route.layoutTreePositions?.slice(0, layoutCount) ?? null;
+  // The folder holding the slot's directory owns it, which can sit below the
+  // layout that renders it, as `app/(group)/@modal` does beneath `app/layout`.
+  const ownerTreePosition = slot?.ownerTreePosition ?? route.layoutTreePositions?.[layoutCount - 1];
+  return {
+    interceptInput,
+    layoutModules,
+    layoutTreePositions,
+    notFoundRoute: {
+      ...route,
+      ...resolveRetainedSourceNotFound(route, ownerTreePosition),
+      layouts: layoutModules,
+      layoutTreePositions,
+      notFounds: route.notFounds?.slice(0, layoutCount),
+    },
+    ownerTreePosition,
+  };
 }

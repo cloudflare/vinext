@@ -4,16 +4,21 @@ import { createServer as createHttpServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createServer, type ViteDevServer } from "vite";
+import { stripVTControlCharacters } from "node:util";
+import { createServer, version as viteVersion, type ViteDevServer } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
+import { supportsNativeCommandLock } from "../packages/vinext/src/utils/vite-version.js";
 
 const originalArgv = process.argv;
 const VITE_CLI_PATH = path.join(path.dirname(fileURLToPath(import.meta.resolve("vite"))), "cli.js");
 const VINEXT_ENTRY_URL = pathToFileURL(
   path.resolve(import.meta.dirname, "../packages/vinext/dist/index.js"),
 ).href;
+// The same Vite that VITE_CLI_PATH runs. vinext only writes its lock file when
+// that Vite has no lock of its own, so tests that read the file skip otherwise.
+const HAS_NATIVE_COMMAND_LOCK = supportsNativeCommandLock(viteVersion);
 const roots: string[] = [];
 let server: ViteDevServer | undefined;
 let child: ChildProcess | undefined;
@@ -39,6 +44,11 @@ function useViteCliArgv(): void {
   process.argv = [process.execPath, "/project/node_modules/vite/bin/vite.js", "dev"];
 }
 
+function ownsCliLifecycle(server: ViteDevServer | undefined): boolean {
+  if (!server) throw new Error("Expected a Vite dev server");
+  return (server.config as { __vinextDevCliLifecycle?: true }).__vinextDevCliLifecycle === true;
+}
+
 async function waitFor<T>(read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -47,6 +57,23 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 20_000): Promis
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("Timed out waiting for Vite dev state");
+}
+
+function startViteDev(root: string, args: string[] = [], env?: NodeJS.ProcessEnv) {
+  const proc = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0", ...args], {
+    cwd: root,
+    env,
+    stdio: "pipe",
+  });
+  let output = "";
+  proc.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+  proc.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+  const listening = waitFor(() => {
+    if (proc.exitCode !== null) throw new Error(`Vite exited: ${output}`);
+    // CI enables colors, which would split the "Local:" line.
+    return /Local:\s+http:/.test(stripVTControlCharacters(output)) || undefined;
+  });
+  return { proc, listening, output: () => output };
 }
 
 afterEach(async () => {
@@ -91,7 +118,10 @@ describe("Vite dev lifecycle", () => {
     expect(changes.filter((file) => file.includes(".vinext"))).toEqual([]);
   });
 
-  it("claims the configured plugin when an unused instance was constructed first", async () => {
+  it("claims the configured plugin when an unused instance was constructed first", async ({
+    skip,
+  }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     fs.writeFileSync(
       path.join(root, "vite.config.ts"),
@@ -111,7 +141,10 @@ export default { plugins: [vinext()] };
     expect(lock.port).toBeGreaterThan(0);
   }, 30_000);
 
-  it("claims the configured child root when an unused instance was constructed first", async () => {
+  it("claims the configured child root when an unused instance was constructed first", async ({
+    skip,
+  }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     const appRoot = path.join(root, "app");
     fs.mkdirSync(path.join(appRoot, "pages"), { recursive: true });
@@ -143,7 +176,8 @@ export default { root: "app", plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   }, 30_000);
 
-  it("claims an explicitly selected Vite config outside the project root", async () => {
+  it("claims an explicitly selected Vite config outside the project root", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     fs.mkdirSync(path.join(root, "config"));
     fs.writeFileSync(
@@ -175,7 +209,8 @@ export default { root: ${JSON.stringify(root)}, plugins: [vinext()] };
     expect(lock.port).toBeGreaterThan(0);
   }, 30_000);
 
-  it("claims the final repeated Vite dev config", async () => {
+  it("claims the final repeated Vite dev config", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     fs.writeFileSync(path.join(root, "first.config.ts"), 'throw new Error("wrong config");\n');
     fs.writeFileSync(
@@ -222,33 +257,21 @@ export default { plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
     const nested = await createServer({ root: ${JSON.stringify(nestedRoot)}, plugins: [vinext()], logLevel: "silent" });
     try {
-      if (nested.config.server.port !== 5173) throw new Error("Nested server claimed the CLI lifecycle");
+      if (nested.config.__vinextDevCliLifecycle) throw new Error("Nested server claimed the CLI lifecycle");
     } finally { await nested.close(); }
   } },
   vinext(),
 ] };
 `,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-    let lock: NonNullable<ReturnType<typeof readLockfile>>;
-    try {
-      lock = await waitFor(() => {
-        if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-        const current = readLockfile(getLockfilePath(root));
-        return current && current.port > 0 ? current : undefined;
-      });
-    } catch (error) {
-      throw new Error(`${String(error)}\nVite output: ${output.slice(-4000)}`);
+    const dev = startViteDev(root);
+    child = dev.proc;
+    // Rejects if a config-time ownership check throws and Vite exits.
+    await dev.listening;
+    if (!HAS_NATIVE_COMMAND_LOCK) {
+      await waitFor(() => (readLockfile(getLockfilePath(root))?.port ?? 0) > 0 || undefined);
+      expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
     }
-    expect(lock.port).toBeGreaterThan(0);
-    expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
   }, 30_000);
 
   it("does not let a nested child config claim the CLI lifecycle", async () => {
@@ -270,28 +293,21 @@ export default { plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
     const nested = await createServer({ root: ${JSON.stringify(nestedRoot)}, logLevel: "silent" });
     try {
-      if (nested.config.server.port !== 5173) throw new Error("Nested server claimed the CLI lifecycle");
+      if (nested.config.__vinextDevCliLifecycle) throw new Error("Nested server claimed the CLI lifecycle");
     } finally { await nested.close(); }
   } },
   vinext(),
 ] };
 `,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-    const lock = await waitFor(() => {
-      if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    expect(lock.port).toBeGreaterThan(0);
-    expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
+    const dev = startViteDev(root);
+    child = dev.proc;
+    // Rejects if a config-time ownership check throws and Vite exits.
+    await dev.listening;
+    if (!HAS_NATIVE_COMMAND_LOCK) {
+      await waitFor(() => (readLockfile(getLockfilePath(root))?.port ?? 0) > 0 || undefined);
+      expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
+    }
   }, 30_000);
 
   it("does not let an alternate config in the same root claim the CLI lifecycle", async () => {
@@ -311,27 +327,20 @@ export default { plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
     const nested = await createServer({ root: ${JSON.stringify(root)}, configFile: "alternate.config.ts", logLevel: "silent" });
     try {
-      if (nested.config.server.port !== 5173) throw new Error("Alternate config claimed the CLI lifecycle");
+      if (nested.config.__vinextDevCliLifecycle) throw new Error("Alternate config claimed the CLI lifecycle");
     } finally { await nested.close(); }
   } },
   vinext(),
 ] };
 `,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-    const lock = await waitFor(() => {
-      if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    expect(lock.port).toBeGreaterThan(0);
+    const dev = startViteDev(root);
+    child = dev.proc;
+    // Rejects if a config-time ownership check throws and Vite exits.
+    await dev.listening;
+    if (!HAS_NATIVE_COMMAND_LOCK) {
+      await waitFor(() => (readLockfile(getLockfilePath(root))?.port ?? 0) > 0 || undefined);
+    }
   }, 30_000);
 
   it.each([
@@ -373,20 +382,13 @@ export default { plugins: [
 ] };
 `,
       );
-      child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-        cwd: root,
-        stdio: "pipe",
-      });
-      let output = "";
-      child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-      child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-      const lock = await waitFor(() => {
-        if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-        const current = readLockfile(getLockfilePath(root));
-        return current && current.port > 0 ? current : undefined;
-      });
-      expect(lock.port).toBeGreaterThan(0);
+      const dev = startViteDev(root);
+      child = dev.proc;
+      // Rejects if a config-time ownership check throws and Vite exits.
+      await dev.listening;
+      if (!HAS_NATIVE_COMMAND_LOCK) {
+        await waitFor(() => (readLockfile(getLockfilePath(root))?.port ?? 0) > 0 || undefined);
+      }
     },
     30_000,
   );
@@ -405,7 +407,7 @@ export default { plugins: [
     try {
       const nested = await createServer({ root: ${JSON.stringify(root)}, configFile: false, plugins: shared, logLevel: "silent", server: { middlewareMode: true } });
       try {
-        if (nested.config.server.port === 3000) throw new Error("Nested server claimed CLI defaults");
+        if (nested.config.__vinextDevCliLifecycle) throw new Error("Nested server claimed the CLI lifecycle");
       } finally { await nested.close(); }
     } finally { delete process.env.VINEXT_NESTED_CONFIGURE_TEST; }
   } },
@@ -413,20 +415,13 @@ export default { plugins: [
 ] };
 `,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-    const lock = await waitFor(() => {
-      if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    expect(lock.port).toBeGreaterThan(0);
+    const dev = startViteDev(root);
+    child = dev.proc;
+    // Rejects if a config-time ownership check throws and Vite exits.
+    await dev.listening;
+    if (!HAS_NATIVE_COMMAND_LOCK) {
+      await waitFor(() => (readLockfile(getLockfilePath(root))?.port ?? 0) > 0 || undefined);
+    }
   }, 30_000);
 
   it("retains the CLI claim until closeServer hooks finish", async () => {
@@ -452,23 +447,14 @@ export default { plugins: [vinext(), {
 }] };
 `,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-
-    await waitFor(() => {
-      if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
-      return readLockfile(getLockfilePath(root));
-    });
+    const dev = startViteDev(root);
+    child = dev.proc;
+    await dev.listening;
     const exited = new Promise<void>((resolve) => child!.once("exit", () => resolve()));
     child.kill("SIGTERM");
     await exited;
     expect(fs.readFileSync(path.join(root, "close-hook-ok"), "utf-8")).toBe("ok");
-    expect(output).not.toContain("Close hook lost CLI ownership");
+    expect(dev.output()).not.toContain("Close hook lost CLI ownership");
   }, 30_000);
 
   it("loads dotenv before evaluating Vite config", async () => {
@@ -483,20 +469,10 @@ if (process.env.FROM_DOTENV !== "config-time-dotenv") {
 export default { plugins: [vinext()] };
 `,
     );
-    child = spawn(
-      process.execPath,
-      [VITE_CLI_PATH, "dev", root, "--mode", "staging", "--port", "0"],
-      {
-        cwd: root,
-        stdio: "pipe",
-      },
-    );
-
-    const lock = await waitFor(() => {
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    expect(lock.port).toBeGreaterThan(0);
+    const dev = startViteDev(root, [root, "--mode", "staging"]);
+    child = dev.proc;
+    // Rejects if the config throws and Vite exits.
+    await dev.listening;
   }, 30_000);
 
   it("preserves an explicit NODE_ENV while evaluating Vite config", async () => {
@@ -512,17 +488,10 @@ export default { plugins: [vinext()] };
     );
     const env = { ...process.env };
     Reflect.set(env, "NODE_ENV", "staging");
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      env,
-      stdio: "pipe",
-    });
-
-    const lock = await waitFor(() => {
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    expect(lock.port).toBeGreaterThan(0);
+    const dev = startViteDev(root, [], env);
+    child = dev.proc;
+    // Rejects if the config throws and Vite exits.
+    await dev.listening;
   }, 30_000);
 
   it("reports duplicate dev servers through Vite's normal error path", async () => {
@@ -531,11 +500,9 @@ export default { plugins: [vinext()] };
       path.join(root, "vite.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
     );
-    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    await waitFor(() => readLockfile(getLockfilePath(root)));
+    const first = startViteDev(root);
+    child = first.proc;
+    await first.listening;
 
     const duplicate = spawnSync(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
       cwd: root,
@@ -544,11 +511,82 @@ export default { plugins: [vinext()] };
     });
 
     expect(duplicate.status).toBe(1);
-    expect(duplicate.stderr).toContain("Another vinext dev server is already running");
+    // Vite rejects the duplicate itself when it has its own lock.
+    expect(duplicate.stderr).toContain(
+      HAS_NATIVE_COMMAND_LOCK
+        ? "Found another Vite dev process for this project"
+        : "Another vinext dev server is already running",
+    );
     expect(duplicate.stderr).not.toContain("node:events");
   }, 30_000);
 
-  it("applies vinext defaults without locking a server that never listens", async () => {
+  it.runIf(HAS_NATIVE_COMMAND_LOCK)(
+    "lets Vite's --bypass-lock start a second dev server",
+    async () => {
+      const root = createProject();
+      fs.writeFileSync(
+        path.join(root, "vite.config.ts"),
+        `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+      );
+      const first = startViteDev(root);
+      child = first.proc;
+      await first.listening;
+      const second = startViteDev(root, ["--bypass-lock"]);
+      try {
+        await second.listening;
+        expect(fs.existsSync(getLockfilePath(root))).toBe(false);
+      } finally {
+        if (second.proc.exitCode === null && second.proc.signalCode === null) {
+          const exited = new Promise<void>((resolve) => second.proc.once("exit", () => resolve()));
+          second.proc.kill("SIGTERM");
+          await exited;
+        }
+      }
+    },
+    30_000,
+  );
+
+  it("takes over a lock left behind before a restart when its PID was reused", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
+    const root = createProject();
+    fs.writeFileSync(
+      path.join(root, "vite.config.ts"),
+      `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+    );
+    // A lock from before the current boot whose PID now belongs to a live,
+    // unrelated process (this test runner).
+    const lockPath = getLockfilePath(root);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        port: 3000,
+        hostname: "localhost",
+        appUrl: "http://localhost:3000",
+        startedAt: Date.now() - os.uptime() * 1000 - 60_000,
+        cwd: root,
+      }),
+    );
+    child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
+      cwd: root,
+      stdio: "pipe",
+    });
+    let output = "";
+    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+
+    // Before the fix, Vite exits with "Another vinext dev server is already
+    // running" and this throws.
+    const lock = await waitFor(() => {
+      if (child?.exitCode !== null) throw new Error(`Vite exited: ${output}`);
+      const current = readLockfile(lockPath);
+      return current && current.pid === child?.pid && current.port > 0 ? current : undefined;
+    });
+    expect(lock.port).not.toBe(3000);
+  }, 30_000);
+
+  it("claims the CLI lifecycle without locking a server that never listens", async () => {
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
@@ -558,7 +596,8 @@ export default { plugins: [vinext()] };
       plugins: [vinext()],
     });
 
-    expect(server.config.server).toMatchObject({ host: "localhost", port: 3000 });
+    expect(ownsCliLifecycle(server)).toBe(true);
+    expect(server.config.server).toMatchObject({ host: "localhost", port: 5173 });
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
 
     await server.close();
@@ -566,7 +605,10 @@ export default { plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
-  it("does not recreate the lock when a resolved-port update runs after close", async () => {
+  it("does not recreate the lock when a resolved-port update runs after close", async ({
+    skip,
+  }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
@@ -585,7 +627,8 @@ export default { plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
-  it("updates and releases the lock when a failed listen is retried", async () => {
+  it("updates and releases the lock when a failed listen is retried", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     const occupied = createHttpServer();
@@ -622,7 +665,7 @@ export default { plugins: [vinext()] };
         plugins: [vinext()],
       });
       try {
-        expect(nested.config.server.port).toBe(5173);
+        expect(ownsCliLifecycle(nested)).toBe(false);
         expect(readLockfile(getLockfilePath(root))?.port).toBe(actualPort);
       } finally {
         await nested.close();
@@ -659,7 +702,7 @@ export default { plugins: [vinext()] };
         logLevel: "silent",
         plugins: [vinext()],
       });
-      expect(nested.config.server.port).toBe(5173);
+      expect(ownsCliLifecycle(nested)).toBe(false);
       await nested.close();
     } finally {
       if (previous === undefined) delete process.env.VINEXT_NO_DEV_LOCK;
@@ -667,7 +710,8 @@ export default { plugins: [vinext()] };
     }
   });
 
-  it("keeps the lock across a Vite server restart", async () => {
+  it("keeps the lock across a Vite server restart", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
@@ -690,7 +734,36 @@ export default { plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
-  it("reclaims the CLI lifecycle when vinext is removed and restored on config reload", async () => {
+  // https://github.com/cloudflare/vinext/issues/3918
+  it("keeps Vite's port when a config-file server restarts", async () => {
+    const root = createProject();
+    // Vite bundles file-URL imports into the loaded config, which would give
+    // each restart a fresh vinext module. Pass the plugin inline instead, so
+    // it shares module state across restarts like an installed package does.
+    fs.writeFileSync(path.join(root, "vite.config.ts"), "export default {};\n");
+    const previousCwd = process.cwd();
+    process.chdir(root);
+    useViteCliArgv();
+    try {
+      // Mirror `vite dev`: Vite loads the config file, with no inline root or port.
+      server = await createServer({ logLevel: "silent", plugins: [vinext()] });
+      expect(ownsCliLifecycle(server)).toBe(true);
+      expect(server.config.server.port).toBe(5173);
+      await server.listen();
+
+      await server.restart();
+
+      expect(ownsCliLifecycle(server)).toBe(true);
+      expect(server.config.server.port).toBe(5173);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it("reclaims the CLI lifecycle when vinext is removed and restored on config reload", async ({
+    skip,
+  }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
@@ -738,7 +811,7 @@ export default { plugins: [vinext()] };
         server: {},
       });
       try {
-        expect(nested.config.server.port).toBe(5173);
+        expect(ownsCliLifecycle(nested)).toBe(false);
         expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
       } finally {
         await nested.close();
@@ -749,7 +822,8 @@ export default { plugins: [vinext()] };
     },
   );
 
-  it("moves the lifecycle when a restart changes the configured root", async () => {
+  it("moves the lifecycle when a restart changes the configured root", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const firstRoot = createProject();
     const secondRoot = createProject();
     useViteCliArgv();
@@ -813,14 +887,15 @@ export default { plugins: [vinext()] };
     try {
       await server.restart();
 
-      expect(nested?.config.server.port).toBe(5173);
+      expect(ownsCliLifecycle(nested)).toBe(false);
       expect(fs.existsSync(getLockfilePath(nestedRoot))).toBe(false);
     } finally {
       await nested?.close();
     }
   });
 
-  it("releases the lock after a replacement server fails to configure", async () => {
+  it("releases the lock after a replacement server fails to configure", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     let configureCount = 0;
@@ -848,7 +923,10 @@ export default { plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
-  it("does not leak the lock when a replacement post-configure callback fails", async () => {
+  it("does not leak the lock when a replacement post-configure callback fails", async ({
+    skip,
+  }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     let configureCount = 0;
@@ -883,7 +961,8 @@ export default { plugins: [vinext()] };
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
-  it("keeps middleware servers lock-free", async () => {
+  it("keeps middleware servers lock-free", async ({ skip }) => {
+    skip(HAS_NATIVE_COMMAND_LOCK);
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
@@ -908,7 +987,7 @@ export default { plugins: [vinext()] };
       server: { middlewareMode: { server: createHttpServer() } },
     });
 
-    expect(server.config.server.port).toBe(5173);
+    expect(server.config.server.host).toBeUndefined();
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
@@ -946,7 +1025,7 @@ export default { plugins: [vinext()] };
       plugins: [vinext()],
     });
 
-    expect(server.config.server.port).toBe(5173);
+    expect(ownsCliLifecycle(server)).toBe(false);
     expect(fs.existsSync(getLockfilePath(root))).toBe(false);
   });
 
@@ -969,7 +1048,7 @@ export default { plugins: [vinext()] };
       plugins: [vinext()],
     });
     try {
-      expect(nested.config.server.port).toBe(5173);
+      expect(ownsCliLifecycle(nested)).toBe(false);
       expect(readLockfile(getLockfilePath(root))).toEqual(outerLock);
     } finally {
       await nested.close();
@@ -1008,12 +1087,22 @@ export default { plugins: [vinext()] };
           vinext(),
         ],
       });
-      expect(nested?.config.server.port).toBe(5173);
-      expect(server.config.server.port).toBe(3000);
+      expect(ownsCliLifecycle(nested)).toBe(false);
+      expect(ownsCliLifecycle(server)).toBe(true);
       await server.listen(0);
-      expect(readLockfile(getLockfilePath(root))).toBeTruthy();
+      if (!HAS_NATIVE_COMMAND_LOCK) expect(readLockfile(getLockfilePath(root))).toBeTruthy();
     } finally {
       await nested?.close();
     }
+  });
+});
+
+describe("supportsNativeCommandLock", () => {
+  it("detects Vite's own command lock from the first 8.4 prerelease", () => {
+    expect(supportsNativeCommandLock("8.3.8")).toBe(false);
+    expect(supportsNativeCommandLock("8.4.0-beta.1")).toBe(true);
+    expect(supportsNativeCommandLock("8.4.0")).toBe(true);
+    expect(supportsNativeCommandLock("8.5.0-beta.0")).toBe(true);
+    expect(supportsNativeCommandLock("9.0.0")).toBe(true);
   });
 });
