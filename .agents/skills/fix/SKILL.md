@@ -24,7 +24,7 @@ Require one GitHub issue URL, passed as the `/fix` argument. If it is missing, a
 
 - **Fix against current main.** Run `git fetch origin main` and branch from it. The local `main` ref is often stale: squash or diff against `git merge-base HEAD origin/main`, never local `main`.
 - **Protect the GitHub API budget.** Every session and automation on the account shares the quota. Prefer plain `gh` reads, keep `first:` small, and stop when fewer than ~1,500 calls remain.
-- **Don't let a Bonk trigger get dropped.** A PR comment never cancels a running Big Bonk review, but a trigger posted while one runs waits as pending, and any later PR comment or review-thread reply (Bonk's own included) replaces it. Batch replies into the trigger comment, and post nothing else on the PR until that trigger's run has started.
+- **Don't let a Bonk trigger get dropped.** A PR comment never cancels a running Big Bonk review, but a trigger posted while one runs waits as pending, and any later PR comment or review-thread reply (Bonk's own included) replaces it. Post your replies to findings first, then the trigger, and post nothing else on the PR until that trigger's run has started.
 - **Finish the feature.** If a finding is in the PR's scope and the fix is clear, fix it without asking. Stop and ask only when the PR's direction is wrong, the fix would balloon past its scope, it needs a new dependency, or parity and the request conflict.
 
 ## 1. Establish Live State
@@ -71,7 +71,7 @@ After the fix and focused validation pass, spawn one independent review sub-agen
 2. Before triggering, check `gh run list --workflow bigbonk.yml` for a run in progress for this PR (its title is the PR's title; runs for other PRs don't matter). If one is, wait for its review first.
 3. Watch CI in parallel. If CI goes red, fix it before the next round.
 4. Watch for the first new ask-bonk comment or new PR review posted after the trigger, and address it the moment it lands. Don't re-trigger a silent run before 10 minutes. If a run's log goes quiet for several minutes, cancel it and re-trigger. A posted verdict wins over a later "cancelled" notice.
-5. Handle every finding as "Review Findings" below. Reply to each declined finding in the next trigger comment, then re-trigger on the new head right away. A decline doesn't end the loop.
+5. Handle every finding as "Review Findings" below. Reply to each declined inline finding directly on its review comment (`gh api repos/<owner>/<repo>/pulls/<n>/comments/<id>/replies -f body=...`). A declined finding that appears only in a review body has no comment to reply to, so answer it in one ordinary PR comment that quotes it. Never put a decline in the trigger comment. Post the replies before the trigger, then re-trigger on the new head right away. A decline doesn't end the loop.
 6. Continue until the latest review on the latest head approves or reports no actionable findings. There is no round cap while findings stay in scope.
 7. After a stack rebase, re-trigger only PRs whose own diff changed (compare `git patch-id --stable`). A rebased PR with an identical diff keeps its LGTM.
 8. If Bonk pushes whitespace-only `pnpm-lock.yaml` commits, revert them. On a fork PR whose lockfile differs from main, merge main into the branch before re-triggering.
@@ -80,7 +80,7 @@ If a contributor pushes to the branch mid-review, don't adopt their change becau
 
 ## 6. Review Findings
 
-Handle sub-agent, Bonk and clanky findings as "Review Findings" in `references/rules.md` says. Reply to findings on the PR, batched into the next trigger comment, and raise out-of-scope findings and scope creep with the user.
+Handle sub-agent, Bonk and clanky findings as "Review Findings" in `references/rules.md` says. Reply to declined PR findings as step 5 of "Big Bonk Loop" says, before the next trigger. Sub-agent findings get no PR reply. Raise out-of-scope findings and scope creep with the user.
 
 ## 7. Mark Ready
 
