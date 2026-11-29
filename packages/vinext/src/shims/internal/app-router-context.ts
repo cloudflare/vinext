@@ -10,7 +10,7 @@ import * as React from "react";
 
 export type NavigateOptions = {
   scroll?: boolean;
-  /** View Transition types for the navigation (see `addNavigationTransitionTypes`). */
+  /** View transition types for the navigation (React `addTransitionType`). */
   transitionTypes?: string[];
 };
 

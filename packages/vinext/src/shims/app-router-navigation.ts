@@ -2512,7 +2512,11 @@ export async function navigateClientSide(
   scroll: boolean,
   programmaticTransition = false,
   visibleCommitMode: NavigationRuntimeVisibleCommitMode = "transition",
+  callerTransitionTypes?: readonly string[],
 ): Promise<void> {
+  // Like Next.js, read the caller's array once, at call time: the commit
+  // transitions that re-tag this navigation run after the fetch.
+  const transitionTypes = callerTransitionTypes ? [...callerTransitionTypes] : undefined;
   notifyAppNavigationStart(href);
 
   // Normalize same-origin absolute URLs to local paths for SPA navigation
@@ -2651,6 +2655,7 @@ export async function navigateClientSide(
         scrollIntent,
         visibleCommitMode,
         earlyIntent.bypassNavigationCache,
+        transitionTypes,
       );
     } else {
       if (mode === "replace") {
@@ -2748,7 +2753,7 @@ function pingVisibleLinksOnceNavigationsSettle(): void {
  */
 const _appRouter: AppRouterInstance = {
   bfcacheId: INITIAL_BFCACHE_ID,
-  push(href: string, options?: { scroll?: boolean; transitionTypes?: string[] }): void {
+  push(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     // An imperative navigation supersedes any <Link>-owned pending state.
@@ -2758,8 +2763,16 @@ const _appRouter: AppRouterInstance = {
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
       React.startTransition(() => {
+        // Next.js adds the types inside the navigation's transition.
         addNavigationTransitionTypes(options?.transitionTypes);
-        void navigateClientSide(href, "push", options?.scroll !== false, true);
+        void navigateClientSide(
+          href,
+          "push",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
@@ -2767,7 +2780,7 @@ const _appRouter: AppRouterInstance = {
     }
     releaseScheduledAppRouterNavigationAfterCurrentTask(releaseNavigation);
   },
-  replace(href: string, options?: { scroll?: boolean; transitionTypes?: string[] }): void {
+  replace(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     notifyAppNavigationStart(href);
@@ -2775,7 +2788,14 @@ const _appRouter: AppRouterInstance = {
     try {
       React.startTransition(() => {
         addNavigationTransitionTypes(options?.transitionTypes);
-        void navigateClientSide(href, "replace", options?.scroll !== false, true);
+        void navigateClientSide(
+          href,
+          "replace",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
