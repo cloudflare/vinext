@@ -107,6 +107,7 @@ async function resolveGeneratedStaticParams<TRoute extends AppPageDispatchRoute>
       generateStaticParams: options.generateStaticParams,
       params: options.staticParamsValidationParams ?? options.params,
       memo,
+      rootParamNames: options.route.rootParamNames ?? [],
       routeParamNames: routeParamNamesOf(options.route),
     }),
   );

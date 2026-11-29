@@ -972,7 +972,10 @@ export type AppPageRouteParamNames = {
  * when the route has no generateStaticParams.
  */
 export async function resolveAppPageGeneratedStaticParams(
-  options: Pick<ValidateAppPageDynamicParamsOptions, "generateStaticParams" | "params"> & {
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "params" | "rootParamNames"
+  > & {
     memo?: GeneratedStaticParamsMemo;
     routeParamNames?: AppPageRouteParamNames;
   },
@@ -996,7 +999,10 @@ export async function resolveAppPageGeneratedStaticParams(
  * route's are, so its requests ask generateStaticParams themselves.
  */
 export async function resolveAppPageGeneratedStaticParamsFor(
-  options: Pick<ValidateAppPageDynamicParamsOptions, "generateStaticParams" | "params"> & {
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "params" | "rootParamNames"
+  > & {
     paramNames: readonly string[];
     memo?: GeneratedStaticParamsMemo;
   },
@@ -1007,7 +1013,7 @@ export async function resolveAppPageGeneratedStaticParamsFor(
   const staticParams = await generateChainedStaticParams(
     generateStaticParamsSources,
     options.params,
-    undefined,
+    options.rootParamNames,
     undefined,
     options.memo,
   );
@@ -1053,7 +1059,7 @@ async function matchGeneratedStaticParams(
   generateStaticParamsSources: readonly GenerateStaticParamsSource[],
   options: Pick<
     ValidateAppPageDynamicParamsOptions,
-    "optionalCatchAllParamNames" | "params" | "requiredParamNames"
+    "optionalCatchAllParamNames" | "params" | "requiredParamNames" | "rootParamNames"
   > & { routeParamNames?: AppPageRouteParamNames },
   collectedStaticParams?: Record<string, unknown>[],
   memo?: GeneratedStaticParamsMemo,
@@ -1073,7 +1079,7 @@ async function matchGeneratedStaticParams(
     chainedStaticParams = await generateChainedStaticParams(
       chainedSources,
       hasIndependentSources ? null : options.params,
-      undefined,
+      options.rootParamNames,
       undefined,
       memo,
     );
@@ -1094,7 +1100,7 @@ async function matchGeneratedStaticParams(
       sources,
       chainedStaticParams,
       options.params,
-      undefined,
+      options.rootParamNames,
     );
     collectedStaticParams?.push(...result.staticParams);
     if (result.validated) {

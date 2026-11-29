@@ -26,6 +26,7 @@ import {
   createRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
+import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 
 describe("app page request helpers", () => {
   it("keeps an on-demand revalidation from refreshing generateStaticParams' cached data", async () => {
@@ -683,6 +684,42 @@ describe("app page request helpers", () => {
         paramNames: [],
       }),
     ).resolves.toBeNull();
+  });
+
+  // Next.js runs each generator with its parent params as root params
+  // (build/static-paths/app.ts), so a page generator under a [lang] root
+  // layout reads the layout's lang. Parameter matching, ensureStatic and the
+  // fallback shells resolve generated params through these helpers too.
+  it("gives generators their parent params as root params when resolving generated params", async () => {
+    const seen: unknown[] = [];
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [{ generateStaticParams: () => [{ lang: "fr" }] }],
+      layoutTreePositions: [1],
+      page: {
+        async generateStaticParams() {
+          seen.push(await getRootParam("lang"));
+          return [{ slug: "a" }];
+        },
+      },
+      routeSegments: ["[lang]", "[slug]"],
+    });
+
+    await expect(
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams,
+        params: { lang: "fr", slug: "a" },
+        rootParamNames: ["lang"],
+      }),
+    ).resolves.toEqual({ isGenerated: true, staticParams: [{ lang: "fr", slug: "a" }] });
+    await expect(
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        params: { lang: "fr" },
+        paramNames: ["lang"],
+        rootParamNames: ["lang"],
+      }),
+    ).resolves.toEqual([{ lang: "fr", slug: "a" }]);
+    expect(seen).toEqual(["fr", "fr"]);
   });
 
   it("matches a request leaving an optional catch-all out only against an empty generated value", async () => {
