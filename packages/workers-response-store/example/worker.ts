@@ -74,7 +74,7 @@ async function handlePut(request: Request, store: WorkersResponseStore): Promise
   );
 
   if (cacheTags) headers.set("Cache-Tag", cacheTags);
-  for (const name of ["ETag", "Last-Modified"]) {
+  for (const name of ["Content-Digest", "Content-Range", "ETag", "Last-Modified"]) {
     const value = request.headers.get(`X-Response-${name}`);
     if (value) headers.set(name, value);
   }
@@ -218,8 +218,15 @@ const responseStoreOptions = {
 
 const responseStore = createWorkersResponseStore(responseStoreOptions);
 const shardedResponseStore = createWorkersResponseStore({ ...responseStoreOptions, shards: 4 });
+const batchedResponseStore = createWorkersResponseStore({
+  ...responseStoreOptions,
+  purgeBatchWindow: 3,
+});
 
 function storeForRequest(request: Request): WorkersResponseStore {
+  if (request.headers.get("X-Response-Store-Purge-Batch-Window") === "1") {
+    return batchedResponseStore;
+  }
   return request.headers.get("X-Response-Store-Shards") === "4"
     ? shardedResponseStore
     : responseStore;
