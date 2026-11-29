@@ -682,6 +682,8 @@ const __requestHandler = createAppRscRequestHandler({
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
@@ -2257,6 +2259,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };

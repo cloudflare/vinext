@@ -1,3 +1,7 @@
+import {
+  resolveInterceptingAppPathname,
+  resolveRscRewriteHeaders,
+} from "./app-rsc-rewrite-headers.js";
 import type {
   NextHeader,
   NextI18nConfig,
@@ -472,6 +476,13 @@ type AppRscRouteMatch<TRoute> = {
    * renders that tree whole, from the slot owner's route.
    */
   interceptionRendersWholeInterceptingRoute?: boolean;
+  /**
+   * The folders from app/ down to the intercepting page, and the params that
+   * fill its app path, which Next.js's interception rewrite renders (see
+   * app-rsc-rewrite-headers.ts).
+   */
+  interceptingPageSegments?: readonly string[] | null;
+  interceptingPageParams?: AppPageParams;
   params: AppPageParams;
   route: TRoute;
 };
@@ -3008,6 +3019,45 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   let bypassInterceptionContextCacheBeforeMatch = bypassInterceptionContextCache;
   let interceptionResponseUncacheableBeforeMatch = interceptionResponseUncacheable;
 
+  // Next.js names the URL routing rendered on an RSC response: a middleware
+  // or config rewrite's destination, or for an intercepted render the
+  // intercepting route's app path, which its interception rewrite reaches
+  // last (see app-rsc-rewrite-headers.ts).
+  const withRscRewriteHeaders = (response: Response): Response => {
+    if (!isRscRequest) return response;
+    let interceptedPathname: string | null = null;
+    if (interceptionSourceContext !== null) {
+      const intercept =
+        options.matchInterceptRoute?.(
+          cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+          interceptionSourceContext,
+          interceptionIdHeader,
+        ) ?? null;
+      if (intercept?.interceptingPageSegments) {
+        interceptedPathname = resolveInterceptingAppPathname(
+          intercept.interceptingPageSegments,
+          intercept.interceptingPageParams ?? {},
+        );
+      }
+    }
+    const rewriteHeaders = resolveRscRewriteHeaders({
+      basePath: options.basePath,
+      interceptedPathname,
+      renderedPathAndSearch: serializeResolvedUrl(resolvedUrl, url),
+      requestedPathAndSearch: originalResolvedUrl,
+    });
+    if (rewriteHeaders.length === 0) return response;
+    const headers = new Headers(response.headers);
+    for (const [name, value] of rewriteHeaders) headers.set(name, value);
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+  };
   const finishRouting = async (): Promise<Response> => {
     if (!match) {
       for (
@@ -3551,12 +3601,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           searchParams: resolvedSearchParams,
           renderMode,
         });
-    const pageResponse = withStoredSpecialErrorStatus(
-      withRouteMissCacheControl(renderedPageResponse),
-      // Next.js reads the segment header only on a prefetch.
-      isRscRequest &&
-        request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
-        request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+    const pageResponse = withRscRewriteHeaders(
+      withStoredSpecialErrorStatus(
+        withRouteMissCacheControl(renderedPageResponse),
+        // Next.js reads the segment header only on a prefetch.
+        isRscRequest &&
+          request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
+          request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+      ),
     );
 
     // No-JS progressive form actions write cookies via cookies().set() / draftMode()
