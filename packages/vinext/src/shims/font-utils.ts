@@ -150,23 +150,26 @@ export function getFontMimeType(pathOrUrl: string): string {
 
 // The font stylesheet URLs collected during SSR, rendered as
 // `<link rel="stylesheet">` by every router through `getSSRFontLinks()` in
-// the Google font shim. Both shims write to it, so it lives on a
-// `Symbol.for` slot like the rest of the shims' shared state.
+// the Google font shim, scoped to the route's font owners. Both shims write to
+// it, so it lives on a `Symbol.for` slot like the rest of the shims' shared
+// state.
 const _SSR_FONT_URLS_KEY = Symbol.for("vinext.font.ssrFontUrls");
-type _FontUrlsGlobal = typeof globalThis & { [_SSR_FONT_URLS_KEY]?: string[] };
-
-export function getSSRFontStylesheetUrls(): string[] {
-  return ((globalThis as _FontUrlsGlobal)[_SSR_FONT_URLS_KEY] ??= []);
-}
+type _FontUrlsGlobal = typeof globalThis & {
+  [_SSR_FONT_URLS_KEY]?: OwnedFontCollection<string>;
+};
 
 /**
- * Load a font stylesheet: collected for the server-rendered head, or linked
- * from the document on the client unless the server already rendered it.
+ * Load a font stylesheet: collected for the server-rendered head under the
+ * calling module, or linked from the document on the client unless the server
+ * already rendered it.
  */
 export function addFontStylesheet(url: string): void {
   if (typeof document === "undefined") {
-    const urls = getSSRFontStylesheetUrls();
-    if (!urls.includes(url)) urls.push(url);
+    addOwnedFontEntry(
+      ((globalThis as _FontUrlsGlobal)[_SSR_FONT_URLS_KEY] ??= new Map()),
+      url,
+      url,
+    );
     return;
   }
   for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
@@ -259,4 +262,94 @@ ${weight === undefined ? "" : `  font-weight: ${weight};\n`}  font-style: ${styl
   }
 
   return rules.join("\n");
+}
+
+/**
+ * The global slot holding the owner key of the font loader call that is
+ * running. The `vinext:font-owner` transform (see `plugins/fonts.ts`) passes
+ * each server module's key to its loader calls as `_vinextOwner`, and the
+ * loaders set this slot only for their own synchronous run (see
+ * {@link runWithFontOwner}), so no other module's evaluation can interleave.
+ */
+export const FONT_OWNER_KEY = Symbol.for("vinext.font.owner");
+
+/**
+ * The owner keys of the modules a render may show, or `null`/`undefined` for
+ * every collected font. Built from the route font manifest (see
+ * `plugins/font-owner-manifest.ts`).
+ */
+export type FontOwners = readonly string[] | null | undefined;
+
+type OwnedFontEntry<T> = {
+  value: T;
+  /** The modules that registered it, or `null` when one had no owner key. */
+  owners: Set<string> | null;
+  /** Entries with the same key are emitted once per render, first one wins. */
+  onceKey?: string;
+};
+
+/** An insertion-ordered SSR font collection, deduplicated by entry key. */
+export type OwnedFontCollection<T> = Map<string, OwnedFontEntry<T>>;
+
+/** Run a font loader call with `owner` as the owner of what it registers. */
+export function runWithFontOwner<T>(owner: unknown, fn: () => T): T {
+  const g = globalThis as typeof globalThis & { [FONT_OWNER_KEY]?: unknown };
+  const previous = g[FONT_OWNER_KEY];
+  g[FONT_OWNER_KEY] = typeof owner === "string" ? owner : undefined;
+  try {
+    return fn();
+  } finally {
+    g[FONT_OWNER_KEY] = previous;
+  }
+}
+
+function currentFontOwner(): string | null {
+  const owner = (globalThis as typeof globalThis & { [FONT_OWNER_KEY]?: unknown })[FONT_OWNER_KEY];
+  return typeof owner === "string" ? owner : null;
+}
+
+/**
+ * Record `value` under `key`, owned by the module now evaluating. A font
+ * registered outside any owned module (a loader call the transform could not
+ * attribute) belongs to every render, as all fonts did before fonts were scoped.
+ */
+export function addOwnedFontEntry<T>(
+  collection: OwnedFontCollection<T>,
+  key: string,
+  value: T,
+  onceKey?: string,
+): void {
+  const owner = currentFontOwner();
+  const entry = collection.get(key);
+  if (!entry) {
+    collection.set(key, { value, owners: owner === null ? null : new Set([owner]), onceKey });
+    return;
+  }
+  if (entry.owners === null) return;
+  if (owner === null) entry.owners = null;
+  else entry.owners.add(owner);
+}
+
+/** The values a render owned by `owners` carries, in registration order. */
+export function listOwnedFontEntries<T>(
+  collection: OwnedFontCollection<T>,
+  owners?: FontOwners,
+): T[] {
+  const wanted = owners ? new Set(owners) : null;
+  const emittedOnceKeys = new Set<string>();
+  const values: T[] = [];
+  for (const entry of collection.values()) {
+    if (wanted && entry.owners && !hasAny(entry.owners, wanted)) continue;
+    if (entry.onceKey !== undefined) {
+      if (emittedOnceKeys.has(entry.onceKey)) continue;
+      emittedOnceKeys.add(entry.onceKey);
+    }
+    values.push(entry.value);
+  }
+  return values;
+}
+
+function hasAny(owners: ReadonlySet<string>, wanted: ReadonlySet<string>): boolean {
+  for (const owner of owners) if (wanted.has(owner)) return true;
+  return false;
 }

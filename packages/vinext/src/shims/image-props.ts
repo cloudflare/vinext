@@ -214,26 +214,36 @@ export function isSvgUrl(src: string): boolean {
 }
 
 /**
- * Inline style for `fill` images. Like Next.js `get-img-props.js` (`imgStyle`),
- * it sets no `object-fit` of its own: the deprecated `objectFit` and
- * `objectPosition` props, the caller's `style` or a stylesheet decide it.
+ * Inline style for the rendered `<img>`, ported from Next.js
+ * `get-img-props.js` (`imgStyle`):
+ *
+ * - `fill` images get the absolute-positioned fill box. Like Next.js it sets
+ *   no `object-fit` of its own: the deprecated `objectFit` and
+ *   `objectPosition` props, the caller's `style` or a stylesheet decide it.
+ * - Every image gets `color: transparent` until it fails to load
+ *   (`showAltText`), so its alt text is not painted before then.
+ * - The caller's `style` comes last, so its own `color` still wins.
  */
-export function getFillStyle(
+export function getImageStyle(
+  fill: boolean | undefined,
   style?: React.CSSProperties,
   backgroundStyle?: React.CSSProperties,
   legacy?: { objectFit?: string; objectPosition?: string },
+  showAltText?: boolean,
 ): React.CSSProperties {
-  const fillStyle: React.CSSProperties = {
-    position: "absolute",
-    inset: 0,
-    width: "100%",
-    height: "100%",
-  };
-  if (legacy?.objectFit !== undefined) {
-    fillStyle.objectFit = legacy.objectFit as React.CSSProperties["objectFit"];
+  const imgStyle: React.CSSProperties = {};
+  if (fill) {
+    imgStyle.position = "absolute";
+    imgStyle.inset = 0;
+    imgStyle.width = "100%";
+    imgStyle.height = "100%";
+    if (legacy?.objectFit !== undefined) {
+      imgStyle.objectFit = legacy.objectFit as React.CSSProperties["objectFit"];
+    }
+    if (legacy?.objectPosition !== undefined) imgStyle.objectPosition = legacy.objectPosition;
   }
-  if (legacy?.objectPosition !== undefined) fillStyle.objectPosition = legacy.objectPosition;
-  return { ...fillStyle, ...backgroundStyle, ...style };
+  if (!showAltText) imgStyle.color = "transparent";
+  return { ...imgStyle, ...backgroundStyle, ...style };
 }
 
 /**
@@ -666,9 +676,7 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
       fetchPriority: priority ? ("high" as const) : undefined,
       decoding: "async" as const,
       className,
-      style: fill
-        ? getFillStyle(style, blurStyle, { objectFit, objectPosition })
-        : { ...blurStyle, ...style },
+      style: getImageStyle(fill, style, blurStyle, { objectFit, objectPosition }),
       ...rest,
       // Next.js generateImgAttrs() returns `sizes: undefined` for inline sources.
       sizes: isInlineSrc ? undefined : (sizes ?? (fill ? "100vw" : undefined)),
@@ -723,9 +731,17 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
     const isSvg = isSvgUrl(src);
     const skipOpt =
       (isSvg && !__dangerouslyAllowSVG) || (isRemoteUrl(src) && !isServerOptimizedRemoteUrl(src));
+    // Like Next.js, a fill image gets a width-descriptor srcSet over every
+    // configured size, which its `sizes` picks from.
     const optimizedAttributes =
-      imgWidth && !fill && !skipOpt
-        ? generateImageAttributes(imageOptimizationUrl, src, imgWidth, resolvedQuality, sizes)
+      (fill || imgWidth) && !skipOpt
+        ? generateImageAttributes(
+            imageOptimizationUrl,
+            src,
+            fill ? undefined : imgWidth,
+            resolvedQuality,
+            sizes,
+          )
         : null;
     optimizedSrc = skipOpt
       ? src
@@ -760,9 +776,7 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
     // early if React applies it first).
     src: optimizedSrc,
     className,
-    style: fill
-      ? getFillStyle(style, blurStyle, { objectFit, objectPosition })
-      : { ...blurStyle, ...style },
+    style: getImageStyle(fill, style, blurStyle, { objectFit, objectPosition }),
     ...rest,
   };
   return { props: Object.assign(imageProps, { "data-nimg": fill ? "fill" : "1" }) };
