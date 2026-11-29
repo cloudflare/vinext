@@ -48,6 +48,12 @@ npm install react@latest react-dom@latest react-server-dom-webpack@latest
 
 Keep `react-server-dom-webpack` in your own `package.json`, as `vinext init` sets it up. Without it, the App Router falls back to the copy bundled with `@vitejs/plugin-rsc`.
 
+### `react-dom/server` in Route Handlers and Server Components
+
+As in Next.js, Route Handlers and Server Components can render React to HTML through `react-dom/server.edge` or `react-dom/server.browser`, and a library that imports `react-dom/server` (such as `@react-email/render`) works there too. The render runs in the SSR environment with its React, and the Route Handler keeps running as a server module, so it can still call `"use server"` functions.
+
+Only the streaming APIs are available there, as in Next.js: `renderToReadableStream` and `resume`. `renderToString` and `renderToStaticMarkup` throw. Importing `react-dom/server` itself from your app code fails the build with Next.js's message; import `react-dom/server.edge`, or return the content as a Server Component.
+
 ## Deployment
 
 Cloudflare Workers is the primary native target. Standalone Node output and Nitro adapters cover other hosts. Next.js route config values such as `runtime` and `preferredRegion` don't choose where code runs, because runtime placement belongs to the selected deployment adapter. Outside `cacheComponents`, `runtime = "edge"` still opts an App Router page out of ISR, as it does in Next.js.

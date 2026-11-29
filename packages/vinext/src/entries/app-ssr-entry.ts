@@ -1,4 +1,5 @@
 import { resolveRuntimeEntryModule } from "./runtime-entry-module.js";
+import { SSR_REACT_DOM_SERVER_EXPORT } from "../plugins/rsc-react-dom-server.js";
 
 /**
  * Generate the virtual SSR entry module.
@@ -22,6 +23,11 @@ export function generateSsrEntry(
 
   return `
 export * from ${JSON.stringify(entryPath)};
+// The Fizz build route handlers and server components reach through
+// \`react-dom/server.edge\` (plugins/rsc-react-dom-server.ts): it renders here,
+// with the client React the SSR environment loads. Imported on first use, so
+// an app that never renders with it doesn't load it.
+export const ${SSR_REACT_DOM_SERVER_EXPORT} = () => import("react-dom/server.edge");
 ${
   nitroPublicFilesEntry
     ? `

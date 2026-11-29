@@ -93,6 +93,7 @@ import {
   rootBoundaryRouteFiles,
 } from "./entries/app-rsc-manifest.js";
 import { generateSsrEntry } from "./entries/app-ssr-entry.js";
+import { createRscReactDomServerPlugin } from "./plugins/rsc-react-dom-server.js";
 import { resolveRuntimeEntryModule } from "./entries/runtime-entry-module.js";
 import {
   VIRTUAL_CDN_CACHE_ADAPTER,
@@ -6157,12 +6158,15 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // `react-dom/server` in route handlers and server components — see
+    // src/plugins/rsc-react-dom-server.ts.
+    createRscReactDomServerPlugin(),
     {
       // Workers render with React's edge Fizz build. React's exports map picks
       // it for `react-dom/server` and `react-dom/static` under the `workerd`
       // condition; resolve the .edge entries directly so the Worker does not
       // depend on the Cloudflare plugin's condition list. The RSC environment
-      // keeps React's react-server entries, which reject these APIs.
+      // is left to vinext:rsc-react-dom-server.
       name: "vinext:cloudflare-react-dom-edge",
       enforce: "pre",
       resolveId: {
