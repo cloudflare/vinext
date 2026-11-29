@@ -134,6 +134,7 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -1525,9 +1526,13 @@ export async function startProdServer(options: ProdServerOptions = {}) {
     : path.join(resolvedOutDir, "server");
 
   // Detect build type
+  // A host-owned Worker entry (Cloudflare) is index.mjs when the project's
+  // package.json isn't `"type": "module"`.
   const rscEntryPath = explicitRscEntryPath
     ? path.resolve(explicitRscEntryPath)
-    : path.join(serverDir, "index.js");
+    : (["index.js", "index.mjs"]
+        .map((name) => path.join(serverDir, name))
+        .find((entryPath) => fs.existsSync(entryPath)) ?? path.join(serverDir, "index.js"));
   const serverEntryPath = explicitServerEntryPath
     ? path.resolve(explicitServerEntryPath)
     : path.join(serverDir, "entry.js");
@@ -2625,7 +2630,7 @@ async function createPagesRouterRequestHandler(
       try {
         const result = await fn({ locales, defaultLocale });
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
         res.writeHead(500);
         res.end((e as Error).message);
