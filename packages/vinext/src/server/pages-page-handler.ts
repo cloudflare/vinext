@@ -17,7 +17,7 @@ import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
-import { extractLocaleFromUrl, resolvePagesI18nRequest } from "./pages-i18n.js";
+import { extractLocaleFromUrl, markLocaleRedirect, resolvePagesI18nRequest } from "./pages-i18n.js";
 import { createPagesReqRes } from "./pages-node-compat.js";
 import {
   appendPagesPreviewClearCookies,
@@ -26,6 +26,7 @@ import {
   type PagesPreviewState,
 } from "./pages-preview.js";
 import {
+  markPagesPrerenderRenderError,
   mergePagesNotFoundSourceHeaders,
   resolvePagesPageData,
   resolvePagesStatusPageRenderPath,
@@ -57,6 +58,7 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   isrGet,
   isrSet,
@@ -102,6 +104,7 @@ import {
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
+import type { FontOwners } from "vinext/shims/font-utils";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -293,6 +296,12 @@ type VinextConfigSubset = {
   crossOrigin?: string;
 };
 
+function renderErrorResponse(body: string): Response {
+  const headers = new Headers();
+  markPagesPrerenderRenderError(headers);
+  return new Response(body, { headers, status: 500 });
+}
+
 export function shouldEmitPagesClientTraceMetadata(
   pageModule: PagesPageModule,
   appComponent: unknown,
@@ -358,12 +367,17 @@ export type CreatePagesPageHandlerOptions = {
   setDocumentInitialHead: ((head: ReactNode[]) => void) | undefined;
   /** `flushPreloads` from `next/dynamic`. */
   flushPreloads: (() => Promise<void> | void) | undefined;
-  /** `getSSRFontLinks` from `next/font/google`. */
-  getFontLinks: () => string[];
-  /** Combined styles from `next/font/google` + `next/font/local`. */
-  getFontStyles: () => string[];
-  /** Combined font preloads. */
-  getFontPreloads: () => Array<{ href: string; type: string }>;
+  /**
+   * The modules whose fonts the document of the page at `routePattern`
+   * carries: its own and `_app`'s. null carries every font.
+   */
+  getFontOwners?: (routePattern: string) => FontOwners | Promise<FontOwners>;
+  /** `getSSRFontLinks` from `next/font/google`, scoped to `owners`. */
+  getFontLinks: (owners?: FontOwners) => string[];
+  /** Combined styles from `next/font/google` + `next/font/local`, scoped to `owners`. */
+  getFontStyles: (owners?: FontOwners) => string[];
+  /** Combined font preloads, scoped to `owners`. */
+  getFontPreloads: (owners?: FontOwners) => Array<{ href: string; type: string }>;
   /** `renderToReadableStream` from `react-dom/server`. */
   renderToReadableStream: (element: ReactNode) => Promise<ReadableStream<Uint8Array>>;
   /** `safeJsonStringify` from `vinext/html`. */
@@ -468,6 +482,7 @@ export function createPagesPageHandler(
     getSSRHeadHTML,
     setDocumentInitialHead,
     flushPreloads,
+    getFontOwners,
     getFontLinks,
     getFontStyles,
     getFontPreloads,
@@ -518,10 +533,13 @@ export function createPagesPageHandler(
     const originalRequestPathAndSearch = originalRequestUrl.pathname + originalRequestUrl.search;
     let dataRequestPathname: string | null = null;
     let dataRequestSearch = "";
+    // Every caller passes the request without its basePath. Stripping it again
+    // would turn the page path "/docs/_next/data/..." (basePath "/docs") into a
+    // data request.
     const initialDataNorm = normalizePagesDataRequest(
       request,
       buildId,
-      vinextConfig.basePath,
+      "",
       hasMiddleware && vinextConfig.trailingSlash,
     );
 
@@ -602,7 +620,9 @@ export function createPagesPageHandler(
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 
     if (localeInfo.redirectUrl) {
-      return new Response(null, { status: 307, headers: { Location: localeInfo.redirectUrl } });
+      return markLocaleRedirect(
+        new Response(null, { status: 307, headers: { Location: localeInfo.redirectUrl } }),
+      );
     }
 
     // Internal error render path: caller has pinned a specific route to render.
@@ -610,7 +630,11 @@ export function createPagesPageHandler(
     let match =
       options && options.__forcedRoute
         ? { route: options.__forcedRoute, params: {} as Record<string, string | string[]> }
-        : matchRoute(routeUrl, pageRoutes);
+        : // The prerender step's request for the 404 page is a route miss, as
+          // in Next.js, even where a top-level dynamic route would match it.
+          isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(routeUrl.split("?")[0])
+          ? null
+          : matchRoute(routeUrl, pageRoutes);
     let isRouteMissErrorRender = false;
 
     let renderStatusCodeOverride = statusCode;
@@ -734,8 +758,11 @@ export function createPagesPageHandler(
       );
     }
     const routePattern = patternToNextFormat(route.pattern);
+    // A direct request for a status page answers with that status, as in
+    // Next.js base-server.ts.
     const renderStatusCode =
-      renderStatusCodeOverride ?? (routePattern === "/404" ? 404 : undefined);
+      renderStatusCodeOverride ??
+      (routePattern === "/404" ? 404 : routePattern === "/500" ? 500 : undefined);
     // Error pages have their own ISR identity rather than the request URL's.
     // Otherwise a cached notFound marker for the source page can short-circuit
     // the recursive /404 render before the custom 404 module (and its
@@ -905,7 +932,7 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          return new Response("Page has no default export", { status: 500 });
+          return renderErrorResponse("Page has no default export");
         }
 
         // Reject non-GET/HEAD on static (no getServerSideProps) routes with
@@ -968,11 +995,13 @@ export function createPagesPageHandler(
           isStatusErrorRender &&
           (isStaticPropsRoute || isRouteMissErrorRender || options?.__forcedRoute !== undefined);
 
+        // The page's own and _app's fonts, whatever the process served before.
+        const fontOwners = getFontOwners ? await getFontOwners(route.pattern) : null;
         // Build font Link header early — available for ISR cached responses too.
         let fontLinkHeader = "";
         let allFontPreloads: Array<{ href: string; type: string }> = [];
         try {
-          allFontPreloads = getFontPreloads();
+          allFontPreloads = getFontPreloads(fontOwners);
           if (allFontPreloads.length > 0) {
             // Font files are content-hashed immutable assets. The bare URL
             // must match both the HTML preload and the @font-face source.
@@ -1071,8 +1100,8 @@ export function createPagesPageHandler(
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
             fontPreloads: allFontPreloads,
-            getFontLinks,
-            getFontStyles,
+            getFontLinks: () => getFontLinks(fontOwners),
+            getFontStyles: () => getFontStyles(fontOwners),
             getSSRHeadHTML: typeof getSSRHeadHTML === "function" ? getSSRHeadHTML : undefined,
             clientTraceMetadata: shouldEmitPagesClientTraceMetadata(pageModule, AppComponent)
               ? vinextConfig.clientTraceMetadata
@@ -1106,7 +1135,12 @@ export function createPagesPageHandler(
             initialStylesheetHrefs,
             crossOrigin: vinextConfig.crossOrigin,
             disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
-            statusCode: renderStatusCode,
+            // The status-page default only seeds the page's res, so a status
+            // `_app` writes there wins, like Next.js. getStaticProps and
+            // auto-export renders have no res status to read and keep it.
+            statusCode:
+              renderStatusCodeOverride ??
+              (isStaticPropsRoute || !render.documentReqRes ? renderStatusCode : undefined),
             nextData: serializedPagesNextData,
           };
         };
@@ -1348,7 +1382,8 @@ export function createPagesPageHandler(
         // For client-side navigations Next.js fetches /_next/data/<buildId>/<page>.json
         // and expects the full props envelope (pageProps plus any app-level
         // props like __N_SSP, __N_SSG) as JSON instead of the full HTML page.
-        if (isDataReq) {
+        // `/500` answers its HTML document instead, as in Next.js.
+        if (isDataReq && routePattern !== "/500") {
           const headers = new Headers();
           let resHasCacheControl = false;
           if (gsspRes && typeof gsspRes.getHeaders === "function") {
@@ -1397,9 +1432,9 @@ export function createPagesPageHandler(
           // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
           // every _next/data response so the client router can detect a new
           // deployment and trigger a hard navigation (deployment-skew
-          // protection). Next.js skips the success path for /_error and /500
-          // (`!isErrorPage && !is500Page`). Fixes #1829.
-          if (routePattern !== "/_error" && routePattern !== "/500") {
+          // protection). Next.js skips the success path for /_error, and
+          // renders /500 as HTML (`!isErrorPage && !is500Page`). Fixes #1829.
+          if (routePattern !== "/_error") {
             const deploymentId =
               process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
             if (deploymentId) {
@@ -1454,10 +1489,11 @@ export function createPagesPageHandler(
         // getStaticProps page and only reports the error.
         if (sendsEarly && pageResponseSent()) return sentResponse;
 
-        // Data requests can't render HTML; avoid recursion if already rendering
-        // the error page. Mirrors Next.js base-server.ts: render /500 or _error
-        // when SSR throws. Fixes #1458.
-        if (!isInternalErrorRender && !isDataReq) {
+        // Data requests can't render HTML, except `/500`, which renders its
+        // HTML document; avoid recursion if already rendering the error page.
+        // Mirrors Next.js base-server.ts: render /500 or _error when SSR
+        // throws. Fixes #1458.
+        if (!isInternalErrorRender && (!isDataReq || routePattern === "/500")) {
           let errorRoute: PageRoute | null = null;
           for (let i = 0; i < pageRoutes.length; i++) {
             if (pageRoutes[i].pattern === "/500") {
@@ -1491,7 +1527,7 @@ export function createPagesPageHandler(
             }
           }
         }
-        return new Response("Internal Server Error", { status: 500 });
+        return renderErrorResponse("Internal Server Error");
       }
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);

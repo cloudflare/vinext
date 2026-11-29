@@ -108,6 +108,7 @@ import {
   traceFindPageComponents,
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
+import type { FontOwners } from "vinext/shims/font-utils";
 
 /**
  * Render a React element to a string using renderToReadableStream.
@@ -678,6 +679,11 @@ export function createSSRHandler(
   buildId = process.env.__VINEXT_BUILD_ID ?? "development",
   clientMiddlewareMatcher?: unknown,
   classifyPageRoute?: (route: Route) => "static" | "server" | "none",
+  /**
+   * The owner keys of the fonts a page's document carries, from the modules
+   * `_app` and the page reach. null carries every font.
+   */
+  getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
 ) {
   const matcher = fileMatcher ?? createValidFileMatcher();
 
@@ -843,6 +849,13 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // Like Next.js base-server.ts, a direct /404 or /500 page request answers
+    // with that status. Next exempts only /404 data requests. As in the prod
+    // handler, a middleware rewrite status wins.
+    if (statusCode === undefined) {
+      if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
+      else if (route.pattern === "/500") res.statusCode = 500;
+    }
     // Implements the Next.js `req.url` contract: data-fetching methods observe
     // the original request URL. For ordinary page requests this defaults to
     // `url`, so the assignment is a no-op.
@@ -1514,8 +1527,9 @@ export function createSSRHandler(
         // expect the full Pages props object as JSON. We have renderProps; skip the React
         // tree render and the _document shell entirely. Headers set on `res`
         // by getServerSideProps (cookies, status codes, etc.) are preserved
-        // because we already let gSSP mutate `res` above.
-        if (isDataReq) {
+        // because we already let gSSP mutate `res` above. `/500` answers its
+        // HTML document instead, as in Next.js.
+        if (isDataReq && route.pattern !== "/500") {
           const dataHeaders: Record<string, string | string[] | number> = {
             "Content-Type": "application/json",
           };
@@ -1537,10 +1551,9 @@ export function createSSRHandler(
           // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
           // every _next/data response so the client router can detect a new
           // deployment and trigger a hard navigation (deployment-skew
-          // protection). Next.js skips the success path for /_error and /500
-          // (`!isErrorPage && !is500Page`). Fixes #1829.
-          const dataRoutePattern = patternToNextFormat(route.pattern);
-          if (dataRoutePattern !== "/_error" && dataRoutePattern !== "/500") {
+          // protection). Next.js skips the success path for /_error, and
+          // renders /500 as HTML (`!isErrorPage && !is500Page`). Fixes #1829.
+          if (patternToNextFormat(route.pattern) !== "/_error") {
             const deploymentId =
               process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
             if (deploymentId) {
@@ -1605,21 +1618,25 @@ export function createSSRHandler(
         );
         const allFontStyles: string[] = [];
         const allFontPreloads: Array<{ href: string; type: string }> = [];
+        // The page's own and _app's fonts, whatever the server served before.
+        const fontOwners = getFontOwners
+          ? await getFontOwners([appFilePath, route.filePath])
+          : null;
         try {
           const fontGoogle = await importModule(runner, "next/font/google");
           if (typeof fontGoogle.getSSRFontLinks === "function") {
-            const fontUrls = fontGoogle.getSSRFontLinks();
+            const fontUrls = fontGoogle.getSSRFontLinks(fontOwners);
             for (const fontUrl of fontUrls) {
               const safeFontUrl = fontUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
               fontHeadHTML += `<link rel="stylesheet"${nonceAttr} href="${safeFontUrl}" />\n  `;
             }
           }
           if (typeof fontGoogle.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontGoogle.getSSRFontStyles());
+            allFontStyles.push(...fontGoogle.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from self-hosted Google fonts
           if (typeof fontGoogle.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontGoogle.getSSRFontPreloads());
+            allFontPreloads.push(...fontGoogle.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/google not used — skip
@@ -1627,11 +1644,11 @@ export function createSSRHandler(
         try {
           const fontLocal = await importModule(runner, "next/font/local");
           if (typeof fontLocal.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontLocal.getSSRFontStyles());
+            allFontStyles.push(...fontLocal.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from local font files
           if (typeof fontLocal.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontLocal.getSSRFontPreloads());
+            allFontPreloads.push(...fontLocal.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/local not used — skip

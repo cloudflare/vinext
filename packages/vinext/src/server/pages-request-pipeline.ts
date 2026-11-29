@@ -30,7 +30,11 @@ import {
   proxyExternalRequest,
 } from "../config/config-matchers.js";
 import { buildMiddlewarePrefetchSkipResponse } from "./pages-data-route.js";
-import { cloneRequestWithUrl, normalizeTrailingSlash } from "./request-pipeline.js";
+import {
+  cloneRequestWithHeaders,
+  cloneRequestWithUrl,
+  normalizeTrailingSlash,
+} from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
@@ -47,6 +51,7 @@ import {
 } from "../utils/asset-prefix.js";
 import {
   detectPathnameLocale,
+  extractLocaleFromUrl,
   normalizeDefaultLocalePathname,
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
@@ -54,6 +59,7 @@ import { mergeRewriteQuery } from "../utils/query.js";
 import { restoreBasePath } from "../utils/base-path.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import { publicFileRouteKey } from "../utils/public-file-path.js";
 import {
   isOnDemandRevalidateRequest,
   PRERENDER_REVALIDATE_HEADER,
@@ -66,7 +72,8 @@ import {
 import { markRouteCacheabilityDynamic } from "vinext/shims/cacheability-classification";
 import type { PagesRouteDataKind } from "./pages-route-data-kind.js";
 import { setFrameworkRequestRoute } from "./request-tracing.js";
-import { VINEXT_PRERENDER_REWRITTEN_HEADER } from "./headers.js";
+import { VINEXT_PRERENDER_NOT_FOUND_HEADER, VINEXT_PRERENDER_REWRITTEN_HEADER } from "./headers.js";
+import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -116,6 +123,67 @@ type PageRouteMatch = {
   route: { isDynamic: boolean; pattern?: string; dataKind?: PagesRouteDataKind };
 };
 
+/**
+ * Whether a filesystem route may serve `requestPathname` from the client
+ * build directory. Like Next.js, only a public file or a build asset resolves
+ * there: the directory also holds build metadata and private artifacts. A
+ * direct GET/HEAD reaches this route only for a public file, since servers
+ * answer existing build assets before middleware.
+ */
+export function isServableFilesystemRoute(
+  requestPathname: string,
+  phase: FilesystemRoutePhase,
+  method: string,
+  publicFiles: ReadonlySet<string>,
+  basePath = "",
+  assetPathPrefix = "",
+  pathnameHasBasePath = true,
+): boolean {
+  // Judge the pathname as a URL carries it, then resolve any dot segments
+  // that only appear once decoded (`..%2F`, `..%5C`) before classifying it.
+  const assetUrl = new URL("http://localhost");
+  assetUrl.pathname = requestPathname;
+  const decodedAssetUrl = new URL(assetUrl);
+  let publicFileKey: string;
+  // The file a server serves for the pathname, decoded once. It must pass the
+  // same checks, since `%5C` or `%2F` decode to a separator only in the URL.
+  let servedPathname: string;
+  let servedFileKey: string;
+  try {
+    decodedAssetUrl.pathname = decodeURIComponent(assetUrl.pathname);
+    publicFileKey = normalizePathnameForRouteMatchStrict(assetUrl.pathname);
+    servedPathname = decodeURIComponent(requestPathname);
+    servedFileKey = publicFileRouteKey(servedPathname);
+  } catch {
+    return false;
+  }
+  const decodedPathname = decodedAssetUrl.pathname;
+  // Like Next.js, a file resolves only for a pathname under the basePath,
+  // whether the request's own or a rewrite destination. Its built-in rewrite
+  // still maps `${assetPrefix}/_next/*` into the basePath.
+  if (!pathnameHasBasePath && !isAssetPrefixBuildAsset(decodedPathname, assetPathPrefix)) {
+    return false;
+  }
+  const isPublicFile =
+    pathnameHasBasePath && publicFiles.has(publicFileKey) && publicFiles.has(servedFileKey);
+  // Public files precede API routes in the filesystem order, so a file such as
+  // public/api/schema.json is served rather than handed to API routing.
+  if (!isPublicFile && (requestPathname === "/api" || requestPathname.startsWith("/api/"))) {
+    return false;
+  }
+  if (phase === "direct" && (method === "GET" || method === "HEAD") && !isPublicFile) {
+    return false;
+  }
+  // Every rewrite phase must stay inside the public filesystem boundary.
+  // Authorize the normalized destination, never the original request's
+  // build-asset classification.
+  return (
+    isPublicFile ||
+    (isNextStaticPath(decodedPathname, basePath, assetPathPrefix) &&
+      isNextStaticPath(servedPathname, basePath, assetPathPrefix))
+  );
+}
+
 export async function fetchWorkerFilesystemRoute(
   request: Request,
   requestPathname: string,
@@ -130,36 +198,20 @@ export async function fetchWorkerFilesystemRoute(
   const assetUrl = new URL(request.url);
   assetUrl.pathname = requestPathname;
   assetUrl.search = "";
-  const decodedAssetUrl = new URL(assetUrl);
-  let publicFileKey: string;
-  try {
-    decodedAssetUrl.pathname = decodeURIComponent(assetUrl.pathname);
-    publicFileKey = normalizePathnameForRouteMatchStrict(assetUrl.pathname);
-  } catch {
-    return false;
-  }
-  // Like Next.js, a file resolves only for a pathname under the basePath,
-  // whether the request's own or a rewrite destination. Its built-in rewrite
-  // still maps `${assetPrefix}/_next/*` into the basePath.
-  if (!pathnameHasBasePath && !isAssetPrefixBuildAsset(decodedAssetUrl.pathname, assetPathPrefix)) {
-    return false;
-  }
-  const isPublicFile = pathnameHasBasePath && publicFiles.has(publicFileKey);
-  // Public files precede API routes in the filesystem order, so a file such as
-  // public/api/schema.json is served rather than handed to API routing.
-  if (!isPublicFile && (requestPathname === "/api" || requestPathname.startsWith("/api/"))) {
-    return false;
-  }
   // A direct GET/HEAD for a public file reaches the Worker when run_worker_first
   // routes it here, so serve it after middleware. A direct build-asset request
   // reaches the Worker only after Workers Static Assets found no such file.
-  if (phase === "direct" && isRetrievalMethod && !isPublicFile) {
-    return false;
-  }
-  // Every rewrite phase must stay inside the public filesystem boundary. The
-  // binding also contains private cache artifacts. Authorize the normalized
-  // destination, never the original request's build-asset classification.
-  if (!isPublicFile && !isNextStaticPath(decodedAssetUrl.pathname, basePath, assetPathPrefix)) {
+  if (
+    !isServableFilesystemRoute(
+      requestPathname,
+      phase,
+      request.method,
+      publicFiles,
+      basePath,
+      assetPathPrefix,
+      pathnameHasBasePath,
+    )
+  ) {
     return false;
   }
   // Never forward a mutating method or body to the asset binding. A HEAD probe
@@ -260,7 +312,11 @@ export type PagesPipelineDeps = {
     | ((
         request: Request,
         ctx: unknown,
-        opts: { isDataRequest: boolean; isStaleDataRequest?: boolean },
+        opts: {
+          isDataRequest: boolean;
+          isStaleDataRequest?: boolean;
+          restoreLocaleRootTrailingSlash?: boolean;
+        },
       ) => Promise<MiddlewareResult>)
     | null;
   /** Original URL presented to middleware when URL normalization is disabled. */
@@ -355,7 +411,9 @@ export type PagesPipelineResult =
   // passthrough responses (middleware short-circuits, external proxies, redirects),
   // which Node sends verbatim without injecting a Content-Type — matching the
   // pre-refactor behavior.
-  | { type: "response"; response: Response; defaultContentType?: string }
+  // `configAnswered`: a next.config redirect or external rewrite answered the
+  // request itself, so no page or API route ran.
+  | { type: "response"; response: Response; defaultContentType?: string; configAnswered?: true }
   // `handled`: an adapter-supplied callback (e.g. Node public-file serving) already
   // wrote the response to its own output; the adapter should just return.
   | { type: "handled" }
@@ -494,11 +552,23 @@ export async function runPagesRequest(
           status: redirect.statusCode,
           headers: { Location: location },
         }),
+        configAnswered: true,
       };
     }
   }
 
   // Step 5: Middleware
+  // Read before middleware runs: its request-header override can drop the
+  // prerender step's 404 marker, which is Vinext's, not the app's.
+  const isPrerenderNotFound = isPrerenderNotFoundRequest(request);
+  // The path binds the marker to that request, as in the page handler: a
+  // same-origin subrequest that forwards the incoming headers still matches
+  // its own route.
+  const isPrerenderNotFoundPath =
+    isPrerenderNotFound &&
+    isPrerenderNotFoundPathname(
+      i18nConfig ? extractLocaleFromUrl(pathname, i18nConfig).url : pathname,
+    );
   const originalResolvedUrl = pathname + search;
   let resolvedUrl = originalResolvedUrl;
   let resolvedPathnameIsRequestPathname = true;
@@ -577,6 +647,7 @@ export async function runPagesRequest(
     const result = await deps.runMiddleware(deps.middlewareRequest ?? request, deps.ctx ?? null, {
       isDataRequest,
       isStaleDataRequest: isDataRequest && !!deps.dataNotFoundResponse,
+      restoreLocaleRootTrailingSlash: deps.restoreLocaleRootTrailingSlash,
     });
 
     if (deps.recordCacheability !== false && result.pathnameEligible) {
@@ -683,6 +754,16 @@ export async function runPagesRequest(
     request,
   );
   request = postMwReq;
+  if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
+    // The page handler reads the marker from this request, against the
+    // rewritten path. Keep it only on the 404 request itself, whatever a
+    // middleware request-header override did, so a subrequest that forwards
+    // the marker renders its rewrite destination.
+    const headers = new Headers(request.headers);
+    if (isPrerenderNotFoundPath) headers.set(VINEXT_PRERENDER_NOT_FOUND_HEADER, "1");
+    else headers.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
+    request = cloneRequestWithHeaders(request, headers);
+  }
   const pathnameForResolvedUrl = (value: string): string => value.split("#", 1)[0].split("?", 1)[0];
   const rewriteRequestContext = (): RequestContext => ({
     ...postMwReqCtx,
@@ -755,6 +836,7 @@ export async function runPagesRequest(
       new Headers(),
       middlewareCookies,
     ),
+    configAnswered: true,
   });
 
   // Step 8: External-URL proxy (post-mw rewrite target)
@@ -889,8 +971,13 @@ export async function runPagesRequest(
   if (apiResult) return apiResult;
 
   // Step 12: afterFiles rewrites
+  // The prerender step's request for the 404 page is a route miss, as in
+  // Next.js, even where a top-level dynamic route would match it. The page
+  // handler agrees, so the miss defers to fallback rewrites like any other.
   let pageMatch =
-    !isOutsideBasePathUnclaimed() && deps.matchPageRoute
+    !isOutsideBasePathUnclaimed() &&
+    deps.matchPageRoute &&
+    !(resolvedPathnameIsRequestPathname && isPrerenderNotFoundPath)
       ? deps.matchPageRoute(resolvedPathname, request)
       : null;
   // matchPageRoute is a route-table scan; only re-run it below if afterFiles

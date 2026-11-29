@@ -19,6 +19,10 @@ import {
 } from "../benchmarks/perf/nextjs-input-fingerprint.mts";
 import { DEFAULT_PAIRED_ROUNDS, pairedRevisionOrder } from "../benchmarks/perf/pairing.mts";
 
+// Windows can't spawn the mock `gh`, an extensionless Node script. The
+// validator only runs in perf-publish.yml, on ubuntu.
+const itWithMockGh = it.skipIf(process.platform === "win32");
+
 describe("paired performance benchmarks", () => {
   it("profiles the project Vite CLI through native Node on macOS", () => {
     const script = readFileSync(
@@ -321,7 +325,7 @@ describe("paired performance benchmarks", () => {
     mkdirSync(linkedDirectory, { recursive: true });
     mkdirSync(outputDirectory, { recursive: true });
     writeFileSync(join(linkedDirectory, "entry.js"), "console.log('linked')");
-    execFileSync("ln", ["-s", linkedDirectory, join(outputDirectory, "client")]);
+    symlinkSync(linkedDirectory, join(outputDirectory, "client"), "dir");
 
     expect(() =>
       execFileSync(process.execPath, ["benchmarks/perf/bundle-size.mjs", "vinext"], {
@@ -338,7 +342,7 @@ describe("paired performance benchmarks", () => {
     mkdirSync(join(directory, "benchmarks"), { recursive: true });
     mkdirSync(join(linkedRoot, "dist/client"), { recursive: true });
     writeFileSync(join(linkedRoot, "dist/client/entry.js"), "console.log('linked')");
-    execFileSync("ln", ["-s", linkedRoot, join(directory, "benchmarks/vinext")]);
+    symlinkSync(linkedRoot, join(directory, "benchmarks/vinext"), "dir");
 
     expect(() =>
       execFileSync(process.execPath, ["benchmarks/perf/bundle-size.mjs", "vinext"], {
@@ -723,7 +727,7 @@ describe("paired performance benchmarks", () => {
     expect(comment).toContain("mixed paired/historical baselines");
   });
 
-  it("accepts legacy PR artifacts without skipped implementation metadata", () => {
+  itWithMockGh("accepts legacy PR artifacts without skipped implementation metadata", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const measuredAt = "2026-06-18T12:00:00.000Z";
@@ -747,7 +751,7 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("accepts dispatched PR artifacts that skip unchanged Next.js", () => {
+  itWithMockGh("accepts dispatched PR artifacts that skip unchanged Next.js", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -789,43 +793,39 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("accepts dispatched main artifacts after main advances", () => {
+  itWithMockGh("accepts dispatched main artifacts after main advances", () => {
     const workflowSha = "c".repeat(40);
-    const repositoryRoot = join(import.meta.dirname, "..");
-    execFileSync("git", ["fetch", "--no-tags", "origin", "main"], {
-      cwd: repositoryRoot,
-    });
-    const commitSha = execFileSync("git", ["rev-parse", "origin/main"], {
-      cwd: repositoryRoot,
-      encoding: "utf8",
-    }).trim();
-    const measuredAt = execFileSync("git", ["show", "-s", "--format=%cI", commitSha], {
-      cwd: repositoryRoot,
-      encoding: "utf8",
-    }).trim();
+    // The validator fetches main from a disposable repository's local origin,
+    // so it reaches neither the network nor this checkout's history.
+    const { gitDir, commitSha, measuredAt } = createAdvancedMainRepository();
     const payload = mainPerformancePayload({
       commitSha,
       measuredAt,
       benchmarks: [performanceBenchmark("vinext", false)],
     });
 
-    validatePerformancePayload(payload, "workflow_dispatch", {
-      "repos/cloudflare/vinext/actions/runs/123": sourceRun(
-        "workflow_dispatch",
-        workflowSha,
-        "main",
-      ),
-      [`repos/cloudflare/vinext/contents/benchmarks/perf/scenarios.json?ref=${workflowSha}`]:
-        githubFile(
-          JSON.stringify({
-            scenarios: [performanceScenario([{ id: "vinext", label: "vinext" }])],
-          }),
+    validatePerformancePayload(
+      payload,
+      "workflow_dispatch",
+      {
+        "repos/cloudflare/vinext/actions/runs/123": sourceRun(
+          "workflow_dispatch",
+          workflowSha,
+          "main",
         ),
-      [`repos/cloudflare/vinext/git/commits/${commitSha}`]: commit(measuredAt),
-    });
-  }, 15_000);
+        [`repos/cloudflare/vinext/contents/benchmarks/perf/scenarios.json?ref=${workflowSha}`]:
+          githubFile(
+            JSON.stringify({
+              scenarios: [performanceScenario([{ id: "vinext", label: "vinext" }])],
+            }),
+          ),
+        [`repos/cloudflare/vinext/git/commits/${commitSha}`]: commit(measuredAt),
+      },
+      { GIT_DIR: gitDir },
+    );
+  });
 
-  it("rejects dispatched artifacts from workflow refs outside main", () => {
+  itWithMockGh("rejects dispatched artifacts from workflow refs outside main", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -845,7 +845,7 @@ describe("paired performance benchmarks", () => {
     ).toThrow("Dispatched workflow ref is not the default branch");
   });
 
-  it("validates skipped Next.js against the synthetic merge commit", () => {
+  itWithMockGh("validates skipped Next.js against the synthetic merge commit", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const mergeSha = "c".repeat(40);
@@ -887,7 +887,7 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("filters remote tree responses before validating skipped Next.js inputs", () => {
+  itWithMockGh("filters remote tree responses before validating skipped Next.js inputs", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const mergeSha = "c".repeat(40);
@@ -948,7 +948,7 @@ describe("paired performance benchmarks", () => {
     }
   });
 
-  it("rejects skipped Next.js when a benchmark runtime input changed", () => {
+  itWithMockGh("rejects skipped Next.js when a benchmark runtime input changed", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -990,7 +990,7 @@ describe("paired performance benchmarks", () => {
     ).toThrow();
   });
 
-  it("requires paired profiles to declare their single profiling round", () => {
+  itWithMockGh("requires paired profiles to declare their single profiling round", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const measuredAt = "2026-06-18T12:00:00.000Z";
@@ -1035,10 +1035,35 @@ describe("paired performance benchmarks", () => {
   });
 });
 
+// A repository whose local origin's main has advanced one commit past the
+// returned commit.
+function createAdvancedMainRepository() {
+  const directory = mkdtempSync(join(tmpdir(), "vinext-perf-main-"));
+  const origin = join(directory, "origin.git");
+  const git = (args: string[]) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=vinext", "-c", "user.email=vinext@example.com", ...args],
+      { cwd: directory, encoding: "utf8" },
+    ).trim();
+  git(["init", "--quiet", "--bare", origin]);
+  git(["init", "--quiet"]);
+  git(["commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "measured"]);
+  const commitSha = git(["rev-parse", "HEAD"]);
+  const measuredAt = git(["show", "-s", "--format=%cI", commitSha]);
+  git(["commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "advanced"]);
+  // Push by path before naming the remote so only the origin has main; the
+  // validator's fetch must create refs/remotes/origin/main itself.
+  git(["push", "--quiet", origin, "HEAD:refs/heads/main"]);
+  git(["remote", "add", "origin", origin]);
+  return { gitDir: join(directory, ".git"), commitSha, measuredAt };
+}
+
 function validatePerformancePayload(
   payload: Record<string, unknown>,
   sourceEvent: string,
   githubResponses: Record<string, unknown>,
+  env: Record<string, string> = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "vinext-perf-validator-"));
   const payloadPath = join(directory, "results.json");
@@ -1109,6 +1134,7 @@ process.stdout.write(JSON.stringify(response));
         MOCK_GH_RESPONSES: responsesPath,
         MOCK_GH_REQUESTS: requestsPath,
         MOCK_TREE_JQ: nextjsBenchmarkInputTreeJq,
+        ...env,
       },
       encoding: "utf8",
     },

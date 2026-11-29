@@ -18,6 +18,25 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   // Test NextRequest.nextUrl - this would fail with TypeError if request is plain Request
   const { pathname } = request.nextUrl;
 
+  // Copies the request's headers onto middleware's response, the mix-up of
+  // `{ headers }` with `{ request: { headers } }` that the Next.js docs warn
+  // about. The request's framing headers must not frame what is sent.
+  // Coverage: tests/app-router-production-server.test.ts
+  if (request.nextUrl.searchParams.has("mw-mirror-request-headers")) {
+    const headers = new Headers(request.headers);
+    headers.set("x-mw-mirrored", "1");
+    const target = request.nextUrl.searchParams.get("mw-mirror-request-headers");
+    if (target === "redirect") {
+      return NextResponse.redirect(new URL("/about", request.url), { headers });
+    }
+    if (target === "response") {
+      return new Response("blocked by middleware", { status: 403, headers });
+    }
+    return target
+      ? NextResponse.rewrite(new URL(target, request.url), { headers })
+      : NextResponse.next({ headers });
+  }
+
   // Client-disconnect coverage: tests/node-request-cancellation.test.ts
   if (pathname === "/api/request-signal") {
     if (!request.nextUrl.searchParams.has("override")) return NextResponse.next();
@@ -137,9 +156,33 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return NextResponse.rewrite(target);
   }
 
+  // No App route matches this href, so only the server can resolve it. A
+  // default <Link> to it must still be prefetched, as in Next.js.
+  // Coverage: tests/e2e/app-router-prod/middleware-rewrite-prefetch.spec.ts
+  if (pathname === "/middleware-rewrite-prefetch-target") {
+    return NextResponse.rewrite(new URL("/about", request.url));
+  }
+
   if (pathname.startsWith("/encoded-parity/middleware/")) {
     const target = request.nextUrl.clone();
     target.pathname = pathname.replace("/encoded-parity/middleware/", "/encoded-parity/page/");
+    return NextResponse.rewrite(target);
+  }
+  // Serves the default locale without a prefix, as i18n middleware does.
+  // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite.spec.ts
+  if (pathname.startsWith("/nextjs-compat/optimistic-rewrite/")) {
+    const rest = pathname.slice("/nextjs-compat/optimistic-rewrite".length);
+    if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/ja${rest}`;
+      return NextResponse.rewrite(target);
+    }
+  }
+  // Adds a version segment to the path, as a deployment-pinning rewrite does.
+  // Coverage: tests/e2e/app-router/mw-rewrite-slot-refresh.spec.ts
+  if (pathname.startsWith("/mw-rewrite-slot-refresh/p/")) {
+    const target = request.nextUrl.clone();
+    target.pathname = pathname.replace("/mw-rewrite-slot-refresh/", "/mw-rewrite-slot-refresh/v1/");
     return NextResponse.rewrite(target);
   }
   if (pathname.startsWith("/encoded-parity/rewrite-any/")) {
@@ -182,11 +225,17 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   if (pathname.startsWith("/external-headers/")) {
     const upstreamPort = request.headers.get("x-test-upstream-port");
     const middlewarePath = pathname.slice("/external-headers/middleware".length);
+    const search = request.nextUrl.searchParams;
+    // Middleware's request header override for the upstream.
+    const requestHeaders = new Headers(request.headers);
+    requestHeaders.set("x-mw-request-header", "1");
+    const init = search.has("middleware-request-header")
+      ? { request: { headers: requestHeaders } }
+      : undefined;
     const response =
       pathname.startsWith("/external-headers/middleware/") && /^\d+$/.test(upstreamPort ?? "")
-        ? NextResponse.rewrite(`http://127.0.0.1:${upstreamPort}${middlewarePath}`)
-        : NextResponse.next();
-    const search = request.nextUrl.searchParams;
+        ? NextResponse.rewrite(`http://127.0.0.1:${upstreamPort}${middlewarePath}`, init)
+        : NextResponse.next(init);
     if (search.has("middleware-cookie")) {
       response.cookies.set("middleware-cookie", "1", { path: "/" });
     }
@@ -555,6 +604,23 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     }
   }
 
+  // Hands the requested pathname to the owner layout of an intercepted slot,
+  // so a refresh shows which request rendered that layout.
+  // Coverage: tests/e2e/app-router/interception-refresh-middleware-headers.spec.ts
+  if (pathname.startsWith("/intercept-refresh-mw/")) {
+    const headers = new Headers(request.headers);
+    headers.set("x-intercept-refresh-mw", pathname);
+    return NextResponse.next({ request: { headers } });
+  }
+
+  // An interception source whose public pathname names a page without the
+  // intercepted slot, rewritten to a page that has it.
+  if (pathname === "/nextjs-compat/intercept-source-group/club/moved") {
+    const target = request.nextUrl.clone();
+    target.pathname = "/nextjs-compat/intercept-source-group/club/acme";
+    return NextResponse.rewrite(target);
+  }
+
   // Forward search params as a header for RSC testing
   // Ref: opennextjs-cloudflare middleware.ts — search-params header
   const requestHeaders = new Headers(request.headers);
@@ -611,6 +677,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       "script-src 'nonce-vinext-test-nonce' 'strict-dynamic';",
     );
   }
+  if (pathname.startsWith("/font-navigation/") && request.nextUrl.searchParams.has("csp-nonce")) {
+    r.headers.set(
+      "content-security-policy",
+      "script-src 'nonce-vinext-test-nonce' 'strict-dynamic'; style-src 'nonce-vinext-test-nonce';",
+    );
+  }
   if (pathname.startsWith("/metadata-icons-stream")) {
     r.headers.set(
       "content-security-policy",
@@ -656,6 +728,7 @@ export const config = {
     "/middleware-rewrite-keep-original-query",
     "/middleware-rewrite-status",
     "/middleware-rewrite-unprefixed/:path*",
+    "/middleware-rewrite-prefetch-target",
     "/middleware-blocked",
     "/internal-header-secret.txt",
     "/static-file-header-collision.txt",
@@ -667,6 +740,8 @@ export const config = {
     "/%61dmin",
     "/encoded-parity/middleware/:path*",
     "/encoded-parity/rewrite-any/:path*",
+    "/mw-rewrite-slot-refresh/:path*",
+    "/nextjs-compat/optimistic-rewrite/:path*",
     "/encoded-parity/sibling/:path*",
     "/middleware-throw",
     "/middleware-event",
@@ -701,6 +776,7 @@ export const config = {
     "/nextjs-compat/action-node-mw",
     "/action-cache-control/:path*",
     "/metadata-icons-stream/:path*",
+    "/font-navigation/:path*",
     "/config-link-preload",
     "/use-client-page-pathname/:path*",
     "/rsc-fetch-redirect-src",
@@ -717,6 +793,8 @@ export const config = {
     "/mw-gated-fallback-pages",
     "/photos/:path*",
     "/interception-mw/:path*",
+    "/intercept-refresh-mw/:path*",
+    "/nextjs-compat/intercept-source-group/club/moved",
     "/actions",
     "/beforeinteractive-head-ordering/:path*",
     "/beforeinteractive-head-ordering",

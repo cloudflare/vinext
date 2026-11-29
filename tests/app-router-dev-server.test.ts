@@ -9,10 +9,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   APP_FIXTURE_DIR,
   EXTERNAL_REWRITE_HEADER_CASES,
+  EXTERNAL_REWRITE_PATHS,
   expectRepeatedSlashRedirects,
   fetchHtml,
   fetchRsc,
   requestExternalRewriteHeaders,
+  requestExternalRewriteWithConnectionTokens,
   startFixtureServer,
 } from "./helpers.js";
 import { createExternalStoreFixture } from "./use-sync-external-store-fixture.js";
@@ -896,9 +898,10 @@ describe("App Router integration", () => {
     // The RSC payload should contain the intercepted modal content
     expect(rscPayload).toContain("Photo Modal");
     expect(rscPayload).toContain("photo-modal");
-    // It should also contain the feed page content (the source route)
-    expect(rscPayload).toContain("Photo Feed");
-    expect(rscPayload).toContain("feed-page");
+    // Like Next.js, the client keeps the feed page beneath the modal instead
+    // of the server rendering it again.
+    expect(rscPayload).not.toContain("Photo Feed");
+    expect(rscPayload).toContain('"__retainedElementIds":["page:/feed"');
     expect(rscPayload).toContain("__interceptionContext");
     expect(rscPayload).toContain("/feed");
     const nul = String.fromCharCode(0);
@@ -957,9 +960,11 @@ describe("App Router integration", () => {
     // The RSC payload should contain the intercepted settings modal with the actual team ID
     expect(rscPayload).toContain("Settings Modal");
     expect(rscPayload).toContain("settings-modal");
-    // The source route (members page) should render with the actual teamId value.
-    // The source page component receives params from pickRouteParams.
-    expect(rscPayload).toContain("members-page");
+    // The client keeps the members page it shows, bound to the actual teamId
+    // value by the identity the payload gives it.
+    expect(rscPayload).not.toContain("members-page");
+    expect(rscPayload).toContain('"__retainedElementIds":["page:/team/42/members"');
+    expect(rscPayload).toContain('\\"teamId|42|d\\"');
     // The literal pattern string ":teamId" must NOT appear as a param value anywhere
     expect(rscPayload).not.toContain('":teamId"');
   });
@@ -1192,6 +1197,19 @@ describe("App Router integration", () => {
         cacheControl: "public, max-age=60",
         upstreamHeader: "1",
         ...expected,
+      });
+    },
+  );
+
+  // Next.js forwards the fields a client names in Connection, so the client
+  // can neither drop middleware's request headers nor fail the proxy.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "keeps request headers the client names in Connection for %s",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithConnectionTokens(baseUrl, requestPath)).toEqual({
+        status: 200,
+        middlewareRequestHeader: "1",
+        clientNominatedHeader: "1",
       });
     },
   );
@@ -2093,9 +2111,12 @@ describe("App Router integration", () => {
     expect(unknown.status).toBe(404);
   });
 
-  it("returns 404 when dynamicParams = false has no generateStaticParams sources", async () => {
+  // Next.js builds no paths for a route without generateStaticParams, so its
+  // dynamicParams = false rejects nothing.
+  it("renders any params when dynamicParams = false has no generateStaticParams sources", async () => {
     const res = await fetch(`${baseUrl}/layout-segment-config/no-gsp/anything`);
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('data-testid="layout-segment-config-no-gsp"');
   });
 
   it("passes parent-only params to nested generateStaticParams during dynamicParams validation", async () => {
@@ -2307,6 +2328,10 @@ describe("App Router integration", () => {
     expect(ssrGlob).toContain("instrumentation-client.ts");
     expect(clientGlob).toContain("instrumentation.ts");
     expect(clientGlob).toContain("instrumentation-client.ts");
+    // Pages Router modules render in ssr and hydrate in client, never in rsc.
+    expect(ssrEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
+    expect(clientEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
+    expect(rscEntries).not.toContain("pages/**/*.{tsx,ts,jsx,js}");
   });
 
   it("pre-includes framework dependencies in optimizeDeps.include to avoid late discovery", () => {

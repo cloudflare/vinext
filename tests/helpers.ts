@@ -8,6 +8,7 @@
  */
 
 import http, { type IncomingHttpHeaders } from "node:http";
+import zlib from "node:zlib";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -28,6 +29,7 @@ import path from "node:path";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import type { VinextCacheConfig } from "../packages/vinext/src/cache/cache-adapters-virtual.js";
 import { afterAll, expect } from "vite-plus/test";
+import { symlinkDir } from "./symlink-dir.js";
 
 // ── Fixture paths ─────────────────────────────────────────────
 export const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
@@ -269,23 +271,91 @@ export async function createIsolatedFixture(
 
   const resolvedNodeModules =
     nodeModulesDir ?? path.resolve(import.meta.dirname, "../node_modules");
-  const nodeModulesLink = path.join(tmpDir, "node_modules");
-  // Prefer a directory symlink over a junction. When the source node_modules
-  // contains pnpm's relative symlinks that climb out of it (e.g. a nested
-  // package's `react` → `../../../../node_modules/.pnpm/...`), Windows resolves
-  // those escaping `..` segments against a junction's mount path — landing
-  // outside the real tree so resolution fails — but against a dir symlink's real
-  // target, which resolves correctly. Fall back to a junction where creating a
-  // symlink isn't permitted (Windows without the privilege); there the escaping
-  // case is unsupported, but the common non-escaping node_modules still works.
-  // On POSIX the type argument is ignored, so this is always a plain symlink.
-  try {
-    await fs.symlink(resolvedNodeModules, nodeModulesLink, "dir");
-  } catch {
-    await fs.symlink(resolvedNodeModules, nodeModulesLink, "junction");
-  }
+  symlinkDir(resolvedNodeModules, path.join(tmpDir, "node_modules"));
 
   return tmpDir;
+}
+
+export type WorkerdWorker = {
+  baseUrl: string;
+  /** The worker's inspector, when started with `{ inspector: true }`. */
+  inspectorUrl?: URL;
+  teardown(): Promise<void>;
+};
+
+/**
+ * Runs a built Worker in workerd through the wrangler copy under `root`'s
+ * node_modules (wrangler's unstable_startWorker).
+ */
+export async function startWorkerdWorker(
+  root: string,
+  config: string,
+  options: { inspector?: boolean } = {},
+): Promise<WorkerdWorker> {
+  const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
+  const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
+    unstable_startWorker(options: {
+      config: string;
+      dev: {
+        remote: false;
+        persist: false;
+        logLevel: "none";
+        watch: false;
+        server: { hostname: string; port: 0 };
+        inspector: false | { port: 0 };
+      };
+    }): Promise<{
+      url: Promise<URL>;
+      inspectorUrl: Promise<URL | undefined>;
+      raw: {
+        once(
+          event: "error",
+          listener: (error: Error | { source: string; reason: string; cause?: unknown }) => void,
+        ): void;
+        teardown(): Promise<void>;
+      };
+    }>;
+  };
+  const started = await wrangler.unstable_startWorker({
+    config,
+    dev: {
+      remote: false,
+      persist: false,
+      logLevel: "none",
+      watch: false,
+      server: { hostname: "127.0.0.1", port: 0 },
+      // Most tests never use the inspector. Without an explicit port, wrangler
+      // probes for a free one near 9229, which parallel test processes can race
+      // for, so an opted-in inspector takes an OS-assigned port instead.
+      inspector: options.inspector ? { port: 0 } : false,
+    },
+  });
+  // `dispose()` waits for a startup that may never finish; tear down directly.
+  const teardown = () => started.raw.teardown();
+  // wrangler reports startup failures as `error` events and leaves `url` (and
+  // `inspectorUrl`) pending, so fail with the cause instead of waiting out the
+  // hook timeout.
+  const startupError = new Promise<never>((_, reject) => {
+    started.raw.once("error", (error) => {
+      reject(
+        error instanceof Error
+          ? error
+          : new Error(`${error.source}: ${error.reason}`, { cause: error.cause }),
+      );
+    });
+  });
+  try {
+    const url = await Promise.race([started.url, startupError]);
+    if (options.inspector) {
+      const inspectorUrl = await Promise.race([started.inspectorUrl, startupError]);
+      if (!inspectorUrl) throw new Error("The worker started without an inspector");
+      return { baseUrl: url.origin, inspectorUrl, teardown };
+    }
+    return { baseUrl: url.origin, teardown };
+  } catch (error) {
+    await teardown().catch(() => {});
+    throw error;
+  }
 }
 
 export async function requestNodeServerWithHost(
@@ -635,6 +705,94 @@ export async function requestExternalRewriteHeaders(
       middlewareHeader: response.headers.get("x-mw-response-header"),
       cacheControl: response.headers.get("cache-control"),
       upstreamHeader: response.headers.get("x-upstream"),
+    };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
+
+/**
+ * Start an upstream that answers every request with a gzip-encoded text body,
+ * framed by its compressed Content-Length.
+ */
+export async function startGzipUpstream(): Promise<{
+  port: number;
+  body: string;
+  hits: (pathAndQuery: string) => number;
+  close: () => Promise<void>;
+}> {
+  const body = "gzip upstream body ".repeat(64);
+  const compressed = zlib.gzipSync(body);
+  const hits = new Map<string, number>();
+  const upstream = http.createServer((req, res) => {
+    hits.set(req.url ?? "", (hits.get(req.url ?? "") ?? 0) + 1);
+    res.writeHead(200, {
+      "Content-Type": "text/plain",
+      "Content-Encoding": "gzip",
+      "Content-Length": compressed.length,
+    });
+    res.end(compressed);
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  return {
+    port: (upstream.address() as { port: number }).port,
+    body,
+    hits: (pathAndQuery) => hits.get(pathAndQuery) ?? 0,
+    close: async () => {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    },
+  };
+}
+
+// next.config's three rewrite phases and a middleware rewrite.
+export const EXTERNAL_REWRITE_PATHS = ["before-files", "after-files", "fallback", "middleware"].map(
+  (phase) => `/external-headers/${phase}/a`,
+);
+
+/**
+ * Request an /external-headers/* path with middleware's `x-mw-request-header`
+ * override and a client `Connection` header naming it, a client header and an
+ * invalid token. Uses node:http because fetch() rejects such a header.
+ */
+export async function requestExternalRewriteWithConnectionTokens(
+  baseUrl: string,
+  requestPath: string,
+): Promise<{
+  status: number;
+  middlewareRequestHeader: string | string[] | undefined;
+  clientNominatedHeader: string | string[] | undefined;
+}> {
+  let upstreamHeaders: IncomingHttpHeaders = {};
+  const upstream = http.createServer((req, res) => {
+    upstreamHeaders = req.headers;
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const url = new URL(`${requestPath}?middleware-request-header`, baseUrl);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(url, {
+        agent: false,
+        headers: {
+          connection: "keep-alive, X-Mw-Request-Header, x-client-nominated, not a header",
+          "x-client-nominated": "1",
+          "x-test-upstream-port": String(port),
+        },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return {
+      status,
+      middlewareRequestHeader: upstreamHeaders["x-mw-request-header"],
+      clientNominatedHeader: upstreamHeaders["x-client-nominated"],
     };
   } finally {
     upstream.closeAllConnections();

@@ -5,6 +5,7 @@ import {
 } from "./app-rsc-state-fingerprint.js";
 import {
   APP_RSC_RENDER_MODE_NAVIGATION,
+  APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   parseAppRscRenderMode,
   type AppRscRenderMode,
@@ -377,6 +378,11 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
  * Convert a full, non-contextual navigation request to the definitive ISR RSC
  * variant. Partial/intercepted/mounted-slot payloads remain contextual because
  * their bytes can legitimately differ from the destination's full route.
+ *
+ * The mounted layouts stay: they're in no cache key or Vary, and only a render
+ * that's never stored reads them (see app-mounted-layouts.ts). A shared
+ * dispatch that a next.config provider policy can store drops them before
+ * this runs (app-rsc-handler.ts).
  */
 export function canonicalizePrewarmableRscRequestHeaders(headers: Headers): boolean {
   if (
@@ -392,9 +398,30 @@ export function canonicalizePrewarmableRscRequestHeaders(headers: Headers): bool
   headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
   headers.delete(NEXT_URL_HEADER);
-  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
   headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
   return true;
+}
+
+/**
+ * Convert a search-param shell prefetch to the canonical navigation of its
+ * page. The shell renders the page with an empty query (app-page-dispatch.ts),
+ * which is what the query-free navigation renders, as Next.js's static
+ * prefetch of a page segment never varies on search params. The caller drops
+ * the query from the URL.
+ */
+export function canonicalizeDynamicShellRscRequestHeaders(headers: Headers): boolean {
+  if (
+    headers.get(VINEXT_RSC_RENDER_MODE_HEADER) !== APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL ||
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER)
+  ) {
+    return false;
+  }
+  headers.delete(VINEXT_RSC_RENDER_MODE_HEADER);
+  // A prefetch seeds the client's prefetch cache, so it stays whole.
+  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  return canonicalizePrewarmableRscRequestHeaders(headers);
 }
 
 /**
