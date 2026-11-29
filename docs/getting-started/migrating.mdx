@@ -63,19 +63,33 @@ The scanner reports known unsupported configuration, imports, and project patter
 
 Choose Cloudflare or Node when prompted. The command installs the required packages, adds ESM and Vite configuration, and creates deployment config for the selected platform.
 
-For a non-interactive run, pass the choices explicitly:
+For a non-interactive run, use the command for your deployment platform.
+
+**Cloudflare Workers**
 
 <PackageManagerCommand
   commands={{
-    pnpm: "pnpm dlx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none\npnpm dlx vinext init --platform=node",
-    npm: "npx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none\nnpx vinext init --platform=node",
-    yarn: "yarn dlx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none\nyarn dlx vinext init --platform=node",
-    bun: "bunx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none\nbunx vinext init --platform=node",
-    vp: "vpx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none\nvpx vinext init --platform=node",
+    pnpm: "pnpm dlx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none",
+    npm: "npx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none",
+    yarn: "yarn dlx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none",
+    bun: "bunx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none",
+    vp: "vpx vinext init --platform=cloudflare --cdn-cache=none --data-cache=none --image-optimization=none",
   }}
 />
 
 For Cloudflare, agents and CI must pass all three of `--cdn-cache`, `--data-cache`, and `--image-optimization`. The Cloudflare command above chooses no cache and no image optimization; see [Run init without prompts](/docs/deploying/cloudflare#run-init-without-prompts) for the other values.
+
+**Node.js**
+
+<PackageManagerCommand
+  commands={{
+    pnpm: "pnpm dlx vinext init --platform=node",
+    npm: "npx vinext init --platform=node",
+    yarn: "yarn dlx vinext init --platform=node",
+    bun: "bunx vinext init --platform=node",
+    vp: "vpx vinext init --platform=node",
+  }}
+/>
 
 ### 3. Run both toolchains
 
