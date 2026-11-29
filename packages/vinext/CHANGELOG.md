@@ -1,5 +1,410 @@
 # vinext
 
+## 1.4.7
+
+### Bug Fixes
+
+#### App Router
+
+- reuse a slot intercept's payload when the modal opens again (#4920)
+- keep a navigation's mounted layouts through shared dispatches (#4862)
+- check dynamicParams = false set only on a parent layout again (#4890)
+- enforce dynamicParams = false only where Next.js prerenders the route (#4881)
+- check an interception's params against its own dynamicParams and generators (#4868)
+- render a slot's default afresh when its layout's params change (#4867)
+- settle server actions with their outcome when the response hard-navigates (#4837)
+- match Next.js for kept interception sources, shared slots, modal params and caught error shells (#4856)
+- render the target directly for an unusable interception context (#4803)
+- render the target directly when a rewrite serves an intercepting source as a page without the intercept (#4802)
+- head an intercepted render by the metadata files of the intercepting page's own path (#4801)
+- keep a layout's parallel slots in the document of a page's notFound(), forbidden() and unauthorized() (#4800)
+- intercept from an unmatched URL's not-found page only where /_not-found matches the source (#4799)
+- return softly to an intercepted entry whose committed tree the client still holds (#4798)
+- keep the layouts a refresh renders for an intercepted route (#4797)
+- render the whole intercepting route from a sibling page without the slot (#4796)
+- keep flight headers through a middleware request-header override (#4816)
+- learn optimistic route shells from the route the server matched (#4734)
+- render collections built from their children whole in SSR (#4794)
+- authorize a slot intercept by the target when it renders the target's layouts (#4782)
+- render only the intercepting tree beneath a slot intercept (#4650)
+- keep the elements an intercepted payload retains (#4649)
+- keep request context when the client cancels a document (#4790)
+- name the page head by a request-scoped id in head component props (#4786)
+- skip the refetch of a rewritten page's own route on refresh (#4760)
+- don't learn optimistic route shells from rewritten URLs (#4720)
+- answer 404 for params a static export doesn't list (#4708)
+- link a page's client component CSS in the shell under loading.js (#4707)
+
+#### Build
+
+- resolve the package root's real path for dynamic package subpath imports (#4878)
+- guard every output directory that vinext or Vite empties (#4778)
+- write the build output under Vite's build.outDir (#4774)
+- ship the client assets module once when ssr is nested in the rsc output (#4775)
+- keep server output ESM under a CommonJS package scope (#4738)
+
+#### Fonts
+
+- respect preload: false in next/font/local (#4811)
+- scope Pages Router next/font rules and preloads to the requested page (#4833)
+- carry route font rules in the App Router navigation payload (#4832)
+- scope App Router next/font rules and preloads to the requested route (#4830)
+
+#### Image
+
+- constrain legacy intrinsic images to their container (#4882)
+- set data-nimg on images with a custom loader or a remote src (#4843)
+- render color: transparent until an image fails to load (#4844)
+- warn in dev when fill images are missing sizes (#4829)
+- give fill images a w-descriptor srcSet like Next.js (#4827)
+- leave fill object-fit to the caller instead of inlining cover (#4791)
+- serve data: and blob: sources unoptimized and eager (#4725)
+
+#### Misc
+
+- **Dev:** leave duplicate dev server detection to Vite 8.4 (#4918)
+- **Dev:** support Vite 8.4 per-environment file access (#4889)
+- **Router:** announce client navigations to screen readers (#4848)
+- resolve the Windows project root with the native realpath like Vite (#4877)
+- **Script:** keep beforeInteractive script bodies out of the head HTML (#4636)
+- **Link:** prefetch App Router hrefs only a middleware or proxy rewrite resolves (#4808)
+- **Dynamic:** commit preloaded ssr: false components with the navigation (#4831)
+- **Cloudflare:** warm file-based metadata routes (#4788)
+- **Init:** install a @cloudflare/vite-plugin version that cf accepts (#4776)
+- **Pages Router:** give useRouter() the new route on the first render after a client navigation (#4749)
+- **Use Cache:** key File arguments by name and MIME type (#4737)
+- **Prerender:** render the 404 page without matching a top-level dynamic route (#4709)
+- **Cloudflare:** skip warming paths a next.config redirect or external rewrite answers (#4706)
+
+### Performance
+
+- **App Router:** cache dynamicParams = false routes whose generators give every param (#4887)
+- **App Router:** run fewer generators for dynamicParams = false routes vinext can't cache (#4886)
+
+### Contributors
+
+- @edmundhung
+- @fengmk2
+- @james-elicx
+- @shuaiyafei
+- @shulaoda
+
+## 1.4.6
+
+### Bug Fixes
+
+#### App Router
+
+- let a navigation commit over an older server action's refresh render (#4721)
+- check client reference chunk links in constant time (#4699)
+- return route handler WebSocket upgrade responses unchanged (#4682)
+
+#### Misc
+
+- **Cloudflare:** skip warming routes that middleware or proxy answers itself (#4703)
+- **Build:** return a sourcemap for the action owner manifest import rewrite (#4679)
+- **Pages Router:** stop the hydration query update from reloading the current URL (#4693)
+- **Prerender:** assign the owned prod server outside a closure (#4695)
+- **Prerender:** run the prerender server in a forked process (#4687)
+
+### Performance
+
+- let the Response Store drop duplicate fills of a data cache miss (#4642)
+
+### Contributors
+
+- @james-elicx
+
+## 1.4.5
+
+### Bug Fixes
+
+#### App Router
+
+- prefetch loading shells for search-param hrefs without Cache Components (#4660)
+- enforce dynamicParams = false for route handlers (#4125)
+- render dynamicParams misses as a routing-level not-found (#4122)
+- let the latest navigation commit over a superseded one's render (#4633)
+
+#### Pages Router
+
+- render /500 as HTML for a \_next/data request (#4629)
+- answer a direct /500 request with 500 (#4626)
+- answer a direct /404 request with 404 in dev (#4612)
+
+#### Misc
+
+- align Server Function proxy transforms with @vitejs/plugin-rsc (#4630)
+- **Styled Jsx:** load Next's prebundled styled-jsx in the dev client (#4621)
+- **Use Cache:** compile .mts cache modules like other source files (#4627)
+- keep the App Router navigation runtime out of Pages Router bundles (#4617)
+- **Cloudflare:** stop dev answering 500 for paths that parse as an invalid host (#4616)
+- **Pages:** drop the default viewport when next/head sets one (#4614)
+- **Dev:** scan pages/ for client and ssr deps when app/ also exists (#4613)
+- **Head:** ignore next/head in the App Router like Next.js (#4610)
+- **Server:** shut down the production server gracefully on SIGTERM and SIGINT (#4611)
+- **Deploy:** detect Wrangler only in the project's node_modules (#4607)
+- **Prerender:** fail the build on getStaticPaths paths with dot segments (#4608)
+- tag isolate-shared promises with the request that creates them (#4567)
+- **Init:** stop adding nodejs_compat now that compat dates enable it (#4580)
+- **Nitro:** wait for server dep optimization before Nitro dev imports entries (#4577)
+
+### Performance
+
+- **App Router:** run a dynamicParams = false route's generators only on a cache miss (#4634)
+
+### Contributors
+
+- @james-elicx
+
+## 1.4.4
+
+### Bug Fixes
+
+#### App Router
+
+- drop framing headers from route handler responses like Next.js (#4547)
+- hard-navigate when a payload renders another root layout (#4559)
+- keep the page mounted on same-pathname navigations after a loading-shell prefetch (#4535)
+
+#### Misc
+
+- **Dev:** remove internal request headers from rawHeaders before Pages routing (#4562)
+- **Pages Router:** keep middleware cookies on edge API responses in dev (#4550)
+- resolve a symlinked project root like Vite and Next.js (#4553)
+- **Pages Router:** drop x-middleware-set-cookie from edge API responses (#4545)
+- **Cache:** reject root params read inside unstable_cache (#4546)
+
+### Contributors
+
+- @james-elicx
+
+## 1.4.3
+
+### Bug Fixes
+
+#### App Router
+
+- skip the dev replay of HTML render errors after a root-level catch (#4473)
+- resolve next.config header collisions with Route Handler headers like Next.js (#4528)
+- apply next.config headers to redirects returned by application code (#4447)
+- render hybrid Pages without the basePath in req.url and asPath (#4524)
+- stop rendering uncached prefetch shells of static routes (#4501)
+- don't preinitialize the chunk that starts hydration (#4507)
+
+#### Middleware
+
+- run middleware for slash-ending matchers under trailingSlash (#4531)
+- test the matcher on the as-requested pathname like Next.js (#4446)
+- drop message framing headers from middleware responses like Next.js (#4442)
+
+#### Misc
+
+- **Pages:** serve only public files and build output from the client directory on vinext start (#4526)
+- **Dev:** run middleware for file-looking Pages paths that match no route (#4527)
+- **Image:** serve App Router Worker images without an optimizer (#4510)
+- **Image:** serve formats Next.js does not optimize as-is (#4509)
+- **Pages API:** end nullish res.send() without a body and send scalars as JSON (#4367)
+- **Server:** serve public .html files only at their own pathname on vinext start (#4436)
+- keep a route segment that repeats the basePath in client refreshes and Worker data requests (#4499)
+- **Nitro:** run middleware against the server's own origin on Nitro's Node server (#4433)
+- **Rewrites:** forward headers named in Connection to external rewrite targets like Next.js (#4444)
+- **Init:** accept --warm-cache with every Cloudflare cache (#4522)
+- **Metadata:** store dynamic-segment metadata routes only when Next.js does (#4452)
+- **Metadata:** serve rewritten metadata routes like their decoded destination (#4450)
+- **Nitro:** 404 absolute-form request targets on Nitro's Node server (#4458)
+- **Init:** show the old and new versions of dependencies init upgrades (#4513)
+
+### Contributors
+
+- @james-elicx
+
+## 1.4.2
+
+### Bug Fixes
+
+#### App Router
+
+- take a same-route interception's config from its own loader tree (#4500)
+- take an interception's segment config from its own loader tree (#4493)
+- render the dynamic sibling for an encoded request-time page (#4430)
+- match encoded paths like Next.js after rewrites, for metadata routes and the image endpoint (#4420)
+- send next.config headers with /\_next/image responses (#4454)
+- keep a route's slot params above a staged response stage (#4492)
+- send Next.js's Cache-Control on every Server Action response (#4428)
+- never cache early and intercepted page responses (#4427)
+- rebind an optimistic shell's layout-less level keys (#4490)
+- send an intercepted response's params to useParams() (#4489)
+- catch errors in a named slot's nested error boundaries (#4488)
+- don't render a learned shell over a retained BFCache entry (#4487)
+- keep a BFCache list for a named slot's page level (#4486)
+- keep BFCache segment lists under layouts with named slots (#4485)
+- render a restored history entry with its own URL (#4484)
+- key optimistic route shells by their target params (#4482)
+- render a sibling intercept's own route from deeper sources (#4481)
+- keep Next's BFCache segment lists for sibling intercepts (#4477)
+
+#### Misc
+
+- **Build:** apply the pinned cssTarget only when the app does not set one (#4415)
+- **Config:** keep RegExp lookbehinds out of client chunks (#4495)
+- **Nitro:** keep asset fetches on the file the caller named (#4438)
+- **Pages Router:** 404 \_next/data requests whose .json strip leaves a dot segment (#4439)
+- **Pages Router:** restore a stripped basePath when a route's first segment repeats it (#4434)
+- **Image:** round the quality prop to a configured images.qualities like Next.js (#4449)
+- **Cloudflare:** keep middleware and headers() Cache-Control on Worker-served public files (#4457)
+- **Image:** enforce images.localPatterns on the image endpoint like Next.js (#4455)
+- **Init:** warn when worker/index.\* does not import vinext's fetch handler (#4479)
+
+### Contributors
+
+- @haruki860
+- @james-elicx
+
+## 1.4.1
+
+### Bug Fixes
+
+#### App Router
+
+- reject route handler request reads inside unstable_cache() like Next.js (#4456)
+- report SSR-only shell errors in the dev overlay and answer error boundary documents with 500 (#4466)
+- accept \_rsc values only for the headers they were computed from (#4448)
+- answer shell errors with the error document, and add VINEXT_QUIET (#4411)
+- keep a reused template seed under its destination identity (#4392)
+- apply afterFiles rewrites to a dynamic interception source (#4432)
+- keep a BFCache Activity list at layout-less segment levels (#4401)
+- keep redirect() targets whose pathname starts with // on the app origin (#4424)
+- 404 .rsc requests whose suffix strip leaves a dot segment (#4417)
+- decide RSC cacheability after a disconnected client's render finishes (#4419)
+
+#### Cache
+
+- stop stripping .rsc from route handler cache identities (#4472)
+- key Response Store route handlers and metadata routes by path like Next.js (#4445)
+- support custom cacheLife profiles from next.config (#4398)
+- return unstable_cache and "use cache" misses without waiting for the write (#4465)
+- keep the unstable_cache result when the data cache write fails (#3742)
+- resolve cacheLife like Next.js across repeated calls and nested caches (#4399)
+
+#### Misc
+
+- **Link:** settle useLinkStatus for links hidden in a BFCache Activity (#4476)
+- **Rewrites:** send the inbound Host as X-Forwarded-Host on external rewrites (#4443)
+- **Server:** drop request-line URL fragments like Next.js (#4451)
+- **Middleware:** copy middleware response headers onto the downstream request (#4441)
+- **Rewrites:** keep has captures inside a rewrite destination path like Next.js (#4440)
+- **Pages:** keep class field keys from retaining data-export-only helpers in client builds (#4435)
+- **Headers:** keep a request's draft mode after its headers context is cleared (#4437)
+- **Prerender:** skip a generateStaticParams path whose dynamic render throws a special error (#4386)
+- **Prerender:** record the revalidate getStaticProps returned for Pages routes (#4388)
+- **Dev:** run the dev origin check before vinext's pre-middlewares (#4425)
+- **Pages:** send the default Cache-Control for getInitialProps renders (#4422)
+- **Prod Server:** serve public files with Next.js's revalidating Cache-Control (#4421)
+- **Server:** apply trailing-slash redirects to /api routes like Next.js (#4418)
+
+### Contributors
+
+- @ash1day
+- @Godsenal
+- @james-elicx
+
+## 1.4.0
+
+Read the [Vinext 1.4 release post](https://vinext.dev/blog/vinext-1-4) for the highlights.
+
+### Features
+
+#### Cloudflare
+
+- share one Response Store App Router entry across hosts (#3897)
+- store the page's document when an RSC request misses its Response Store entry (#4331)
+- add --vite-config to deploy (#4215)
+
+#### Misc
+
+- **Init:** add --ignore-wrangler-config for Cloudflare init (#4216)
+- **App Router:** store the page's document when an RSC request misses its entry (#4321)
+- **App Router:** regenerate the document when a stale RSC request regenerates its page (#4319)
+
+### Bug Fixes
+
+#### App Router
+
+- assign a router history write's traversal index as it lands (#4376)
+- write router history through the live History API methods (#4354)
+- match Next.js's openGraph and twitter title templates (#4349)
+- keep static prefetches when a Server Action calls refresh() (#4281)
+- prefetch visible links again only after router.refresh() finishes (#4280)
+- keep a refreshed parallel slot's identity, so a refresh doesn't remount it (#4279)
+- fulfill a full prefetch from a recent navigation's visited response (#4298)
+- advertise staleTimes.static on unclaimed cache hits under cached navigations (#4300)
+- retain a layout's children above their own BFCache boundaries (#4326)
+- run Server Actions with their page's implicit tags (#4290)
+- match Next.js's title template rule (#4346)
+- scope copied history tree ids to their document (#4347)
+- keep another root layout's not-found out of matched routes (#4324)
+- store a page's resolved client stale time, not the pending marker (#4343)
+- log server render errors in production (#4320)
+
+#### Cache
+
+- skip data cache reads during on-demand revalidation (#4292)
+- date "use cache" entries from when their generation started, like Next.js (#4348)
+- make unstable_noStore() a no-op under Cache Components (#4293)
+- run a "use cache" function inside the render that serializes its result (#4297)
+
+#### Dev
+
+- measure App Router compile time on the wall clock under workerd (#4383)
+- pre-bundle next/image shim deps for the Pages Cloudflare Worker (#4380)
+- resolve vinext's shim paths through Vite so dev loads one instance (#4310)
+
+#### Misc
+
+- **Config:** match exact tsconfig paths keys only against the exact specifier (#4381)
+- **Pages:** apply next.config headers to res before Node API handlers run (#4382)
+- **Pages Router:** decode API request bodies with Next's bundled iconv-lite (#4366)
+- **Prefetch:** skip a URL a navigation would serve from its visited response (#4364)
+- pipe Node streams passed to Pages API res.send (#4335)
+- **Pages Router:** decode API request bodies with their declared charset (#4334)
+- **Dynamic:** let App Router next/dynamic errors reach error.tsx instead of the loading component (#4245)
+- **Cloudflare:** share one Workers Cache entry across hosts (#3924)
+- **Cloudflare:** share one Response Store static Pages entry across hosts (#3898)
+- **App:** stop retaining every route handler request on the Node server (#4328)
+- **Pages:** emit close when a raw-body handler destroys a stalled upload (#4352)
+- **Use Cache:** keep the arity of cached functions exported by name (#4287)
+- **Use Cache:** compile "use cache" modules shipped inside node_modules (#4286)
+- **Headers:** accept cookies().get({ name }) and make read-only cookie mutators throw when called (#4283)
+- **Init:** stop writing native-module aliases to a missing empty-stub.js (#4325)
+- **Response Store:** drop concurrent refreshes of a revision another write already replaced (#4307)
+- **Next Intl:** run the catalog loader on experimental.messages catalogs (#4329)
+- **Config:** keep tsconfig paths from overriding per-environment next/navigation (#4213)
+- **Fetch Cache:** bypass the fetch cache in draft mode (#4318)
+- **Image:** keep vinext/shims/image on the shim when next/image is user-aliased (#4264)
+
+### Performance
+
+#### App Router
+
+- render only below the layouts a navigation holds (#4276)
+- stop probing layouts before the render (#4273)
+- resolve layout special errors from the render (#4269)
+
+#### Misc
+
+- **Pages Router:** keep the incoming Request when header filtering changes nothing (#4373)
+
+### Contributors
+
+- @exKAZUu
+- @gengjiawen
+- @Godsenal
+- @Gourav224
+- @hakarrr
+- @james-elicx
+- @williamrogersdev
+
 ## 1.3.1
 
 ### Bug Fixes
@@ -50,7 +455,7 @@
 
 #### Misc
 
-- **Dev:** keep vinext's next/* shims out of the dependency optimizer (#4268)
+- **Dev:** keep vinext's next/\* shims out of the dependency optimizer (#4268)
 - **Deploy:** let a legacy experimental.cacheComponents override the top-level key in project detection (#4306)
 - **Router:** keep Pages data requests out of document redirects (#4299)
 - **RSC:** stop including react-server-dom-webpack/static.edge in dev (#4272)
@@ -91,7 +496,7 @@
 
 - keep the App Router runtime off pages that don't use next/navigation (#4227)
 - load page-owned client shims only on pages that use them (#4226)
-- preload the page and _app chunks in the initial HTML (#4223)
+- preload the page and \_app chunks in the initial HTML (#4223)
 
 #### Server
 

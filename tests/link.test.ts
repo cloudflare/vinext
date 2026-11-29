@@ -796,13 +796,18 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+      // A middleware or proxy rewrite can still serve an href the manifest
+      // doesn't match, so it is prefetched as a learning-only shell. Next.js's
+      // createPrefetchURL() (client/components/app-router-utils.ts) only skips
+      // bots, development and external URLs.
       expect(resolveAutoAppRoutePrefetch("/missing")).toEqual({
         cacheForNavigation: false,
-        dynamicStaleTime: "verbatim",
+        dynamicStaleTime: "ignore",
         fallbackTtl: "static",
         prefetchShellFirst: false,
-        shouldPrefetch: false,
+        shouldPrefetch: true,
       });
+      expect(resolveAutoAppRoutePrefetch("https://example.com/about").shouldPrefetch).toBe(false);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -2167,6 +2172,19 @@ describe("normalizePathTrailingSlash", () => {
       expect(normalizePathTrailingSlash("/catch-all/hello.world", true)).toBe(
         "/catch-all/hello.world",
       );
+    });
+
+    // Only the last segment counts, ignoring one terminal slash, and its dot
+    // must be followed by another character.
+    it.each([
+      ["/a...", "/a..."],
+      ["/a.", "/a./"],
+      ["/a./", "/a./"],
+      ["/.x/", "/.x"],
+      ["/a.b//", "/a.b//"],
+      ["/a.b/c", "/a.b/c/"],
+    ])("treats %s as filename-looking or not", (path, expected) => {
+      expect(normalizePathTrailingSlash(path, true)).toBe(expected);
     });
 
     it("returns absolute URLs unchanged", () => {
