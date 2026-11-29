@@ -46,7 +46,7 @@ export type PagesEntry = {
   ) => Promise<Response> | Response;
 };
 
-export type PagesFallbackRenderOptions = {
+type PagesFallbackRenderOptions = {
   isDataReq?: boolean;
   /** Patterns of `fallback: false` pages that rejected this path; matching skips them. */
   noFallbackRoutes?: readonly string[];
