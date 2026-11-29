@@ -339,6 +339,13 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               isRscRequest: props.isRscRequest,
               matchKind: props.matchKind,
               middlewareContext,
+              ...(props.noFallbackRoutes
+                ? {
+                    // The request stage routes on past a rejection.
+                    noFallbackRoutes: new Set(props.noFallbackRoutes),
+                    returnNoFallbackRejection: true,
+                  }
+                : {}),
               initialResponseHeaders: preHandlerHeaders,
               pathname: props.resolvedUrl,
               pagesDataRequest: props.isDataRequest ? request : null,

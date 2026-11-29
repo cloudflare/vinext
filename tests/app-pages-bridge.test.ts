@@ -11,6 +11,8 @@ import {
 } from "../packages/vinext/src/server/app-pages-bridge.js";
 import type { AppMiddlewareContext } from "../packages/vinext/src/server/app-middleware.js";
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
+import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import {
   runWithExecutionContext,
   type ExecutionContextLike,
@@ -905,6 +907,92 @@ describe("renderPagesFallback", () => {
         deps,
       ),
     ).not.toBeNull();
+  });
+
+  describe("fallback: false rejection", () => {
+    const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+    const rest = { route: { isDynamic: true, pattern: "/closed/:rest+" } };
+    const rejection = () =>
+      new Response(null, {
+        status: 404,
+        headers: {
+          [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+        },
+      });
+    const entry = (renderPage: NonNullable<PagesEntry["renderPage"]>) => ({
+      ...defaultDeps,
+      loadPagesEntry: (): PagesEntry => ({
+        matchPageRoute: (_url, _request, excluded) =>
+          excluded?.has(closed.route.pattern) ? rest : closed,
+        renderPage,
+      }),
+    });
+    const request = new Request("http://localhost/closed/unlisted");
+    const baseOptions = {
+      isRscRequest: false,
+      matchKind: "dynamic" as const,
+      middlewareContext: { headers: null, requestHeaders: null, status: null },
+      request,
+      url: new URL(request.url),
+    };
+
+    // Next.js routes the request on to the next matching route of either
+    // router (router-server.ts, NoFallbackError).
+    it("renders the next matching Pages route", async () => {
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>(
+        (_request, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response("rest")
+            : rejection(),
+      );
+      const noFallbackRoutes = new Set<string>();
+
+      const response = await renderPagesFallback(
+        { ...baseOptions, noFallbackRoutes },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("rest");
+      expect(renderPage.mock.calls.map((call) => call[5])).toEqual([
+        { reportNoFallback: true },
+        { reportNoFallback: true, noFallbackRoutes: ["/closed/:id"] },
+      ]);
+      expect([...noFallbackRoutes]).toEqual(["/closed/:id"]);
+    });
+
+    it("leaves the path to an App route that ranks below the rejecting page", async () => {
+      const renderPage = vi.fn(rejection);
+      const noFallbackRoutes = new Set<string>();
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          // Ranks below `/closed/:id` and above `/closed/:rest+`.
+          appRouteMatch: { route: { isDynamic: true, pattern: "/closed/:a/:rest*" } },
+          noFallbackRoutes,
+        },
+        entry(renderPage),
+      );
+
+      expect(response).toBeNull();
+      expect(renderPage).toHaveBeenCalledOnce();
+      expect([...noFallbackRoutes]).toEqual(["/closed/:id"]);
+    });
+
+    it("returns the rejection to a request stage that routes on itself", async () => {
+      const renderPage = vi.fn(rejection);
+
+      const response = await renderPagesFallback(
+        { ...baseOptions, noFallbackRoutes: new Set(), returnNoFallbackRejection: true },
+        entry(renderPage),
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(
+        pagesNoFallbackHeaderValue(closed.route.pattern),
+      );
+      expect(renderPage).toHaveBeenCalledOnce();
+    });
   });
 
   it("filters static and dynamic Pages API matches by ownership phase", async () => {

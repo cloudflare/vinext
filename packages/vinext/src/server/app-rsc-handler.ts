@@ -47,6 +47,7 @@ import {
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -743,15 +744,23 @@ type RenderPagesFallbackOptions = {
     dataKind?: PagesRouteDataKind,
     hasRequestAwareDocument?: boolean,
     runsInitialProps?: boolean,
+    noFallback?: { routes: readonly string[] },
   ) => Promise<Response>;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
   matchKind?: "dynamic" | "static";
   middlewareContext: AppRscMiddlewareContext;
+  /**
+   * Patterns of `fallback: false` pages that rejected this path. Matching
+   * skips them, and a page that rejects the path joins them.
+   */
+  noFallbackRoutes?: Set<string>;
   pathname?: string;
   pagesDataRequest?: Request | null;
   request: Request;
+  /** Return a `fallback: false` rejection for the dispatching request stage. */
+  returnNoFallbackRejection?: boolean;
   /** The basePath `request.url` still carries, removed before the page renders. */
   requestBasePath?: string;
   /** The shared cache entry answers every host; a request-time render is not stored. */
@@ -2719,6 +2728,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   }
 
   let match = preActionMatch;
+  // `fallback: false` pages that rejected the path. Next.js skips a route it
+  // already invoked for the rest of the request, even after a rewrite.
+  const pagesNoFallbackRoutes = new Set<string>();
   const renderPagesForMatchKind = async (
     matchKind: "dynamic" | "static",
   ): Promise<Response | null> => {
@@ -2739,6 +2751,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           dataKind?: PagesRouteDataKind,
           hasRequestAwareDocument?: boolean,
           runsInitialProps?: boolean,
+          noFallback?: { routes: readonly string[] },
         ) => {
           const pagesOnDemandRevalidate =
             resourceKind === "page" &&
@@ -2784,6 +2797,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             isRscRequest,
             matchKind,
             middlewareCookieOverlay,
+            ...(noFallback ? { noFallbackRoutes: [...noFallback.routes] } : {}),
             preHandlerHeaders:
               cache === "shared" && resourceKind === "page" && dataKind === "static"
                 ? null
@@ -2810,6 +2824,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 }
               : { cache },
           );
+          // A `fallback: false` rejection goes back to the bridge, which
+          // routes on; the response that answers gets the policy and headers.
+          if (
+            noFallback &&
+            response.status === 404 &&
+            response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          ) {
+            return response;
+          }
           const policyOwner =
             resourceKind === "page"
               ? consumePagesResponseStagePolicyOwner(response)
@@ -2844,6 +2867,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               isRscRequest,
               matchKind,
               middlewareContext,
+              noFallbackRoutes: pagesNoFallbackRoutes,
               pathname: pagesRouteUrl,
               pagesDataRequest,
               request,
@@ -2880,8 +2904,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (isPrerender) {
       // Mirrors the Pages pipeline: a build request can satisfy a
       // request-conditional rewrite that real visitors may not, so only an
-      // unrewritten Pages render may become a snapshot.
-      headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, isRewritten ? "1" : "0");
+      // unrewritten Pages render may become a snapshot. A page reached past a
+      // `fallback: false` page that rejected the path is left to runtime like
+      // a rewrite, including its getStaticProps redirect or `notFound`.
+      const status = response.status;
+      const resumedResultForRuntime =
+        pagesNoFallbackRoutes.size > 0 && ((status >= 200 && status < 400) || status === 404);
+      headers.set(
+        VINEXT_PRERENDER_REWRITTEN_HEADER,
+        isRewritten || resumedResultForRuntime ? "1" : "0",
+      );
     }
     const markedResponse = new Response(response.body, {
       headers,

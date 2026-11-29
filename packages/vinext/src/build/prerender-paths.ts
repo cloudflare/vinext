@@ -725,6 +725,12 @@ export async function resolvePagesWarmRouteMetadata(options: {
    * reaches another route, so its probe classifies that route.
    */
   dataRoutePatterns: Record<string, PrerenderRoutePattern>;
+  /**
+   * The Pages route each path's HTML request on the warm-up host reaches past
+   * the `fallback: false` pages that reject it, or null when every matching
+   * page rejects it.
+   */
+  htmlOwners: Map<string, { isDynamic: boolean; pattern: string } | null>;
   routePatterns: Record<string, PrerenderRoutePattern>;
 }> {
   const pageRoutes = await pagesRouter(options.pagesDir, options.pageExtensions);
@@ -734,6 +740,7 @@ export async function resolvePagesWarmRouteMetadata(options: {
   const dataPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
   const dataRoutePatterns: Record<string, PrerenderRoutePattern> = {};
+  const htmlOwners = new Map<string, { isDynamic: boolean; pattern: string } | null>();
   const requestDefaultLocale =
     detectDomainLocale(options.i18n?.domains, options.requestHostname)?.defaultLocale ??
     options.i18n?.defaultLocale;
@@ -772,6 +779,7 @@ export async function resolvePagesWarmRouteMetadata(options: {
       localeDependentPaths.add(pathname);
     }
     routePatterns[pathname] = { kind: "pages-page", pattern: html.match.route.pattern };
+    htmlOwners.set(pathname, html.exhausted ? null : html.match.route);
     if (data.match.route !== html.match.route) {
       dataRoutePatterns[pathname] = { kind: "pages-page", pattern: data.match.route.pattern };
     }
@@ -783,7 +791,14 @@ export async function resolvePagesWarmRouteMetadata(options: {
     const { hasServerSideProps, hasStaticProps } = classification;
     if (hasServerSideProps || hasStaticProps) dataPaths.push(pathname);
   }
-  return { dataPaths, dataRoutePatterns, exhaustedPaths, localeDependentPaths, routePatterns };
+  return {
+    dataPaths,
+    dataRoutePatterns,
+    exhaustedPaths,
+    htmlOwners,
+    localeDependentPaths,
+    routePatterns,
+  };
 }
 
 /**
@@ -1173,6 +1188,12 @@ async function resolveAppWarmPaths(options: {
   i18n: ResolvedNextConfig["i18n"];
   metadataRoutes: ReadonlyMap<string, MetadataWarmRoute>;
   pagesDir: string | null;
+  /**
+   * The Pages route that owns each page path past the `fallback: false` pages
+   * that reject it, or null when they all do. A path without an entry takes
+   * its first Pages match.
+   */
+  pagesOwners?: ReadonlyMap<string, { isDynamic: boolean; pattern: string } | null>;
   pageExtensions: readonly string[];
   paths: readonly string[];
 }): Promise<{
@@ -1241,7 +1262,13 @@ async function resolveAppWarmPaths(options: {
     // locale-prefixed `/fr/api/*` path therefore remains a page candidate,
     // rather than becoming a Pages API request after normalization.
     const isPagesApiRequest = pathname === "/api" || pathname.startsWith("/api/");
-    const pagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    // A rejected path goes on to the next matching route of either router, as
+    // in Next.js (`NoFallbackError`), so the App route can own it.
+    const pagesOwner = isPagesApiRequest ? undefined : options.pagesOwners?.get(pathname);
+    const pagesMatch =
+      pagesOwner === undefined
+        ? matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes)
+        : pagesOwner && { route: pagesOwner };
     if (
       pagesMatch &&
       (!appMatch || pagesRouteHasPriorityOverAppRoute(pagesMatch.route, appMatch.route))
@@ -1857,7 +1884,7 @@ export async function discoverPrerenderPathManifest(
   const configuredRouteHandlerPaths = discoveredRouteHandlerPaths.filter(
     (pathname) => !excludedWarmPathSet.has(pathname),
   );
-  const pagesWarmMetadata = pagesDir
+  const pagesWarmMetadata: Awaited<ReturnType<typeof resolvePagesWarmRouteMetadata>> = pagesDir
     ? await resolvePagesWarmRouteMetadata({
         i18n: config.i18n,
         pagesDir,
@@ -1871,14 +1898,15 @@ export async function discoverPrerenderPathManifest(
     : {
         dataPaths: [],
         dataRoutePatterns: {},
+        htmlOwners: new Map(),
         exhaustedPaths: new Set<string>(),
         localeDependentPaths: new Set<string>(),
         routePatterns: {},
       };
   // Discovered paths win dynamic matching before `fallback` rewrites, except
   // a path every matching `fallback: false` route rejects: runtime then goes
-  // on to the fallback rewrites (Next.js `NoFallbackError`). Hybrid apps keep
-  // the rejecting page's 404.
+  // on to the fallback rewrites (Next.js `NoFallbackError`). A hybrid app
+  // does not warm such a path unless an App route owns it.
   const fallbackRewriteCanReplaceWarmPath = (
     pathname: string,
     include: (rewrite: NextRewrite) => boolean,
@@ -1911,6 +1939,7 @@ export async function discoverPrerenderPathManifest(
         i18n: config.i18n,
         metadataRoutes,
         pagesDir,
+        pagesOwners: pagesWarmMetadata.htmlOwners,
         pageExtensions: config.pageExtensions,
         paths: [...configuredCandidatePaths, ...configuredRouteHandlerPaths],
       })

@@ -16,7 +16,7 @@ import {
 } from "./multi-stage.js";
 import { isTrustedPrerenderState, type TrustedPrerenderState } from "./prerender-route-params.js";
 
-export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 13;
+export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 14;
 export const APP_METADATA_RESPONSE_STAGE_NO_MATCH_HEADER = "x-vinext-app-metadata-stage-no-match";
 const STATIC_FILE_SIGNAL_TOKEN_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -100,6 +100,12 @@ export type HybridPagesWorkerResponseStageProps = AppWorkerResponseStageEnvelope
   isDataRequest: boolean;
   isRscRequest: boolean;
   matchKind: "dynamic" | "static";
+  /**
+   * Present when the request stage routes on past a `fallback: false`
+   * rejection: the pages that already rejected the path, which matching
+   * skips. A page that rejects it answers with the marked 404.
+   */
+  noFallbackRoutes?: string[];
   /** Complete response-header snapshot installed before request-time Pages user code runs. */
   preHandlerHeaders: Array<[string, string]> | null;
   resourceKind: "api" | "page";
@@ -365,6 +371,9 @@ export function isAppWorkerResponseStageProps(
       typeof hybrid.isDataRequest === "boolean" &&
       typeof hybrid.isRscRequest === "boolean" &&
       (hybrid.matchKind === "dynamic" || hybrid.matchKind === "static") &&
+      (hybrid.noFallbackRoutes === undefined ||
+        (Array.isArray(hybrid.noFallbackRoutes) &&
+          hybrid.noFallbackRoutes.every((pattern) => typeof pattern === "string"))) &&
       (hybrid.preHandlerHeaders === null || isSerializedHeaders(hybrid.preHandlerHeaders)) &&
       (hybrid.resourceKind === "api" || hybrid.resourceKind === "page") &&
       typeof hybrid.requestUrl === "string" &&

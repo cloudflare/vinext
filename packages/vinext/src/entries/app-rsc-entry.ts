@@ -713,9 +713,9 @@ const __requestHandler = createAppRscRequestHandler({
       ? `matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           if (!dispatchPagesResponseStage) {
@@ -724,9 +724,10 @@ const __requestHandler = createAppRscRequestHandler({
           return {
             ...__pagesRequestEntry,
             handleApiRoute(stageRequest) { return dispatchPagesResponseStage(stageRequest, "api"); },
-            renderPage(stageRequest, pagesUrl) {
-              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+            renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+              const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
             },
           };
         },
@@ -2263,9 +2264,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       ? `async matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           const __pagesEntry = await __ensureHybridPagesApplication();
@@ -2283,9 +2284,10 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
               : {}),
             ...(typeof __pagesEntry.renderPage === "function"
               ? {
-                  renderPage(stageRequest, pagesUrl) {
-                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+                  renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+                    const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
                   },
                 }
               : {}),

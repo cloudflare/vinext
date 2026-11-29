@@ -28,6 +28,7 @@ import type {
   VinextResponseStageDispatchOptions,
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
 import { serializeResponseStageLinkProvenance } from "./app-response-header-provenance.js";
 import {
@@ -120,6 +121,13 @@ export async function handleResponseStage(
       rawManifest: __cacheabilityManifest,
       recomposesRequestScopedHeaders: props.kind === "app-page" && props.isRscRequest,
       keepsParamsHeader: props.kind === "app-page" && props.interceptionContext !== null,
+      // A Pages `fallback: false` rejection goes back to the request stage,
+      // which routes on; only the route that answers is admitted or probed.
+      isInternalTransport:
+        props.kind === "hybrid-pages" && props.noFallbackRoutes
+          ? (rendered) =>
+              rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          : undefined,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
       request,
       representation: props.cacheability.representation,

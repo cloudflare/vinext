@@ -8151,6 +8151,17 @@ export const loadServerActionClient = ${
                         return [key, Array.isArray(value) ? [...value] : value] as const;
                       })
                     : undefined;
+                  // A hybrid app hands a rejected path to the RSC plugin, which
+                  // reads the request as middleware left it.
+                  const requestBeforeFlush =
+                    resumeAfterNoFallback && hasAppDir
+                      ? {
+                          headers: { ...req.headers },
+                          middlewareStatus: req.__vinextMiddlewareStatus,
+                          rawHeaders: [...req.rawHeaders],
+                          url: req.url,
+                        }
+                      : undefined;
                   flushStagedHeaders();
                   flushRequestHeaders();
                   if (pipelineResult.middlewareStatus !== undefined) {
@@ -8167,26 +8178,40 @@ export const loadServerActionClient = ${
                     originalRequestUrl,
                     {
                       excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
-                      // Hybrid dev keeps the rejecting page's 404, like the
-                      // hybrid production bridge.
-                      resume:
-                        resumeAfterNoFallback && !hasAppDir
-                          ? async (pattern) => {
-                              // The next result flushes its own headers, and
-                              // may answer before this returns.
-                              for (const [key, value] of headersBeforeFlush ?? []) {
-                                if (value === undefined) res.removeHeader(key);
-                                else res.setHeader(key, value);
-                              }
-                              const resumed = await resumeAfterNoFallback(pattern);
-                              if (!resumed) {
-                                flushStagedHeaders();
-                                return false;
-                              }
-                              await handlePipelineResult(resumed);
+                      resume: resumeAfterNoFallback
+                        ? async (pattern) => {
+                            // The next result flushes its own headers, and
+                            // may answer before this returns.
+                            for (const [key, value] of headersBeforeFlush ?? []) {
+                              if (value === undefined) res.removeHeader(key);
+                              else res.setHeader(key, value);
+                            }
+                            if (requestBeforeFlush) {
+                              // The next matching route may belong to either
+                              // router, so App routing goes on from here, as
+                              // in production: its Pages bridge renders the
+                              // rejecting page again and skips it.
+                              for (const key of Object.keys(req.headers)) delete req.headers[key];
+                              Object.assign(req.headers, requestBeforeFlush.headers);
+                              req.rawHeaders.splice(
+                                0,
+                                req.rawHeaders.length,
+                                ...requestBeforeFlush.rawHeaders,
+                              );
+                              req.__vinextMiddlewareStatus = requestBeforeFlush.middlewareStatus;
+                              req.url = requestBeforeFlush.url;
+                              await next();
                               return true;
                             }
-                          : undefined,
+                            const resumed = await resumeAfterNoFallback(pattern);
+                            if (!resumed) {
+                              flushStagedHeaders();
+                              return false;
+                            }
+                            await handlePipelineResult(resumed);
+                            return true;
+                          }
+                        : undefined,
                     },
                   );
                 }
