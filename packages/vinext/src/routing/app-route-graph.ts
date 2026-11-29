@@ -1224,14 +1224,11 @@ function discoverSlotSubRoutes(
   // Updated as new synthetic routes are pushed so that later parents can see earlier synthetic entries.
   const routesByPattern = new Map<string, AppRoute>(routes.map((r) => [r.pattern, r]));
 
-  const applySlotSubPages = (
-    route: AppRoute,
-    slotPages: Map<string, string>,
-    rawSegments: string[],
-  ): void => {
+  const applySlotSubPages = (route: AppRoute, slotPages: Map<string, SlotSubPage>): void => {
     route.parallelSlots = route.parallelSlots.map((slot) => {
-      const subPage = slotPages.get(slot.key);
-      if (subPage !== undefined) {
+      const slotPage = slotPages.get(slot.key);
+      if (slotPage !== undefined) {
+        const subPage = slotPage.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(slot.ownerDir, subPage, matcher);
         return withSlotLoadingEntries(
           {
@@ -1242,7 +1239,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: toSlotRouteSegments(rawSegments),
+            routeSegments: toSlotRouteSegments(slotPage.rawSegments),
           },
           subPage,
           matcher,
@@ -1277,15 +1274,12 @@ function discoverSlotSubRoutes(
     const subPathMap = new Map<
       string,
       {
-        // Raw filesystem segments (with route groups, @slots, etc.) used for routeSegments so
-        // that useSelectedLayoutSegments() sees the correct segment list at runtime. Every
-        // slot at this URL and the synthetic route share them, keeping each slot branch at
-        // the route's depth: segment config places a slot's layouts at
-        // `route.routeSegments.length - slot.routeSegments.length`.
+        // Raw filesystem segments (with route groups, @slots, etc.) of the first slot page
+        // at this URL, for the synthetic route's routeSegments.
         rawSegments: string[];
         // Pre-computed URL parts, params, isDynamic from convertSegmentsToRouteParts.
         converted: { urlSegments: string[]; params: string[]; isDynamic: boolean };
-        slotPages: Map<string, string>;
+        slotPages: Map<string, SlotSubPage>;
       }
     >();
 
@@ -1327,7 +1321,9 @@ function discoverSlotSubRoutes(
         // pages that fill a nested slot, then route groups by name.
         if (subPathEntry.slotPages.has(slot.key)) continue;
 
-        subPathEntry.slotPages.set(slot.key, pagePath);
+        // Each slot keeps its own raw segments, so that useSelectedLayoutSegments()
+        // and its layouts' tree positions follow its own folders.
+        subPathEntry.slotPages.set(slot.key, { pagePath, rawSegments: subSegments });
       }
     }
 
@@ -1425,7 +1421,7 @@ function discoverSlotSubRoutes(
         // ["(group)"]), making useSelectedLayoutSegment return the route-group
         // name rather than null.
         if (urlParts.length > 0) {
-          applySlotSubPages(existingRoute, slotPages, rawSegments);
+          applySlotSubPages(existingRoute, slotPages);
         }
         continue;
       }
@@ -1441,10 +1437,18 @@ function discoverSlotSubRoutes(
       );
       if (hasStructuralConflict) continue;
 
+      // A slot's `@children` folder is a level of that slot, not of the route's
+      // children branch (Next.js app_structure.rs inserts it under the slot).
+      const routeSegments = [
+        ...parentRoute.routeSegments,
+        ...rawSegments.filter((segment) => segment !== "@children"),
+      ];
+
       // Build parallel slots for this sub-route: matching slots get the sub-page,
       // non-matching slots get null pagePath (rendering falls back to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
-        const subPage = slotPages.get(slot.key);
+        const slotPage = slotPages.get(slot.key);
+        const subPage = slotPage?.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(
           slot.ownerDir,
           subPage ?? null,
@@ -1459,7 +1463,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: subPage ? toSlotRouteSegments(rawSegments) : null,
+            routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
           },
           subPage ?? null,
           matcher,
@@ -1471,7 +1475,7 @@ function discoverSlotSubRoutes(
           pattern,
           pagePath: childrenFallback,
           routePath: null,
-          routeSegments: [...parentRoute.routeSegments, ...rawSegments],
+          routeSegments,
           layoutTreePositions: parentRoute.layoutTreePositions,
           templateTreePositions: parentRoute.templateTreePositions,
           slots: subSlots,
@@ -1512,7 +1516,7 @@ function discoverSlotSubRoutes(
         segmentForbiddenTreePositions: parentRoute.segmentForbiddenTreePositions,
         segmentUnauthorizedPaths: parentRoute.segmentUnauthorizedPaths,
         segmentUnauthorizedTreePositions: parentRoute.segmentUnauthorizedTreePositions,
-        routeSegments: [...parentRoute.routeSegments, ...rawSegments],
+        routeSegments,
         childrenRouteSegments: childrenDefault ? parentRoute.routeSegments : undefined,
         templateTreePositions: parentRoute.templateTreePositions,
         layoutTreePositions: parentRoute.layoutTreePositions,
@@ -1537,6 +1541,9 @@ function discoverSlotSubRoutes(
  * and intercepting route directories.
  */
 type SlotSubPageEntry = { relativePath: string; pagePath: string };
+
+/** A slot's page at a synthetic sub-route, with its folders from the slot root. */
+type SlotSubPage = { pagePath: string; rawSegments: string[] };
 
 // Per-scan memo of raw directory reads (withFileTypes). Inherited parallel-slot
 // discovery walks every ancestor directory of a route and reads it with

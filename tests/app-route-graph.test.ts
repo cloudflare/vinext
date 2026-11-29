@@ -633,9 +633,8 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-override/@team/members/@children/page.tsx"),
       );
 
-      // The route's segments end with the slot's own depth, which segment
-      // config uses to place the slot's layouts (dynamicParams on
-      // @team/[id]/layout.tsx belongs to the route's [id] segment).
+      // The @children folder is a level of the slot, not of the route's
+      // children branch.
       const dynamic = findRoute(graph.routes, "/children-slot-override/:id");
       const dynamicTeam = dynamic.parallelSlots.find((slot) => slot.name === "team");
       expect(dynamicTeam?.pagePath).toBe(
@@ -643,7 +642,7 @@ describe("App Router route graph builder", () => {
       );
       expect(dynamicTeam?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
       expect(dynamicTeam?.configLayoutTreePositions).toEqual([1]);
-      expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]", "@children"]);
+      expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]"]);
 
       // Same when /members is a real page (and the owner has no default.tsx).
       const realMembers = findRoute(graph.routes, "/children-slot-override-page/members");
@@ -659,10 +658,9 @@ describe("App Router route graph builder", () => {
       expect(realMembersTeam?.routeSegments).toEqual(["members", "(__SLOT__)"]);
     });
 
-    it("keeps every slot at a synthetic route's depth", async () => {
+    it("gives each slot of a synthetic route its own segments", async () => {
       // @alpha/[id] reaches :id first, @beta/[id]/@children is one folder
-      // deeper. Segment config places @beta/[id]/layout.tsx (dynamicParams =
-      // false) by the depth of beta's segments, so they match the route's.
+      // deeper.
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
 
       const dynamic = findRoute(graph.routes, "/children-slot-siblings/:id");
@@ -672,7 +670,7 @@ describe("App Router route graph builder", () => {
       expect(slot("beta")?.pagePath).toBe(
         canonical(appDir, "children-slot-siblings/@beta/[id]/@children/page.tsx"),
       );
-      expect(slot("beta")?.routeSegments).toEqual(["[id]"]);
+      expect(slot("beta")?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
     });
 
     it("keeps a slot's direct page over an @children page inside a route group", async () => {
