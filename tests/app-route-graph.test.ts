@@ -708,6 +708,8 @@ describe("App Router route graph builder", () => {
           expect(team("/slot-root-children")?.pagePath).toBe(
             canonical(appDir, "slot-root-children/@team/@children/page.tsx"),
           );
+          expect(team("/slot-root-children")?.routeSegments).toEqual(["(__SLOT__)"]);
+          expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
         } finally {
           spy.mockRestore();
         }

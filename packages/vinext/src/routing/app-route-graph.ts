@@ -2609,6 +2609,17 @@ function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | 
   return null;
 }
 
+/**
+ * The segments of a slot's root page. A root page inside an `@children`
+ * folder keeps that level as its `(__SLOT__)` segment, as for sub-pages. Route
+ * groups alone stay out, so useSelectedLayoutSegment() returns null for them.
+ */
+function findSlotRootPageSegments(slotDir: string, pagePath: string): string[] {
+  const relativeDir = path.relative(slotDir, path.dirname(pagePath));
+  const segments = relativeDir ? relativeDir.split(path.sep) : [];
+  return segments.includes("@children") ? toSlotRouteSegments(segments) : [];
+}
+
 function isRouteGroupName(name: string): boolean {
   return name.startsWith("(") && name.endsWith(")");
 }
@@ -2685,7 +2696,7 @@ function discoverParallelSlots(
       ...findSlotNotFoundFields(slotDir, pagePath, matcher),
       interceptingRoutes,
       layoutIndex: -1, // Will be set by discoverInheritedParallelSlots
-      routeSegments: pagePath ? [] : null,
+      routeSegments: pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null,
     });
   }
 
