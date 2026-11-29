@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { createIsolatedFixture } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 // vinext inlines some dependencies (for example ua-parser-js behind the
 // next/server userAgent shim) into dist/deps, already converted to ESM. Source
@@ -18,10 +20,9 @@ function createAppProject(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dep-scan-"));
   roots.push(root);
   // The workspace fixture's node_modules links vinext to this checkout.
-  fs.symlinkSync(
+  symlinkDir(
     path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
     path.join(root, "node_modules"),
-    "junction",
   );
   fs.mkdirSync(path.join(root, "app"));
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
@@ -68,10 +69,9 @@ function createLinkedVinextProject(): string {
   roots.push(root);
   // The workspace fixture's node_modules links vinext to this checkout, so its
   // files live outside node_modules.
-  fs.symlinkSync(
+  symlinkDir(
     path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
     path.join(root, "node_modules"),
-    "junction",
   );
   fs.mkdirSync(path.join(root, "app"));
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
@@ -150,9 +150,9 @@ const LINKED_CLIENT_SHIM_SPECIFIERS = [
   "next/web-vitals",
 ];
 
-function runProbe<T = { errors: string[] }>(root: string): Promise<T> {
+function runProbe<T = { errors: string[] }>(root: string, args = ["probe.mjs"]): Promise<T> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["probe.mjs"], {
+    const child = spawn(process.execPath, args, {
       cwd: root,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -189,11 +189,7 @@ function createInstalledVinextProject(): string {
   for (const name of ["dist", "package.json"]) {
     fs.cpSync(path.join(vinextPackage, name), path.join(vinextDir, name), { recursive: true });
   }
-  fs.symlinkSync(
-    path.join(vinextPackage, "node_modules"),
-    path.join(vinextDir, "node_modules"),
-    "junction",
-  );
+  symlinkDir(path.join(vinextPackage, "node_modules"), path.join(vinextDir, "node_modules"));
   for (const name of ["react", "react-dom", "vite"]) {
     fs.symlinkSync(
       path.resolve(import.meta.dirname, "../node_modules", name),
@@ -322,6 +318,34 @@ try {
   return root;
 }
 
+// Reports the dependencies the Cloudflare hybrid fixture's client and ssr
+// optimizers, where Pages Router modules load, find at startup. Cloudflare's
+// Worker environments discover dependencies; Node dev's do not.
+const CF_APP_BASIC_DIR = path.resolve(import.meta.dirname, "fixtures/cf-app-basic");
+function startupDepsProbe(root: string): string {
+  return `import { createLogger, createServer } from "vite";
+const server = await createServer({
+  root: ${JSON.stringify(root)},
+  configFile: ${JSON.stringify(path.join(root, "vite.config.ts"))},
+  cacheDir: ${JSON.stringify(path.join(root, ".vite"))},
+  customLogger: createLogger("silent"),
+  server: { host: "127.0.0.1", port: 0 },
+});
+try {
+  await server.listen();
+  const deps = {};
+  for (const name of ["client", "ssr"]) {
+    const optimizer = server.environments[name].depsOptimizer;
+    await optimizer.scanProcessing;
+    deps[name] = [...Object.keys(optimizer.metadata.optimized), ...Object.keys(optimizer.metadata.discovered)];
+  }
+  console.log("probe:" + JSON.stringify(deps));
+} finally {
+  await server.close();
+}
+`;
+}
+
 afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -375,5 +399,27 @@ describe("client dependency scan", () => {
     // One browser module instance: the same URL, version query included.
     expect(navigationUrls.app).toMatch(/\/dist\/shims\/navigation\.js\?v=/);
     expect(navigationUrls.runtime).toBe(navigationUrls.app);
+  }, 60_000);
+});
+
+describe("hybrid dependency scan", () => {
+  // With both routers, a dependency only pages/ imports would otherwise be
+  // found on the first request for its page, re-optimizing and reloading.
+  it("discovers dependencies only Pages Router pages import at startup", async () => {
+    // Wrangler writes local state into the project, which other tests copy.
+    const root = await createIsolatedFixture(
+      CF_APP_BASIC_DIR,
+      "vinext-hybrid-dep-scan-",
+      undefined,
+      path.join(CF_APP_BASIC_DIR, "node_modules"),
+    );
+    roots.push(root);
+    const deps = await runProbe<Record<"client" | "ssr", string[]>>(root, [
+      "--input-type=module",
+      "--eval",
+      startupDepsProbe(root),
+    ]);
+    expect(deps.client).toContain("pages-only-dependency");
+    expect(deps.ssr).toContain("pages-only-dependency");
   }, 60_000);
 });

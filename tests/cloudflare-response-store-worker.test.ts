@@ -717,6 +717,39 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     ]);
   });
 
+  it("serves clients holding different layouts from one entry", async () => {
+    // Only a render that's never stored reads a navigation's mounted layouts,
+    // so they select no entry.
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const cacheStates: Array<string | null> = [];
+    for (const mountedLayouts of ["0123456789abcdef", "fedcba9876543210"]) {
+      const ctx = context();
+      const response = await handler.fetch(
+        new Request("https://example.com/page", {
+          headers: { RSC: "1", "X-Vinext-Mounted-Layouts": mountedLayouts },
+        }),
+        {} as never,
+        ctx,
+      );
+      cacheStates.push(response.headers.get("X-Vinext-Cache"));
+      await response.text();
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    }
+
+    expect(cacheStates).toEqual(["MISS", "HIT"]);
+    expect(stages.response).toHaveBeenCalledOnce();
+    expect(
+      (stages.response.mock.calls[0]![0] as Request).headers.get("x-vinext-mounted-layouts"),
+    ).toBe("0123456789abcdef");
+    expect(entries.size).toBe(1);
+  });
+
   it("stores both parts of a page only under a query-free identity", async () => {
     stages.response.mockImplementation(async () => {
       captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
@@ -803,6 +836,50 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
       renderWholeDocument: true,
     });
     expect(regenerated.headers.has("X-Vinext-Params")).toBe(false);
+    expect(regenerated.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+  });
+
+  it("stores and regenerates an intercepted App page RSC with its params", async () => {
+    // An intercepted response's params include its target's, which the
+    // request stage doesn't match, so they can't be recomposed.
+    dispatchWithIdentity(true, {
+      interceptionContext: "/feed",
+      isRscRequest: true,
+      matchKind: "interception",
+    });
+    const params = encodeURIComponent(JSON.stringify({ id: "1" }));
+    stages.response.mockImplementation(
+      async () =>
+        new Response("rsc", {
+          headers: {
+            "Cache-Control": "public, max-age=60",
+            "X-Vinext-Params": params,
+            "X-Vinext-Rendered-Path-And-Search": encodeURIComponent("/photos/1?q=a"),
+          },
+        }),
+    );
+    const { entries, store } = createMemoryStore();
+    await (
+      await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/photos/1?q=a"),
+        {} as never,
+        context(),
+      )
+    ).text();
+    const [entry] = [...entries.values()];
+    expect(entry?.headers.get("X-Vinext-Params")).toBe(params);
+    expect(entry?.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entry!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/photos/1"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    expect(regenerated.headers.get("X-Vinext-Params")).toBe(params);
     expect(regenerated.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
   });
 

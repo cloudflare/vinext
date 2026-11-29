@@ -11,12 +11,14 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { createRscRequestUrl } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-search-params-gate");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 const DATA_URL_GLOBAL = "__SEARCH_PARAMS_GATE_DATA_URL__";
 const DATA_REQUESTS_GLOBAL = "__SEARCH_PARAMS_GATE_DATA_REQUESTS__";
 const EVENTS_GLOBAL = "__SEARCH_PARAMS_GATE_EVENTS__";
+const TEAM_MISSING_GLOBAL = "__SEARCH_PARAMS_GATE_TEAM_MISSING__";
 const CACHE_HANDLER_KEY = Symbol.for("vinext.cacheHandler");
 const RSC_REQUEST: RequestInit = { headers: { Accept: "text/x-component", RSC: "1" } };
 // Cache writes land after the response body ends, within this window.
@@ -107,6 +109,7 @@ describe("useSearchParams() in production cache-candidate renders", () => {
     Reflect.deleteProperty(globalThis, DATA_URL_GLOBAL);
     Reflect.deleteProperty(globalThis, DATA_REQUESTS_GLOBAL);
     Reflect.deleteProperty(globalThis, EVENTS_GLOBAL);
+    Reflect.deleteProperty(globalThis, TEAM_MISSING_GLOBAL);
     server?.close();
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
@@ -186,9 +189,7 @@ describe("useSearchParams() in production cache-candidate renders", () => {
     urls: readonly string[],
     rscUrls: readonly string[] = [],
   ): Promise<void> {
-    const pathnames = new Set(
-      [...urls, ...rscUrls].map((url) => new URL(url, baseUrl).pathname.replace(/\.rsc$/, "")),
-    );
+    const pathnames = new Set([...urls, ...rscUrls].map((url) => new URL(url, baseUrl).pathname));
     await expectNoStoredEntries(pathnames);
     for (const [url, init] of [
       ...urls.map((url) => [url, undefined] as const),
@@ -221,7 +222,10 @@ describe("useSearchParams() in production cache-candidate renders", () => {
     }
     expect(testIdText(second.body, "render-id")).not.toBe(testIdText(first.body, "render-id"));
     // An RSC request renders the page without SSR, so it's checked on its own.
-    const rscUrl = `${pathname}.rsc?q=${crypto.randomUUID()}`;
+    const rscUrl = await createRscRequestUrl(
+      `${pathname}?q=${crypto.randomUUID()}`,
+      new Headers(RSC_REQUEST.headers),
+    );
     const rsc = await get(rscUrl, RSC_REQUEST);
     expect(rsc.status).toBe(200);
     // A Flight response, not HTML, so the RSC render path and its writes run.
@@ -345,6 +349,87 @@ describe("useSearchParams() in production cache-candidate renders", () => {
           ),
         );
       } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    // The document renders again with the boundary that caught the slot's
+    // notFound(), whose not-found file reads the query. That bail-out fails
+    // the route as the first render's would, never answering a stored 404.
+    it("fails a static route whose caught slot's not-found file reads it", async () => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const urls = [crypto.randomUUID(), crypto.randomUUID()].map(
+          (query) => `/missing/caught-slot?q=${query}`,
+        );
+        for (const url of urls) {
+          const response = await get(url);
+          expect(response.status).toBe(500);
+          expect(response.cache).not.toBe("HIT");
+          expect(response.cacheControl).toContain("no-store");
+          expect(response.body).not.toContain('id="__next_error__"');
+        }
+        await expectStillUnstored(urls);
+        expect(consoleError).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'useSearchParams() should be wrapped in a suspense boundary at page "/missing/caught-slot"',
+          ),
+        );
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    // The same caught document, with a not-found file that reads headers() on
+    // a `dynamic = "error"` route: the access error fails the route, never
+    // answering a stored 404.
+    it('fails a `dynamic = "error"` route whose caught slot\'s not-found file reads headers()', async () => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const urls = [crypto.randomUUID(), crypto.randomUUID()].map(
+          (query) => `/missing/caught-slot-headers?q=${query}`,
+        );
+        for (const url of urls) {
+          const response = await get(url);
+          expect(response.status).toBe(500);
+          expect(response.cache).not.toBe("HIT");
+          expect(response.cacheControl).toContain("no-store");
+          expect(response.body).not.toContain('data-testid="team-not-found"');
+        }
+        await expectStillUnstored(urls);
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    // A stale regeneration of such a route fails the same way, so it stores
+    // no 404 and the stale page stays.
+    it("keeps the stale page when a regeneration's caught slot's not-found file reads headers()", async () => {
+      const pathname = "/missing/caught-slot-headers-regen";
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const stored = await getStored(pathname);
+        expect(stored.status).toBe(200);
+        expect(stored.cache).toBe("HIT");
+        const renderId = testIdText(stored.body, "render-id");
+        expect(renderId).toBeTruthy();
+
+        Reflect.set(globalThis, TEAM_MISSING_GLOBAL, true);
+        // Past the route's one-second revalidate.
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        const stale = await get(pathname);
+        expect(stale.status).toBe(200);
+        expect(stale.cache).toBe("STALE");
+        expect(testIdText(stale.body, "render-id")).toBe(renderId);
+
+        // The regeneration runs after the stale response.
+        await new Promise((resolve) => setTimeout(resolve, CACHE_WRITE_WINDOW_MS));
+        const later = await get(pathname);
+        expect(later.status).toBe(200);
+        expect(testIdText(later.body, "render-id")).toBe(renderId);
+        expect(later.body).not.toContain('data-testid="team-not-found"');
+      } finally {
+        Reflect.deleteProperty(globalThis, TEAM_MISSING_GLOBAL);
         consoleError.mockRestore();
       }
     });
