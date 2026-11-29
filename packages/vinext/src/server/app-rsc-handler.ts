@@ -3147,6 +3147,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     if (pagesDataRequest) {
       options.clearRequestContext();
+      // Answered in the uncached request stage, as when every Pages route
+      // that matched rejected the path, so a staged response stage and its
+      // shared cache never see this request.
+      const labelRequestStageAnswer = (response: Response): Response =>
+        dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
       if (
         runMiddleware &&
         (middlewareContext.status === null ||
@@ -3160,9 +3165,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         if (resolvedUrl !== originalResolvedUrl) {
           headers.set("x-nextjs-rewrite", resolvedUrl);
         }
-        return new Response("{}", { status: 200, headers });
+        return labelRequestStageAnswer(new Response("{}", { status: 200, headers }));
       }
-      return buildNextDataNotFoundResponse();
+      return labelRequestStageAnswer(buildNextDataNotFoundResponse());
     }
 
     if (

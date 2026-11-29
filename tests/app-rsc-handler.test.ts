@@ -18,6 +18,7 @@ import {
   NEXT_ROUTER_PREFETCH_HEADER,
   NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
   RSC_HEADER,
+  VINEXT_CACHE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
@@ -3186,6 +3187,60 @@ describe("createAppRscHandler", () => {
         expect(rejection.status).toBe(404);
         expect(rejection.headers.get("x-config")).toBeNull();
       }
+    },
+  );
+
+  // With every matching page rejecting the path, a data request is a route
+  // miss the request stage answers. Deploy warming reports such answers as
+  // skipped by their BYPASS label.
+  it.each([
+    ["with middleware", true, 200],
+    ["without middleware", false, 404],
+  ] as const)(
+    "labels a staged hybrid Pages data miss past a fallback: false rejection (%s)",
+    async (_name, withMiddleware, status) => {
+      const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: (_url, _request, excluded) =>
+          excluded?.has(closed.route.pattern) ? null : closed,
+        renderPage: () =>
+          new Response(null, {
+            status: 404,
+            headers: {
+              [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+            },
+          }),
+      };
+      const handler = createHandler({
+        configHeaders: [],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        ...(withMiddleware
+          ? {
+              middlewareModule: {
+                default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+              },
+            }
+          : {}),
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => pagesEntry,
+          }),
+      });
+
+      const response = await handler(
+        new Request("https://example.test/docs/_next/data/build-id/closed/unlisted.json"),
+        null,
+        false,
+        vi.fn<DispatchAppWorkerResponseStage>(),
+      );
+
+      expect(response.status).toBe(status);
+      expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+      expect(response.headers.get(VINEXT_CACHE_HEADER)).toBe("BYPASS");
     },
   );
 
