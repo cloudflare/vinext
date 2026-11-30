@@ -18,14 +18,18 @@
  */
 import { createElement, useContext, useEffect, useRef, type ReactNode } from "react";
 import { getLayoutSegmentContext, type SegmentMap } from "./navigation-server.js";
-import type { AppElements } from "../server/app-elements.js";
-import { ElementsContext, getRetainedElementSource } from "./slot.js";
+import {
+  ElementsContext,
+  getElementsRecordToken,
+  getRetainedElementSource,
+  type AppElementsRecordToken,
+} from "./slot.js";
 
 const committedSegmentMapsByProviderId = new Map<string, SegmentMap>();
 // The segment map each provider committed with each elements record, so a
 // retained element keeps the segments it rendered with, even after a history
 // traversal back past later commits.
-const committedSegmentMapsByElements = new WeakMap<AppElements, Map<string, SegmentMap>>();
+const committedSegmentMapsByRecord = new WeakMap<AppElementsRecordToken, Map<string, SegmentMap>>();
 
 export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: SegmentMap): SegmentMap {
   if (!previous) return next;
@@ -90,7 +94,7 @@ export function LayoutSegmentProvider({
     const source = getRetainedElementSource(elements, slotId);
     if (!source) continue;
     retainedSegmentMaps[key] =
-      (providerId ? committedSegmentMapsByElements.get(source)?.get(providerId) : undefined) ??
+      (providerId ? committedSegmentMapsByRecord.get(source)?.get(providerId) : undefined) ??
       previousSegmentMapForProvider;
   }
   const mergedSegmentMap = mergeLayoutSegmentMap(
@@ -101,10 +105,11 @@ export function LayoutSegmentProvider({
     previousSegmentMap.current = mergedSegmentMap;
     if (providerId) {
       committedSegmentMapsByProviderId.set(providerId, mergedSegmentMap);
-      let committed = committedSegmentMapsByElements.get(elements);
+      const record = getElementsRecordToken(elements);
+      let committed = committedSegmentMapsByRecord.get(record);
       if (!committed) {
         committed = new Map();
-        committedSegmentMapsByElements.set(elements, committed);
+        committedSegmentMapsByRecord.set(record, committed);
       }
       committed.set(providerId, mergedSegmentMap);
     }

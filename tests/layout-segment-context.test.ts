@@ -4,6 +4,7 @@ import {
   mergeLayoutSegmentMap,
 } from "../packages/vinext/src/shims/layout-segment-context.js";
 import {
+  getElementsRecordToken,
   getRetainedElementSource,
   isRetainedElement,
   mergeElements,
@@ -94,12 +95,12 @@ describe("retained elements", () => {
         preservePreviousSlotIds: [pageId],
       },
     );
-    expect(getRetainedElementSource(keptAgain, pageId)).toBe(first);
+    expect(getRetainedElementSource(keptAgain, pageId)).toBe(getElementsRecordToken(first));
 
     const replacing = mergeElements(keptAgain, { [pageId]: "other" });
     expect(getRetainedElementSource(replacing, pageId)).toBe(null);
     const restored = mergeElements(replacing, kept, { clearAbsentSlots: true });
-    expect(getRetainedElementSource(restored, pageId)).toBe(first);
+    expect(getRetainedElementSource(restored, pageId)).toBe(getElementsRecordToken(first));
   });
 
   it("retains nothing in a record no merge produced", () => {

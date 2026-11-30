@@ -696,20 +696,39 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
   );
 }
 
-// The ids each merged record kept from the previous one, each with the record
-// that first rendered the kept element. A kept value is the only proof the
-// router retained an element: a server page's value can be a primitive, which
-// another page can return too.
+/** Names an elements record without keeping its element trees alive. */
+export type AppElementsRecordToken = object;
+
+const recordTokensByElements = new WeakMap<AppElements, AppElementsRecordToken>();
+
+/** The token naming `elements`, the same for every call with that record. */
+export function getElementsRecordToken(elements: AppElements): AppElementsRecordToken {
+  let token = recordTokensByElements.get(elements);
+  if (!token) {
+    token = {};
+    recordTokensByElements.set(elements, token);
+  }
+  return token;
+}
+
+// The ids each merged record kept from the previous one, each with the token
+// of the record that first rendered the kept element. A kept value is the only
+// proof the router retained an element: a server page's value can be a
+// primitive, which another page can return too.
 const retainedElementSourcesByElements = new WeakMap<
   AppElements,
-  ReadonlyMap<string, AppElements>
+  ReadonlyMap<string, AppElementsRecordToken>
 >();
 
 /**
- * The record that first rendered `id`'s element, when the merge that produced
- * `elements` kept it from an earlier record. Null when `elements` rendered it.
+ * The token of the record that first rendered `id`'s element, when the merge
+ * that produced `elements` kept it from an earlier record. Null when
+ * `elements` rendered it.
  */
-export function getRetainedElementSource(elements: AppElements, id: string): AppElements | null {
+export function getRetainedElementSource(
+  elements: AppElements,
+  id: string,
+): AppElementsRecordToken | null {
   return retainedElementSourcesByElements.get(elements)?.get(id) ?? null;
 }
 
@@ -859,9 +878,9 @@ export function mergeElements(
   // A restored history snapshot arrives as `next` with its retained elements
   // already in it. They're still the elements that record retained, from the
   // same source.
-  const retainedSources = new Map<string, AppElements>();
+  const retainedSources = new Map<string, AppElementsRecordToken>();
   for (const id of preservedIdentityIds) {
-    retainedSources.set(id, getRetainedElementSource(prev, id) ?? prev);
+    retainedSources.set(id, getRetainedElementSource(prev, id) ?? getElementsRecordToken(prev));
   }
   for (const [id, source] of retainedElementSourcesByElements.get(next) ?? []) {
     if (merged[id] !== undefined && merged[id] === next[id] && !retainedSources.has(id)) {
