@@ -115,11 +115,11 @@ describe("moveCommonJsPrependedBlocksAfterPrologue", () => {
   });
 
   it("keeps a hashbang first when the rest of the module fails to parse", () => {
-    // vite-plugin-commonjs's polyfill block, then a module whose string
-    // literal makes the hook parse it, and a syntax error.
+    // vite-plugin-commonjs's polyfill block, then a module whose "use client"
+    // directive makes the hook parse it, and a syntax error.
     const code =
       "/* [vite-plugin-commonjs] export-runtime-S */ var module = { exports: {} }; var exports = module.exports; /* [vite-plugin-commonjs] export-runtime-E */" +
-      '#!/usr/bin/env node\n"a";\nconst = ;\n';
+      '#!/usr/bin/env node\n"use client";\nconst = ;\n';
     const output = moveCommonJsPrependedBlocksAfterPrologue(code)?.toString();
     expect(output).toMatch(
       /^#!\/usr\/bin\/env node\n\/\* \[vite-plugin-commonjs\] export-runtime-S/,
