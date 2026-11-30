@@ -2498,15 +2498,6 @@ function discoverInheritedParallelSlots(
 }
 
 /**
- * The catch-all page of a slot that renders for `urlSegments`, the URL parts
- * of a sibling slot's page below the same owner. As in Next.js
- * (normalize-catchall-routes.ts), only a required catch-all covers another
- * slot's URL: the segments before it must be the same, and it needs at least
- * one segment of its own. A dynamic segment never matches another slot's
- * static one, and optional catch-alls aren't considered. The catch-all with the
- * most segments wins.
- */
-/**
  * The URL of a slot's owner layout as a prefix of `route`'s, and the rest of
  * the route's URL below it. Null when the owner isn't `pageDir` or above it.
  */
@@ -2532,6 +2523,15 @@ function resolveSlotOwnerUrl(
   };
 }
 
+/**
+ * The catch-all page of a slot that renders for `urlSegments`, the URL parts
+ * below the slot's owner of another slot's page. As in Next.js
+ * (normalize-catchall-routes.ts), only a required catch-all covers another
+ * slot's URL: the segments before it must be the same, and it needs at least
+ * one segment of its own. A dynamic segment never matches another slot's
+ * static one, and optional catch-alls aren't considered. The catch-all with the
+ * most segments wins.
+ */
 function findSlotCatchAllPage(
   slotDir: string,
   urlSegments: readonly string[],
