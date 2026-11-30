@@ -504,6 +504,7 @@ function prefetchUrl(
           getPrefetchCache,
           getPrefetchedUrls,
           getMountedSlotsHeader,
+          applyPrefetchRequestKindHeaders,
           createAppPrefetchRequestHeaders,
           discardLearningOnlyPrefetchCacheEntry,
           fetchRouteTreeGatedPrefetch,
@@ -628,6 +629,7 @@ function prefetchUrl(
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
           headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
         }
+        applyPrefetchRequestKindHeaders(headers);
         const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
           fullHref,
           headers,

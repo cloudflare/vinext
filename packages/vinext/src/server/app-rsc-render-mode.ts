@@ -65,6 +65,33 @@ export function getStaticShellPrefetchStage(
   }
 }
 
+/**
+ * The `Next-Router-Prefetch` value Next.js's client sends for a request of
+ * this render mode's kind, and whether it carries `Next-Router-Segment-Prefetch`
+ * (client/components/segment-cache/fetch-strategy): an App Shell is a
+ * RuntimeShell request (`3`), a prefetch rendered for the request a PPRRuntime
+ * one (`2`), and neither is a per-segment static request. `null` keeps the
+ * static prefetch's `1` with the segment header.
+ */
+export function getRuntimePrefetchHeaderValue(mode: AppRscRenderMode): "2" | "3" | null {
+  switch (mode) {
+    case APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL:
+      return "3";
+    case APP_RSC_RENDER_MODE_PREFETCH_PARTIAL:
+    case APP_RSC_RENDER_MODE_PREFETCH_PARTIAL_NAVIGATION:
+      return "2";
+    case APP_RSC_RENDER_MODE_NAVIGATION:
+    case APP_RSC_RENDER_MODE_PREFETCH_EMPTY:
+    case APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL:
+    case APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL:
+    case APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL:
+      return null;
+    default:
+      mode satisfies never;
+      return null;
+  }
+}
+
 /** The render mode a Cache Components shell prefetch to `stage` asks for. */
 export function getStaticShellPrefetchRenderMode(
   stage: "shell" | "prefetch" | "navigation" | undefined,

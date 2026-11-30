@@ -95,8 +95,10 @@ import {
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  getRuntimePrefetchHeaderValue,
   getStaticShellPrefetchRenderMode,
   isStaticShellPrefetchRenderMode,
+  parseAppRscRenderMode,
   VINEXT_STATIC_SHELL_HEADER,
   VINEXT_VARY_PARAMS_HEADER,
   type AppRscRenderMode,
@@ -416,6 +418,21 @@ export function createAppPrefetchRequestHeaders(options: {
     omitStaticShellRouterStateHeaders(headers);
   }
   return headers;
+}
+
+/**
+ * Mark a prefetch as the kind of request Next.js's client sends for its render
+ * mode (see getRuntimePrefetchHeaderValue): an App Shell or a prefetch
+ * rendered for the request isn't a per-segment static one. Call it before the
+ * request URL's cache-busting hash, which covers these headers.
+ */
+export function applyPrefetchRequestKindHeaders(headers: Headers): void {
+  const mode = headers.get(VINEXT_RSC_RENDER_MODE_HEADER);
+  if (mode === null || !headers.has(NEXT_ROUTER_PREFETCH_HEADER)) return;
+  const value = getRuntimePrefetchHeaderValue(parseAppRscRenderMode(mode));
+  if (value === null) return;
+  headers.set(NEXT_ROUTER_PREFETCH_HEADER, value);
+  headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
 }
 
 /** Get or create the shared in-memory RSC prefetch cache on window. */
@@ -3002,6 +3019,7 @@ const _appRouter: AppRouterInstance = {
               : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
       }
+      applyPrefetchRequestKindHeaders(headers);
       const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
         fullHref,
         headers,
