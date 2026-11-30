@@ -36,6 +36,14 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
     });
   });
 
+  test("a slot's root page inside a route group", async ({ page }) => {
+    // @team/(a)/page.tsx: Next.js 16.4.6 (webpack and Turbopack) keeps the
+    // group as the page's segment.
+    await page.goto(BASE.replace(/parallel-slot-segments$/, "parallel-slot-root-group"));
+    await expect(page.locator("p", { hasText: "root-group-team" })).toBeVisible();
+    await expectSegments(page, { "root-group-team": '["(__SLOT__)","(a)"] "(a)"' });
+  });
+
   test("a slot catch-all page", async ({ page }) => {
     await page.goto(`${BASE}/cat/a/b`);
     await expectSegments(page, {

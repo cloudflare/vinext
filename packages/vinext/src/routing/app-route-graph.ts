@@ -2634,14 +2634,13 @@ function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | 
 }
 
 /**
- * The segments of a slot's root page. A root page inside an `@children`
- * folder keeps that level as its `(__SLOT__)` segment, as for sub-pages. Route
- * groups alone stay out, so useSelectedLayoutSegment() returns null for them.
+ * The segments of a slot's root page, as for sub-pages. Next.js keeps a route
+ * group the root page sits in as its own segment, and an `@children` folder as
+ * a `(__SLOT__)` segment.
  */
 function findSlotRootPageSegments(slotDir: string, pagePath: string): string[] {
   const relativeDir = path.relative(slotDir, path.dirname(pagePath));
-  const segments = relativeDir ? relativeDir.split(path.sep) : [];
-  return segments.includes("@children") ? toSlotRouteSegments(segments) : [];
+  return toSlotRouteSegments(relativeDir ? relativeDir.split(path.sep) : []);
 }
 
 function isRouteGroupName(name: string): boolean {
