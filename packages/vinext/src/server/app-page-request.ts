@@ -838,7 +838,6 @@ export async function resolveAppPageGeneratedStaticParams(
   },
 ): Promise<{
   isGenerated: boolean;
-  staticParams: Record<string, unknown>[];
   /** The rows of each generator chain, a parallel slot's apart from the page's. */
   staticParamSets: Record<string, unknown>[][];
 } | null> {
@@ -865,7 +864,6 @@ export async function resolveAppPageGeneratedStaticParams(
         paramNames,
         options.routeParamNames?.optionalCatchAllParamNames,
       ),
-    staticParams: staticParamSets.flat(),
     staticParamSets,
   };
 }
@@ -908,15 +906,6 @@ export function hasGeneratedStaticParamSetsFor(
     );
   };
   return covers(0, new Set());
-}
-
-/** Whether a generated params set agrees with the request on `paramNames`. */
-export function hasGeneratedStaticParamsFor(
-  params: AppPageParams,
-  staticParams: readonly Record<string, unknown>[],
-  paramNames: readonly string[],
-): boolean {
-  return areStaticParamsAllowed(params, staticParams, false, paramNames);
 }
 
 /**
