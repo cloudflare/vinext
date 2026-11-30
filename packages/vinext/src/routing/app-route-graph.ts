@@ -2582,9 +2582,10 @@ export function patternsStructurallyEquivalent(
  *
  * Returns the absolute page path, or null if no root-level page is found.
  *
- * Only descends into route-group directories (those whose name starts with `(`
- * and ends with `)`). Dynamic segments, regular named dirs, and `@slot` dirs
- * are not transparent and are therefore not searched.
+ * Only descends into an `@children` directory, which holds the slot's own
+ * page at this URL level, and route-group directories (those whose name
+ * starts with `(` and ends with `)`). Dynamic segments, regular named dirs, and
+ * other `@slot` dirs are not transparent and are therefore not searched.
  */
 function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | null {
   // The same order as findSlotSubPages: Next.js 16.4.6 Turbopack inserts a
