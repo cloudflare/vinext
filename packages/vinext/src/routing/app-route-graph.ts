@@ -1556,7 +1556,8 @@ function discoverSlotSubRoutes(
         siblingIntercepts: [],
       };
       if (replacedRoute) {
-        // It still owns its own slots' deeper sub-routes, as a ghost parent.
+        // Its own slots' deeper sub-routes are still found: the parent loop
+        // walks allParents, a copy taken before this pass changed routes.
         for (const list of [routes, syntheticRoutes]) {
           const index = list.findIndex((route) => route === replacedRoute);
           if (index >= 0) list.splice(index, 1);
