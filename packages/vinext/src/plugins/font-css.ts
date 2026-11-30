@@ -46,10 +46,30 @@ export function createFontCssStore(): FontCssStore {
  * leaves client references in the RSC graph.
  */
 export function canUseFontCssModule(environmentName: string | undefined, code: string): boolean {
-  return (
-    environmentName === "rsc" &&
-    !/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*(["'])use client\1/.test(code)
-  );
+  return environmentName === "rsc" && !startsWithUseClient(code);
+}
+
+// Whether `code` opens with a `"use client"` directive after whitespace and
+// comments. A scan rather than a regex: a lazy comment alternative inside a
+// repeated group backtracks exponentially on inputs like `/*` + `*//*`….
+function startsWithUseClient(code: string): boolean {
+  let index = 0;
+  while (index < code.length) {
+    if (/\s/.test(code[index] ?? "")) {
+      index++;
+    } else if (code.startsWith("//", index)) {
+      const end = code.indexOf("\n", index + 2);
+      if (end === -1) return false;
+      index = end + 1;
+    } else if (code.startsWith("/*", index)) {
+      const end = code.indexOf("*/", index + 2);
+      if (end === -1) return false;
+      index = end + 2;
+    } else {
+      break;
+    }
+  }
+  return code.startsWith('"use client"', index) || code.startsWith("'use client'", index);
 }
 
 /** The owner file a module id stands for. */
@@ -86,6 +106,9 @@ export function fontCssRegistration(options: {
   kind: FontCssLoaderKind;
 }): string {
   const local = `__vinext_registerFontCss_${options.kind}`;
+  // `ownerFile` is the transformed module's own path, JSON-encoded into a
+  // build-time codegen template, as in `entries/app-rsc-manifest.ts`. CodeQL
+  // flags the `import()` form as code construction; it is not runtime input.
   return [
     "",
     `import { registerFontCss as ${local} } from ${JSON.stringify(options.fontUtilsPath)};`,
