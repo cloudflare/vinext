@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -30,6 +31,13 @@ function requiredEnvironment(name) {
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function skipStaleSource(reason) {
+  console.log(`::notice::Skipping performance publish: ${reason}`);
+  const outputPath = requiredEnvironment("GITHUB_OUTPUT");
+  appendFileSync(outputPath, "skip=true\n");
+  process.exit(0);
 }
 
 function isSha(value) {
@@ -356,11 +364,18 @@ if (sourceEvent === "pull_request") {
     "Invalid PR number",
   );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
-  assert(sourcePullRequest.state === "open", "Source pull request is not open");
-  assert(
-    sourcePullRequest.head.sha === sourceRun.head_sha,
-    "Source run head SHA does not match PR",
-  );
+  // A PR can merge, close or get a new push while its benchmarks run or this
+  // publish job waits for a runner. Those results describe nothing anyone will
+  // look at again (main benchmarks its merge commit, a new push benchmarks its
+  // own head), so skip publishing instead of failing the run.
+  if (sourcePullRequest.state !== "open") {
+    skipStaleSource(`pull request #${payload.run.pullRequest} is ${sourcePullRequest.state}`);
+  }
+  if (sourcePullRequest.head.sha !== sourceRun.head_sha) {
+    skipStaleSource(
+      `pull request #${payload.run.pullRequest} moved from ${sourceRun.head_sha} to ${sourcePullRequest.head.sha}`,
+    );
+  }
   assert(
     sourcePullRequest.head.repo.full_name === sourceRun.head_repository?.full_name,
     "Source run repository does not match PR",

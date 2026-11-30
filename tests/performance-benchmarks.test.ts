@@ -751,6 +751,63 @@ describe("paired performance benchmarks", () => {
     });
   });
 
+  itWithMockGh.each([
+    {
+      reason: "merged",
+      pullRequest: { ...pullRequest("a".repeat(40), "b".repeat(40)), state: "closed" },
+    },
+    {
+      reason: "pushed again",
+      pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
+    },
+  ])("skips publishing PR results once the PR was $reason", ({ pullRequest: sourcePr }) => {
+    const headSha = "a".repeat(40);
+    const payload = performancePayload({
+      headSha,
+      baseSha: "b".repeat(40),
+      measuredAt: "2026-06-18T12:00:00.000Z",
+      benchmarks: [performanceBenchmark("vinext", false)],
+    });
+    const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
+
+    const requests = validatePerformancePayload(
+      payload,
+      "pull_request",
+      {
+        "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
+        "repos/cloudflare/vinext/pulls/42": sourcePr,
+      },
+      { GITHUB_OUTPUT: outputPath },
+    );
+
+    expect(readFileSync(outputPath, "utf8")).toBe("skip=true\n");
+    // Nothing past the PR lookup runs: no scenario manifest, no commit, no trees.
+    expect(requests.map((request) => request[1])).toEqual([
+      "repos/cloudflare/vinext/actions/runs/123",
+      "repos/cloudflare/vinext/pulls/42",
+    ]);
+  });
+
+  itWithMockGh("still rejects open PR results from another head repository", () => {
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const payload = performancePayload({
+      headSha,
+      baseSha,
+      measuredAt: "2026-06-18T12:00:00.000Z",
+      benchmarks: [performanceBenchmark("vinext", false)],
+    });
+    const forkPr = pullRequest(headSha, baseSha);
+    forkPr.head.repo.full_name = "someone/vinext";
+
+    expect(() =>
+      validatePerformancePayload(payload, "pull_request", {
+        "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
+        "repos/cloudflare/vinext/pulls/42": forkPr,
+      }),
+    ).toThrow("Source run repository does not match PR");
+  });
+
   itWithMockGh("accepts dispatched PR artifacts that skip unchanged Next.js", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
@@ -1134,6 +1191,8 @@ process.stdout.write(JSON.stringify(response));
         MOCK_GH_RESPONSES: responsesPath,
         MOCK_GH_REQUESTS: requestsPath,
         MOCK_TREE_JQ: nextjsBenchmarkInputTreeJq,
+        // Keep the validator off the runner's real step output file.
+        GITHUB_OUTPUT: join(directory, "github-output"),
         ...env,
       },
       encoding: "utf8",
