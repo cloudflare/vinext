@@ -209,6 +209,42 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     // The App not-found page answers a path every matching page rejects.
     expect(manifest?.routePatterns?.["/only-closed/unlisted"]).toBeUndefined();
     expect(manifest?.pagesPaths).not.toContain("/only-closed/unlisted");
+    // An App-listed path a Pages route answers past a rejecting page warms
+    // that route's data target too.
+    expect(manifest?.routePatterns?.["/gen/x/app-gen"]).toMatchObject({
+      kind: "pages-page",
+      pattern: "/gen/:rest+",
+    });
+    expect(manifest?.pagesDataPaths?.some((path) => path.endsWith("/gen/x/app-gen.json"))).toBe(
+      true,
+    );
+  }, 120_000);
+
+  it("keeps a path every page rejects for a fallback rewrite that may answer it", async () => {
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const manifest = await discoverPrerenderPathManifest({
+      root,
+      appDir: path.join(root, "app"),
+      pagesDir: path.join(root, "pages"),
+      rscBundlePath: path.join(root, "dist/server/index.js"),
+      nextConfig: await resolveNextConfig({
+        async rewrites() {
+          return {
+            beforeFiles: [],
+            afterFiles: [],
+            fallback: [{ source: "/only-closed/:id", destination: "/closed/listed" }],
+          };
+        },
+      }),
+      candidatePaths: ["/only-closed/unlisted"],
+    });
+
+    expect(manifest?.routePatterns?.["/only-closed/unlisted"]).toMatchObject({
+      kind: "pages-page",
+      pattern: "/only-closed/:id",
+    });
   }, 120_000);
 
   it("leaves a path the next Pages route lists to runtime instead of packaging it", async () => {

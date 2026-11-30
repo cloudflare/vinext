@@ -3211,7 +3211,8 @@ describe("createAppRscHandler", () => {
             },
           }),
       };
-      const handler = createHandler({
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
         configHeaders: [],
         matchRequestRoute: () => null,
         matchRoute: () => null,
@@ -3228,17 +3229,46 @@ describe("createAppRscHandler", () => {
             buildRequestHeaders: () => null,
             applyRouteHandlerMiddlewareContext: (response: Response) => response,
             getDraftModeCookieHeader: () => null,
-            loadPagesEntry: () => pagesEntry,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              // The generated request-stage entry forwards the rejected pages.
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+                  return dispatch(
+                    stageRequest,
+                    "page",
+                    "static",
+                    false,
+                    false,
+                    renderOptions?.reportNoFallback
+                      ? { routes: renderOptions.noFallbackRoutes ?? [] }
+                      : undefined,
+                  );
+                },
+              };
+            },
           }),
-      });
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
 
-      const response = await handler(
+      const response = await requestStageHandler(
         new Request("https://example.test/docs/_next/data/build-id/closed/unlisted.json"),
         null,
         false,
-        vi.fn<DispatchAppWorkerResponseStage>(),
+        dispatchResponseStage,
       );
 
+      // The response stage rendered the page and handed back its rejection.
+      expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
+        { kind: "hybrid-pages", isDataRequest: true, noFallbackRoutes: [] },
+      ]);
       expect(response.status).toBe(404);
       expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
       expect(response.headers.has("x-nextjs-matched-path")).toBe(false);
