@@ -1146,6 +1146,10 @@ type MaterializedTsconfigPathAliases = {
   vite: Record<string, string>;
   // Keys without `*`: TypeScript matches them only against the exact specifier.
   viteExact: Record<string, string>;
+  // The targets after the first, in order, keyed as `vite` and `viteExact`
+  // are: TypeScript tries each until one resolves (see
+  // createTsconfigAliasCustomResolver).
+  fallbacks: Record<string, string[]>;
   sass: SassTsconfigPathAlias[];
 };
 
@@ -1173,6 +1177,7 @@ function materializeTsconfigPathAliases(
 ): MaterializedTsconfigPathAliases {
   const vite: Record<string, string> = {};
   const viteExact: Record<string, string> = {};
+  const fallbacks: Record<string, string[]> = {};
   const sass: SassTsconfigPathAlias[] = [];
 
   for (const [find, rawTargets] of Object.entries(pathsConfig)) {
@@ -1199,30 +1204,35 @@ function materializeTsconfigPathAliases(
     }
 
     // Vite aliases can only represent exact mappings and the common trailing
-    // `/*` prefix form. Keep the existing first-target materialization for JS
-    // transforms; Sass uses the richer representation above.
-    const target = targets[0]!;
-
-    if (find.includes("*") || target.includes("*")) {
-      if (!find.endsWith("/*") || !target.endsWith("/*")) continue;
-      if (find.indexOf("*") !== find.length - 1 || target.indexOf("*") !== target.length - 1) {
-        continue;
-      }
-
+    // `/*` prefix form. The alias names the first target, which Vite's glob
+    // and dynamic-import transforms rewrite to; the targets after it resolve
+    // through the alias's resolver. Sass uses the richer representation above.
+    if (find.includes("*") || targets[0]!.includes("*")) {
+      if (!find.endsWith("/*") || find.indexOf("*") !== find.length - 1) continue;
       const aliasKey = find.slice(0, -2);
-      const targetDir = target.slice(0, -2);
-      if (!aliasKey || !targetDir) continue;
+      const targetDirs = targets
+        .filter((target) => target.endsWith("/*") && target.indexOf("*") === target.length - 1)
+        .map((target) => target.slice(0, -2))
+        .filter((targetDir) => targetDir.length > 0);
+      if (!aliasKey || targetDirs.length === 0) continue;
 
-      const replacement = path.resolve(baseUrl, targetDir);
-      vite[aliasKey] = toViteAliasReplacement(replacement, projectRoot);
+      const [first, ...rest] = targetDirs.map((targetDir) =>
+        toViteAliasReplacement(path.resolve(baseUrl, targetDir), projectRoot),
+      );
+      vite[aliasKey] = first!;
+      if (rest.length > 0) fallbacks[aliasKey] = rest;
       continue;
     }
 
-    const replacement = path.resolve(baseUrl, target);
-    viteExact[find] = toViteAliasReplacement(replacement, projectRoot);
+    const [first, ...rest] = targets
+      .filter((target) => !target.includes("*"))
+      .map((target) => toViteAliasReplacement(path.resolve(baseUrl, target), projectRoot));
+    if (first === undefined) continue;
+    viteExact[find] = first;
+    if (rest.length > 0) fallbacks[find] = rest;
   }
 
-  return { vite, viteExact, sass };
+  return { vite, viteExact, fallbacks, sass };
 }
 
 function toViteAliasReplacement(absolutePath: string, projectRoot: string): string {
@@ -1280,18 +1290,23 @@ function loadTsconfigPathAliases(
   seen = new Set<string>(),
 ): MaterializedTsconfigPathAliases {
   const normalizedPath = tryRealpathSync(configPath) ?? configPath;
-  if (seen.has(normalizedPath)) return { vite: {}, viteExact: {}, sass: [] };
+  if (seen.has(normalizedPath)) return { vite: {}, viteExact: {}, fallbacks: {}, sass: [] };
   seen.add(normalizedPath);
 
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(normalizedPath, "utf-8"));
   } catch {
-    return { vite: {}, viteExact: {}, sass: [] };
+    return { vite: {}, viteExact: {}, fallbacks: {}, sass: [] };
   }
-  if (!parsed) return { vite: {}, viteExact: {}, sass: [] };
+  if (!parsed) return { vite: {}, viteExact: {}, fallbacks: {}, sass: [] };
 
-  let aliases: MaterializedTsconfigPathAliases = { vite: {}, viteExact: {}, sass: [] };
+  let aliases: MaterializedTsconfigPathAliases = {
+    vite: {},
+    viteExact: {},
+    fallbacks: {},
+    sass: [],
+  };
   // `extends` may be a string or (TypeScript 5.0+) an array; iterate parents in
   // order so later entries override earlier ones (matching Next.js).
   for (const extendsSpecifier of normalizeTsconfigExtends(parsed.extends)) {
@@ -1301,6 +1316,7 @@ function loadTsconfigPathAliases(
       aliases = {
         vite: { ...aliases.vite, ...parent.vite },
         viteExact: { ...aliases.viteExact, ...parent.viteExact },
+        fallbacks: withOwnFallbacks(aliases.fallbacks, parent),
         sass: mergeSassTsconfigPathAliases(aliases.sass, parent.sass),
       };
     }
@@ -1319,8 +1335,24 @@ function loadTsconfigPathAliases(
   return {
     vite: { ...aliases.vite, ...own.vite },
     viteExact: { ...aliases.viteExact, ...own.viteExact },
+    fallbacks: withOwnFallbacks(aliases.fallbacks, own),
     sass: mergeSassTsconfigPathAliases(aliases.sass, own.sass),
   };
+}
+
+/**
+ * A config that redeclares a key replaces its targets, so an inherited key's
+ * fallbacks go with it, and its own fallbacks (if any) take their place.
+ */
+function withOwnFallbacks(
+  inherited: Record<string, string[]>,
+  own: Pick<MaterializedTsconfigPathAliases, "fallbacks" | "vite" | "viteExact">,
+): Record<string, string[]> {
+  const fallbacks = { ...inherited };
+  for (const key of [...Object.keys(own.vite), ...Object.keys(own.viteExact)]) {
+    delete fallbacks[key];
+  }
+  return { ...fallbacks, ...own.fallbacks };
 }
 
 /**
@@ -1412,7 +1444,7 @@ function resolveTsconfigAliases(
     return _tsconfigAliasCache.get(cacheKey)!;
   }
 
-  let aliases: ResolvedTsconfigPathAliases = { vite: {}, viteExact: {}, sass: [] };
+  let aliases: ResolvedTsconfigPathAliases = { vite: {}, viteExact: {}, fallbacks: {}, sass: [] };
   for (const candidate of configPath
     ? [configPath]
     : TSCONFIG_FILES.map((name) => path.join(projectRoot, name))) {
@@ -1476,17 +1508,47 @@ function isStylesheetImporter(importer: string | undefined): boolean {
 // `ResolverFunction` is typed with rolldown's synchronous resolveId signature,
 // but the alias plugin awaits resolver results, so an async resolver is fine —
 // hence the cast.
-const tsconfigAliasCustomResolver = async function (
-  this: { resolve: ResolveFromImporter },
-  updatedId: string,
-  importer: string | undefined,
-  options?: { skipSelf?: boolean },
-) {
-  if (isStylesheetImporter(importer)) return null;
-  // Mirror the alias plugin's default resolution for every other importer.
-  const resolved = await this.resolve(updatedId, importer, { ...options, skipSelf: true });
-  return resolved ?? { id: updatedId };
-} as unknown as ResolverFunction;
+const tsconfigAliasCustomResolver = createTsconfigAliasCustomResolver("", []);
+
+/**
+ * The resolver of one tsconfig alias. Its replacement is the first target;
+ * when that doesn't resolve, TypeScript (and Next.js) try the targets after
+ * it in order (`"@lib/*": ["lib/a/*", "lib/b/*"]` finds `@lib/b-only` in
+ * `lib/b`). Next.js's typescript-paths fixture imports such a file.
+ */
+function isDeclarationFile(id: string): boolean {
+  return /\.d\.[cm]?ts$/.test(stripViteModuleQuery(id));
+}
+
+function createTsconfigAliasCustomResolver(
+  replacement: string,
+  fallbacks: readonly string[],
+): ResolverFunction {
+  return async function (
+    this: { resolve: ResolveFromImporter },
+    updatedId: string,
+    importer: string | undefined,
+    options?: { skipSelf?: boolean },
+  ) {
+    if (isStylesheetImporter(importer)) return null;
+    // Mirror the alias plugin's default resolution for every other importer.
+    const resolveOptions = { ...options, skipSelf: true };
+    const resolved = await this.resolve(updatedId, importer, resolveOptions);
+    if (fallbacks.length === 0 || !updatedId.startsWith(replacement)) {
+      return resolved ?? { id: updatedId };
+    }
+    // A declaration file types a module but isn't one, so a target that names
+    // one gives way to the next (Next.js's "should not resolve to .d.ts
+    // files": `["alias-to-d-ts.d.ts", "alias-to-d-ts.tsx"]`).
+    if (resolved && !isDeclarationFile(resolved.id)) return resolved;
+    const rest = updatedId.slice(replacement.length);
+    for (const fallback of fallbacks) {
+      const candidate = await this.resolve(fallback + rest, importer, resolveOptions);
+      if (candidate && !isDeclarationFile(candidate.id)) return candidate;
+    }
+    return resolved ?? { id: updatedId };
+  } as unknown as ResolverFunction;
+}
 
 // Vite's alias plugin matching: a RegExp is tested, a string matches the id
 // itself or a path below it.
@@ -1517,19 +1579,24 @@ function buildResolveAliasEntries(
   tsconfigPathAliases: Record<string, string>,
   tsconfigExactPathAliases: Record<string, string>,
   explicitAliases: Record<string, string>,
+  tsconfigFallbacks: Record<string, string[]> = {},
 ): Alias[] {
+  const resolverFor = (find: string, replacement: string) =>
+    tsconfigFallbacks[find]
+      ? createTsconfigAliasCustomResolver(replacement, tsconfigFallbacks[find])
+      : tsconfigAliasCustomResolver;
   const exactEntries: Alias[] = Object.entries(tsconfigExactPathAliases)
     .filter(([find]) => !Object.hasOwn(explicitAliases, find))
     .map(([find, replacement]) => ({
       find: new RegExp(`^${escapeRegExp(find)}$`),
       replacement,
-      customResolver: tsconfigAliasCustomResolver,
+      customResolver: resolverFor(find, replacement),
     }));
   return [
     ...exactEntries,
     ...Object.entries(aliasMap).map(([find, replacement]) =>
       Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
-        ? { find, replacement, customResolver: tsconfigAliasCustomResolver }
+        ? { find, replacement, customResolver: resolverFor(find, replacement) }
         : { find, replacement },
     ),
   ];
@@ -3270,6 +3337,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const userResolve = config.resolve as UserResolveConfigWithTsconfigPaths | undefined;
         let tsconfigPathAliases: Record<string, string> = {};
         let tsconfigExactPathAliases: Record<string, string> = {};
+        let tsconfigPathFallbacks: Record<string, string[]> = {};
         let sassTsconfigPathAliases: SassTsconfigPathAlias[] = [];
         const swcHelpersAlias = resolveSwcHelpersAlias(root);
 
@@ -3445,6 +3513,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const resolvedTsconfigAliases = resolveTsconfigAliases(root, configuredTsconfigPath);
         tsconfigPathAliases = resolvedTsconfigAliases.vite;
         tsconfigExactPathAliases = resolvedTsconfigAliases.viteExact;
+        tsconfigPathFallbacks = resolvedTsconfigAliases.fallbacks;
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
@@ -4391,6 +4460,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 tsconfigPathAliases,
                 tsconfigExactPathAliases,
                 tsconfigOverridingAliases,
+                tsconfigPathFallbacks,
               ),
             ],
             // Dedupe React packages to prevent dual-instance errors.
