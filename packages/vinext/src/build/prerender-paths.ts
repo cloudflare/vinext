@@ -11,7 +11,7 @@ import {
   appRouter,
   matchAppRoute,
 } from "../routing/app-router.js";
-import { apiRouter, matchRoute, pagesRouter } from "../routing/pages-router.js";
+import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import {
@@ -698,6 +698,39 @@ async function excludePagesApiWarmPaths(options: {
   });
 }
 
+/**
+ * The Pages route a path reaches past the `fallback: false` routes that do
+ * not list it, as at runtime (Next.js `NoFallbackError`). `exhausted` means
+ * every matching route rejects it; `match` is then the last rejecting route.
+ */
+function resolvePagesNoFallbackOwner(options: {
+  pathname: string;
+  pagesPathname: string;
+  firstMatch: { route: Route };
+  pageRoutes: readonly Route[];
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
+  i18n: ResolvedNextConfig["i18n"];
+  defaultLocale: string | undefined;
+}): { exhausted: boolean; match: { route: Route } } {
+  let match = options.firstMatch;
+  const excluded = new Set<string>();
+  for (
+    let listing = options.noFallbackListings.get(match.route.pattern);
+    listing && !listing.has(pagesListingKey(options.pathname, options.i18n, options.defaultLocale));
+    listing = options.noFallbackListings.get(match.route.pattern)
+  ) {
+    excluded.add(match.route.pattern);
+    const next = matchRouteWithTrieRawPathnameExcluding(
+      options.pagesPathname,
+      options.pageRoutes,
+      excluded,
+    );
+    if (!next) return { exhausted: true, match };
+    match = next;
+  }
+  return { exhausted: false, match };
+}
+
 /** @internal */
 export async function resolvePagesWarmRouteMetadata(options: {
   i18n: ResolvedNextConfig["i18n"];
@@ -725,12 +758,6 @@ export async function resolvePagesWarmRouteMetadata(options: {
    * reaches another route, so its probe classifies that route.
    */
   dataRoutePatterns: Record<string, PrerenderRoutePattern>;
-  /**
-   * The Pages route each path's HTML request on the warm-up host reaches past
-   * the `fallback: false` pages that reject it, or null when every matching
-   * page rejects it.
-   */
-  htmlOwners: Map<string, { isDynamic: boolean; pattern: string } | null>;
   routePatterns: Record<string, PrerenderRoutePattern>;
 }> {
   const pageRoutes = await pagesRouter(options.pagesDir, options.pageExtensions);
@@ -740,7 +767,6 @@ export async function resolvePagesWarmRouteMetadata(options: {
   const dataPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
   const dataRoutePatterns: Record<string, PrerenderRoutePattern> = {};
-  const htmlOwners = new Map<string, { isDynamic: boolean; pattern: string } | null>();
   const requestDefaultLocale =
     detectDomainLocale(options.i18n?.domains, options.requestHostname)?.defaultLocale ??
     options.i18n?.defaultLocale;
@@ -753,21 +779,16 @@ export async function resolvePagesWarmRouteMetadata(options: {
     // A `fallback: false` route that does not list the path hands it to the
     // next matching route at runtime, as in Next.js (NoFallbackError), so that
     // route owns the warm path. With none left, the last rejecting route's 404 stays.
-    const resolveOwner = (defaultLocale: string | undefined) => {
-      let match = firstMatch;
-      const excluded = new Set<string>();
-      for (
-        let listing = options.noFallbackListings.get(match.route.pattern);
-        listing && !listing.has(pagesListingKey(pathname, options.i18n, defaultLocale));
-        listing = options.noFallbackListings.get(match.route.pattern)
-      ) {
-        excluded.add(match.route.pattern);
-        const next = matchRouteWithTrieRawPathnameExcluding(pagesPathname, pageRoutes, excluded);
-        if (!next) return { exhausted: true, match };
-        match = next;
-      }
-      return { exhausted: false, match };
-    };
+    const resolveOwner = (defaultLocale: string | undefined) =>
+      resolvePagesNoFallbackOwner({
+        pathname,
+        pagesPathname,
+        firstMatch,
+        pageRoutes,
+        noFallbackListings: options.noFallbackListings,
+        i18n: options.i18n,
+        defaultLocale,
+      });
     const html = resolveOwner(requestDefaultLocale);
     // The data target carries the global default locale.
     const data =
@@ -779,7 +800,6 @@ export async function resolvePagesWarmRouteMetadata(options: {
       localeDependentPaths.add(pathname);
     }
     routePatterns[pathname] = { kind: "pages-page", pattern: html.match.route.pattern };
-    htmlOwners.set(pathname, html.exhausted ? null : html.match.route);
     if (data.match.route !== html.match.route) {
       dataRoutePatterns[pathname] = { kind: "pages-page", pattern: data.match.route.pattern };
     }
@@ -795,7 +815,6 @@ export async function resolvePagesWarmRouteMetadata(options: {
     dataPaths,
     dataRoutePatterns,
     exhaustedPaths,
-    htmlOwners,
     localeDependentPaths,
     routePatterns,
   };
@@ -1188,12 +1207,10 @@ async function resolveAppWarmPaths(options: {
   i18n: ResolvedNextConfig["i18n"];
   metadataRoutes: ReadonlyMap<string, MetadataWarmRoute>;
   pagesDir: string | null;
-  /**
-   * The Pages route that owns each page path past the `fallback: false` pages
-   * that reject it, or null when they all do. A path without an entry takes
-   * its first Pages match.
-   */
-  pagesOwners?: ReadonlyMap<string, { isDynamic: boolean; pattern: string } | null>;
+  /** Paths each `fallback: false` route lists, by route pattern. */
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Default locale of the host warm-up requests go to. */
+  requestDefaultLocale: string | undefined;
   pageExtensions: readonly string[];
   paths: readonly string[];
 }): Promise<{
@@ -1264,11 +1281,24 @@ async function resolveAppWarmPaths(options: {
     const isPagesApiRequest = pathname === "/api" || pathname.startsWith("/api/");
     // A rejected path goes on to the next matching route of either router, as
     // in Next.js (`NoFallbackError`), so the App route can own it.
-    const pagesOwner = isPagesApiRequest ? undefined : options.pagesOwners?.get(pathname);
-    const pagesMatch =
-      pagesOwner === undefined
-        ? matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes)
-        : pagesOwner && { route: pagesOwner };
+    const firstPagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    const pagesOwner =
+      firstPagesMatch && !isPagesApiRequest
+        ? resolvePagesNoFallbackOwner({
+            pathname,
+            pagesPathname,
+            firstMatch: firstPagesMatch,
+            pageRoutes,
+            noFallbackListings: options.noFallbackListings,
+            i18n: options.i18n,
+            defaultLocale: options.requestDefaultLocale,
+          })
+        : undefined;
+    const pagesMatch = pagesOwner
+      ? pagesOwner.exhausted
+        ? null
+        : pagesOwner.match
+      : firstPagesMatch;
     if (
       pagesMatch &&
       (!appMatch || pagesRouteHasPriorityOverAppRoute(pagesMatch.route, appMatch.route))
@@ -1884,7 +1914,7 @@ export async function discoverPrerenderPathManifest(
   const configuredRouteHandlerPaths = discoveredRouteHandlerPaths.filter(
     (pathname) => !excludedWarmPathSet.has(pathname),
   );
-  const pagesWarmMetadata: Awaited<ReturnType<typeof resolvePagesWarmRouteMetadata>> = pagesDir
+  const pagesWarmMetadata = pagesDir
     ? await resolvePagesWarmRouteMetadata({
         i18n: config.i18n,
         pagesDir,
@@ -1898,7 +1928,6 @@ export async function discoverPrerenderPathManifest(
     : {
         dataPaths: [],
         dataRoutePatterns: {},
-        htmlOwners: new Map(),
         exhaustedPaths: new Set<string>(),
         localeDependentPaths: new Set<string>(),
         routePatterns: {},
@@ -1939,7 +1968,14 @@ export async function discoverPrerenderPathManifest(
         i18n: config.i18n,
         metadataRoutes,
         pagesDir,
-        pagesOwners: pagesWarmMetadata.htmlOwners,
+        noFallbackListings: pagesNoFallbackListings,
+        requestDefaultLocale:
+          detectDomainLocale(
+            config.i18n?.domains,
+            options.pathDiscoveryTarget?.baseUrl
+              ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
+              : undefined,
+          )?.defaultLocale ?? config.i18n?.defaultLocale,
         pageExtensions: config.pageExtensions,
         paths: [...configuredCandidatePaths, ...configuredRouteHandlerPaths],
       })

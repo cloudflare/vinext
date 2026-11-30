@@ -20,7 +20,11 @@ import { stripBasePath } from "../utils/base-path.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 export type PagesEntry = {
-  getRuntimePageDataKind?: (url: string, request: Request) => RuntimePagesDataKind;
+  getRuntimePageDataKind?: (
+    url: string,
+    request: Request,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => RuntimePagesDataKind;
   handleApiRoute?: (
     request: Request,
     url: string,
@@ -310,7 +314,9 @@ export async function renderPagesFallback(
       // admission finalizer can apply the Pages manifest decision.
       beginRouteCacheability("pages-page", pageMatch.route.pattern);
       const runtimeDataKind = sharedAcrossHosts
-        ? pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest)
+        ? noFallbackRoutes?.size
+          ? pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest, noFallbackRoutes)
+          : pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest)
         : undefined;
       if (runtimeDataKind === "server" || runtimeDataKind === "initial") {
         // The build keeps the host in the key of a page that names getInitialProps,

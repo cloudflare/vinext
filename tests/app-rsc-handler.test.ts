@@ -3190,15 +3190,15 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  // With every matching page rejecting the path, a data request is a route
-  // miss the request stage answers. Deploy warming reports such answers as
-  // skipped by their BYPASS label.
+  // Past a rejecting page, a data request gets a data 404 so the Pages client
+  // hard-navigates. The request stage answers it, so deploy warming reports
+  // it as skipped by its BYPASS label.
   it.each([
-    ["with middleware", true, 200],
-    ["without middleware", false, 404],
+    ["with middleware", true],
+    ["without middleware", false],
   ] as const)(
-    "labels a staged hybrid Pages data miss past a fallback: false rejection (%s)",
-    async (_name, withMiddleware, status) => {
+    "answers a staged hybrid Pages data request past a fallback: false rejection (%s)",
+    async (_name, withMiddleware) => {
       const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
       const pagesEntry: PagesEntry = {
         matchPageRoute: (_url, _request, excluded) =>
@@ -3218,7 +3218,8 @@ describe("createAppRscHandler", () => {
         ...(withMiddleware
           ? {
               middlewareModule: {
-                default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+                default: () =>
+                  new Response(null, { headers: { "x-middleware-next": "1", "x-mw": "1" } }),
               },
             }
           : {}),
@@ -3238,8 +3239,10 @@ describe("createAppRscHandler", () => {
         vi.fn<DispatchAppWorkerResponseStage>(),
       );
 
-      expect(response.status).toBe(status);
+      expect(response.status).toBe(404);
       expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+      expect(response.headers.has("x-nextjs-matched-path")).toBe(false);
+      expect(response.headers.get("x-mw")).toBe(withMiddleware ? "1" : null);
       expect(response.headers.get(VINEXT_CACHE_HEADER)).toBe("BYPASS");
     },
   );

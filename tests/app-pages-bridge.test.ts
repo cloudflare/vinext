@@ -960,6 +960,31 @@ describe("renderPagesFallback", () => {
       expect([...noFallbackRoutes]).toEqual(["/closed/:id"]);
     });
 
+    it("classifies the host-shared render of the next matching Pages route", async () => {
+      const context = { waitUntil() {}, [CACHEABILITY_REQUEST_STATE]: { mode: "admit" as const } };
+      const getRuntimePageDataKind = vi.fn<NonNullable<PagesEntry["getRuntimePageDataKind"]>>(
+        (_url, _request, excluded) => (excluded?.has(closed.route.pattern) ? "initial" : "static"),
+      );
+      const { loadPagesEntry, ...deps } = entry(
+        (_request, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response("rest")
+            : rejection(),
+      );
+
+      await runWithExecutionContext(context, () =>
+        renderPagesFallback(
+          { ...baseOptions, noFallbackRoutes: new Set(), sharedAcrossHosts: true },
+          { ...deps, loadPagesEntry: () => ({ ...loadPagesEntry(), getRuntimePageDataKind }) },
+        ),
+      );
+
+      const state = context[CACHEABILITY_REQUEST_STATE] as { forcedDynamicReason?: string };
+      expect(state.forcedDynamicReason).toBe(
+        "getInitialProps render shares a cache entry across hosts",
+      );
+    });
+
     it("leaves the path to an App route that ranks below the rejecting page", async () => {
       const renderPage = vi.fn(rejection);
       const noFallbackRoutes = new Set<string>();

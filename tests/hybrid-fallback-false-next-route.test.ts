@@ -128,11 +128,25 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     const resumed = await data("/pages-closed/unlisted");
     expect(resumed.status).toBe(200);
     await expect(resumed.json()).resolves.toEqual({ pageProps: { rest: ["unlisted"] } });
-    // With no other route, it is a route miss like any path no route matches.
-    const exhausted = await data("/only-closed/unlisted");
-    const miss = await data("/no-route/here");
-    expect(exhausted.status).toBe(miss.status);
-    expect(await exhausted.text()).toBe(await miss.text());
+  });
+
+  // The Pages client holds the rejecting page for the path, so a data 404
+  // makes it hard-navigate to the route of either router that answers it.
+  it.each([
+    ["the next matching App route", "/closed/unlisted", "1"],
+    ["no other route", "/only-closed/unlisted", null],
+  ])("answers a data request with a data 404 when %s answers", async (_name, pathname, mw) => {
+    const html = await (await fetch(`${target.baseUrl}/closed/listed`)).text();
+    const buildId = /"buildId":"([^"]+)"/.exec(html)?.[1];
+
+    const response = await fetch(`${target.baseUrl}/_next/data/${buildId}${pathname}.json`, {
+      headers: { "x-nextjs-data": "1" },
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toMatch(/^application\/json/);
+    expect(response.headers.get("x-fixture-middleware")).toBe(mw);
+    await expect(response.json()).resolves.toEqual({});
   });
 });
 
@@ -178,6 +192,12 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     });
     expect(manifest?.appPaths).toContain("/closed/unlisted");
     expect(manifest?.pagesPaths).not.toContain("/closed/unlisted");
+    // Listed by the App route alone, not passed as a candidate.
+    expect(manifest?.routePatterns?.["/closed/app-listed"]).toMatchObject({
+      kind: "app-page",
+      pattern: "/closed/:rest+",
+    });
+    expect(manifest?.pagesPaths).not.toContain("/closed/app-listed");
     expect(manifest?.routePatterns?.["/pages-closed/unlisted"]).toMatchObject({
       kind: "pages-page",
       pattern: "/pages-closed/:rest+",

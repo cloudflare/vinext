@@ -3152,6 +3152,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // shared cache never see this request.
       const labelRequestStageAnswer = (response: Response): Response =>
         dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
+      // Past a `fallback: false` page that rejected the path, the Pages client
+      // still holds that page for it. A data 404 makes it hard-navigate, so
+      // the document request reaches the route that answers it.
+      if (pagesNoFallbackRoutes.size > 0) {
+        const response = buildNextDataNotFoundResponse();
+        if (runMiddleware) {
+          mergeMiddlewareResponseHeaders(response.headers, middlewareContext.headers);
+        }
+        return labelRequestStageAnswer(response);
+      }
       if (
         runMiddleware &&
         (middlewareContext.status === null ||
