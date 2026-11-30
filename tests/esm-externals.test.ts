@@ -2,7 +2,9 @@
  * Ported from Next.js: test/e2e/esm-externals/esm-externals.test.ts
  * https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/esm-externals/esm-externals.test.ts
  */
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createBuilder, createServer } from "vite";
@@ -11,6 +13,55 @@ import { createPagesNodeExternalsPlugin } from "../packages/vinext/src/plugins/p
 import { startProdServer } from "../packages/vinext/src/server/prod-server.js";
 
 const FIXTURE_ROOT = path.resolve(import.meta.dirname, "fixtures/esm-externals");
+const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
+
+async function freePort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (!address || typeof address === "string") throw new Error("Missing port");
+  return address.port;
+}
+
+/**
+ * Run `vinext start` in plain Node. Vitest's module runner applies its own
+ * default-export interop to externals, so only a separate process loads them
+ * the way a deployed server does.
+ */
+async function withNodeProdServer(
+  root: string,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const port = await freePort();
+  const env = { ...process.env };
+  Reflect.deleteProperty(env, "VITEST");
+  Reflect.deleteProperty(env, "NODE_ENV");
+  const child = spawn(
+    process.execPath,
+    [CLI_PATH, "start", "--port", String(port), "--hostname", "127.0.0.1"],
+    { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const deadline = Date.now() + 15_000;
+    while (true) {
+      if (child.exitCode !== null) throw new Error(`vinext start exited: ${stderr}`);
+      try {
+        await fetch(`${baseUrl}/static`);
+        break;
+      } catch {
+        if (Date.now() > deadline) throw new Error(`vinext start did not listen: ${stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    await run(baseUrl);
+  } finally {
+    child.kill();
+  }
+}
 
 async function renderParagraph(url: string): Promise<string> {
   const response = await fetch(url);
@@ -99,6 +150,14 @@ describe("ESM externals", () => {
       expect((await response.text()).replaceAll("<!-- -->", "")).toContain(
         "Hello World+World+World+World+World+World",
       );
+      // A CommonJS serverExternalPackage compiled with `__esModule` default-imports
+      // its `exports.default`, as webpack's commonjs externals do in Next.js.
+      expect(await renderParagraph(`http://localhost:${address.port}/cjs-interop`)).toBe(
+        "Pages DEFAULT+NAMED",
+      );
+      expect(await renderParagraph(`http://localhost:${address.port}/cjs-interop-app`)).toBe(
+        "App DEFAULT+NAMED",
+      );
     } finally {
       await server.close();
     }
@@ -155,6 +214,13 @@ describe("ESM externals", () => {
       );
     }
 
+    // A CommonJS serverExternalPackage compiled with `__esModule` default-imports
+    // its `exports.default`, as webpack's commonjs externals do in Next.js.
+    await withNodeProdServer(root, async (baseUrl) => {
+      expect(await renderParagraph(`${baseUrl}/cjs-interop`)).toBe("Pages DEFAULT+NAMED");
+      expect(await renderParagraph(`${baseUrl}/cjs-interop-app`)).toBe("App DEFAULT+NAMED");
+    });
+
     const clientCode = fs
       .readdirSync(path.join(root, "dist", "client", "_next", "static", "chunks"))
       .filter((file) => file.endsWith(".js"))
@@ -178,6 +244,7 @@ describe("ESM externals", () => {
         "app-esm-package1",
         "app-esm-package2",
         "app-cjs-esm-package",
+        "cjs-interop-package",
       ]),
     );
     expect(externals).not.toContain("invalid-esm-package");

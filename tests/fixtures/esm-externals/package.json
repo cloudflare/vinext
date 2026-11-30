@@ -7,6 +7,7 @@
     "app-cjs-esm-package": "file:./__test_packages__/app-cjs-esm-package",
     "app-esm-package1": "file:./__test_packages__/app-esm-package1",
     "app-esm-package2": "file:./__test_packages__/app-esm-package2",
+    "cjs-interop-package": "file:./__test_packages__/cjs-interop-package",
     "dynamic-esm-package": "file:./__test_packages__/dynamic-esm-package",
     "esm-package1": "file:./__test_packages__/esm-package1",
     "esm-package2": "file:./__test_packages__/esm-package2",

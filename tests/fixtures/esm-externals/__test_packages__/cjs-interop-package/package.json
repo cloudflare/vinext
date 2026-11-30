@@ -1,0 +1,11 @@
+{
+  "name": "cjs-interop-package",
+  "version": "1.0.0",
+  "private": true,
+  "exports": {
+    ".": {
+      "browser": "./browser.js",
+      "default": "./index.js"
+    }
+  }
+}

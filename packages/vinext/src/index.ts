@@ -305,6 +305,7 @@ import {
 } from "./plugins/rsc-client-shim-excludes.js";
 import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
+import { createCjsExternalInteropPlugin } from "./plugins/cjs-external-interop.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
 // oxlint-disable-next-line vinext-local/prefer-import-alias
@@ -9148,6 +9149,12 @@ export const loadServerActionClient = ${
     // serverExternalPackages. Next.js refuses to externalize these requests
     // when their importer and project-root resolutions differ.
     createTransitiveExternalsPlugin({
+      getRoot: () => root,
+      getExternalPackages: () => resolvedServerExternalPackages,
+    }),
+    // Default-import CommonJS serverExternalPackages with webpack's
+    // `__esModule` interop, as Next.js does — see src/plugins/cjs-external-interop.ts
+    createCjsExternalInteropPlugin({
       getRoot: () => root,
       getExternalPackages: () => resolvedServerExternalPackages,
     }),
