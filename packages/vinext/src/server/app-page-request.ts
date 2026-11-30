@@ -808,10 +808,127 @@ export async function checkAppPageDynamicParams(
   }
 
   const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
-  const everyParamNames = options.enforceWhenEveryParamGenerated;
   if (generateStaticParamsSources.length === 0) {
-    return everyParamNames ? renderCheck : notFoundCheck();
+    return options.enforceWhenEveryParamGenerated ? renderCheck : notFoundCheck();
   }
+
+  return matchGeneratedStaticParams(generateStaticParamsSources, options);
+}
+
+/**
+ * A route's params, which a generated path matches each of: an optional
+ * catch-all the request leaves out matches only an empty generated value.
+ */
+export type AppPageRouteParamNames = {
+  optionalCatchAllParamNames: readonly string[];
+  paramNames: readonly string[];
+};
+
+/**
+ * Whether generateStaticParams produces the request's params, and the params it
+ * generated on the way, with the same rules as `dynamicParams = false`. Null
+ * when the route has no generateStaticParams.
+ */
+export async function resolveAppPageGeneratedStaticParams(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "initialFetchCache" | "params" | "rootParamNames"
+  > & {
+    routeParamNames?: AppPageRouteParamNames;
+  },
+): Promise<{
+  isGenerated: boolean;
+  /** The rows of each generator chain, a parallel slot's apart from the page's. */
+  staticParamSets: Record<string, unknown>[][];
+} | null> {
+  const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
+  if (generateStaticParamsSources.length === 0) return null;
+  const staticParamSets: Record<string, unknown>[][] = [];
+  const check = await matchGeneratedStaticParams(
+    generateStaticParamsSources,
+    options,
+    staticParamSets,
+  );
+  // A param missing from the generated rows is a fallback param in Next.js, so
+  // the request is generated only when its params, an omitted optional
+  // catch-all included, all come from rows that agree with it.
+  const paramNames =
+    options.routeParamNames?.paramNames ??
+    Object.keys(options.params).filter((name) => options.params[name] !== undefined);
+  return {
+    isGenerated:
+      check.response === null &&
+      hasGeneratedStaticParamSetsFor(
+        options.params,
+        staticParamSets,
+        paramNames,
+        options.routeParamNames?.optionalCatchAllParamNames,
+      ),
+    staticParamSets,
+  };
+}
+
+/**
+ * Whether the request's `paramNames` all come from generated rows that agree
+ * with it: one row from each of some generator chains. Next.js runs every
+ * slot's generators in one chain, so separate slots can give the params
+ * between them, while the rows of one chain are alternatives.
+ */
+export function hasGeneratedStaticParamSetsFor(
+  params: AppPageParams,
+  staticParamSets: readonly (readonly Record<string, unknown>[])[],
+  paramNames: readonly string[],
+  optionalCatchAllParamNames: readonly string[] = [],
+): boolean {
+  // The params each chain's agreeing rows can give, one entry per distinct set.
+  const choices = staticParamSets
+    .map((rows) => {
+      const given = new Map<string, readonly string[]>();
+      for (const row of rows) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+        const names = paramNames.filter((name) => Object.hasOwn(row, name));
+        if (
+          names.length > 0 &&
+          areStaticParamsAllowed(params, [row], false, names, optionalCatchAllParamNames)
+        ) {
+          given.set(names.join("\0"), names);
+        }
+      }
+      return [...given.values()];
+    })
+    .filter((given) => given.length > 0);
+  const covers = (index: number, covered: ReadonlySet<string>): boolean => {
+    if (paramNames.every((name) => covered.has(name))) return true;
+    if (index === choices.length) return false;
+    return (
+      covers(index + 1, covered) ||
+      choices[index]!.some((names) => covers(index + 1, new Set([...covered, ...names])))
+    );
+  };
+  return covers(0, new Set());
+}
+
+/**
+ * Runs the route's generators and matches the request against their results.
+ * With `collectedStaticParamSets`, every generator runs and each chain's
+ * results are collected; otherwise matching stops at the first generator that rules the
+ * request out.
+ */
+async function matchGeneratedStaticParams(
+  generateStaticParamsSources: readonly GenerateStaticParamsSource[],
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    | "confirmEveryParamGenerated"
+    | "enforceWhenEveryParamGenerated"
+    | "initialFetchCache"
+    | "optionalCatchAllParamNames"
+    | "params"
+    | "requiredParamNames"
+    | "rootParamNames"
+  >,
+  collectedStaticParamSets?: Record<string, unknown>[][],
+): Promise<AppPageDynamicParamsCheck> {
+  const everyParamNames = options.enforceWhenEveryParamGenerated;
   const rowsHaveEveryParam = (rows: readonly Record<string, unknown>[]) =>
     rows.length > 0 &&
     rows.every((row) => (everyParamNames ?? []).every((name) => Object.hasOwn(row, name)));
@@ -839,6 +956,7 @@ export async function checkAppPageDynamicParams(
       chainedResults,
       everyParamNames !== undefined && !hasIndependentSources,
     );
+    collectedStaticParamSets?.push(chainedStaticParams);
   }
 
   if (everyParamNames && !hasIndependentSources) {
@@ -888,6 +1006,7 @@ export async function checkAppPageDynamicParams(
       options.optionalCatchAllParamNames,
     );
   const independentRowSets: Record<string, unknown>[][] = [];
+  let isGenerated = true;
   for (const sources of independentChains.values()) {
     const result = await generateIndependentStaticParams(
       sources,
@@ -895,12 +1014,14 @@ export async function checkAppPageDynamicParams(
       options.params,
       options.rootParamNames,
     );
+    collectedStaticParamSets?.push(result.staticParams);
     if (!result.validated) continue;
     independentRowSets.push(result.staticParams);
     // A miss rejects at once, unless every chain's rows decide whether the
     // route enforces at all.
     if (!everyParamNames && !isAllowedByParallelRows(result.staticParams)) {
-      return notFoundCheck();
+      if (!collectedStaticParamSets) return notFoundCheck();
+      isGenerated = false;
     }
   }
   const validatedIndependentResults = independentRowSets.length > 0;
@@ -939,7 +1060,7 @@ export async function checkAppPageDynamicParams(
   // vinext checks each parallel route slot's chain on its own, where Next.js
   // runs every slot's generators in one chain, so it can't show that a route
   // with a slot generator has every param, and never stores one.
-  return renderCheck;
+  return isGenerated ? renderCheck : notFoundCheck();
 }
 
 type ValidateAppPageRouteDynamicParamsOptions = {
@@ -968,6 +1089,23 @@ type ValidateAppPageRouteDynamicParamsOptions = {
   routePattern: string;
   routeSegments?: readonly string[];
 };
+
+/**
+ * Next.js runs generateStaticParams in a work store of its own: the route's
+ * implicit tags, no revalidate or force-dynamic default, and the fetchCache
+ * of each generator's segment (see applySourceFetchCache). A route without
+ * per-source modes approximates them with its tree-wide one.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+ */
+export function enterAppStaticParamsWorkStore(
+  fetchCache: FetchCacheMode | null,
+  routeSegments: readonly string[],
+): void {
+  setCurrentFetchCacheMode(fetchCache);
+  setCurrentFetchSoftTags(buildAppStaticParamsTags(routeSegments));
+  setCurrentFetchRevalidate(null);
+  setCurrentForceDynamicFetchDefault(false);
+}
 
 /**
  * Whether a dynamic page admits only the params its generateStaticParams
@@ -1046,16 +1184,8 @@ export function checkAppPageRouteDynamicParams(
     options.hasGenerateStaticParams ||
     (options.isProduction &&
       (options.dynamicConfig === "force-static" || options.dynamicConfig === "error"));
-  // Next.js runs generateStaticParams in a work store of its own: the route's
-  // implicit tags, no revalidate or force-dynamic default, and the fetchCache
-  // of each generator's segment (see applySourceFetchCache). A route without
-  // per-source modes approximates them with its tree-wide one.
   // Callers run this check apart from the request, so these stay out of it.
-  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
-  setCurrentFetchCacheMode(options.fetchCache ?? null);
-  setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
-  setCurrentFetchRevalidate(null);
-  setCurrentForceDynamicFetchDefault(false);
+  enterAppStaticParamsWorkStore(options.fetchCache ?? null, options.routeSegments ?? []);
   return checkAppPageDynamicParams({
     enforceStaticParamsOnly: enforcesDynamicParams || isExport,
     ...(alwaysBuildsPaths
