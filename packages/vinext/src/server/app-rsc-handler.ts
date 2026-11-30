@@ -2092,6 +2092,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ) ?? null)
       : null;
   let hasVerifiedInterceptionSource = provesConcreteInterceptionSource(interceptionSourceMatch);
+  // The intercept match a late rewrite's re-check authorized, when one ran.
+  let finalInterceptionMatch: AppRscRouteMatch<TRoute> | null = null;
   if (interceptionIdHeader !== null && !hasVerifiedInterceptionSource) {
     // The supplemental-refresh selector is an untrusted request header. Only
     // graph-owned identities that match this exact target and source may reach
@@ -3043,12 +3045,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (!isRscRequest) return response;
     let interceptedPathname: string | null = null;
     if (interceptionSourceContext !== null) {
-      const intercept =
-        options.matchInterceptRoute?.(
-          cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
-          interceptionSourceContext,
-          interceptionIdHeader,
-        ) ?? null;
+      // The match routing authorized for the target it reached: the late one
+      // when a rewrite moved the target, else the one it started with.
+      const intercept = finalInterceptionMatch ?? interceptionSourceMatch;
       if (intercept?.interceptingPageSegments) {
         interceptedPathname = resolveInterceptingAppPathname(
           intercept.interceptingPageSegments,
@@ -3173,6 +3172,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         setInterceptionResponseUncacheable(true);
         return badRequestResponse();
       }
+      finalInterceptionMatch = hasVerifiedFinalInterceptionSource
+        ? finalInterceptionSourceMatch
+        : null;
       if (!hasVerifiedFinalInterceptionSource) {
         // A late rewrite reached a target whose source was never authorized, or
         // differs from the one that was. Next.js applies interception rewrites
