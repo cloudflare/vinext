@@ -1557,8 +1557,8 @@ function discoverSlotSubRoutes(
 }
 
 /**
- * Whether a slot page under the route-group folder `groupDir` fills a URL
- * before the page at the same URL in `pageDir`, a sibling folder. Next.js
+ * Whether a slot page under the slot owner's folder `groupDir` fills a URL
+ * before the page at the same URL in `pageDir`, a folder in a sibling branch. Next.js
  * 16.4.6 Turbopack reads a folder's subfolders in name order and the first one
  * with a page for the URL becomes `children`; a later sibling never replaces
  * it, the folder's own page comes first, and an `@children` folder always
@@ -1566,8 +1566,10 @@ function discoverSlotSubRoutes(
  * follows Turbopack.
  */
 function slotGroupPrecedesDir(groupDir: string, pageDir: string): boolean {
+  // Walk up to the folder both branches share, through ordinary folders too:
+  // `(a)/shared` and `(z)/shared/foo` part at `(a)` and `(z)`.
   let dir = groupDir;
-  while (isRouteGroupName(path.basename(dir))) {
+  for (;;) {
     const parent = path.dirname(dir);
     if (parent === dir) return false;
     const relative = path.relative(parent, pageDir);
@@ -1580,7 +1582,6 @@ function slotGroupPrecedesDir(groupDir: string, pageDir: string): boolean {
     }
     dir = parent;
   }
-  return false;
 }
 
 /**
