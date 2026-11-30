@@ -92,8 +92,6 @@ async function scanPageRoutes(pagesDir: string, matcher: ValidFileMatcher): Prom
  * Convert a file path relative to pages/ into a Route.
  */
 function fileToRoute(file: string, pagesDir: string, matcher: ValidFileMatcher): Route | null {
-  // A declaration file is no page (see createValidFileMatcher).
-  if (!matcher.isPageFile(file)) return null;
   // Remove extension
   const withoutExt = matcher.stripExtension(file);
   if (withoutExt === file) return null;

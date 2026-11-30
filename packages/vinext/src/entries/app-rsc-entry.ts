@@ -117,14 +117,6 @@ const instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
 );
-const instrumentationLoadStartPath = resolveEntryPath(
-  "../server/instrumentation-load-start.js",
-  import.meta.url,
-);
-const instrumentationLoadEndPath = resolveEntryPath(
-  "../server/instrumentation-load-end.js",
-  import.meta.url,
-);
 const isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
   import.meta.url,
@@ -537,9 +529,7 @@ import __pagesClientAssets from "virtual:vinext-pages-client-assets";
 ${middlewarePath ? `import { applyAppMiddleware as __applyAppMiddleware } from ${JSON.stringify(appMiddlewarePath)};` : ""}
 ${
   instrumentationPath
-    ? `import ${JSON.stringify(instrumentationLoadStartPath)};
-import * as _instrumentation from ${JSON.stringify(toSlash(instrumentationPath))};
-import ${JSON.stringify(instrumentationLoadEndPath)};
+    ? `import * as _instrumentation from ${JSON.stringify(toSlash(instrumentationPath))};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(instrumentationRuntimePath)};
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(isolateSharedPromisePath)};
 let __applicationInitialization;
@@ -981,9 +971,7 @@ if (process.env.VINEXT_PRERENDER !== "1" && !globalThis[__openTelemetryLoaderKey
 ${middlewarePath ? `import { applyAppMiddleware as __applyAppMiddleware } from ${JSON.stringify(appMiddlewarePath)};` : ""}
 ${
   instrumentationPath
-    ? `import ${JSON.stringify(instrumentationLoadStartPath)};
-import * as _instrumentation from ${JSON.stringify(toSlash(instrumentationPath))};
-import ${JSON.stringify(instrumentationLoadEndPath)};
+    ? `import * as _instrumentation from ${JSON.stringify(toSlash(instrumentationPath))};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(instrumentationRuntimePath)};`
     : ""
 }

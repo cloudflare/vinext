@@ -3,7 +3,6 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  DYNAMIC_REQUEST_ERROR_MESSAGE,
   isBenignAssetImportError,
   isCancelledRequestBodyEnqueueError,
   isSocketErrorBackstopInstalled,
@@ -64,21 +63,6 @@ describe("isBenignAssetImportError", () => {
       });
       expect(isBenignAssetImportError(e), ext).toBe(true);
     }
-  });
-
-  it("matches the error vinext throws for an import it couldn't resolve", () => {
-    // The build can't resolve `import(new URL("./style.css", import.meta.url).href)`
-    // when the bundle has no such file, so it rejects with this at run time
-    // (plugins/ignore-dynamic-requests.ts).
-    const unresolved = Object.assign(new Error(DYNAMIC_REQUEST_ERROR_MESSAGE), {
-      code: "MODULE_NOT_FOUND",
-    });
-    expect(isBenignAssetImportError(unresolved)).toBe(true);
-    // Any other missing module still crashes.
-    const missing = Object.assign(new Error("Cannot find module './db'"), {
-      code: "MODULE_NOT_FOUND",
-    });
-    expect(isBenignAssetImportError(missing)).toBe(false);
   });
 
   it("matches ERR_MODULE_NOT_FOUND only when the missing URL is a static asset", () => {
@@ -226,24 +210,6 @@ describe("installSocketErrorBackstop listeners", () => {
     expect(result.stdout).toContain("still running");
     expect(result.stderr).toContain("[vinext] unhandledRejection: Error: floating rejection");
     expect(result.stderr).toContain("[vinext] uncaughtException: Error: uncaught throw");
-  });
-
-  // Next.js's harness starts the server with the NODE_ENV=test jest sets.
-  it("installs for a running server under NODE_ENV=test", () => {
-    const result = runWithBackstop("installSocketErrorBackstop({ runningServer: true });", {
-      NODE_ENV: "test",
-    });
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("still running");
-  });
-
-  it("leaves a test process that only imports vinext alone", () => {
-    const result = runWithBackstop("installSocketErrorBackstop();", { NODE_ENV: "test" });
-    // Node's own handling: the app's listener sees the rejection, and the
-    // uncaught throw still ends the process.
-    expect(result.stdout).toContain("app handler saw rejection");
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("Error: uncaught throw");
   });
 
   it("re-throws outside a running production server", () => {

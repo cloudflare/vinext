@@ -731,7 +731,7 @@ export function createSSRHandler(
   // request handler awaits _alsRegistration.
   _alsRegistration.catch(() => {});
 
-  const handlePagesRequest = async (
+  return async (
     req: IncomingMessage,
     res: ServerResponse,
     url: string,
@@ -745,40 +745,30 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
-    /**
-     * Routes a `fallback: false` page left the request to: matching skips
-     * them, as Next.js's router does after a page's no-fallback answer.
-     */
-    staticPathsMissRoutes?: ReadonlySet<Route>,
   ): Promise<void> => {
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
-    // A request a fallback: false page passed on to the next route was set up
-    // and logged by the first attempt, which the log already times end to end.
-    const isFallThroughAttempt = staticPathsMissRoutes !== undefined;
-    if (!isFallThroughAttempt) attachPagesRequestCookies(req);
+    attachPagesRequestCookies(req);
 
-    if (!isFallThroughAttempt)
-      res.on("finish", () => {
-        const totalMs = now() - _reqStart;
-        const compileMs =
-          _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
-        // renderMs = time from end of compile to end of stream.
-        // _renderEnd is set just after streamPageToResponse resolves.
-        const renderMs =
-          _renderEnd !== undefined && _compileEnd !== undefined
-            ? Math.round(_renderEnd - _compileEnd)
-            : undefined;
-        logRequest({
-          method: req.method ?? "GET",
-          url,
-          status: res.statusCode,
-          totalMs,
-          compileMs,
-          renderMs,
-        });
+    res.on("finish", () => {
+      const totalMs = now() - _reqStart;
+      const compileMs = _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
+      // renderMs = time from end of compile to end of stream.
+      // _renderEnd is set just after streamPageToResponse resolves.
+      const renderMs =
+        _renderEnd !== undefined && _compileEnd !== undefined
+          ? Math.round(_renderEnd - _compileEnd)
+          : undefined;
+      logRequest({
+        method: req.method ?? "GET",
+        url,
+        status: res.statusCode,
+        totalMs,
+        compileMs,
+        renderMs,
       });
+    });
 
     // --- i18n: extract locale from URL prefix ---
     let locale: string | undefined;
@@ -821,10 +811,7 @@ export function createSSRHandler(
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
     };
 
-    const match = matchRoute(
-      localeStrippedUrl,
-      staticPathsMissRoutes ? routes.filter((route) => !staticPathsMissRoutes.has(route)) : routes,
-    );
+    const match = matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
       if (isDataReq) {
@@ -1103,28 +1090,6 @@ export function createSSRHandler(
           );
 
           if (fallback === false && !isValidPath && requestPreviewData === false) {
-            // This page doesn't list the path: like Next.js's router, try the
-            // next dynamic route that matches it before the 404
-            // (test/e2e/dynamic-optional-routing, "should fall back to
-            // top-level catch-all").
-            const missRoutes = new Set(staticPathsMissRoutes);
-            missRoutes.add(route);
-            if (
-              matchRoute(
-                localeStrippedUrl,
-                routes.filter((candidate) => !missRoutes.has(candidate)),
-              )
-            ) {
-              return handlePagesRequest(
-                req,
-                res,
-                url,
-                statusCode,
-                isDataReq,
-                originalUrl,
-                missRoutes,
-              );
-            }
             if (isDataReq) {
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
@@ -1937,7 +1902,6 @@ export function createSSRHandler(
       }
     });
   };
-  return handlePagesRequest;
 }
 
 /**

@@ -151,14 +151,6 @@ const STATIC_ASSET_IMPORT_EXTENSIONS = new Set([
 ]);
 
 /**
- * The error a `require()` or `import()` vinext can't resolve at build time
- * throws when it runs (plugins/ignore-dynamic-requests.ts), as webpack's
- * "Cannot find module" context stub does in Next.js. Defined here because
- * this module loads with no imports.
- */
-export const DYNAMIC_REQUEST_ERROR_MESSAGE = "Cannot find module as expression is too dynamic";
-
-/**
  * Pure predicate: returns `true` when `err` is a benign failure from a
  * dynamic `import()` of a static asset URL — the "URL dependency" pattern
  * that Next.js tolerates at build time. Two shapes are recognised:
@@ -171,13 +163,6 @@ export const DYNAMIC_REQUEST_ERROR_MESSAGE = "Cannot find module as expression i
  *     unresolved specifier on `err.url`; we match only when it points at a
  *     static-asset extension.
  *
- *   - `MODULE_NOT_FOUND` with vinext's unresolved-request message: the
- *     build couldn't resolve the `import()` (`new URL(..., import.meta.url)`
- *     names a file the bundle doesn't have), so it threw this at run time
- *     instead (plugins/ignore-dynamic-requests.ts). Next.js's react-version
- *     fixture logs such an import from a module's top level and expects the
- *     build to succeed; its rejection otherwise killed the prerender worker.
- *
  * Anything outside this allow-list (including missing `.js`/`.mjs`/`.ts`
  * modules with no extension) returns `false` so real bugs still crash.
  * Exported for unit testing in isolation.
@@ -185,10 +170,6 @@ export const DYNAMIC_REQUEST_ERROR_MESSAGE = "Cannot find module as expression i
 export function isBenignAssetImportError(err: unknown): boolean {
   if (err === null || typeof err !== "object") return false;
   const code = (err as { code?: string }).code;
-
-  if (code === "MODULE_NOT_FOUND") {
-    return (err as { message?: unknown }).message === DYNAMIC_REQUEST_ERROR_MESSAGE;
-  }
 
   if (code === "ERR_UNKNOWN_FILE_EXTENSION") {
     const message = (err as { message?: string }).message ?? "";
@@ -280,17 +261,7 @@ export function installSocketErrorBackstop(options: { runningServer?: boolean } 
   const proc = process as BackstopProcess;
   if (options.runningServer) proc[RUNNING_SERVER_FLAG] = true;
   if (proc[SOCKET_BACKSTOP_FLAG]) return;
-  // Test processes that only import vinext keep their own handlers. A running
-  // server installs it under NODE_ENV=test too: Next.js's test harness starts
-  // `next start` with the NODE_ENV=test jest set, and Next.js's router server
-  // logs errors whatever NODE_ENV says. Without it a floating rejection in a
-  // page module took `vinext start` down (Next.js's react-version fixture).
-  if (
-    process.env.VITEST === "true" ||
-    (process.env.NODE_ENV === "test" && !options.runningServer)
-  ) {
-    return;
-  }
+  if (process.env.VITEST === "true" || process.env.NODE_ENV === "test") return;
   proc[SOCKET_BACKSTOP_FLAG] = true;
 
   const debug = process.env.VINEXT_DEBUG_SOCKET_ERRORS === "1";

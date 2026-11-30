@@ -44,14 +44,6 @@ const _instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
 );
-const _instrumentationLoadStartPath = resolveEntryPath(
-  "../server/instrumentation-load-start.js",
-  import.meta.url,
-);
-const _instrumentationLoadEndPath = resolveEntryPath(
-  "../server/instrumentation-load-end.js",
-  import.meta.url,
-);
 const _isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
   import.meta.url,
@@ -183,9 +175,7 @@ export async function generatePagesRequestEntry(
     },
   });
   const instrumentationImportCode = instrumentationPath
-    ? `import ${JSON.stringify(_instrumentationLoadStartPath)};
-import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
-import ${JSON.stringify(_instrumentationLoadEndPath)};
+    ? `import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(_instrumentationRuntimePath)};
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
@@ -486,9 +476,7 @@ export async function generateServerEntry(
   // The onRequestError handler is stored on globalThis so it is visible across
   // all code within the Worker (same global scope).
   const instrumentationImportCode = instrumentationPath
-    ? `import ${JSON.stringify(_instrumentationLoadStartPath)};
-import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
-import ${JSON.stringify(_instrumentationLoadEndPath)};
+    ? `import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(_instrumentationRuntimePath)};
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
@@ -711,10 +699,7 @@ function matchRoute(url, routes) {
   // Static route selection uses raw encoded identity (/%61bout must not
   // select /about). _trieMatch decodes dynamic captures exactly once.
   const urlParts = normalizedUrl.split("/").filter(Boolean);
-  // A subset of the page routes (the ones a fallback: false miss leaves) gets
-  // its own trie.
-  const trie =
-    routes === pageRoutes ? _pageRouteTrie : routes === apiRoutes ? _apiRouteTrie : _buildRouteTrie(routes);
+  const trie = routes === pageRoutes ? _pageRouteTrie : _apiRouteTrie;
   return _trieMatch(trie, urlParts);
 }
 
@@ -762,9 +747,7 @@ function __createRenderPage() {
   return __createPagesPageHandler({
   pageRoutes,
   errorPageRoute: _errorPageRoute,
-  // The handler passes the page routes, or the ones a fallback: false miss
-  // leaves.
-  matchRoute: (url, routes) => matchRoute(url, routes ?? pageRoutes),
+  matchRoute: (url) => matchRoute(url, pageRoutes),
   i18nConfig,
   vinextConfig: {
     basePath: vinextConfig.basePath,

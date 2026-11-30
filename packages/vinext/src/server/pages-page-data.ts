@@ -409,24 +409,14 @@ type ResolvePagesPageDataRenderResult = {
   isFallback: boolean;
 };
 
-/**
- * Marks the 404 of a `getStaticPaths` page with `fallback: false` for a path
- * it doesn't list. Next.js's router then keeps resolving the request with the
- * next dynamic route that matches it (resolve-routes.ts), so the handler tries
- * that route before answering 404.
- */
-type PagesStaticPathsMiss = {
-  staticPathsMiss?: true;
-};
-
-type ResolvePagesPageDataResponseResult = PagesStaticPathsMiss & {
+type ResolvePagesPageDataResponseResult = {
   kind: "response";
   response: Response;
   /** False when an on-demand request must be reported as a failed revalidation. */
   onDemandRevalidateSuccess?: boolean;
 };
 
-type ResolvePagesPageDataNotFoundResult = PagesStaticPathsMiss & {
+type ResolvePagesPageDataNotFoundResult = {
   kind: "notFound";
   /** Headers set by getServerSideProps before it returned notFound. */
   responseHeaders?: Record<string, string | number | boolean | string[]>;
@@ -1293,8 +1283,7 @@ export async function resolvePagesPageData(
       // For data requests (`/_next/data/...json`), return a JSON-shaped 404
       // so the client router can `res.json()` without blowing up — matches
       // Next.js' behavior. HTML navigations still get the configured 404 page.
-      // Either one is the answer only if no other route matches the path.
-      return { ...buildPagesNotFoundResult(options), staticPathsMiss: true };
+      return buildPagesNotFoundResult(options);
     }
 
     // Render the fallback shell for unlisted paths under `fallback: true`.

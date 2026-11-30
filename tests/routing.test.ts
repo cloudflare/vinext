@@ -120,26 +120,6 @@ describe("pagesRouter - route discovery", () => {
     expect(patterns).not.toContain("/_error");
   });
 
-  // Ported from Next.js: test/e2e/404-page ("should use pages/404 for .d.ts
-  // file"). A declaration file types a module but isn't a page.
-  it("maps no route from a .d.ts file in pages/", async () => {
-    await withTempDir("vinext-pages-declaration-file-", async (tmpDir) => {
-      const pagesDir = path.join(tmpDir, "pages");
-      await mkdir(path.join(pagesDir, "api"), { recursive: true });
-      await writeFile(path.join(pagesDir, "index.tsx"), EMPTY_PAGE);
-      await writeFile(
-        path.join(pagesDir, "invalidExtension.d.ts"),
-        "export const container: string\n",
-      );
-      await writeFile(path.join(pagesDir, "api", "types.d.ts"), "export type Body = string\n");
-
-      invalidateAppRouteCache();
-      const routes = await pagesRouter(pagesDir);
-      expect(routes.map((route) => route.pattern)).toEqual(["/"]);
-      expect((await apiRouter(pagesDir)).map((route) => route.pattern)).toEqual([]);
-    });
-  });
-
   // Ported from Next.js: test/e2e/app-dir/underscore-ignore-app-paths
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/underscore-ignore-app-paths/underscore-ignore-app-paths.test.ts
   it("serves pages/_foo.tsx even when app/ also exists", async () => {

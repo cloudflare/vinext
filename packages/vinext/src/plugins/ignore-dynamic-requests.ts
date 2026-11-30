@@ -27,9 +27,8 @@ import {
 } from "./ast-scope.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
-import { DYNAMIC_REQUEST_ERROR_MESSAGE } from "../server/socket-error-backstop.js";
 
-const DYNAMIC_REQUEST_ERROR = DYNAMIC_REQUEST_ERROR_MESSAGE;
+const DYNAMIC_REQUEST_ERROR = "Cannot find module as expression is too dynamic";
 const REQUIRE_PRESCAN =
   /(?:\brequire\b|(?:r|\\u(?:0072|\{0*72\}))(?:e|\\u(?:0065|\{0*65\}))(?:q|\\u(?:0071|\{0*71\}))(?:u|\\u(?:0075|\{0*75\}))(?:i|\\u(?:0069|\{0*69\}))(?:r|\\u(?:0072|\{0*72\}))(?:e|\\u(?:0065|\{0*65\})))/i;
 const DYNAMIC_REQUEST_PRESCAN = new RegExp(

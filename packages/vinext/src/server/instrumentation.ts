@@ -36,7 +36,6 @@
  * `TypeError: Cannot read properties of undefined (reading 'outsideEmitter')`.
  */
 
-import { getInstrumentationTimestamp } from "./instrumentation-load-timing.js";
 import fs from "node:fs";
 import path from "pathslash";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -163,12 +162,8 @@ export async function runInstrumentation(
   runner: ModuleImporter,
   instrumentationPath: string,
 ): Promise<void> {
-  const startTime = getInstrumentationTimestamp();
   const mod = (await runner.import(instrumentationPath)) as Record<string, unknown>;
-  await ensureInstrumentationRegistered(mod, instrumentationPath, {
-    endTime: getInstrumentationTimestamp(),
-    startTime,
-  });
+  await ensureInstrumentationRegistered(mod, instrumentationPath);
 }
 
 /**

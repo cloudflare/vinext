@@ -72,30 +72,24 @@ export function createValidFileMatcher(
   const appLayoutRegex = createLeafPattern(["layout"]);
   const appDefaultRegex = createLeafPattern(["default"]);
 
-  // A declaration file types a module but isn't one, so with `ts` among the
-  // page extensions Next.js maps no route from `.d.ts` (route-discovery.ts),
-  // in pages/ or app/. Its 404-page suite has pages/invalidExtension.d.ts.
-  const isDeclarationFile = (filePath: string) =>
-    extensions.includes("ts") && filePath.endsWith(".d.ts");
-
   return {
     extensions,
     dottedExtensions,
     extensionRegex,
     isPageFile(filePath: string) {
-      return extensionRegex.test(filePath) && !isDeclarationFile(filePath);
+      return extensionRegex.test(filePath);
     },
     isAppRouterPage(filePath: string) {
-      return appRouterPageRegex.test(filePath) && !isDeclarationFile(filePath);
+      return appRouterPageRegex.test(filePath);
     },
     isAppRouterRoute(filePath: string) {
-      return appRouterRouteRegex.test(filePath) && !isDeclarationFile(filePath);
+      return appRouterRouteRegex.test(filePath);
     },
     isAppLayoutFile(filePath: string) {
-      return appLayoutRegex.test(filePath) && !isDeclarationFile(filePath);
+      return appLayoutRegex.test(filePath);
     },
     isAppDefaultFile(filePath: string) {
-      return appDefaultRegex.test(filePath) && !isDeclarationFile(filePath);
+      return appDefaultRegex.test(filePath);
     },
     stripExtension(filePath: string) {
       return filePath.replace(extensionRegex, "");
