@@ -73,6 +73,8 @@ type AppNotFoundWorkerResponseStageProps = AppWorkerResponseStageEnvelope & {
   cleanPathname: string;
   isRscRequest: boolean;
   mountedSlotsHeader: string | null;
+  /** The last `fallback: false` page that rejected the path, which owns the 404. */
+  noFallbackOwner?: string;
   renderMode: AppRscRenderMode;
   resolvedUrl: string;
 };
@@ -397,6 +399,9 @@ export function isAppWorkerResponseStageProps(
       special.resolvedUrl.startsWith("/") &&
       (props.kind !== "app-metadata" ||
         (typeof props.routePathname === "string" && props.routePathname.startsWith("/"))) &&
+      (props.kind !== "app-not-found" ||
+        props.noFallbackOwner === undefined ||
+        typeof props.noFallbackOwner === "string") &&
       (special.renderMode === "navigation" ||
         special.renderMode === "prefetch-empty" ||
         special.renderMode === "prefetch-dynamic-shell" ||

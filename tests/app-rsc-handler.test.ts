@@ -3277,6 +3277,87 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // As in the single-stage bridge, the last rejecting page owns the App 404 a
+  // cacheability probe then classifies.
+  it("hands a staged App 404 past a fallback: false rejection to the rejecting page", async () => {
+    const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+    const pagesEntry: PagesEntry = {
+      matchPageRoute: (_url, _request, excluded) =>
+        excluded?.has(closed.route.pattern) ? null : closed,
+      renderPage: () =>
+        new Response(null, {
+          status: 404,
+          headers: {
+            [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+          },
+        }),
+    };
+    let responseStageHandler: ReturnType<typeof createHandler>;
+    const options = {
+      configHeaders: [],
+      matchRequestRoute: () => null,
+      matchRoute: () => null,
+      renderPagesFallback: (fallbackOptions) =>
+        renderPagesBridge(fallbackOptions, {
+          buildRequestHeaders: () => null,
+          applyRouteHandlerMiddlewareContext: (response: Response) => response,
+          getDraftModeCookieHeader: () => null,
+          loadPagesEntry: () => {
+            const dispatch = fallbackOptions.dispatchPagesResponseStage;
+            if (!dispatch) return pagesEntry;
+            return {
+              ...pagesEntry,
+              renderPage(stageRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+                return dispatch(
+                  stageRequest,
+                  "page",
+                  "static",
+                  false,
+                  false,
+                  renderOptions?.reportNoFallback
+                    ? { routes: renderOptions.noFallbackRoutes ?? [] }
+                    : undefined,
+                );
+              },
+            };
+          },
+        }),
+    } satisfies Partial<TestHandlerOptions>;
+    responseStageHandler = createHandler(options);
+    const requestStageHandler = createHandler(options);
+    const notFoundOwners: unknown[] = [];
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      async (request, props, stageOptions) => {
+        if (props.kind !== "app-not-found") {
+          return responseStageHandler.handleResponseStage(request, null, props, stageOptions);
+        }
+        const state: RouteCacheabilityState = {
+          captureDeadlineAt: Date.now() + 1_000,
+          mode: "probe",
+        };
+        const response = await runWithExecutionContext(cacheabilityContext(state), () =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+        );
+        notFoundOwners.push(state.route);
+        return response;
+      },
+    );
+
+    const response = await requestStageHandler(
+      new Request("https://example.test/docs/closed/unlisted"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(response.status).toBe(404);
+    expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
+      { kind: "hybrid-pages", noFallbackRoutes: [] },
+      { kind: "app-not-found", noFallbackOwner: "/closed/:id" },
+    ]);
+    expect(notFoundOwners).toEqual([{ kind: "pages-page", pattern: "/closed/:id" }]);
+  });
+
   // Next.js renders Pages Router routes without a work store, but runs
   // middleware with one.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts

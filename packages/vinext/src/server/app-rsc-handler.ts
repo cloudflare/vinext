@@ -3218,6 +3218,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           isRscRequest,
           middlewareCookieOverlay,
           mountedSlotsHeader,
+          // The response stage that renders this 404 hands it back to the last
+          // page that rejected the path, as the single-stage bridge does.
+          ...(pagesNoFallbackRoutes.size > 0
+            ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
+            : {}),
           protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
           requestOrigin: url.origin,
           renderMode,

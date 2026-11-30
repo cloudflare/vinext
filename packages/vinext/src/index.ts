@@ -222,7 +222,7 @@ import { validateDevRequest } from "./server/dev-origin-check.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { traceFrameworkRequest } from "./server/request-tracing.js";
+import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
 
@@ -8200,6 +8200,10 @@ export const loadServerActionClient = ${
                               );
                               req.__vinextMiddlewareStatus = requestBeforeFlush.middlewareStatus;
                               req.url = requestBeforeFlush.url;
+                              // The rejecting page no longer owns the request,
+                              // even when an App route answers without the
+                              // bridge rendering that page again.
+                              resetFrameworkRequestRoute();
                               await next();
                               return true;
                             }

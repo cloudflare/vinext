@@ -9,6 +9,7 @@ import {
   getRequestExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
+import { beginRouteCacheability } from "vinext/shims/cacheability-classification";
 import { pickRootParams, setRootParams } from "vinext/shims/root-params";
 import {
   closeAfterResponse,
@@ -303,6 +304,11 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           return response;
         }
         if (props.kind === "app-not-found") {
+          // Past a `fallback: false` rejection the last rejecting page owns the
+          // 404, as it does the rejecting page's own 404 in a Pages app.
+          if (props.noFallbackOwner !== undefined) {
+            beginRouteCacheability("pages-page", props.noFallbackOwner);
+          }
           return renderNotFound();
         }
         if (props.kind === "hybrid-pages") {
