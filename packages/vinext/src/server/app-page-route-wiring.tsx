@@ -212,6 +212,8 @@ export type AppPageRouteWiringRoute<
    * Keyed by stable slot id (name + owner path), not necessarily the slot prop name.
    */
   slots?: Readonly<Record<string, AppPageRouteWiringSlot<TModule, TErrorModule>>> | null;
+  /** The page is a `default.tsx`, as the owner's in a whole intercepting route. */
+  pageIsDefault?: boolean;
   childrenSlot?: {
     /** Graph-owned semantic identity; the wire address is derived from ownerTreePath. */
     id: string;
@@ -2611,7 +2613,7 @@ export function buildAppPageElements<
         options.route.childrenRouteSegments ?? routeSegments,
         layoutEntry.treePosition,
         options.matchedParams,
-        options.route.childrenSlot?.state === "default",
+        options.route.childrenSlot?.state === "default" || options.route.pageIsDefault === true,
       ),
     };
     for (const [slotKey, slot] of Object.entries(options.route.slots ?? {})) {

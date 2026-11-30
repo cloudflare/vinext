@@ -4165,12 +4165,17 @@ describe("buildPageElements", () => {
   // A children slot of an ancestor layout, whose own slot has URL subroutes,
   // holds the owner's tree, which the whole intercepting route renders anew.
   it("keeps an ancestor's children slot of the whole intercepting route active", async () => {
+    const segmentsLayout = (name: string) =>
+      createSyntheticPageModule(({ children }: { children?: React.ReactNode }) =>
+        React.createElement(
+          "div",
+          { [`data-${name}-children`]: useSelectedLayoutSegments().join("|") },
+          children,
+        ),
+      );
     const route = createSyntheticRoute({
       childrenSlot: { id: "children:/", ownerTreePath: "/", state: "active" },
-      layouts: [
-        createSyntheticPageModule(({ children }: { children?: React.ReactNode }) => children),
-        createSyntheticPageModule(({ children }: { children?: React.ReactNode }) => children),
-      ],
+      layouts: [segmentsLayout("root"), segmentsLayout("club")],
       layoutTreePositions: [0, 2],
       page: createSyntheticPageModule(() => React.createElement("div", null, "club page")),
       pattern: "/club/:slug",
@@ -4213,6 +4218,25 @@ describe("buildPageElements", () => {
     expect((elements as Record<string, unknown>)[APP_SLOT_BINDINGS_KEY]).toContainEqual(
       expect.objectContaining({ slotId: "slot:children:/", state: "active" }),
     );
+    // The owner's default renders in the owner layout's children, Next.js's
+    // `__DEFAULT__` segment, though the root layout owns the children slot.
+    // Production Flight starts every flat entry. The whole intercepting route
+    // has no page entry, so start the children slot that holds its page.
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const html = await renderNode(
+      React.createElement(
+        ElementsContext.Provider,
+        { value: elements },
+        React.createElement(
+          React.Fragment,
+          null,
+          (elements as Record<string, React.ReactNode>)["slot:children:/"],
+          React.createElement(Slot, { id: elements[APP_ROUTE_KEY] as string }),
+        ),
+      ),
+    );
+    expect(html).toContain('data-club-children="__DEFAULT__"');
+    expect(html).toContain('data-root-children="club|static|__DEFAULT__"');
   });
 
   // club/(children)/page.tsx beside club/@modal: Next.js's whole intercepting
