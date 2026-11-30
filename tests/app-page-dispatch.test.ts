@@ -1759,6 +1759,22 @@ describe("app page dispatch", () => {
       ).toEqual(["カテゴリ"]);
     });
 
+    // As a page's own entry keeps it (app-page-render.test.ts).
+    it("keeps a cacheLife expire on a shell with an indefinite lifetime", async () => {
+      const { options, isrSetFallbackShell } = createStaticShellOptions({
+        async buildPageElement() {
+          _setRequestScopedCacheLife({ expire: 600 });
+          return React.createElement("main", null, "page");
+        },
+      });
+
+      await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options));
+      expect(isrSetFallbackShell.mock.calls[0]?.[2]?.cacheControl).toEqual({
+        revalidate: false,
+        expire: 600,
+      });
+    });
+
     it("leaves what follows io() a hole", async () => {
       const { options } = createStaticShellOptions({
         async buildPageElement() {
