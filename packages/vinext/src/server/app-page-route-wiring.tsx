@@ -798,7 +798,11 @@ function createAppPageParallelSlotEntries<
       ? resolveAppPageLayoutSegmentProviderSegments(routeSegments, 0, slotParams)
       : [];
     parallelSlots[slotName] = (
-      <LayoutSegmentProvider providerId={slotId} segmentMap={{ children: slotSegments }}>
+      <LayoutSegmentProvider
+        providerId={slotId}
+        segmentMap={{ children: slotSegments }}
+        slotIds={{ children: slotId }}
+      >
         <Slot id={slotId} />
       </LayoutSegmentProvider>
     );

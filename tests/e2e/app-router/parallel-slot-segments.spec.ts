@@ -125,6 +125,26 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
     });
   });
 
+  test("a retained named slot's own layout after a revisit by link", async ({ page }) => {
+    // Next.js 16.4.6 (webpack and Turbopack) keeps /grp's side page on the
+    // link back to /childonly, and the side layout keeps its segments.
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await page.click("#to-childonly");
+    await expect(page).toHaveURL(/\/childonly$/);
+    await page.click("#to-grp");
+    await expect(page).toHaveURL(/\/grp$/);
+    await expectSegments(page, { "side-layout-children": '["(g)","grp"] "(g)"' });
+    await page.click("#to-childonly");
+    await expect(page).toHaveURL(/\/childonly$/);
+    await expect(page.locator("p", { hasText: "side-grp" })).toBeVisible();
+    await expectSegments(page, {
+      "layout-children": '["childonly"] "childonly"',
+      "layout-side": '["(__SLOT__)","(g)","grp"] "grp"',
+      "side-layout-children": '["(g)","grp"] "(g)"',
+    });
+  });
+
   test("a hard load of a URL a slot only intercepts", async ({ page }) => {
     await page.goto(`${BASE}/foo/1`);
     await expectSegments(page, {
