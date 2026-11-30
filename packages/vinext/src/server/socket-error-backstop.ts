@@ -46,11 +46,12 @@
  *         rendering) is control flow, not a failure, so it's ignored. An
  *         uncaught one fails the build with Next.js's message and
  *         {@link FATAL_UNHANDLED_NEXT_API_EXIT_CODE}.
- *       - A rejection from a too-dynamic `import()` that
+ *       - A rejection from a too-dynamic `import()` or `require()` that
  *         `vinext:ignore-dynamic-requests` compiled away is logged and the
- *         render continues. Next.js builds the same floating `"URL
- *         dependency"` import (test/e2e/react-version), and no render
- *         awaited it.
+ *         render continues. It's left floating, so no render awaited it,
+ *         and Next.js builds the same floating `"URL dependency"` import
+ *         (test/e2e/react-version). Turbopack throws the same error for
+ *         both, so they aren't told apart.
  *     Anything else exits with code 1 after logging the error.
  *   - **Build**, including the build process during prerender:
  *     synchronously re-thrown, preserving Node's default crash semantics,
@@ -336,12 +337,9 @@ export function installSocketErrorBackstop(
 
   process.on("uncaughtException", (err: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
     // With --unhandled-rejections=strict Node raises an unhandled rejection
-    // here instead of emitting unhandledRejection; classify it as the
-    // rejection it is.
-    if (origin === "unhandledRejection") {
-      onUnhandledRejection(err);
-      return;
-    }
+    // here first and, once it's handled, emits unhandledRejection for it;
+    // that listener classifies it as the rejection it is.
+    if (origin === "unhandledRejection") return;
     if (absorbBenignAssetImport(err, "uncaughtException")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw err;

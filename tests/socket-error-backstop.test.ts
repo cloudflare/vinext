@@ -304,8 +304,9 @@ describe("installSocketErrorBackstop listeners", () => {
     expect(result.stderr).toContain(`[vinext] unhandledRejection: Error: ${DYNAMIC_REQUEST_ERROR}`);
   });
 
-  // Node raises an unhandled rejection as an uncaught exception first in
-  // strict mode; it's still classified as a rejection.
+  // In strict mode Node raises an unhandled rejection as an uncaught
+  // exception first, then emits unhandledRejection once that's handled; it's
+  // classified once, as a rejection.
   it("classifies rejections the same with --unhandled-rejections=strict", () => {
     const compiled = spawnWithBackstop(
       `
@@ -322,6 +323,8 @@ describe("installSocketErrorBackstop listeners", () => {
     );
     expect(compiled.status).toBe(0);
     expect(compiled.stdout).toContain("still running");
+    // Logged once, though Node reports it as both events in strict mode.
+    expect(compiled.stderr.split("[vinext] unhandledRejection:").length - 1).toBe(1);
     expect(compiled.stderr).toContain(
       `[vinext] unhandledRejection: Error: ${DYNAMIC_REQUEST_ERROR}`,
     );
