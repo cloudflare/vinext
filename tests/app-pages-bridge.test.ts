@@ -1050,7 +1050,11 @@ describe("renderPagesFallback", () => {
       );
 
       await expect(response?.text()).resolves.toBe("rest: payload");
-      expect(postRequest.bodyUsed).toBe(false);
+      // The answering page read its copy, so the original body is released.
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual({
+        done: true,
+        value: undefined,
+      });
     });
 
     // The Pages request pipeline drops the same marker from staged headers.

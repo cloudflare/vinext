@@ -345,9 +345,8 @@ export async function renderPagesFallback(
     const reportsNoFallback = noFallbackRoutes !== undefined && pageMatch !== null;
     // A page that may reject the path renders on a copy, so the route that
     // answers once routing resumes still receives the request body.
-    const pagesRequest = claimPagesRequest(
-      reportsNoFallback && request.body !== null && !request.bodyUsed ? request.clone() : request,
-    );
+    const rendersOnCopy = reportsNoFallback && request.body !== null && !request.bodyUsed;
+    const pagesRequest = claimPagesRequest(rendersOnCopy ? request.clone() : request);
     const renderRequestUrl = new URL(pagesDataRequest?.url ?? pagesRequest.url);
     if (!pagesDataRequest) {
       renderRequestUrl.pathname = stripBasePath(renderRequestUrl.pathname, requestBasePath);
@@ -399,6 +398,8 @@ export async function renderPagesFallback(
       resetFrameworkRequestRoute();
       continue;
     }
+    // The page answered on a copy, so nothing reads the original body.
+    if (rendersOnCopy) void request.body?.cancel().catch(() => {});
     const response = applyDraftModeCookie(
       applyPagesMiddlewareContext(pagesRes, middlewareContext),
       getDraftModeCookieHeader(),
