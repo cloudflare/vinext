@@ -15,6 +15,9 @@ export default function Layout({
       <Link href="/parallel-slot-segments/foo/1" id="to-intercepted">
         Intercepted
       </Link>
+      <Link href="/parallel-slot-segments/onlyside" id="to-onlyside">
+        Only side
+      </Link>
       <Segments name="layout" parallelRouteKey="children" />
       <Segments name="layout" parallelRouteKey="modal" />
       <Segments name="layout" parallelRouteKey="side" />

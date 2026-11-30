@@ -2603,6 +2603,9 @@ export function buildAppPageElements<
       continue;
     }
     const layoutIndex = layoutIndicesByTreePosition.get(treePosition) ?? -1;
+    // A soft navigation can keep the children's previous page in place of
+    // their default, and the layouts above it keep that page's segments.
+    const childrenSlotIds = options.route.childrenSlot ? { children: pageElementId } : undefined;
     const segmentMap: { children: string[] } & Record<string, string[]> = {
       children: resolveAppPageLayoutSegmentProviderSegments(
         options.route.childrenRouteSegments ?? routeSegments,
@@ -2642,7 +2645,11 @@ export function buildAppPageElements<
     }
 
     routeChildren = (
-      <LayoutSegmentProvider providerId={layoutEntry.id} segmentMap={segmentMap}>
+      <LayoutSegmentProvider
+        providerId={layoutEntry.id}
+        segmentMap={segmentMap}
+        slotIds={childrenSlotIds}
+      >
         {layoutHasElement ? (
           <Slot
             id={layoutEntry.id}

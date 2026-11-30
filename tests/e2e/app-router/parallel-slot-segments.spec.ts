@@ -55,6 +55,19 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
     });
   });
 
+  test("retained children after a soft navigation to a slot-only URL", async ({ page }) => {
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await page.click("#to-onlyside");
+    await expect(page).toHaveURL(/\/onlyside$/);
+    // The children page stays mounted, so its segments stay too.
+    await expect(page.locator("p", { hasText: "children-page" })).toBeVisible();
+    await expectSegments(page, {
+      "layout-children": "[] null",
+      "layout-side": '["(__SLOT__)","onlyside"] "onlyside"',
+    });
+  });
+
   test("a hard load of a URL a slot only intercepts", async ({ page }) => {
     await page.goto(`${BASE}/foo/1`);
     await expectSegments(page, {
