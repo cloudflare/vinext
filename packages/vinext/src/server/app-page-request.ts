@@ -660,6 +660,13 @@ function rewritesParentParams(
   );
 }
 
+/**
+ * The results each generator returns, by the generator and the parent row it
+ * ran for. Sharing one across a request's lookups, which may run at once,
+ * calls each generator once per parent.
+ */
+export type GeneratedStaticParamsMemo = Map<unknown, Map<string, Promise<unknown>>>;
+
 type GeneratedStaticParamsRow = {
   params: Record<string, unknown>;
   // Identifies the row by its position in the generation tree, so a rerun
@@ -681,8 +688,9 @@ async function generateChainedStaticParams(
   // The mode each pass starts from, when the caller sets one.
   initialFetchCache: FetchCacheMode | null | undefined,
   // A rerun over every combination reuses the results each generator already
-  // returned, so it calls generators only for the parents it skipped.
-  results = new Map<GenerateStaticParamsSource, Map<string, unknown>>(),
+  // returned, so it calls generators only for the parents it skipped. Keyed by
+  // the generator, as each lookup normalizes the route's sources afresh.
+  results: GeneratedStaticParamsMemo = new Map(),
   // Where no parent agrees with the request, run every parent instead of one,
   // for a caller that reads whether the rows have every param.
   everyUnmatchedParent = false,
@@ -694,10 +702,10 @@ async function generateChainedStaticParams(
 
   for (const source of sources) {
     applySourceFetchCache(source);
-    let sourceResults = results.get(source);
+    let sourceResults = results.get(source.generateStaticParams);
     if (!sourceResults) {
       sourceResults = new Map();
-      results.set(source, sourceResults);
+      results.set(source.generateStaticParams, sourceResults);
     }
     const hasParentParams = generatedRows.length > 0;
     let parents = hasParentParams ? generatedRows : [{ params: {}, lineage: "" }];
@@ -718,16 +726,23 @@ async function generateChainedStaticParams(
     if (hasParentParams && parents.length < generatedRows.length) skippedParents = true;
 
     for (const parent of parents) {
-      let result = sourceResults.get(parent.lineage);
-      if (!sourceResults.has(parent.lineage)) {
-        result = await callGenerateStaticParams(
-          source,
-          parent.params as AppPageParams,
-          parent.params,
-          rootParamNames,
+      let pendingResult = sourceResults.get(parent.lineage);
+      if (!pendingResult) {
+        // A generator that throws synchronously still settles the shared
+        // promise, so concurrent lookups don't call it again.
+        pendingResult = new Promise((resolve) =>
+          resolve(
+            callGenerateStaticParams(
+              source,
+              parent.params as AppPageParams,
+              parent.params,
+              rootParamNames,
+            ),
+          ),
         );
-        sourceResults.set(parent.lineage, result);
+        sourceResults.set(parent.lineage, pendingResult);
       }
+      const result = await pendingResult;
       if (Array.isArray(result) && result.length > 0) {
         result.forEach((item, index) => {
           if (item === null || typeof item !== "object" || Array.isArray(item)) return;
@@ -834,6 +849,7 @@ export async function resolveAppPageGeneratedStaticParams(
     ValidateAppPageDynamicParamsOptions,
     "generateStaticParams" | "initialFetchCache" | "params" | "rootParamNames"
   > & {
+    memo?: GeneratedStaticParamsMemo;
     routeParamNames?: AppPageRouteParamNames;
   },
 ): Promise<{
@@ -848,6 +864,7 @@ export async function resolveAppPageGeneratedStaticParams(
     generateStaticParamsSources,
     options,
     staticParamSets,
+    options.memo,
   );
   // A param missing from the generated rows is a fallback param in Next.js, so
   // the request is generated only when its params, an omitted optional
@@ -866,6 +883,63 @@ export async function resolveAppPageGeneratedStaticParams(
       ),
     staticParamSets,
   };
+}
+
+/**
+ * The params generateStaticParams produces that agree with `params` on
+ * `paramNames`, as a fallback shell keeping those params records them. Null
+ * when the route's generators aren't one top-down chain, as a parallel
+ * route's are, so its requests ask generateStaticParams themselves.
+ */
+export async function resolveAppPageGeneratedStaticParamsFor(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "initialFetchCache" | "params" | "rootParamNames"
+  > & {
+    paramNames: readonly string[];
+    memo?: GeneratedStaticParamsMemo;
+  },
+): Promise<Record<string, unknown>[] | null> {
+  const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
+  if (generateStaticParamsSources.length === 0) return [];
+  if (generateStaticParamsSources.some((source) => !source.chained)) return null;
+  const staticParams = await generateChainedStaticParams(
+    generateStaticParamsSources,
+    options.params,
+    options.rootParamNames,
+    options.initialFetchCache,
+    options.memo,
+  );
+  return staticParams.filter((staticParamSet) =>
+    areStaticParamsAllowed(options.params, [staticParamSet], false, options.paramNames),
+  );
+}
+
+/**
+ * Whether the request's params are among those generateStaticParams produced,
+ * with the rules `resolveAppPageGeneratedStaticParams` applies to a chain.
+ */
+export function isAppPageParamsGenerated(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  routeParamNames: AppPageRouteParamNames,
+): boolean {
+  return areStaticParamsAllowed(
+    params,
+    staticParams,
+    false,
+    routeParamNames.paramNames,
+    routeParamNames.optionalCatchAllParamNames,
+  );
+}
+
+/** Whether a generated params set agrees with the request on `paramNames`. */
+export function hasGeneratedStaticParamsFor(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  paramNames: readonly string[],
+): boolean {
+  return areStaticParamsAllowed(params, staticParams, false, paramNames);
 }
 
 /**
@@ -925,8 +999,9 @@ async function matchGeneratedStaticParams(
     | "params"
     | "requiredParamNames"
     | "rootParamNames"
-  >,
+  > & { routeParamNames?: AppPageRouteParamNames },
   collectedStaticParamSets?: Record<string, unknown>[][],
+  memo?: GeneratedStaticParamsMemo,
 ): Promise<AppPageDynamicParamsCheck> {
   const everyParamNames = options.enforceWhenEveryParamGenerated;
   const rowsHaveEveryParam = (rows: readonly Record<string, unknown>[]) =>
@@ -937,8 +1012,9 @@ async function matchGeneratedStaticParams(
   const hasIndependentSources = generateStaticParamsSources.some((source) => !source.chained);
   let chainedStaticParams: Record<string, unknown>[] | null = null;
   // Shared by a confirming pass over every parent, so it calls generators only
-  // for the parents the request's pass skipped.
-  const chainedResults = new Map<GenerateStaticParamsSource, Map<string, unknown>>();
+  // for the parents the request's pass skipped, and by the request's other
+  // lookups through `memo`.
+  const chainedResults: GeneratedStaticParamsMemo = memo ?? new Map();
   if (chainedSources.length > 0) {
     // Next walks the loader-tree segments top-down. Route groups are real
     // loader-tree segments even though they do not appear in the URL, so a
@@ -1002,8 +1078,8 @@ async function matchGeneratedStaticParams(
       options.params,
       rows,
       options.requiredParamNames === undefined,
-      options.requiredParamNames,
-      options.optionalCatchAllParamNames,
+      options.routeParamNames?.paramNames ?? options.requiredParamNames,
+      options.routeParamNames?.optionalCatchAllParamNames ?? options.optionalCatchAllParamNames,
     );
   const independentRowSets: Record<string, unknown>[][] = [];
   let isGenerated = true;
@@ -1052,7 +1128,15 @@ async function matchGeneratedStaticParams(
     // results are validated against those combinations above; without a
     // parallel result, the primary chain itself must match exactly.
     // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
-    if (!areStaticParamsAllowed(options.params, chainedStaticParams)) {
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        chainedStaticParams,
+        false,
+        options.routeParamNames?.paramNames,
+        options.routeParamNames?.optionalCatchAllParamNames,
+      )
+    ) {
       return notFoundCheck();
     }
   }
