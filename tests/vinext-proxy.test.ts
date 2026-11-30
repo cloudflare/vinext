@@ -6,6 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
+import { sendSignal, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const VINEXT_ENTRY_URL = pathToFileURL(
@@ -638,10 +639,7 @@ export default { plugins: [vinext()] };
   it("serves configured projects and forwards termination to Vite", async () => {
     const root = createRoot();
     writeProject(root);
-    child = spawn(process.execPath, [CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], {
-      cwd: root,
-      stdio: "pipe",
-    });
+    child = spawnNode([CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], { cwd: root });
 
     const info = await waitFor(() => {
       const current = readLockfile(getLockfilePath(root));
@@ -656,7 +654,7 @@ export default { plugins: [vinext()] };
         child!.once("exit", (code, signal) => resolve({ code, signal }));
       },
     );
-    child.kill("SIGTERM");
+    sendSignal(child, "SIGTERM");
     const result = await exited;
     child = undefined;
 

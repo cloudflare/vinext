@@ -48,7 +48,7 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import { createValidFileMatcher, findFileWithExtensions } from "../routing/file-matcher.js";
+import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
 import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
@@ -1418,8 +1418,8 @@ export async function prerenderPages({
     assertRenderServersHealthy();
 
     // ── Render 404 page ───────────────────────────────────────────────────
-    const hasCustom404 = findFileWithExtensions(path.join(pagesDir, "404"), fileMatcher);
-    const hasErrorPage = findFileWithExtensions(path.join(pagesDir, "_error"), fileMatcher);
+    const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
+    const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
       try {
@@ -1468,6 +1468,11 @@ export async function prerenderPages({
         recordRenderError(e);
       }
     }
+    // Close the workers before the final check, so one that exited on its own
+    // after the last response, before its exit was observed, still fails the
+    // build. A shared server is checked after close by its owner.
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
@@ -2606,6 +2611,9 @@ export async function prerenderApp({
       // Pages Router 404 path).
       recordRenderError(e);
     }
+    // Close the workers before the final check (see the Pages Router path).
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────

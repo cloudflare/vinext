@@ -40,6 +40,10 @@ const APP_LAYOUT_ERROR_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/app-layout-error",
 );
+const APP_PUBLIC_BASEPATH_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-public-basepath",
+);
 
 function getStylesheetHrefs(html: string): string[] {
   const hrefs: string[] = [];
@@ -2927,8 +2931,10 @@ describe("App Router Production server (startProdServer)", () => {
   it("serves public files under basePath, 404s without it, and gates its image endpoint", async () => {
     // Ported from Next.js: test/e2e/basepath/basepath.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/basepath.test.ts
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-public-basepath-"));
-    const fixtureRoot = path.join(tmpDir, "fixture");
+    const fixtureRoot = await createIsolatedFixture(
+      APP_PUBLIC_BASEPATH_FIXTURE_DIR,
+      "vinext-app-public-basepath-",
+    );
     let basePathServer: import("node:http").Server | undefined;
     const previousPagesClientAssets = getPagesClientAssets();
     const prodGlobalKeys = [
@@ -2950,26 +2956,6 @@ describe("App Router Production server (startProdServer)", () => {
     );
 
     try {
-      fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, { recursive: true });
-      const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-      if (!fs.existsSync(fixtureNodeModules)) {
-        fs.symlinkSync(
-          path.resolve(__dirname, "..", "node_modules"),
-          fixtureNodeModules,
-          "junction",
-        );
-      }
-
-      const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-      const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-      fs.writeFileSync(
-        nextConfigPath,
-        nextConfig.replace(
-          "const nextConfig: NextConfig = {",
-          'const nextConfig: NextConfig = {\n  basePath: "/app",',
-        ),
-      );
-
       const builder = await createBuilder({
         root: fixtureRoot,
         configFile: false,
@@ -3030,7 +3016,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
     }
   });
 

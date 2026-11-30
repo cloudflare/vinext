@@ -36,6 +36,7 @@ import {
   resolveAppPageRscResponseStatus,
   type AppPageRscRenderStatus,
 } from "./app-page-rsc-render-status.js";
+import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
 type AppPageRscCacheKeyBuilder = (
@@ -55,12 +56,6 @@ type BuildAppPageCacheRenderObservation = (input: {
   state: AppPageRenderObservationState;
 }) => RenderObservation;
 
-/**
- * A notFound(), forbidden(), unauthorized() or redirect() a Suspense boundary
- * caught while the document streamed, known once the render finishes.
- */
-export type AppPageCaughtHttpError = { status: number; headers?: Record<string, string> };
-
 type FinalizeAppPageCacheabilityEvaluationOptions = {
   capturedDynamicUsageBeforeContextCleanup?: () => boolean;
   consumeDynamicUsage: () => boolean;
@@ -73,13 +68,13 @@ type FinalizeAppPageCacheabilityEvaluationOptions = {
    * cacheable even when a cacheLife resolves during the render.
    */
   isStaticEligible: boolean;
-  /**
-   * The HTTP error a Suspense boundary caught in an HTML render, read once the
-   * document finished, as Next.js stores its status beside the document.
-   */
-  getCaughtHttpError?: () => AppPageCaughtHttpError | undefined;
   /** An RSC render's status, from its document's shell. */
   resolveRscRenderStatus?: () => Promise<AppPageRscRenderStatus>;
+  /**
+   * A document render's stored status, once its body is complete: that of the
+   * HTTP errors its Suspense boundaries caught, which a static render takes.
+   */
+  resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
   revalidateSeconds: number | null;
   /** Hands the CDN adapter the page's document to store beside the response. */
   captureAdmittedDocument?: (document: CdnAppPageDocument | null) => void;
@@ -116,12 +111,8 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
    */
   status?: number;
   headers?: Record<string, string>;
-  /**
-   * The HTTP error a Suspense boundary caught, once the streamed document is
-   * read. Its status and headers are stored in place of the 200 the client was
-   * already sent, as Next.js's ISR entry stores them.
-   */
-  getCaughtHttpError?: () => AppPageCaughtHttpError | undefined;
+  /** See FinalizeAppPageCacheabilityEvaluationOptions. Wins over `status`. */
+  resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
   /** Called when the render turns out dynamic, so its document isn't stored. */
   onDynamicRender?: () => void;
   waitUntil?: (promise: Promise<void>) => void;
@@ -305,14 +296,14 @@ function finalizeEvaluatedAppPageResponse(
           tags: options.getPageTags(),
         }
       : { cacheable: false, reason: "render did not produce a cache policy" };
-    const caughtHttpError = renderStatus ? undefined : options.getCaughtHttpError?.();
+    const storedStatus = renderStatus ? null : (options.resolveStoredStatus?.() ?? null);
     const admitted = renderStatus
       ? applyRscRenderStatus(outcome, renderStatus)
-      : caughtHttpError && outcome.cacheable
+      : storedStatus && outcome.cacheable
         ? {
             ...outcome,
-            status: caughtHttpError.status,
-            ...(caughtHttpError.headers ? { headers: caughtHttpError.headers } : {}),
+            status: storedStatus.status,
+            ...(storedStatus.headers ? { headers: storedStatus.headers } : {}),
           }
         : outcome;
     // Every query shares the document's entry too.
@@ -482,10 +473,12 @@ export function finalizeAppPageHtmlCacheResponse(
         state: observationState,
       });
       const linkHeader = options.linkHeader;
-      const caughtHttpError =
-        options.status === undefined ? options.getCaughtHttpError?.() : undefined;
-      const status = options.status ?? caughtHttpError?.status ?? 200;
-      const storedHeaders = options.headers ?? caughtHttpError?.headers;
+      // The body is complete, so the render has reported every error.
+      const storedStatus = options.resolveStoredStatus?.() ?? null;
+      const status = storedStatus?.status ?? options.status ?? 200;
+      const storedHeaders = storedStatus?.headers
+        ? { ...options.headers, ...storedStatus.headers }
+        : options.headers;
       // Every query shares these entries, so a render not proven to leave the
       // query unread is never stored.
       if (
@@ -659,7 +652,7 @@ export function scheduleAppPageRscCacheWrite(
       // Next.js keeps a page's document and RSC payload in one entry, so an
       // RSC miss stores the document as well.
       // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
-      const document = renderStatus.document;
+      const document = renderStatus.kind === "page" ? renderStatus.document : undefined;
       if (!document || !options.isrHtmlKey || !options.createHtmlRenderObservation) return;
       const htmlKey = options.isrHtmlKey(options.cleanPathname);
       const htmlRenderObservation = options.createHtmlRenderObservation({
@@ -675,16 +668,9 @@ export function scheduleAppPageRscCacheWrite(
         buildAppPageCacheValue(
           document.html,
           undefined,
-          renderStatus.kind === "special-error" ? renderStatus.status : 200,
+          200,
           htmlRenderObservation,
-          document.linkHeader
-            ? {
-                ...(renderStatus.kind === "special-error" ? renderStatus.headers : {}),
-                link: document.linkHeader,
-              }
-            : renderStatus.kind === "special-error"
-              ? renderStatus.headers
-              : undefined,
+          document.linkHeader ? { link: document.linkHeader } : undefined,
         ),
         { cacheControl, tags: pageTags },
       );

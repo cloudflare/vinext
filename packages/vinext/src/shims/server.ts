@@ -19,6 +19,7 @@ import { headersProxyTarget } from "./internal/headers-proxy-target.js";
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
   getRequestContext,
@@ -1527,3 +1528,16 @@ class MissingURLPattern {
 
 export const URLPattern: typeof globalThis.URLPattern =
   globalThis.URLPattern ?? (MissingURLPattern as unknown as typeof globalThis.URLPattern);
+
+// `next/server` is CommonJS in Next.js, so a default import receives its
+// `module.exports`: the entry's public API (packages/next/server.js).
+export default {
+  NextRequest,
+  NextResponse,
+  ImageResponse,
+  userAgentFromString,
+  userAgent,
+  URLPattern,
+  after,
+  connection,
+};

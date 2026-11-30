@@ -4,6 +4,7 @@
  * Used by hand-written example worker entries and by the generated Pages
  * Router worker entry through "vinext/server/worker-utils".
  */
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
@@ -119,11 +120,15 @@ export function mergeHeaders(
     merged.delete("content-length");
   }
 
-  return new Response(response.body, {
-    status,
-    statusText: status === response.status ? response.statusText : undefined,
-    headers: merged,
-  });
+  // The body is the same, so it keeps its fully buffered marker.
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      status,
+      statusText: status === response.status ? response.statusText : undefined,
+      headers: merged,
+    }),
+  );
 }
 
 /**

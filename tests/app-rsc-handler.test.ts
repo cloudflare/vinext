@@ -9,12 +9,31 @@ import {
   VINEXT_RSC_VARY_HEADER,
 } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import { createAppRscHandler } from "../packages/vinext/src/server/app-rsc-combined-handler.js";
+import {
+  renderPagesFallback as renderPagesBridge,
+  type PagesEntry,
+} from "../packages/vinext/src/server/app-pages-bridge.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+  RSC_HEADER,
+  VINEXT_CACHE_HEADER,
+  VINEXT_INTERCEPTION_ID_HEADER,
+  VINEXT_MW_CTX_HEADER,
+  VINEXT_PARAMS_HEADER,
+  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
+import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   type AppWorkerResponseStageProps,
@@ -26,17 +45,6 @@ import type { PagesRouteDataKind } from "../packages/vinext/src/server/pages-rou
 import type { NextRewrite } from "../packages/vinext/src/config/next-config.js";
 import { createAppRscRouteMatcher } from "../packages/vinext/src/server/app-rsc-route-matching.js";
 import type { AppRscHandlerRoute } from "../packages/vinext/src/server/app-rsc-handler.js";
-import {
-  NEXT_ROUTER_PREFETCH_HEADER,
-  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
-  RSC_HEADER,
-  VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MW_CTX_HEADER,
-  VINEXT_PARAMS_HEADER,
-  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
-  VINEXT_ROUTE_MISS_HEADER,
-  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
-} from "../packages/vinext/src/server/headers.js";
 import { applyAppMiddleware } from "../packages/vinext/src/server/app-middleware.js";
 import { markLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/middleware-response-headers.js";
@@ -3087,6 +3095,268 @@ describe("createAppRscHandler", () => {
     ]);
     expect(response.headers.get("Content-Length")).toBe("4");
     await expect(response.text()).resolves.toBe("page");
+  });
+
+  // A path a `fallback: false` page rejects goes on to the next matching
+  // route, as in Next.js (`NoFallbackError`). The response stage hands the
+  // rejection back, and the request stage dispatches the next route.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-server.ts
+  it.each(["single-stage", "response-stage"] as const)(
+    "routes a hybrid Pages fallback: false rejection on to the next Pages route (%s)",
+    async (mode) => {
+      const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+      const rest = { route: { isDynamic: true, pattern: "/closed/:rest+" } };
+      const renders: Array<readonly string[] | undefined> = [];
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: (_url, _request, excluded) =>
+          excluded?.has(closed.route.pattern) ? rest : closed,
+        renderPage(_request, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+          renders.push(renderOptions?.noFallbackRoutes);
+          if (!renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)) {
+            return new Response(null, {
+              status: 404,
+              headers: {
+                [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+              },
+            });
+          }
+          return new Response("pages closed rest");
+        },
+      };
+      const bridgeDeps = {
+        buildRequestHeaders: () => null,
+        applyRouteHandlerMiddlewareContext: (response: Response) => response,
+        getDraftModeCookieHeader: () => null,
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        configHeaders: [{ source: "/closed/:id", headers: [{ key: "x-config", value: "1" }] }],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            ...bridgeDeps,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              // The generated request-stage entry forwards the rejected pages.
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+                  return dispatch(
+                    stageRequest,
+                    "page",
+                    "static",
+                    false,
+                    false,
+                    renderOptions?.reportNoFallback
+                      ? { routes: renderOptions.noFallbackRoutes ?? [] }
+                      : undefined,
+                  );
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/closed/unlisted"),
+        null,
+        false,
+        mode === "response-stage" ? dispatchResponseStage : undefined,
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+      await expect(response.text()).resolves.toBe("pages closed rest");
+      expect(renders).toEqual([undefined, ["/closed/:id"]]);
+      if (mode === "response-stage") {
+        expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
+          { kind: "hybrid-pages", noFallbackRoutes: [] },
+          { kind: "hybrid-pages", noFallbackRoutes: ["/closed/:id"] },
+        ]);
+        // The rejection is internal transport: the config headers the answer
+        // gets are not applied to it.
+        expect(response.headers.get("x-config")).toBe("1");
+        const rejection = await dispatchResponseStage.mock.results[0]!.value;
+        expect(rejection.status).toBe(404);
+        expect(rejection.headers.get("x-config")).toBeNull();
+      }
+    },
+  );
+
+  // Past a rejecting page, a data request gets a data 404 so the Pages client
+  // hard-navigates. The request stage answers it, so deploy warming reports
+  // it as skipped by its BYPASS label.
+  it.each([
+    ["with middleware", true],
+    ["without middleware", false],
+  ] as const)(
+    "answers a staged hybrid Pages data request past a fallback: false rejection (%s)",
+    async (_name, withMiddleware) => {
+      const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: (_url, _request, excluded) =>
+          excluded?.has(closed.route.pattern) ? null : closed,
+        renderPage: () =>
+          new Response(null, {
+            status: 404,
+            headers: {
+              [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+            },
+          }),
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        configHeaders: [],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        ...(withMiddleware
+          ? {
+              middlewareModule: {
+                default: () =>
+                  new Response(null, { headers: { "x-middleware-next": "1", "x-mw": "1" } }),
+              },
+            }
+          : {}),
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              // The generated request-stage entry forwards the rejected pages.
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+                  return dispatch(
+                    stageRequest,
+                    "page",
+                    "static",
+                    false,
+                    false,
+                    renderOptions?.reportNoFallback
+                      ? { routes: renderOptions.noFallbackRoutes ?? [] }
+                      : undefined,
+                  );
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/_next/data/build-id/closed/unlisted.json"),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      // The response stage rendered the page and handed back its rejection.
+      expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
+        { kind: "hybrid-pages", isDataRequest: true, noFallbackRoutes: [] },
+      ]);
+      expect(response.status).toBe(404);
+      expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+      expect(response.headers.has("x-nextjs-matched-path")).toBe(false);
+      expect(response.headers.get("x-mw")).toBe(withMiddleware ? "1" : null);
+      expect(response.headers.get(VINEXT_CACHE_HEADER)).toBe("BYPASS");
+    },
+  );
+
+  // As in the single-stage bridge, the last rejecting page owns the App 404 a
+  // cacheability probe then classifies.
+  it("hands a staged App 404 past a fallback: false rejection to the rejecting page", async () => {
+    const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+    const pagesEntry: PagesEntry = {
+      matchPageRoute: (_url, _request, excluded) =>
+        excluded?.has(closed.route.pattern) ? null : closed,
+      renderPage: () =>
+        new Response(null, {
+          status: 404,
+          headers: {
+            [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+          },
+        }),
+    };
+    let responseStageHandler: ReturnType<typeof createHandler>;
+    const options = {
+      configHeaders: [],
+      matchRequestRoute: () => null,
+      matchRoute: () => null,
+      renderPagesFallback: (fallbackOptions) =>
+        renderPagesBridge(fallbackOptions, {
+          buildRequestHeaders: () => null,
+          applyRouteHandlerMiddlewareContext: (response: Response) => response,
+          getDraftModeCookieHeader: () => null,
+          loadPagesEntry: () => {
+            const dispatch = fallbackOptions.dispatchPagesResponseStage;
+            if (!dispatch) return pagesEntry;
+            return {
+              ...pagesEntry,
+              renderPage(stageRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) {
+                return dispatch(
+                  stageRequest,
+                  "page",
+                  "static",
+                  false,
+                  false,
+                  renderOptions?.reportNoFallback
+                    ? { routes: renderOptions.noFallbackRoutes ?? [] }
+                    : undefined,
+                );
+              },
+            };
+          },
+        }),
+    } satisfies Partial<TestHandlerOptions>;
+    responseStageHandler = createHandler(options);
+    const requestStageHandler = createHandler(options);
+    const notFoundOwners: unknown[] = [];
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      async (request, props, stageOptions) => {
+        if (props.kind !== "app-not-found") {
+          return responseStageHandler.handleResponseStage(request, null, props, stageOptions);
+        }
+        const state: RouteCacheabilityState = {
+          captureDeadlineAt: Date.now() + 1_000,
+          mode: "probe",
+        };
+        const response = await runWithExecutionContext(cacheabilityContext(state), () =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+        );
+        notFoundOwners.push(state.route);
+        return response;
+      },
+    );
+
+    const response = await requestStageHandler(
+      new Request("https://example.test/docs/closed/unlisted"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(response.status).toBe(404);
+    expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
+      { kind: "hybrid-pages", noFallbackRoutes: [] },
+      { kind: "app-not-found", noFallbackOwner: "/closed/:id" },
+    ]);
+    expect(notFoundOwners).toEqual([{ kind: "pages-page", pattern: "/closed/:id" }]);
   });
 
   // Next.js renders Pages Router routes without a work store, but runs
@@ -14666,6 +14936,46 @@ describe("createAppRscHandler", () => {
         pagesDataRequest: expect.any(Request),
       }),
     );
+  });
+
+  it("returns a cached hybrid Pages data response for a rewrite without reading it", async () => {
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"pageProps":{}}'));
+        controller.close();
+      },
+    });
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "content-type": "application/json" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      configRewrites: {
+        beforeFiles: [{ source: "/form-search", destination: "/rewritten-search" }],
+        afterFiles: [],
+        fallback: [],
+      },
+      matchRoute: () => null,
+      renderPagesFallback: async ({ dispatchPagesResponseStage, request }) =>
+        dispatchPagesResponseStage!(request, "page", "static"),
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/form-search.json"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(dispatchResponseStage).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-nextjs-rewrite")).toBe("/rewritten-search");
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe('{"pageProps":{}}');
   });
 
   it("exposes middleware rewrites from Pages data requests to App routes", async () => {

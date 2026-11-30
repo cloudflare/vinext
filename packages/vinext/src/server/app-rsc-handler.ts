@@ -53,6 +53,7 @@ import {
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -769,15 +770,23 @@ type RenderPagesFallbackOptions = {
     dataKind?: PagesRouteDataKind,
     hasRequestAwareDocument?: boolean,
     runsInitialProps?: boolean,
+    noFallback?: { routes: readonly string[] },
   ) => Promise<Response>;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
   matchKind?: "dynamic" | "static";
   middlewareContext: AppRscMiddlewareContext;
+  /**
+   * Patterns of `fallback: false` pages that rejected this path. Matching
+   * skips them, and a page that rejects the path joins them.
+   */
+  noFallbackRoutes?: Set<string>;
   pathname?: string;
   pagesDataRequest?: Request | null;
   request: Request;
+  /** Return a `fallback: false` rejection for the dispatching request stage. */
+  returnNoFallbackRejection?: boolean;
   /** The basePath `request.url` still carries, removed before the page renders. */
   requestBasePath?: string;
   /** The shared cache entry answers every host; a request-time render is not stored. */
@@ -2774,6 +2783,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   }
 
   let match = preActionMatch;
+  // `fallback: false` pages that rejected the path. Next.js skips a route it
+  // already invoked for the rest of the request, even after a rewrite.
+  const pagesNoFallbackRoutes = new Set<string>();
   const renderPagesForMatchKind = async (
     matchKind: "dynamic" | "static",
   ): Promise<Response | null> => {
@@ -2794,6 +2806,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           dataKind?: PagesRouteDataKind,
           hasRequestAwareDocument?: boolean,
           runsInitialProps?: boolean,
+          noFallback?: { routes: readonly string[] },
         ) => {
           const pagesOnDemandRevalidate =
             resourceKind === "page" &&
@@ -2839,6 +2852,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             isRscRequest,
             matchKind,
             middlewareCookieOverlay,
+            ...(noFallback ? { noFallbackRoutes: [...noFallback.routes] } : {}),
             preHandlerHeaders:
               cache === "shared" && resourceKind === "page" && dataKind === "static"
                 ? null
@@ -2865,6 +2879,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 }
               : { cache },
           );
+          // A `fallback: false` rejection goes back to the bridge, which
+          // routes on; the response that answers gets the policy and headers.
+          if (
+            noFallback &&
+            response.status === 404 &&
+            response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          ) {
+            return response;
+          }
           const policyOwner =
             resourceKind === "page"
               ? consumePagesResponseStagePolicyOwner(response)
@@ -2899,6 +2922,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               isRscRequest,
               matchKind,
               middlewareContext,
+              noFallbackRoutes: pagesNoFallbackRoutes,
               pathname: pagesRouteUrl,
               pagesDataRequest,
               request,
@@ -2935,14 +2959,25 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (isPrerender) {
       // Mirrors the Pages pipeline: a build request can satisfy a
       // request-conditional rewrite that real visitors may not, so only an
-      // unrewritten Pages render may become a snapshot.
-      headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, isRewritten ? "1" : "0");
+      // unrewritten Pages render may become a snapshot. A page reached past a
+      // `fallback: false` page that rejected the path is left to runtime like
+      // a rewrite, including its getStaticProps redirect or `notFound`.
+      const status = response.status;
+      const resumedResultForRuntime =
+        pagesNoFallbackRoutes.size > 0 && ((status >= 200 && status < 400) || status === 404);
+      headers.set(
+        VINEXT_PRERENDER_REWRITTEN_HEADER,
+        isRewritten || resumedResultForRuntime ? "1" : "0",
+      );
     }
-    const markedResponse = new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
+    const markedResponse = preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
     return markPagesResponse(markedResponse);
   };
   const staticPagesFallbackResponse = await renderPagesForMatchKind("static");
@@ -3209,6 +3244,21 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     if (pagesDataRequest) {
       options.clearRequestContext();
+      // Answered in the uncached request stage, as when every Pages route
+      // that matched rejected the path, so a staged response stage and its
+      // shared cache never see this request.
+      const labelRequestStageAnswer = (response: Response): Response =>
+        dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
+      // Past a `fallback: false` page that rejected the path, the Pages client
+      // still holds that page for it. A data 404 makes it hard-navigate, so
+      // the document request reaches the route that answers it.
+      if (pagesNoFallbackRoutes.size > 0) {
+        const response = buildNextDataNotFoundResponse();
+        if (runMiddleware) {
+          mergeMiddlewareResponseHeaders(response.headers, middlewareContext.headers);
+        }
+        return labelRequestStageAnswer(response);
+      }
       if (
         runMiddleware &&
         (middlewareContext.status === null ||
@@ -3222,9 +3272,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         if (resolvedUrl !== originalResolvedUrl) {
           headers.set("x-nextjs-rewrite", resolvedUrl);
         }
-        return new Response("{}", { status: 200, headers });
+        return labelRequestStageAnswer(new Response("{}", { status: 200, headers }));
       }
-      return buildNextDataNotFoundResponse();
+      return labelRequestStageAnswer(buildNextDataNotFoundResponse());
     }
 
     if (
@@ -3265,6 +3315,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           isRscRequest,
           middlewareCookieOverlay,
           mountedSlotsHeader,
+          // The response stage that renders this 404 hands it back to the last
+          // page that rejected the path, as the single-stage bridge does.
+          ...(pagesNoFallbackRoutes.size > 0
+            ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
+            : {}),
           protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
           requestOrigin: url.origin,
           renderMode,

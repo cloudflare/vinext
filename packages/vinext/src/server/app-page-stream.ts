@@ -361,8 +361,6 @@ type AppPageRscErrorTracker = {
    * loses server-side markers such as generateMetadata()'s.
    */
   getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
-  /** Every special error the RSC render threw, in the order it threw them. */
-  getAllCapturedSpecialErrors: () => readonly unknown[];
   /**
    * Every notFound(), forbidden() or unauthorized() the RSC render threw,
    * whatever its status, as the boundaries in a document can catch each.
@@ -614,9 +612,6 @@ export function createAppPageRscErrorTracker(
     getCapturedSpecialErrors(error) {
       const digest = getNextErrorDigest(error);
       return (digest !== null && specialErrorsByDigest.get(digest)) || [];
-    },
-    getAllCapturedSpecialErrors() {
-      return [...specialErrorsByDigest.values()].flat();
     },
     getCapturedAccessFallbackErrors() {
       return Array.from(specialErrorsByDigest).flatMap(([digest, errors]) =>

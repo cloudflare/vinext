@@ -11,6 +11,8 @@ import {
 } from "../packages/vinext/src/server/app-pages-bridge.js";
 import type { AppMiddlewareContext } from "../packages/vinext/src/server/app-middleware.js";
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
+import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import {
   runWithExecutionContext,
   type ExecutionContextLike,
@@ -905,6 +907,283 @@ describe("renderPagesFallback", () => {
         deps,
       ),
     ).not.toBeNull();
+  });
+
+  describe("fallback: false rejection", () => {
+    const closed = { route: { isDynamic: true, pattern: "/closed/:id" } };
+    const rest = { route: { isDynamic: true, pattern: "/closed/:rest+" } };
+    const rejection = () =>
+      new Response(null, {
+        status: 404,
+        headers: {
+          [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+        },
+      });
+    const entry = (renderPage: NonNullable<PagesEntry["renderPage"]>) => ({
+      ...defaultDeps,
+      loadPagesEntry: (): PagesEntry => ({
+        matchPageRoute: (_url, _request, excluded) =>
+          excluded?.has(closed.route.pattern) ? rest : closed,
+        renderPage,
+      }),
+    });
+    const request = new Request("http://localhost/closed/unlisted");
+    const baseOptions = {
+      isRscRequest: false,
+      matchKind: "dynamic" as const,
+      middlewareContext: { headers: null, requestHeaders: null, status: null },
+      request,
+      url: new URL(request.url),
+    };
+
+    // Next.js routes the request on to the next matching route of either
+    // router (router-server.ts, NoFallbackError).
+    it("renders the next matching Pages route", async () => {
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>(
+        (_request, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response("rest")
+            : rejection(),
+      );
+      const noFallbackRoutes = new Set<string>();
+
+      const response = await renderPagesFallback(
+        { ...baseOptions, noFallbackRoutes },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("rest");
+      expect(renderPage.mock.calls.map((call) => call[5])).toEqual([
+        { reportNoFallback: true },
+        { reportNoFallback: true, noFallbackRoutes: ["/closed/:id"] },
+      ]);
+      expect([...noFallbackRoutes]).toEqual(["/closed/:id"]);
+    });
+
+    it("classifies the host-shared render of the next matching Pages route", async () => {
+      const context = { waitUntil() {}, [CACHEABILITY_REQUEST_STATE]: { mode: "admit" as const } };
+      const getRuntimePageDataKind = vi.fn<NonNullable<PagesEntry["getRuntimePageDataKind"]>>(
+        (_url, _request, excluded) => (excluded?.has(closed.route.pattern) ? "initial" : "static"),
+      );
+      const { loadPagesEntry, ...deps } = entry(
+        (_request, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response("rest")
+            : rejection(),
+      );
+
+      await runWithExecutionContext(context, () =>
+        renderPagesFallback(
+          { ...baseOptions, noFallbackRoutes: new Set(), sharedAcrossHosts: true },
+          { ...deps, loadPagesEntry: () => ({ ...loadPagesEntry(), getRuntimePageDataKind }) },
+        ),
+      );
+
+      const state = context[CACHEABILITY_REQUEST_STATE] as { forcedDynamicReason?: string };
+      expect(state.forcedDynamicReason).toBe(
+        "getInitialProps render shares a cache entry across hosts",
+      );
+    });
+
+    it("leaves the path to an App route that ranks below the rejecting page", async () => {
+      const renderPage = vi.fn(rejection);
+      const noFallbackRoutes = new Set<string>();
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          // Ranks below `/closed/:id` and above `/closed/:rest+`.
+          appRouteMatch: { route: { isDynamic: true, pattern: "/closed/:a/:rest*" } },
+          noFallbackRoutes,
+        },
+        entry(renderPage),
+      );
+
+      expect(response).toBeNull();
+      expect(renderPage).toHaveBeenCalledOnce();
+      expect([...noFallbackRoutes]).toEqual(["/closed/:id"]);
+    });
+
+    it("returns the rejection to a request stage that routes on itself", async () => {
+      const renderPage = vi.fn(rejection);
+
+      const response = await renderPagesFallback(
+        { ...baseOptions, noFallbackRoutes: new Set(), returnNoFallbackRejection: true },
+        entry(renderPage),
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(
+        pagesNoFallbackHeaderValue(closed.route.pattern),
+      );
+      expect(renderPage).toHaveBeenCalledOnce();
+    });
+
+    it("leaves the request body to the route that answers past the rejection", async () => {
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>(
+        async (pagesRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) => {
+          // A remote transport reads the body while sending the render.
+          const body = await pagesRequest.text();
+          return renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response(`rest: ${body}`)
+            : rejection();
+        },
+      );
+      const postRequest = new Request("http://localhost/closed/unlisted", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          middlewareContext: {
+            headers: null,
+            requestHeaders: new Headers({ "x-mw-request": "1" }),
+            status: null,
+          },
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          url: new URL(postRequest.url),
+        },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("rest: payload");
+      // The answering page read its copy, so the original body is released.
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual({
+        done: true,
+        value: undefined,
+      });
+    });
+
+    it("routes on when the rejecting page leaves the request body unread", async () => {
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>(
+        async (pagesRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response(`rest: ${await pagesRequest.text()}`)
+            : rejection(),
+      );
+      const postRequest = new Request("http://localhost/closed/unlisted", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          url: new URL(postRequest.url),
+        },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("rest: payload");
+    });
+
+    it("releases both body branches when the answering page leaves its copy unread", async () => {
+      const seen: Request[] = [];
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>((pagesRequest) => {
+        seen.push(pagesRequest);
+        return new Response("closed");
+      });
+      const postRequest = new Request("http://localhost/closed/listed", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          url: new URL(postRequest.url),
+        },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("closed");
+      const done = { done: true, value: undefined };
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual(done);
+      await expect(seen[0]!.body?.getReader().read()).resolves.toEqual(done);
+    });
+
+    it("releases the request body when it returns the rejection to the request stage", async () => {
+      const postRequest = new Request("http://localhost/closed/unlisted", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          returnNoFallbackRejection: true,
+          url: new URL(postRequest.url),
+        },
+        entry(vi.fn(rejection)),
+      );
+
+      expect(response?.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(true);
+      // The request stage routes on with its own copy of the body.
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual({
+        done: true,
+        value: undefined,
+      });
+    });
+
+    // The Pages request pipeline drops the same marker from staged headers.
+    it("keeps a middleware-staged marker off an ordinary 404", async () => {
+      const renderPage = vi.fn(() => new Response("not found", { status: 404 }));
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          middlewareContext: {
+            headers: new Headers({
+              [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+              "x-mw": "1",
+            }),
+            requestHeaders: null,
+            status: null,
+          },
+          noFallbackRoutes: new Set(),
+          returnNoFallbackRejection: true,
+        },
+        entry(renderPage),
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("x-mw")).toBe("1");
+      expect(response?.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+    });
+
+    // A cacheability probe then classifies the last rejecting page, as it
+    // does the rejecting page's own 404 in a Pages app.
+    it("hands the request back to the last rejecting page when no Pages route is left", async () => {
+      const context = { waitUntil() {}, [CACHEABILITY_REQUEST_STATE]: { mode: "probe" as const } };
+      const renderPage = vi.fn(rejection);
+
+      const response = await runWithExecutionContext(context, async () => {
+        const result = await renderPagesFallback(
+          { ...baseOptions, noFallbackRoutes: new Set() },
+          {
+            ...defaultDeps,
+            loadPagesEntry: (): PagesEntry => ({
+              matchPageRoute: (_url, _request, excluded) =>
+                excluded?.has(closed.route.pattern) ? null : closed,
+              renderPage,
+            }),
+          },
+        );
+        return { result, route: readRouteCacheabilityState()?.route };
+      });
+
+      expect(response.result).toBeNull();
+      expect(response.route).toEqual({ kind: "pages-page", pattern: "/closed/:id" });
+    });
   });
 
   it("filters static and dynamic Pages API matches by ownership phase", async () => {

@@ -34,6 +34,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   RSC_HEADER,
@@ -198,8 +199,19 @@ async function handleRequest(
     props,
     options,
   ) => {
-    responseStageDispatched = true;
     const response = dispatchResponseStage(stageRequest, props, options);
+    // A Pages `fallback: false` rejection is internal transport: routing
+    // resumes and something else answers, which may never reach the response
+    // stage.
+    if (props.kind === "hybrid-pages" && props.noFallbackRoutes) {
+      return response.then((rendered) => {
+        if (!(rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER))) {
+          responseStageDispatched = true;
+        }
+        return rendered;
+      });
+    }
+    responseStageDispatched = true;
     return props.kind === "app-full-request"
       ? response.then(consumeFrameworkRequestRoute)
       : response;

@@ -4,11 +4,8 @@ import type { RootParams } from "vinext/shims/root-params";
 import { isRenderDynamicLatched } from "vinext/shims/headers";
 import {
   buildAppPageFontLinkHeader,
-  preferAppPageHttpError,
   resolveAppPageShellSpecialError,
-  resolveAppPageSpecialError,
   resolveAppPageSpecialErrorStoredHeaders,
-  type AppPageSpecialError,
 } from "./app-page-execution.js";
 import {
   buildAppPageLinkHeader,
@@ -17,13 +14,13 @@ import {
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
+import { createAppPageStaticGenerationStatusCapture } from "./app-page-static-generation-status.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 
 /**
  * The status of a finished RSC render, as Next.js's static generation decides
- * it. A special error that rejects the shell sets it, and so does one a
- * Suspense boundary caught, whose document keeps the page's layout and the
- * boundary's fallback.
+ * it from the document's render: a special error that rejects the shell, or
+ * one a Suspense boundary catches, sets it.
  */
 export type AppPageRscRenderStatus =
   | {
@@ -31,16 +28,7 @@ export type AppPageRscRenderStatus =
       /** The page's document, when the resolver rendered one to store. */
       document?: CdnAppPageDocument;
     }
-  | {
-      kind: "special-error";
-      status: number;
-      headers?: Record<string, string>;
-      /**
-       * The page's document, when a Suspense boundary caught the error and the
-       * resolver rendered one to store.
-       */
-      document?: CdnAppPageDocument;
-    }
+  | { kind: "special-error"; status: number; headers?: Record<string, string> }
   /**
    * A render not stored: another error rejected the shell, or
    * generateMetadata()'s special error, whose document an RSC miss can't write.
@@ -72,8 +60,6 @@ type CreateAppPageRscRenderStatusResolverOptions = {
   document?: AppPageRscRenderDocumentOptions;
   getCapturedSpecialError: () => unknown;
   getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
-  /** Every special error the RSC render threw, in the order it threw them. */
-  getAllCapturedSpecialErrors?: () => readonly unknown[];
   isForceStatic: boolean;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   navigationContext: NavigationContext | null;
@@ -85,10 +71,10 @@ const PAGE_STATUS: AppPageRscRenderStatus = { kind: "page" };
 
 /**
  * Resolve an RSC-only render's status once its Flight payload is complete.
- * Flight can't tell whether a special error sits inside a Suspense boundary, so
- * a render that threw one renders the document's shell from the same payload,
- * as Next.js's static generation renders HTML beside RSC. Its server
- * components don't run again. A render without a special error is a 200.
+ * Flight can't tell where a special error sits, so a render that threw one
+ * renders the document from the same payload, as Next.js's static generation
+ * renders HTML beside RSC. Its server components don't run again. A render
+ * without a special error is a 200.
  *
  * With `document`, every render renders its document from the payload, as
  * Next.js keeps a page's document and RSC payload in one entry.
@@ -199,15 +185,7 @@ async function renderAppPageRscRenderStatus(
     documentOptions?.clientTraceMetadata && documentOptions.clientTraceMetadata.length > 0
       ? crypto.randomUUID()
       : undefined;
-  // The document's own errors, which include a client component's that the
-  // Flight render never saw.
-  let documentHttpError: AppPageSpecialError | null = null;
-  const captureDocumentHttpError = (error: unknown): void => {
-    documentHttpError = preferAppPageHttpError(
-      documentHttpError,
-      resolveAppPageSpecialError(error),
-    );
-  };
+  const staticGenerationStatus = createAppPageStaticGenerationStatusCapture(options.basePath);
   let rendered: Awaited<ReturnType<AppPageSsrHandler["handleSsr"]>> | null;
   try {
     rendered = await unlessExpired(
@@ -224,8 +202,8 @@ async function renderAppPageRscRenderStatus(
               getInitialNavigationCacheMetadata: documentOptions.getInitialNavigationCacheMetadata,
               isCacheCandidate: true,
               mirrorNextFlight: documentOptions.mirrorNextFlight,
-              onSsrError: (error: unknown) => {
-                captureDocumentHttpError(error);
+              onSsrError(error) {
+                staticGenerationStatus.capture(error);
                 return documentOptions.onSsrError(error);
               },
               reactMaxHeadersLength: documentOptions.reactMaxHeadersLength,
@@ -235,8 +213,8 @@ async function renderAppPageRscRenderStatus(
               isStaticGeneration: true,
               // The RSC render already reported its errors, and this document
               // is discarded.
-              onSsrError: (error: unknown) => {
-                captureDocumentHttpError(error);
+              onSsrError(error) {
+                staticGenerationStatus.capture(error);
                 return undefined;
               },
             }),
@@ -257,42 +235,43 @@ async function renderAppPageRscRenderStatus(
     // document, and a document request that streams metadata would store a 200
     // beside it.
     if (!specialError || specialError.fromMetadata === true) return { kind: "unstorable" };
-    const headers = resolveAppPageSpecialErrorStoredHeaders(specialError, options.basePath);
+    // As in Next.js's static generation, an HTTP error the document reported
+    // before the shell's can set the status instead. A document that turned
+    // dynamic isn't a static render, so it keeps the shell error's own.
+    const statusError = isRenderDynamicLatched()
+      ? specialError
+      : staticGenerationStatus.resolveShellSpecialError(specialError);
+    const headers = resolveAppPageSpecialErrorStoredHeaders(statusError, options.basePath);
     // A special error's own document renders as the request does, so an RSC
     // miss stores its payload alone and leaves the document to an HTML request.
     return {
       kind: "special-error",
-      status: specialError.statusCode,
+      status: statusError.statusCode,
       ...(headers ? { headers } : {}),
     };
   }
   if (rendered === null) return expiredDocumentStatus(options);
   const htmlStream = isAppSsrRenderResult(rendered) ? rendered.htmlStream : rendered;
-  if (!documentOptions) {
-    void htmlStream.cancel().catch(() => {});
-    // The document stops at its shell, so the Flight render's errors stand in
-    // for the ones its boundaries would catch.
-    return (
-      resolveCaughtHttpErrorStatus(
-        options,
-        documentHttpError,
-        options.getAllCapturedSpecialErrors?.(),
-      ) ?? PAGE_STATUS
-    );
-  }
   let html: string | null;
-  const caughtStatus = () => resolveCaughtHttpErrorStatus(options, documentHttpError);
   try {
+    // Without a document to store, the document still renders whole, as the
+    // render threw a special error a Suspense boundary may have caught.
     html = await readDocumentHtml(htmlStream, signal);
   } catch {
     // A document that fails after its shell isn't stored, as an HTML
     // request's isn't.
-    return caughtStatus() ?? PAGE_STATUS;
+    return PAGE_STATUS;
   }
   if (html === null) return expiredDocumentStatus(options);
   // A client page that read its searchParams while the document rendered
   // makes the document dynamic, as it does an HTML request's.
-  if (isRenderDynamicLatched()) return caughtStatus() ?? PAGE_STATUS;
+  if (isRenderDynamicLatched()) return PAGE_STATUS;
+  // A special error a Suspense boundary caught sets the static render's
+  // status. As for one that rejects the shell, the RSC miss stores its payload
+  // alone and leaves the document to an HTML request.
+  const caughtStatus = staticGenerationStatus.get();
+  if (caughtStatus) return { kind: "special-error", ...caughtStatus };
+  if (!documentOptions) return PAGE_STATUS;
   const linkHeader = buildAppPageLinkHeader(
     isAppSsrRenderResult(rendered) ? rendered.linkHeader : undefined,
     buildAppPageFontLinkHeader(fontData.preloads),
@@ -302,31 +281,7 @@ async function renderAppPageRscRenderStatus(
     const { stripClientTraceMetadataBlock } = await import("./client-trace-metadata.js");
     html = stripClientTraceMetadataBlock(html, clientTraceMetadataMarker);
   }
-  const document = { html, ...(linkHeader ? { linkHeader } : {}) };
-  const caught = caughtStatus();
-  if (caught) return { ...caught, document };
-  return { kind: "page", document };
-}
-
-/**
- * A special error a Suspense boundary caught still sets the render's status,
- * and a redirect its `location`: a redirect wins over an access fallback, and
- * otherwise the first one thrown does.
- * Ported from Next.js: packages/next/src/server/app-render/app-render.tsx
- * (setHTTPAccessFallbackOrRedirectStatus)
- */
-function resolveCaughtHttpErrorStatus(
-  options: CreateAppPageRscRenderStatusResolverOptions,
-  documentHttpError: AppPageSpecialError | null,
-  flightErrors: readonly unknown[] = [],
-): Extract<AppPageRscRenderStatus, { kind: "special-error" }> | null {
-  let httpError = documentHttpError;
-  for (const error of flightErrors) {
-    httpError = preferAppPageHttpError(httpError, resolveAppPageSpecialError(error));
-  }
-  if (httpError === null) return null;
-  const headers = resolveAppPageSpecialErrorStoredHeaders(httpError, options.basePath);
-  return { kind: "special-error", status: httpError.statusCode, ...(headers ? { headers } : {}) };
+  return { kind: "page", document: { html, ...(linkHeader ? { linkHeader } : {}) } };
 }
 
 /**

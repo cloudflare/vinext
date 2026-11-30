@@ -488,6 +488,7 @@ function markSharedResponseStage(
   provenanceToken: string,
   responseStageProps: unknown,
   exposeEntrypointCacheStatus = false,
+  requestMethod?: string,
 ): Response {
   const headers = new Headers(response.headers);
   const cacheStatus = exposeEntrypointCacheStatus ? headers.get("CF-Cache-Status") : null;
@@ -503,6 +504,7 @@ function markSharedResponseStage(
     }),
     cacheStatus,
     responseStageProps,
+    requestMethod,
   );
 }
 
@@ -1000,7 +1002,13 @@ export default {
         const response = await fetchResponseStageEntrypoint(stageRequest, props, options);
         if (!usesSharedCache) return response;
         storeOtherPagePart(stageRequest, props, options, response.headers.get("CF-Cache-Status"));
-        const shared = markSharedResponseStage(response, crypto.randomUUID(), props, true);
+        const shared = markSharedResponseStage(
+          response,
+          crypto.randomUUID(),
+          props,
+          true,
+          request.method,
+        );
         sharedResponses.set(shared.headers.get(SHARED_RESPONSE_STAGE_HEADER)!, {
           headers: new Headers(shared.headers),
         });
