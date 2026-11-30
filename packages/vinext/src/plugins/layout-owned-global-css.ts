@@ -89,7 +89,13 @@ function extractModuleSources(
       node.type === "ExportNamedDeclaration" ||
       node.type === "ExportAllDeclaration"
     ) {
-      if (node.source && typeof node.source.value === "string") {
+      // `import type` and `export type` vanish at compile time: they load
+      // nothing (next/document's shim imports its types from @vinext/types
+      // paths no runtime condition exports).
+      const isTypeOnly =
+        ("importKind" in node && node.importKind === "type") ||
+        ("exportKind" in node && node.exportKind === "type");
+      if (!isTypeOnly && node.source && typeof node.source.value === "string") {
         sources.set(node.source.value, false);
       }
     } else if (

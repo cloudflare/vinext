@@ -200,6 +200,31 @@ describe("layout-owned global CSS production builds", () => {
     await expect(buildPagesFixture(projectDir, "ssr")).resolves.toBeUndefined();
   });
 
+  // `import type` loads nothing, and a type path may resolve under no runtime
+  // condition: next/document's shim imports its types from such @vinext/types
+  // paths, and scanning them failed the app-basic fixture's build.
+  it("doesn't resolve a Pages module's type-only imports", async () => {
+    const projectDir = await createPagesFixture();
+    await writeFile(path.join(projectDir, "pages", "index.js"), `import "../src/shared.js";\n`);
+    // A package whose exports map leaves the type paths out, so resolving one
+    // throws rather than missing.
+    await writeFile(
+      path.join(projectDir, "node_modules", "missing-types-only", "package.json"),
+      JSON.stringify({ name: "missing-types-only", exports: { ".": "./index.js" } }),
+    );
+    await writeFile(
+      path.join(projectDir, "node_modules", "missing-types-only", "index.js"),
+      "export {};\n",
+    );
+    await writeFile(
+      path.join(projectDir, "pages", "typed.ts"),
+      `import type { Missing } from "missing-types-only/dist/utils";\n` +
+        `export type { Other } from "missing-types-only/dist/other";\n` +
+        `export default function Typed(): Missing | null { return null; }\n`,
+    );
+    await expect(buildPagesFixture(projectDir, "ssr")).resolves.toBeUndefined();
+  });
+
   it("resolves Pages imports through a Cloudflare-style named server environment", async () => {
     const projectDir = await createPagesFixture();
 
