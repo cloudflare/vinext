@@ -9,6 +9,7 @@ import {
   resolveAppPageIntercept,
   resolveAppPageInterceptionRerenderTarget,
   resolveAppPageGenerateStaticParamsSources,
+  resolveAppPageGeneratedStaticParams,
   validateAppPageDynamicParams,
   checkAppPageRouteDynamicParams,
   validateAppPageRouteDynamicParams,
@@ -365,6 +366,64 @@ describe("app page request helpers", () => {
     expect(await check({ a: "x", b: "1" })).toBeNull();
     expect((await check({ a: "x", b: "2" }))?.status).toBe(404);
     expect((await check({ a: "y", b: "1" }))?.status).toBe(404);
+  });
+
+  // Next.js treats a param missing from the generated rows as a fallback param,
+  // and runs every slot's generators in one chain.
+  it("generates a request only when rows that agree with it give every param", async () => {
+    const isGenerated = async (
+      generateStaticParams: Parameters<
+        typeof resolveAppPageGeneratedStaticParams
+      >[0]["generateStaticParams"],
+    ) =>
+      (
+        await runWithRequestContext(createRequestContext(), () =>
+          runStaticParamsCheckDetached(() =>
+            resolveAppPageGeneratedStaticParams({
+              generateStaticParams,
+              initialFetchCache: null,
+              params: { a: "x", b: "1" },
+              rootParamNames: [],
+            }),
+          ),
+        )
+      )?.isGenerated;
+
+    // Two slots give the params together.
+    expect(
+      await isGenerated([
+        {
+          generateStaticParams: async () => [{ a: "x" }],
+          independentChain: 0,
+          parentParamNames: [],
+        },
+        {
+          generateStaticParams: async () => [{ b: "1" }],
+          independentChain: 1,
+          parentParamNames: [],
+        },
+      ]),
+    ).toBe(true);
+    // A slot's row without `b` leaves it a fallback param.
+    expect(
+      await isGenerated([
+        {
+          generateStaticParams: async () => [{ a: "x" }],
+          independentChain: 0,
+          parentParamNames: [],
+        },
+      ]),
+    ).toBe(false);
+    // `b` only comes from a row for another `a`.
+    expect(
+      await isGenerated([
+        {
+          generateStaticParams: async () => [{ a: "x" }, { a: "y", b: "1" }],
+          independentChain: 0,
+          parentParamNames: [],
+        },
+      ]),
+    ).toBe(false);
   });
 
   it("matches a slot's generated path beside a slot that generates none", async () => {
