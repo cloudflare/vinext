@@ -1464,10 +1464,14 @@ function discoverSlotSubRoutes(
       // get null pagePath (rendering falls back to defaultPath).
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
         const exactPage = slotPages.get(slot.key);
-        const mirror =
-          exactPage || path.dirname(slot.ownerDir) !== parentPageDir
-            ? null
-            : findSlotCatchAllPage(slot.ownerDir, urlParts, matcher);
+        // Next.js gives every slot's catch-all to the URLs it covers, whichever
+        // layout owns the slot, so a slot inherited from an ancestor layout is
+        // matched against the URL below that layout.
+        const ownerUrl = exactPage ? null : resolveSlotOwnerUrl(slot, parentRoute, parentPageDir);
+        const found = ownerUrl
+          ? findSlotCatchAllPage(slot.ownerDir, [...ownerUrl.urlBelow, ...urlParts], matcher)
+          : null;
+        const mirror = found && ownerUrl ? { ...found, ownerUrl } : null;
         const slotPage =
           exactPage ??
           (mirror ? { pagePath: mirror.pagePath, rawSegments: mirror.segments } : null);
@@ -1489,8 +1493,8 @@ function discoverSlotSubRoutes(
             routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
             ...(mirror
               ? {
-                  slotPatternParts: [...parentRoute.patternParts, ...mirror.slotUrlSegments],
-                  slotParamNames: [...parentRoute.params, ...mirror.slotParamNames],
+                  slotPatternParts: [...mirror.ownerUrl.patternParts, ...mirror.slotUrlSegments],
+                  slotParamNames: [...mirror.ownerUrl.params, ...mirror.slotParamNames],
                 }
               : {}),
           },
@@ -2502,6 +2506,32 @@ function discoverInheritedParallelSlots(
  * static one, and optional catch-alls aren't considered. The catch-all with the
  * most segments wins.
  */
+/**
+ * The URL of a slot's owner layout as a prefix of `route`'s, and the rest of
+ * the route's URL below it. Null when the owner isn't `pageDir` or above it.
+ */
+function resolveSlotOwnerUrl(
+  slot: AppRouteGraphParallelSlot,
+  route: AppRouteGraphRoute,
+  pageDir: string,
+): { patternParts: string[]; params: string[]; urlBelow: string[] } | null {
+  const between = path.relative(path.dirname(slot.ownerDir), pageDir);
+  if (between === ".." || between.startsWith(`..${path.sep}`) || path.isAbsolute(between)) {
+    return null;
+  }
+  const betweenUrl = between ? convertSegmentsToRouteParts(between.split(path.sep)) : null;
+  if (between && !betweenUrl) return null;
+  const belowCount = betweenUrl?.urlSegments.length ?? 0;
+  const ownerCount = route.patternParts.length - belowCount;
+  if (ownerCount < 0) return null;
+  const belowParams = new Set(betweenUrl?.params ?? []);
+  return {
+    patternParts: route.patternParts.slice(0, ownerCount),
+    params: route.params.filter((param) => !belowParams.has(param)),
+    urlBelow: route.patternParts.slice(ownerCount),
+  };
+}
+
 function findSlotCatchAllPage(
   slotDir: string,
   urlSegments: readonly string[],
