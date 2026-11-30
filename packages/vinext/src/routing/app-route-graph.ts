@@ -1695,6 +1695,14 @@ function findSlotSubPages(slotDir: string, matcher: ValidFileMatcher): SlotSubPa
       if (matchInterceptConvention(entry.name)) continue;
       // Skip private folders (prefixed with _)
       if (entry.name.startsWith("_")) continue;
+      // A `@slot` folder below the slot belongs to a layout inside it, as one
+      // of that layout's own slots, not a sub-route of this slot: its page
+      // renders at the URL of the folder holding it. Counting it as one made
+      // `@foo/nested/@a/page.js` a second `/nested` beside
+      // `@foo/nested/page.js` (Next.js's parallel-routes-and-interception
+      // fixture failed the build with "two routes that resolve to the same
+      // path").
+      if (entry.name.startsWith("@")) continue;
 
       const subDir = path.join(dir, entry.name);
       const page = findFile(subDir, "page", matcher);

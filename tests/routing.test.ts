@@ -1009,6 +1009,35 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // A `@slot` folder inside a slot belongs to the layout that holds it, not to
+  // the slot's sub-routes. Next.js's parallel-routes-and-interception fixture
+  // has @foo/nested/page.js beside @foo/nested/@a/page.js, which vinext read
+  // as two `/parallel/nested` routes and failed the build on.
+  it("doesn't count a nested slot's page as a sub-route of the slot around it", async () => {
+    await withTempDir("vinext-app-nested-slot-in-slot-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const nested = path.join(appDir, "parallel", "@foo", "nested");
+      for (const dir of [path.join(nested, "@a"), path.join(appDir, "parallel", "nested")]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      expect(routes.map((route) => route.pattern)).toContain("/parallel/nested");
+    });
+  });
+
   // Next.js renders an intercepting route's layout with all of its slots: its
   // page in its own slot, every other slot's page at the same path or else its
   // default, and `children` only when the folder declares it
