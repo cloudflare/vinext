@@ -13,10 +13,12 @@ change.
 Takes a fix's draft pull request, such as one **Fix triaged issues** opened,
 to the point where a maintainer only has to review it. Every review or comment
 on it, and its checks finishing, is a round in the sandbox that wrote the fix.
-The issue keeps its **fix: in progress** label while rounds go on, until the
-fix is ready, when **fix: ready** takes its place, or stalls. A fix that goes
-back in review, such as a ready fix a review has findings on, is **fix: in
-progress** again. The labels and the comment go
+The issue keeps its **fix: in review** label, which Fix triaged issues gives
+it once the pull request is open, while rounds go on, until the fix is ready,
+when **fix: ready** takes its place, or stalls. A fix that goes back in
+review, such as a ready fix a review has findings on, is **fix: in review**
+again. The steps also take off **fix: in progress**, which earlier versions
+kept on through the review. The labels and the comment go
 wherever the issue is kept: on GitHub, or in Alcora. On a confidential issue
 the comment says a fix is ready without linking its pull request.
 
@@ -37,16 +39,19 @@ checks fail is fixed first (below), and BigBonk is asked about the push.
 Clanky isn't asked here: it reviews a push by itself, or says it waits to be
 asked, and is asked then (below).
 
-## An assigned issue
+## An assigned fix
 
-Assigning the issue hands the fix to a person. Each of the three triggers
-lets a round through only while the issue has no assignee, as it is when the
-round starts: **Nobody assigned?** after a review or comment, and the same
-condition in **On the head, nobody assigned?** after checks and **Still in
-review, nobody assigned?** after BigBonk says nothing. A round on an assigned
-issue does nothing, and BigBonk is neither asked nor asked again. Unassigning
-the issue lets the next round go on. It needs an Alcora that gives
-`trigger.issue.assignees`.
+Assigning the issue or its pull request hands the fix to a person. Each of
+the three triggers lets a round through only while neither the issue nor any
+open pull request of its stack has an assignee, as they are when the round
+starts: **Nobody assigned?** after a review or comment, and the same
+conditions in **On the head, nobody assigned?** after checks and **Still in
+review, nobody assigned?** after BigBonk says nothing. The rounds of a stack
+push to every branch of it, so assigning any one of its pull requests takes
+over the whole stack. A round on an assigned fix does nothing, and BigBonk is
+neither asked nor asked again. Unassigning them lets the next round go on. It
+needs an Alcora that gives `trigger.issue.assignees` and
+`trigger.pull_request.stack_assignees`.
 
 ## When BigBonk says nothing
 
@@ -88,8 +93,8 @@ the pull request, and every step of it is in the graph:
    saying a fix is ready, and **Label it ready** labels it **fix: ready**.
    Until then, **Awaiting approval** notes who is missing.
 4. **Findings.** **Was it ready?** A fix that was **Fix ready** is no longer:
-   **Fixing again** puts it back in review, and **Back in progress** labels the
-   issue **fix: in progress** in place of **fix: ready**, before any work
+   **Fixing again** puts it back in review, and **Label it in review** labels
+   the issue **fix: in review** in place of **fix: ready**, before any work
    starts. **Address it** continues the sandbox and agent that wrote the
    fix. The review may be of an earlier commit than the head (rounds queue),
    so the agent is told both, and answers what still applies. Its answers go
@@ -150,7 +155,7 @@ stack. A fix of one pull request is a stack of one.
 ## Checks
 
 Checks finishing on the head start a round too. When they failed, a fix
-that was ready goes back in progress first, as after a review's findings
+that was ready goes back in review first, as after a review's findings
 (**Was it ready?**), and **Address it** works on them as on a review, and BigBonk is asked to review what it
 pushed. When the agent finds every failure was a flake or the
 infrastructure's, it pushes nothing, and **Re-run them** re-runs the failed
