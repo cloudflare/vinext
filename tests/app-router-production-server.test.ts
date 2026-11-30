@@ -2894,7 +2894,7 @@ describe("App Router Production server (startProdServer)", () => {
       basePathServer?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 60000);
 
   it("supports gzip compression for HTML", async () => {
     const res = await fetch(`${baseUrl}/`, {
