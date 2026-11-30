@@ -10900,6 +10900,51 @@ describe("app page dispatch", () => {
     expect(isrSetFallbackShell.mock.calls[0]![2]?.cacheControl).toMatchObject({ expire: 600 });
   });
 
+  // Ported from build/prerender.ts, which writes a fallback shell's own special
+  // error with its status, as Next.js's build does.
+  it("stores a fallback shell that calls notFound() with its status", async () => {
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
+      async () => {},
+    );
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: vi.fn(async () => {
+        throw Object.assign(new Error(digest), { digest });
+      }),
+      isrGet: vi.fn(async () => null),
+      loadSsrHandler: createFreshBodySsrHandler("not found"),
+    });
+
+    await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({ ...options, isrSetFallbackShell }),
+    );
+
+    expect(isrSetFallbackShell).toHaveBeenCalledTimes(1);
+    const [key, value] = isrSetFallbackShell.mock.calls[0]!;
+    expect(key).toBe("shell:/en/blog/[slug]");
+    expect(value).toMatchObject({ kind: "APP_PAGE", status: 404 });
+  });
+
+  // A slot's generator row without the slug leaves /en/blog/[slug] a fallback
+  // shell, as Next.js treats a missing param as a fallback param.
+  it("serves the fallback shell when a parallel generator's row lacks the request's param", async () => {
+    const buildPageElement = createParamTextPageElement();
+    const isrGet = createPprBlogFallbackShellGetter(false);
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement,
+      generateStaticParams: [
+        { generateStaticParams: async () => [{ locale: "en" }], parentParamNames: [] },
+      ],
+      isrGet,
+    });
+
+    const response = await dispatchAppPage(options);
+
+    expect(response.headers.get("x-vinext-cache")).toBe("HIT");
+    await expect(response.text()).resolves.toContain("Locale: en");
+    expect(buildPageElement).not.toHaveBeenCalled();
+  });
+
   it("renders normally when generateStaticParams throws while choosing a fallback shell", async () => {
     const isrGetFallbackShell = vi.fn(async (_key: string) => null);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
