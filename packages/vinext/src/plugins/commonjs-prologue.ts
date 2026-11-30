@@ -15,12 +15,13 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
 const SKIP = String.raw`(?:\s|\/\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]|\/\*(?:[^*]|\*(?!\/))*\*\/)*`;
 
 // A possible "use client", "use server" or "use cache" directive, after any
-// "use strict" ones. Only those three change what the module is; the
-// converted module is ESM, so it is strict without its "use strict". Most
-// compiled CommonJS starts with "use strict", and parsing every such module
-// again would cost as much as the conversion itself.
+// other directives ("use strict", "use no memo", …). Only those three change
+// what the module is; the converted module is ESM, so it is strict without
+// its "use strict". Most compiled CommonJS starts with a lone "use strict",
+// and parsing every such module again would cost as much as the conversion
+// itself.
 const DIRECTIVE_CANDIDATE_RE = new RegExp(
-  String.raw`^${SKIP}(?:(["'])use strict\1${SKIP}(?:;${SKIP})?)*["']use (?:client|server|cache)`,
+  String.raw`^${SKIP}(?:(["'])(?:(?!\1)[^\\\n\r]|\\[\s\S])*\1${SKIP}(?:;${SKIP})?)*["']use (?:client|server|cache)`,
 );
 
 /**
