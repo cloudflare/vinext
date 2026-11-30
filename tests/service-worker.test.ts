@@ -336,6 +336,20 @@ describe("service worker dev server", () => {
       // No dep discovery: a run it starts can still be writing to the deps
       // directory when the server closes, which rejects unhandled.
       optimizeDeps: { noDiscovery: true },
+      // The legacy array form of the app's worker plugins, which Vite still
+      // accepts for web workers.
+      worker: {
+        plugins: [
+          {
+            name: "test:worker-marker",
+            transform: {
+              filter: { id: /sw-message\.ts$/ },
+              handler: (code: string) =>
+                code.replace("intercepted-by-vinext-sw", "$&:worker-plugin"),
+            },
+          },
+        ] as never,
+      },
     });
     await server.listen();
     baseUrl = server.resolvedUrls!.local[0]!.replace(/\/$/, "");
@@ -355,7 +369,7 @@ describe("service worker dev server", () => {
     expect(response.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
     expect(response.headers.get("service-worker-allowed")).toBe("/");
     const body = await response.text();
-    expect(body).toContain("intercepted-by-vinext-sw");
+    expect(body).toContain("intercepted-by-vinext-sw:worker-plugin");
     expect(body).not.toMatch(/^\s*(?:import|export)\b/m);
 
     const conditional = await fetch(`${baseUrl}/_next/static/service-worker/sw.js`, {

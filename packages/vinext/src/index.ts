@@ -3322,8 +3322,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       >),
 
       async config(config, env) {
-        const workerPlugins = config.worker?.plugins;
-        appWorkerPlugins = typeof workerPlugins === "function" ? workerPlugins : undefined;
+        // Vite still accepts the legacy array form and wraps it the same way.
+        const workerPlugins: unknown = config.worker?.plugins;
+        appWorkerPlugins =
+          typeof workerPlugins === "function"
+            ? (workerPlugins as () => PluginOption[])
+            : Array.isArray(workerPlugins)
+              ? () => workerPlugins as PluginOption[]
+              : undefined;
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
         buildEmptyOutDir =
