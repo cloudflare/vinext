@@ -39,8 +39,12 @@ function readSlotElements(
   return slotElements;
 }
 
-/** Keeps a key's previous segments while its slot element is the one they describe. */
-function keepRetainedSlotSegments(
+/**
+ * Keeps a key's previous segments while its slot element is the one they
+ * describe. A missing or null element cannot show that, since every slot that
+ * renders nothing has the same one.
+ */
+export function keepRetainedSlotSegments(
   segmentMap: SegmentMap,
   slotElements: SlotElements,
   previousSegmentMap: SegmentMap | null,
@@ -50,7 +54,7 @@ function keepRetainedSlotSegments(
   let kept = segmentMap;
   for (const [key, element] of Object.entries(slotElements)) {
     if (
-      element !== undefined &&
+      element != null &&
       previousSlotElements[key] === element &&
       Object.hasOwn(previousSegmentMap, key)
     ) {
