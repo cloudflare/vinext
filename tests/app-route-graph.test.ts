@@ -784,6 +784,36 @@ describe("App Router route graph builder", () => {
       );
     });
 
+    it("keeps a replaced folder's own deeper slot pages", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders ..dots/@inner/deep/page
+      // for /..dots/deep, though (new)/@baz/..dots/page takes /..dots.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const deep = findRoute(graph.routes, "/group-slot-order/..dots/deep");
+      expect(deep.layouts).toContain(canonical(appDir, "group-slot-order/..dots/layout.tsx"));
+      expect(deep.parallelSlots.find((slot) => slot.name === "inner")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/..dots/@inner/deep/page.tsx"),
+      );
+    });
+
+    it("compares route groups nested inside a route group", async () => {
+      // Next.js 16.4.6 Turbopack renders (p)/(q)/@n/nest/page for /nest, since
+      // (q) sorts before (r), and (p)/(r)/nest2/page for /nest2, since (r)
+      // sorts before (w). webpack keeps (p)/(r)/nest/page for /nest.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const nest = graph.routes.filter((route) => route.pattern === "/group-slot-order/nest");
+      expect(nest).toHaveLength(1);
+      expect(nest[0].pagePath).toBeNull();
+      expect(nest[0].parallelSlots.find((slot) => slot.name === "n")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(p)/(q)/@n/nest/page.tsx"),
+      );
+
+      const nest2 = graph.routes.filter((route) => route.pattern === "/group-slot-order/nest2");
+      expect(nest2).toHaveLength(1);
+      expect(nest2[0].pagePath).toBe(canonical(appDir, "group-slot-order/(p)/(r)/nest2/page.tsx"));
+    });
+
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
       // The layout-only owner has no page, so the slot page comes from the
       // pattern-compatible mirror @team/[id]/@children/page.tsx.
