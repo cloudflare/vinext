@@ -16,8 +16,10 @@ import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 import {
   renderToReadableStream,
   renderToStaticMarkup,
+  resume,
   type RenderToReadableStreamOptions,
 } from "react-dom/server";
+import type { PostponedState } from "react-dom/static";
 import clientReferences, { routeClientReferences } from "virtual:vite-rsc/client-references";
 import type { NavigationContext } from "vinext/shims/navigation-server";
 import {
@@ -67,7 +69,7 @@ import {
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
-import type { AppSsrRenderResult } from "./app-page-stream.js";
+import type { AppPagePprShellResume, AppSsrRenderResult } from "./app-page-stream.js";
 import { trackQueuedFlightRuns } from "./queued-flight-runs.js";
 import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 import { createSsrErrorMetaRenderer } from "./app-ssr-error-meta.js";
@@ -171,6 +173,27 @@ function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
     start(controller) {
       controller.enqueue(encoder.encode(html));
       controller.close();
+    },
+  });
+}
+
+/** `stream`, after `html`. */
+function prependUtf8(html: string, stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  let sentHtml = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!sentHtml) {
+        sentHtml = true;
+        controller.enqueue(new TextEncoder().encode(html));
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
     },
   });
 }
@@ -413,6 +436,16 @@ export async function handleSsr(
     /** Out-parameter: filled with accumulated raw RSC bytes when sideStream is consumed. */
     capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
     pprFallbackShellSignal?: AbortSignal;
+    /**
+     * Whether the fallback shell's payload left holes, so that its document is
+     * a prelude even where React completed its HTML.
+     */
+    isPprFallbackShellPartial?: () => boolean;
+    /**
+     * A stored shell this render resumes: its prelude is sent first, then the
+     * HTML of its holes, the payload and the document's end.
+     */
+    pprShellResume?: AppPagePprShellResume;
     /** Aborts a streaming render whose document is given up. */
     signal?: AbortSignal;
     /**
@@ -538,21 +571,27 @@ export async function handleSsr(
     // A render waits for its route's client references, so a cold render
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
-    // shell aborts on the next tick, so it loads every reference first.
-    const resolvedReferences = options?.pprFallbackShellSignal
-      ? undefined
-      : resolveRouteClientReferences(routeClientReferences, options?.preloadRoutePattern);
-    const routeReferences =
-      resolvedReferences && options?.isBoundaryRender
-        ? { ...resolvedReferences, linked: [] }
-        : resolvedReferences;
+    // shell aborts on the next tick, so it loads every reference first and
+    // streams none. Its prelude still links the route's linked stylesheets in
+    // its head, as Next.js's prerendered shell does, since a request resuming
+    // it sends that head as stored, ahead of the holes that render them.
+    const isPprFallbackShell = options?.pprFallbackShellSignal !== undefined;
+    const resolvedReferences = resolveRouteClientReferences(
+      routeClientReferences,
+      options?.preloadRoutePattern,
+    );
+    const routeReferences = resolvedReferences && {
+      ...resolvedReferences,
+      streamed: isPprFallbackShell ? [] : resolvedReferences.streamed,
+      linked: options?.isBoundaryRender ? [] : resolvedReferences.linked,
+    };
     const streamedReferences = createStreamedClientReferences(
       routeReferences,
       options?.scriptNonce,
       assetCrossOrigin,
     );
     await clientReferencePreloader.preload(
-      routeReferences?.references,
+      isPprFallbackShell ? undefined : routeReferences?.references,
       streamedReferences?.streamed,
     );
 
@@ -799,33 +838,34 @@ export async function handleSsr(
             : undefined,
           maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
           signal: options?.signal,
-          onError(error: unknown) {
-            if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
-              return undefined;
-            }
-            if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
-              return undefined;
-            }
-
-            errorMetaRenderer.capture(error);
-
-            const instrumentationDigest = options?.onSsrError?.(error);
-            if (typeof instrumentationDigest === "string") {
-              return instrumentationDigest;
-            }
-
-            const existingDigest = getNextErrorDigest(error);
-            if (existingDigest !== null) return existingDigest;
-
-            if (process.env.NODE_ENV === "production" && error) {
-              const message = getErrorMessage(error);
-              const stack = error instanceof Error ? (error.stack ?? "") : "";
-              return ssrErrorDigest(message + stack);
-            }
-
-            return undefined;
-          },
+          onError: handleRenderError,
         };
+        function handleRenderError(error: unknown): string | undefined {
+          if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
+            return undefined;
+          }
+          if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
+            return undefined;
+          }
+
+          errorMetaRenderer.capture(error);
+
+          const instrumentationDigest = options?.onSsrError?.(error);
+          if (typeof instrumentationDigest === "string") {
+            return instrumentationDigest;
+          }
+
+          const existingDigest = getNextErrorDigest(error);
+          if (existingDigest !== null) return existingDigest;
+
+          if (process.env.NODE_ENV === "production" && error) {
+            const message = getErrorMessage(error);
+            const stack = error instanceof Error ? (error.stack ?? "") : "";
+            return ssrErrorDigest(message + stack);
+          }
+
+          return undefined;
+        }
 
         let htmlStream: ReadableStream<Uint8Array>;
         let renderComplete = Promise.resolve();
@@ -908,6 +948,9 @@ export async function handleSsr(
           caughtBoundaries = boundaries;
           return withCaughtNotFoundBoundaries(boundaries, ssrRoot);
         };
+        // React's postponed state for a fallback shell's prelude.
+        let pprPostponed: PostponedState | null = null;
+        const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
         // boundaries leaves the shell's own error to its fallback document,
@@ -981,7 +1024,9 @@ export async function handleSsr(
             // suspends to the nearest one; with no loading.js above it, the
             // shell is empty.
             setTimeout(() => htmlAbortController.abort(), 0);
-            return (await pendingHtml).prelude;
+            const result = await pendingHtml;
+            pprPostponed = result.postponed;
+            return result.prelude;
           };
           try {
             htmlStream = await prerenderFallbackShell(ssrRoot);
@@ -1002,6 +1047,29 @@ export async function handleSsr(
               }
               break;
             }
+          }
+        } else if (pprShellResume) {
+          // Like Next.js, only the shell's holes render: React replays the
+          // tree to them from the shell's postponed state. A shell whose
+          // holes are all in its payload has no HTML left to render.
+          if (pprShellResume.postponed === null) {
+            // Nothing reads the payload's SSR branch, which would otherwise
+            // queue the whole payload beside the one sent.
+            void ssrStream.cancel().catch(() => {});
+            htmlStream = createUtf8Stream("");
+          } else {
+            const resumedHtmlStream = await runWithStreamedClientReferences(
+              streamedReferences,
+              () =>
+                resume(ssrRoot, pprShellResume.postponed as PostponedState, {
+                  nonce: options?.scriptNonce,
+                  onError: handleRenderError,
+                  signal: options?.signal,
+                }),
+            );
+            renderComplete = resumedHtmlStream.allReady;
+            if (options?.waitForAllReady === true) await resumedHtmlStream.allReady;
+            htmlStream = resumedHtmlStream;
           }
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
@@ -1106,7 +1174,16 @@ export async function handleSsr(
           }
           return traceMetaHTML;
         };
-        let didInjectHeadHTML = false;
+        // A fallback shell whose payload or HTML left holes is a prelude. It
+        // keeps no payload and no end, which a request resuming it sends.
+        const isPprShellPrelude =
+          pprFallbackShellSignal !== undefined &&
+          (pprPostponed !== null || options?.isPprFallbackShellPartial?.() === true);
+        // A resumed shell's prelude already holds the head. It can't hold the
+        // request's trace metadata, so like Next.js's resume, that streams
+        // with the first inserted HTML instead.
+        let didInjectHeadHTML = pprShellResume !== undefined;
+        let didInjectResumeTraceMeta = pprShellResume === undefined;
         let headHidQuery = false;
         let didSendRenderedSearch = false;
         // A render that turns dynamic after the head hid its query won't be
@@ -1128,7 +1205,14 @@ export async function handleSsr(
             options?.initialDevServerError ?? ssrOnlyShellError,
             options?.scriptNonce,
           );
-          if (didInjectHeadHTML) return insertedHTML + errorMetaHTML + getRenderedSearchHTML();
+          if (didInjectHeadHTML) {
+            let resumeTraceMetaHTML = "";
+            if (!didInjectResumeTraceMeta) {
+              didInjectResumeTraceMeta = true;
+              resumeTraceMetaHTML = getTraceMetaHTML();
+            }
+            return insertedHTML + errorMetaHTML + resumeTraceMetaHTML + getRenderedSearchHTML();
+          }
 
           didInjectHeadHTML = true;
           // A stored document must not carry the request's query, so the
@@ -1183,25 +1267,35 @@ export async function handleSsr(
         // runs. Next.js renders a late Script's queue push in place, but its
         // bootstrap has usually drained the queue by then, so it doesn't run
         // there either; Next.js documents these scripts for the root layout.
+        // A resume, whose prelude already sent the head, calls this before
+        // each batch for the scripts its holes registered since.
         const getBeforeInteractiveHeadHTML = (): string =>
-          renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts);
+          renderBeforeInteractiveInlineScripts(
+            pprShellResume
+              ? beforeInteractiveInlineScripts.splice(0)
+              : beforeInteractiveInlineScripts,
+          );
 
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();
         }
 
-        const finalStream = deferUntilStreamConsumed(
-          htmlStream.pipeThrough(
-            createTickBufferedTransform(
-              rscEmbed,
-              getInsertedHTML,
-              getBeforeInteractiveHeadHTML,
-              inlineCssManifest,
-              inlineCssFontStyles,
-              inlineCssFontStyleFallbackHTML,
-              options?.scriptNonce,
-            ),
+        const transformedStream = htmlStream.pipeThrough(
+          createTickBufferedTransform(
+            rscEmbed,
+            getInsertedHTML,
+            getBeforeInteractiveHeadHTML,
+            inlineCssManifest,
+            inlineCssFontStyles,
+            inlineCssFontStyleFallbackHTML,
+            options?.scriptNonce,
+            isPprShellPrelude ? "prelude" : pprShellResume ? "resume" : "document",
           ),
+        );
+        const finalStream = deferUntilStreamConsumed(
+          pprShellResume
+            ? prependUtf8(pprShellResume.prelude, transformedStream)
+            : transformedStream,
           cleanup,
           undefined,
           htmlCancellation.record,
@@ -1222,6 +1316,7 @@ export async function handleSsr(
           capturedRscData: options?.capturedRscDataRef?.value ?? null,
           shellErrorRecovered,
           ...(caughtShellError === undefined ? {} : { caughtShellError }),
+          ...(isPprShellPrelude ? { pprShellPrelude: { postponed: pprPostponed } } : {}),
           linkHeader: reactLinkHeader,
         };
       } catch (error) {
