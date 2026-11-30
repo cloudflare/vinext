@@ -47,7 +47,6 @@ import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import { markAppPprDynamicFallbackShellHtml } from "../packages/vinext/src/server/app-ppr-fallback-shell.js";
 import { appPagePprRuntime } from "../packages/vinext/src/server/app-page-ppr-runtime.js";
 import {
-  _setRequestScopedCacheLife,
   _getResumeDataCacheCollector,
   _getResumeDataCacheSeed,
   _isOnDemandRevalidate,
@@ -1688,6 +1687,22 @@ describe("app page dispatch", () => {
       expect(
         JSON.parse(decodeURIComponent(response.headers.get("x-vinext-vary-params") ?? "")),
       ).toEqual(["カテゴリ"]);
+    });
+
+    // As a page's own entry keeps it (app-page-render.test.ts).
+    it("keeps a cacheLife expire on a shell with an indefinite lifetime", async () => {
+      const { options, isrSetFallbackShell } = createStaticShellOptions({
+        async buildPageElement() {
+          _setRequestScopedCacheLife({ expire: 600 });
+          return React.createElement("main", null, "page");
+        },
+      });
+
+      await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options));
+      expect(isrSetFallbackShell.mock.calls[0]?.[2]?.cacheControl).toEqual({
+        revalidate: false,
+        expire: 600,
+      });
     });
 
     it("leaves what follows io() a hole", async () => {
