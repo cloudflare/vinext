@@ -134,6 +134,7 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -1484,9 +1485,9 @@ export async function startProdServer(options: ProdServerOptions = {}) {
   // Symbol.for guard inside installSocketErrorBackstop, so index.ts may
   // already have installed it. A real production server opts into
   // Next.js's log-and-keep-serving handling of uncaught errors
-  // (router-server.ts); build-time prerender servers keep the re-throw
-  // semantics, and must not set the sticky flag when they run inside
-  // the build process.
+  // (router-server.ts). Build-time prerender servers get the prerender
+  // handling, which `VINEXT_PRERENDER` selects, and must not set the
+  // sticky flag when they run inside the build process.
   installSocketErrorBackstop({ runningServer: options.purpose !== "prerender" });
 
   // Like `vinext start` and `next start`, default to production so React and
@@ -2629,7 +2630,7 @@ async function createPagesRouterRequestHandler(
       try {
         const result = await fn({ locales, defaultLocale });
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
         res.writeHead(500);
         res.end((e as Error).message);
