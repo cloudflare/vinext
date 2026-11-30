@@ -90,6 +90,10 @@ test.each(["throw", 500, 503, 404] as const)(
   },
 );
 
+function fetchValue(body: string) {
+  return { kind: "FETCH", data: { body, headers: {}, url: "" }, revalidate: 1 } as never;
+}
+
 test("treats a failed cached body read as a miss", async () => {
   const store = new TestStore();
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -161,6 +165,16 @@ test("only attaches loopback regeneration to replayable requests", async () => {
   });
   expect(store.response?.headers.get("X-Vinext-Response-Store-Replayable")).toBe("1");
 
+  // Like Next.js and the other cache backends, a cached fetch or unstable_cache entry is
+  // refreshed by the call that reads it stale, not by replaying its page.
+  await runWithResponseStoreInvocation("safe-get", true, () =>
+    handler.set("fetch", fetchValue("fetch"), { cacheControl: { revalidate: 1, expire: 2 } }),
+  );
+  expect(store.options).toEqual({ coalesce: true, expiryBehavior: "miss", purgeExisting: true });
+  expect(store.response?.headers.get("X-Vinext-Response-Store-Replayable")).toBeNull();
+  store.response?.headers.set("X-Workers-Response-Store", "BLOB-STALE");
+  await expect(handler.get("fetch")).resolves.toMatchObject({ cacheState: "stale" });
+
   await runWithResponseStoreInvocation("unsafe-post", false, () =>
     handler.set("post", null, { cacheControl: { revalidate: 1, expire: 2 } }),
   );
@@ -226,19 +240,21 @@ test("captures a target that a delegating handler writes after the regeneration 
   expect(captured.headers.get("X-Vinext-Response-Store-Replayable")).toBe("1");
 });
 
-test("skips a regenerated entry the Store could not regenerate itself", async () => {
+test("stores a cached fetch a cache function's regeneration recomputes", async () => {
   const store = new TestStore();
   const handler = new WorkersResponseStoreCacheHandler(store);
   const put = vi.spyOn(store, "put");
   const cacheControl = { revalidate: 1, expire: 2 };
 
-  // A cache function call has no page invocation to fall back to.
+  // A cache function call has no page invocation; its cached fetch has no revalidator, as
+  // on the other cache backends, and is stored like every entry a revalidation recomputes.
   await captureResponseStoreDataRegeneration("target", async () => {
-    await handler.set("sibling", null, { cacheControl });
+    await handler.set("sibling", fetchValue("sibling"), { cacheControl });
     await handler.set("target", null, { cacheControl });
   });
 
-  expect(put).not.toHaveBeenCalled();
+  expect(put).toHaveBeenCalledOnce();
+  expect(store.options).not.toHaveProperty("revalidator");
 });
 
 test("prefers a cache function invocation over route replay", async () => {

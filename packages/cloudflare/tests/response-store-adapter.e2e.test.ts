@@ -1800,22 +1800,19 @@ describe("Cloudflare Workers Response Store adapter", () => {
     },
   );
 
-  // A replay carries no credentials, so it cannot reproduce a credentialed render.
-  test.each(["none", "authorization", "cookie", "proxy-authorization", "x-api-key"])(
-    "replays the page for its data entries only without credentials (%s)",
-    async (credential) => {
-      const response = await request(
-        "/unstable-cache-siblings",
-        credential === "none" ? undefined : { headers: { [credential]: "secret" } },
-      );
-      assert.equal(response.status, 200);
-      await response.text();
-      const entries = async () => (await metadataEntries()).flat() as StoredResponseEntry[];
-      await waitForStoredEntries(entries, 2);
-      const replayed = (await entries()).filter((entry) => entry.revalidator?.id === "vinext:data");
-      assert.equal(replayed.length, credential === "none" ? 2 : 0);
-    },
-  );
+  // Like Next.js and the other cache backends, the unstable_cache call that reads an
+  // entry stale refreshes it, so the Store never replays the page for it.
+  test("stores a page's unstable_cache entries without a page replay", async () => {
+    const response = await request("/unstable-cache-siblings");
+    assert.equal(response.status, 200);
+    await response.text();
+    const entries = async () => (await metadataEntries()).flat() as StoredResponseEntry[];
+    await waitForStoredEntries(entries, 2);
+    assert.deepEqual(
+      (await entries()).map((entry) => entry.revalidator),
+      [null, null],
+    );
+  });
 
   test("keeps concurrent cold renders successful", async () => {
     const responses = await Promise.all(
@@ -1912,8 +1909,6 @@ describe("Cloudflare Workers Response Store adapter", () => {
   test("serves stale unstable_cache siblings while it refreshes them", async () => {
     const pathname = "/unstable-cache-siblings";
     const read = async () => {
-      // A replay that regenerates one sibling must not regenerate the other in
-      // the foreground, or each replays the page for the other without end.
       const body = await Promise.race([
         cacheStatus(pathname).then((result) => result.body),
         new Promise<never>((_, reject) =>
@@ -1946,8 +1941,8 @@ describe("Cloudflare Workers Response Store adapter", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 1_100));
 
-    // The stale read schedules the Store's page replay, which fetches upstream once.
-    // The fetch shim must not refresh the same entry a second time.
+    // As in Next.js, the stale read serves the stale value and refreshes it in the
+    // background, which fetches upstream once.
     assert.equal(await read(), "upstream:1");
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await read(), "upstream:2");

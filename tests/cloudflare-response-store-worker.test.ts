@@ -794,7 +794,6 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
           document: pageKey,
           ownShell: true,
           rsc: stored.find(([url]) => url !== pageKey)![0],
-          shell: true,
         });
       }
 
@@ -912,7 +911,6 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
       const entry = entries.get(prefetchKey)!;
       expect(entry.headers.get("X-Vinext-Response-Store-Page-Shell")).toBe("1");
       expect(JSON.parse(String(entry.options?.revalidator?.args[1]))).toEqual({
-        shell: true,
         staticShell: prefetchKey,
       });
 
@@ -1324,137 +1322,53 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
       expect(entries.get(documentKey!)?.body).toContain("<!--second-->");
     });
 
-    it("reads a shell's parts as they are in a replay of another entry", async () => {
+    // Next.js refreshes a stale cached fetch or unstable_cache entry where it is read,
+    // as vinext does on its other cache backends, instead of re-rendering its page.
+    it("leaves a page's data entries to the calls that read them", async () => {
       dispatchWithIdentity();
       const { entries, store } = createMemoryStore();
       const handler = createVinextResponseStoreHandler(store);
       const dataCache = createResponseStoreDataCacheAdapter();
-      const documentStates: unknown[] = [];
+      let version = "first";
       stages.response.mockImplementation(async () => {
         const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
-        documentStates.push(read && (read.cacheState ?? "fresh"));
-        if (!read) {
+        if (!read || read.cacheState === "stale") {
           await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
           await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
         }
         await dataCache.set(
           "data:/page",
-          { kind: "FETCH", data: { body: "", headers: {}, url: "" }, revalidate: 60 } as never,
+          {
+            kind: "FETCH",
+            data: { body: version, headers: {}, url: "" },
+            revalidate: 60,
+          } as never,
           { revalidate: 60, tags: [] },
         );
         return dynamicResponse();
       });
       await fetchPage(handler);
-      const pageKey = store.fetch.mock.calls[0]![0].url;
-      const dataKey = [...entries.entries()].find(
+      const [dataKey, dataEntry] = [...entries.entries()].find(
         ([, entry]) => !entry.headers.has("X-Vinext-Response-Store-Page-Shell"),
-      )![0];
-      const fetches = store.fetch.mock.calls.length;
+      )!;
+      expect(dataEntry.options).not.toHaveProperty("revalidator");
+      expect(dataEntry.headers.has("X-Vinext-Response-Store-Replayable")).toBe(false);
+      const shellKey = [...entries.keys()].find((key) => key !== dataKey)!;
+      expect(entries.get(shellKey)?.options?.revalidator?.id).toBe("vinext:data");
 
+      // A data entry its page's regeneration recomputes is stored, as Next.js stores
+      // every entry a revalidation recomputes.
+      version = "second";
       await createVinextResponseStoreOptions().regenerate(
         {
-          args: entries.get(dataKey)!.options!.revalidator!.args as string[],
+          args: entries.get(shellKey)!.options!.revalidator!.args as string[],
           id: "vinext:data",
           reason: "stale",
-          request: new Request(dataKey),
+          request: new Request(shellKey),
         } as never,
         { ctx: context(), env: {} } as never,
       );
-
-      // The replay reads the shell under its page's key, still fresh.
-      expect(store.fetch.mock.calls[fetches]![0].url).toBe(pageKey);
-      expect(documentStates).toEqual([null, "fresh"]);
-    });
-
-    it("replays a data entry's render whole, and a shell's as a miss renders it", async () => {
-      dispatchWithIdentity();
-      const { entries, store } = createMemoryStore();
-      const handler = createVinextResponseStoreHandler(store);
-      const dataCache = createResponseStoreDataCacheAdapter();
-      stages.response.mockImplementation(async () => {
-        if (!(await dataCache.get("html:/[slug]"))) {
-          await dataCache.set("html:/[slug]", shell("<!--fallback-->"), {
-            revalidate: 60,
-            tags: [],
-          });
-        }
-        if (!(await dataCache.get("data:/page"))) {
-          await dataCache.set(
-            "data:/page",
-            { kind: "FETCH", data: { body: "", headers: {}, url: "" }, revalidate: 60 } as never,
-            { revalidate: 60, tags: [] },
-          );
-        }
-        return dynamicResponse();
-      });
-      await fetchPage(handler);
-      const regenerate = async (isShell: boolean) => {
-        const [url, entry] = [...entries.entries()].find(
-          ([, entry]) => (entry.body?.includes("APP_PAGE") ?? false) === isShell,
-        )!;
-        stages.response.mockClear();
-        await createVinextResponseStoreOptions().regenerate(
-          {
-            args: entry.options!.revalidator!.args as string[],
-            id: "vinext:data",
-            reason: "stale",
-            request: new Request(url),
-          } as never,
-          { ctx: context(), env: {} } as never,
-        );
-        return stages.response.mock.calls[0]![5];
-      };
-
-      // A cached fetch or function may be read in the part of the page a
-      // stored shell holds, which resuming the shell would skip.
-      expect(await regenerate(false)).toEqual({ cache: "bypass", regeneratesDataEntry: true });
-      expect(await regenerate(true)).toEqual({ cache: "bypass" });
-    });
-
-    it("recomputes a data entry once when its replay reads it in two scopes", async () => {
-      dispatchWithIdentity();
-      const { entries, store } = createMemoryStore();
-      const handler = createVinextResponseStoreHandler(store);
-      const dataCache = createResponseStoreDataCacheAdapter();
-      let computed = 0;
-      const reads: unknown[] = [];
-      stages.response.mockImplementation(async () => {
-        // As generateStaticParams and the page read one cached fetch.
-        for (let scope = 0; scope < 2; scope++) {
-          const read = await dataCache.get("data:/page");
-          reads.push(read?.value);
-          if (!read) {
-            computed++;
-            await dataCache.set(
-              "data:/page",
-              { kind: "FETCH", data: { body: String(computed), headers: {}, url: "" } } as never,
-              { revalidate: 60, tags: [] },
-            );
-          }
-        }
-        return dynamicResponse();
-      });
-      await fetchPage(handler);
-      const dataKey = [...entries.keys()][0]!;
-      computed = 0;
-      reads.length = 0;
-
-      const regenerated = await createVinextResponseStoreOptions().regenerate(
-        {
-          args: entries.get(dataKey)!.options!.revalidator!.args as string[],
-          id: "vinext:data",
-          reason: "stale",
-          request: new Request(dataKey),
-        } as never,
-        { ctx: context(), env: {} } as never,
-      );
-
-      expect(computed).toBe(1);
-      expect(reads).toEqual([
-        undefined,
-        expect.objectContaining({ data: expect.objectContaining({ body: "1" }) }),
-      ]);
-      expect(await regenerated.text()).toContain('"body":"1"');
+      expect(entries.get(dataKey)?.body).toContain("second");
     });
 
     it.each([

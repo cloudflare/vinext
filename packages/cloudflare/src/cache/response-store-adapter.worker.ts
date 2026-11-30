@@ -217,7 +217,7 @@ async function invokeResponseStage(
   ctx: WorkerExecutionContext,
   stageOptions: Pick<
     VinextResponseStageDispatchOptions,
-    "cache" | "regeneratesDataEntry" | "regeneratesStoredEntry" | "renderWholeDocument"
+    "cache" | "regeneratesStoredEntry" | "renderWholeDocument"
   >,
   capture?: ResponseStoreInvocationCapture,
   invocation?: SerializedInvocation,
@@ -349,10 +349,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
               invocation.props,
               env,
               ctx,
-              // A shell regenerates as a render that misses it stores it. Any
-              // other entry may be read in the part of the page a stored shell
-              // holds, which only a whole render runs.
-              replay?.shell ? { cache: "bypass" } : { cache: "bypass", regeneratesDataEntry: true },
+              { cache: "bypass" },
               pageParts ? { pageParts } : undefined,
             );
             await response.body?.pipeTo(new WritableStream());
@@ -397,20 +394,18 @@ function storeKeyRequest(url: string): Request {
 }
 
 /**
- * What a data revalidator replays beside the render: its page's keys, whether
- * its entry is a shell, and whether it is a part of a path's own shell.
+ * What a data revalidator replays beside the render: its page's keys, and
+ * whether its entry is a part of a path's own shell.
  */
 function parsePageReplay(value: unknown): {
   ownShell: boolean;
   pageParts: ResponseStoreInvocationCapture["pageParts"];
-  shell: boolean;
 } {
-  if (typeof value !== "string") return { ownShell: false, pageParts: undefined, shell: false };
+  if (typeof value !== "string") return { ownShell: false, pageParts: undefined };
   const replay = JSON.parse(value) as {
     document?: unknown;
     ownShell?: unknown;
     rsc?: unknown;
-    shell?: unknown;
     staticShell?: unknown;
   };
   const pageParts = {
@@ -423,7 +418,6 @@ function parsePageReplay(value: unknown): {
   return {
     ownShell: replay.ownShell === true,
     pageParts: Object.keys(pageParts).length ? pageParts : undefined,
-    shell: replay.shell === true,
   };
 }
 
