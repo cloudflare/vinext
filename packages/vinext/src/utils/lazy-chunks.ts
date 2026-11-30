@@ -1,8 +1,14 @@
+import { isPagesClientEntryChunk } from "./client-build-manifest.js";
+
 /**
  * Build-manifest chunk metadata used to compute lazy chunks.
  */
 export type BuildManifestChunk = {
   file: string;
+  /** Source module id (or virtual id) of an entry chunk. */
+  src?: string;
+  /** Rolldown chunk name, independent of the configured output file name. */
+  name?: string;
   isEntry?: boolean;
   isDynamicEntry?: boolean;
   imports?: string[];
@@ -21,6 +27,11 @@ export type BuildManifestChunk = {
  * Algorithm: Starting from all entry chunks in the build manifest, walk the
  * static `imports` tree (breadth-first). Any chunk file NOT reached by this
  * walk is only reachable through `dynamicImports` and is therefore "lazy".
+ *
+ * The Pages Router client entry `import()`s every page and `_app`, but the
+ * HTML for a page renders that page and `_app`, so their chunks are roots of
+ * the walk too: Next.js emits their scripts in the initial HTML. Their own
+ * dynamic imports (next/dynamic, React.lazy) stay lazy.
  *
  * @param buildManifest - Vite's build manifest (manifest.json), which is a
  *   Record<string, ManifestChunk> where each chunk has `file`, `imports`,
@@ -68,6 +79,13 @@ export function computeLazyChunks(buildManifest: Record<string, BuildManifestChu
         }
       }
     }
+    if (isPagesClientEntryChunk(key, chunk)) {
+      for (const imp of chunk.dynamicImports ?? []) {
+        if (!visited.has(imp)) {
+          queue.push(imp);
+        }
+      }
+    }
   }
 
   // Any JS file in the manifest that's NOT in eagerFiles is a lazy chunk
@@ -109,15 +127,15 @@ function collectStaticChunkFiles(
   const chunk = buildManifest[key];
   if (!chunk) return;
 
+  for (const importedKey of chunk.imports ?? []) {
+    collectStaticChunkFiles(buildManifest, importedKey, files, seenFiles, visitedChunks);
+  }
+
   if (chunk.file.endsWith(".js")) {
     addFile(files, seenFiles, chunk.file);
   }
   for (const cssFile of chunk.css ?? []) {
     addFile(files, seenFiles, cssFile);
-  }
-
-  for (const importedKey of chunk.imports ?? []) {
-    collectStaticChunkFiles(buildManifest, importedKey, files, seenFiles, visitedChunks);
   }
 }
 
@@ -134,9 +152,9 @@ function collectStaticChunkFiles(
  * Note on shared chunks: a boundary's static-import tree (`collectStaticChunkFiles`)
  * can include chunks that the page entry ALSO loads eagerly (a shared vendor
  * chunk imported by both). Those files are intentionally NOT subtracted here, so
- * a rendered boundary may emit a `<link rel="preload">` / `<link rel="stylesheet">`
- * for a chunk the page already `<link rel="modulepreload">`s. This is harmless —
- * the browser dedupes preloads by URL, `ReactDOM.preload()` dedupes script hints,
+ * a rendered boundary may emit a `<link rel="modulepreload">` /
+ * `<link rel="stylesheet">` for a chunk the page already modulepreloads. This
+ * is harmless — matching module fetch modes lets the browser reuse the request,
  * and React's stylesheet resource model dedupes by href + precedence — and it
  * mirrors Next.js listing a module's full file set in its react-loadable
  * manifest. Subtracting the eager set would couple this to the entry's import
@@ -170,6 +188,30 @@ export function computeDynamicImportPreloads(
   }
 
   return preloads;
+}
+
+/**
+ * Give a module the preloads of a chunk that loads it. The client build
+ * imports an App Router client reference through the module that registers it
+ * (see build/client-reference-chunks.ts), so the build manifest keys that
+ * module's chunk, not the reference's module a next/dynamic boundary names.
+ *
+ * @param aliases Module manifest key -> the file of the chunk that loads it.
+ */
+export function addDynamicImportPreloadAliases(
+  preloads: Record<string, string[]>,
+  buildManifest: Record<string, BuildManifestChunk>,
+  aliases: Record<string, string>,
+): void {
+  const keysByFile = new Map<string, string>();
+  for (const [key, chunk] of Object.entries(buildManifest)) {
+    keysByFile.set(chunk.file, normalizeManifestKey(key));
+  }
+  for (const [moduleKey, file] of Object.entries(aliases)) {
+    const key = keysByFile.get(file);
+    const files = key === undefined ? undefined : preloads[key];
+    if (files && !Object.hasOwn(preloads, moduleKey)) preloads[moduleKey] = files;
+  }
 }
 
 export function dynamicImportPreloadsWithBase(

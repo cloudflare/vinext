@@ -1,14 +1,9 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { build, createBuilder } from "vite";
+import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import {
-  clearPagesClientAssetsBuildMetadata,
-  setPagesClientAssetsBuildMetadata,
-  takePagesClientAssetsBuildMetadata,
-} from "../packages/vinext/src/build/pages-client-assets-module.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -45,13 +40,6 @@ export default function Page() {
 }
 
 describe("client asset sidecar builds", () => {
-  it("clears unconsumed hybrid metadata at the end of a build session", () => {
-    const buildSession = "aborted-hybrid-build";
-    setPagesClientAssetsBuildMetadata(buildSession, 'export default {"clientEntry":"stale.js"};\n');
-    clearPagesClientAssetsBuildMetadata(buildSession);
-    expect(takePagesClientAssetsBuildMetadata(buildSession)).toBeNull();
-  });
-
   it("keeps App Router metadata at the stable root of nested custom server outputs", async () => {
     const fixtureRoot = await createFixture();
     const outRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-client-assets-out-"));
@@ -71,14 +59,56 @@ describe("client asset sidecar builds", () => {
       const rscSidecar = await fs.readFile(path.join(rscOutDir, "vinext-client-assets.js"), "utf8");
       const ssrSidecar = await fs.readFile(path.join(ssrOutDir, "vinext-client-assets.js"), "utf8");
       expect(rscSidecar).toContain('"appBootstrapPreinitModules"');
+      // The RSC render names each client reference's chunks (#4179).
+      expect(rscSidecar).toContain('"appClientReferenceChunks"');
       expect(rscSidecar).not.toBe("export default {};\n");
       expect(ssrSidecar).toBe(rscSidecar);
 
       const rscEntry = await fs.readFile(path.join(rscOutDir, "index.js"), "utf8");
       expect(rscEntry).toContain("./vinext-client-assets.js");
+
+      const adjacentServerManifest = await fs.readFile(
+        path.join(rscOutDir, "vinext-server.json"),
+        "utf8",
+      );
+      expect(
+        await fs.readFile(path.join(fixtureRoot, "dist/server/vinext-server.json"), "utf8"),
+      ).toBe(adjacentServerManifest);
+
+      // The client bundle honours clientOutDir too, rather than landing in the
+      // default dist/client where parallel builds would clobber each other.
+      await expect(
+        fs.stat(path.join(clientOutDir, ".vite", "manifest.json")),
+      ).resolves.toBeTruthy();
+      await expect(fs.stat(path.join(fixtureRoot, "dist", "client"))).rejects.toThrow();
     } finally {
       await fs.rm(fixtureRoot, { recursive: true, force: true });
       await fs.rm(outRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a clientOutDir that contains a server output directory", async () => {
+    const fixtureRoot = await createFixture();
+    try {
+      // The client build runs last and empties its outDir, which would delete
+      // build/rsc/index.js and leave no request handler.
+      await expect(
+        createBuilder({
+          root: fixtureRoot,
+          configFile: false,
+          logLevel: "silent",
+          plugins: [
+            vinext({
+              appDir: fixtureRoot,
+              clientOutDir: "build",
+              rscOutDir: "build/rsc",
+              ssrOutDir: "build/ssr",
+            }),
+          ],
+        }),
+      ).rejects.toThrow('clientOutDir "build" contains rscOutDir "build/rsc"');
+    } finally {
+      await fs.rm(fixtureRoot, { recursive: true, force: true });
     }
   });
 
@@ -110,58 +140,4 @@ describe("client asset sidecar builds", () => {
       await fs.rm(outRoot, { recursive: true, force: true });
     }
   });
-
-  it("reuses client metadata for the separate Pages server build in hybrid apps", async () => {
-    const fixtureRoot = await createFixture();
-    const clientOutDir = path.join(fixtureRoot, "custom-client-output");
-    const buildSession = `test-${path.basename(fixtureRoot)}`;
-    const previousBuildSession = process.env.__VINEXT_PAGES_CLIENT_ASSETS_BUILD_SESSION;
-    process.env.__VINEXT_PAGES_CLIENT_ASSETS_BUILD_SESSION = buildSession;
-    try {
-      await writeFile(
-        path.join(fixtureRoot, "pages", "legacy.tsx"),
-        `export default function Page() { return <p>legacy page</p>; }\n`,
-      );
-
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        logLevel: "silent",
-        plugins: [vinext({ appDir: fixtureRoot, clientOutDir })],
-      });
-      await builder.buildApp();
-
-      await build({
-        root: fixtureRoot,
-        configFile: false,
-        logLevel: "silent",
-        plugins: [vinext({ disableAppRouter: true })],
-        build: {
-          outDir: "dist/server",
-          emptyOutDir: false,
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-
-      const sidecar = await fs.readFile(
-        path.join(fixtureRoot, "dist", "vinext-client-assets.js"),
-        "utf8",
-      );
-      expect(sidecar).toContain('"clientEntry"');
-      expect(sidecar).not.toBe("export default {};\n");
-      const pagesEntry = await fs.readFile(
-        path.join(fixtureRoot, "dist", "server", "entry.js"),
-        "utf8",
-      );
-      expect(pagesEntry).toContain("../vinext-client-assets.js");
-    } finally {
-      if (previousBuildSession === undefined) {
-        delete process.env.__VINEXT_PAGES_CLIENT_ASSETS_BUILD_SESSION;
-      } else {
-        process.env.__VINEXT_PAGES_CLIENT_ASSETS_BUILD_SESSION = previousBuildSession;
-      }
-      await fs.rm(fixtureRoot, { recursive: true, force: true });
-    }
-  }, 20_000);
 });

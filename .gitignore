@@ -5,6 +5,12 @@ tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modul
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-cjs/**
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-esm/
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-esm/**
+!tests/fixtures/cf-app-basic/node_modules/
+tests/fixtures/cf-app-basic/node_modules/*
+!tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/
+!tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/**
+!tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
+!tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
@@ -15,6 +21,7 @@ out/
 .ecosystem-test/
 .next/
 .wrangler/
+.cloudflare/
 test-results/
 playwright-report/
 out-e2e
@@ -39,25 +46,19 @@ reports/
 
 # Worktrees
 .worktrees/
-.claude
 
 # Next.js reference clone (for searching source/tests)
 .nextjs-ref/
+.nextjs-ref*
 
 # OS / editor
 .DS_Store
 .idea/
 .vscode/
-.claude/
+**/.claude/*
+!/.claude/skills/
 .codex/
 
-# Nix
-result
-result-*
-# The Nix `result` pattern above also matches Next.js compat fixture routes
-# named `result`; re-include them so they don't silently fall out of tracking.
-!tests/fixtures/root-layout-redirect/app/result/
-.direnv/
 .corepack/
 
 .vinext
@@ -66,3 +67,4 @@ next-env.d.ts
 # Leaked temp fixtures from the oxlint prefer-shared-utils rule test
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
+.vitest/

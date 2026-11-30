@@ -1,12 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { toSlash } from "pathslash";
 import type { ViteDevServer } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import {
   decodeVlqSegment,
   installDevStackSourcemapMiddleware,
-  mapStackLine,
   mapStackLineWithMetadata,
   originalPositionFor,
   resolveSourceFile,
@@ -18,6 +19,12 @@ const SOURCE_MAP = {
   sources: ["./original.tsx"],
   mappings: "AAAA,KASE",
 } satisfies SourceMapPayload;
+
+async function mapStackLineForTest(
+  ...args: Parameters<typeof mapStackLineWithMetadata>
+): Promise<string> {
+  return (await mapStackLineWithMetadata(...args)).line;
+}
 
 const SITE_FOOTER_SOURCE = [
   "line 1",
@@ -32,11 +39,44 @@ const SITE_FOOTER_SOURCE = [
   "    </footer>",
 ].join("\n");
 
+// Server environment transform ids are resolved, forward-slash paths.
+function canonical(file: string): string {
+  return toSlash(path.resolve(file));
+}
+
 type DevStackMiddleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void;
+
+// The config fields that Vite's isFileLoadingAllowed() reads.
+type FileAccessConfig = {
+  server: { fs: { strict: boolean; allow?: string[] } };
+  fsDenyGlob?: (file: string) => boolean;
+  safeModulePaths?: Set<string>;
+};
+
+// Strict fs access that allows only the given safe module paths.
+function strictFileAccess(safeModulePaths: string[] = []): FileAccessConfig {
+  return {
+    server: { fs: { strict: true, allow: [] } },
+    fsDenyGlob: () => false,
+    safeModulePaths: new Set(safeModulePaths),
+  };
+}
+
+// Non-strict fs lets every in-root path through isFileLoadingAllowed.
+// The fs.allow/deny gate is covered against a real Vite dev server in
+// tests/e2e/app-with-src/original-stack-trace-fs-access.spec.ts.
+const NON_STRICT_FILE_ACCESS: FileAccessConfig = { server: { fs: { strict: false } } };
 
 function createServer(
   sourceMap: SourceMapPayload | null = SOURCE_MAP,
-  options: { root?: string } = {},
+  options: {
+    root?: string;
+    resolveId?: (id: string) => string;
+    // Vite 8.4 resolves file access per environment, so the client environment
+    // and the top-level config can disagree.
+    clientFileAccess?: FileAccessConfig;
+    topLevelFileAccess?: FileAccessConfig;
+  } = {},
 ): {
   server: ViteDevServer;
   transformRequests: string[];
@@ -47,12 +87,18 @@ function createServer(
   const server = {
     environments: {
       client: {
+        config: options.clientFileAccess ?? NON_STRICT_FILE_ACCESS,
         async transformRequest(viteUrl: string) {
           transformRequests.push(`client:${viteUrl}`);
           return { map: sourceMap };
         },
       },
       rsc: {
+        pluginContainer: {
+          async resolveId(id: string) {
+            return { id: options.resolveId?.(id) ?? id };
+          },
+        },
         async transformRequest(viteUrl: string) {
           transformRequests.push(`rsc:${viteUrl}`);
           return { map: sourceMap };
@@ -61,6 +107,7 @@ function createServer(
     },
     config: {
       root: options.root ?? "/repo/app",
+      ...(options.topLevelFileAccess ?? NON_STRICT_FILE_ACCESS),
     },
     middlewares: {
       use(handler: DevStackMiddleware) {
@@ -342,7 +389,7 @@ describe("mapStackLine", () => {
       const { server, transformRequests } = createServer();
 
       await expect(
-        mapStackLine(
+        mapStackLineForTest(
           server,
           input,
           "localhost:5173",
@@ -358,7 +405,7 @@ describe("mapStackLine", () => {
     const line = "    at onClick (http://evil.test/src/App.tsx?t=1:1:6)";
 
     await expect(
-      mapStackLine(
+      mapStackLineForTest(
         server,
         line,
         "localhost:5173",
@@ -453,7 +500,9 @@ describe("mapStackLine", () => {
       isFrame: true,
       ignored: false,
     });
-    expect(transformRequests).toEqual(["rsc:/repo/app/app/_components/site-footer.tsx"]);
+    expect(transformRequests).toEqual([
+      `rsc:${canonical("/repo/app/app/_components/site-footer.tsx")}`,
+    ]);
   });
 
   it("returns a code frame for the mapped app frame when source content is available", async () => {
@@ -495,7 +544,9 @@ describe("mapStackLine", () => {
         ],
       },
     });
-    expect(transformRequests).toEqual(["rsc:/repo/app/app/_components/site-footer.tsx"]);
+    expect(transformRequests).toEqual([
+      `rsc:${canonical("/repo/app/app/_components/site-footer.tsx")}`,
+    ]);
   });
 
   it("maps local filesystem frames through the RSC environment source map", async () => {
@@ -507,9 +558,16 @@ describe("mapStackLine", () => {
 
     const mappedFileUrl = pathToFileURL("/repo/app/app/_components/site-footer.tsx").href;
     await expect(
-      mapStackLine(server, line, undefined, new Map<string, Promise<SourceMapPayload | null>>()),
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
     ).resolves.toBe(`    at SiteFooter (${mappedFileUrl}:6:9)`);
-    expect(transformRequests).toEqual(["rsc:/repo/app/app/_components/site-footer.tsx"]);
+    expect(transformRequests).toEqual([
+      `rsc:${canonical("/repo/app/app/_components/site-footer.tsx")}`,
+    ]);
   });
 
   // V8 frames carry backslash paths only on Windows, where `toSlash` is active.
@@ -520,9 +578,14 @@ describe("mapStackLine", () => {
       const line = "    at SiteFooter (C:\\repo\\app\\app\\_components\\site-footer.tsx:9:8)";
 
       await expect(
-        mapStackLine(server, line, undefined, new Map<string, Promise<SourceMapPayload | null>>()),
+        mapStackLineForTest(
+          server,
+          line,
+          undefined,
+          new Map<string, Promise<SourceMapPayload | null>>(),
+        ),
       ).resolves.toBe(line);
-      expect(transformRequests).toEqual(["rsc:C:\\repo\\app\\app\\_components\\site-footer.tsx"]);
+      expect(transformRequests).toEqual(["rsc:C:/repo/app/app/_components/site-footer.tsx"]);
     },
   );
 
@@ -531,9 +594,105 @@ describe("mapStackLine", () => {
     const line = "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)";
 
     await expect(
-      mapStackLine(server, line, undefined, new Map<string, Promise<SourceMapPayload | null>>()),
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
     ).resolves.toBe(line);
-    expect(transformRequests).toEqual(["rsc:/repo/app/app/_components/site-footer.tsx"]);
+    expect(transformRequests).toEqual([
+      `rsc:${canonical("/repo/app/app/_components/site-footer.tsx")}`,
+    ]);
+  });
+
+  it("does not server-transform local filesystem frames that traverse out of the project root", async () => {
+    const { server, transformRequests } = createServer();
+
+    await mapStackLineForTest(
+      server,
+      "    at secret (/repo/app/../outside/secret.js:1:1)",
+      undefined,
+      new Map<string, Promise<SourceMapPayload | null>>(),
+    );
+    // Only the client environment, which keeps Vite's server.fs checks, sees it.
+    expect(transformRequests).toEqual(["client:/repo/outside/secret.js"]);
+  });
+
+  it("server-transforms the same local filesystem frame id whose resolution was checked", async () => {
+    // transformRequest resolves its argument again. Passing it the already
+    // resolved id would resolve a second alias hop (b.js -> denied.js) that
+    // was never checked against server.fs.
+    const aliases: Record<string, string> = {
+      "/repo/app/a.js": "/repo/app/b.js",
+      "/repo/app/b.js": "/repo/app/denied.js",
+    };
+    const { server, transformRequests } = createServer(SOURCE_MAP, {
+      resolveId: (id) => aliases[id] ?? id,
+    });
+
+    await mapStackLineForTest(
+      server,
+      "    at aliased (/repo/app/a.js:1:1)",
+      undefined,
+      new Map<string, Promise<SourceMapPayload | null>>(),
+    );
+    expect(transformRequests).toEqual([`rsc:${canonical("/repo/app/a.js")}`]);
+  });
+
+  it("server-transforms a local filesystem frame that the client environment allows", async () => {
+    // Vite 8.4 keeps safe module paths per environment. The mapped frame goes
+    // to the browser, so the client environment's file access decides, even
+    // when the top-level config would refuse the file.
+    const file = canonical("/repo/app/app/_components/site-footer.tsx");
+    const { server, transformRequests } = createServer(SOURCE_MAP, {
+      clientFileAccess: strictFileAccess([file]),
+      topLevelFileAccess: strictFileAccess(),
+    });
+
+    await mapStackLineForTest(
+      server,
+      "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)",
+      undefined,
+      new Map<string, Promise<SourceMapPayload | null>>(),
+    );
+    expect(transformRequests).toEqual([`rsc:${file}`]);
+  });
+
+  it("does not server-transform a local filesystem frame that only the top-level config allows", async () => {
+    const file = canonical("/repo/app/app/_components/site-footer.tsx");
+    const { server, transformRequests } = createServer(SOURCE_MAP, {
+      clientFileAccess: strictFileAccess(),
+      topLevelFileAccess: strictFileAccess([file]),
+    });
+
+    await mapStackLineForTest(
+      server,
+      "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)",
+      undefined,
+      new Map<string, Promise<SourceMapPayload | null>>(),
+    );
+    expect(transformRequests).toEqual([]);
+  });
+
+  it("does not server-transform local filesystem frames that resolve to virtual modules", async () => {
+    // e.g. vinext resolves `<root>/virtual:vinext-rsc-entry` to its generated
+    // RSC entry, whose source embeds dev-only secrets.
+    const { server, transformRequests } = createServer(SOURCE_MAP, {
+      resolveId: (id) =>
+        id.endsWith("/virtual:vinext-rsc-entry") ? "\0virtual:vinext-rsc-entry" : id,
+    });
+    const line = "    at entry (/repo/app/virtual:vinext-rsc-entry:960:1)";
+
+    await expect(
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
+    ).resolves.toBe(line);
+    expect(transformRequests).toEqual([]);
   });
 
   it("maps React Server component frame URLs through the RSC environment source map", async () => {
@@ -549,9 +708,14 @@ describe("mapStackLine", () => {
     const line = `    at SiteFooter (about://React/Server/${footerUrl}?9:9:8)`;
 
     await expect(
-      mapStackLine(server, line, undefined, new Map<string, Promise<SourceMapPayload | null>>()),
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
     ).resolves.toBe(`    at SiteFooter (${footerUrl}:6:9)`);
-    expect(transformRequests).toEqual([`rsc:${fileURLToPath(footerUrl)}`]);
+    expect(transformRequests).toEqual([`rsc:${canonical(fileURLToPath(footerUrl))}`]);
   });
 
   it("decodes file URLs before asking Vite for a server source map", async () => {
@@ -564,9 +728,14 @@ describe("mapStackLine", () => {
     const line = `    at SiteFooter (about://React/Server/${footerUrl}?9:9:8)`;
 
     await expect(
-      mapStackLine(server, line, undefined, new Map<string, Promise<SourceMapPayload | null>>()),
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
     ).resolves.toBe(`    at SiteFooter (${footerUrl}:6:9)`);
-    expect(transformRequests).toEqual([`rsc:${fileURLToPath(footerUrl)}`]);
+    expect(transformRequests).toEqual([`rsc:${canonical(fileURLToPath(footerUrl))}`]);
   });
 });
 

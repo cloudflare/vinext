@@ -533,6 +533,20 @@ export function getMetadataImageRouteKind(
   return null;
 }
 
+/**
+ * The query a page links a metadata route with (file-based-metadata): image
+ * and icon links carry the source file's content hash
+ * (`/opengraph-image?<hash>`), sitemaps, robots and manifests none.
+ */
+export function metadataRouteLinkSearch(
+  route: Pick<MetadataFileRoute, "contentHash" | "type">,
+): string | undefined {
+  return route.contentHash &&
+    ["apple-icon", "favicon", "icon", "opengraph-image", "twitter-image"].includes(route.type)
+    ? `?${route.contentHash}`
+    : undefined;
+}
+
 const metadataImageIdPattern = /^[a-zA-Z0-9-_.]+$/;
 
 export function isValidMetadataImageId(id: string): boolean {
@@ -629,7 +643,7 @@ export function matchMetadataFileBaseName(metaType: string, baseName: string): s
 }
 
 // Cache the metadata-file scan per appDir. `scanMetadataFiles` runs once per
-// build pass that loads the RSC entry (measured: twice per `vinext build`), and
+// build pass that loads the RSC entry (measured: twice per Vite build), and
 // an app's metadata files don't change within a build, so memoizing the full
 // recursive scan avoids re-walking the whole app tree — mirroring app-router's
 // `cachedGraph`. In dev it is invalidated alongside the route graph when app

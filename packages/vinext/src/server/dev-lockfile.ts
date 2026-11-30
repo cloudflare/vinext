@@ -9,6 +9,10 @@
  * This is especially useful for AI coding agents, which frequently attempt to
  * start `vinext dev` without knowing a server is already running.
  *
+ * Vite 8.4 ships the same check (vitejs/vite#23624), with `--bypass-lock` to
+ * opt out, so this lock only runs on older Vite versions. See
+ * `supportsNativeCommandLock()`.
+ *
  * Ported behaviorally from Next.js:
  *   https://github.com/vercel/next.js/blob/canary/packages/next/src/build/lockfile.ts
  *
@@ -18,6 +22,9 @@
  *   (`process.kill(pid, 0)`), which is good enough for the dev-server
  *   "another server is running" use case. Race conditions on lock acquisition
  *   are tolerated: at worst, two dev servers race and one fails to bind a port.
+ *   Unlike a `flock()`, the lock file survives a hard restart, so a lock
+ *   written before the current boot is treated as stale whatever its PID: the
+ *   PID may now belong to an unrelated process. See `predatesCurrentBoot()`.
  * - Lock file lives in `<root>/.vinext/dev/lock.json` (mirroring Next.js'
  *   `.next/dev/lock` layout). `.vinext/` is already used by the fonts plugin
  *   to cache self-hosted Google Fonts, so this re-uses the same project-local
@@ -25,6 +32,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "pathslash";
 
 const LOCK_DIR_RELATIVE = path.join(".vinext", "dev");
@@ -43,7 +51,7 @@ export type DevServerInfo = {
   cwd: string;
 };
 
-export type DevLockfile = {
+type DevLockfile = {
   /** Update the lock file contents (e.g. once the port is known after listen). */
   update(info: DevServerInfo): void;
   /** Release the lock — deletes the file. Safe to call multiple times. */
@@ -109,6 +117,49 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /**
+ * Slack for the boot-time comparison in `predatesCurrentBoot`. `os.uptime()`
+ * has whole-second resolution on some platforms (macOS derives it from
+ * `kern.boottime`), so the derived boot time is only accurate to about a
+ * second.
+ */
+const BOOT_TIME_TOLERANCE_MS = 5_000;
+
+/**
+ * Returns true if a lock with the given `startedAt` was written before the
+ * machine last booted.
+ *
+ * Such a lock was left behind by a session whose exit handler never ran (a
+ * crash, a forced restart, power loss). PIDs are handed out again after a
+ * boot, so the lock's PID may be held by an unrelated process, and
+ * `isPidAlive()` alone would report the dead server as running.
+ *
+ * The boot time is derived from `Date.now() - os.uptime()`. Stepping the wall
+ * clock forward moves it too (`os.uptime()` doesn't change), so a forward
+ * step larger than the uptime at which a server started makes its lock look
+ * stale, e.g. a VM resuming after the host slept. The second `vinext dev`
+ * then takes over, as in the acquisition race tolerated below: Vite moves it
+ * to another port, or it fails to bind with `strictPort`.
+ *
+ * Known limitations, where a lock is still checked by PID alone:
+ * - A wall clock that comes back from a reboot behind the previous session
+ *   (an RTC running slow, or NTP stepping it back) can leave the lock's
+ *   `startedAt` after the derived boot time.
+ * - Windows Fast Startup shuts down by hibernating the kernel, so
+ *   `os.uptime()` keeps counting across that shutdown.
+ * - A container restart doesn't reset the host's uptime.
+ */
+export function predatesCurrentBoot(startedAt: number): boolean {
+  let uptime: number;
+  try {
+    uptime = os.uptime();
+  } catch {
+    return false;
+  }
+  const bootTime = Date.now() - uptime * 1000;
+  return startedAt < bootTime - BOOT_TIME_TOLERANCE_MS;
+}
+
+/**
  * Writes the lock file with the given content. Creates the parent directory
  * if it doesn't exist.
  *
@@ -153,7 +204,7 @@ export function formatAlreadyRunningError(opts: FormatErrorOptions): string {
       // this message reads the same everywhere — it's meant to be parsed by
       // AI agents and CLIs.
       `Stale lock file: ${path.relative(cwd, lockfilePath)}`,
-      "Remove it manually if no server is running, then re-run `vinext dev`.",
+      "Remove it manually if no server is running, then re-run `vite dev`.",
     ].join("\n");
   }
 
@@ -178,7 +229,8 @@ type AcquireOptions = {
   /** Initial server info to write. Port/URL may be updated later via `update()`. */
   info: DevServerInfo;
   /**
-   * If a lock file exists but its PID is dead, take over instead of failing.
+   * If a lock file exists but is stale (its PID is dead, or it was written
+   * before the current boot), take over instead of failing.
    * Defaults to `true`. Set to `false` for testing.
    */
   takeOverStale?: boolean;
@@ -217,14 +269,15 @@ export function tryAcquireLockfile(opts: AcquireOptions): AcquireResult {
 
   const existing = readLockfile(lockfilePath);
   if (existing) {
-    const alive = isPidAlive(existing.pid);
+    const alive = !predatesCurrentBoot(existing.startedAt) && isPidAlive(existing.pid);
     if (alive) {
       return { ok: false, existing, lockfilePath };
     }
     if (!takeOverStale) {
       return { ok: false, existing, lockfilePath };
     }
-    // Existing entry is stale (dead PID). Fall through and overwrite.
+    // Existing entry is stale (dead PID, or written before this boot). Fall
+    // through and overwrite.
   }
 
   // NB: there is a small TOCTOU window between readLockfile() above and
@@ -262,7 +315,8 @@ export function tryAcquireLockfile(opts: AcquireOptions): AcquireResult {
   // (event loop drained, explicit process.exit(), or after the default
   // SIGINT/SIGTERM handlers terminate the process). It does NOT fire on
   // uncaught exceptions or hard crashes (SIGKILL), which is fine: the next
-  // `vinext dev` will detect the dead PID and take over the stale lock.
+  // `vinext dev` will detect the dead PID and take over the stale lock. The
+  // same goes for a machine restart, where the lock predates the new boot.
   //
   // If a future caller installs a custom signal handler that swallows
   // SIGINT/SIGTERM without exiting, the lock would leak — also fine, same
@@ -276,7 +330,10 @@ export function tryAcquireLockfile(opts: AcquireOptions): AcquireResult {
   const lockfile: DevLockfile = {
     path: lockfilePath,
     update(next: DevServerInfo): void {
+      if (released) return;
       try {
+        const current = readLockfile(lockfilePath);
+        if (!current || current.pid !== ownerPid) return;
         writeLockfile(lockfilePath, next);
       } catch {
         // Best-effort; not fatal.

@@ -5,18 +5,61 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vite-plus/test";
-import { createBuilder, parseAst } from "vite";
+import vm from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { createBuilder, parseAst, type ESTree, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { forEachAstChild } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
   consumerEnvironmentConditionFilter,
   getTypeofWindowReplacement,
+  mayFoldChangeScannedImports,
   replaceConsumerEnvironmentConditions,
   replaceTypeofWindow,
 } from "../packages/vinext/src/plugins/typeof-window.js";
-import { supportsNativeTypeofWindowFolding } from "../packages/vinext/src/utils/vite-version.js";
+import {
+  assertSupportedViteVersion,
+  supportsNativeTypeofWindowFolding,
+} from "../packages/vinext/src/utils/vite-version.js";
+
+vi.mock("../packages/vinext/src/utils/vite-version.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../packages/vinext/src/utils/vite-version.js")>();
+  return { ...actual, assertSupportedViteVersion: vi.fn(actual.assertSupportedViteVersion) };
+});
 
 const temporaryDirectories: string[] = [];
+
+// Models plugin-rsc's scan-strip, which reduces a module to its static imports,
+// dynamic imports with a static specifier, and import.meta.glob calls.
+function scannedImports(code: string): string[] {
+  const specifiers: string[] = [];
+  function visit(node: ESTree.Node): void {
+    if (
+      node.type === "ImportDeclaration" ||
+      node.type === "ExportAllDeclaration" ||
+      (node.type === "ExportNamedDeclaration" && node.source)
+    ) {
+      specifiers.push(String(node.source?.value));
+    } else if (node.type === "ImportExpression") {
+      if (node.source.type === "Literal") specifiers.push(String(node.source.value));
+      if (node.source.type === "TemplateLiteral" && node.source.expressions.length === 0) {
+        specifiers.push(String(node.source.quasis[0].value.cooked));
+      }
+    } else if (
+      node.type === "CallExpression" &&
+      node.callee.type === "MemberExpression" &&
+      node.callee.object.type === "MetaProperty" &&
+      node.callee.property.type === "Identifier" &&
+      node.callee.property.name === "glob"
+    ) {
+      specifiers.push(code.slice(node.start, node.end));
+    }
+    forEachAstChild(node, visit);
+  }
+  visit(parseAst(code));
+  return specifiers;
+}
 
 afterEach(async () => {
   await Promise.all(
@@ -174,6 +217,95 @@ describe("typeof window compilation", () => {
     ).not.toBe(cachedServerResult);
   });
 
+  it.each([true, false])(
+    "skips the scan fold for modules without dynamic imports or import.meta only with native folding (%s)",
+    async (nativeFolding) => {
+      vi.mocked(assertSupportedViteVersion).mockReturnValueOnce({
+        supportsNativeTypeofWindowFolding: nativeFolding,
+      });
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-typeof-window-scan-gate-"));
+      temporaryDirectories.push(root);
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [vinext({ react: false, rsc: false })],
+      });
+      const plugin = builder.config.plugins.find(
+        (candidate) => candidate.name === "vinext:typeof-window-scan",
+      );
+      if (!plugin?.transform || typeof plugin.transform === "function") {
+        throw new Error("vinext:typeof-window-scan transform hook not found");
+      }
+
+      const transform = plugin.transform.handler;
+      const environmentConfig = {
+        build: { write: false },
+        cacheDir: path.join(root, ".vite"),
+        consumer: "server",
+        isBundled: true,
+      };
+      const context = { environment: { config: environmentConfig } };
+      const appPageId = path.join(root, "app/page.js");
+
+      expect(
+        await transform.call(
+          context as never,
+          `import helper from "helper"; if (typeof window !== "undefined") helper()`,
+          appPageId,
+        ),
+      ).toEqual(
+        nativeFolding
+          ? null
+          : expect.objectContaining({ code: expect.not.stringContaining("helper()") }),
+      );
+      expect(
+        await transform.call(
+          context as never,
+          `if (process.browser) console.log(import.meta.url)`,
+          appPageId,
+        ),
+      ).toEqual(
+        nativeFolding
+          ? null
+          : expect.objectContaining({ code: expect.not.stringContaining("console") }),
+      );
+      expect(
+        await transform.call(
+          context as never,
+          `if (process.browser) import.meta.glob("./browser/*.js")`,
+          appPageId,
+        ),
+      ).toMatchObject({ code: expect.not.stringContaining("import.meta.glob") });
+      expect(
+        await transform.call(
+          context as never,
+          `if (typeof window !== "undefined") import.source("./browser.wasm")`,
+          appPageId,
+        ),
+      ).toMatchObject({ code: expect.not.stringContaining("browser.wasm") });
+
+      // Vite's define transform skips unbundled client environments, and a
+      // gated result cached by a bundled client must not be reused there.
+      const clientConfig = { ...environmentConfig, consumer: "client" };
+      const bundledClientContext = { environment: { config: clientConfig } };
+      const unbundledClientContext = {
+        environment: { config: { ...clientConfig, isBundled: false } },
+      };
+      const serverOnlySource = `if (!process.browser) { serverOnly(); console.log(import.meta.url) }`;
+      expect(
+        await transform.call(bundledClientContext as never, serverOnlySource, appPageId),
+      ).toEqual(
+        nativeFolding
+          ? null
+          : expect.objectContaining({ code: expect.not.stringContaining("serverOnly") }),
+      );
+      expect(
+        await transform.call(unbundledClientContext as never, serverOnlySource, appPageId),
+      ).toMatchObject({ code: expect.not.stringContaining("serverOnly") });
+    },
+  );
+
   it("only folds references to the global window binding", () => {
     const source = `
 if (typeof window !== "undefined") globalBrowserOnly()
@@ -272,6 +404,80 @@ const truthy = value || typeof window === "undefined";`;
     ).toBeNull();
   });
 
+  it("skips the import-scan fold when it cannot change scanned imports", () => {
+    const scan = {
+      typeofWindow: "undefined",
+      processBrowser: false,
+      pruneUnreachableImports: true,
+    } as const;
+    const unobservable = [
+      `if (typeof window !== "undefined") browserOnly()`,
+      `import helper from "helper"; if (process.browser) helper()`,
+      `if (typeof window !== "undefined") console.log(import.meta.url, import.meta.env.MODE)`,
+      `const label = "héllo 😀"; if (process.browser) console.log(label, import.meta.url)`,
+    ];
+    for (const source of unobservable) {
+      const folded = replaceConsumerEnvironmentConditions(source, scan);
+      expect(folded).not.toBeNull();
+      expect(scannedImports(folded!.code)).toEqual(scannedImports(source));
+      expect(
+        replaceConsumerEnvironmentConditions(source, { ...scan, onlyIfScannedImportsChange: true }),
+      ).toBeNull();
+    }
+
+    const observable = [
+      `if (typeof window !== "undefined") import("double-quoted")`,
+      `if (typeof window !== "undefined") import('single-quoted')`,
+      "if (typeof window !== 'undefined') import(`template`)",
+      `if (process.browser) import(/* chunk */ "commented")`,
+      `if (typeof window !== "undefined") import.meta.glob("./browser/*.js")`,
+      `console.log(import.meta.url); if (process.browser) import.meta.glob("./browser/*.js")`,
+      `const label = "héllo 😀"; if (typeof window !== "undefined") import("after-unicode")`,
+      `if (typeof window !== "undefined") import.source("./browser.wasm")`,
+      `if (process.browser) import.defer("./browser.js")`,
+      `if (typeof window !== "undefined") import./* phase */ source("./browser.wasm")`,
+      `import(typeof window)`,
+      `import.source(typeof window)`,
+      `if (typeof window === "undefined") import(typeof/* comment */window)`,
+    ];
+    for (const source of observable) {
+      const folded = replaceConsumerEnvironmentConditions(source, scan);
+      expect(scannedImports(folded!.code)).not.toEqual(scannedImports(source));
+      expect(
+        replaceConsumerEnvironmentConditions(source, { ...scan, onlyIfScannedImportsChange: true }),
+      ).toEqual(folded);
+    }
+
+    // Unstripped TypeScript import types are absent from the module record but
+    // visible to plugin-rsc's scan lexer.
+    const typeImport = `if (process.browser) { type T = import("browser-only").T }`;
+    const foldedTypeImport = replaceConsumerEnvironmentConditions(typeImport, scan, "file.cts");
+    expect(foldedTypeImport?.code).not.toContain("browser-only");
+    expect(
+      replaceConsumerEnvironmentConditions(
+        typeImport,
+        { ...scan, onlyIfScannedImportsChange: true },
+        "file.cts",
+      ),
+    ).toEqual(foldedTypeImport);
+  });
+
+  it("prefilters import-scan folds to dynamic, phase import and import.meta syntax", () => {
+    expect(mayFoldChangeScannedImports(`import("browser-only")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import /* chunk */ ("browser-only")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import.meta.glob("./*.js")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import . meta . glob("./*.js")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import.source("./module.wasm")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import . defer("./module.js")`)).toBe(true);
+    expect(mayFoldChangeScannedImports(`import./**/source("./module.wasm")`)).toBe(true);
+    expect(
+      mayFoldChangeScannedImports(
+        `import helper from "helper"; export * from "shared"; if (typeof window !== "undefined") helper()`,
+      ),
+    ).toBe(false);
+    expect(mayFoldChangeScannedImports(`const important = typeof window`)).toBe(false);
+  });
+
   it("preserves locally bound process.browser references", () => {
     const result = replaceConsumerEnvironmentConditions(
       `if (process.browser) globalBrowserOnly()
@@ -288,6 +494,149 @@ function check(process) {
     expect(result?.code).not.toContain("globalBrowserOnly");
     expect(result?.code).toContain("if (process.browser) localBrowserOnly()");
     expect(result?.code).toContain("console.log(process.browser)");
+  });
+
+  // Ported from Next.js: test/e2e/instrumentation-hook/instrumentation-hook.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/instrumentation-hook/instrumentation-hook.test.ts
+  // Every fixture's register() ends in `else { await require('this should fail') }`.
+  it("folds process.env.NEXT_RUNTIME comparisons before require() hoisting", () => {
+    const source = `export async function register() {
+  if (process.env.NEXT_RUNTIME === 'edge') {
+    console.log('edge')
+  } else if (process.env['NEXT_RUNTIME'] == 'nodejs') {
+    console.log('nodejs')
+  } else {
+    await require('this should fail')
+  }
+  const kind = process.env?.NEXT_RUNTIME !== '' ? 'server' : require('client-only-dep')
+}`;
+
+    const server = replaceConsumerEnvironmentConditions(source, { nextRuntime: "nodejs" });
+    expect(server?.code).toContain("console.log('nodejs')");
+    expect(server?.code).toContain("'server'");
+    expect(server?.code).not.toContain("console.log('edge')");
+    expect(server?.code).not.toContain("this should fail");
+    expect(server?.code).not.toContain("client-only-dep");
+
+    const client = replaceConsumerEnvironmentConditions(source, { nextRuntime: "" });
+    expect(client?.code).toContain("client-only-dep");
+    expect(client?.code).not.toContain("console.log('nodejs')");
+    expect(client?.code).toContain("this should fail");
+  });
+
+  it("folds negated and bare NEXT_RUNTIME conditions", () => {
+    const source = `if (!(process.env.NEXT_RUNTIME === "nodejs")) require("not-nodejs-dep")
+if (process.env.NEXT_RUNTIME) server(); else require("client-dep")
+if (!process.env.NEXT_RUNTIME) require("no-runtime-dep")`;
+
+    const server = replaceConsumerEnvironmentConditions(source, { nextRuntime: "nodejs" });
+    expect(server?.code).not.toContain("not-nodejs-dep");
+    expect(server?.code).not.toContain("client-dep");
+    expect(server?.code).not.toContain("no-runtime-dep");
+    expect(server?.code).toContain("server()");
+
+    const client = replaceConsumerEnvironmentConditions(source, { nextRuntime: "" });
+    expect(client?.code).toContain("not-nodejs-dep");
+    expect(client?.code).toContain("client-dep");
+    expect(client?.code).toContain("no-runtime-dep");
+    expect(client?.code).not.toContain("server()");
+  });
+
+  it("keeps bare NEXT_RUNTIME reads whose value is used", () => {
+    const source = `const runtime = process.env.NEXT_RUNTIME ?? "fallback"
+const name = process.env.NEXT_RUNTIME || "none"
+const either = process.env.NEXT_RUNTIME && "set"`;
+
+    for (const nextRuntime of ["nodejs", ""]) {
+      const result = replaceConsumerEnvironmentConditions(source, { nextRuntime });
+      expect(result?.code ?? source).toBe(source);
+    }
+  });
+
+  it("folds NEXT_RUNTIME conditions composed with boolean literals", () => {
+    const source = `if (process.env.NEXT_RUNTIME === "nodejs" && true) server(); else require("not-nodejs-dep")
+if (false || process.env.NEXT_RUNTIME === "edge") require("edge-dep")
+const literalOnly = true && false`;
+
+    const server = replaceConsumerEnvironmentConditions(source, { nextRuntime: "nodejs" });
+    expect(server?.code).toContain("server()");
+    expect(server?.code).not.toContain("not-nodejs-dep");
+    expect(server?.code).not.toContain("edge-dep");
+    expect(server?.code).toContain("const literalOnly = true && false");
+  });
+
+  it("keeps the var bindings a discarded NEXT_RUNTIME branch hoists", () => {
+    // After DefinePlugin replacement the edge branch never runs, so edgeOnly
+    // is declared but undefined.
+    const source = `function main(server) {
+  if (process.env.NEXT_RUNTIME === "edge") { var edgeOnly = 1; var [a, { b }] = [2, {}] }
+  if (process.env.NEXT_RUNTIME === "edge") var unbraced = 1
+  if (process.env.NEXT_RUNTIME === "nodejs") server(); else { var nodejsElse = 1 }
+  return [typeof edgeOnly, a, b, unbraced, nodejsElse, server()]
+}`;
+
+    const server = replaceConsumerEnvironmentConditions(source, { nextRuntime: "nodejs" });
+    expect(server?.code).not.toContain("= 1");
+    const main = vm.runInNewContext(`${server!.code}\nmain`) as (server: () => string) => unknown;
+    expect(main(() => "server")).toEqual([
+      "undefined",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "server",
+    ]);
+  });
+
+  it("keeps a selected NEXT_RUNTIME statement out of the directive prologue", () => {
+    const source = `function sloppy() { if (process.env.NEXT_RUNTIME === "nodejs") "use strict"; return this }`;
+
+    const server = replaceConsumerEnvironmentConditions(source, { nextRuntime: "nodejs" });
+    expect(server?.code).not.toContain("process.env");
+    const context = vm.createContext();
+    const sloppy = vm.runInContext(`${server!.code}\nsloppy`, context) as () => unknown;
+    // Still sloppy: `this` is the global object, not undefined.
+    expect(sloppy.call(undefined)).toBe(vm.runInContext("globalThis", context));
+  });
+
+  it("preserves NEXT_RUNTIME reads on locally bound process", () => {
+    const result = replaceConsumerEnvironmentConditions(
+      `function check(process) {
+  if (process.env.NEXT_RUNTIME === "edge") require("local-edge")
+}
+if (process.env.NEXT_RUNTIME === "edge") require("global-edge")`,
+      { nextRuntime: "nodejs" },
+    );
+
+    expect(result?.code).toContain('require("local-edge")');
+    expect(result?.code).not.toContain("global-edge");
+  });
+
+  it("folds NEXT_RUNTIME before vite-plugin-commonjs hoists require() calls", async () => {
+    const plugins = (vinext() as Plugin[]).flat(Infinity) as Plugin[];
+    const foldIndex = plugins.findIndex((plugin) => plugin?.name === "vinext:next-runtime-fold");
+    const commonjsIndex = plugins.findIndex((plugin) => plugin?.name === "vite-plugin-commonjs");
+    expect(foldIndex).toBeGreaterThanOrEqual(0);
+    expect(commonjsIndex).toBeGreaterThan(foldIndex);
+    const fold = plugins[foldIndex];
+    expect(fold.enforce).toBe("pre");
+
+    const handler = (fold.transform as { handler: unknown }).handler as (
+      this: unknown,
+      code: string,
+      id: string,
+    ) => { code: string } | null;
+    const source = `if (process.env.NEXT_RUNTIME === "nodejs") server(); else require("edge-only")`;
+    const run = (consumer: "client" | "server") =>
+      handler.call(
+        { environment: { name: consumer === "client" ? "client" : "ssr", config: { consumer } } },
+        source,
+        "/app/instrumentation.ts",
+      );
+
+    expect(run("server")?.code).not.toContain("edge-only");
+    expect(run("client")?.code).toContain("edge-only");
+    expect(run("client")?.code).not.toContain("server()");
   });
 
   it("removes nested dead branches in the selected branch", () => {

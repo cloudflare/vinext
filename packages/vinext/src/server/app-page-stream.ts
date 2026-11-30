@@ -9,6 +9,10 @@ import type { RootParams } from "vinext/shims/root-params";
 import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
+import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
+import { isAppRenderAbortError } from "./app-render-abort-error.js";
+import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
 export { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 
@@ -27,8 +31,15 @@ type CreateAppPageFontDataOptions = {
 export type AppSsrRenderResult = {
   htmlStream: ReadableStream<Uint8Array>;
   metadataReady: Promise<void>;
+  renderComplete?: Promise<void>;
   capturedRscData: Promise<ArrayBuffer> | null;
   shellErrorRecovered?: boolean;
+  /**
+   * The special error that rejected the shell, when parallel slot not-found
+   * boundaries caught it in a second render of the same payload. The document
+   * is that error's, with its status.
+   */
+  caughtShellError?: unknown;
   /**
    * Preload `Link` header value emitted by React during SSR (via `onHeaders`),
    * already capped to `reactMaxHeadersLength`. Empty/undefined when React
@@ -127,6 +138,8 @@ export type AppPageSsrHandler = {
        * in the SSR head. Sourced from `experimental.clientTraceMetadata`.
        */
       clientTraceMetadata?: readonly string[];
+      /** Private marker used to identify only this render's injected trace tags. */
+      clientTraceMetadataMarker?: string;
       /**
        * Maximum total length (in characters) of the preload `Link` header
        * emitted during SSR. `0` disables emission. From `reactMaxHeadersLength`
@@ -138,20 +151,48 @@ export type AppPageSsrHandler = {
       capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
       /** Abort signal for a build-time PPR fallback-shell static render. */
       pprFallbackShellSignal?: AbortSignal;
+      /** Aborts a streaming render whose document is given up. */
+      signal?: AbortSignal;
+      /** Route whose client references load before the render; null for none. */
+      preloadRoutePattern?: string | null;
+      /**
+       * A boundary's document, which replaces some of the route's files: link
+       * only the stylesheets of the client references it renders.
+       */
+      isBoundaryRender?: boolean;
       /** When true, wait for the full React tree before emitting bytes. */
       waitForAllReady?: boolean;
       /** Render is producing a static/prerendered HTML artifact. */
       isStaticGeneration?: boolean;
       /** `dynamic = "force-static"` suppresses the useSearchParams bailout. */
       isForceStatic?: boolean;
+      /** Production render that may be stored under a query-free key. */
+      isCacheCandidate?: boolean;
       /** Dev-only: original server error to surface in the browser overlay. */
       initialDevServerError?: unknown;
-      /** Mirror inline Flight chunks into Next.js's `self.__next_f` transport. */
-      mirrorNextFlight?: boolean;
-      /** When true, an SSR-phase-only shell render error resolves to the
-       *  default `__next_error__` error-document shell (with the original
-       *  flight payload and bootstrap) instead of rejecting. See handleSsr. */
+      /** Report an SSR/Fizz render failure through instrumentation. */
+      onSsrError?: (error: unknown) => unknown;
+      /** Mirror inline Flight chunks into Next.js's `self.__next_f` transport, or start
+       *  mirroring once a function returns true. */
+      mirrorNextFlight?: boolean | (() => boolean);
+      /** When true, a shell render error other than a redirect, HTTP access
+       *  fallback or bail-out resolves to the default `__next_error__`
+       *  error-document shell (with the original flight payload and
+       *  bootstrap) instead of rejecting. See handleSsr. */
       fallbackToErrorDocumentOnShellError?: boolean;
+      /** Whether a caught document that can't render answers with its error
+       *  shell. See handleSsr. */
+      fallbackToErrorDocumentOnCaughtShellError?: boolean;
+      /** Whether the RSC render threw the given shell error. See handleSsr. */
+      isServerComponentError?: (error: unknown) => boolean;
+      /** Whether the RSC render threw the given error as a `dynamic = "error"`
+       *  request API access. See handleSsr. */
+      isStaticGenerationError?: (error: unknown) => boolean;
+      /** The slot or route boundaries that catch a shell error. See handleSsr. */
+      resolveCaughtNotFoundBoundaries?: (
+        error: unknown,
+        countPageRejections: (rendered: unknown) => number,
+      ) => readonly string[] | null;
       dynamicStaleTimeSeconds?: number;
       getInitialNavigationCacheMetadata?: () => InitialNavigationCacheMetadata;
     },
@@ -173,6 +214,8 @@ type RenderAppPageHtmlStreamOptions = {
    * the SSR head. Undefined or empty disables emission.
    */
   clientTraceMetadata?: readonly string[];
+  /** Private marker used to identify only this render's injected trace tags. */
+  clientTraceMetadataMarker?: string;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during SSR. `0` disables emission. From `reactMaxHeadersLength` in
@@ -188,22 +231,45 @@ type RenderAppPageHtmlStreamOptions = {
   capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
   /** Abort signal for a build-time PPR fallback-shell static render. */
   pprFallbackShellSignal?: AbortSignal;
+  /**
+   * Route whose client references load before the render, or null for a
+   * render without a route. Undefined loads every client reference.
+   */
+  preloadRoutePattern?: string | null;
+  /**
+   * A boundary's document (not-found, forbidden, unauthorized or error), which
+   * replaces the page and the layouts below the boundary: link only the
+   * stylesheets of the client references it renders, not the route's.
+   */
+  isBoundaryRender?: boolean;
   /** When true, wait for the full React tree before emitting bytes. */
   waitForAllReady?: boolean;
   /** Render is producing a static/prerendered HTML artifact. */
   isStaticGeneration?: boolean;
   /** `dynamic = "force-static"` suppresses the useSearchParams bailout. */
   isForceStatic?: boolean;
-  /** Override the default shell-error recovery decision passed to handleSsr. */
+  /** Production render that may be stored under a query-free key. */
+  isCacheCandidate?: boolean;
+  /** Whether handleSsr answers a shell error with the error document. Off by
+   *  default: a boundary render that fails keeps rejecting. */
   fallbackToErrorDocumentOnShellError?: boolean;
+  /** Whether the RSC render threw the given shell error. See handleSsr. */
+  isServerComponentError?: (error: unknown) => boolean;
+  /** Whether the RSC render threw the given error as a `dynamic = "error"`
+   *  request API access. See handleSsr. */
+  isStaticGenerationError?: (error: unknown) => boolean;
+  /** The slot or route boundaries that catch a shell error. See handleSsr. */
+  resolveCaughtNotFoundBoundaries?: (
+    error: unknown,
+    countPageRejections: (rendered: unknown) => number,
+  ) => readonly string[] | null;
   /** Dev-only: original server error to surface in the browser overlay. */
   initialDevServerError?: unknown;
-  /** Mirror inline Flight chunks into Next.js's `self.__next_f` transport. */
-  mirrorNextFlight?: boolean;
-  /** True when the app supplies a custom global-error.tsx. Disables the
-   *  default error-document shell fallback so SSR shell errors keep driving
-   *  the server-rendered global-error boundary re-render. */
-  hasCustomGlobalError?: boolean;
+  /** Report an SSR/Fizz render failure through instrumentation. */
+  onSsrError?: (error: unknown) => unknown;
+  /** Mirror inline Flight chunks into Next.js's `self.__next_f` transport, or start
+   *  mirroring once a function returns true. */
+  mirrorNextFlight?: boolean | (() => boolean);
 };
 
 type RenderAppPageHtmlResponseOptions = {
@@ -218,6 +284,7 @@ type AppPageHtmlStreamRecoveryResult = {
   htmlStream: ReadableStream<Uint8Array> | null;
   response: Response | null;
   metadataReady: Promise<void>;
+  renderComplete: Promise<void>;
   capturedRscData: Promise<ArrayBuffer> | null;
   shellErrorRecovered: boolean;
   /** React-emitted preload `Link` header (already capped). */
@@ -228,21 +295,64 @@ type RenderAppPageHtmlStreamWithRecoveryOptions<TSpecialError> = {
   onShellRendered?: () => void;
   renderErrorBoundaryResponse: (error: unknown) => Promise<Response | null>;
   renderHtmlStream: () => Promise<ReadableStream<Uint8Array> | AppSsrRenderResult>;
-  renderSpecialErrorResponse: (specialError: TSpecialError) => Promise<Response>;
+  /**
+   * The document of a special error that rejected the shell. With
+   * `caughtDocument`, boundaries in the route's tree caught it in the page's own
+   * document, which that response sends.
+   */
+  renderSpecialErrorResponse: (
+    specialError: TSpecialError,
+    caughtDocument?: AppPageCaughtShellErrorDocument,
+  ) => Promise<Response>;
   resolveSpecialError: (error: unknown) => TSpecialError | null;
+};
+
+/** The page's document, rendered with the boundaries that caught its shell error. */
+type AppPageCaughtShellErrorDocument = {
+  htmlStream: ReadableStream<Uint8Array>;
+  /** React-emitted preload `Link` header (already capped). */
+  linkHeader?: string;
 };
 
 type AppPageRscErrorTracker = {
   getCapturedError: () => unknown;
   /**
-   * Returns a NEXT_REDIRECT or NEXT_HTTP_ERROR_FALLBACK error captured during
-   * the RSC render. Read after the SSR shell promise resolves to swap a
-   * 307/404 in place of the streamed body when redirect()/notFound() throws
-   * synchronously inside a route-level Suspense boundary (loading.tsx).
+   * Returns the first NEXT_REDIRECT or NEXT_HTTP_ERROR_FALLBACK error captured
+   * during the RSC render, if any. Whether it set the render's status depends
+   * on whether it rejected the document's shell.
    */
   getCapturedSpecialError: () => unknown;
+  /**
+   * The special errors the RSC render threw with the digest of `error`. The
+   * SSR shell rejects with its own copy, decoded from the Flight digest, which
+   * loses server-side markers such as generateMetadata()'s.
+   */
+  getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
+  /**
+   * Every notFound(), forbidden() or unauthorized() the RSC render threw,
+   * whatever its status, as the boundaries in a document can catch each.
+   */
+  getCapturedAccessFallbackErrors: () => readonly unknown[];
+  isCapturedError: (error: unknown) => boolean;
+  /**
+   * Whether the RSC render threw the given error, or the error with its
+   * digest, as a `dynamic = "error"` route's request API access, which fails
+   * static generation.
+   */
+  isStaticGenerationError: (error: unknown) => boolean;
   onRenderError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown;
 };
+
+export function createAppPageSsrErrorHandler(
+  baseOnError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown,
+  isCapturedRscError: (error: unknown) => boolean,
+): (error: unknown) => unknown {
+  return (error) => {
+    if (isAppRenderAbortError(error)) return undefined;
+    if (isCapturedRscError(error)) return getNextErrorDigest(error) ?? undefined;
+    return baseOnError(error, undefined, undefined);
+  };
+}
 
 export function createAppPageFontData(options: CreateAppPageFontDataOptions): AppPageFontData {
   return {
@@ -260,21 +370,25 @@ export async function renderAppPageHtmlStream(
     scriptNonce: options.scriptNonce,
     basePath: options.basePath,
     clientTraceMetadata: options.clientTraceMetadata,
+    clientTraceMetadataMarker: options.clientTraceMetadataMarker,
     reactMaxHeadersLength: options.reactMaxHeadersLength,
     rootParams: options.rootParams,
     sideStream: options.sideStream,
     capturedRscDataRef: options.capturedRscDataRef,
     pprFallbackShellSignal: options.pprFallbackShellSignal,
+    preloadRoutePattern: options.preloadRoutePattern,
+    isBoundaryRender: options.isBoundaryRender,
     waitForAllReady: options.waitForAllReady,
     isStaticGeneration: options.isStaticGeneration,
     isForceStatic: options.isForceStatic,
+    isCacheCandidate: options.isCacheCandidate,
     initialDevServerError: options.initialDevServerError,
+    onSsrError: options.onSsrError,
     mirrorNextFlight: options.mirrorNextFlight,
-    // Only when the caller affirmatively knows there is no custom
-    // global-error.tsx; undefined (unknown) keeps reject semantics.
-    fallbackToErrorDocumentOnShellError:
-      options.fallbackToErrorDocumentOnShellError ??
-      (options.waitForAllReady !== true && options.hasCustomGlobalError === false),
+    fallbackToErrorDocumentOnShellError: options.fallbackToErrorDocumentOnShellError,
+    isServerComponentError: options.isServerComponentError,
+    isStaticGenerationError: options.isStaticGenerationError,
+    resolveCaughtNotFoundBoundaries: options.resolveCaughtNotFoundBoundaries,
     dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,
     getInitialNavigationCacheMetadata: options.getInitialNavigationCacheMetadata,
   };
@@ -293,14 +407,59 @@ export async function renderAppPageHtmlResponse(
   options: RenderAppPageHtmlResponseOptions,
 ): Promise<Response> {
   const { htmlStream, linkHeader: reactLinkHeader } = await renderAppPageHtmlStream(options);
+  return buildAppPageHtmlDocumentResponse(htmlStream, { ...options, reactLinkHeader });
+}
 
+/**
+ * Runs `clearRequestContext` once the HTTP layer has read the document to the
+ * end, or the document errors or is cancelled. `beforeClear` runs first, in
+ * each of those cases.
+ *
+ * A cancelled document keeps its request context when it runs in a unified
+ * request scope. The RSC render isn't stopped by the cancel, so Server
+ * Components that resume afterwards still call `cookies()` and `headers()`.
+ * That scope is a context object of its own for this request, so nothing else
+ * reads what is kept. Outside one, the state is module-level and is cleared.
+ */
+export function deferAppPageRequestContextCleanup(
+  htmlStream: ReadableStream<Uint8Array>,
+  clearRequestContext: () => void,
+  beforeClear?: () => void,
+): ReadableStream<Uint8Array> {
+  let cancelled = false;
+  return deferUntilStreamConsumed(
+    htmlStream,
+    () => {
+      beforeClear?.();
+      if (cancelled && isInsideUnifiedScope()) return;
+      clearRequestContext();
+    },
+    undefined,
+    () => {
+      cancelled = true;
+    },
+  );
+}
+
+export function buildAppPageHtmlDocumentResponse(
+  htmlStream: ReadableStream<Uint8Array>,
+  options: {
+    clearRequestContext: () => void;
+    fontLinkHeader?: string;
+    isEdgeRuntime?: boolean;
+    middlewareHeaders?: Headers | null;
+    reactLinkHeader?: string;
+    reactMaxHeadersLength?: number;
+    status: number;
+  },
+): Response {
   // Defer clearRequestContext() until the stream is fully consumed by the HTTP
   // layer. Calling it synchronously here would race the lazy RSC/SSR pipeline:
   // components execute while the stream is being pulled, not when the handle
   // is first returned. See: https://github.com/cloudflare/vinext/issues/660
-  const safeStream = deferUntilStreamConsumed(htmlStream, () => {
-    options.clearRequestContext();
-  });
+  const safeStream = deferAppPageRequestContextCleanup(htmlStream, () =>
+    options.clearRequestContext(),
+  );
 
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
@@ -311,7 +470,7 @@ export async function renderAppPageHtmlResponse(
 
   mergeMiddlewareResponseHeaders(headers, options.middlewareHeaders ?? null);
   const frameworkLinkHeader = buildAppPageLinkHeader(
-    reactLinkHeader,
+    options.reactLinkHeader,
     options.fontLinkHeader,
     options.reactMaxHeadersLength,
   );
@@ -332,13 +491,36 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
 ): Promise<AppPageHtmlStreamRecoveryResult> {
   try {
     const rawResult = await options.renderHtmlStream();
-    const { htmlStream, metadataReady, capturedRscData, linkHeader, shellErrorRecovered } =
-      normalizeAppSsrRenderResult(rawResult);
+    const {
+      htmlStream,
+      metadataReady,
+      renderComplete,
+      capturedRscData,
+      linkHeader,
+      shellErrorRecovered,
+      caughtShellError,
+    } = normalizeAppSsrRenderResult(rawResult);
     options.onShellRendered?.();
+    const caughtSpecialError =
+      caughtShellError === undefined ? null : options.resolveSpecialError(caughtShellError);
+    if (caughtSpecialError) {
+      return {
+        htmlStream: null,
+        response: await options.renderSpecialErrorResponse(caughtSpecialError, {
+          htmlStream,
+          linkHeader,
+        }),
+        metadataReady: resolvedMetadataReady,
+        renderComplete: renderComplete ?? resolvedMetadataReady,
+        capturedRscData: null,
+        shellErrorRecovered: false,
+      };
+    }
     return {
       htmlStream,
       response: null,
       metadataReady,
+      renderComplete: renderComplete ?? resolvedMetadataReady,
       capturedRscData,
       shellErrorRecovered: shellErrorRecovered === true,
       linkHeader,
@@ -350,6 +532,7 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
         htmlStream: null,
         response: await options.renderSpecialErrorResponse(specialError),
         metadataReady: resolvedMetadataReady,
+        renderComplete: resolvedMetadataReady,
         capturedRscData: null,
         shellErrorRecovered: false,
       };
@@ -361,6 +544,7 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
         htmlStream: null,
         response: boundaryResponse,
         metadataReady: resolvedMetadataReady,
+        renderComplete: resolvedMetadataReady,
         capturedRscData: null,
         shellErrorRecovered: false,
       };
@@ -375,6 +559,11 @@ export function createAppPageRscErrorTracker(
 ): AppPageRscErrorTracker {
   let capturedError: unknown = null;
   let capturedSpecialError: unknown = null;
+  const capturedErrors = new Set<unknown>();
+  const capturedDigests = new Set<string>();
+  const staticGenerationErrors = new Set<unknown>();
+  const staticGenerationDigests = new Set<string>();
+  const specialErrorsByDigest = new Map<string, unknown[]>();
 
   return {
     getCapturedError() {
@@ -383,22 +572,50 @@ export function createAppPageRscErrorTracker(
     getCapturedSpecialError() {
       return capturedSpecialError;
     },
+    getCapturedSpecialErrors(error) {
+      const digest = getNextErrorDigest(error);
+      return (digest !== null && specialErrorsByDigest.get(digest)) || [];
+    },
+    getCapturedAccessFallbackErrors() {
+      return Array.from(specialErrorsByDigest).flatMap(([digest, errors]) =>
+        parseNextHttpErrorDigest(digest) ? errors : [],
+      );
+    },
+    isCapturedError(error) {
+      if (capturedErrors.has(error)) return true;
+      const digest = getNextErrorDigest(error);
+      return digest !== null && capturedDigests.has(digest);
+    },
+    isStaticGenerationError(error) {
+      if (staticGenerationErrors.has(error)) return true;
+      const digest = getNextErrorDigest(error);
+      return digest !== null && staticGenerationDigests.has(digest);
+    },
     onRenderError(error, requestInfo, errorContext) {
+      const isStaticGenerationError = isStaticGenerationAccessError(error);
+      if (isStaticGenerationError) staticGenerationErrors.add(error);
       if (isNavigationSignalError(error)) {
         // Navigation signal throws (NEXT_REDIRECT, NEXT_NOT_FOUND,
-        // NEXT_HTTP_ERROR_FALLBACK) are not real failures — keep the first one
-        // so the lifecycle can swap a 307/404 in place of a streamed "Switched
-        // to client rendering" body for routes with a route-level Suspense
-        // boundary. A bare `digest` field is NOT enough: a genuine error that
-        // happens to carry a (e.g. hashed) digest is a real failure and must
-        // reach the error boundary, not masquerade as a special response.
+        // NEXT_HTTP_ERROR_FALLBACK) are not real failures, so keep the first
+        // one apart from them. A bare `digest` field is NOT enough: a genuine
+        // error that happens to carry a (e.g. hashed) digest is a real failure
+        // and must reach the error boundary, not masquerade as a special one.
         if (capturedSpecialError === null) {
           capturedSpecialError = error;
         }
       } else {
         capturedError = error;
+        capturedErrors.add(error);
       }
-      return baseOnError(error, requestInfo, errorContext);
+      const result = baseOnError(error, requestInfo, errorContext);
+      const digest = typeof result === "string" ? result : getNextErrorDigest(error);
+      if (digest !== null && !isNavigationSignalError(error)) {
+        capturedDigests.add(digest);
+        if (isStaticGenerationError) staticGenerationDigests.add(digest);
+      } else if (digest !== null) {
+        specialErrorsByDigest.set(digest, [...(specialErrorsByDigest.get(digest) ?? []), error]);
+      }
+      return result;
     },
   };
 }

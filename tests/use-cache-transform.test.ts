@@ -4,9 +4,11 @@
  * provides directive transforms and aggregates independently owned server
  * reference claims.
  */
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { describe, expect, it } from "vite-plus/test";
+import { createHash, createHmac } from "node:crypto";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { parseAst, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { APP_FIXTURE_DIR, RSC_ENTRIES } from "./helpers.js";
@@ -43,7 +45,22 @@ const fileCacheCode = [
   `}`,
 ].join("\n");
 
-async function configurePluginRsc(plugins: Plugin[]) {
+const SECURE_CACHE_EXPORT_RE = /^\$\$vinext_cache_[0-9a-f]{64}$/;
+
+// The generated-key cache lives under the project root; keep it out of the
+// checked-in fixture.
+const keyCacheRoots: string[] = [];
+function createKeyCacheRoot(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-use-cache-key-"));
+  keyCacheRoots.push(root);
+  return root;
+}
+const defaultKeyCacheRoot = createKeyCacheRoot();
+afterAll(() => {
+  for (const root of keyCacheRoots) fs.rmSync(root, { recursive: true, force: true });
+});
+
+async function configurePluginRsc(plugins: Plugin[], keyCacheRoot = defaultKeyCacheRoot) {
   const minimal = plugins.find((plugin) => plugin.name === "rsc:minimal")!;
   const configResolved = unwrapHook(minimal.configResolved)!;
   configResolved.call(minimal, {
@@ -56,7 +73,11 @@ async function configurePluginRsc(plugins: Plugin[]) {
   const useCachePlugin = plugins.find(
     (plugin) => plugin.name === "vinext:server-function-directives",
   )!;
-  unwrapHook(useCachePlugin.configResolved)!.call(useCachePlugin, { plugins });
+  unwrapHook(useCachePlugin.configResolved)!.call(useCachePlugin, {
+    plugins,
+    root: keyCacheRoot,
+    command: "build",
+  });
   // oxlint-disable-next-line typescript/no-explicit-any
   return (minimal as any).api.manager;
 }
@@ -70,9 +91,9 @@ async function configureVinext(plugins: Plugin[]) {
   );
 }
 
-async function transformRsc(source: string): Promise<string> {
+async function transformRsc(source: string, keyCacheRoot?: string): Promise<string> {
   const plugins = await getPlugins();
-  await configurePluginRsc(plugins);
+  await configurePluginRsc(plugins, keyCacheRoot);
   const plugin = plugins.find(
     (candidate) => candidate.name === "vinext:server-function-directives",
   )!;
@@ -82,6 +103,17 @@ async function transformRsc(source: string): Promise<string> {
     moduleId,
   );
   return result!.code;
+}
+
+/** Map each registered cache function's name to its wrapper options. */
+function getCacheWrapperOptionsByName(code: string): Record<string, Record<string, unknown>> {
+  const options: Record<string, Record<string, unknown>> = {};
+  for (const match of code.matchAll(
+    /registerCachedFunction\(.*?, "[^"]*:([^":]+)", "[^"]*", (\{[^}]*\})\)/g,
+  )) {
+    options[match[1]!] = JSON.parse(match[2]!);
+  }
+  return options;
 }
 
 describe("plugin-rsc inline use-cache references", () => {
@@ -137,7 +169,7 @@ describe("plugin-rsc inline use-cache references", () => {
     await unwrapHook(plugins[useServerIndex]!.transform)!.call(ssrContext, proxied!.code, moduleId);
     expect(manager.serverReferences.metaMap.get(moduleId)).toMatchObject({
       importId: moduleId,
-      exportNames: expect.arrayContaining(["getData"]),
+      exportNames: [expect.stringMatching(SECURE_CACHE_EXPORT_RE)],
     });
   });
 
@@ -177,7 +209,7 @@ describe("plugin-rsc inline use-cache references", () => {
     const merged = manager.serverReferences.metaMap.get(moduleId)!;
     expect(merged.importId).toBe(moduleId);
     expect(merged.exportNames).toContainEqual(expect.stringMatching(/action/));
-    expect(merged.exportNames).toContainEqual(expect.stringMatching(/getData/));
+    expect(merged.exportNames).toContainEqual(expect.stringMatching(SECURE_CACHE_EXPORT_RE));
     expect(merged.exportNames).toHaveLength(new Set(merged.exportNames).size);
   });
 
@@ -289,11 +321,66 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("$$VinextReactServer.registerServerReference");
     expect(result!.code).toContain("registerCachedFunction");
     expect(result!.code).toContain(JSON.stringify(expectedKey));
+    const [secureExportName] = manager.serverReferences.metaMap.get(moduleId)!.exportNames;
+    expect(secureExportName).toMatch(SECURE_CACHE_EXPORT_RE);
+    expect(result!.code).toContain(
+      JSON.stringify({
+        acceptsSecondArgument: false,
+        argumentCount: 0,
+        serverReferenceId: `${expectedKey}#${secureExportName}`,
+      }),
+    );
     expect(manager.serverReferences.metaMap.get(moduleId)).toEqual({
       importId: moduleId,
       referenceKey: expectedKey,
-      exportNames: ["$$hoist_0_getData"],
+      exportNames: [secureExportName],
     });
+    expect(result!.code).not.toContain(`${expectedKey}#$$hoist_0_getData`);
+  });
+
+  it("keys reference names on NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, else a cached generated key", async () => {
+    // Each call configures a fresh plugin instance, i.e. a separate build.
+    const buildSecureExportName = async (keyCacheRoot: string) => {
+      const code = await transformRsc(inlineCacheCode, keyCacheRoot);
+      return code.match(/\$\$vinext_cache_[0-9a-f]{64}/)![0];
+    };
+    const key = Buffer.alloc(32, 7).toString("base64");
+
+    vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", "");
+    try {
+      // Without a key, builds sharing a project reuse its cached generated
+      // key, while another project's names can't be derived from them.
+      const project = createKeyCacheRoot();
+      const generated = await buildSecureExportName(project);
+      expect(await buildSecureExportName(project)).toBe(generated);
+      expect(await buildSecureExportName(createKeyCacheRoot())).not.toBe(generated);
+
+      // Ported from Next.js: crates/next-custom-transforms/src/transforms/server_actions.rs
+      // (hash_salt is NEXT_SERVER_ACTIONS_ENCRYPTION_KEY). A pinned key makes
+      // rebuilds of identical source emit identical names, derived under a
+      // label rather than from the raw key.
+      vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", key);
+      const keyed = await buildSecureExportName(createKeyCacheRoot());
+      expect(await buildSecureExportName(createKeyCacheRoot())).toBe(keyed);
+      const relativeImportId = (await configurePluginRsc(await getPlugins())).toRelativeId(
+        moduleId,
+      );
+      const referenceSecret = createHmac("sha256", key)
+        .update("vinext use cache reference")
+        .digest();
+      expect(keyed).toBe(
+        `$$vinext_cache_${createHmac("sha256", referenceSecret)
+          .update(relativeImportId)
+          .update("\0")
+          .update("$$hoist_0_getData")
+          .digest("hex")}`,
+      );
+
+      vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", Buffer.alloc(32, 8).toString("base64"));
+      expect(await buildSecureExportName(project)).not.toBe(keyed);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("removes its claim when the directive is removed", async () => {
@@ -342,16 +429,79 @@ describe("plugin-rsc inline use-cache references", () => {
       moduleId,
     );
     expect(result).not.toBeNull();
-    expect(result!.code).toMatch(
-      /\.bind\(null,\s*\$\$cacheRuntime\.encryptCacheCaptures\(\[capturedSecret\]\)\)/,
-    );
-    expect(result!.code).not.toMatch(/\.bind\(null,\s*capturedSecret\)/);
-    expect(result!.code).toContain("const [capturedSecret] = $$hoist_encoded");
     const boundRegistration = result!.code.match(
       /registerCachedFunction\(\$\$hoist_[^,]+_getMessage\$\$impl,[^)]*\)/,
     )?.[0];
     expect(boundRegistration).toBeDefined();
     expect(boundRegistration).toContain('"argumentCount":0');
+    // The wrapper must require the encrypted captures, bound to this reference.
+    expect(boundRegistration).toContain('"captureCount":1');
+    const referenceId = boundRegistration!.match(/"serverReferenceId":("[^"]+")/)?.[1];
+    expect(referenceId).toBeDefined();
+    expect(result!.code).toContain(
+      `.bind(null, $$cacheRuntime.encryptCacheCaptures(${referenceId}, [capturedSecret]))`,
+    );
+    expect(result!.code).not.toMatch(/\.bind\(null,\s*capturedSecret\)/);
+    expect(result!.code).toContain("const [capturedSecret] = $$hoist_encoded");
+    // The enclosing cached component has no captures.
+    const outerRegistration = result!.code.match(
+      /registerCachedFunction\(\$\$hoist_[^,]+_CachedSection\$\$impl,[^)]*\)/,
+    )?.[0];
+    expect(outerRegistration).toBeDefined();
+    expect(outerRegistration).not.toContain("captureCount");
+  });
+
+  it("binds each inline function's exact captures to its own reference", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const transform = unwrapHook(plugin.transform)!;
+    const code = [
+      `export async function Page({ tenant, label }) {`,
+      `  async function getOrders() {`,
+      `    "use cache";`,
+      `    return [tenant.id, tenant.region, label];`,
+      `  }`,
+      `  async function getStatic() {`,
+      `    "use cache";`,
+      `    return 1;`,
+      `  }`,
+      `  async function getLabel() {`,
+      `    "use cache";`,
+      `    return label;`,
+      `  }`,
+      `  return [getOrders, getStatic, getLabel];`,
+      `}`,
+    ].join("\n");
+
+    const result = await transform.call(
+      { environment: { name: "rsc", mode: "build" } },
+      code,
+      moduleId,
+    );
+    const referenceIdOf = (name: string) =>
+      result!.code
+        .match(
+          new RegExp(`registerCachedFunction\\(\\$\\$hoist_\\d+_${name}\\$\\$impl,[^)]*\\)`),
+        )?.[0]
+        .match(/"serverReferenceId":("[^"]+")/)?.[1];
+    const orders = referenceIdOf("getOrders");
+    const label = referenceIdOf("getLabel");
+    expect(orders).toBeDefined();
+    expect(label).toBeDefined();
+    expect(orders).not.toBe(label);
+    // A partially captured object is one capture.
+    const ordersCall = result!.code.slice(
+      result!.code.indexOf(`encryptCacheCaptures(${orders}, [`),
+    );
+    expect(ordersCall).toMatch(/^encryptCacheCaptures\("[^"]+", \[\{[^\]]*\}, label\]\)/);
+    expect(result!.code).toContain(`encryptCacheCaptures(${label}, [label])`);
+    const captureCounts = [...result!.code.matchAll(/"captureCount":(\d+)/g)].map(
+      (match) => match[1],
+    );
+    expect(captureCounts).toEqual(["2", "1"]);
   });
 
   it.each(["ssr", "client"])(
@@ -404,6 +554,50 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("registerCachedFunction($$import_getData");
   });
 
+  it("compiles cache modules shipped inside node_modules", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives:node-modules",
+    )!;
+    const packageId = path.join(APP_FIXTURE_DIR, "node_modules", "my-pkg", "index.js");
+    const { filter } = plugin.transform as {
+      filter: { id: { include: RegExp; exclude: RegExp }; code: string };
+    };
+    expect(filter.id.include.test(packageId)).toBe(true);
+    for (const extension of [".mjs", ".mts", ".jsx", ".ts", ".tsx"]) {
+      expect(filter.id.include.test(packageId.replace(/\.js$/, extension))).toBe(true);
+    }
+    // CommonJS modules: the transform emits ES module syntax.
+    for (const extension of [".cjs", ".cts"]) {
+      expect(filter.id.include.test(packageId.replace(/\.js$/, extension))).toBe(false);
+    }
+    expect(filter.id.include.test(moduleId)).toBe(false);
+    expect(filter.id.exclude.test(packageId)).toBe(false);
+    expect(filter.code).toBe("use cache");
+    const result = await unwrapHook(plugin.transform)!.call(
+      { environment: { name: "rsc", mode: "build" } },
+      fileCacheCode,
+      packageId,
+    );
+    expect(result!.code).toContain("registerCachedFunction(getData");
+  });
+
+  it("compiles app source modules of every ES module extension", async () => {
+    const plugins = await getPlugins();
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const { filter } = plugin.transform as { filter: { id: { include: RegExp } } };
+    for (const extension of [".js", ".mjs", ".mts", ".jsx", ".ts", ".tsx"]) {
+      expect(filter.id.include.test(moduleId.replace(/\.tsx$/, extension))).toBe(true);
+    }
+    // CommonJS modules: the transform emits ES module syntax.
+    for (const extension of [".cjs", ".cts"]) {
+      expect(filter.id.include.test(moduleId.replace(/\.tsx$/, extension))).toBe(false);
+    }
+  });
+
   it("accepts configured cache kinds containing punctuation", async () => {
     const plugins = await getPlugins();
     await configurePluginRsc(plugins);
@@ -443,9 +637,10 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("registerCachedFunction(alias");
     expect(result!.code).toContain("registerCachedFunction(named");
     expect(result!.code).toContain("registerCachedFunction(imported");
-    expect(manager.serverReferences.metaMap.get(moduleId)!.exportNames).toEqual(
-      expect.arrayContaining(["direct", "alias", "named", "renamed", "default"]),
-    );
+    const exportNames = manager.serverReferences.metaMap.get(moduleId)!.exportNames;
+    expect(exportNames).toHaveLength(5);
+    for (const exportName of exportNames) expect(exportName).toMatch(SECURE_CACHE_EXPORT_RE);
+    expect(new Set(exportNames).size).toBe(5);
   });
 
   it("rejects statically known synchronous inline cached functions", async () => {
@@ -656,9 +851,20 @@ describe("plugin-rsc inline use-cache references", () => {
       "rsc:use-server",
     ]);
     const exportNames = manager.serverReferences.metaMap.get(moduleId)!.exportNames;
-    expect(exportNames).toContain("cached");
+    expect(exportNames).toContainEqual(expect.stringMatching(SECURE_CACHE_EXPORT_RE));
     expect(exportNames).toContainEqual(expect.stringMatching(/uncached/));
     expect(exportNames).toHaveLength(new Set(exportNames).size);
+
+    const ssrContext = { environment: { name: "ssr", mode: "build" } };
+    const proxyResult = await unwrapHook(plugin.transform)!.call(ssrContext, source, moduleId);
+    expect(proxyResult?.code).toContain("createServerReference");
+    expect(proxyResult?.code).toContain("#uncached");
+    expect(proxyResult?.code.match(/[$]{2}vinext_cache_[0-9a-f]{64}/g)).toHaveLength(1);
+    expect(() => parseAst(proxyResult!.code)).not.toThrow();
+    expect(manager.serverReferences.claimMap.get(moduleId).get(plugin.name).exportNames).toEqual([
+      expect.stringMatching(SECURE_CACHE_EXPORT_RE),
+      "uncached",
+    ]);
   });
 
   it("rejects conflicting file-level cache and use-server directives", async () => {
@@ -730,25 +936,99 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("$$VinextReactServer.registerServerReference");
     expect(result!.code).toContain("registerCachedFunction");
     expect(result!.code).toContain('"use cache";');
-    expect(manager.serverReferences.metaMap.get(moduleId)!.exportNames).toEqual(["getData"]);
+    const claim = manager.serverReferences.metaMap.get(moduleId)!;
+    expect(claim.exportNames).toEqual([expect.stringMatching(SECURE_CACHE_EXPORT_RE)]);
+
+    // The runtime recognizes cache functions, including bound ones, by this
+    // server reference id (`registerServerReference` sets `$$id`).
+    const { isUseCacheFunctionReference } =
+      await import("../packages/vinext/src/shims/internal/app-page-props-cache-key.js");
+    const reference = Object.assign(async () => null, {
+      $$typeof: Symbol.for("react.server.reference"),
+      $$id: `${claim.referenceKey}#${claim.exportNames[0]}`,
+    });
+    expect(isUseCacheFunctionReference(reference)).toBe(true);
   });
 
-  it("marks file-level App Page default exports after Vinext resolves the app directory", async () => {
-    const plugins = await getPlugins();
-    await configureVinext(plugins);
-    await configurePluginRsc(plugins);
-    const plugin = plugins.find(
-      (candidate) => candidate.name === "vinext:server-function-directives",
-    )!;
-    const pageId = path.join(APP_FIXTURE_DIR, "app", "page.tsx");
-    const result = await unwrapHook(plugin.transform)!.call(
-      { environment: { name: "rsc", mode: "build" } },
-      [`"use cache";`, `export default async function Page() { return null; }`].join("\n"),
-      pageId,
-    );
+  // Like Next.js (use-cache-wrapper.ts `isPageSegmentFunction`), page
+  // semantics come only from the `$$isPage` invocation marker. A cache function
+  // defined in a page module but called directly, without the marker, is an
+  // ordinary cache call: its key and Response Store replay args keep
+  // searchParams, so different queries do not collide.
+  it.each([
+    [
+      "file-level",
+      [
+        `"use cache";`,
+        `export async function generateMetadata(props) { return {}; }`,
+        `export default async function Page(props) { return null; }`,
+      ].join("\n"),
+      ["default", "generateMetadata"],
+    ],
+    [
+      "inline",
+      [
+        `export async function generateMetadata(props) { "use cache"; return {}; }`,
+        `export default async function Page(props) { "use cache"; return null; }`,
+      ].join("\n"),
+      ["$$hoist_0_generateMetadata", "$$hoist_1_Page"],
+    ],
+  ])(
+    "keeps searchParams for unmarked direct calls of %s page module cache functions",
+    async (_label, code, expectedNames) => {
+      const plugins = await getPlugins();
+      await configureVinext(plugins);
+      await configurePluginRsc(plugins);
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      const pageId = path.join(APP_FIXTURE_DIR, "app", "direct-call", "page.tsx");
+      const result = await unwrapHook(plugin.transform)!.call(
+        { environment: { name: "rsc", mode: "build" } },
+        code,
+        pageId,
+      );
 
-    expect(result?.code).toContain('"appPageDefaultExport":true');
-  });
+      // The transform emits no page-specific wrapper metadata.
+      const wrapperOptions = getCacheWrapperOptionsByName(result!.code);
+      expect(Object.keys(wrapperOptions).sort()).toEqual(expectedNames);
+      for (const options of Object.values(wrapperOptions)) {
+        expect(Object.keys(options).sort()).toEqual([
+          "acceptsSecondArgument",
+          "argumentCount",
+          "serverReferenceId",
+        ]);
+      }
+
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { makeThenableParams } =
+        await import("../packages/vinext/src/shims/thenable-params.js");
+      setCacheHandler(new MemoryCacheHandler());
+      for (const [name, options] of Object.entries(wrapperOptions)) {
+        let calls = 0;
+        const cached = registerCachedFunction(
+          async (props: { searchParams: Promise<Record<string, string>> }) => {
+            calls++;
+            return (await props.searchParams).q;
+          },
+          `${pageId}:${name}`,
+          "",
+          options,
+        );
+        const pageProps = (q: string) => ({
+          params: makeThenableParams({}),
+          searchParams: makeThenableParams({ q }),
+        });
+
+        await expect(cached(pageProps("first"))).resolves.toBe("first");
+        await expect(cached(pageProps("second"))).resolves.toBe("second");
+        expect(calls).toBe(2);
+      }
+    },
+  );
 
   it.each(["ssr", "client"])(
     "emits server-reference proxies for file-level cache exports in the %s graph",
@@ -766,7 +1046,8 @@ describe("plugin-rsc inline use-cache references", () => {
       );
       expect(result).not.toBeNull();
       expect(result!.code).toContain("createServerReference");
-      expect(result!.code).toContain("#getData");
+      expect(result!.code).toMatch(/#[$]{2}vinext_cache_[0-9a-f]{64}/);
+      expect(result!.code).not.toContain("#getData");
       expect(result!.code).not.toContain("registerCachedFunction");
       expect(result!.code).not.toContain("registerCachedServerReference");
     },
@@ -803,6 +1084,30 @@ describe("plugin-rsc inline use-cache references", () => {
       `"use cache";\nexport { generateMetadata } from "./metadata.js";`,
     );
     expect(code).toContain('"acceptsSecondArgument":true');
+  });
+
+  it("records the arity of file-level cached const functions exported by name", async () => {
+    const code = await transformRsc(
+      [
+        `"use cache";`,
+        `const getRandomValue = async () => Math.random();`,
+        `const getValue = async (previousState, formData) => formData;`,
+        `async function reassigned() {}`,
+        `reassigned = async (previousState, formData) => formData;`,
+        `export { getRandomValue, getValue as aliased, reassigned };`,
+      ].join("\n"),
+    );
+    const options = getCacheWrapperOptionsByName(code);
+    expect(options.getRandomValue).toMatchObject({
+      argumentCount: 0,
+      acceptsSecondArgument: false,
+    });
+    expect(options.aliased).toMatchObject({ argumentCount: 2, acceptsSecondArgument: true });
+    // A function declaration is a mutable binding, so its arity stays unknown.
+    expect(options.reassigned).toEqual(
+      expect.not.objectContaining({ argumentCount: expect.anything() }),
+    );
+    expect(options.reassigned).toMatchObject({ acceptsSecondArgument: true });
   });
 
   it("records when a cached function omits the second argument", async () => {

@@ -1,8 +1,15 @@
-import type { RouteManifest, RouteManifestInterception } from "../routing/app-route-graph.js";
+import {
+  decodeBrowserRouteManifest,
+  type BrowserRouteManifest,
+  type BrowserRouteManifestInterception,
+  type BrowserRouteManifestWire,
+} from "../routing/browser-route-manifest.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type { AppRouterScrollIntent } from "vinext/shims/app-router-scroll-state";
+import type { CachedRscResponse } from "vinext/shims/app-router-navigation";
+import { NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION } from "./browser-globals.js";
 
-export type NavigationRuntimeSnapshot = {
+type NavigationRuntimeSnapshot = {
   pathname: string;
   searchParams: [string, string][];
 };
@@ -10,11 +17,19 @@ export type NavigationRuntimeSnapshot = {
 export type NavigationRuntimeRscChunk = string | [3, string];
 
 export type NavigationRuntimeRscBootstrap = {
+  /** The server's App Router RSC compatibility ID for this page. */
+  compatibilityId?: string;
   done?: boolean;
   dynamicStaleTimeSeconds?: number;
   initialCacheKind?: "dynamic" | "static";
+  searchParamsFromBrowser?: boolean;
   nav?: NavigationRuntimeSnapshot;
   params?: Record<string, string | string[]>;
+  /**
+   * The query SSR rendered client pages with, sent after the head when the
+   * render turned dynamic too late for `nav` to carry it.
+   */
+  renderedSearch?: string;
   rsc: NavigationRuntimeRscChunk[];
   /**
    * Client reuse bound in seconds resolved from the initial render's completed
@@ -33,6 +48,18 @@ export type NavigationRuntimeVisibleCommitMode = "transition" | "synchronous";
 type NavigationRuntimePrefetchRouterState = {
   pathAndSearch: string;
   routeId: string;
+  /** The committed render is the not-found page of an unmatched URL. */
+  routeMiss: boolean;
+  /**
+   * The interception context the committed entry keeps from the source it was
+   * opened from, which its navigations send whatever their target.
+   */
+  sourceInterceptionContext: string | null;
+  /**
+   * The path that decides whether its navigations intercept, when that is not
+   * the current URL: an intercepting route's own tree path.
+   */
+  sourcePathname: string | null;
 };
 
 type NavigationRuntimeTraversalIntent = {
@@ -55,7 +82,7 @@ export type NavigationRuntimeNavigate = (
 ) => Promise<void>;
 
 export type NavigationRuntimeFunctions = {
-  clearNavigationCaches?: () => void;
+  clearNavigationCaches?: (options?: { pingVisibleLinks?: boolean }) => void;
   commitHashNavigation?: (
     href: string,
     historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
@@ -72,15 +99,54 @@ export type NavigationRuntimeFunctions = {
    * reset any link that is still showing a `useLinkStatus()` pending state but
    * is not the one driving this navigation (e.g. a programmatic router.push or
    * a shallow-routing transition). Registered by shims/link.tsx; decoupled
-   * through the runtime to avoid a circular import with shims/navigation.ts.
+   * through the runtime to avoid a circular import with
+   * shims/app-router-navigation.ts.
    */
   notifyLinkNavigationStart?: () => void;
   pingVisibleLinks?: () => void;
   preparePrefetchResponse?: (response: Response) => Promise<unknown>;
+  /**
+   * The visited (BFCache) response a full prefetch can be fulfilled from, and
+   * until when a navigation would still reuse it (null if it wouldn't).
+   */
+  readVisitedResponseForFullPrefetch?: (
+    rscUrls: readonly string[],
+    interceptionContext: string | null,
+    mountedSlotsHeader: string | null,
+  ) => {
+    navigatedAt: number;
+    navigationFreshUntil: number | null;
+    response: CachedRscResponse;
+  } | null;
+  claimCurrentHistoryTreeSnapshot?: (
+    historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
+    previousHistoryState: unknown,
+  ) => void;
+  commitAppOwnedHistoryStateWrite?: (
+    historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
+    previousHistoryState: unknown,
+  ) => void;
+  /**
+   * Called after a raw (non-app-owned) history.pushState/replaceState with a
+   * URL so an App Router navigation that has not committed yet is discarded,
+   * matching Next.js' ACTION_RESTORE.
+   */
+  discardPendingNavigation?: () => void;
+  /**
+   * Called before any history.pushState/replaceState so a navigation React is
+   * committing writes its URL first, as Next.js does from an insertion effect.
+   */
+  flushCommittingNavigationUrl?: () => void;
+  /**
+   * Starts loading the browser RouteManifest chunk, or joins the load in
+   * progress. Returns null once the manifest is registered. Created by
+   * createNavigationRuntimeRouteManifestLoader.
+   */
+  loadRouteManifest?: () => Promise<boolean> | null;
 };
 
 export type NavigationRuntimeBootstrap = {
-  routeManifest: RouteManifest | null;
+  routeManifest: BrowserRouteManifest | null;
   rsc: NavigationRuntimeRscBootstrap | undefined;
 };
 
@@ -89,22 +155,15 @@ export type NavigationRuntime = {
   functions: NavigationRuntimeFunctions;
 };
 
-export const NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION = "vinext.navigationRuntime";
 export const NAVIGATION_RUNTIME_KEY = Symbol.for(NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION);
 
 const ROUTE_MANIFEST_SEGMENT_GRAPH_MAP_KEYS: readonly string[] = [
-  "boundaries",
-  "defaults",
   "interceptions",
   "interceptionsBySlotId",
   "layouts",
-  "pages",
   "rootBoundaries",
-  "routeHandlers",
   "routes",
   "slotBindings",
-  "slots",
-  "templates",
 ];
 
 function createNavigationRuntime(): NavigationRuntime {
@@ -122,7 +181,7 @@ function readRuntimeWindow(): Window | null {
   return window;
 }
 
-function isNavigationRuntimeFunctions(value: unknown): value is NavigationRuntimeFunctions {
+export function isNavigationRuntimeFunctions(value: unknown): value is NavigationRuntimeFunctions {
   if (!isUnknownRecord(value)) return false;
   return (
     isOptionalRuntimeFunction(Reflect.get(value, "clearNavigationCaches")) &&
@@ -132,7 +191,13 @@ function isNavigationRuntimeFunctions(value: unknown): value is NavigationRuntim
     isOptionalRuntimeFunction(Reflect.get(value, "getPrefetchRouterState")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "notifyLinkNavigationStart")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "pingVisibleLinks")) &&
-    isOptionalRuntimeFunction(Reflect.get(value, "preparePrefetchResponse"))
+    isOptionalRuntimeFunction(Reflect.get(value, "preparePrefetchResponse")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "readVisitedResponseForFullPrefetch")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "claimCurrentHistoryTreeSnapshot")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "commitAppOwnedHistoryStateWrite")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "discardPendingNavigation")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "flushCommittingNavigationUrl")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "loadRouteManifest"))
   );
 }
 
@@ -171,24 +236,30 @@ function isNavigationRuntimeParams(value: unknown): value is Record<string, stri
 
 function isNavigationRuntimeRscBootstrap(value: unknown): value is NavigationRuntimeRscBootstrap {
   if (!isUnknownRecord(value)) return false;
+  const compatibilityId = Reflect.get(value, "compatibilityId");
   const done = Reflect.get(value, "done");
   const dynamicStaleTimeSeconds = Reflect.get(value, "dynamicStaleTimeSeconds");
   const initialCacheKind = Reflect.get(value, "initialCacheKind");
+  const searchParamsFromBrowser = Reflect.get(value, "searchParamsFromBrowser");
   const nav = Reflect.get(value, "nav");
   const params = Reflect.get(value, "params");
+  const renderedSearch = Reflect.get(value, "renderedSearch");
   const rsc = Reflect.get(value, "rsc");
   const staleTimeSeconds = Reflect.get(value, "staleTimeSeconds");
   // getNavigationRuntime() runs at bootstrap/read boundaries, not per chunk.
   // Keep full validation here so malformed ambient state is rejected before
   // hydration consumes it instead of caching a stale validation result.
   return (
+    (compatibilityId === undefined || typeof compatibilityId === "string") &&
     (done === undefined || typeof done === "boolean") &&
     isOptionalStaleTimeSeconds(dynamicStaleTimeSeconds) &&
     (initialCacheKind === undefined ||
       initialCacheKind === "dynamic" ||
       initialCacheKind === "static") &&
+    (searchParamsFromBrowser === undefined || typeof searchParamsFromBrowser === "boolean") &&
     (nav === undefined || isNavigationRuntimeSnapshot(nav)) &&
     (params === undefined || isNavigationRuntimeParams(params)) &&
+    (renderedSearch === undefined || typeof renderedSearch === "string") &&
     Array.isArray(rsc) &&
     rsc.every(isNavigationRuntimeRscChunk) &&
     isOptionalStaleTimeSeconds(staleTimeSeconds)
@@ -207,28 +278,27 @@ function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
 
-function isNavigationRuntimeInterception(value: unknown): value is RouteManifestInterception {
+function isNavigationRuntimeInterception(
+  value: unknown,
+): value is BrowserRouteManifestInterception {
   if (!isUnknownRecord(value)) return false;
   return (
     typeof value.id === "string" &&
-    typeof value.sourcePattern === "string" &&
     isReadonlyStringArray(value.sourcePatternParts) &&
-    typeof value.targetPattern === "string" &&
     isReadonlyStringArray(value.targetPatternParts) &&
     typeof value.slotId === "string" &&
     isNullableString(value.ownerLayoutId) &&
-    isNullableString(value.interceptingRouteId) &&
     isNullableString(value.targetRouteId)
   );
 }
 
 function isNavigationRuntimeInterceptionArray(
   value: unknown,
-): value is readonly RouteManifestInterception[] {
+): value is readonly BrowserRouteManifestInterception[] {
   return Array.isArray(value) && value.every(isNavigationRuntimeInterception);
 }
 
-function isNavigationRuntimeRouteManifest(value: unknown): value is RouteManifest {
+function isNavigationRuntimeRouteManifest(value: unknown): value is BrowserRouteManifest {
   if (!isUnknownRecord(value)) return false;
   const graphVersion = Reflect.get(value, "graphVersion");
   const segmentGraph = Reflect.get(value, "segmentGraph");
@@ -342,12 +412,52 @@ function ensureNavigationRuntimeRscBootstrapForRuntime(
   return rscBootstrap;
 }
 
-export function subscribeNavigationRuntimeRscChunk(
-  chunk: NavigationRuntimeRscChunk,
-): NavigationRuntime {
-  const runtime = ensureNavigationRuntime();
-  ensureNavigationRuntimeRscBootstrapForRuntime(runtime).rsc.push(chunk);
-  return runtime;
+/**
+ * The browser entry does not inline the RouteManifest: the manifest grows with
+ * every route of the app, so it lives in its own chunk that loads alongside
+ * hydration. The navigation planner needs it to classify commits (root layout
+ * changes, intercepted payloads, preserved slots), so navigations, commits and
+ * prefetches that read it wait for this load first.
+ */
+export function createNavigationRuntimeRouteManifestLoader(
+  importManifest: () => Promise<{ default: BrowserRouteManifestWire | null }>,
+): () => Promise<boolean> | null {
+  let loaded = false;
+  let reportedFailure = false;
+  let pending: Promise<boolean> | null = null;
+  return () => {
+    if (loaded) return null;
+    pending ??= importManifest()
+      .then(({ default: wire }) => {
+        registerNavigationRuntimeBootstrap({
+          routeManifest: wire === null ? null : decodeBrowserRouteManifest(wire),
+        });
+        loaded = true;
+        return true;
+      })
+      .catch((error: unknown) => {
+        // Resolves false: the waiting operation must not classify a commit or
+        // resolve an interception context without the manifest, so navigations
+        // fall back to a document navigation and prefetches are skipped. The
+        // next caller retries the load. Every navigation and prefetch retries,
+        // so report the failure once.
+        pending = null;
+        if (!reportedFailure) {
+          reportedFailure = true;
+          console.error("[vinext] Failed to load the App Router route manifest:", error);
+        }
+        return false;
+      });
+    return pending;
+  };
+}
+
+/**
+ * Starts or joins the RouteManifest load. Resolves whether it loaded, and
+ * returns null once it has (or when no App Router runtime registered a loader).
+ */
+export function loadNavigationRuntimeRouteManifest(): Promise<boolean> | null {
+  return getNavigationRuntime()?.functions.loadRouteManifest?.() ?? null;
 }
 
 export function hasAppNavigationRuntime(): boolean {

@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type ViteDevServer } from "vite";
+import { type Plugin, type ViteDevServer } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { APP_FIXTURE_DIR, fetchHtml, RSC_ENTRIES } from "./helpers.js";
+import { flattenPluginOptions } from "../packages/vinext/src/utils/plugin-options.js";
+import { APP_FIXTURE_DIR, fetchHtml, RSC_ENTRIES, testCacheDir } from "./helpers.js";
 
 describe("RSC plugin auto-registration", () => {
   let server: ViteDevServer;
@@ -18,6 +19,7 @@ describe("RSC plugin auto-registration", () => {
     const { createServer } = await import("vite");
     server = await createServer({
       root: APP_FIXTURE_DIR,
+      cacheDir: testCacheDir(APP_FIXTURE_DIR),
       configFile: false,
       plugins: [vinext({ appDir: APP_FIXTURE_DIR })],
       optimizeDeps: { holdUntilCrawlEnd: true },
@@ -53,6 +55,7 @@ describe("RSC plugin auto-registration", () => {
     const { createServer } = await import("vite");
     const deploymentServer = await createServer({
       root: APP_FIXTURE_DIR,
+      cacheDir: testCacheDir(APP_FIXTURE_DIR),
       configFile: false,
       plugins: [
         vinext({
@@ -91,6 +94,7 @@ describe("RSC plugin auto-registration", () => {
     // Should work without errors (no duplicate registration).
     const serverWithExplicitRsc = await createServer({
       root: APP_FIXTURE_DIR,
+      cacheDir: testCacheDir(APP_FIXTURE_DIR),
       configFile: false,
       plugins: [vinext({ appDir: APP_FIXTURE_DIR, rsc: false }), rsc({ entries: RSC_ENTRIES })],
       optimizeDeps: { holdUntilCrawlEnd: true },
@@ -117,6 +121,7 @@ describe("RSC plugin auto-registration", () => {
     await expect(
       createServer({
         root: APP_FIXTURE_DIR,
+        cacheDir: testCacheDir(APP_FIXTURE_DIR),
         configFile: false,
         plugins: [rsc({ entries: RSC_ENTRIES }), vinext({ appDir: APP_FIXTURE_DIR, rsc: false })],
         optimizeDeps: { holdUntilCrawlEnd: true },
@@ -136,6 +141,7 @@ describe("RSC plugin auto-registration", () => {
     await expect(
       createBuilder({
         root: APP_FIXTURE_DIR,
+        cacheDir: testCacheDir(APP_FIXTURE_DIR),
         configFile: false,
         plugins: [vinext({ appDir: APP_FIXTURE_DIR }), rsc({ entries: RSC_ENTRIES })],
         logLevel: "silent",
@@ -204,6 +210,23 @@ describe("RSC plugin auto-registration", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("does not apply auto-injected RSC plugins to auxiliary Worker environments", async () => {
+    const resolvedPlugins = (await flattenPluginOptions(
+      vinext({ appDir: APP_FIXTURE_DIR, react: false }),
+    )) as Plugin[];
+    const encryptionKeyPlugin = resolvedPlugins.find(
+      (plugin) => plugin && plugin.name === "rsc:encryption-key",
+    );
+
+    expect(encryptionKeyPlugin?.applyToEnvironment).toBeTypeOf("function");
+    expect(
+      await encryptionKeyPlugin!.applyToEnvironment!({
+        name: "responseStoreServiceBinding",
+      } as never),
+    ).toBe(false);
+    expect(await encryptionKeyPlugin!.applyToEnvironment!({ name: "rsc" } as never)).toBe(true);
   });
 });
 

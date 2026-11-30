@@ -11,10 +11,10 @@
  * THE CORRECTNESS RULE: to accumulate across pushes without persisting changesets
  * on `main`, we regenerate the full unreleased set every run, from each package's
  * last release tag to HEAD. That would collide with the publish trigger right
- * after a Version PR merges, so decideGeneration() skips a package whose
- * package.json version is already ahead of its latest tag (release merged,
- * awaiting publish) — leaving the working tree empty so the action publishes
- * instead of re-opening a PR. Recomputing from the tag each run is idempotent.
+ * after a Version PR merges, so decideGeneration() detects packages awaiting
+ * publication. If any package is awaiting publication, generation stops for the
+ * whole workspace so the action publishes instead of re-opening a PR.
+ * Recomputing from the tag each run is idempotent.
  *
  * Type → bump: feat→minor; fix/perf/revert→patch; everything else→skip;
  * any `<type>!` or `BREAKING CHANGE:` footer→major (overrides the table).
@@ -88,6 +88,9 @@ export function maxBump(a: Bump | null, b: Bump | null): Bump | null {
   return BUMP_ORDER.indexOf(a) <= BUMP_ORDER.indexOf(b) ? a : b;
 }
 
+/** A package's own tests, which never ship and so never release the package. */
+const PACKAGE_TEST_PATH = /(^|\/)tests\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+
 /** Affected publishable package names for the given changed paths, sorted. */
 export function affectedPackages(
   changedPaths: string[],
@@ -100,7 +103,9 @@ export function affectedPackages(
     const norm = path.replace(/\\/g, "/");
     for (const dir of dirs) {
       if (norm.startsWith(`${dir}/`)) {
-        affected.add(packageDirToName[dir]);
+        if (!PACKAGE_TEST_PATH.test(norm.slice(dir.length + 1))) {
+          affected.add(packageDirToName[dir]);
+        }
         break;
       }
     }
@@ -170,13 +175,28 @@ export function compareVersions(a: string, b: string): -1 | 0 | 1 {
  * one case to suppress: right after a Version PR merges, `package.json` is
  * bumped but `changeset publish` hasn't created the tag yet. Regenerating then
  * would re-pick-up the just-released commits and re-open a Version PR instead of
- * letting the publish run — so skip while the version is ahead of its tag.
+ * letting the publish run — so skip while the version is ahead of its tag, or
+ * while a tagless package is ahead of its prerelease initial version.
  */
+export type GenerationDecision = { action: "skip" | "generate"; reason: string };
+
 export function decideGeneration(
   pkgVersion: string,
   tagVersion: string | null,
-): { action: "skip" | "generate"; reason: string } {
-  if (tagVersion == null) return { action: "generate", reason: "no release tag yet" };
+  prereleaseInitialVersion: string | null = null,
+): GenerationDecision {
+  if (tagVersion == null) {
+    if (
+      prereleaseInitialVersion != null &&
+      compareVersions(pkgVersion, prereleaseInitialVersion) > 0
+    ) {
+      return {
+        action: "skip",
+        reason: `package.json (${pkgVersion}) > prerelease initial version (${prereleaseInitialVersion}); first release awaiting publish`,
+      };
+    }
+    return { action: "generate", reason: "no release tag yet" };
+  }
   if (compareVersions(pkgVersion, tagVersion) > 0) {
     return {
       action: "skip",
@@ -187,6 +207,11 @@ export function decideGeneration(
     action: "generate",
     reason: `package.json (${pkgVersion}) == tag (${tagVersion}); accumulating unreleased commits`,
   };
+}
+
+/** Publishing and versioning are mutually exclusive workspace-wide action modes. */
+export function hasPendingPublish(decisions: GenerationDecision[]): boolean {
+  return decisions.some(({ action }) => action === "skip");
 }
 
 /** Build the combined changeset file (frontmatter + bullet body). Pure. */
@@ -375,7 +400,9 @@ function firstCommit(): string {
  *
  * The changeset body *also overrides the commit's changelog message*: when the
  * body is non-empty it becomes the entry text for that commit (rendered as a
- * plain bullet, replacing the commit subject's description). An empty body keeps
+ * plain bullet, replacing the commit subject's description). A Conventional
+ * Commit body can select a patch category (`fix`, `perf`, or `revert`) without
+ * changing the declared bump. An empty body keeps
  * the original subject description and just reclassifies the type.
  */
 export type CommitOverride = {
@@ -387,6 +414,8 @@ export type CommitOverride = {
   breaking?: boolean;
   /** Changelog entry text from the changeset body; overrides the commit subject. */
   message?: string;
+  /** Scope supplied by an explicit Conventional Commit changeset body. */
+  scope?: string;
 };
 
 /** Shortest SHA prefix accepted as a changeset override filename (git's default). */
@@ -457,17 +486,19 @@ export function findOverride(sha: string, overrides: CommitOverride[]): CommitOv
  * `!` breaking marker when asked). With no `message`, the scope, description, and
  * any trailing ` (#123)` PR ref are preserved (a non-conventional subject is
  * prefixed as-is). With a `message`, it replaces the description and the scope is
- * dropped, so the changelog renders a plain `- <message>` bullet the author fully
- * controls. Pure.
+ * replaced by `messageScope` when supplied (otherwise dropped). Pure.
  */
 export function rewriteSubjectType(
   subject: string,
   type: string,
   breaking: boolean,
   message?: string,
+  messageScope?: string,
 ): string {
   const bang = breaking ? "!" : "";
-  if (message != null && message !== "") return `${type}${bang}: ${message}`;
+  if (message != null && message !== "") {
+    return `${type}${messageScope ? `(${messageScope})` : ""}${bang}: ${message}`;
+  }
   const parts = conventionalParts(subject);
   if (!parts) return `${type}${bang}: ${subject.trim()}`;
   const scope = parts.scope ? `(${parts.scope})` : "";
@@ -490,7 +521,7 @@ export function applyOverrides(commits: Commit[], overrides: CommitOverride[]): 
     if (!o) return c;
     return {
       ...c,
-      subject: rewriteSubjectType(c.subject, o.type, o.breaking === true, o.message),
+      subject: rewriteSubjectType(c.subject, o.type, o.breaking === true, o.message, o.scope),
       body: "",
     };
   });
@@ -499,7 +530,8 @@ export function applyOverrides(commits: Commit[], overrides: CommitOverride[]): 
 /**
  * Discover per-commit overrides from SHA-named changeset files in `.changeset/`.
  * Each `<sha>.md` reclassifies commit `<sha>` to the conventional type implied by
- * its frontmatter bump; a package-less one suppresses the commit (`chore`).
+ * its frontmatter bump, or a compatible patch-type body. A package-less
+ * one suppresses the commit (`chore`).
  * Returns [] when the directory is absent. CI glue.
  */
 export function loadOverrides(dir: string = CHANGESET_DIR): CommitOverride[] {
@@ -511,13 +543,23 @@ export function loadOverrides(dir: string = CHANGESET_DIR): CommitOverride[] {
     if (!commit) continue;
     const md = readFileSync(join(dir, entry.name), "utf8");
     const bump = changesetFrontmatterBump(md);
-    const { type, breaking } = bump ? bumpToOverride(bump) : { type: "chore", breaking: false }; // package-less changeset → suppress
-    const message = changesetBodyMessage(md);
+    const override = bump ? bumpToOverride(bump) : { type: "chore", breaking: false };
+    let message = changesetBodyMessage(md);
+    let scope: string | null = null;
+    // A non-breaking patch-type body can distinguish fix/perf/revert without
+    // changing the frontmatter's semver bump.
+    const parts = message ? conventionalParts(message) : null;
+    if (bump === "patch" && parts && !parts.breaking && TYPE_BUMP[parts.type] === "patch") {
+      override.type = parts.type;
+      message = parts.description;
+      scope = parts.scope;
+    }
     overrides.push({
       commit,
-      type,
-      ...(breaking ? { breaking: true } : {}),
+      type: override.type,
+      ...(override.breaking ? { breaking: true } : {}),
       ...(message ? { message } : {}),
+      ...(scope ? { scope } : {}),
     });
   }
   return overrides;
@@ -558,6 +600,15 @@ export function releaseRangeStart(name: string): string {
 export function run(): { written: string | null; bumps: Record<string, Bump> } {
   const packageDirToName = discoverPublishablePackages();
   const overrides = loadOverrides();
+  let prereleaseInitialVersions: Record<string, string> = {};
+  try {
+    const pre = JSON.parse(readFileSync(join(CHANGESET_DIR, "pre.json"), "utf8")) as {
+      initialVersions?: Record<string, string>;
+    };
+    prereleaseInitialVersions = pre.initialVersions ?? {};
+  } catch {
+    /* not in prerelease mode */
+  }
   if (overrides.length > 0) {
     console.log(
       `[create-changeset] Applying ${overrides.length} SHA-named changeset override(s): ${overrides
@@ -568,13 +619,23 @@ export function run(): { written: string | null; bumps: Record<string, Bump> } {
 
   // Per-package: decide generate-vs-skip and the diff range.
   const ranges = new Map<string, string>(); // name → `from` ref
+  const decisions: GenerationDecision[] = [];
   for (const [dir, name] of Object.entries(packageDirToName)) {
     const pkg = JSON.parse(
       readFileSync(join(REPO_ROOT, dir, "package.json"), "utf8"),
     ) as PackageJson;
-    const decision = decideGeneration(pkg.version ?? "0.0.0", latestPackageTagVersion(name));
+    const decision = decideGeneration(
+      pkg.version ?? "0.0.0",
+      latestPackageTagVersion(name),
+      prereleaseInitialVersions[name] ?? null,
+    );
     console.log(`[create-changeset] ${name}: ${decision.action} — ${decision.reason}`);
+    decisions.push(decision);
     if (decision.action === "generate") ranges.set(name, releaseRangeStart(name));
+  }
+  if (hasPendingPublish(decisions)) {
+    console.log("[create-changeset] Nothing to generate (workspace publish pending).");
+    return { written: null, bumps: {} };
   }
   if (ranges.size === 0) {
     console.log("[create-changeset] Nothing to generate (guard active for all packages).");

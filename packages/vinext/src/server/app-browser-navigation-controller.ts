@@ -15,15 +15,18 @@ import {
 } from "vinext/shims/navigation";
 import {
   claimAppRouterScrollIntentForCommit,
+  clearAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
-import type { RouteManifest } from "../routing/app-route-graph.js";
+import { withBasePath } from "vinext/shims/url-utils";
+import type { BrowserRouteManifest } from "../routing/browser-route-manifest.js";
 import { stripBasePath } from "../utils/base-path.js";
 import {
   FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
   createPendingNavigationCommit,
   createPendingNavigationCommitFromElements,
+  resolveActiveRoutePaths,
   type AppNavigationPayloadOrigin,
   type AppRouterState,
   type OperationLane,
@@ -39,10 +42,12 @@ import {
 } from "./app-browser-visible-commit.js";
 import {
   resolveServerActionOperationLane,
+  resolveServerActionReturnValue,
   shouldScheduleRefreshForDiscardedServerAction,
   type ServerActionRevalidationKind,
 } from "./app-browser-action-result.js";
 import type { AppElements } from "./app-elements.js";
+import type { InterceptionSourceIdentity } from "./navigation-planner.js";
 import type { NavigationRuntimeVisibleCommitMode } from "../client/navigation-runtime.js";
 import {
   clearAppNavigationFailureTarget,
@@ -59,9 +64,32 @@ export type PendingBrowserRouterState = {
 export type NavigationPayloadOutcome = "committed" | "no-commit" | "hard-navigate";
 type HardNavigationMode = "assign" | "replace";
 
-type BrowserNavigationCommitEffect = () => void;
+type BrowserNavigationCommitEffect = {
+  // Runs when React starts committing the render, before it changes the route
+  // tree's DOM, so the browser records the scroll position of the page being
+  // left with the entry. Next.js writes history in HistoryUpdater's insertion
+  // effect, which runs before the route tree's DOM mutations too.
+  writeHistory(options: {
+    // Keep the current URL instead of writing the navigation's own, because a
+    // raw history write has replaced it since the optimistic shell committed.
+    keepCurrentUrl: boolean;
+  }): void;
+  // Runs in the layout phase, since it notifies navigation listeners and
+  // React does not allow updates from an insertion effect.
+  publish(options: {
+    // Whether this render still holds an active render snapshot to release.
+    releaseSnapshot: boolean;
+  }): void;
+};
+
+type QueuedNavigationCommitEffect = {
+  // Null once the history write has run.
+  writeHistory: (() => void) | null;
+  publish: () => void;
+};
 
 type BrowserNavigationCommitEffectFactory = (options: {
+  activeRoutePaths: readonly string[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -85,8 +113,12 @@ type SameUrlServerActionLifecycleOptions = {
 type BrowserNavigationControllerDeps = {
   basePath?: string;
   commitClientNavigationState?: typeof commitClientNavigationState;
+  // Loads a URL as a new document once the reload-loop guard allows it.
+  navigateDocument?: (href: string, mode: HardNavigationMode) => void;
   performHardNavigation?: (href: string, mode?: HardNavigationMode) => boolean;
-  getRouteManifest?: () => RouteManifest | null;
+  getRouteManifest?: () => BrowserRouteManifest | null;
+  // Starts or joins the RouteManifest load; null once it is loaded.
+  loadRouteManifest?: () => Promise<boolean> | null;
   syncHistoryStatePreviousNextUrl?: (
     previousNextUrl: string | null,
     bfcacheIds?: Readonly<Record<string, string>> | null,
@@ -112,6 +144,7 @@ type BrowserNavigationPayloadOptions = {
   restoredBfcacheIds?: Readonly<Record<string, string>> | null;
   reuseCurrentBfcacheIds?: boolean;
   scrollIntent?: AppRouterScrollIntent | null;
+  suppliedInterceptionSource?: InterceptionSourceIdentity | null;
   targetHistoryIndex?: number | null;
   targetHref: string;
   visibleCommitMode?: NavigationRuntimeVisibleCommitMode;
@@ -130,8 +163,12 @@ type BrowserNavigationController = {
     stateRef: BrowserRouterStateRef,
   ): () => void;
   beginPendingBrowserRouterState(): PendingBrowserRouterState;
+  abandonPendingBrowserRouterState(pending: PendingBrowserRouterState | null | undefined): void;
   finalizeNavigation(navId: number, pending: PendingBrowserRouterState | null | undefined): void;
+  discardPendingNavigation(visibleState: AppRouterState | null): boolean;
+  flushCommittingNavigationUrl(): void;
   restoreHistorySnapshotVisibleState(options: {
+    restoreCopiedExternalHistoryEntry?: boolean;
     beforeCommit?: () => void;
     navId: number;
     state: AppRouterState;
@@ -149,7 +186,7 @@ type BrowserNavigationController = {
   ): Promise<unknown>;
   hmrReplaceTree(
     nextElements: Promise<AppElements>,
-    navigationSnapshot: ClientNavigationRenderSnapshot,
+    navigationSnapshot: ClientNavigationRenderSnapshot | Promise<ClientNavigationRenderSnapshot>,
   ): Promise<void>;
   /**
    * Force-drain the queued pre-paint effect for the given renderId without
@@ -160,6 +197,7 @@ type BrowserNavigationController = {
    * navigation would otherwise be lost.
    */
   drainPrePaintEffects(renderId: number): void;
+  beginNavigationRenderCommit(renderId: number): void;
   commitNavigationRender(renderId: number): void;
   clearCommittedNavigationFailureTargets(renderId: number): void;
   NavigationCommitSignal(
@@ -172,6 +210,7 @@ type BrowserNavigationController = {
       children?: ReactNode;
     },
   ): ReactNode;
+  NavigationHistoryCommit(this: void, { renderId }: { renderId: number }): null;
 };
 
 const HARD_NAVIGATION_LOOP_GUARD_KEY = "__vinext_hard_navigation_target__";
@@ -207,9 +246,18 @@ export function clearHardNavigationLoopGuard(): void {
   } catch {}
 }
 
+export function navigateDocumentDirectly(href: string, mode: HardNavigationMode): void {
+  if (mode === "replace") {
+    window.location.replace(href);
+  } else {
+    window.location.assign(href);
+  }
+}
+
 function performHardNavigationWithLoopGuard(
   href: string,
   mode: HardNavigationMode = "assign",
+  navigateDocument: (href: string, mode: HardNavigationMode) => void = navigateDocumentDirectly,
 ): boolean {
   const targetHref = normalizeBrowserHref(href);
   const currentHref = normalizeBrowserHref(window.location.href);
@@ -235,11 +283,7 @@ function performHardNavigationWithLoopGuard(
   // can still make forward progress. Only same-target reloads need a persisted
   // guard because they can re-enter this exact recovery path indefinitely.
 
-  if (mode === "replace") {
-    window.location.replace(href);
-  } else {
-    window.location.assign(href);
-  }
+  navigateDocument(href, mode);
   return true;
 }
 
@@ -274,8 +318,12 @@ export function createAppBrowserNavigationController(
   const basePath = deps.basePath ?? "";
   const commitClientNavigationStateImpl =
     deps.commitClientNavigationState ?? commitClientNavigationState;
-  const performHardNavigation = deps.performHardNavigation ?? performHardNavigationWithLoopGuard;
+  const performHardNavigation =
+    deps.performHardNavigation ??
+    ((href: string, mode?: HardNavigationMode) =>
+      performHardNavigationWithLoopGuard(href, mode, deps.navigateDocument));
   const getRouteManifest = deps.getRouteManifest ?? (() => null);
+  const loadRouteManifest = deps.loadRouteManifest ?? (() => null);
   const syncHistoryStatePreviousNextUrl = deps.syncHistoryStatePreviousNextUrl ?? (() => {});
 
   // These are plain module-level variables (inside the controller closure),
@@ -294,6 +342,12 @@ export function createAppBrowserNavigationController(
   let activeNavigationId = 0;
   let pendingUserNavigationId: number | null = null;
   let pendingUserNavigationLane: OperationLane | null = null;
+  // Set between a navigation render's insertion and layout effects, while
+  // React commits it but before its URL update has been published.
+  let committingNavigationRenderId: number | null = null;
+  // Whether a render has started committing since the pending user navigation
+  // began. From then on it is visible and can no longer be discarded.
+  let pendingUserNavigationCommitStarted = false;
   let latestHmrUpdateId = 0;
   const pendingNavigationCommits = new Map<
     number,
@@ -301,10 +355,20 @@ export function createAppBrowserNavigationController(
       committedState: AppRouterState | null;
       onCommittedState?: (state: AppRouterState) => void;
       resolve: (committed: boolean) => void;
+      targetHref: string;
     }
   >();
   const pendingNavigationFailureTargets = new Map<number, URL>();
-  const pendingNavigationPrePaintEffects = new Map<number, BrowserNavigationCommitEffect>();
+  const pendingNavigationPrePaintEffects = new Map<number, QueuedNavigationCommitEffect>();
+  // Renders whose activateNavigationSnapshot() has not been balanced yet.
+  const snapshotRenderIds = new Set<number>();
+  // The visible URL of the pending user navigation's optimistic shell, once
+  // that detached render has committed.
+  let pendingUserNavigationShellHref: string | null = null;
+  // A raw history write after the optimistic shell committed retires the
+  // navigation's own URL: its authoritative render still commits, but keeps
+  // the URL the write set, as in Next.js.
+  let retiredNavigationUrl: { navigationId: number; href: string } | null = null;
 
   let setBrowserRouterState: Dispatch<AppRouterState | Promise<AppRouterState>> | null = null;
   let browserRouterStateRef: BrowserRouterStateRef | null = null;
@@ -357,6 +421,9 @@ export function createAppBrowserNavigationController(
     activeNavigationId += 1;
     pendingUserNavigationId = activeNavigationId;
     pendingUserNavigationLane = null;
+    pendingUserNavigationCommitStarted = false;
+    pendingUserNavigationShellHref = null;
+    retiredNavigationUrl = null;
     return activeNavigationId;
   }
 
@@ -419,6 +486,20 @@ export function createAppBrowserNavigationController(
     }
   }
 
+  // A started hard navigation leaves its pending state unresolved, like
+  // Next.js's MPA navigation: resolving it would commit the old tree and the
+  // navigation's transition (dropping useTransition's isPending) before unload.
+  function abandonPendingBrowserRouterState(
+    pending: PendingBrowserRouterState | null | undefined,
+  ): void {
+    if (!pending || pending.settled) return;
+
+    pending.settled = true;
+    if (activePendingBrowserRouterState === pending) {
+      activePendingBrowserRouterState = null;
+    }
+  }
+
   function finalizeNavigation(
     navId: number,
     pending: PendingBrowserRouterState | null | undefined,
@@ -428,15 +509,109 @@ export function createAppBrowserNavigationController(
     if (isCurrentNavigation(navId)) {
       pendingUserNavigationId = null;
       pendingUserNavigationLane = null;
+      // Server action redirects reuse this navigation id without
+      // beginNavigation(), so its retired URL must not outlive it.
+      pendingUserNavigationShellHref = null;
+      retiredNavigationUrl = null;
       clearPendingPathname(navId);
     }
   }
 
-  function queuePrePaintNavigationEffect(renderId: number, effect: (() => void) | null): void {
-    if (!effect) {
+  /**
+   * Discard the user navigation that has not committed yet, keeping
+   * `visibleState` (the committed tree) on screen. Next.js does the same when
+   * a raw history.pushState/replaceState dispatches ACTION_RESTORE: the
+   * pending action is marked discarded and the restore commits the current
+   * tree in a transition, which replaces the navigation's suspended one.
+   * Returns whether a navigation was discarded.
+   */
+  function discardPendingNavigation(visibleState: AppRouterState | null): boolean {
+    // Once a render of the navigation starts committing, the destination is
+    // visible and later history writes (including from its own layout
+    // effects) land on top of it, so there is nothing left to discard.
+    if (pendingUserNavigationId === null || pendingUserNavigationCommitStarted) {
+      return false;
+    }
+
+    if (pendingUserNavigationShellHref !== null) {
+      // The optimistic shell is already visible. Next.js treats its commit as
+      // the navigation's, so the write lands on top of it and the content
+      // still streams in. Keep the navigation but retire its URL, and release
+      // its pending renders' snapshots so hooks read the URL just written.
+      retiredNavigationUrl = {
+        navigationId: pendingUserNavigationId,
+        href: pendingUserNavigationShellHref,
+      };
+      for (const renderId of pendingNavigationPrePaintEffects.keys()) {
+        releaseRenderSnapshot(renderId);
+      }
+      return false;
+    }
+
+    activeNavigationId += 1;
+    pendingUserNavigationId = null;
+    pendingUserNavigationLane = null;
+    // The discarded destination never shows, so neither its hash target nor
+    // the top-of-page fallback that navigateClientSide schedules may scroll.
+    clearAppRouterScrollIntent();
+
+    // These renders will never mount their NavigationCommitSignal, so release
+    // their render snapshots here; hooks then read the URL the history write
+    // just committed. Their commit effects would only do the same, since the
+    // navigation id above is no longer current.
+    for (const renderId of pendingNavigationPrePaintEffects.keys()) {
+      pendingNavigationPrePaintEffects.delete(renderId);
+      releaseRenderSnapshot(renderId);
+    }
+    clearCommittedNavigationFailureTargets(nextNavigationRenderId);
+    settleNavigationCommits(nextNavigationRenderId, false);
+
+    if (visibleState && setBrowserRouterState) {
+      const setter = setBrowserRouterState;
+      startTransition(() => {
+        setter(visibleState);
+      });
+    }
+    return true;
+  }
+
+  /**
+   * Publish the URL update of a navigation render React is committing right
+   * now. Its history entry is already written, but publishing normally runs in
+   * NavigationCommitSignal's layout effect, after the route's own layout
+   * effects. Called before a raw history write from such an effect, so the
+   * write is published on top of the destination's.
+   */
+  function flushCommittingNavigationUrl(): void {
+    if (committingNavigationRenderId !== null) {
+      drainPrePaintEffects(committingNavigationRenderId);
+    }
+  }
+
+  function releaseRenderSnapshot(renderId: number): void {
+    if (snapshotRenderIds.delete(renderId)) {
+      commitClientNavigationStateImpl(undefined, { releaseSnapshot: true });
+    }
+  }
+
+  function isRetiredNavigationUrl(navId: number, targetHref: string): boolean {
+    // A redirect hop renders a different URL, including one that only adds a
+    // hash, which still becomes visible.
+    return (
+      retiredNavigationUrl !== null &&
+      retiredNavigationUrl.navigationId === navId &&
+      retiredNavigationUrl.href === normalizeBrowserHref(targetHref)
+    );
+  }
+
+  function writeNavigationRenderHistory(renderId: number): void {
+    const effect = pendingNavigationPrePaintEffects.get(renderId);
+    const writeHistory = effect?.writeHistory;
+    if (!effect || !writeHistory) {
       return;
     }
-    pendingNavigationPrePaintEffects.set(renderId, effect);
+    effect.writeHistory = null;
+    writeHistory();
   }
 
   /**
@@ -458,10 +633,13 @@ export function createAppBrowserNavigationController(
 
       pendingNavigationPrePaintEffects.delete(id);
       if (id === upToRenderId) {
-        effect();
+        // The history write has already run unless React never started
+        // committing this render (the dev recovery boundary replaced it).
+        effect.writeHistory?.();
+        effect.publish();
       } else {
         // Superseded navigations still need to balance the snapshot counter.
-        commitClientNavigationStateImpl(undefined, { releaseSnapshot: true });
+        releaseRenderSnapshot(id);
       }
     }
   }
@@ -486,7 +664,31 @@ export function createAppBrowserNavigationController(
     }
   }
 
+  /**
+   * Runs when React starts committing a render, before it changes the route
+   * tree's DOM, and writes the render's history entry.
+   */
+  function beginNavigationRenderCommit(renderId: number): void {
+    committingNavigationRenderId = renderId;
+    // The optimistic shell is a detached commit: the authoritative render
+    // that follows is still pending, so it does not end discardability.
+    const committingCommit = pendingNavigationCommits.get(renderId);
+    const committingOperation = committingCommit?.committedState?.activeOperation;
+    if (
+      committingCommit &&
+      committingOperation?.navigationCommitKind === "detached" &&
+      committingOperation.navigationId === pendingUserNavigationId
+    ) {
+      pendingUserNavigationShellHref = normalizeBrowserHref(committingCommit.targetHref);
+    } else {
+      pendingUserNavigationCommitStarted = true;
+    }
+    clearCommittedNavigationFailureTargets(renderId);
+    writeNavigationRenderHistory(renderId);
+  }
+
   function commitNavigationRender(renderId: number): void {
+    committingNavigationRenderId = null;
     drainPrePaintEffects(renderId);
     settleNavigationCommits(renderId, true);
   }
@@ -504,14 +706,25 @@ export function createAppBrowserNavigationController(
 
   async function hmrReplaceTree(
     nextElements: Promise<AppElements>,
-    navigationSnapshot: ClientNavigationRenderSnapshot,
+    pendingNavigationSnapshot:
+      | ClientNavigationRenderSnapshot
+      | Promise<ClientNavigationRenderSnapshot>,
   ): Promise<void> {
+    // Claim the generation before the snapshot (read from the response
+    // headers) resolves, so an older update still decoding cannot commit.
     const hmrUpdateId = ++latestHmrUpdateId;
     const startedDuringUserNavigation = pendingUserNavigationLane === "navigation";
     if (!hasBrowserRouterState()) return;
 
     const currentState = getBrowserRouterState();
     const renderId = allocateRenderId();
+    // Await both so a failed response does not leave either rejection unobserved.
+    // Approval below reads the RouteManifest, so its load joins them.
+    const [navigationSnapshot, , routeManifestLoaded] = await Promise.all([
+      pendingNavigationSnapshot,
+      nextElements,
+      loadRouteManifest(),
+    ]);
     const pending = await createPendingNavigationCommit({
       currentState,
       nextElements,
@@ -530,6 +743,15 @@ export function createAppBrowserNavigationController(
     // initialized-setter error.
     if (!hasBrowserRouterState()) return;
 
+    // Without the RouteManifest the update cannot be classified; reload it.
+    // The snapshot path has basePath stripped.
+    if (routeManifestLoaded === false) {
+      performHardNavigation(
+        withBasePath(createSnapshotPathAndSearch(navigationSnapshot), basePath),
+      );
+      return;
+    }
+
     const approval = approveHmrVisibleCommit({
       currentState: getBrowserRouterState(),
       pending,
@@ -537,10 +759,30 @@ export function createAppBrowserNavigationController(
       targetHref: createSnapshotPathAndSearch(navigationSnapshot),
     });
     if (approval.approvedCommit) {
-      dispatchSynchronousVisibleCommit(approval.approvedCommit);
+      // Commit as a transition, like Next.js's hmrRefresh. An urgent update
+      // that suspends replaces revealed content with the nearest Suspense
+      // fallback, which shrinks the document and clamps the scroll position.
+      const approvedHmrCommit = approval.approvedCommit;
+      startTransition(() => {
+        dispatchVisibleCommit(approvedHmrCommit);
+      });
     } else if (approval.decision.disposition === "hard-navigate") {
       performHardNavigation(createSnapshotPathAndSearch(navigationSnapshot));
     }
+  }
+
+  /**
+   * Rendered before the route tree (see createAppRouteTree). Insertion effects
+   * run in the mutation phase, in tree order, after each component's own
+   * subtree mutations, so this one runs before React changes the route tree's
+   * DOM. An effect on NavigationCommitSignal itself would run after them.
+   */
+  function NavigationHistoryCommit(this: void, { renderId }: { renderId: number }): null {
+    useInsertionEffect(() => {
+      beginNavigationRenderCommit(renderId);
+    }, [renderId]);
+
+    return null;
   }
 
   function NavigationCommitSignal(
@@ -553,10 +795,6 @@ export function createAppBrowserNavigationController(
       children?: ReactNode;
     },
   ): ReactNode {
-    useInsertionEffect(() => {
-      clearCommittedNavigationFailureTargets(renderId);
-    }, [renderId]);
-
     useLayoutEffect(() => {
       commitNavigationRender(renderId);
 
@@ -576,6 +814,7 @@ export function createAppBrowserNavigationController(
     commit: ApprovedVisibleCommit,
     pendingRouterState: PendingBrowserRouterState | null,
     visibleCommitMode: NavigationRuntimeVisibleCommitMode,
+    republishPendingRouterState: boolean,
   ): void {
     const setter = getBrowserRouterStateSetter();
     const pendingCommit = pendingNavigationCommits.get(renderId);
@@ -592,9 +831,13 @@ export function createAppBrowserNavigationController(
       // resolving the deferred promise is normally sufficient. A same-path
       // search+hash response whose visible tree is unchanged can be retained by
       // React without mounting the new NavigationCommitSignal, though. In that
-      // narrow synchronous mode, publish the resolved state directly as well;
-      // the signal's layout effect remains the authority for URL and scroll
-      // effects, including when the response suspends or changes the tree.
+      // narrow case, publish the resolved state directly as well; the signal's
+      // commit effects remain the authority for URL and scroll effects,
+      // including when the response suspends or changes the tree. The publish
+      // stays a transition: the payload can still be resolving, and a sync
+      // render that suspends replaces the visible page with the nearest
+      // Suspense fallback. This branch ignores visibleCommitMode: its only
+      // "synchronous" caller (gesture push) never has a pending router state.
       if (pendingRouterState.settled) return;
       const committedState = captureCandidateState(
         applyApprovedVisibleCommit(getBrowserRouterState(), commit),
@@ -604,20 +847,20 @@ export function createAppBrowserNavigationController(
       if (activePendingBrowserRouterState === pendingRouterState) {
         activePendingBrowserRouterState = null;
       }
-      if (visibleCommitMode === "synchronous") {
-        flushSync(() => {
+      if (republishPendingRouterState) {
+        startTransition(() => {
           setter(committedState);
         });
       }
       return;
     }
 
-    // This is intentionally distinct from dispatchSynchronousVisibleCommit
-    // below: that path's callers (HMR, history traversal) already run inside a
-    // synchronous event-handler/effect context where React flushes the plain
-    // setter itself, whereas the gesture commit fires after an `await` inside a
-    // held async transition and must be forced out with flushSync. Don't
-    // consolidate the two.
+    // This is intentionally distinct from dispatchVisibleCommit
+    // below: that helper leaves priority to its callers (history traversal
+    // calls it inside its own flushSync; HMR and same-URL action revalidation
+    // wrap it in startTransition), whereas the gesture commit fires after an
+    // `await` inside a held async transition and must be forced out here with
+    // flushSync. Don't consolidate the two.
     if (visibleCommitMode === "synchronous") {
       flushSync(() => {
         const committedState = captureCandidateState(
@@ -636,7 +879,8 @@ export function createAppBrowserNavigationController(
     });
   }
 
-  function dispatchSynchronousVisibleCommit(commit: ApprovedVisibleCommit): void {
+  /** Calls the setter directly; the caller chooses the update's priority. */
+  function dispatchVisibleCommit(commit: ApprovedVisibleCommit): void {
     const setter = getBrowserRouterStateSetter();
     setter(applyApprovedVisibleCommit(getBrowserRouterState(), commit));
   }
@@ -659,7 +903,6 @@ export function createAppBrowserNavigationController(
         elements: options.restoredState.elements,
         interception: options.restoredState.interception,
         interceptionContext: options.restoredState.interceptionContext,
-        layoutFlags: options.restoredState.layoutFlags,
         layoutIds: options.restoredState.layoutIds,
         navigationSnapshot: options.restoredState.navigationSnapshot,
         operation,
@@ -683,14 +926,25 @@ export function createAppBrowserNavigationController(
   }
 
   function restoreHistorySnapshotVisibleState(options: {
+    restoreCopiedExternalHistoryEntry?: boolean;
     beforeCommit?: () => void;
     navId: number;
     state: AppRouterState;
     targetHref: string;
   }): boolean {
-    if (!isSnapshotTargetHref(basePath, options.state.navigationSnapshot, options.targetHref)) {
+    if (
+      !options.restoreCopiedExternalHistoryEntry &&
+      !isSnapshotTargetHref(basePath, options.state.navigationSnapshot, options.targetHref)
+    ) {
       return false;
     }
+
+    // A user pushState entry copies the current App Router tree while exposing a
+    // different URL to navigation hooks. Approve restoration against the copied
+    // tree's route, then let commitClientNavigationState publish the browser URL.
+    const approvalTargetHref = options.restoreCopiedExternalHistoryEntry
+      ? createSnapshotPathAndSearch(options.state.navigationSnapshot)
+      : options.targetHref;
 
     const currentState = getBrowserRouterState();
     const pending = createRestoredHistorySnapshotCommit({
@@ -704,7 +958,7 @@ export function createAppBrowserNavigationController(
       pending,
       routeManifest: getRouteManifest(),
       startedNavigationId: options.navId,
-      targetHref: options.targetHref,
+      targetHref: approvalTargetHref,
     });
 
     if (approval.approvedCommit === null) {
@@ -712,7 +966,7 @@ export function createAppBrowserNavigationController(
     }
 
     options.beforeCommit?.();
-    dispatchSynchronousVisibleCommit(approval.approvedCommit);
+    dispatchVisibleCommit(approval.approvedCommit);
     return true;
   }
 
@@ -742,7 +996,7 @@ export function createAppBrowserNavigationController(
     }
   }
 
-  function shouldForceSynchronousCommit(options: BrowserNavigationPayloadOptions): boolean {
+  function shouldRepublishPendingRouterState(options: BrowserNavigationPayloadOptions): boolean {
     if (options.actionType === "traverse") return false;
     if (options.historyUpdateMode === undefined) return false;
     if (options.scrollIntent?.hash == null) return false;
@@ -752,6 +1006,22 @@ export function createAppBrowserNavigationController(
   async function renderNavigationPayload(
     options: BrowserNavigationPayloadOptions,
   ): Promise<NavigationPayloadOutcome> {
+    // Approval reads the RouteManifest. Without it the commit cannot be
+    // classified: the navigation that still owns the router loads as a
+    // document instead, and a superseded one commits nothing.
+    const routeManifestLoad = loadRouteManifest();
+    if (routeManifestLoad !== null && !(await routeManifestLoad)) {
+      settlePendingBrowserRouterState(options.pendingRouterState);
+      consumeAppRouterScrollIntent(options.scrollIntent ?? null);
+      if (isCurrentNavigation(options.navId)) {
+        performHardNavigation(
+          options.targetHref,
+          options.historyUpdateMode === "push" ? "assign" : "replace",
+        );
+      }
+      return "no-commit";
+    }
+
     if (options.navId === pendingUserNavigationId) {
       pendingUserNavigationLane = options.operationLane;
     }
@@ -768,10 +1038,10 @@ export function createAppBrowserNavigationController(
         committedState: null,
         onCommittedState: options.onCommittedState,
         resolve,
+        targetHref: options.targetHref,
       });
     });
 
-    let snapshotActivated = false;
     try {
       // Preparation is historical: identities and the started commit version
       // come from the initiating state. Approval below intentionally stays live
@@ -787,6 +1057,7 @@ export function createAppBrowserNavigationController(
         renderId,
         restoredBfcacheIds: options.restoredBfcacheIds,
         reuseCurrentBfcacheIds: options.reuseCurrentBfcacheIds,
+        suppliedInterceptionSource: options.suppliedInterceptionSource,
         type: options.actionType,
       };
       const pending =
@@ -817,18 +1088,29 @@ export function createAppBrowserNavigationController(
         }
         pendingNavigationCommits.delete(renderId);
         resolveCommitted?.(false);
-        consumeAppRouterScrollIntent(options.scrollIntent ?? null);
+        // A detached shell shares its navigation's scroll intent, which the
+        // navigation's own payload commits or consumes.
+        if (options.navigationCommitKind !== "detached") {
+          consumeAppRouterScrollIntent(options.scrollIntent ?? null);
+        }
         return "no-commit";
       }
 
       if (approval.decision.disposition === "hard-navigate") {
-        settlePendingBrowserRouterState(options.pendingRouterState);
         pendingNavigationFailureTargets.delete(renderId);
         pendingNavigationCommits.delete(renderId);
         consumeAppRouterScrollIntent(options.scrollIntent ?? null);
-        if (performHardNavigation(options.targetHref)) {
+        // Like Next.js's completeHardNavigation, only a push adds a history entry.
+        if (
+          performHardNavigation(
+            options.targetHref,
+            options.historyUpdateMode === "push" ? "assign" : "replace",
+          )
+        ) {
+          abandonPendingBrowserRouterState(options.pendingRouterState);
           return "hard-navigate";
         }
+        settlePendingBrowserRouterState(options.pendingRouterState);
         if (failureTarget) {
           clearAppNavigationFailureTarget(failureTarget);
         }
@@ -839,43 +1121,67 @@ export function createAppBrowserNavigationController(
       if (approvedCommit === null) {
         throw new Error("[vinext] Commit decision did not approve a visible commit");
       }
-
-      queuePrePaintNavigationEffect(
-        renderId,
-        options.createNavigationCommitEffect({
-          bfcacheIds: approvedCommit.action.bfcacheIds,
-          href: options.targetHref,
-          historyUpdateMode: options.historyUpdateMode,
-          navId: options.navId,
-          params: options.params,
-          previousNextUrl: approvedCommit.previousNextUrl,
-          targetHistoryIndex: options.targetHistoryIndex,
-        }),
+      // History metadata describes the tree that will actually become visible,
+      // including planner-approved retained slots and BFCache identities. The
+      // raw response action can mark those slots default/unmatched even though
+      // the reducer preserves their active content.
+      const approvedVisibleState = applyApprovedVisibleCommit(
+        getBrowserRouterState(),
+        approvedCommit,
       );
+
+      const commitEffect = options.createNavigationCommitEffect({
+        activeRoutePaths: resolveActiveRoutePaths(approvedVisibleState.slotBindings),
+        bfcacheIds: approvedVisibleState.bfcacheIds,
+        href: options.targetHref,
+        historyUpdateMode: options.historyUpdateMode,
+        navId: options.navId,
+        params: options.params,
+        previousNextUrl: approvedCommit.previousNextUrl,
+        targetHistoryIndex: options.targetHistoryIndex,
+      });
+      pendingNavigationPrePaintEffects.set(renderId, {
+        writeHistory: () => {
+          // Decided at commit: the URL can be retired while this render is pending.
+          commitEffect.writeHistory({
+            keepCurrentUrl: isRetiredNavigationUrl(options.navId, options.targetHref),
+          });
+        },
+        publish: () => {
+          commitEffect.publish({ releaseSnapshot: snapshotRenderIds.delete(renderId) });
+        },
+      });
       claimAppRouterScrollIntentForCommit(options.scrollIntent, renderId);
-      activateNavigationSnapshot();
-      snapshotActivated = true;
+      // The render snapshot gives hooks this navigation's URL while it renders.
+      // A retired URL is not becoming visible, so hooks read the current one.
+      if (!isRetiredNavigationUrl(options.navId, options.targetHref)) {
+        activateNavigationSnapshot();
+        snapshotRenderIds.add(renderId);
+      }
       dispatchApprovedVisibleCommit(
         renderId,
         approvedCommit,
         options.pendingRouterState,
-        shouldForceSynchronousCommit(options)
-          ? "synchronous"
-          : (options.visibleCommitMode ?? "transition"),
+        options.visibleCommitMode ?? "transition",
+        shouldRepublishPendingRouterState(options),
       );
       if (options.navigationResponseCompletion) {
         // Keep the live Flight branch streaming. If React commits it normally,
         // NavigationCommitSignal removes this render from the pending map
         // before the cache tee reaches EOF. A retained optimistic subtree can
         // otherwise leave the fully received candidate uncommitted; publish it
-        // synchronously only as that terminal recovery path.
+        // again only as that terminal recovery path. The update must stay a
+        // transition: the cache tee can end while the payload is still
+        // resolving (a client module still loading, or a busy main thread),
+        // and a sync render that suspends replaces the visible page with the
+        // nearest Suspense fallback.
         void options.navigationResponseCompletion.then(
           () => {
             if (!isCurrentNavigation(options.navId) || !hasBrowserRouterState()) return;
             const pendingCommit = pendingNavigationCommits.get(renderId);
             const committedState = pendingCommit?.committedState;
             if (!committedState) return;
-            flushSync(() => {
+            startTransition(() => {
               getBrowserRouterStateSetter()(committedState);
             });
           },
@@ -886,7 +1192,7 @@ export function createAppBrowserNavigationController(
       pendingNavigationFailureTargets.delete(renderId);
       pendingNavigationPrePaintEffects.delete(renderId);
       pendingNavigationCommits.delete(renderId);
-      if (snapshotActivated) {
+      if (snapshotRenderIds.delete(renderId)) {
         commitClientNavigationStateImpl(options.navId);
       }
       settlePendingBrowserRouterState(options.pendingRouterState);
@@ -907,6 +1213,19 @@ export function createAppBrowserNavigationController(
     const currentState = actionInitiationState ?? getBrowserRouterState();
     const startedNavigationId = lifecycleOptions?.startedNavigationId ?? activeNavigationId;
     const targetHref = lifecycleOptions?.targetHref ?? window.location.href;
+    const routeManifestLoad = loadRouteManifest();
+    if (routeManifestLoad !== null && !(await routeManifestLoad)) {
+      // The commit cannot be classified without the RouteManifest. An action
+      // that still owns the router reloads, like a hard-navigate decision
+      // below; a superseded one is discarded like a no-commit decision.
+      // Either way the action ran, so its caller gets its result.
+      if (isCurrentNavigation(startedNavigationId)) {
+        performHardNavigation(targetHref);
+      } else {
+        notifyDiscardedServerActionRevalidation(lifecycleOptions);
+      }
+      return resolveServerActionReturnValue(returnValue);
+    }
     const {
       approvedCommit,
       decision,
@@ -933,10 +1252,10 @@ export function createAppBrowserNavigationController(
 
     if (decision.disposition === "hard-navigate") {
       // Same-URL action hard navigations do not expose a navigation outcome to
-      // callers. If the loop guard blocks, the degraded state is still the
-      // existing return contract: no visible commit and no action value.
+      // callers. Like Next.js, the action still settles with its own result:
+      // the loop guard can block the navigation, so the document may stay.
       performHardNavigation(targetHref);
-      return undefined;
+      return resolveServerActionReturnValue(returnValue);
     }
 
     if (approvedCommit) {
@@ -955,13 +1274,13 @@ export function createAppBrowserNavigationController(
         // See the same-URL hard-navigation note above. The guard result is
         // deliberately not surfaced through the server-action return channel.
         performHardNavigation(targetHref);
-        return undefined;
+        return resolveServerActionReturnValue(returnValue);
       }
 
       if (latestApproval.approvedCommit) {
         const approvedRevalidationCommit = latestApproval.approvedCommit;
         startTransition(() => {
-          dispatchSynchronousVisibleCommit(approvedRevalidationCommit);
+          dispatchVisibleCommit(approvedRevalidationCommit);
         });
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
@@ -978,14 +1297,7 @@ export function createAppBrowserNavigationController(
     // update was skipped due to a superseding navigation. That preserves the
     // existing caller contract; a future Phase 2 router state model could make
     // skipped UI updates observable to the caller without conflating them here.
-    if (returnValue) {
-      if (!returnValue.ok) {
-        throw returnValue.data;
-      }
-      return returnValue.data;
-    }
-
-    return undefined;
+    return resolveServerActionReturnValue(returnValue);
   }
 
   function attachBrowserRouterState(
@@ -1017,14 +1329,19 @@ export function createAppBrowserNavigationController(
     waitForBrowserRouterStateReady,
     attachBrowserRouterState,
     beginPendingBrowserRouterState,
+    abandonPendingBrowserRouterState,
     finalizeNavigation,
+    discardPendingNavigation,
+    flushCommittingNavigationUrl,
     restoreHistorySnapshotVisibleState,
     renderNavigationPayload,
     commitSameUrlNavigatePayload,
     hmrReplaceTree,
     drainPrePaintEffects,
+    beginNavigationRenderCommit,
     commitNavigationRender,
     clearCommittedNavigationFailureTargets,
     NavigationCommitSignal,
+    NavigationHistoryCommit,
   };
 }

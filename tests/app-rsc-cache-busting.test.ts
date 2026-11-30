@@ -2,14 +2,22 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   applyRscCompatibilityIdHeader,
   applyRscDeploymentIdHeader,
+  canonicalizeLoadingShellRscRequestHeaders,
+  canonicalizePrewarmableRscRequestHeaders,
   computeRscCacheBustingSearchParam,
+  createCanonicalLoadingShellRscRequestHeaders,
+  createCanonicalRscRequestHeaders,
+  createCanonicalRscRequestUrl,
+  createRscRedirectLocation,
   createRscRequestHeaders,
   createRscRequestUrl,
   createServerActionRequestUrl,
   isRscCompatibilityIdCompatible,
   resolveInvalidRscCacheBustingRequest,
   setRscCacheBustingSearchParam,
+  keepOnlyValidatedRscCacheBustingSearchParam,
   stripRscCacheBustingSearchParam,
+  VINEXT_RSC_BUILD_ID_HEADER,
   VINEXT_RSC_COMPATIBILITY_ID_HEADER,
   VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM,
   VINEXT_RSC_RENDER_MODE_HEADER,
@@ -18,7 +26,6 @@ import {
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
   FLIGHT_HEADERS,
-  VINEXT_CLIENT_REUSE_MANIFEST_HEADER,
   VINEXT_RSC_STATE_FINGERPRINT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { fnv1a64 } from "../packages/vinext/src/utils/hash.js";
@@ -57,6 +64,88 @@ describe("App Router RSC cache-busting", () => {
     );
   });
 
+  it("builds the exact canonical full deploy-warmer request", () => {
+    const headers = createCanonicalRscRequestHeaders("dpl_123");
+
+    expect(Object.fromEntries(headers)).toEqual({
+      accept: "text/x-component",
+      rsc: "1",
+      "x-deployment-id": "dpl_123",
+    });
+    expect(createCanonicalRscRequestUrl("/cached/intro?tab=latest")).toBe(
+      "/cached/intro?tab=latest&_rsc",
+    );
+  });
+
+  it("builds the deterministic loading-shell request identity", async () => {
+    const headers = createCanonicalLoadingShellRscRequestHeaders("dpl_123");
+    expect(Object.fromEntries(headers)).toEqual({
+      accept: "text/x-component",
+      "next-router-prefetch": "1",
+      "next-router-segment-prefetch": "1",
+      rsc: "1",
+      "x-deployment-id": "dpl_123",
+      "x-vinext-rsc-render-mode": "prefetch-loading-shell",
+    });
+    await expect(createRscRequestUrl("/cached/intro", headers)).resolves.toBe(
+      "/cached/intro?_rsc=9qLBDIU2NgN178cB",
+    );
+
+    const contextual = createRscRequestHeaders({
+      deploymentId: "dpl_123",
+      nextUrl: "/source",
+      prefetchRouterState: { pathAndSearch: "/source", routeId: "route:/source" },
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+    contextual.set("next-router-segment-prefetch", "1");
+    expect(canonicalizeLoadingShellRscRequestHeaders(contextual)).toBe(true);
+    expect(Object.fromEntries(contextual)).toEqual(Object.fromEntries(headers));
+  });
+
+  it("normalizes full prefetch and navigation headers to the warmer shape", async () => {
+    const headers = createRscRequestHeaders({
+      deploymentId: "dpl_123",
+      nextUrl: "/source",
+      prefetchRouterState: { pathAndSearch: "/source", routeId: "route:/source" },
+    });
+    headers.set("next-router-segment-prefetch", "1");
+
+    expect(canonicalizePrewarmableRscRequestHeaders(headers)).toBe(true);
+    expect(Object.fromEntries(headers)).toEqual({
+      accept: "text/x-component",
+      rsc: "1",
+      "x-deployment-id": "dpl_123",
+    });
+    await expect(createRscRequestUrl("/cached/intro", headers)).resolves.toBe("/cached/intro?_rsc");
+  });
+
+  it("keeps a navigation's mounted layouts out of its canonical cache key", async () => {
+    // Only a render that's never stored reads the header, so a shared dispatch
+    // keeps it for that render, and no cache key or Vary names it.
+    const headers = createRscRequestHeaders({
+      mountedLayoutsHeader: "0123456789abcdef",
+      routerState: { pathAndSearch: "/source", routeId: "route:/source" },
+    });
+
+    expect(canonicalizePrewarmableRscRequestHeaders(headers)).toBe(true);
+    expect(headers.get("x-vinext-mounted-layouts")).toBe("0123456789abcdef");
+    await expect(createRscRequestUrl("/cached/intro", headers)).resolves.toBe("/cached/intro?_rsc");
+    expect(VINEXT_RSC_VARY_HEADER.toLowerCase()).not.toContain("x-vinext-mounted-layouts");
+  });
+
+  it("does not canonicalize partial, intercepted, or mounted-slot payloads", () => {
+    for (const headers of [
+      createRscRequestHeaders({ renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL }),
+      createRscRequestHeaders({ interceptionContext: "/source" }),
+      createRscRequestHeaders({ interceptionId: "modal" }),
+      createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" }),
+    ]) {
+      const before = Array.from(headers);
+      expect(canonicalizePrewarmableRscRequestHeaders(headers)).toBe(false);
+      expect(Array.from(headers)).toEqual(before);
+    }
+  });
+
   it("uses the canonical route URL for root RSC navigations", async () => {
     // Ported from Next.js: test/e2e/app-dir/navigation/navigation.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/navigation/navigation.test.ts
@@ -71,6 +160,39 @@ describe("App Router RSC cache-busting", () => {
     const headers = createRscRequestHeaders();
 
     await expect(createRscRequestUrl("/docs/", headers)).resolves.toBe("/docs/?_rsc");
+  });
+
+  // Ported from Next.js:
+  // packages/next/src/client/components/router-reducer/fetch-server-response.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/router-reducer/fetch-server-response.ts
+  it("addresses static export Flight payloads as .txt files", async () => {
+    vi.stubGlobal("window", {});
+    try {
+      await withEnvVar("NODE_ENV", "production", async () => {
+        await withEnvVar("__NEXT_CONFIG_OUTPUT", "export", async () => {
+          const headers = createRscRequestHeaders({ routerState: null });
+          await expect(createRscRequestUrl("/", headers)).resolves.toBe("/index.txt");
+          await expect(createRscRequestUrl("/docs/", headers)).resolves.toBe("/docs/index.txt");
+          await expect(createRscRequestUrl("/docs?tab=api", headers)).resolves.toBe(
+            "/docs.txt?tab=api",
+          );
+          await expect(createRscRequestUrl("//a//attacker.example/z", headers)).resolves.toBe(
+            "/.//a//attacker.example/z.txt",
+          );
+          await withEnvVar("__NEXT_ROUTER_BASEPATH", "/docs", async () => {
+            await expect(createRscRequestUrl("/docs", headers)).resolves.toBe("/docs/index.txt");
+            await expect(createRscRequestUrl("/docs?tab=api", headers)).resolves.toBe(
+              "/docs/index.txt?tab=api",
+            );
+            await expect(createRscRequestUrl("/docs/about", headers)).resolves.toBe(
+              "/docs/about.txt",
+            );
+          });
+        });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("preserves encoded spaces while adding the RSC cache-busting query", async () => {
@@ -119,7 +241,7 @@ describe("App Router RSC cache-busting", () => {
 
     try {
       const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
-      const legacyHash = fnv1a64("0,0,0,0,0,slot:modal:/,0");
+      const legacyHash = fnv1a64("0,0,0,0,0,0,slot:modal:/,0");
 
       await expect(createRscRequestUrl("/photos/42", headers)).resolves.toBe(
         `/photos/42?_rsc=${legacyHash}`,
@@ -164,18 +286,46 @@ describe("App Router RSC cache-busting", () => {
     expect(headers.get("next-url")).toBe("/current");
   });
 
+  it("keeps request URLs for pathnames that start with // on the app origin", async () => {
+    // A pathname such as "//a//attacker.example/z" (from the local href
+    // "/.//a//attacker.example/z") must stay a path. Next.js fetches the full
+    // same-origin URL, so the request never treats "a" as a host.
+    const origin = "https://app.example";
+    const headers = createRscRequestHeaders();
+    const resolve = (requestUrl: string) => new URL(requestUrl, `${origin}/current`);
+
+    for (const requestUrl of [
+      await createRscRequestUrl("//a//attacker.example/z?tab=1#hash", headers),
+      createCanonicalRscRequestUrl("//a//attacker.example/z?tab=1"),
+      createServerActionRequestUrl("//a//attacker.example/z?tab=1#hash"),
+    ]) {
+      expect(requestUrl.startsWith("//")).toBe(false);
+      expect(resolve(requestUrl).origin).toBe(origin);
+      expect(resolve(requestUrl).pathname).toBe("//a//attacker.example/z");
+      expect(resolve(requestUrl).searchParams.get("tab")).toBe("1");
+    }
+
+    // Backslashes are path separators in special-scheme URLs.
+    expect(resolve(createServerActionRequestUrl("\\\\a\\attacker.example")).href).toBe(
+      `${origin}//a/attacker.example`,
+    );
+    // Absolute URLs keep their path in full.
+    expect(
+      resolve(createServerActionRequestUrl("https://app.example//a//attacker.example/z")).href,
+    ).toBe(`${origin}//a//attacker.example/z`);
+
+    await expect(
+      createRscRedirectLocation(
+        "/.//a//attacker.example/z",
+        new Request(`${origin}/photos?_rsc`, { headers: createCanonicalRscRequestHeaders() }),
+      ),
+    ).resolves.toBe(`${origin}/.//a//attacker.example/z?_rsc`);
+  });
+
   it("keeps server action POSTs on the visible route URL", () => {
     // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
     expect(createServerActionRequestUrl("/server?name=alice#section")).toBe("/server?name=alice");
-  });
-
-  it("attaches client reuse manifests without making them shared cache variants", async () => {
-    const manifestHeader = '{"entries":[]}';
-    const headers = createRscRequestHeaders({ clientReuseManifestHeader: manifestHeader });
-
-    expect(headers.get(VINEXT_CLIENT_REUSE_MANIFEST_HEADER)).toBe(manifestHeader);
-    await expect(createRscRequestUrl("/dashboard", headers)).resolves.toBe("/dashboard?_rsc");
   });
 
   it("changes the hash when a varying header changes", async () => {
@@ -281,13 +431,19 @@ describe("App Router RSC cache-busting", () => {
     expect(response?.headers.get("Location")).toBe("/photos/42.rsc?_rsc");
   });
 
-  it("accepts RSC requests without cache-busting params when no variant headers are present", async () => {
+  it("keeps the canonical URL of a // pathname on the app origin", async () => {
     const headers = createRscRequestHeaders();
-    const request = new Request("https://example.com/photos/42.rsc?tab=latest", { headers });
+    const request = new Request("https://example.com/.//other.invalid/landing.rsc?_rsc=stale", {
+      headers,
+    });
 
-    await expect(
-      resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request }),
-    ).resolves.toBeNull();
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request,
+    });
+
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("Location")).toBe("/.//other.invalid/landing.rsc?_rsc");
   });
 
   it("redirects HTML-path RSC requests without cache-busting params to a separate URL", async () => {
@@ -313,9 +469,75 @@ describe("App Router RSC cache-busting", () => {
     ).resolves.toBeNull();
   });
 
-  it("accepts legacy FNV cache-busting params during rolling upgrades", async () => {
+  // Ported from Next.js: test/e2e/app-dir/segment-cache/cdn-cache-busting/cdn-cache-busting.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/cdn-cache-busting/cdn-cache-busting.test.ts
+  it("accepts only definitive canonical request identities", async () => {
+    const fullHeaders = createCanonicalRscRequestHeaders();
+    const fullRequest = new Request("https://example.com/photos/42?_rsc", {
+      headers: fullHeaders,
+    });
+    await expect(
+      resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request: fullRequest }),
+    ).resolves.toBeNull();
+
+    const loadingHeaders = createCanonicalLoadingShellRscRequestHeaders();
+    const loadingPath = await createRscRequestUrl("/photos/42", loadingHeaders);
+    expect(loadingPath).toBe("/photos/42?_rsc=9qLBDIU2NgN178cB");
+    const loadingRequest = new Request(`https://example.com${loadingPath}`, {
+      headers: loadingHeaders,
+    });
+    await expect(
+      resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request: loadingRequest }),
+    ).resolves.toBeNull();
+
+    const bareLoadingResponse = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request: new Request("https://example.com/photos/42?_rsc", { headers: loadingHeaders }),
+    });
+    expect(bareLoadingResponse?.status).toBe(307);
+    expect(bareLoadingResponse?.headers.get("location")).toBe(loadingPath);
+
+    const contextual = createCanonicalLoadingShellRscRequestHeaders();
+    contextual.set("next-url", "/source");
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request: new Request("https://example.com/photos/42?_rsc", { headers: contextual }),
+    });
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("location")).toMatch(/_rsc=.+/);
+  });
+
+  it("preserves full and loading-shell identities across same-origin RSC redirects", async () => {
+    const fullHeaders = createCanonicalRscRequestHeaders();
+    await expect(
+      createRscRedirectLocation(
+        "/redirected?tab=1",
+        new Request("https://example.com/photos/42?_rsc", { headers: fullHeaders }),
+      ),
+    ).resolves.toBe("https://example.com/redirected?tab=1&_rsc");
+
+    const loadingHeaders = createCanonicalLoadingShellRscRequestHeaders();
+    await expect(
+      createRscRedirectLocation(
+        "/redirected?tab=1",
+        new Request("https://example.com/photos/42?_rsc", { headers: loadingHeaders }),
+      ),
+    ).resolves.toBe("https://example.com/redirected?tab=1&_rsc=9qLBDIU2NgN178cB");
+  });
+
+  it("redirects bare loading-shell requests to their varying identity", async () => {
+    const headers = createCanonicalLoadingShellRscRequestHeaders();
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request: new Request("https://example.com/photos/42?_rsc", { headers }),
+    });
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("location")).toMatch(/_rsc=.+/);
+  });
+
+  it("accepts the FNV cache-busting param that clients without Web Crypto send", async () => {
     const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
-    const legacyHash = fnv1a64("0,0,0,0,0,slot:modal:/");
+    const legacyHash = fnv1a64("0,0,0,0,0,0,slot:modal:/,0");
     const request = new Request(`https://example.com/photos/42.rsc?_rsc=${legacyHash}`, {
       headers,
     });
@@ -325,27 +547,155 @@ describe("App Router RSC cache-busting", () => {
     ).resolves.toBeNull();
   });
 
-  it("accepts previous SHA cache-busting params after adding a varying header", async () => {
+  it("redirects hashes computed without a position of the current layout", async () => {
     const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
-    const previousHash = await sha256CacheBustingHash("0,0,0,0,0,slot:modal:/");
+    const currentHash = await computeRscCacheBustingSearchParam(headers);
+    for (const previousInput of ["0,0,0,0,0,slot:modal:/", "0,0,0,0,0,0,slot:modal:/"]) {
+      for (const previousHash of [
+        await sha256CacheBustingHash(previousInput),
+        fnv1a64(previousInput),
+      ]) {
+        const response = await resolveInvalidRscCacheBustingRequest({
+          isRscRequest: true,
+          request: new Request(`https://example.com/photos/42.rsc?_rsc=${previousHash}`, {
+            headers,
+          }),
+        });
+
+        expect(response?.status).toBe(307);
+        expect(response?.headers.get("Location")).toBe(`/photos/42.rsc?_rsc=${currentHash}`);
+      }
+    }
+  });
+
+  it("escapes commas so header values cannot move between positions", async () => {
+    const headers = createRscRequestHeaders({ nextUrl: "/a,b\\c" });
+    await expect(computeRscCacheBustingSearchParam(headers)).resolves.toBe(
+      await sha256CacheBustingHash("0,0,0,/a\\,b\\\\c,0,0,0,0"),
+    );
+
+    // Without escaping, these headers would serialize as the ones above.
+    const shifted = new Headers({
+      RSC: "1",
+      "Next-Url": "/a",
+      "X-Vinext-Interception-Context": "b\\c",
+    });
+    shifted.set(VINEXT_RSC_STATE_FINGERPRINT_HEADER, "0");
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request: new Request(
+        `https://example.com${await createRscRequestUrl("/photos/42", headers)}`,
+        { headers: shifted },
+      ),
+    });
+    expect(response?.status).toBe(307);
+  });
+
+  it("keeps a literal 0 header value apart from an absent header", async () => {
+    const prefetch = new Headers({
+      RSC: "1",
+      "Next-Router-Prefetch": "1",
+      "Next-Router-State-Tree": encodeURIComponent(
+        JSON.stringify({ pathAndSearch: "/", routeId: "route:/" }),
+      ),
+    });
+    await expect(computeRscCacheBustingSearchParam(prefetch)).resolves.toBe(
+      await sha256CacheBustingHash(`1,0,${prefetch.get("Next-Router-State-Tree")},0,0,0,0,0`),
+    );
+
+    const withNextUrl = new Headers(prefetch);
+    withNextUrl.set("Next-Url", "0");
+    await expect(computeRscCacheBustingSearchParam(withNextUrl)).resolves.toBe(
+      await sha256CacheBustingHash(`1,0,${prefetch.get("Next-Router-State-Tree")},\\0,0,0,0,0`),
+    );
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request: new Request(
+        `https://example.com${await createRscRequestUrl("/photos/42", prefetch)}`,
+        { headers: withNextUrl },
+      ),
+    });
+    expect(response?.status).toBe(307);
+
+    // The trailing state fingerprint is hashed only when its header is present.
+    const withFingerprint = new Headers(prefetch);
+    withFingerprint.set(VINEXT_RSC_STATE_FINGERPRINT_HEADER, "0");
+    await expect(computeRscCacheBustingSearchParam(withFingerprint)).resolves.toBe(
+      await sha256CacheBustingHash(`1,0,${prefetch.get("Next-Router-State-Tree")},0,0,0,0,0,\\0`),
+    );
+  });
+
+  it("does not accept the same values under a layout with fewer positions", async () => {
+    const intercepted = createRscRequestHeaders({
+      interceptionContext: "/feed",
+      mountedSlotsHeader: "slot:modal:/feed",
+      routerState: { pathAndSearch: "/feed", routeId: "route:/feed" },
+    });
+    const fingerprint = intercepted.get(VINEXT_RSC_STATE_FINGERPRINT_HEADER)!;
+    const loadingShell = createCanonicalLoadingShellRscRequestHeaders();
+    const cases = [
+      {
+        source: intercepted,
+        forged: new Headers({
+          RSC: "1",
+          "Next-Url": "0,/feed,0,slot:modal:/feed",
+          "X-Vinext-Mounted-Slots": fingerprint,
+        }),
+      },
+      {
+        source: loadingShell,
+        forged: new Headers({
+          RSC: "1",
+          "Next-Router-Prefetch": "1",
+          "Next-Router-Segment-Prefetch": "1",
+          [VINEXT_RSC_STATE_FINGERPRINT_HEADER]: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+        }),
+      },
+    ];
+    for (const { source, forged } of cases) {
+      const response = await resolveInvalidRscCacheBustingRequest({
+        isRscRequest: true,
+        request: new Request(
+          `https://example.com${await createRscRequestUrl("/photos/42", source)}`,
+          { headers: forged },
+        ),
+      });
+      expect(response?.status).toBe(307);
+    }
+  });
+
+  it("canonicalizes interception id requests whose hash omits the id", async () => {
+    const interceptionId = "interception:slot:modal:/feed:/feed->/photos/:id";
+    const headers = createRscRequestHeaders({
+      interceptionContext: "/feed",
+      interceptionId,
+    });
+    const previousHash = await sha256CacheBustingHash("0,0,0,0,/feed,0,0");
+    const currentHash = await computeRscCacheBustingSearchParam(headers);
     const request = new Request(`https://example.com/photos/42.rsc?_rsc=${previousHash}`, {
       headers,
     });
 
-    await expect(
-      resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request }),
-    ).resolves.toBeNull();
+    const response = await resolveInvalidRscCacheBustingRequest({
+      isRscRequest: true,
+      request,
+    });
+
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("Location")).toBe(`/photos/42.rsc?_rsc=${currentHash}`);
   });
 
-  it("accepts the prior bare navigation query after adding the state fingerprint", async () => {
+  it("redirects a bare query that omits the state fingerprint", async () => {
     const headers = createRscRequestHeaders({
       routerState: { pathAndSearch: "/current", routeId: "route:/current" },
     });
     const request = new Request("https://example.com/photos/42?_rsc", { headers });
 
-    await expect(
-      resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request }),
-    ).resolves.toBeNull();
+    const response = await resolveInvalidRscCacheBustingRequest({ isRscRequest: true, request });
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("Location")).toBe(
+      `/photos/42?_rsc=${await computeRscCacheBustingSearchParam(headers)}`,
+    );
   });
 
   it("ignores non-RSC and mutating requests", async () => {
@@ -369,7 +719,7 @@ describe("App Router RSC cache-busting", () => {
     // Mirrors Next.js App Router's base Vary header:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/app-page/module.ts
     expect(VINEXT_RSC_VARY_HEADER).toBe(
-      "RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch, Next-Url, X-Vinext-Interception-Context, X-Vinext-Mounted-Slots, X-Vinext-Rsc-Render-Mode, X-Vinext-Rsc-State-Fingerprint",
+      "RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch, Next-Url, X-Vinext-Interception-Context, X-Vinext-Interception-Id, X-Vinext-Mounted-Slots, X-Vinext-Rsc-Render-Mode, X-Vinext-Rsc-State-Fingerprint",
     );
     expect(VINEXT_RSC_VARY_HEADER.split(", ")).not.toContain("Accept");
     expect(FLIGHT_HEADERS).toContain(VINEXT_RSC_STATE_FINGERPRINT_HEADER.toLowerCase());
@@ -391,6 +741,16 @@ describe("App Router RSC cache-busting", () => {
     );
 
     expect(headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("compat-env");
+  });
+
+  it("applies the built RSC identity to response headers", () => {
+    const headers = new Headers();
+
+    withEnvVar("__VINEXT_RSC_BUILD_IDENTITY", "build-a", () =>
+      applyRscCompatibilityIdHeader(headers),
+    );
+
+    expect(headers.get(VINEXT_RSC_BUILD_ID_HEADER)).toBe("build-a");
   });
 
   it("leaves the Next.js deployment ID header out of compatibility-only response headers", () => {
@@ -426,11 +786,13 @@ describe("App Router RSC cache-busting", () => {
 
   it("removes a spoofed compatibility ID header when no framework ID is available", () => {
     const headers = new Headers({
+      [VINEXT_RSC_BUILD_ID_HEADER]: "spoofed-build",
       [VINEXT_RSC_COMPATIBILITY_ID_HEADER]: "spoofed-compat",
     });
 
-    applyRscCompatibilityIdHeader(headers, "");
+    applyRscCompatibilityIdHeader(headers, "", "");
 
+    expect(headers.has(VINEXT_RSC_BUILD_ID_HEADER)).toBe(false);
     expect(headers.has(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe(false);
   });
 
@@ -445,5 +807,19 @@ describe("App Router RSC cache-busting", () => {
 
   it("treats missing response compatibility IDs as compatible only when the client has none", () => {
     expect(isRscCompatibilityIdCompatible("compat-a", null)).toBe(true);
+  });
+});
+
+describe("keepOnlyValidatedRscCacheBustingSearchParam", () => {
+  it.each([
+    ["?tab=1&_rsc=abc&_rsc=ignored&%5Frsc=encoded", true, "?_rsc=abc"],
+    ["?%5Frsc=abc&tab=1", true, "?_rsc=abc"],
+    ["?tab=1&_rsc=", true, "?_rsc"],
+    ["?tab=1", true, ""],
+    ["?tab=1&_rsc=abc", false, ""],
+  ])("reduces %s (RSC: %s) to %j", (search, isRscRequest, expected) => {
+    const url = new URL(`https://example.test/page${search}`);
+    keepOnlyValidatedRscCacheBustingSearchParam(url, isRscRequest);
+    expect(url.search).toBe(expected);
   });
 });

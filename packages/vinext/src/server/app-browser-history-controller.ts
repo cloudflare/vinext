@@ -1,13 +1,23 @@
 import {
   RestorableClientStateController,
+  clearHistoryStateTreeSnapshotId,
+  createAppOwnedHistoryState,
+  createExternalHistoryStatePreservingMetadata,
   createHistoryStateWithNavigationMetadata,
+  createHistoryStateWithTreeSnapshotClaim,
+  createHistoryStateWithTreeSnapshotId,
+  isExternalHistoryState,
+  isHistoryStateTreeSnapshotClaimed,
+  readHistoryStateActiveRoutePaths,
   readHistoryStateBfcacheIds,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
+  readHistoryStateTreeSnapshotId,
   resolveHistoryTraversalIntent,
   type BfcacheIdMap,
   type HistoryTraversalIntent,
 } from "./app-history-state.js";
+import type { RouterHistoryWriteLanding } from "vinext/shims/navigation";
 import type { AppRouterState } from "./app-browser-state.js";
 import type { HistoryUpdateMode } from "./app-browser-navigation-controller.js";
 
@@ -17,6 +27,7 @@ import type { HistoryUpdateMode } from "./app-browser-navigation-controller.js";
  * falls back to reading the same facts off the live history entry.
  */
 type VisibleNavigationMetadata = {
+  activeRoutePaths: readonly string[] | null;
   bfcacheIds: BfcacheIdMap | null;
   previousNextUrl: string | null;
 };
@@ -28,10 +39,10 @@ type AppBrowserHistoryControllerDeps = {
   readHistoryState: () => unknown;
   /** Reads `window.location.href`. Injected so the controller stays unit-testable. */
   readCurrentHref: () => string;
-  /** Wraps `pushHistoryStateWithoutNotify(state, "", href)`. */
-  pushHistoryState: (state: unknown, href: string) => void;
-  /** Wraps `replaceHistoryStateWithoutNotify(state, "", href)`. */
-  replaceHistoryState: (state: unknown, href?: string) => void;
+  /** Wraps `pushHistoryStateWithoutNotify(state, "", href, land)`. */
+  pushHistoryState: (state: unknown, href: string, land?: RouterHistoryWriteLanding) => void;
+  /** Wraps `replaceHistoryStateWithoutNotify(state, "", href, land)`. */
+  replaceHistoryState: (state: unknown, href?: string, land?: RouterHistoryWriteLanding) => void;
   readVisibleNavigationMetadata: () => VisibleNavigationMetadata | null;
 };
 
@@ -49,11 +60,13 @@ export type RestorableSnapshotCandidate = {
 
 type RestoreHistorySnapshotOptions = {
   historyState: unknown;
+  preferExternalSnapshot?: boolean;
   stageClientParams: (params: Record<string, string | string[]>) => void;
   approveVisibleRestore: (candidate: RestorableSnapshotCandidate) => boolean;
 };
 
 type CommitNavigationHistoryOptions = {
+  activeRoutePaths: readonly string[];
   bfcacheIds: BfcacheIdMap;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -98,10 +111,30 @@ function stripVinextScrollState(state: unknown): unknown {
  */
 export class AppBrowserHistoryController {
   readonly #restorableClientState: RestorableClientStateController<AppRouterState>;
+  // Unlike traversal-index snapshots, a tree explicitly copied by raw/hash
+  // history can remain reachable for the document lifetime. Keep one current
+  // candidate and promote only ids claimed by those history writes; ordinary
+  // renders are released when the candidate advances.
+  readonly #treeSnapshots = new Map<string, AppRouterState>();
+  readonly #treeSnapshotClaimCounts = new Map<string, number>();
+  readonly #treeSnapshotClaimByHistoryIndex = new Map<number, string>();
+  // History state outlives the document, but the trees its ids name live only
+  // in this document's memory. A per-document prefix keeps an id that an
+  // earlier document wrote (before a reload or hard navigation) from naming a
+  // tree of this one; such an entry falls back to rendering its URL.
+  readonly #treeSnapshotIdPrefix = createDocumentTreeSnapshotIdPrefix();
   readonly #readHistoryState: () => unknown;
   readonly #readCurrentHref: () => string;
-  readonly #pushHistoryState: (state: unknown, href: string) => void;
-  readonly #replaceHistoryState: (state: unknown, href?: string) => void;
+  readonly #pushHistoryState: (
+    state: unknown,
+    href: string,
+    land?: RouterHistoryWriteLanding,
+  ) => void;
+  readonly #replaceHistoryState: (
+    state: unknown,
+    href?: string,
+    land?: RouterHistoryWriteLanding,
+  ) => void;
   readonly #readVisibleNavigationMetadata: () => VisibleNavigationMetadata | null;
 
   // Highest app-owned traversal index we know about (`#next`) versus the index
@@ -110,6 +143,20 @@ export class AppBrowserHistoryController {
   // still continue from the highest known app history.
   #currentHistoryTraversalIndex: number | null;
   #nextHistoryTraversalIndex: number;
+  #currentTreeSnapshotId: string | null = null;
+  #nextTreeSnapshotId = 0;
+  #treeSnapshotIdPendingFreshState: string | null = null;
+  // Entries a raw push copied before their tree was remembered. The next
+  // remembered tree is theirs too, so it is also stored at their indices.
+  readonly #historyIndicesAwaitingTreeSnapshot = new Set<number>();
+  // Whether a committed render (hydration, a navigation once its history write
+  // has landed, or a traversal, snapshot restore or refresh commit) has yet to
+  // remember its tree. Only then does an entry without a live tree await it.
+  #treeSnapshotPending = true;
+  // The entry a raw push made while that render was pending. If it is still
+  // the current entry when the tree is remembered, it claims the tree, like a
+  // raw push made on a settled page.
+  #historyIndexAwaitingTreeClaim: number | null = null;
 
   constructor(deps: AppBrowserHistoryControllerDeps) {
     this.#readHistoryState = deps.readHistoryState;
@@ -185,13 +232,224 @@ export class AppBrowserHistoryController {
 
   invalidateRestorableClientState(): void {
     this.#restorableClientState.invalidateClientState();
+    const historyTreeSnapshotId = readHistoryStateTreeSnapshotId(this.#readHistoryState());
+    this.#treeSnapshotIdPendingFreshState =
+      historyTreeSnapshotId !== null && this.#treeSnapshots.has(historyTreeSnapshotId)
+        ? historyTreeSnapshotId
+        : null;
   }
 
   rememberHistoryStateSnapshot(state: AppRouterState): void {
+    // An authoritative render completes the optimistic shell its navigation
+    // committed first. In Next.js both share one tree whose data fills in, so
+    // every entry that remembered the shell (including the shell's own entry
+    // after a shallow history write moved on) must restore the full tree.
+    const previousState = this.readCurrentTreeSnapshot();
+    const previousOperation = previousState?.activeOperation;
+    if (
+      previousState &&
+      previousOperation?.navigationCommitKind === "detached" &&
+      state.activeOperation?.navigationCommitKind === "authoritative" &&
+      state.activeOperation.navigationId === previousOperation.navigationId
+    ) {
+      this.#restorableClientState.replaceHistoryStateSnapshots(previousState, state);
+    }
+    // The snapshot cache evicts the oldest insertion first, so the older
+    // entries awaiting this tree go in before the current one.
+    for (const historyIndex of this.#historyIndicesAwaitingTreeSnapshot) {
+      this.#restorableClientState.rememberHistoryStateSnapshot({ historyIndex, state });
+    }
+    this.#historyIndicesAwaitingTreeSnapshot.clear();
     this.#restorableClientState.rememberHistoryStateSnapshot({
       historyIndex: this.#currentHistoryTraversalIndex,
       state,
     });
+    this.#treeSnapshotPending = false;
+    const historyTreeSnapshotId = readHistoryStateTreeSnapshotId(this.#readHistoryState());
+    // A refresh, revalidation, or HMR render updates the backing state for the
+    // copied tree that was visible when client caches were invalidated. Reuse
+    // that identity exactly once so every raw history entry that copied it sees
+    // fresh server elements. Ordinary renders allocate a distinct identity;
+    // otherwise same-index replace navigations could overwrite an older copied
+    // tree that remains reachable in forward history.
+    const updatesExistingTree =
+      historyTreeSnapshotId !== null &&
+      this.#treeSnapshots.has(historyTreeSnapshotId) &&
+      (historyTreeSnapshotId === this.#treeSnapshotIdPendingFreshState ||
+        this.#treeSnapshotClaimCounts.has(historyTreeSnapshotId));
+    const treeSnapshotId = updatesExistingTree
+      ? historyTreeSnapshotId
+      : `${this.#treeSnapshotIdPrefix}:${this.#nextTreeSnapshotId++}`;
+    this.#treeSnapshotIdPendingFreshState = null;
+    const previousTreeSnapshotId = this.#currentTreeSnapshotId;
+    this.#currentTreeSnapshotId = treeSnapshotId;
+    this.#treeSnapshots.set(treeSnapshotId, state);
+    const claimingHistoryIndex = this.#historyIndexAwaitingTreeClaim;
+    this.#historyIndexAwaitingTreeClaim = null;
+    const claimsTree =
+      claimingHistoryIndex !== null &&
+      claimingHistoryIndex === this.#currentHistoryTraversalIndex &&
+      claimingHistoryIndex === readHistoryStateTraversalIndex(this.#readHistoryState());
+    if (claimsTree) {
+      this.#claimTreeSnapshotAtHistoryIndex(claimingHistoryIndex, treeSnapshotId);
+    }
+    if (
+      previousTreeSnapshotId !== null &&
+      previousTreeSnapshotId !== treeSnapshotId &&
+      !this.#treeSnapshotClaimCounts.has(previousTreeSnapshotId)
+    ) {
+      this.#treeSnapshots.delete(previousTreeSnapshotId);
+    }
+    if (claimsTree) {
+      this.#replaceHistoryState(
+        createHistoryStateWithTreeSnapshotClaim(
+          createHistoryStateWithTreeSnapshotId(this.#readHistoryState(), treeSnapshotId),
+          true,
+        ),
+      );
+    } else if (historyTreeSnapshotId !== treeSnapshotId) {
+      this.#replaceHistoryState(
+        createHistoryStateWithTreeSnapshotId(this.#readHistoryState(), treeSnapshotId),
+      );
+    }
+  }
+
+  /** The router state of the most recently committed render, if any. */
+  readCurrentTreeSnapshot(): AppRouterState | null {
+    if (this.#currentTreeSnapshotId === null) return null;
+    return this.#treeSnapshots.get(this.#currentTreeSnapshotId) ?? null;
+  }
+
+  isCurrentExternalHistoryTree(historyState: unknown): boolean {
+    const treeSnapshotId = readHistoryStateTreeSnapshotId(historyState);
+    return treeSnapshotId !== null && treeSnapshotId === this.#currentTreeSnapshotId;
+  }
+
+  /** Records the raw/hash history entry that now claims the live tree. */
+  claimCurrentHistoryTreeSnapshot(
+    historyUpdateMode: HistoryUpdateMode,
+    previousHistoryState: unknown,
+  ): void {
+    let historyState = this.#readHistoryState();
+    const treeSnapshotId = readHistoryStateTreeSnapshotId(historyState);
+    if (treeSnapshotId === null || !this.#treeSnapshots.has(treeSnapshotId)) {
+      // With no live tree to claim (a push from a history wrapper right after
+      // the router's push, from a layout effect before the root remembers the
+      // tree, or from an entry whose tree was released), the pushed entry
+      // still needs its own traversal index. While a render has yet to
+      // remember its tree, both it and the entry it copied need that tree.
+      if (historyUpdateMode === "push") {
+        const previousHistoryIndex = readHistoryStateTraversalIndex(previousHistoryState);
+        if (previousHistoryIndex !== null && this.#treeSnapshotPending) {
+          this.#historyIndicesAwaitingTreeSnapshot.add(previousHistoryIndex);
+        }
+        // Like any push, this drops the forward entries' claims.
+        this.#releaseForwardTreeSnapshotClaims();
+        const historyIndex = this.#nextHistoryTraversalIndex + 1;
+        this.#replaceHistoryState(
+          createHistoryStateWithNavigationMetadata(historyState, {
+            previousNextUrl: readHistoryStatePreviousNextUrl(historyState),
+            traversalIndex: historyIndex,
+          }),
+        );
+        this.commitHistoryTraversalIndex(historyIndex);
+        this.#historyIndexAwaitingTreeClaim = this.#treeSnapshotPending ? historyIndex : null;
+      }
+      return;
+    }
+
+    let historyIndex: number | null;
+    if (historyUpdateMode === "push") {
+      this.#releaseForwardTreeSnapshotClaims();
+      historyIndex = this.#nextHistoryTraversalIndex + 1;
+    } else {
+      historyIndex =
+        readHistoryStateTraversalIndex(previousHistoryState) ?? this.#currentHistoryTraversalIndex;
+    }
+    if (historyIndex === null) return;
+
+    historyState = createHistoryStateWithTreeSnapshotClaim(
+      createHistoryStateWithNavigationMetadata(historyState, {
+        previousNextUrl: readHistoryStatePreviousNextUrl(historyState),
+        traversalIndex: historyIndex,
+      }),
+      true,
+    );
+    this.#replaceHistoryState(historyState);
+    this.#claimTreeSnapshotAtHistoryIndex(historyIndex, treeSnapshotId);
+    this.commitHistoryTraversalIndex(historyIndex);
+  }
+
+  /**
+   * Applies only the claim cleanup caused by a successful raw History API write
+   * whose caller state is already app-owned. The browser write intentionally
+   * bypasses external-tree claiming (matching Next.js' `data?.__NA` path), but
+   * it still overwrites or truncates entries that may own retained snapshots.
+   * Every cleanup operation is idempotent so duplicate runtime delivery is safe.
+   */
+  commitAppOwnedHistoryStateWrite(
+    historyUpdateMode: HistoryUpdateMode,
+    previousHistoryState: unknown,
+  ): void {
+    if (historyUpdateMode === "push") {
+      this.#releaseForwardTreeSnapshotClaims();
+      return;
+    }
+
+    if (
+      !isExternalHistoryState(previousHistoryState) &&
+      !isHistoryStateTreeSnapshotClaimed(previousHistoryState)
+    ) {
+      return;
+    }
+    const previousHistoryIndex =
+      readHistoryStateTraversalIndex(previousHistoryState) ?? this.#currentHistoryTraversalIndex;
+    if (previousHistoryIndex !== null) {
+      this.#releaseTreeSnapshotClaimAtHistoryIndex(previousHistoryIndex);
+    }
+  }
+
+  #claimTreeSnapshotAtHistoryIndex(historyIndex: number, treeSnapshotId: string): void {
+    const previousTreeSnapshotId = this.#treeSnapshotClaimByHistoryIndex.get(historyIndex);
+    if (previousTreeSnapshotId === treeSnapshotId) return;
+    if (previousTreeSnapshotId !== undefined) {
+      this.#releaseTreeSnapshotClaim(previousTreeSnapshotId);
+    }
+    this.#treeSnapshotClaimByHistoryIndex.set(historyIndex, treeSnapshotId);
+    this.#treeSnapshotClaimCounts.set(
+      treeSnapshotId,
+      (this.#treeSnapshotClaimCounts.get(treeSnapshotId) ?? 0) + 1,
+    );
+  }
+
+  #releaseTreeSnapshotClaimAtHistoryIndex(historyIndex: number): void {
+    const treeSnapshotId = this.#treeSnapshotClaimByHistoryIndex.get(historyIndex);
+    if (treeSnapshotId === undefined) return;
+    this.#treeSnapshotClaimByHistoryIndex.delete(historyIndex);
+    this.#releaseTreeSnapshotClaim(treeSnapshotId);
+  }
+
+  #releaseForwardTreeSnapshotClaims(): void {
+    const currentHistoryIndex = this.#currentHistoryTraversalIndex;
+    if (currentHistoryIndex === null) return;
+    for (const historyIndex of this.#treeSnapshotClaimByHistoryIndex.keys()) {
+      if (historyIndex > currentHistoryIndex) {
+        this.#releaseTreeSnapshotClaimAtHistoryIndex(historyIndex);
+      }
+    }
+  }
+
+  #releaseTreeSnapshotClaim(treeSnapshotId: string): void {
+    const claimCount = this.#treeSnapshotClaimCounts.get(treeSnapshotId);
+    if (claimCount === undefined) return;
+    if (claimCount > 1) {
+      this.#treeSnapshotClaimCounts.set(treeSnapshotId, claimCount - 1);
+      return;
+    }
+    this.#treeSnapshotClaimCounts.delete(treeSnapshotId);
+    if (treeSnapshotId !== this.#currentTreeSnapshotId) {
+      this.#treeSnapshots.delete(treeSnapshotId);
+    }
   }
 
   // --- History metadata writes ---
@@ -210,33 +468,137 @@ export class AppBrowserHistoryController {
     const bfcacheIds = visible
       ? visible.bfcacheIds
       : this.#restorableClientState.readCurrentBfcacheVersionHistoryIds(historyState);
-    const nextHistoryState = createHistoryStateWithNavigationMetadata(
-      this.#createHashOnlyNavigationBaseHistoryState(historyUpdateMode, scroll),
-      {
-        bfcacheIds,
-        bfcacheVersion:
-          bfcacheIds === null ? undefined : this.#restorableClientState.currentBfcacheVersion,
-        previousNextUrl,
-        traversalIndex: navigationHistoryIndex,
-      },
+    const activeRoutePaths = visible
+      ? visible.activeRoutePaths
+      : readHistoryStateActiveRoutePaths(historyState);
+    const nextHistoryState = createHistoryStateWithTreeSnapshotClaim(
+      createHistoryStateWithNavigationMetadata(
+        this.#createHashOnlyNavigationBaseHistoryState(historyUpdateMode, scroll),
+        {
+          activeRoutePaths,
+          bfcacheIds,
+          bfcacheVersion:
+            bfcacheIds === null ? undefined : this.#restorableClientState.currentBfcacheVersion,
+          previousNextUrl,
+          traversalIndex: navigationHistoryIndex,
+        },
+      ),
+      true,
     );
 
-    if (historyUpdateMode === "replace") {
-      this.#replaceHistoryState(nextHistoryState, href);
-    } else {
-      this.#pushHistoryState(nextHistoryState, href);
+    const historyIndex = this.#writeNavigationHistoryState(
+      historyUpdateMode,
+      nextHistoryState,
+      href,
+      navigationHistoryIndex,
+      false,
+    );
+    const treeSnapshotId = readHistoryStateTreeSnapshotId(nextHistoryState);
+    if (historyIndex !== null && treeSnapshotId !== null) {
+      this.#claimTreeSnapshotAtHistoryIndex(historyIndex, treeSnapshotId);
     }
-    this.commitHistoryTraversalIndex(navigationHistoryIndex);
+  }
+
+  /**
+   * Writes an app-owned push or replace entry and returns the traversal index
+   * it landed at. A history wrapper installed after boot can make its own
+   * writes before forwarding this one. When those moved the indices, the index
+   * is assigned as the write lands: a push goes after them, and a replace takes
+   * the index of the entry it actually overwrites. The index is committed as
+   * soon as the write succeeds, so a push the wrapper makes after forwarding
+   * goes after it.
+   */
+  #writeNavigationHistoryState(
+    historyUpdateMode: HistoryUpdateMode,
+    state: unknown,
+    href: string,
+    allocatedIndex: number | null,
+    // Set for navigation commits, whose render remembers a tree next.
+    rendersTree: boolean,
+  ): number | null {
+    const allocatedCurrentIndex = this.#currentHistoryTraversalIndex;
+    const allocatedNextIndex = this.#nextHistoryTraversalIndex;
+    const releaseClaims = (overwrittenHistoryState: unknown): void => {
+      if (historyUpdateMode === "push") {
+        this.#releaseForwardTreeSnapshotClaims();
+        return;
+      }
+      if (!rendersTree) return;
+      const overwrittenIndex =
+        readHistoryStateTraversalIndex(overwrittenHistoryState) ??
+        this.#currentHistoryTraversalIndex;
+      if (overwrittenIndex !== null) {
+        this.#releaseTreeSnapshotClaimAtHistoryIndex(overwrittenIndex);
+      }
+    };
+
+    let landedIndex: number | null | undefined;
+    let landingStarted = false;
+    const land: RouterHistoryWriteLanding = (data) => {
+      landingStarted = true;
+      const indicesMoved =
+        this.#currentHistoryTraversalIndex !== allocatedCurrentIndex ||
+        this.#nextHistoryTraversalIndex !== allocatedNextIndex;
+      const index = indicesMoved
+        ? this.allocateNavigationHistoryTraversalIndex(historyUpdateMode)
+        : allocatedIndex;
+      const overwrittenHistoryState = this.#readHistoryState();
+      return {
+        data:
+          index === allocatedIndex
+            ? data
+            : createHistoryStateWithNavigationMetadata(data, {
+                previousNextUrl: readHistoryStatePreviousNextUrl(data),
+                traversalIndex: index,
+              }),
+        // Runs only once the browser accepted the write, so a write that
+        // throws keeps every claim.
+        commit: () => {
+          releaseClaims(overwrittenHistoryState);
+          // A wrapper's push after this write copies this entry, which then
+          // awaits the tree this navigation renders; a push before it does not.
+          if (rendersTree) this.#treeSnapshotPending = true;
+          landedIndex = index;
+          this.commitHistoryTraversalIndex(index);
+        },
+      };
+    };
+
+    const historyStateBeforeWrite = this.#readHistoryState();
+    if (historyUpdateMode === "push") {
+      this.#pushHistoryState(state, href, land);
+    } else {
+      this.#replaceHistoryState(state, href, land);
+    }
+    if (landedIndex !== undefined) return landedIndex;
+    // The browser rejected the forwarded write and a wrapper caught the error
+    // without a retry that landed.
+    if (landingStarted) return null;
+
+    // The write never reached the patched History API method (a wrapper wrote
+    // different data, or called the browser's method itself), so it landed
+    // with the allocated index. Writes the wrapper made before or after
+    // forwarding can share this index.
+    releaseClaims(historyStateBeforeWrite);
+    if (rendersTree) this.#treeSnapshotPending = true;
+    this.commitHistoryTraversalIndex(allocatedIndex);
+    return allocatedIndex;
   }
 
   #createHashOnlyNavigationBaseHistoryState(
     historyUpdateMode: HistoryUpdateMode,
     scroll: boolean,
   ): unknown {
-    if (historyUpdateMode !== "replace") {
-      return null;
-    }
     const historyState = this.#readHistoryState();
+    if (historyUpdateMode !== "replace") {
+      const treeState = createHistoryStateWithTreeSnapshotId(
+        null,
+        readHistoryStateTreeSnapshotId(historyState),
+      );
+      return isExternalHistoryState(historyState)
+        ? createExternalHistoryStatePreservingMetadata(treeState, historyState)
+        : treeState;
+    }
     return scroll ? stripVinextScrollState(historyState) : historyState;
   }
 
@@ -249,40 +611,68 @@ export class AppBrowserHistoryController {
    */
   commitNavigationHistory(options: CommitNavigationHistoryOptions): void {
     const currentHref = this.#readCurrentHref();
+    const currentHistoryState = this.#readHistoryState();
     const origin = new URL(currentHref).origin;
     const targetHref = new URL(options.href, origin).href;
     const preserveExistingState = options.historyUpdateMode === "replace";
+    const replacesClaimedOrExternalTree =
+      preserveExistingState &&
+      (isExternalHistoryState(currentHistoryState) ||
+        isHistoryStateTreeSnapshotClaimed(currentHistoryState));
     const navigationHistoryIndex =
       options.targetHistoryIndex !== undefined
         ? options.targetHistoryIndex
         : this.allocateNavigationHistoryTraversalIndex(options.historyUpdateMode);
-    const historyState = createHistoryStateWithNavigationMetadata(
-      preserveExistingState ? this.#readHistoryState() : null,
-      {
-        bfcacheIds: options.bfcacheIds,
-        bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
-        previousNextUrl: options.previousNextUrl,
-        traversalIndex: navigationHistoryIndex,
-      },
+    const historyState = clearHistoryStateTreeSnapshotId(
+      createAppOwnedHistoryState(
+        createHistoryStateWithNavigationMetadata(
+          preserveExistingState ? currentHistoryState : null,
+          {
+            activeRoutePaths: options.activeRoutePaths,
+            bfcacheIds: options.bfcacheIds,
+            bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
+            previousNextUrl: options.previousNextUrl,
+            traversalIndex: navigationHistoryIndex,
+          },
+        ),
+      ),
     );
 
     let wroteHistoryState = false;
-    if (options.historyUpdateMode === "replace" && currentHref !== targetHref) {
+    if (
+      options.historyUpdateMode === "replace" &&
+      (currentHref !== targetHref || replacesClaimedOrExternalTree)
+    ) {
       options.stageClientParams();
-      this.#replaceHistoryState(historyState, options.href);
+      this.#writeNavigationHistoryState(
+        "replace",
+        historyState,
+        options.href,
+        navigationHistoryIndex,
+        true,
+      );
       wroteHistoryState = true;
-      this.commitHistoryTraversalIndex(navigationHistoryIndex);
     } else if (options.historyUpdateMode === "push" && currentHref !== targetHref) {
       options.stageClientParams();
-      this.#pushHistoryState(historyState, options.href);
+      this.#writeNavigationHistoryState(
+        "push",
+        historyState,
+        options.href,
+        navigationHistoryIndex,
+        true,
+      );
       wroteHistoryState = true;
-      this.commitHistoryTraversalIndex(navigationHistoryIndex);
     }
 
     if (!wroteHistoryState) {
+      this.#treeSnapshotPending = true;
       // Traversal and refresh commits may keep the URL unchanged, but still
       // persist the latest bfcache id map for future history restoration.
-      this.syncCurrentHistoryStatePreviousNextUrl(options.previousNextUrl, options.bfcacheIds);
+      this.syncCurrentHistoryStatePreviousNextUrl(
+        options.previousNextUrl,
+        options.bfcacheIds,
+        options.activeRoutePaths,
+      );
       options.stageClientParams();
       if (options.targetHistoryIndex !== undefined) {
         this.commitHistoryTraversalIndex(options.targetHistoryIndex);
@@ -293,18 +683,21 @@ export class AppBrowserHistoryController {
   syncCurrentHistoryStatePreviousNextUrl(
     previousNextUrl: string | null,
     bfcacheIds?: BfcacheIdMap | null,
+    activeRoutePaths?: readonly string[] | null,
   ): void {
     if (
       this.#isHistoryStateNavigationMetadataInSync(
         this.#readHistoryState(),
         previousNextUrl,
         bfcacheIds,
+        activeRoutePaths,
       )
     ) {
       return;
     }
 
     const nextHistoryState = createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
+      activeRoutePaths,
       bfcacheIds,
       bfcacheVersion:
         bfcacheIds === undefined ? undefined : this.#restorableClientState.currentBfcacheVersion,
@@ -328,6 +721,7 @@ export class AppBrowserHistoryController {
         this.#readHistoryState(),
         previousNextUrl,
         bfcacheIds,
+        activeRoutePaths,
       )
     ) {
       return;
@@ -339,9 +733,12 @@ export class AppBrowserHistoryController {
     state: unknown,
     previousNextUrl: string | null,
     bfcacheIds?: BfcacheIdMap | null,
+    activeRoutePaths?: readonly string[] | null,
   ): boolean {
     return (
       readHistoryStatePreviousNextUrl(state) === previousNextUrl &&
+      (activeRoutePaths === undefined ||
+        areStringArraysEqual(readHistoryStateActiveRoutePaths(state), activeRoutePaths)) &&
       (bfcacheIds === undefined ||
         (areBfcacheIdMapsEqual(readHistoryStateBfcacheIds(state), bfcacheIds) &&
           this.#restorableClientState.isCurrentBfcacheVersion(state)))
@@ -351,26 +748,34 @@ export class AppBrowserHistoryController {
   /** Initial history write performed before hydration starts. */
   writeBootstrapHistoryMetadata(): void {
     this.#replaceHistoryState(
-      createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
-        previousNextUrl: null,
-        traversalIndex: this.#currentHistoryTraversalIndex,
-      }),
+      clearHistoryStateTreeSnapshotId(
+        createAppOwnedHistoryState(
+          createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
+            previousNextUrl: null,
+            traversalIndex: this.#currentHistoryTraversalIndex,
+          }),
+        ),
+      ),
       createCanonicalBrowserHistoryHref(this.#readCurrentHref()),
     );
   }
 
   /** History write performed on the first committed (hydrated) render. */
   writeHydratedHistoryMetadata(options: {
+    activeRoutePaths: readonly string[];
     bfcacheIds: BfcacheIdMap;
     previousNextUrl: string | null;
   }): void {
     this.#replaceHistoryState(
-      createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
-        bfcacheIds: options.bfcacheIds,
-        bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
-        previousNextUrl: options.previousNextUrl,
-        traversalIndex: this.#currentHistoryTraversalIndex,
-      }),
+      createAppOwnedHistoryState(
+        createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
+          activeRoutePaths: options.activeRoutePaths,
+          bfcacheIds: options.bfcacheIds,
+          bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
+          previousNextUrl: options.previousNextUrl,
+          traversalIndex: this.#currentHistoryTraversalIndex,
+        }),
+      ),
     );
   }
 
@@ -386,21 +791,52 @@ export class AppBrowserHistoryController {
    * not approved.
    */
   restoreHistorySnapshot(options: RestoreHistorySnapshotOptions): boolean {
+    const restoreTreeSnapshot = (): boolean => {
+      const treeSnapshotId = readHistoryStateTreeSnapshotId(options.historyState);
+      const state = treeSnapshotId === null ? undefined : this.#treeSnapshots.get(treeSnapshotId);
+      if (!state) return false;
+
+      return options.approveVisibleRestore({
+        state,
+        beforeCommit: () => {
+          this.commitTraversalIndexFromHistoryState(options.historyState);
+          this.#treeSnapshotPending = true;
+          options.stageClientParams(state.navigationSnapshot.params);
+        },
+      });
+    };
+
+    if (options.preferExternalSnapshot) {
+      return restoreTreeSnapshot();
+    }
+
     const decision = this.#restorableClientState.resolveHistoryStateSnapshotRestore(
       options.historyState,
     );
     if (decision.kind === "skip") {
-      return false;
+      return restoreTreeSnapshot();
     }
 
     return options.approveVisibleRestore({
       state: decision.state,
       beforeCommit: () => {
         this.commitHistoryTraversalIndex(decision.targetHistoryIndex);
+        this.#treeSnapshotPending = true;
         options.stageClientParams(decision.state.navigationSnapshot.params);
       },
     });
   }
+}
+
+function createDocumentTreeSnapshotIdPrefix(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function areStringArraysEqual(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  return a.every((value, index) => b[index] === value);
 }
 
 function areBfcacheIdMapsEqual(a: BfcacheIdMap | null, b: BfcacheIdMap | null): boolean {

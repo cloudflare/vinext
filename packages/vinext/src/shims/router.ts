@@ -37,6 +37,7 @@ import {
 import { isValidModulePath } from "../client/validate-module-path.js";
 import {
   getPagesMiddlewareDataHref,
+  matchesPagesMiddlewarePath,
   prefetchPagesData,
   resolvePagesDataNavigationTarget,
   type PagesDataTarget,
@@ -57,13 +58,15 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { splitPathSegments } from "../routing/utils.js";
+import { sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
+  isAbsoluteUrl,
   isAbsoluteOrProtocolRelativeUrl,
   isHashOnlyBrowserUrlChange,
   normalizePathTrailingSlash,
   toBrowserNavigationHref,
   toSameOriginAppPath,
+  toSameOriginPath,
   getWindowOrigin,
   withBasePath,
 } from "./url-utils.js";
@@ -77,18 +80,13 @@ import {
 } from "../utils/domain-locale.js";
 import {
   addQueryParam,
-  appendSearchParamsToUrl,
   mergeRewriteQuery,
   mergeRouteParamsIntoQuery,
   parseQueryString,
   type UrlQuery,
-  urlQueryToSearchParams,
 } from "../utils/query.js";
-import {
-  fillRoutePatternSegments,
-  matchRoutePattern,
-  routePatternParts,
-} from "../routing/route-pattern.js";
+import { matchRoutePattern, routePattern, routePatternParts } from "../routing/route-pattern.js";
+import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { scrollToHashTarget } from "./hash-scroll.js";
 import {
   installPagesRouterRuntime,
@@ -96,11 +94,17 @@ import {
   setStampInitialHistoryState,
 } from "./pages-router-runtime.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
-import { interpolateDynamicRouteHref } from "./internal/interpolate-as.js";
+import { interpolateDynamicRouteHref, resolveDynamicRouteHref } from "./internal/interpolate-as.js";
+import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
+import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
+import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-warning.js";
 import { getCurrentBrowserLocale } from "./client-locale.js";
 import { getDeploymentId, NEXT_DEPLOYMENT_ID_HEADER } from "../utils/deployment-id.js";
 import type { RequestContext } from "../config/config-matchers.js";
+import { substituteDestinationParams } from "../config/destination-params.js";
 import type { ClientRewrite } from "../client/client-rewrites.js";
+import { execConfigSource } from "../config/config-source.js";
+import { clientRewriteAppendsParams } from "../client/client-rewrite-params.js";
 
 /** basePath from next.config.js, injected by the plugin at build time */
 const __basePath: string = process.env.__NEXT_ROUTER_BASEPATH ?? "";
@@ -165,6 +169,7 @@ function renderPagesRouterElement(
   }
 
   cancelPreviousRenderCommit();
+  commitRouterSnapshot();
 
   return new Promise<void>((resolve, reject) => {
     const cancel = () => {
@@ -263,19 +268,9 @@ function scrollToPagesRouterPosition({ x, y }: ScrollPosition): void {
     return;
   }
 
-  const htmlElement = document.documentElement;
-  const shouldDisableSmoothScroll = htmlElement.dataset.scrollBehavior === "smooth";
-
-  if (!shouldDisableSmoothScroll) {
+  disableSmoothScrollDuringRouteTransition(() => {
     window.scrollTo(x, y);
-    return;
-  }
-
-  const previousScrollBehavior = htmlElement.style.scrollBehavior;
-  htmlElement.style.scrollBehavior = "auto";
-  htmlElement.getClientRects();
-  window.scrollTo(x, y);
-  htmlElement.style.scrollBehavior = previousScrollBehavior;
+  });
 }
 
 function isAtScrollPosition({ x, y }: ScrollPosition): boolean {
@@ -344,6 +339,9 @@ type BeforePopStateCallback = (state: {
   options: TransitionOptions;
 }) => boolean;
 
+type UrlObject = NodeUrlObject;
+type Url = string | UrlObject;
+
 export type NextRouter = {
   /** Current pathname */
   pathname: string;
@@ -373,9 +371,9 @@ export type NextRouter = {
   isFallback: boolean;
 
   /** Navigate to a new URL */
-  push(url: string | UrlObject, as?: string, options?: TransitionOptions): Promise<boolean>;
+  push(url: Url, as?: Url, options?: TransitionOptions): Promise<boolean>;
   /** Replace current URL */
-  replace(url: string | UrlObject, as?: string, options?: TransitionOptions): Promise<boolean>;
+  replace(url: Url, as?: Url, options?: TransitionOptions): Promise<boolean>;
   /** Go back */
   back(): void;
   /** Go forward */
@@ -390,14 +388,14 @@ export type NextRouter = {
   events: RouterEvents;
 };
 
-type UrlObject = NodeUrlObject;
-
 type TransitionOptions = {
   _h?: 1;
   shallow?: boolean;
   scroll?: boolean;
   locale?: string | false;
   _vinextInterpolateDynamicRoute?: boolean;
+  /** Document href a hydration query update (`_h: 1`) started on, kept across its redirects. */
+  _vinextHydrationHref?: string;
 };
 
 type RouterEvents = {
@@ -440,11 +438,21 @@ type PagesRouterRuntimeState = {
   beforePopStateCb?: BeforePopStateCallback;
   lastPathnameAndSearch: string;
   lastHash: string;
+  /** The in-flight post-hydration query update (`_h: 1`), if any, and the href it started on. */
+  hydrationQueryUpdate: { navigationId: number; href: string } | null;
   isFirstPopStateEvent: boolean;
   routerDidNavigate: boolean;
   deprecatedEventBridgeInstalled: boolean;
   pagesRouterReady: boolean;
+  /**
+   * The router snapshot of the last committed router state change (see
+   * `commitRouterSnapshot`). `token` grows by one per commit, so the provider
+   * can tell a newer commit from the state it already holds.
+   */
+  committedRouterSnapshot: CommittedRouterSnapshot | null;
   publicRouter?: Record<string, unknown>;
+  /** Registered by the Pages client entry; see `_registerPagesRouteAnnouncer`. */
+  routeAnnouncer?: ComponentType<{ asPath: string }>;
 };
 
 type PagesRouterRuntimeComponents = {
@@ -469,10 +477,12 @@ function createPagesRouterRuntimeState(): PagesRouterRuntimeState {
     lastPathnameAndSearch:
       typeof window !== "undefined" ? window.location.pathname + window.location.search : "",
     lastHash: typeof window !== "undefined" ? window.location.hash : "",
+    hydrationQueryUpdate: null,
     isFirstPopStateEvent: true,
     routerDidNavigate: false,
     deprecatedEventBridgeInstalled: false,
     pagesRouterReady: typeof window === "undefined" || !shouldDeferInitialPagesRouterReady(),
+    committedRouterSnapshot: null,
   };
 }
 
@@ -515,53 +525,111 @@ function getPagesRouterRuntimeComponents(): PagesRouterRuntimeComponents {
   return components;
 }
 
-function resolveUrl(url: string | UrlObject): string {
-  if (typeof url === "string") return url;
-  const query = url.query && typeof url.query === "object" ? (url.query as UrlQuery) : undefined;
-  const hasQuery = query !== undefined && Object.keys(query).length > 0;
-  const hasSearch = typeof url.search === "string" && url.search.length > 0;
-  const hasHash = typeof url.hash === "string" && url.hash.length > 0;
-  const inheritsVisiblePath = url.pathname === undefined && (hasQuery || hasSearch || hasHash);
-  let result =
-    url.pathname ??
-    (typeof window !== "undefined"
-      ? inheritsVisiblePath
-        ? stripBasePath(window.location.pathname, __basePath)
-        : (window.__NEXT_DATA__?.page ?? stripBasePath(window.location.pathname, __basePath))
-      : "/");
-  if (hasSearch) {
-    const search = url.search!.startsWith("?") ? url.search! : `?${url.search}`;
-    const hashIndex = search.indexOf("#");
-    result +=
-      hashIndex === -1 ? search : `${search.slice(0, hashIndex)}%23${search.slice(hashIndex + 1)}`;
-  } else if (hasQuery) {
-    const params = urlQueryToSearchParams(query!);
-    result = appendSearchParamsToUrl(result, params);
-  } else if (hasHash && typeof window !== "undefined") {
-    result += window.location.search;
-  }
-  if (hasHash) {
-    result += url.hash!.startsWith("#") ? url.hash : `#${url.hash}`;
-  }
-  return result;
+function resolvePagesUrlPath(formatted: string): string {
+  if (typeof window === "undefined") return formatted;
+
+  const routePathname =
+    window.__NEXT_DATA__?.page ?? stripBasePath(window.location.pathname, __basePath);
+  const visibleAsPath =
+    stripBasePath(window.location.pathname, __basePath) + window.location.search;
+  return resolvePagesRouterHref(
+    formatted,
+    { pathname: routePathname, asPath: formatted.startsWith("#") ? visibleAsPath : routePathname },
+    __basePath,
+  );
 }
 
-/**
- * When `as` is provided, use it as the navigation target. This is a
- * simplification: Next.js keeps `url` and `as` as separate values (url for
- * data fetching, as for the browser URL). We collapse them because vinext's
- * navigateClient() fetches HTML from the target URL, so `as` must be a
- * server-resolvable path. Purely decorative `as` values are not supported.
- * Pages error routes are handled as a narrow exception below because Next.js
- * treats their href as the component route while preserving `as` in history.
- */
-function resolveNavigationTarget(
-  url: string | UrlObject,
-  as: string | undefined,
-  locale: string | undefined,
-  replaceExistingLocale = false,
-): string {
-  return applyNavigationLocale(as ?? resolveUrl(url), locale, replaceExistingLocale);
+function hasUrlObjectAuthority(url: UrlObject): boolean {
+  return Boolean(url.host || url.hostname || url.slashes);
+}
+
+function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
+  if (typeof url === "string") return url;
+  const formatted = formatUrlObject(url);
+  if (url.protocol || hasUrlObjectAuthority(url) || url.pathname) {
+    return resolvePagesUrlPath(formatted);
+  }
+  const visiblePathname =
+    typeof window === "undefined" ? "/" : stripBasePath(window.location.pathname, __basePath);
+  const routePathname = typeof window === "undefined" ? undefined : window.__NEXT_DATA__?.page;
+  const matchingDynamicRoute =
+    resolveQueryFromRoute &&
+    formatted.startsWith("?") &&
+    routePathname &&
+    extractRouteParamNames(routePathname).length > 0 &&
+    extractRouteParamsFromPath(routePathname, removeNavigationLocalePrefix(visiblePathname)) !==
+      null
+      ? routePathname
+      : undefined;
+  const base =
+    typeof window === "undefined"
+      ? "/"
+      : (matchingDynamicRoute ??
+        (formatted ? visiblePathname : (routePathname ?? visiblePathname)));
+  const currentSearch =
+    formatted.startsWith("#") && typeof window !== "undefined" ? window.location.search : "";
+  return resolvePagesUrlPath(base + currentSearch + formatted);
+}
+
+function toPreparedSameOriginPath(url: string): string | null {
+  const appPath = toSameOriginAppPath(url, __basePath);
+  if (appPath !== null) return appPath;
+  if (!isAbsoluteUrl(url)) return null;
+  const localPath = toSameOriginPath(url);
+  if (localPath === null) return null;
+  // Next.js leaves credentialed URLs outside basePath absolute in prepareUrlAs,
+  // then hard-navigates them. Its literal origin prefix cannot strip credentials.
+  const parsed = new URL(url);
+  return parsed.username || parsed.password ? null : localPath;
+}
+
+/** Next.js only strips a same-origin URL when the origin is a literal prefix. */
+function credentialedSameOriginHref(url: Url | undefined): string | undefined {
+  if (!url) return undefined;
+  const href = resolveUrl(url);
+  try {
+    const parsed = new URL(href, window.location.href);
+    if (!parsed.username && !parsed.password) return undefined;
+  } catch {
+    return undefined;
+  }
+  return toSameOriginPath(href) !== null ? href : undefined;
+}
+
+function hasUrlObjectQuery(url: UrlObject): boolean {
+  return typeof url.query === "string"
+    ? url.query.length > 0
+    : url.query !== null && typeof url.query === "object" && Object.keys(url.query).length > 0;
+}
+
+function inheritsVisiblePath(url: UrlObject): boolean {
+  return (
+    !url.pathname &&
+    (hasUrlObjectQuery(url) ||
+      (typeof url.search === "string" && url.search.length > 0) ||
+      (typeof url.hash === "string" && url.hash.length > 0))
+  );
+}
+
+function prepareUrl(url: Url): Url {
+  const routePathname = getCurrentRoutePathnameForWarning();
+  if (typeof url === "string") {
+    const normalized = normalizeRouterHref(url, routePathname);
+    return normalized === url ? url : resolvePagesUrlPath(normalized);
+  }
+  const formatted = formatUrlObjectWithValidation(url);
+  const normalized = normalizeRouterHref(formatted, routePathname);
+  if (normalized === formatted) return url;
+
+  if (!hasUrlObjectAuthority(url) && (url.protocol || url.pathname)) {
+    return resolvePagesUrlPath(normalized);
+  }
+
+  // Keep pathless objects identifiable so resolveUrl can inherit the current
+  // visible pathname and query after normalizing a hash-only input.
+  if (!url.pathname && normalized.startsWith("#")) return { ...url, hash: normalized };
+
+  return normalized;
 }
 
 /**
@@ -584,11 +652,37 @@ function normalizeHydrationNavigationUrl(url: string): string {
 
 class HrefInterpolationError extends Error {}
 
-function interpolateCurrentDynamicRoute(resolved: string): string {
-  if (typeof window === "undefined") return resolved;
+function getHrefInterpolationError(
+  href: string,
+  routePattern: string,
+  query: UrlQuery,
+): HrefInterpolationError | null {
+  const missingParams = routePatternParts(routePattern)
+    .filter((part) => part.startsWith(":") && !part.endsWith("*"))
+    .map((part) => part.slice(1, part.endsWith("+") ? -1 : undefined))
+    .filter((paramName) => {
+      const value = query[paramName];
+      return value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
+    });
+  return missingParams.length > 0
+    ? new HrefInterpolationError(
+        `The provided \`href\` (${href}) value is missing query values (${missingParams.join(
+          ", ",
+        )}) to be interpolated properly. Read more: https://nextjs.org/docs/messages/href-interpolation-failed`,
+      )
+    : null;
+}
+
+type CurrentDynamicRoute = { href: string; as: string | null };
+
+function resolveCurrentDynamicRoute(
+  resolved: string,
+  displayHref?: string,
+): CurrentDynamicRoute | null {
+  if (typeof window === "undefined") return null;
 
   const routePattern = window.__NEXT_DATA__?.page;
-  if (!routePattern || extractRouteParamNames(routePattern).length === 0) return resolved;
+  if (!routePattern || extractRouteParamNames(routePattern).length === 0) return null;
 
   try {
     const target = new URL(resolved, "http://vinext.local");
@@ -598,55 +692,37 @@ function interpolateCurrentDynamicRoute(resolved: string): string {
       target.origin !== "http://vinext.local" &&
       target.origin !== currentOrigin
     ) {
-      return resolved;
+      return null;
     }
     const visiblePath = stripBasePath(window.location.pathname, __basePath);
     const visibleLocale = getLocalePathPrefix(visiblePath, window.__VINEXT_LOCALES__);
     const routePath = visibleLocale
       ? visiblePath.slice(visibleLocale.length + 1) || "/"
       : visiblePath;
-    if (extractRouteParamsFromPath(routePattern, routePath) === null) return resolved;
+    if (extractRouteParamsFromPath(routePattern, routePath) === null) return null;
 
-    const query = parseQueryString(target.search);
-    const missingParams = routePatternParts(routePattern)
-      .filter((part) => part.startsWith(":") && !part.endsWith("*"))
-      .map((part) => part.slice(1, part.endsWith("+") ? -1 : undefined))
-      .filter((paramName) => {
-        const value = query[paramName];
-        return value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
-      });
-    if (missingParams.length > 0) {
-      const href = `${routePattern}${target.search}${target.hash}`;
-      throw new HrefInterpolationError(
-        `The provided \`href\` (${href}) value is missing query values (${missingParams.join(
-          ", ",
-        )}) to be interpolated properly. Read more: https://nextjs.org/docs/messages/href-interpolation-failed`,
-      );
+    const href = routePattern + target.search + target.hash;
+    if (displayHref !== undefined) {
+      const projection = interpolateDynamicRouteHref(href, displayHref);
+      return { href, as: projection?.href || null };
     }
-
-    const routeParams = getRouteParamsFromQuery(routePattern, query);
-    if (!routeParams) return resolved;
-
-    const encodedRouteParams = Object.fromEntries(
-      Object.entries(routeParams).map(([key, value]) => [
-        key,
-        Array.isArray(value) ? value.map(encodeURIComponent) : encodeURIComponent(value),
-      ]),
-    );
-    const pathname = fillRoutePatternSegments(routePattern, encodedRouteParams);
-    if (!pathname) return resolved;
+    const dynamicRoute = resolveDynamicRouteHref(href);
+    if (!dynamicRoute) {
+      const error = getHrefInterpolationError(href, routePattern, parseQueryString(target.search));
+      if (error) throw error;
+      return null;
+    }
 
     const targetLocale = getLocalePathPrefix(target.pathname, window.__VINEXT_LOCALES__);
-    target.pathname = targetLocale ? `/${targetLocale}${pathname}` : pathname;
-    for (const paramName of extractRouteParamNames(routePattern)) {
-      target.searchParams.delete(paramName);
-    }
-    return target.href.slice(target.origin.length);
+    return {
+      href,
+      as: targetLocale ? `/${targetLocale}${dynamicRoute.as}` : dynamicRoute.as,
+    };
   } catch (error) {
     if (error instanceof HrefInterpolationError) {
       throw error;
     }
-    return resolved;
+    return null;
   }
 }
 
@@ -738,10 +814,12 @@ export function applyNavigationLocale(
   replaceExistingLocale = false,
 ): string {
   if (!locale || typeof window === "undefined") return url;
-  // Absolute and protocol-relative URLs must not be prefixed — locale
-  // only applies to local paths.
+  // Next.js strips the current origin before locale handling. Keep truly
+  // external URLs untouched, but treat same-origin absolute URLs as app paths.
   if (isAbsoluteOrProtocolRelativeUrl(url)) {
-    return url;
+    const localPath = window.location ? toSameOriginAppPath(url, __basePath) : null;
+    if (localPath == null) return url;
+    url = localPath;
   }
   if (!replaceExistingLocale && getLocalePathPrefix(url, window.__VINEXT_LOCALES__)) {
     return url;
@@ -823,6 +901,19 @@ export function isHashOnlyChange(href: string): boolean {
   return isHashOnlyBrowserUrlChange(href, window.location.href, __basePath);
 }
 
+function toHistoryAppPath(url: string): string {
+  const localUrl = isAbsoluteUrl(url) ? (toSameOriginPath(url) ?? url) : url;
+  if (!localUrl.startsWith("/") || localUrl.startsWith("//")) return url;
+  if (!__basePath) return localUrl;
+
+  const suffixIndex = localUrl.search(/[?#]/);
+  const pathname = suffixIndex === -1 ? localUrl : localUrl.slice(0, suffixIndex);
+  if (!hasBasePath(pathname, __basePath)) return localUrl;
+  return (
+    stripBasePath(pathname, __basePath) + (suffixIndex === -1 ? "" : localUrl.slice(suffixIndex))
+  );
+}
+
 /**
  * Build router-shaped state for the initial document entry. Captures the
  * active locale (from `window.__VINEXT_LOCALE__`) so a back-navigation
@@ -831,12 +922,28 @@ export function isHashOnlyChange(href: string): boolean {
  * navigates back.
  */
 function buildInitialRouterState(): VinextHistoryState {
-  const appPath = stripBasePath(window.location.pathname, __basePath) + window.location.search;
+  const browserPath = window.location.pathname + window.location.search;
+  const nextData = window.__NEXT_DATA__ as VinextNextData | undefined;
+  const middlewareMatches =
+    nextData?.__vinext?.hasMiddleware &&
+    matchesPagesMiddlewarePath(stripBasePath(window.location.pathname, __basePath));
+  const routeUrl = normalizePathTrailingSlash(
+    nextData?.page && !middlewareMatches
+      ? withBasePath(
+          formatUrlObject({
+            pathname: nextData.page,
+            query: mergeRouteParamsIntoQuery(parseQueryString(browserPath), nextData.query ?? {}),
+          }),
+          __basePath,
+        )
+      : browserPath,
+    __trailingSlash,
+  );
   const options: { locale?: string; shallow?: boolean } = {};
   if (window.__VINEXT_LOCALE__ !== undefined) options.locale = window.__VINEXT_LOCALE__;
   return {
-    url: appPath,
-    as: appPath,
+    url: routeUrl,
+    as: browserPath,
     options,
     __N: true,
     key: createHistoryKey(),
@@ -845,8 +952,8 @@ function buildInitialRouterState(): VinextHistoryState {
 
 /**
  * Stamp the initial document entry with router-shaped state (only if no
- * state is present). Called once at runtime install so the entry has a
- * locale stamped before any push could overwrite the active locale global.
+ * state is present). An early next/router import may precede the generated
+ * entry's __NEXT_DATA__ and matcher setup, so the ready transition retries it.
  */
 function stampInitialHistoryState(): void {
   installManualScrollRestoration();
@@ -857,6 +964,14 @@ function stampInitialHistoryState(): void {
   if (existingState !== null && existingState !== undefined) {
     routerRuntimeState.currentHistoryKey =
       getRouterStateKey(existingState) ?? routerRuntimeState.currentHistoryKey;
+    return;
+  }
+
+  const nextData = window.__NEXT_DATA__ as VinextNextData | undefined;
+  if (
+    !nextData ||
+    (nextData.__vinext?.hasMiddleware && !Object.hasOwn(window, "__VINEXT_MIDDLEWARE_MATCHER__"))
+  ) {
     return;
   }
 
@@ -1176,11 +1291,11 @@ function resolvePagesNavigationPathname(
   return isFallback || (isAutoExportDynamic && !isReady) ? null : resolvedPath;
 }
 
-// Single-slot memo for the client pattern scan. `window.__VINEXT_PAGE_PATTERNS__`
-// is static after load, so the resolved pattern is a pure function of
-// (nextDataPage, resolvedPath). Caching avoids an O(routes) scan on every
-// useSyncExternalStore snapshot read (getPathname/getSearchParams/getParams),
-// which run repeatedly per render. Browser-only (one request at a time).
+// Single-slot memo for the client pattern scan. The pattern list changes only
+// when an HTML fallback teaches the router a new route, which invalidates this
+// cache. Caching avoids an O(routes) scan on every useSyncExternalStore
+// snapshot read (getPathname/getSearchParams/getParams), which run repeatedly
+// per render. Browser-only (one request at a time).
 let _cachedPagesRoutePatternKey: string | null = null;
 let _cachedPagesRoutePattern: string | undefined;
 
@@ -1358,7 +1473,8 @@ function getCurrentHistoryAsPath(): string | null {
   try {
     const browserUrl = new URL(window.location.href);
     const stateLocale = state.options.locale === false ? undefined : state.options.locale;
-    const localizedStateAs = applyNavigationLocale(state.as, stateLocale);
+    const stateAs = toHistoryAppPath(state.as);
+    const localizedStateAs = applyNavigationLocale(stateAs, stateLocale);
     const stateUrl = new URL(
       toBrowserNavigationHref(localizedStateAs, window.location.href, __basePath),
       window.location.href,
@@ -1366,11 +1482,11 @@ function getCurrentHistoryAsPath(): string | null {
     if (stateUrl.pathname !== browserUrl.pathname || stateUrl.search !== browserUrl.search) {
       return null;
     }
-    const stateAs = removeNavigationLocalePrefix(stripHash(state.as));
+    const appAs = removeNavigationLocalePrefix(stripHash(stateAs));
     const visibleAs = `${removeNavigationLocalePrefix(
       stripBasePath(window.location.pathname, __basePath),
     )}${window.location.search}`;
-    return `${stateAs || visibleAs}${window.location.hash}`;
+    return `${appAs || visibleAs}${window.location.hash}`;
   } catch {
     return null;
   }
@@ -1443,6 +1559,7 @@ function initializePagesRouterReadyFromNextData(
   forceReady = false,
 ): void {
   if (typeof window === "undefined") return;
+  stampInitialHistoryState();
   routerRuntimeState.pagesRouterReady =
     forceReady ||
     getPagesNavigationIsReadyFromSerializedState(nextData.page, window.location.search, nextData);
@@ -1542,15 +1659,56 @@ class HardNavigationScheduledError extends Error {
   }
 }
 
+/**
+ * Next.js's "attempted to hard navigate to the same URL" invariant. It
+ * propagates without a fallback hard navigation, as in Next.js's change(),
+ * because any other reload target can redirect back to the same document.
+ */
+class SameUrlHardNavigationError extends Error {
+  constructor(url: string) {
+    super(`Invariant: attempted to hard navigate to the same URL ${url} ${window.location.href}`);
+    this.name = "SameUrlHardNavigationError";
+  }
+}
+
 function cancelPreviousRenderCommit(): void {
   routerRuntimeState.cancelPendingRenderCommit?.();
   routerRuntimeState.cancelPendingRenderCommit = null;
+}
+
+/**
+ * Whether a hard navigation to `url` would reload the document the
+ * post-hydration query update (`_h: 1`) started on.
+ *
+ * Next.js's handleHardNavigation() refuses to hard-navigate to the router's
+ * committed asPath, because the reloaded document would repeat the same
+ * failure forever. Vinext derives asPath from the live browser URL, which can
+ * move before a render commits, so the guard compares against the href the
+ * hydration query update started on and is limited to that navigation and the
+ * redirects it follows.
+ */
+function isHydrationQueryUpdateReload(url: string, hydrationHref: string | undefined): boolean {
+  if (typeof window === "undefined" || hydrationHref === undefined) return false;
+  try {
+    // Compare whole hrefs, as Next.js does: a hash-only change is a
+    // same-document navigation, not a reload.
+    return new URL(url, window.location.href).href === hydrationHref;
+  } catch {
+    return false;
+  }
 }
 
 function scheduleHardNavigationAndThrow(url: string, message: string): never {
   assertSafeNavigationUrl(url, HardNavigationScheduledError);
   if (typeof window === "undefined") {
     throw new HardNavigationScheduledError(message);
+  }
+  const hydrationQueryUpdate = routerRuntimeState.hydrationQueryUpdate;
+  if (
+    hydrationQueryUpdate?.navigationId === routerRuntimeState.navigationId &&
+    isHydrationQueryUpdateReload(url, hydrationQueryUpdate.href)
+  ) {
+    throw new SameUrlHardNavigationError(url);
   }
   window.location.href = url;
   throw new HardNavigationScheduledError(message);
@@ -1560,6 +1718,8 @@ type NavigateClientOptions = {
   allowNotFoundResponse?: boolean;
   locale?: string;
   isHydrationQueryUpdate?: boolean;
+  /** Document href the hydration query update started on (set only for `_h: 1`). */
+  hydrationHref?: string;
   /**
    * Route state to preserve while rendering an error-route component. A
    * getServerSideProps/getStaticProps notFound transition renders /404, but
@@ -1575,6 +1735,10 @@ type NavigateClientOptions = {
   mode?: "push" | "replace";
   scroll?: ScrollPosition | null;
   beforeHistoryChange?: () => void;
+  /** Route pattern used for loader lookup when a catch-all can also match the concrete URL. */
+  routePattern?: string;
+  /** Whether the route URL and browser URL are an explicit href/as mask. */
+  routeMasked?: boolean;
   /** Validated same-origin browser URL for a redirect with a leading-`//` app path. */
   redirectBrowserHref?: string;
 };
@@ -1612,12 +1776,6 @@ function isAppComponent(value: unknown): value is NonNullable<Window["__VINEXT_A
 function resolveSameOriginRedirectedUrl(responseUrl: string): string | null {
   const appPath = toSameOriginAppPath(responseUrl, __basePath);
   if (appPath === null) return null;
-  // Keep a same-origin absolute URL when stripping its origin/basePath would
-  // expose a leading `//`; performNavigation uses that absolute form for the
-  // history URL while retaining the app path for route state and fetching.
-  if (appPath.startsWith("//")) {
-    return normalizePathTrailingSlash(responseUrl, __trailingSlash);
-  }
   // Followed HTML redirects re-enter performNavigation(), so return its
   // app-relative input rather than a browser URL that already has basePath.
   return normalizePathTrailingSlash(appPath, __trailingSlash);
@@ -1651,7 +1809,14 @@ function resolveLocalRedirectUrl(location: string): string | null {
       // Data redirect headers can already be browser paths with basePath.
       // Convert back to app paths before toBrowserNavigationHref re-applies it.
       const parsed = new URL(location, "http://vinext.local");
-      appPath = stripBasePath(parsed.pathname, __basePath) + parsed.search + parsed.hash;
+      const pathname = stripBasePath(parsed.pathname, __basePath);
+      // A leading `//` (from stripping basePath, or dot segments such as
+      // `/docs/..//x` escaping it) would point at another host as a local
+      // path. Resolve it as a browser URL so toSameOriginAppPath() collapses
+      // it and checks basePath on the normalized path.
+      appPath = pathname.startsWith("//")
+        ? toSameOriginAppPath(new URL(location, window.location.href).href, __basePath)
+        : pathname + parsed.search + parsed.hash;
     } catch {
       appPath = location;
     }
@@ -1660,19 +1825,6 @@ function resolveLocalRedirectUrl(location: string): string | null {
   }
 
   if (appPath === null) return null;
-  // Stripping an origin or basePath can expose a leading `//` that the browser
-  // would reinterpret as a different authority. Resolve the original target
-  // to a validated same-origin absolute URL; recursive navigation retains its
-  // `//` app path as route state but uses this absolute form for browser I/O.
-  if (appPath.startsWith("//")) {
-    try {
-      const browserUrl = new URL(location, window.location.href);
-      if (browserUrl.origin !== getWindowOrigin()) return null;
-      return normalizePathTrailingSlash(browserUrl.href, __trailingSlash);
-    } catch {
-      return null;
-    }
-  }
   // Internal redirects are re-dispatched through performNavigation(), whose
   // input contract is app-relative. Keep basePath stripped here so the fresh
   // navigation applies it exactly once when deriving its browser URL.
@@ -1689,22 +1841,23 @@ function hasClientRewriteRules(): boolean {
   );
 }
 
-function hasClientRedirectRules(): boolean {
-  const redirects = window.__VINEXT_CLIENT_REDIRECTS__;
-  return Array.isArray(redirects) && redirects.length > 0;
-}
-
 function hasClientAppRouteManifest(): boolean {
   const routes = window.__VINEXT_LINK_PREFETCH_ROUTES__;
-  return Array.isArray(routes) && routes.length > 0;
+  const routeHandlers = window.__VINEXT_APP_ROUTE_HANDLERS__;
+  return (
+    (Array.isArray(routes) && routes.length > 0) ||
+    (Array.isArray(routeHandlers) && routeHandlers.length > 0)
+  );
 }
 
-function getClientConfigRouteContext(href: string): {
+type ClientConfigRouteContext = {
   basePathState: { basePath: string; hadBasePath: boolean };
   context: RequestContext;
   pathname: string;
   search: string;
-} | null {
+};
+
+function getClientConfigRouteContext(href: string): ClientConfigRouteContext | null {
   let parsed: URL;
   try {
     parsed = new URL(href, window.location.href);
@@ -1729,16 +1882,30 @@ function getClientConfigRouteContext(href: string): {
   };
 }
 
-async function resolveClientConfigRedirect(href: string): Promise<string | null> {
+/**
+ * matchRedirect has already applied basePath to a config destination, so a
+ * local one that resolves outside it (`/../outside`, or a `basePath: false`
+ * rule) is another app's URL. resolveLocalRedirectUrl would treat it as an app
+ * path and re-add basePath, so it is followed as a document navigation instead,
+ * landing where the server's redirect does.
+ */
+function configRedirectLeavesBasePath(location: string): boolean {
+  if (!__basePath || !location.startsWith("/") || location.startsWith("//")) return false;
+  return !hasBasePath(new URL(location, "http://vinext.local").pathname, __basePath);
+}
+
+async function resolveClientConfigRedirect(
+  routeContext: ClientConfigRouteContext,
+): Promise<string | null> {
   const redirects = window.__VINEXT_CLIENT_REDIRECTS__;
   if (!redirects || redirects.length === 0) return null;
 
-  const routeContext = getClientConfigRouteContext(href);
-  if (!routeContext) return null;
-
-  const { matchRedirect, preserveRedirectDestinationQuery } =
-    await import("../config/config-matchers.js");
-  const redirect = matchRedirect(
+  const [{ matchClientRedirect }, { encodeRedirectLocation, preserveRedirectDestinationQuery }] =
+    await Promise.all([
+      import("../client/client-redirect-matcher.js"),
+      import("../config/config-matchers.js"),
+    ]);
+  const redirect = matchClientRedirect(
     routeContext.pathname,
     redirects,
     routeContext.context,
@@ -1746,24 +1913,26 @@ async function resolveClientConfigRedirect(href: string): Promise<string | null>
   );
   if (!redirect) return null;
 
-  const destination =
-    __basePath &&
-    routeContext.basePathState.hadBasePath &&
-    !isExternalUrl(redirect.destination) &&
-    !hasBasePath(redirect.destination, __basePath)
-      ? __basePath + redirect.destination
-      : redirect.destination;
-  return preserveRedirectDestinationQuery(destination, routeContext.search);
+  // matchClientRedirect has already prefixed a local destination with basePath.
+  // Encoded like the server's Location, so the URL parser cannot strip captured
+  // control characters and land somewhere else.
+  return encodeRedirectLocation(
+    preserveRedirectDestinationQuery(
+      redirect.destination,
+      routeContext.search,
+      redirect.destinationQuery,
+    ),
+  );
 }
 
-async function applyClientConfigRewrite(
+function applyClientConfigRewrite(
   href: string,
   rewrite: ClientRewrite,
-): Promise<{ href: string; kind: "rewrite" } | { kind: "document" } | null> {
+  matchClientRewrite: typeof import("../client/client-rewrite-matcher.js").matchClientRewrite,
+): { href: string; kind: "rewrite" } | { kind: "document" } | null {
   const routeContext = getClientConfigRouteContext(href);
   if (!routeContext) return null;
 
-  const { matchClientRewrite } = await import("../client/client-rewrite-matcher.js");
   const result = matchClientRewrite(
     routeContext.pathname,
     rewrite,
@@ -1789,93 +1958,40 @@ function shouldEvaluateClientConfigRule(
   return ruleBasePath === false ? !state.hadBasePath : state.hadBasePath;
 }
 
-function matchSimpleClientConfigPattern(
-  pathname: string,
-  source: string,
-): Record<string, string> | null | undefined {
-  if (source.includes("(") || source.includes("\\") || /:[\w-]+[*+][^/]/.test(source)) {
-    return undefined;
+function isSerializedRewriteDestination(destination: string): boolean {
+  if (!destination.startsWith("/") || destination.startsWith("//")) return true;
+  try {
+    const parsed = new URL(destination, "http://n");
+    return parsed.pathname + parsed.search + parsed.hash === destination;
+  } catch {
+    return false;
   }
-
-  const sourceParts = removeTrailingSlash(source).split("/");
-  const pathParts = removeTrailingSlash(pathname).split("/");
-  const params: Record<string, string> = {};
-  let pathIndex = 0;
-
-  for (let sourceIndex = 0; sourceIndex < sourceParts.length; sourceIndex++) {
-    const sourcePart = sourceParts[sourceIndex]!;
-    const pathPart = pathParts[pathIndex];
-    if (sourcePart.startsWith(":")) {
-      const catchAll = sourcePart.match(/^:([\w-]+)([*+])$/);
-      if (catchAll) {
-        const rest = pathParts.slice(pathIndex).join("/");
-        if (catchAll[2] === "+" && rest === "") return null;
-        params[catchAll[1]!] = rest;
-        return sourceIndex === sourceParts.length - 1 ? params : undefined;
-      }
-      if (pathPart === undefined) return null;
-      params[sourcePart.slice(1)] = pathPart;
-      pathIndex++;
-      continue;
-    }
-
-    if (pathPart !== sourcePart) return null;
-    pathIndex++;
-  }
-
-  return pathIndex === pathParts.length ? params : null;
-}
-
-function simpleClientConfigSourceCouldMatch(pathname: string, source: string): boolean {
-  const wildcardIndex = source.search(/[:(\\*+?]/);
-  const literalPrefix = wildcardIndex === -1 ? source : source.slice(0, wildcardIndex);
-  const normalizedPrefix = removeTrailingSlash(literalPrefix);
-  if (!normalizedPrefix || normalizedPrefix === "/") return true;
-  const normalizedPathname = removeTrailingSlash(pathname);
-  return (
-    normalizedPathname === normalizedPrefix || normalizedPathname.startsWith(`${normalizedPrefix}/`)
-  );
-}
-
-function substituteSimpleClientConfigDestination(
-  destination: string,
-  params: Record<string, string>,
-): string {
-  const keys = Object.keys(params);
-  if (keys.length === 0) return destination;
-  const alternation = keys
-    .sort((a, b) => b.length - a.length)
-    .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("|");
-  return destination.replace(
-    new RegExp(`:(${alternation})([+*])?(?![A-Za-z0-9_])`, "g"),
-    (_token, key: string) => params[key] ?? _token,
-  );
 }
 
 function isExternalClientConfigUrl(url: string): boolean {
   return /^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("//");
 }
 
-function clientConfigRedirectCouldMatch(href: string): boolean {
+/**
+ * The route context of `href` when some config redirect source matches it, so
+ * resolveClientConfigRedirect can reuse it instead of parsing the URL and
+ * cookies again. Null when no redirect can match.
+ */
+function getClientConfigRedirectRouteContext(href: string): ClientConfigRouteContext | null {
   const redirects = window.__VINEXT_CLIENT_REDIRECTS__;
-  if (!redirects || redirects.length === 0) return false;
+  if (!redirects || redirects.length === 0) return null;
 
   const routeContext = getClientConfigRouteContext(href);
-  if (!routeContext) return false;
+  if (!routeContext) return null;
 
   for (const redirect of redirects) {
     if (!shouldEvaluateClientConfigRule(redirect.basePath, routeContext.basePathState)) {
       continue;
     }
-    if (!simpleClientConfigSourceCouldMatch(routeContext.pathname, redirect.source)) {
-      continue;
-    }
-    const params = matchSimpleClientConfigPattern(routeContext.pathname, redirect.source);
-    if (params !== null) return true;
+    if (execConfigSource(routeContext.pathname, redirect.source) !== null) return routeContext;
   }
 
-  return false;
+  return null;
 }
 
 function resolveClientConfigRewriteSync(href: string): ClientConfigRewriteResolution {
@@ -1890,16 +2006,22 @@ function resolveClientConfigRewriteSync(href: string): ClientConfigRewriteResolu
     if (!shouldEvaluateClientConfigRule(rewrite.basePath, routeContext.basePathState)) {
       continue;
     }
-    if (!simpleClientConfigSourceCouldMatch(routeContext.pathname, rewrite.source)) {
-      continue;
-    }
+    const match = execConfigSource(routeContext.pathname, rewrite.source);
+    if (match === null) continue;
     if (rewrite.has || rewrite.requiresServerEvaluation) return undefined;
+    // The exact matcher never appends optional params that did not match to
+    // the destination query; leave those rewrites to it.
+    if (match.unmatched.length > 0) return undefined;
+    const { params } = match;
+    // The exact matcher URL-parses a local destination template before it
+    // substitutes params, which may drop dot segments and the params in them.
+    if (!isSerializedRewriteDestination(rewrite.destination)) return undefined;
+    if (clientRewriteAppendsParams(rewrite.destination, params)) return undefined;
 
-    const params = matchSimpleClientConfigPattern(routeContext.pathname, rewrite.source);
-    if (params === undefined) return undefined;
-    if (params === null) continue;
-
-    const rewritten = substituteSimpleClientConfigDestination(rewrite.destination, params);
+    const rewritten = substituteDestinationParams(rewrite.destination, params, "rewrite");
+    // The exact matcher collapses a leading run of slashes (sanitizeDestination);
+    // leave anything but a plain local or http(s) destination to it.
+    if (!/^(?:https?:\/\/|\/(?![\\/\t\n\r]))/.test(rewritten)) return undefined;
     if (isExternalClientConfigUrl(rewritten)) return { kind: "document" };
     currentHref = mergeRewriteQuery(currentHref, rewritten);
     matched = true;
@@ -1928,7 +2050,7 @@ function reusesMountedConfigRewritePage(href: string): boolean {
 
   if (target.origin !== current.origin || target.pathname !== current.pathname) return false;
   if (target.search === current.search) return false;
-  if (clientConfigRedirectCouldMatch(href)) return false;
+  if (getClientConfigRedirectRouteContext(href)) return false;
 
   const rewrite = resolveClientConfigRewriteSync(href);
   if (rewrite?.kind !== "rewrite") return false;
@@ -1953,12 +2075,13 @@ async function resolveClientConfigRewrite(
   href: string,
 ): Promise<{ href: string; kind: "rewrite" } | { kind: "document" } | null> {
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
-  if (!rewrites) return null;
+  if (!rewrites || rewrites.beforeFiles.length === 0) return null;
 
+  const { matchClientRewrite } = await import("../client/client-rewrite-matcher.js");
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const result = await applyClientConfigRewrite(currentHref, rewrite);
+    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite);
     if (result?.kind === "document") return result;
     if (result?.kind !== "rewrite") continue;
     currentHref = result.href;
@@ -1971,11 +2094,13 @@ async function resolveClientConfigRewrite(
 function getMiddlewarePagesDataFetchUrl(
   browserUrl: string,
   dataTarget?: PagesDataTarget | null,
+  routeUrl = browserUrl,
 ): string | null {
   const middlewareDataHref = getPagesMiddlewareDataHref(
     browserUrl,
     __basePath,
     dataTarget?.prefetchLocale ? { locale: dataTarget.prefetchLocale } : undefined,
+    routeUrl,
   );
   if (!middlewareDataHref) return null;
   if (
@@ -2014,8 +2139,9 @@ async function resolveMiddlewareDataEffect(
   browserUrl: string,
   signal: AbortSignal,
   dataTarget?: PagesDataTarget | null,
+  routeUrl = browserUrl,
 ): Promise<MiddlewareDataEffect | null> {
-  const dataUrl = getMiddlewarePagesDataFetchUrl(browserUrl, dataTarget);
+  const dataUrl = getMiddlewarePagesDataFetchUrl(browserUrl, dataTarget, routeUrl);
   if (!dataUrl) return null;
 
   // Middleware probes use the Pages data cache so a Link prefetch can be reused
@@ -2567,6 +2693,12 @@ async function navigateClientHtml(
   }
 
   const nextData = parseVinextNextDataJson(nextDataJson);
+  // A stale history entry may name a dynamic page that is absent from this
+  // build's client loader map. If the concrete HTML URL selects a different
+  // (usually static) page, don't commit that page under the stale route state.
+  if (options.routePattern && nextData.page !== options.routePattern) {
+    scheduleHardNavigationAndThrow(browserUrl, "Navigation fallback resolved a different page");
+  }
   let nextDataRouteState = options.nextDataRouteState;
   let isDevelopmentNotFound = false;
   if (
@@ -2665,6 +2797,26 @@ async function navigateClientHtml(
     );
   }
 
+  // Dev hydration initially registers only the server-rendered page. Reuse a
+  // module learned through the HTML fallback so later same-route navigations
+  // retain its route-pattern identity and can use the data path.
+  const pageLoaders = (window.__VINEXT_PAGE_LOADERS__ ??= {});
+  pageLoaders[nextData.page] ??= () => Promise.resolve(pageModule);
+  const pagePatterns = (window.__VINEXT_PAGE_PATTERNS__ ??= []);
+  if (!pagePatterns.includes(nextData.page)) {
+    pagePatterns.push(nextData.page);
+    const sortedPatterns = sortRoutes(
+      pagePatterns.map((pagePattern) => ({ pagePattern, pattern: routePattern(pagePattern) })),
+    );
+    pagePatterns.splice(
+      0,
+      pagePatterns.length,
+      ...sortedPatterns.map(({ pagePattern }) => pagePattern),
+    );
+    _cachedPagesRoutePatternKey = null;
+    _cachedPagesRoutePattern = undefined;
+  }
+
   // Import React for createElement
   const React = (await import("react")).default;
   assertStillCurrent();
@@ -2753,6 +2905,9 @@ async function navigateClient(
   routerRuntimeState.activeAbortController = controller;
 
   const navId = ++routerRuntimeState.navigationId;
+  if (options.hydrationHref !== undefined) {
+    routerRuntimeState.hydrationQueryUpdate = { navigationId: navId, href: options.hydrationHref };
+  }
   let middlewareDataCacheEvictHref: string | null = null;
 
   /** Check if this navigation is still the active one. If not, throw. */
@@ -2773,19 +2928,23 @@ async function navigateClient(
     } else {
       let browserUrl = url;
       let htmlFetchUrl = fetchUrl;
-      const configRedirect =
-        hasClientRedirectRules() && clientConfigRedirectCouldMatch(browserUrl)
-          ? await resolveClientConfigRedirect(browserUrl)
-          : null;
+      const routeMasked = options.routeMasked ?? routeUrl !== url;
+      const redirectRouteContext = getClientConfigRedirectRouteContext(browserUrl);
+      const configRedirect = redirectRouteContext
+        ? await resolveClientConfigRedirect(redirectRouteContext)
+        : null;
       if (configRedirect) {
-        const redirectedUrl = resolveLocalRedirectUrl(configRedirect);
+        const redirectedUrl = configRedirectLeavesBasePath(configRedirect)
+          ? null
+          : resolveLocalRedirectUrl(configRedirect);
         if (!redirectedUrl) {
           scheduleHardNavigationAndThrow(configRedirect, "Navigation redirected externally");
         }
         throw new InternalNavigationRedirect(redirectedUrl);
       }
       let routeLookupUrl = routeUrl;
-      if (routeUrl === url && hasClientRewriteRules()) {
+      let routePattern = options.routePattern;
+      if (!routeMasked && hasClientRewriteRules()) {
         const syncConfigRewrite = hasClientAppRouteManifest()
           ? undefined
           : resolveClientConfigRewriteSync(browserUrl);
@@ -2798,6 +2957,7 @@ async function navigateClient(
         } else if (configRewrite?.kind === "rewrite") {
           routeLookupUrl = configRewrite.href;
           htmlFetchUrl = configRewrite.href;
+          routePattern = undefined;
         }
       }
       // Resolve the `_next/data` target from the ROUTE URL, not the display
@@ -2805,7 +2965,11 @@ async function navigateClient(
       // `_next/data/<id>/something-else.json` (the page that actually renders)
       // rather than `_next/data/<id>/hello.json` (the masked address). When
       // routeUrl === url (no mask), behaviour is unchanged.
-      const pagesDataTargetOptions = { locale: options.locale };
+      const pagesDataTargetOptions = {
+        locale: options.locale,
+        routePattern,
+      };
+      const middlewareTargetOptions = { locale: options.locale };
       let dataTarget = resolvePagesDataNavigationTarget(
         routeLookupUrl,
         __basePath,
@@ -2814,7 +2978,12 @@ async function navigateClient(
       let middlewareDataResponse: Response | undefined;
       let middlewareEffect: MiddlewareDataEffect | null = null;
       let middlewareRewrittenTarget: PagesDataTarget | null | undefined;
-      const middlewareProbeDataHref = getMiddlewarePagesDataFetchUrl(browserUrl, dataTarget);
+      const middlewareUrl = routeMasked ? browserUrl : routeUrl;
+      const middlewareProbeDataHref = getMiddlewarePagesDataFetchUrl(
+        middlewareUrl,
+        dataTarget,
+        routeUrl,
+      );
       if (middlewareProbeDataHref !== null) {
         // If this navigation is superseded before middleware responds, we do
         // not yet know whether middleware would redirect/rewrite away from a
@@ -2824,9 +2993,10 @@ async function navigateClient(
         middlewareDataCacheEvictHref = getPagesDataCacheHref(middlewareProbeDataHref);
         try {
           middlewareEffect = await resolveMiddlewareDataEffect(
-            browserUrl,
+            middlewareUrl,
             controller.signal,
             dataTarget,
+            routeUrl,
           );
         } catch (err: unknown) {
           if (err instanceof DOMException && err.name === "AbortError") {
@@ -2838,7 +3008,7 @@ async function navigateClient(
           middlewareRewrittenTarget = resolvePagesDataNavigationTarget(
             middlewareEffect.rewriteTarget,
             __basePath,
-            pagesDataTargetOptions,
+            middlewareTargetOptions,
           );
         }
         if (middlewareEffect) {
@@ -2861,9 +3031,9 @@ async function navigateClient(
         throw new InternalNavigationRedirect(redirectedUrl);
       } else if (middlewareEffect) {
         // A masked navigation probes middleware using the browser-visible URL but must fetch page
-        // data using the route URL. Without a rewrite header those are different requests, so do
-        // not reuse the probe response even though that means one extra request for this rare path.
-        if (middlewareEffect.rewriteTarget || routeUrl === url) {
+        // data using the route URL. Reuse the response only when a rewrite or an explicit probe URL
+        // proves that it targeted the route data request.
+        if (middlewareEffect.rewriteTarget || !routeMasked) {
           middlewareDataResponse = middlewareEffect.response;
         }
         if (middlewareEffect.rewriteTarget) {
@@ -2880,7 +3050,7 @@ async function navigateClient(
             resolvePagesDataNavigationTarget(
               middlewareEffect.rewriteTarget,
               __basePath,
-              pagesDataTargetOptions,
+              middlewareTargetOptions,
             );
           if (!rewrittenTarget) {
             options.beforeHistoryChange?.();
@@ -2895,6 +3065,7 @@ async function navigateClient(
         middlewareDataCacheEvictHref = null;
       }
 
+      if (middlewareEffect?.rewriteTarget) routePattern = undefined;
       if (dataTarget?.dataKind === "static" || dataTarget?.dataKind === "server") {
         await navigateClientData(
           browserUrl,
@@ -2908,20 +3079,19 @@ async function navigateClient(
       } else if (dataTarget) {
         await navigateClientNoData(browserUrl, dataTarget, controller, assertStillCurrent, options);
       } else {
-        await navigateClientHtml(
-          browserUrl,
-          htmlFetchUrl,
-          controller,
-          navId,
-          assertStillCurrent,
-          options,
-        );
+        await navigateClientHtml(browserUrl, htmlFetchUrl, controller, navId, assertStillCurrent, {
+          ...options,
+          routePattern,
+        });
       }
     }
   } finally {
     // Clean up the abort controller if this navigation is still the active one
     if (navId === routerRuntimeState.navigationId) {
       routerRuntimeState.activeAbortController = null;
+    }
+    if (routerRuntimeState.hydrationQueryUpdate?.navigationId === navId) {
+      routerRuntimeState.hydrationQueryUpdate = null;
     }
     if (middlewareDataCacheEvictHref !== null) {
       evictPagesDataCache(middlewareDataCacheEvictHref);
@@ -2974,8 +3144,14 @@ async function runNavigateClient(
     // navigation so the browser lands on the correct page. Known failure modes
     // throw HardNavigationScheduledError, and this guard skips those; only
     // unexpected failures (parse, import, render) need recovery here.
-    if (typeof window !== "undefined" && !(err instanceof HardNavigationScheduledError)) {
-      window.location.href = options.redirectBrowserHref ?? fullUrl;
+    const fallbackUrl = options.redirectBrowserHref ?? fullUrl;
+    if (
+      typeof window !== "undefined" &&
+      !(err instanceof HardNavigationScheduledError) &&
+      !(err instanceof SameUrlHardNavigationError) &&
+      !isHydrationQueryUpdateReload(fallbackUrl, options.hydrationHref)
+    ) {
+      window.location.href = fallbackUrl;
     }
     return "failed";
   }
@@ -3052,10 +3228,21 @@ function stripHash(url: string): string {
   return i === -1 ? url : url.slice(0, i);
 }
 
+/**
+ * `detail` of the `vinext:navigate` events the router dispatches. Every such
+ * navigation has already committed its router snapshot (`commitRouterSnapshot`).
+ * A string, not an object: the client entry and page chunks can each evaluate
+ * their own `next/router` instance, and the provider must recognise an event
+ * dispatched by any of them.
+ */
+const ROUTER_NAVIGATE_EVENT_DETAIL = "vinext.routerStateCommitted";
+
 /** Notify in-page listeners (e.g. useRouter hooks) that navigation occurred. */
 function dispatchNavigateEvent(): void {
   notifyNextNavigationPagesContext();
-  window.dispatchEvent(new CustomEvent("vinext:navigate"));
+  window.dispatchEvent(
+    new CustomEvent("vinext:navigate", { detail: ROUTER_NAVIGATE_EVENT_DETAIL }),
+  );
 }
 
 /**
@@ -3071,7 +3258,7 @@ function dispatchNavigateEvent(): void {
  * @param fullUrl absolute URL committed to the browser (with basePath)
  * @param navState router-level metadata (`url`, `as`, `options`) the popstate
  *        handler needs to honour stickiness — most importantly the active
- *        locale and the canonical app-relative `as` path.
+ *        locale and the Next-compatible basePath-prefixed `as` path.
  */
 function updateHistory(
   mode: "push" | "replace",
@@ -3141,17 +3328,16 @@ function throwNoRouterInstance(): never {
 /**
  * Shared client-side navigation flow used by both `useRouter()` and the
  * `Router` singleton. The only differences between push/replace are the
- * history method (`pushState` vs `replaceState`), the external-URL fallback
- * (`assign` vs `replace`), and the fact that push saves scroll position for
- * back/forward restoration while replace does not.
+ * history method (`pushState` vs `replaceState`) and the fact that push saves
+ * scroll position for back/forward restoration while replace does not.
  *
  * `onStateUpdate` lets the hook trigger a `setState` re-render at the same
  * point that hashChangeComplete/routeChangeComplete fires; the singleton
  * passes no callback.
  */
 async function performNavigation(
-  url: string | UrlObject,
-  as: string | undefined,
+  url: Url,
+  as: Url | undefined,
   options: TransitionOptions | undefined,
   mode: "push" | "replace",
   onStateUpdate?: () => void,
@@ -3172,6 +3358,56 @@ async function performNavigation(
     throwNoRouterInstance();
   }
 
+  // The hydration query update starts on the committed document. A redirect
+  // it follows keeps that href, since history moves before the target commits.
+  const hydrationHref =
+    options?._h === 1 ? (options._vinextHydrationHref ?? window.location.href) : undefined;
+  const inputHref = resolveUrl(url);
+  const sameOriginPath = isAbsoluteUrl(inputHref) ? toSameOriginPath(inputHref) : null;
+  const origin = getWindowOrigin();
+  // Next.js strips a literal same-origin prefix for history without resolving
+  // dot segments. Keep route matching separate from this prepared href value.
+  const absoluteHistoryUrl =
+    sameOriginPath === null
+      ? undefined
+      : origin && inputHref.startsWith(origin)
+        ? inputHref.slice(origin.length)
+        : sameOriginPath;
+  const currentRoute =
+    window.__NEXT_DATA__?.page ?? stripBasePath(window.location.pathname, __basePath);
+  const currentAs = stripBasePath(window.location.pathname, __basePath) + window.location.search;
+  // Next.js prepareUrlAs() resolves relative hrefs against the current route
+  // before locale handling. Doing the same keeps locale prefixes and
+  // cross-domain locale URLs from being joined to a path without a leading `/`.
+  const resolveRelativeRoutePath = (href: string): string =>
+    href === "" || /^[/?#]/.test(href) || isAbsoluteUrl(href)
+      ? href
+      : resolvePagesRouterHref(href, { pathname: currentRoute, asPath: currentAs }, __basePath);
+  const preparedHistoryHref =
+    (isAbsoluteUrl(inputHref) ? toSameOriginAppPath(inputHref, __basePath) : null) ??
+    absoluteHistoryUrl ??
+    resolvePagesRouterHref(inputHref, { pathname: currentRoute, asPath: currentAs }, __basePath);
+  const isQueryOnlyString = typeof url === "string" && url.startsWith("?");
+  const urlInheritsCurrentPath =
+    (typeof url === "string" &&
+      (isQueryOnlyString || options?._vinextInterpolateDynamicRoute === true)) ||
+    (typeof url !== "string" &&
+      !url.pathname &&
+      (hasUrlObjectQuery(url) || (typeof url.search === "string" && url.search.length > 0)));
+  const replaceInheritedLocale =
+    options?.locale !== undefined &&
+    (!as
+      ? urlInheritsCurrentPath || (typeof url !== "string" && inheritsVisiblePath(url))
+      : typeof as !== "string" && inheritsVisiblePath(as));
+
+  const credentialedHistoryHref = credentialedSameOriginHref(url);
+  const credentialedHistoryAs = credentialedSameOriginHref(as);
+  const credentialedDisplayHref =
+    credentialedHistoryAs ?? (!as ? credentialedHistoryHref : undefined);
+
+  // Next.js treats a falsy `as` as omitted in prepareUrlAs().
+  as = as ? resolveRelativeRoutePath(resolveUrl(as, true)) : undefined;
+
   // Defence-in-depth dangerous-scheme guard. The synchronous guard inside
   // `Router.push` / `Router.replace` (see RouterMethods below) is the primary
   // line of defence and is what surfaces the matching console.error to React's
@@ -3181,59 +3417,88 @@ async function performNavigation(
   // packages/next/src/shared/lib/router/router.ts:1025-1033,1057-1065.
   assertSafeNavigationUrl(resolveUrl(url));
   if (as !== undefined) {
-    assertSafeNavigationUrl(String(as));
+    assertSafeNavigationUrl(as);
   }
 
   const isHydrationQueryUpdate = options?._h === 1;
   const navigationLocale = resolveTransitionLocale(options?.locale);
-  const replaceInheritedLocale =
-    as === undefined &&
-    options?.locale !== undefined &&
-    typeof url !== "string" &&
-    url.pathname === undefined &&
-    ((url.query !== null && typeof url.query === "object" && Object.keys(url.query).length > 0) ||
-      (typeof url.search === "string" && url.search.length > 0) ||
-      (typeof url.hash === "string" && url.hash.length > 0));
+  const urlForResolution = isQueryOnlyString
+    ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
+    : url;
+  const unlocalizedRouteHref = resolveRelativeRoutePath(resolveUrl(urlForResolution));
+  const localRouteHref = isExternalUrl(unlocalizedRouteHref)
+    ? toSameOriginAppPath(unlocalizedRouteHref, __basePath)
+    : unlocalizedRouteHref;
+  const implicitDynamicRoute =
+    !isHydrationQueryUpdate && as === undefined && localRouteHref !== null
+      ? resolveDynamicRouteHref(localRouteHref)
+      : null;
+  const routeForNavigation = implicitDynamicRoute?.as ?? unlocalizedRouteHref;
   let resolved = isHydrationQueryUpdate
     ? normalizeHydrationNavigationUrl(as ?? resolveUrl(url))
-    : resolveNavigationTarget(url, as, navigationLocale, replaceInheritedLocale);
-  // `resolvedRoute` is the route-pattern URL (Next.js's internal `href`). It
-  // drives which page module renders and which `_next/data` payload is
-  // fetched. When `as` is absent it equals `resolved`. When `as` is a string
-  // (i.e. `<Link href="/route" as="/mask">`) it follows `url`, so the page
-  // module and data fetch target the actual route while the address bar shows
-  // the mask. Mirrors Next.js `Router.change()` keeping `parsedUrl.pathname`
-  // and `parsedAs.pathname` distinct.
+    : applyNavigationLocale(
+        as ?? resolveUrl(routeForNavigation),
+        navigationLocale,
+        replaceInheritedLocale,
+      );
+  // Keep the browser/display URL (`resolved`), concrete route fetch URL
+  // (`resolvedRoute` after interpolation), and bracket-pattern route/history
+  // identity (`routeIdentityHref`) distinct, as Next.js Router.change() does.
   let resolvedRoute = isHydrationQueryUpdate
     ? normalizeHydrationNavigationUrl(resolveUrl(url))
-    : applyNavigationLocale(resolveUrl(url), navigationLocale, replaceInheritedLocale);
-  const inheritsCurrentPath =
-    as === undefined &&
-    ((typeof url === "string" && options?._vinextInterpolateDynamicRoute === true) ||
-      (typeof url !== "string" &&
-        url.pathname === undefined &&
-        ((url.query !== null &&
-          typeof url.query === "object" &&
-          Object.keys(url.query).length > 0) ||
-          (typeof url.search === "string" && url.search.length > 0))));
-  if (inheritsCurrentPath) {
-    resolved = interpolateCurrentDynamicRoute(resolved);
-    resolvedRoute = interpolateCurrentDynamicRoute(resolvedRoute);
+    : applyNavigationLocale(routeForNavigation, navigationLocale, replaceInheritedLocale);
+  let routeIdentityHref = implicitDynamicRoute
+    ? removeNavigationLocalePrefix(implicitDynamicRoute.href)
+    : undefined;
+  if (urlInheritsCurrentPath) {
+    // Interpolate before locale application. A locale transition may produce
+    // a cross-origin domain URL, which cannot be matched against the current
+    // route pattern but still needs its dynamic params projected first.
+    const internalDynamicRoute = resolveCurrentDynamicRoute(unlocalizedRouteHref, as);
+    if (internalDynamicRoute) {
+      if (internalDynamicRoute.as) {
+        const localizedRoute = applyNavigationLocale(
+          internalDynamicRoute.as,
+          navigationLocale,
+          replaceInheritedLocale,
+        );
+        if (as === undefined) resolved = localizedRoute;
+        resolvedRoute = localizedRoute;
+      } else {
+        // Keep the bracket pattern intact so the normal interpolation block
+        // below can report an incompatible explicit `as` value.
+        resolvedRoute = internalDynamicRoute.href;
+      }
+      routeIdentityHref = internalDynamicRoute.href;
+    }
   }
 
-  // External URLs — delegate to browser (unless same-origin)
-  if (isExternalUrl(resolved)) {
-    const localPath = toSameOriginAppPath(resolved, __basePath);
+  // Next.js validates the route href before the display `as` URL. An external
+  // href must therefore hard-navigate even when a local mask was supplied.
+  if (isExternalUrl(resolvedRoute)) {
+    const localPath = toPreparedSameOriginPath(resolvedRoute);
     if (localPath == null) {
-      if (mode === "push") window.location.assign(resolved);
-      else window.location.replace(resolved);
-      return true;
+      window.location.href = resolvedRoute;
+      return false;
+    }
+    resolvedRoute = localPath;
+  }
+
+  // External display URLs delegate to the browser unless they point back to
+  // this app's base path.
+  if (isExternalUrl(resolved)) {
+    const localPath = toPreparedSameOriginPath(resolved);
+    if (localPath == null) {
+      if (process.env.NODE_ENV !== "production") {
+        throw new Error(
+          `Invalid href: "${toBrowserNavigationHref(resolvedRoute, window.location.href, __basePath)}" and as: "${resolved}", received relative href and external as` +
+            "\nSee more info: https://nextjs.org/docs/messages/invalid-relative-url-external-as",
+        );
+      }
+      window.location.href = resolved;
+      return false;
     }
     resolved = localPath;
-  }
-  if (isExternalUrl(resolvedRoute)) {
-    const localPath = toSameOriginAppPath(resolvedRoute, __basePath);
-    if (localPath != null) resolvedRoute = localPath;
   }
 
   resolved = normalizePathTrailingSlash(resolved, __trailingSlash);
@@ -3246,7 +3511,6 @@ async function performNavigation(
   // both 404 on those literal characters, so project the brackets back into
   // concrete values before deriving the fetch target. Mirrors Next.js
   // `Router.change()` which runs `interpolateAs(route, asPathname, query)`
-  // for the same reason (packages/next/src/shared/lib/router/router.ts L987+).
   //
   // Match-source priority: `as` first (extracts param values from the
   // resolved display URL), query second (object-form callers passing
@@ -3258,11 +3522,12 @@ async function performNavigation(
     const projection = interpolateDynamicRouteHref(
       resolvedRoute,
       resolved,
-      typeof url === "string" || !url.query || typeof url.query === "string"
+      typeof url === "string" || url.search || !url.query || typeof url.query === "string"
         ? undefined
         : (url.query as UrlQuery),
     );
     if (projection?.href) {
+      routeIdentityHref ??= removeNavigationLocalePrefix(resolvedRoute);
       interpolatedRoute = projection.href;
 
       // No-mask case: caller didn't pass `as`, so the address bar would
@@ -3287,32 +3552,21 @@ async function performNavigation(
         );
       }
     } else {
-      const missingParams = projection
-        ? routePatternParts(projection.routePathname)
-            .filter((part) => part.startsWith(":") && !part.endsWith("*"))
-            .map((part) => part.slice(1, part.endsWith("+") ? -1 : undefined))
-            .filter((paramName) => {
-              const value = projection.query[paramName];
-              return (
-                value === undefined || value === "" || (Array.isArray(value) && value.length === 0)
-              );
-            })
-        : [];
-      const hasExplicitHrefPathname = typeof url === "string" || url.pathname !== undefined;
+      const hrefInterpolationError = projection
+        ? getHrefInterpolationError(resolvedRoute, projection.routePathname, projection.query)
+        : null;
+      const hasExplicitHrefPathname = typeof url === "string" || !urlInheritsCurrentPath;
       const isMiddlewareMatch =
         options?.shallow !== true &&
         getPagesMiddlewareDataHref(resolved, __basePath, { locale: navigationLocale }) !== null;
-      if (missingParams.length > 0 && hasExplicitHrefPathname && !isMiddlewareMatch) {
+      if (hrefInterpolationError && hasExplicitHrefPathname && !isMiddlewareMatch) {
         const asPathname = stripHash(resolved).split("?", 1)[0];
         const routePathname =
           projection?.routePathname ?? stripHash(resolvedRoute).split("?", 1)[0];
         const shouldInterpolate = asPathname === routePathname;
+        if (shouldInterpolate) throw hrefInterpolationError;
         throw new HrefInterpolationError(
-          shouldInterpolate
-            ? `The provided \`href\` (${resolvedRoute}) value is missing query values (${missingParams.join(
-                ", ",
-              )}) to be interpolated properly. Read more: https://nextjs.org/docs/messages/href-interpolation-failed`
-            : `The provided \`as\` value (${asPathname}) is incompatible with the \`href\` value (${routePathname}). Read more: https://nextjs.org/docs/messages/incompatible-href-as`,
+          `The provided \`as\` value (${asPathname}) is incompatible with the \`href\` value (${routePathname}). Read more: https://nextjs.org/docs/messages/incompatible-href-as`,
         );
       }
 
@@ -3350,9 +3604,25 @@ async function performNavigation(
           __trailingSlash,
         )
       : full;
+  // The dynamic route identity is a loader/history key, not the caller's
+  // relative spelling of the href. Resolve it against the current route.
+  if (
+    routeIdentityHref &&
+    !routeIdentityHref.startsWith("/") &&
+    !isAbsoluteUrl(routeIdentityHref)
+  ) {
+    routeIdentityHref = resolvePagesRouterHref(
+      routeIdentityHref,
+      { pathname: currentRoute, asPath: currentAs },
+      __basePath,
+    );
+  }
+  const routeFetchUrl = routeIdentityHref
+    ? replaceUrlPathname(routeIdentityHref, new URL(fullRouteUrl, window.location.href).pathname)
+    : undefined;
   const errorRouteHtmlFetchUrl = resolvePagesErrorHtmlFetchUrl(url, navigationLocale);
   const htmlFetchUrl =
-    errorRouteHtmlFetchUrl ?? getPagesHtmlFetchUrl(fullRouteUrl, navigationLocale);
+    errorRouteHtmlFetchUrl ?? getPagesHtmlFetchUrl(routeFetchUrl ?? fullRouteUrl, navigationLocale);
   const shallow = options?.shallow ?? false;
   const doScroll = options?.scroll !== false;
   const hash = extractHash(resolved);
@@ -3361,22 +3631,103 @@ async function performNavigation(
   // the event ordering matches Next.js: x/y reset before completion, hash
   // scroll after completion.
   const scrollTarget = doScroll ? { x: 0, y: 0 } : null;
-  const navigateOptions: NavigateClientOptions = errorRouteHtmlFetchUrl
-    ? {
-        allowNotFoundResponse: true,
-        locale: navigationLocale,
-        mode,
-        scroll: scrollTarget,
-        isHydrationQueryUpdate: options?._h === 1,
-      }
-    : {
-        locale: navigationLocale,
-        mode,
-        scroll: scrollTarget,
-        isHydrationQueryUpdate: options?._h === 1,
-      };
+  const navigateOptions: NavigateClientOptions = {
+    allowNotFoundResponse: errorRouteHtmlFetchUrl !== null,
+    locale: navigationLocale,
+    mode,
+    scroll: scrollTarget,
+    isHydrationQueryUpdate: options?._h === 1,
+  };
+  if (hydrationHref !== undefined) navigateOptions.hydrationHref = hydrationHref;
   if (redirectBrowserHref !== undefined) {
     navigateOptions.redirectBrowserHref = redirectBrowserHref;
+  }
+  const routeMasked =
+    as !== undefined &&
+    stripHash(interpolatedRoute).split("?", 1)[0] !== stripHash(resolved).split("?", 1)[0];
+  navigateOptions.routeMasked = routeMasked;
+  if (routeIdentityHref) {
+    navigateOptions.routePattern = removeTrailingSlash(
+      stripHash(routeIdentityHref).split("?", 1)[0],
+    );
+  }
+  const isHashOnlyNavigation = options?._h !== 1 && isHashOnlyChange(full);
+
+  // History state metadata — surfaces the active locale to popstate and the
+  // Safari-replay filter. Next.js stores basePath-prefixed `url` and `as`
+  // values and exposes them unchanged to beforePopState; the popstate handler
+  // strips basePath again before using either value for internal routing.
+  // Hash-only strings are expanded against the current visible path just as
+  // Next.js resolveHref() expands them before changeState().
+  //
+  // The push→replace comparison below remains hashless via `stripHash(full)`.
+  // `url` is the route-pattern path the popstate handler uses to load the
+  // correct page module when `as` differs.
+  // Mirrors Next.js Router.changeState(): navState = { url, as, ... } where
+  // url and as are kept distinct.
+  const navStateOptions: { locale?: string; shallow: boolean } = { shallow };
+  if (navigationLocale !== undefined) navStateOptions.locale = navigationLocale;
+  const currentAppUrl =
+    stripBasePath(window.location.pathname, __basePath) + window.location.search;
+  const historyRouteUrl =
+    routeIdentityHref ??
+    (redirectBrowserHref === undefined ? preparedHistoryHref : interpolatedRoute);
+  const absoluteInputHistoryUrl =
+    redirectBrowserHref === undefined &&
+    absoluteHistoryUrl !== undefined &&
+    (__basePath === "" ||
+      !hasBasePath(new URL(absoluteHistoryUrl, window.location.href).pathname, __basePath))
+      ? absoluteHistoryUrl
+      : undefined;
+  const historyUrl = historyRouteUrl.startsWith("#")
+    ? currentAppUrl + historyRouteUrl
+    : historyRouteUrl;
+  const preparedHistoryAs = resolved.startsWith("#")
+    ? currentAppUrl + resolved
+    : redirectBrowserHref !== undefined || resolved.startsWith("//")
+      ? resolved
+      : resolvePagesRouterHref(resolved, { pathname: currentRoute, asPath: currentAs }, __basePath);
+  const navState = {
+    url:
+      credentialedHistoryHref ??
+      normalizePathTrailingSlash(
+        absoluteInputHistoryUrl === undefined ? withBasePath(historyUrl, __basePath) : historyUrl,
+        __trailingSlash,
+      ),
+    as:
+      credentialedDisplayHref ??
+      normalizePathTrailingSlash(withBasePath(preparedHistoryAs, __basePath), __trailingSlash),
+    options: navStateOptions,
+  };
+
+  if (options?._h !== 1) cancelActiveNavigationEvent({ shallow });
+
+  // Hash-only change — no page fetch needed. Next.js bases this solely on the
+  // prepared display `as`, even when the stored route href differs.
+  if (isHashOnlyNavigation) {
+    // Snapshot the outgoing entry's scroll before updateHistory mints a new
+    // key, so a later back-popstate restores the position the user had
+    // reached here rather than {x: 0, y: 0}. Upstream snapshots inside
+    // Router.push() itself — before change()'s onlyAHashChange short-circuit
+    // — so hash-only pushes still write `__next_scroll_<key>` for the
+    // departed entry.
+    // Mirrors Next.js: packages/next/src/shared/lib/router/router.ts:1034-1046.
+    if (mode === "push") saveScrollPosition();
+    const eventUrl = resolveHashUrl(browserEventUrl);
+    routerEvents.emit("hashChangeStart", eventUrl, { shallow });
+    updateHistory(
+      mode,
+      resolved.startsWith("#")
+        ? resolved
+        : (redirectBrowserHref ?? credentialedDisplayHref ?? full),
+      navState,
+    );
+    commitRouterSnapshot();
+    if (doScroll) scrollToHashTarget(extractHash(resolved));
+    onStateUpdate?.();
+    routerEvents.emit("hashChangeComplete", eventUrl, { shallow });
+    dispatchNavigateEvent();
+    return true;
   }
 
   // Next.js push→replace coercion (narrowed): when the display URL (asPath)
@@ -3403,54 +3754,6 @@ async function performNavigation(
     navigationLocale === currentLocale
   ) {
     mode = "replace";
-  }
-
-  // History state metadata — surfaces the active locale to popstate and the
-  // Safari-replay filter. `as` is the canonical app-relative path (no
-  // basePath, no hash) used by the popstate handler's comparison against
-  // `lastPathnameAndSearch`; this is separate from the push→replace coercion
-  // above, which compares `stripHash(full)`. `url` is the route-pattern path the
-  // popstate handler uses to load the correct page module when `as` differs.
-  // Mirrors Next.js Router.changeState(): navState = { url, as, ... } where
-  // url and as are kept distinct.
-  const navStateOptions: { locale?: string; shallow: boolean } = { shallow };
-  if (navigationLocale !== undefined) navStateOptions.locale = navigationLocale;
-  const resolvedNoHash = stripHash(resolved);
-  const resolvedRouteNoHash = stripHash(interpolatedRoute);
-  const navState = {
-    url: resolvedRouteNoHash,
-    as: resolvedNoHash,
-    options: navStateOptions,
-  };
-
-  if (options?._h !== 1) cancelActiveNavigationEvent({ shallow });
-
-  // Hash-only change — no page fetch needed.
-  // Guard: when the route URL differs from the display URL (i.e. href and as
-  // disagree), the underlying page module changes even if the address bar
-  // didn't — so the hash-only shortcut MUST NOT skip the fetch. Mirrors
-  // Next.js where `onlyAHashChange` runs only after the route is unchanged.
-  if (options?._h !== 1 && interpolatedRoute === resolved && isHashOnlyChange(full)) {
-    // Snapshot the outgoing entry's scroll before updateHistory mints a new
-    // key, so a later back-popstate restores the position the user had
-    // reached here rather than {x: 0, y: 0}. Upstream snapshots inside
-    // Router.push() itself — before change()'s onlyAHashChange short-circuit
-    // — so hash-only pushes still write `__next_scroll_<key>` for the
-    // departed entry.
-    // Mirrors Next.js: packages/next/src/shared/lib/router/router.ts:1034-1046.
-    if (mode === "push") saveScrollPosition();
-    const eventUrl = resolveHashUrl(browserEventUrl);
-    routerEvents.emit("hashChangeStart", eventUrl, { shallow });
-    updateHistory(
-      mode,
-      resolved.startsWith("#") ? resolved : (redirectBrowserHref ?? full),
-      navState,
-    );
-    if (doScroll) scrollToHashTarget(extractHash(resolved));
-    onStateUpdate?.();
-    routerEvents.emit("hashChangeComplete", eventUrl, { shallow });
-    dispatchNavigateEvent();
-    return true;
   }
 
   // If this destination was detected as an App Router route during prefetch,
@@ -3515,7 +3818,7 @@ async function performNavigation(
     if (beforeHistoryChangeEmitted) return;
     beforeHistoryChangeEmitted = true;
     routerEvents.emit("beforeHistoryChange", browserEventUrl, { shallow });
-    updateHistory(mode, redirectBrowserHref ?? full, navState);
+    updateHistory(mode, redirectBrowserHref ?? credentialedDisplayHref ?? full, navState);
   };
   if (!shallow) {
     // A query-only navigation through a beforeFiles rewrite can reuse the
@@ -3530,11 +3833,7 @@ async function performNavigation(
       browserEventUrl,
       redirectBrowserHref ?? htmlFetchUrl,
       navigateOptions,
-      // When href and as differ, the data fetch must target the route URL
-      // (the module that actually renders), not the masked display URL.
-      // fullRouteUrl === full when there is no mask, so this is a no-op
-      // for the dominant case.
-      fullRouteUrl,
+      routeFetchUrl ?? fullRouteUrl,
       eventContext,
     );
     if (typeof result === "object") {
@@ -3542,7 +3841,7 @@ async function performNavigation(
       return performNavigation(
         result.redirectDestination,
         undefined,
-        { ...options, locale: false },
+        { ...options, locale: false, _vinextHydrationHref: hydrationHref },
         mode,
         onStateUpdate,
         isAbsoluteOrProtocolRelativeUrl(result.redirectDestination)
@@ -3554,6 +3853,7 @@ async function performNavigation(
     if (result === "failed") return false;
   } else {
     emitBeforeHistoryChange();
+    commitRouterSnapshot();
     // Shallow navigations skip the render-commit path, so apply the scroll
     // reset synchronously here — before routeChangeComplete. This matches the
     // non-shallow path, where the x/y reset runs inside the render-commit
@@ -3561,7 +3861,7 @@ async function performNavigation(
     // ordering of scroll-during-commit, then completion event.
     if (doScroll) {
       if (hash) scrollToHashTarget(hash);
-      else window.scrollTo(0, 0);
+      else scrollToPagesRouterPosition({ x: 0, y: 0 });
     }
   }
   onStateUpdate?.();
@@ -3606,7 +3906,7 @@ async function prefetchUrl(url: string, as?: string): Promise<void> {
     const middlewareDataHref =
       displayUrl === url
         ? dataTarget.middlewareDataHref
-        : (getPagesMiddlewareDataHref(displayUrl, __basePath) ?? undefined);
+        : (getPagesMiddlewareDataHref(displayUrl, __basePath, {}, url) ?? undefined);
     prefetchPagesData({ ...dataTarget, middlewareDataHref });
     return;
   }
@@ -3658,8 +3958,72 @@ export function useRouter(): NextRouter {
   );
 }
 
+type RouterSnapshot = ReturnType<typeof getRouterSnapshot>;
+
+type CommittedRouterSnapshot = {
+  token: number;
+  snapshot: RouterSnapshot;
+};
+
+type RouterSnapshotState = {
+  snapshot: RouterSnapshot;
+  // The `committedRouterSnapshot` token this state already accounts for.
+  commitToken: number;
+};
+
+function getCommittedRouterSnapshotToken(): number {
+  return routerRuntimeState.committedRouterSnapshot?.token ?? 0;
+}
+
+/**
+ * Record the router state at the moment a change commits, like Next.js's
+ * `Router#set()` assigning `this.state` (packages/next/src/shared/lib/router/router.ts).
+ * A render-backed navigation calls this once its history entry and
+ * `__NEXT_DATA__` are committed, right before `root.render()`; shallow and
+ * hash-only changes call it after their history update, and the ready
+ * transition when it flips the ready bit. The provider only ever shows a
+ * committed snapshot, never the live location: on popstate the browser moves
+ * `location` before the route is resolved, a traversal rejected by
+ * `beforePopState` never commits, and the location may move again before a
+ * completed navigation dispatches `vinext:navigate`.
+ */
+function commitRouterSnapshot(): void {
+  routerRuntimeState.committedRouterSnapshot = {
+    token: getCommittedRouterSnapshotToken() + 1,
+    snapshot: getRouterSnapshot(),
+  };
+}
+
+function takeRouterSnapshot(): RouterSnapshotState {
+  return { snapshot: getRouterSnapshot(), commitToken: getCommittedRouterSnapshotToken() };
+}
+
+/** Adopt a router state commit newer than the provider's state, if there is one. */
+function adoptCommittedRouterSnapshot(prev: RouterSnapshotState): RouterSnapshotState {
+  const committed = routerRuntimeState.committedRouterSnapshot;
+  if (committed === null || committed.token === prev.commitToken) return prev;
+  return { snapshot: committed.snapshot, commitToken: committed.token };
+}
+
+/**
+ * Mount the route announcer in every Pages Router render. Called by the Pages
+ * client entry before hydration, like Next.js's client/index.tsx mounting
+ * `<RouteAnnouncer />`, so server bundles never import it.
+ * @internal
+ */
+export function _registerPagesRouteAnnouncer(component: ComponentType<{ asPath: string }>): void {
+  routerRuntimeState.routeAnnouncer = component;
+}
+
 function PagesRouterProvider({ children }: { children: ReactNode }): ReactElement {
-  const [{ pathname, query, asPath, isReady }, setState] = useState(getRouterSnapshot);
+  const [routerState, setState] = useState(takeRouterSnapshot);
+  // A client navigation records its route snapshot and then calls
+  // root.render(), which re-renders this provider with its old state. Adopt the
+  // committed snapshot during render, before any child reads the context, so
+  // the new page's first render already sees its route, as in Next.js.
+  const currentRouterState = adoptCommittedRouterSnapshot(routerState);
+  if (currentRouterState !== routerState) setState(currentRouterState);
+  const { pathname, query, asPath, isReady } = currentRouterState.snapshot;
 
   // Popstate is handled by the Pages Router client entry via
   // installPagesRouterRuntime() so beforePopState() is consistently enforced
@@ -3667,8 +4031,14 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
   // provider boundary so many useRouter() calls share one router state and one
   // vinext:navigate listener.
   useEffect(() => {
-    const onNavigate = ((_e: CustomEvent) => {
-      setState(getRouterSnapshot());
+    // The router's own navigations committed their snapshot already (a
+    // render-backed one was adopted during render, so this only picks up
+    // shallow and hash-only changes). Never re-read the live location for
+    // them: it may have moved since. An event dispatched outside the router
+    // has no commit, so it records the live state, as before.
+    const onNavigate = ((e: CustomEvent) => {
+      if (e.detail !== ROUTER_NAVIGATE_EVENT_DETAIL) commitRouterSnapshot();
+      setState(adoptCommittedRouterSnapshot);
     }) as EventListener;
     window.addEventListener("vinext:navigate", onNavigate);
     let cancelled = false;
@@ -3677,7 +4047,8 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
 
       const becameReady = markPagesRouterReady();
       if (becameReady) {
-        setState(getRouterSnapshot());
+        commitRouterSnapshot();
+        setState(adoptCommittedRouterSnapshot);
         notifyNextNavigationPagesContext();
       }
     }, 0);
@@ -3731,7 +4102,20 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
   const content = createElement(
     RouterContext.Provider,
     { value: router },
-    createElement(Fragment, null, children, createElement(PagesRouterHydrationMarker)),
+    createElement(
+      Fragment,
+      null,
+      children,
+      // Next.js mounts its announcer after the app, inside the router context
+      // (packages/next/src/client/index.tsx). Only the client entry registers
+      // it, so the server renders null in its place: the same child count, so
+      // useId values match on hydration, and the announcer renders nothing
+      // until it has mounted.
+      routerRuntimeState.routeAnnouncer
+        ? createElement(routerRuntimeState.routeAnnouncer, { asPath })
+        : null,
+      createElement(PagesRouterHydrationMarker),
+    ),
   );
   return AppRouterContext
     ? createElement(AppRouterContext.Provider, { value: appRouter }, content)
@@ -3815,9 +4199,9 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
   // still points at the entry we were on, so a genuine navigation is *not*
   // misidentified as a replay.
   //
-  // `state.as` and Next.js's `router.asPath` are app-relative: neither carries
-  // basePath or the active locale prefix. Normalize the tracked browser URL to
-  // the same shape before comparing.
+  // `state.as` carries basePath while Next.js's `router.asPath` does not.
+  // Normalize both state and the tracked browser URL to the app-relative,
+  // locale-free shape before comparing.
   //
   // Mirrors Next.js's:
   //   if (isFirstPopStateEvent && this.locale === state.options.locale
@@ -3830,11 +4214,11 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
   // `lastPathnameAndSearch` and be incorrectly filtered).
   if (wasFirst && !routerRuntimeState.routerDidNavigate && isNextRouterState(state)) {
     const currentLocale = window.__VINEXT_LOCALE__;
-    if (
-      state.options?.locale === currentLocale &&
-      typeof state.as === "string" &&
-      state.as === getTrackedPagesRouterAsPath()
-    ) {
+    const stateAs =
+      typeof state.as === "string"
+        ? removeNavigationLocalePrefix(stripHash(toHistoryAppPath(state.as)))
+        : undefined;
+    if (state.options?.locale === currentLocale && stateAs === getTrackedPagesRouterAsPath()) {
       return;
     }
   }
@@ -3915,6 +4299,7 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
     // L1381-1403 and L1780). The snapshot stays in sessionStorage, so a later
     // non-hash popstate to this entry still restores the saved position.
     const hashUrl = browserUrl + window.location.hash;
+    commitRouterSnapshot();
     routerEvents.emit("hashChangeStart", hashUrl, { shallow: false });
     scrollToHashTarget(window.location.hash);
     routerEvents.emit("hashChangeComplete", hashUrl, { shallow: false });
@@ -3965,23 +4350,56 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
     // one. Mirrors Next.js's popstate handler around router.ts:971-995,
     // which keys page resolution off `state.url` (`href`) rather than the
     // browser URL.
-    const stateRouteUrl = (() => {
-      if (
-        isNextRouterState(state) &&
-        typeof state.url === "string" &&
-        typeof state.as === "string" &&
-        state.url !== state.as
-      ) {
-        return normalizePathTrailingSlash(withBasePath(state.url, __basePath), __trailingSlash);
+    let stateFetchUrl = browserUrl;
+    let routePattern: string | undefined;
+    let routeMasked = false;
+    if (
+      isNextRouterState(state) &&
+      typeof state.url === "string" &&
+      typeof state.as === "string" &&
+      stripHash(state.url) !== stripHash(state.as)
+    ) {
+      const stateUrl = toHistoryAppPath(state.url);
+      const stateAs = toHistoryAppPath(state.as);
+      // Query-only dynamic history stores the route pattern in `url` and
+      // its parameter values in that URL's query. Interpolate only those
+      // values for the network request; keep the pattern for page lookup so
+      // a masked dynamic route cannot be mistaken for a colliding static page.
+      const dynamicRoute = interpolateDynamicRouteHref(
+        stateUrl,
+        removeNavigationLocalePrefix(stateAs),
+      );
+      const concreteRouteUrl = dynamicRoute?.href || stateUrl;
+      const fetchRouteUrl = applyNavigationLocale(concreteRouteUrl, effectiveLocale);
+      stateFetchUrl = normalizePathTrailingSlash(
+        withBasePath(fetchRouteUrl, __basePath),
+        __trailingSlash,
+      );
+      if (dynamicRoute?.href) {
+        routePattern = removeTrailingSlash(
+          stripHash(removeNavigationLocalePrefix(stateUrl)).split("?", 1)[0],
+        );
       }
-      return browserUrl;
-    })();
+      const routePathname = getLocalPathname(concreteRouteUrl);
+      const displayPathname = getLocalPathname(stateAs);
+      routeMasked =
+        routePathname === null ||
+        displayPathname === null ||
+        removeNavigationLocalePrefix(routePathname) !==
+          removeNavigationLocalePrefix(displayPathname);
+    }
     const result = await runNavigateClient(
       browserUrl,
       fullEventUrl,
-      getPagesHtmlFetchUrl(stateRouteUrl, effectiveLocale),
-      { scroll: scrollTarget, beforeHistoryChange: emitBeforeHistoryChange },
-      stateRouteUrl,
+      getPagesHtmlFetchUrl(stateFetchUrl, effectiveLocale),
+      {
+        locale: effectiveLocale,
+        routePattern,
+        routeMasked,
+        scroll: scrollTarget,
+        beforeHistoryChange: emitBeforeHistoryChange,
+      },
+      stateFetchUrl,
       eventContext,
     );
     if (typeof result === "object") {
@@ -4176,6 +4594,22 @@ export function withRouter<P extends WithRouterProps, C extends BaseContext = Ne
  */
 const _components = getPagesRouterComponentsMap();
 
+function navigatePagesRouter(
+  url: Url,
+  as: Url | undefined,
+  options: TransitionOptions | undefined,
+  mode: "push" | "replace",
+): Promise<boolean> {
+  if (typeof window === "undefined") throwNoRouterInstance();
+  // Keep preparation and validation synchronous so URL warnings and unsafe-URL
+  // errors from React event handlers surface instead of becoming unobserved rejections.
+  const preparedUrl = prepareUrl(url);
+  const preparedAs = as ? prepareUrl(as) : undefined;
+  assertSafeNavigationUrl(resolveUrl(preparedUrl));
+  if (preparedAs) assertSafeNavigationUrl(resolveUrl(preparedAs));
+  return performNavigation(preparedUrl, preparedAs, options, mode);
+}
+
 const RouterMethods = {
   router: null,
   readyCallbacks: [] as Array<() => unknown>,
@@ -4185,32 +4619,10 @@ const RouterMethods = {
   /** See `_components` comment above for the dual role this map plays. */
   components: _components,
   sdc: getPagesStaticDataCache(),
-  push: (url: string | UrlObject, as?: string, options?: TransitionOptions) => {
-    if (typeof window === "undefined") throwNoRouterInstance();
-    // Synchronously guard dangerous URI schemes (javascript:, data:, vbscript:)
-    // before the async performNavigation kicks off. Mirrors Next.js's
-    // Pages Router `push` at packages/next/src/shared/lib/router/router.ts:1025-1033,
-    // where the check runs synchronously inside push() so the throw bubbles up
-    // through React's event-handler error reporter (surfacing console.error).
-    // Without this synchronous hoist, the throw inside `performNavigation`
-    // (an async function) becomes a rejected Promise that React does not
-    // observe from an event handler that does not await it (e.g.
-    // `<button onClick={() => router.push(...)}>`).
-    assertSafeNavigationUrl(resolveUrl(url));
-    if (as !== undefined) {
-      assertSafeNavigationUrl(String(as));
-    }
-    return performNavigation(url, as, options, "push");
-  },
-  replace: (url: string | UrlObject, as?: string, options?: TransitionOptions) => {
-    if (typeof window === "undefined") throwNoRouterInstance();
-    // See `push` above for the rationale on the synchronous guard.
-    assertSafeNavigationUrl(resolveUrl(url));
-    if (as !== undefined) {
-      assertSafeNavigationUrl(String(as));
-    }
-    return performNavigation(url, as, options, "replace");
-  },
+  push: (url: Url, as?: Url, options?: TransitionOptions) =>
+    navigatePagesRouter(url, as, options, "push"),
+  replace: (url: Url, as?: Url, options?: TransitionOptions) =>
+    navigatePagesRouter(url, as, options, "replace"),
   back: () => {
     if (typeof window === "undefined") throwNoRouterInstance();
     window.history.back();
@@ -4412,8 +4824,7 @@ if (typeof window !== "undefined") {
 // Register the Pages Router compat shim source for `next/navigation` hooks
 // (useParams / useSearchParams / usePathname). The accessor is exposed
 // through a well-known Symbol.for so navigation.ts can read it without
-// importing this module — that avoids triggering navigation.ts's
-// `window.history.pushState` patch in tests that only need next/router.
+// importing this module, and pages that use those hooks don't load it.
 //
 // Mirrors Next.js's behavior where the pages-router server (render.tsx) and
 // client (client/index.tsx) wrap pages with SearchParamsContext /
@@ -4488,10 +4899,10 @@ export class Router {
     return singletonRouter.sdc;
   }
 
-  push(url: string | UrlObject, as?: string, options?: TransitionOptions): Promise<boolean> {
+  push(url: Url, as?: Url, options?: TransitionOptions): Promise<boolean> {
     return singletonRouter.push(url, as, options);
   }
-  replace(url: string | UrlObject, as?: string, options?: TransitionOptions): Promise<boolean> {
+  replace(url: Url, as?: Url, options?: TransitionOptions): Promise<boolean> {
     return singletonRouter.replace(url, as, options);
   }
   reload(): void {

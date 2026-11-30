@@ -1,20 +1,487 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { revalidatePath } from "../packages/vinext/src/shims/cache.js";
 import { resolveAppPageSpecialError } from "../packages/vinext/src/server/app-page-execution.js";
 import {
   buildAppPageElement,
   resolveAppPageActionRerenderTarget,
   resolveAppPageIntercept,
-  resolveAppPageInterceptMatch,
+  resolveAppPageInterceptionRerenderTarget,
   resolveAppPageGenerateStaticParamsSources,
   validateAppPageDynamicParams,
+  checkAppPageRouteDynamicParams,
+  validateAppPageRouteDynamicParams,
 } from "../packages/vinext/src/server/app-page-request.js";
-import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
+import {
+  cookies,
+  headersContextFromRequest,
+  runStaticParamsCheckDetached,
+} from "../packages/vinext/src/shims/headers.js";
 import {
   createRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 
 describe("app page request helpers", () => {
+  it("keeps an on-demand revalidation from refreshing generateStaticParams' cached data", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(String(hits));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/slugs`;
+    try {
+      for (const isOnDemandRevalidate of [false, true]) {
+        const response = await runWithRequestContext(
+          createRequestContext({ isOnDemandRevalidate }),
+          () =>
+            runStaticParamsCheckDetached(() =>
+              validateAppPageRouteDynamicParams({
+                dynamicParamsConfig: false,
+                hasGenerateStaticParams: true,
+                async generateStaticParams() {
+                  await (await fetch(url, { cache: "force-cache" })).text();
+                  return [{ slug: "known" }];
+                },
+                isDynamicRoute: true,
+                isProduction: true,
+                params: { slug: "unknown" },
+                pathname: "/posts/unknown",
+                routePattern: "/posts/:slug",
+              }),
+            ),
+        );
+        expect(response?.status).toBe(404);
+      }
+      // Next.js runs generateStaticParams outside the revalidation, so the
+      // generator reads its cached fetch.
+      expect(hits).toBe(1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("runs a route's generateStaticParams with its fetchCache, as Next.js does", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(String(hits));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/slugs`;
+    try {
+      for (let request = 0; request < 2; request++) {
+        const response = await runWithRequestContext(createRequestContext(), () =>
+          runStaticParamsCheckDetached(() =>
+            validateAppPageRouteDynamicParams({
+              dynamicParamsConfig: false,
+              hasGenerateStaticParams: true,
+              fetchCache: "force-no-store",
+              async generateStaticParams() {
+                await (await fetch(url, { cache: "force-cache" })).text();
+                return [{ slug: "known" }];
+              },
+              isDynamicRoute: true,
+              isProduction: true,
+              params: { slug: "unknown" },
+              pathname: "/posts/unknown",
+              routePattern: "/posts/:slug",
+            }),
+          ),
+        );
+        expect(response?.status).toBe(404);
+      }
+      // force-no-store keeps the generator's force-cache fetch out of the cache.
+      expect(hits).toBe(2);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // Next.js prerenders a route whose last dynamic segment has no generator
+  // only when every generated row has every param. vinext reads only the rows
+  // the request's parent params generate, so a miss runs no generator for the
+  // other parents.
+  it("decides a miss from the rows the request's parent params generate", async () => {
+    const ids = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+      params.slug === "acme" ? [{ id: "1" }] : [],
+    );
+    const check = (params: { id: string; slug: string }) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                chained: true,
+                generateStaticParams: async () => [{ slug: "acme" }, { slug: "other" }],
+                parentParamNames: [],
+              },
+              { chained: true, generateStaticParams: ids, parentParamNames: ["slug"] },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params,
+            pathname: `/club/${params.slug}/pics/${params.id}`,
+            routePattern: "/club/:slug/pics/:id",
+            routeSegments: ["club", "[slug]", "(group)", "pics", "[id]"],
+          }),
+        ),
+      );
+
+    // `acme`'s rows all have `id`, so its miss is a 404 without running the
+    // generator for `other`, whose row lacks `id`.
+    expect((await check({ id: "2", slug: "acme" }))?.status).toBe(404);
+    expect(ids).toHaveBeenCalledTimes(1);
+    expect(ids).toHaveBeenLastCalledWith({ params: { slug: "acme" } });
+    // `other` keeps a row without `id`, so its params render.
+    expect(await check({ id: "2", slug: "other" })).toBeNull();
+  });
+
+  // A route vinext stores only when Next.js prerenders it: every parent's rows
+  // have every param. A match confirms that by running the other parents'
+  // generators once, reusing the request's results.
+  it("confirms every parent's rows have every param for a match", async () => {
+    const ids = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+      params.slug === "acme" ? [{ id: "1" }] : params.slug === "beta" ? [{ id: "3" }] : [],
+    );
+    const check = (
+      params: { id: string; slug: string },
+      slugs: readonly Record<string, string>[],
+      confirmEveryParamGenerated = true,
+    ) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          checkAppPageRouteDynamicParams({
+            confirmEveryParamGenerated,
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                chained: true,
+                generateStaticParams: async () => slugs,
+                parentParamNames: [],
+              },
+              { chained: true, generateStaticParams: ids, parentParamNames: ["slug"] },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params,
+            pathname: `/club/${params.slug}/pics/${params.id}`,
+            routePattern: "/club/:slug/pics/:id",
+            routeSegments: ["club", "[slug]", "(group)", "pics", "[id]"],
+          }),
+        ),
+      );
+
+    const complete = await check({ id: "1", slug: "acme" }, [{ slug: "acme" }, { slug: "beta" }]);
+    expect(complete).toEqual({ response: null, generatesEveryParam: true });
+    expect(ids.mock.calls.map(([{ params }]) => params.slug)).toEqual(["acme", "beta"]);
+
+    // `other` generates a row without `id`, so Next.js prerenders nothing.
+    ids.mockClear();
+    const mixed = await check({ id: "1", slug: "acme" }, [{ slug: "acme" }, { slug: "other" }]);
+    expect(mixed).toEqual({ response: null, generatesEveryParam: false });
+
+    // A miss is a 404 from the request's rows alone.
+    ids.mockClear();
+    const miss = await check({ id: "2", slug: "acme" }, [{ slug: "acme" }, { slug: "beta" }]);
+    expect(miss.response?.status).toBe(404);
+    expect(miss.generatesEveryParam).toBe(false);
+    expect(ids).toHaveBeenCalledTimes(1);
+
+    // Without the option, a match runs only the request's generators.
+    ids.mockClear();
+    const unconfirmed = await check(
+      { id: "1", slug: "acme" },
+      [{ slug: "acme" }, { slug: "beta" }],
+      false,
+    );
+    expect(unconfirmed).toEqual({ response: null, generatesEveryParam: false });
+    expect(ids).toHaveBeenCalledTimes(1);
+
+    // Another parent's generator failing leaves the match to render uncached.
+    ids.mockClear();
+    ids.mockImplementation(async ({ params }) => {
+      if (params.slug === "beta") throw new Error("beta failed");
+      return [{ id: "1" }];
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const failed = await check({ id: "1", slug: "acme" }, [{ slug: "acme" }, { slug: "beta" }]);
+      expect(failed).toEqual({ response: null, generatesEveryParam: false });
+      expect(consoleError).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  // Next.js runs every slot's generators in one chain, where a later slot's
+  // generator can leave a row without a param that vinext's separate chains
+  // never see, so vinext doesn't store such a route.
+  it("never confirms a route whose parallel route slots export generators", async () => {
+    const check = (params: { a: string; b: string }) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          checkAppPageRouteDynamicParams({
+            confirmEveryParamGenerated: true,
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                generateStaticParams: async () => [{ a: "x" }, { a: "y" }],
+                independentChain: 0,
+                parentParamNames: [],
+              },
+              {
+                generateStaticParams: async ({ params: parent }) =>
+                  parent.a === "x" ? [{ b: "1" }] : [],
+                independentChain: 1,
+                parentParamNames: ["a"],
+              },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params,
+            pathname: `/${params.a}/${params.b}`,
+            routePattern: "/:a/:b",
+            routeSegments: ["[a]", "[b]"],
+          }),
+        ),
+      );
+
+    expect(await check({ a: "x", b: "1" })).toEqual({
+      response: null,
+      generatesEveryParam: false,
+    });
+    expect((await check({ a: "x", b: "2" })).response?.status).toBe(404);
+  });
+
+  it("decides a miss under a parent no generator gives from every parent's rows", async () => {
+    const check = (slugs: string[], otherIds: Record<string, string>[]) => {
+      const ids = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+        params.slug === "acme" ? [{ id: "1" }] : otherIds,
+      );
+      const response = runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                chained: true,
+                generateStaticParams: async () => slugs.map((slug) => ({ slug })),
+                parentParamNames: [],
+              },
+              { chained: true, generateStaticParams: ids, parentParamNames: ["slug"] },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params: { id: "1", slug: "zzz" },
+            pathname: "/club/zzz/pics/1",
+            routePattern: "/club/:slug/pics/:id",
+            routeSegments: ["club", "[slug]", "(group)", "pics", "[id]"],
+          }),
+        ),
+      );
+      return { ids, response };
+    };
+
+    // `other` keeps a row without `id`, so the route renders any params,
+    // whichever parent comes first.
+    for (const slugs of [
+      ["acme", "other"],
+      ["other", "acme"],
+    ]) {
+      const { ids, response } = check(slugs, []);
+      expect(await response).toBeNull();
+      expect(ids).toHaveBeenCalledTimes(2);
+    }
+    expect((await check(["acme", "other"], [{ id: "2" }]).response)?.status).toBe(404);
+  });
+
+  it("calls only the request's generators when a generated row lacks a param", async () => {
+    const regions = vi.fn(async () => [{ region: "EU" }, { region: "US" }]);
+    const langs = vi.fn(async () => [{ lang: "en" }]);
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      runStaticParamsCheckDetached(() =>
+        validateAppPageRouteDynamicParams({
+          dynamicParamsConfig: false,
+          generateStaticParams: [
+            { chained: true, generateStaticParams: regions, parentParamNames: [] },
+            { chained: true, generateStaticParams: langs, parentParamNames: ["region"] },
+          ],
+          hasGenerateStaticParams: false,
+          isDynamicRoute: true,
+          isProduction: true,
+          params: { lang: "fr", region: "EU", slug: "post" },
+          pathname: "/EU/fr/post",
+          routePattern: "/:region/:lang/:slug",
+          routeSegments: ["[region]", "[lang]", "[slug]"],
+        }),
+      ),
+    );
+
+    // The rows lack `slug`, so the route renders any params, and `langs`
+    // runs for `EU` alone.
+    expect(response).toBeNull();
+    expect(regions).toHaveBeenCalledTimes(1);
+    expect(langs).toHaveBeenCalledTimes(1);
+  });
+
+  // Next.js merges every slot's rows into one chain before it checks them.
+  it("checks the rows of two slots' generators together", async () => {
+    const check = (params: { a: string; b: string }) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                generateStaticParams: async () => [{ a: "x" }],
+                independentChain: 0,
+                parentParamNames: [],
+              },
+              {
+                generateStaticParams: async () => [{ b: "1" }],
+                independentChain: 1,
+                parentParamNames: [],
+              },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params,
+            pathname: `/${params.a}/${params.b}`,
+            routePattern: "/:a/:b",
+            routeSegments: ["[a]", "[b]"],
+          }),
+        ),
+      );
+
+    expect(await check({ a: "x", b: "1" })).toBeNull();
+    expect((await check({ a: "x", b: "2" }))?.status).toBe(404);
+    expect((await check({ a: "y", b: "1" }))?.status).toBe(404);
+  });
+
+  it("matches a slot's generated path beside a slot that generates none", async () => {
+    const check = (params: { a: string; b: string }) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            generateStaticParams: [
+              {
+                generateStaticParams: async () => [{ a: "x", b: "1" }],
+                independentChain: 0,
+                parentParamNames: [],
+              },
+              { generateStaticParams: async () => [], independentChain: 1, parentParamNames: [] },
+            ],
+            hasGenerateStaticParams: false,
+            isDynamicRoute: true,
+            isProduction: true,
+            params,
+            pathname: `/${params.a}/${params.b}`,
+            routePattern: "/:a/:b",
+            routeSegments: ["[a]", "[b]"],
+          }),
+        ),
+      );
+
+    expect(await check({ a: "x", b: "1" })).toBeNull();
+    expect((await check({ a: "x", b: "2" }))?.status).toBe(404);
+  });
+
+  it("keeps an export's written paths for a revalidate = 0 route", async () => {
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    try {
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            generateStaticParams: async () => [{ id: "1" }],
+            hasGenerateStaticParams: true,
+            isDynamicRoute: true,
+            isProduction: true,
+            params: { id: "2" },
+            pathname: "/posts/2",
+            revalidateSeconds: 0,
+            routePattern: "/posts/:id",
+            routeSegments: ["posts", "[id]"],
+          }),
+        ),
+      );
+      expect(response?.status).toBe(404);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // A route runs its parallel chains after its children's, out of Next's
+  // breadth-first order, so it keeps its tree-wide fetchCache; a breadth-first
+  // chain, as an interception's, gives each source its segment's.
+  it("gives sources their segment's fetchCache only for a breadth-first chain", () => {
+    const generateStaticParams = async () => [];
+    const options = {
+      layouts: [{ fetchCache: "force-cache", generateStaticParams }],
+      page: { fetchCache: "force-no-store", generateStaticParams },
+      parallelBranches: [{ page: { fetchCache: "only-cache", generateStaticParams } }],
+      routeSegments: ["[slug]"],
+    };
+
+    expect(
+      resolveAppPageGenerateStaticParamsSources(options).map((source) => source.fetchCache),
+    ).toEqual([undefined, undefined, undefined]);
+    expect(
+      resolveAppPageGenerateStaticParamsSources({
+        ...options,
+        fetchCachePerSource: true,
+      }).map((source) => source.fetchCache),
+    ).toEqual(["force-cache", "force-no-store", "only-cache"]);
+  });
+
+  it("tags generateStaticParams' fetches with the route's implicit tags, as Next.js does", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(String(hits));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/slugs`;
+    const check = () =>
+      runWithRequestContext(createRequestContext(), () =>
+        runStaticParamsCheckDetached(() =>
+          validateAppPageRouteDynamicParams({
+            dynamicParamsConfig: false,
+            hasGenerateStaticParams: true,
+            async generateStaticParams() {
+              await (await fetch(url, { cache: "force-cache" })).text();
+              return [{ slug: "known" }];
+            },
+            isDynamicRoute: true,
+            isProduction: true,
+            params: { slug: "unknown" },
+            pathname: "/tagged-posts/unknown",
+            routePattern: "/tagged-posts/:slug",
+            routeSegments: ["tagged-posts", "[slug]"],
+          }),
+        ),
+      );
+    try {
+      await check();
+      revalidatePath("/tagged-posts/[slug]", "page");
+      await check();
+      // revalidatePath() expires the cached fetch through the page's tag.
+      expect(hits).toBe(2);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("returns 404 when dynamicParams=false receives unknown params", async () => {
     const response = await validateAppPageDynamicParams({
       enforceStaticParamsOnly: true,
@@ -39,6 +506,50 @@ describe("app page request helpers", () => {
 
     expect(response?.status).toBe(404);
     await expect(response?.text()).resolves.toBe("This page could not be found");
+  });
+
+  it.each([
+    ["incomplete", () => [{ slug: "public" }]],
+    ["non-array", () => null],
+  ])("returns 404 when complete static params are required but results are %s", async (_, fn) => {
+    const response = await validateAppPageDynamicParams({
+      enforceStaticParamsOnly: true,
+      generateStaticParams: fn,
+      isDynamicRoute: true,
+      params: { team: "private", slug: "public" },
+      requiredParamNames: ["team", "slug"],
+    });
+
+    expect(response?.status).toBe(404);
+  });
+
+  it.each([undefined, null, false, []])(
+    "allows explicit %s for an empty required optional catch-all",
+    async (path) => {
+      const response = await validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams: () => [{ path }],
+        isDynamicRoute: true,
+        optionalCatchAllParamNames: ["path"],
+        params: {},
+        requiredParamNames: ["path"],
+      });
+
+      expect(response).toBeNull();
+    },
+  );
+
+  it("rejects an omitted required optional catch-all", async () => {
+    const response = await validateAppPageDynamicParams({
+      enforceStaticParamsOnly: true,
+      generateStaticParams: () => [{}],
+      isDynamicRoute: true,
+      optionalCatchAllParamNames: ["path"],
+      params: {},
+      requiredParamNames: ["path"],
+    });
+
+    expect(response?.status).toBe(404);
   });
 
   it("allows matching static params, including nested parent params", async () => {
@@ -184,6 +695,171 @@ describe("app page request helpers", () => {
         params: { region: "EU", lang: "en" },
       }),
     ).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("skips child generators for parent params that disagree with the request", async () => {
+    const categoryGenerateStaticParams = vi.fn(() =>
+      Array.from({ length: 50 }, (_, index) => ({ category: `c${index}` })),
+    );
+    // Echoing the parent's own value is not a rewrite.
+    const slugGenerateStaticParams = vi.fn(
+      ({ params }: { params: Record<string, string | string[]> }) => [
+        { category: params.category, slug: `${String(params.category)}-post` },
+      ],
+    );
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: categoryGenerateStaticParams }],
+      layoutTreePositions: [0, 1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[category]", "[slug]"],
+    });
+    const validate = (category: string, slug: string) =>
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { category, slug },
+      });
+
+    await expect(validate("c3", "c3-post")).resolves.toBeNull();
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(1);
+    expect(slugGenerateStaticParams).toHaveBeenCalledWith({ params: { category: "c3" } });
+
+    slugGenerateStaticParams.mockClear();
+    await expect(validate("c3", "attacker")).resolves.toMatchObject({ status: 404 });
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(1);
+
+    slugGenerateStaticParams.mockClear();
+    await expect(validate("nope", "x")).resolves.toMatchObject({ status: 404 });
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(1);
+  });
+
+  it("expands every parent when a child generator rewrites parent params", async () => {
+    // Next merges each child result over its parent combination, so a child
+    // can list a parent value its parent never generated.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+    const categoryGenerateStaticParams = vi.fn(() => [
+      { category: "docs" },
+      { category: "guides" },
+    ]);
+    const slugGenerateStaticParams = vi.fn(() => [
+      { category: "docs", slug: "intro" },
+      { category: "blog", slug: "hello" },
+    ]);
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: categoryGenerateStaticParams }],
+      layoutTreePositions: [0, 1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[category]", "[slug]"],
+    });
+    const validate = (category: string, slug: string) =>
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { category, slug },
+      });
+
+    await expect(validate("blog", "hello")).resolves.toBeNull();
+    // The rerun over every parent reuses the results the first pass returned.
+    expect(categoryGenerateStaticParams).toHaveBeenCalledTimes(1);
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(2);
+    await expect(validate("docs", "intro")).resolves.toBeNull();
+    await expect(validate("guides", "intro")).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("expands every combination when a deeper generator rewrites an ancestor param", async () => {
+    const langGenerateStaticParams = vi.fn(() => [{ lang: "en" }, { lang: "fr" }]);
+    const sectionGenerateStaticParams = vi.fn(
+      ({ params }: { params: Record<string, string | string[]> }) => [
+        { section: params.lang === "en" ? "a" : "b" },
+      ],
+    );
+    const slugGenerateStaticParams = vi.fn(() => [{ lang: "de", slug: "x" }]);
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [
+        null,
+        { generateStaticParams: langGenerateStaticParams },
+        { generateStaticParams: sectionGenerateStaticParams },
+      ],
+      layoutTreePositions: [0, 1, 2],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[lang]", "[section]", "[slug]"],
+    });
+    const validate = (lang: string, section: string, slug: string) =>
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { lang, section, slug },
+      });
+
+    await expect(validate("de", "b", "x")).resolves.toBeNull();
+    expect(langGenerateStaticParams).toHaveBeenCalledTimes(1);
+    expect(sectionGenerateStaticParams).toHaveBeenCalledTimes(2);
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(2);
+    await expect(validate("de", "a", "x")).resolves.toBeNull();
+    await expect(validate("fr", "b", "x")).resolves.toMatchObject({ status: 404 });
+    await expect(validate("de", "c", "x")).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("runs a child generator once for each duplicate parent row", async () => {
+    const categoryGenerateStaticParams = vi.fn(() => [{ category: "docs" }, { category: "docs" }]);
+    const slugs = ["intro", "advanced"];
+    let slugCalls = 0;
+    const slugGenerateStaticParams = vi.fn(() => [{ slug: slugs[slugCalls++ % slugs.length] }]);
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: categoryGenerateStaticParams }],
+      layoutTreePositions: [0, 1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[category]", "[slug]"],
+    });
+
+    await expect(
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { category: "docs", slug: "advanced" },
+      }),
+    ).resolves.toBeNull();
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives parallel slot generators every primary combination", async () => {
+    const localeGenerateStaticParams = vi.fn(() => [{ locale: "en" }, { locale: "fr" }]);
+    const slugGenerateStaticParams = vi.fn(
+      ({ params }: { params: Record<string, string | string[]> }) => [
+        { slug: `${String(params.locale)}-main` },
+      ],
+    );
+    const parallelGenerateStaticParams = vi.fn(() => [{ locale: "en" }]);
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: localeGenerateStaticParams }],
+      layoutTreePositions: [0, 1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      parallelBranches: [
+        {
+          configLayouts: [null, { generateStaticParams: parallelGenerateStaticParams }],
+          configLayoutTreePositions: [1, 2],
+          paramNames: ["locale", "slug"],
+          patternParts: [":locale", "ownership", "stories", ":slug"],
+          routeSegments: ["stories", "[slug]"],
+        },
+      ],
+      routePatternParts: [":locale", "ownership", "stories", ":slug"],
+      routeSegments: ["[locale]", "ownership", "stories", "[slug]"],
+    });
+
+    await expect(
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { locale: "en", slug: "en-main" },
+      }),
+    ).resolves.toBeNull();
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(2);
   });
 
   it("validates chained and parallel branch params independently", async () => {
@@ -550,11 +1226,18 @@ describe("app page request helpers", () => {
         interceptPage: { default: "modal-page" },
         interceptParams: { locale: "en", id: "123" },
         interceptSlotKey: "modal@app/feed/@modal",
+        // The source route renders only the intercepting tree.
+        rendersInterceptionSource: true,
       },
       new URLSearchParams("from=feed"),
-      undefined,
     );
     expect(renderInterceptResponse).toHaveBeenCalledTimes(1);
+    // The response carries the same params for the client's useParams().
+    expect(renderInterceptResponse).toHaveBeenCalledWith(
+      sourceRoute,
+      { type: "intercept-element" },
+      { locale: "en", tab: "recent", id: "123", catchAll: ["photos", "123"] },
+    );
   });
 
   it("returns intercept opts when the source route is the current route", async () => {
@@ -603,6 +1286,7 @@ describe("app page request helpers", () => {
       interceptPage: { default: "modal-page" },
       interceptParams: { id: "123" },
       interceptSlotKey: "modal@app/feed/@modal",
+      rendersInterceptionSource: true,
     });
   });
 
@@ -644,44 +1328,9 @@ describe("app page request helpers", () => {
     expect(result.element).toBeNull();
     expect(result.response).toBe(boundaryResponse);
   });
-
-  it("prefers an already-thrown page notFound over a later metadata notFound", async () => {
-    // Ported from Next.js: test/e2e/app-dir/metadata-thrown/metadata-thrown.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-thrown/metadata-thrown.test.ts
-    const pageError = { digest: "NEXT_HTTP_ERROR_FALLBACK;404" };
-    const metadataError = { digest: "NEXT_HTTP_ERROR_FALLBACK;404", fromMetadata: true };
-    const result = await buildAppPageElement({
-      async buildPageElement() {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        throw metadataError;
-      },
-      async probePageSpecialError() {
-        return resolveAppPageSpecialError(pageError);
-      },
-      async renderErrorBoundaryPage() {
-        throw new Error("should not render boundary for special errors");
-      },
-      async renderSpecialError(specialError) {
-        return new Response(specialError.fromMetadata ? "metadata" : "page", {
-          status: specialError.statusCode,
-        });
-      },
-      resolveSpecialError(error) {
-        const specialError = resolveAppPageSpecialError(error);
-        if (specialError && error === metadataError) {
-          specialError.fromMetadata = true;
-        }
-        return specialError;
-      },
-    });
-
-    expect(result.element).toBeNull();
-    expect(result.response?.status).toBe(404);
-    await expect(result.response?.text()).resolves.toBe("page");
-  });
 });
 
-describe("resolveAppPageInterceptMatch", () => {
+describe("resolveAppPageInterceptionRerenderTarget intercept loading", () => {
   const sourceRoute = { params: [], pattern: "/feed" };
   const currentRoute = { params: ["id"], pattern: "/photos/[id]" };
 
@@ -695,56 +1344,7 @@ describe("resolveAppPageInterceptMatch", () => {
     interceptSlotKey: intercept.slotKey,
   });
 
-  it("returns null on non-RSC requests", async () => {
-    const result = await resolveAppPageInterceptMatch({
-      cleanPathname: "/photos/123",
-      currentRoute,
-      findIntercept() {
-        throw new Error("should not look up intercepts on non-RSC requests");
-      },
-      getRouteParamNames: (route) => route.params,
-      getSourceRoute: () => sourceRoute,
-      isRscRequest: false,
-      toInterceptOpts,
-    });
-
-    expect(result).toBeNull();
-  });
-
-  it("returns null when findIntercept returns nothing", async () => {
-    const result = await resolveAppPageInterceptMatch({
-      cleanPathname: "/photos/123",
-      currentRoute,
-      findIntercept: () => null,
-      getRouteParamNames: (route) => route.params,
-      getSourceRoute: () => sourceRoute,
-      isRscRequest: true,
-      toInterceptOpts,
-    });
-
-    expect(result).toBeNull();
-  });
-
-  it("returns null when the source route is the current route", async () => {
-    const result = await resolveAppPageInterceptMatch({
-      cleanPathname: "/photos/123",
-      currentRoute,
-      findIntercept: () => ({
-        matchedParams: { id: "123" },
-        page: { default: "modal-page" },
-        slotKey: "modal@app/photos/@modal",
-        sourceRouteIndex: 0,
-      }),
-      getRouteParamNames: (route) => route.params,
-      getSourceRoute: () => currentRoute,
-      isRscRequest: true,
-      toInterceptOpts,
-    });
-
-    expect(result).toBeNull();
-  });
-
-  it("returns sourceRoute, sourceParams, matchedParams, and interceptOpts when an intercept applies", async () => {
+  it("returns the source route, params, navigation params, and intercept options", async () => {
     const matchedParams = { id: "123" };
     const intercept = {
       matchedParams,
@@ -753,8 +1353,9 @@ describe("resolveAppPageInterceptMatch", () => {
       sourceRouteIndex: 0,
     };
 
-    const result = await resolveAppPageInterceptMatch({
+    const result = await resolveAppPageInterceptionRerenderTarget({
       cleanPathname: "/photos/123",
+      currentParams: matchedParams,
       currentRoute,
       findIntercept: () => intercept,
       getRouteParamNames: (route) => route.params,
@@ -763,13 +1364,15 @@ describe("resolveAppPageInterceptMatch", () => {
       toInterceptOpts,
     });
 
-    expect(result).not.toBeNull();
-    expect(result?.sourceRoute).toBe(sourceRoute);
-    expect(result?.matchedParams).toBe(matchedParams);
+    expect(result.route).toBe(sourceRoute);
+    expect(result.navigationParams).toEqual(matchedParams);
     // sourceParams keeps only the params declared by the source route.
     // /feed has no dynamic params, so the slice is empty.
-    expect(result?.sourceParams).toEqual({});
-    expect(result?.interceptOpts).toEqual(toInterceptOpts(intercept));
+    expect(result.params).toEqual({});
+    expect(result.interceptOpts).toEqual({
+      ...toInterceptOpts(intercept),
+      rendersInterceptionSource: true,
+    });
   });
 
   it("deduplicates concurrent intercept page and layout loads", async () => {
@@ -794,6 +1397,7 @@ describe("resolveAppPageInterceptMatch", () => {
     };
     const options = {
       cleanPathname: "/photos/123",
+      currentParams: { id: "123" },
       currentRoute,
       findIntercept: () => ({ ...intercept, page: sharedLoadState.page }),
       getRouteParamNames: (route: { params: string[] }) => route.params,
@@ -803,8 +1407,8 @@ describe("resolveAppPageInterceptMatch", () => {
     };
 
     await Promise.all([
-      resolveAppPageInterceptMatch(options),
-      resolveAppPageInterceptMatch(options),
+      resolveAppPageInterceptionRerenderTarget(options),
+      resolveAppPageInterceptionRerenderTarget(options),
     ]);
 
     expect(__pageLoader).toHaveBeenCalledTimes(1);
@@ -845,8 +1449,9 @@ describe("resolveAppPageInterceptMatch", () => {
 
     const liveCookie = await runWithRequestContext(requestContext, async () => {
       const live = (await cookies()).get("session")?.value;
-      await resolveAppPageInterceptMatch({
+      await resolveAppPageInterceptionRerenderTarget({
         cleanPathname: "/photos/123",
+        currentParams: { id: "123" },
         currentRoute,
         findIntercept: () => intercept,
         getRouteParamNames: (route: { params: string[] }) => route.params,
@@ -869,8 +1474,9 @@ describe("resolveAppPageInterceptMatch", () => {
     const categorySourceRoute = { params: ["category"], pattern: "/feed/[category]" };
     const matchedParams = { category: "nature", id: "123" };
 
-    const result = await resolveAppPageInterceptMatch({
+    const result = await resolveAppPageInterceptionRerenderTarget({
       cleanPathname: "/photos/123",
+      currentParams: matchedParams,
       currentRoute,
       findIntercept: () => ({
         matchedParams,
@@ -885,8 +1491,8 @@ describe("resolveAppPageInterceptMatch", () => {
       toInterceptOpts,
     });
 
-    expect(result?.sourceParams).toEqual({ category: "nature" });
-    expect(result?.matchedParams).toEqual({ category: "nature", id: "123" });
+    expect(result.params).toEqual({ category: "nature" });
+    expect(result.navigationParams).toEqual({ category: "nature", tab: "recent", id: "123" });
   });
 });
 
@@ -970,12 +1576,78 @@ describe("resolveAppPageActionRerenderTarget", () => {
         interceptPage: { default: "modal-page" },
         interceptParams: { id: "123" },
         interceptSlotKey: "modal@app/feed/@modal",
+        rendersInterceptionSource: true,
       },
       navigationParams: { id: "123" },
       params: { id: "123" },
       route: currentRoute,
     });
     expect(findIntercept).toHaveBeenCalledTimes(1);
+  });
+
+  // `/photos/1` to `/photos/2` beside `@modal/(.)[id]`: Next.js keeps the
+  // `/photos/1` page beneath the modal, while the client reads the target's
+  // params.
+  it("renders a current-route interception beneath the source's params", async () => {
+    const result = await resolveAppPageActionRerenderTarget({
+      cleanPathname: "/photos/2",
+      currentParams: { id: "2" },
+      currentRoute,
+      findIntercept: () => ({
+        matchedParams: { id: "2" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/feed/@modal",
+        sourceMatchedParams: { id: "1" },
+        sourceRouteIndex: 0,
+      }),
+      getRouteParamNames: (route) => route.params,
+      getSourceRoute: () => currentRoute,
+      isRscRequest: true,
+      toInterceptOpts,
+    });
+
+    expect(result).toEqual({
+      interceptOpts: {
+        interceptPage: { default: "modal-page" },
+        interceptParams: { id: "2" },
+        interceptSlotKey: "modal@app/feed/@modal",
+        rendersInterceptionSource: true,
+      },
+      navigationParams: { id: "2" },
+      params: { id: "1" },
+      route: currentRoute,
+    });
+  });
+
+  it("renders a current-route interception whole when its source names no route", async () => {
+    const result = await resolveAppPageActionRerenderTarget({
+      cleanPathname: "/photos/2",
+      currentParams: { id: "2" },
+      currentRoute,
+      findIntercept: () => ({
+        matchedParams: { id: "2" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/feed/@modal",
+        sourceMatchedParams: {},
+        sourceRouteIndex: 0,
+        sourceRouteIsConcrete: false,
+      }),
+      getRouteParamNames: (route) => route.params,
+      getSourceRoute: () => currentRoute,
+      isRscRequest: true,
+      toInterceptOpts,
+    });
+
+    expect(result).toEqual({
+      interceptOpts: {
+        interceptPage: { default: "modal-page" },
+        interceptParams: { id: "2" },
+        interceptSlotKey: "modal@app/feed/@modal",
+      },
+      navigationParams: { id: "2" },
+      params: { id: "2" },
+      route: currentRoute,
+    });
   });
 
   it("preserves current-route intercept opts when action rerender stays on the direct route", async () => {
@@ -1000,6 +1672,7 @@ describe("resolveAppPageActionRerenderTarget", () => {
         interceptPage: { default: "modal-page" },
         interceptParams: { id: "123" },
         interceptSlotKey: "modal@app/feed/@modal",
+        rendersInterceptionSource: true,
       },
       navigationParams: { id: "123" },
       params: { id: "123" },
@@ -1034,6 +1707,7 @@ describe("resolveAppPageActionRerenderTarget", () => {
         interceptPage: { default: "modal-page" },
         interceptParams: { locale: "en", id: "123" },
         interceptSlotKey: "modal@app/feed/@modal",
+        rendersInterceptionSource: true,
       },
       navigationParams: { locale: "en", tab: "recent", id: "123" },
       params: { locale: "en", tab: "recent" },

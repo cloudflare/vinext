@@ -1,11 +1,13 @@
 import type { ExecutionContextLike } from "vinext/shims/request-context";
+import type { VinextRequestStageContext } from "./multi-stage.js";
 
-type PlatformExecutionContext = Partial<ExecutionContextLike>;
+type PlatformExecutionContext = Partial<ExecutionContextLike> & VinextRequestStageContext;
 
 function deriveExecutionContext(
   base: PlatformExecutionContext | undefined,
   dispatchPagesRevalidate: (request: Request) => Promise<Response>,
   isInternalPagesRevalidation: boolean,
+  defaultHostRuntime: "node" | "worker",
 ): ExecutionContextLike {
   return {
     waitUntil(promise) {
@@ -22,11 +24,13 @@ function deriveExecutionContext(
           },
         }
       : {}),
-    hostRuntime: "worker",
+    hostRuntime: base?.hostRuntime ?? defaultHostRuntime,
     ...(base?.cache === undefined ? {} : { cache: base.cache }),
+    ...(base?.assets === undefined ? {} : { assets: base.assets }),
     ...(base?.trustedRevalidateOrigin === undefined
       ? {}
       : { trustedRevalidateOrigin: base.trustedRevalidateOrigin }),
+    ...(base?.middlewareOrigin === undefined ? {} : { middlewareOrigin: base.middlewareOrigin }),
     dispatchPagesRevalidate,
     isInternalPagesRevalidation,
   };
@@ -41,13 +45,17 @@ function deriveExecutionContext(
 export function createWorkerRevalidationContext(
   base: PlatformExecutionContext | undefined,
   handleInternalRequest: (request: Request, ctx: ExecutionContextLike) => Promise<Response>,
+  defaultHostRuntime: "node" | "worker" = "worker",
 ): ExecutionContextLike {
   if (typeof base?.dispatchPagesRevalidate === "function") {
     return base as ExecutionContextLike;
   }
 
   const dispatchPagesRevalidate = (request: Request): Promise<Response> =>
-    handleInternalRequest(request, deriveExecutionContext(base, dispatchPagesRevalidate, true));
+    handleInternalRequest(
+      request,
+      deriveExecutionContext(base, dispatchPagesRevalidate, true, defaultHostRuntime),
+    );
 
-  return deriveExecutionContext(base, dispatchPagesRevalidate, false);
+  return deriveExecutionContext(base, dispatchPagesRevalidate, false, defaultHostRuntime);
 }

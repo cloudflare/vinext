@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { createServer } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import { generateRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
@@ -185,10 +188,19 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     //
     // The production App Router entry loads the SSR environment's "index"
     // module for Pages fallbacks. That bridge must expose the Pages API
-    // dispatcher as well as page rendering.
+    // dispatcher as well as page rendering, and the loaded page's data kind
+    // for a render whose cache entry every host shares.
     const code = generateSsrEntry(true);
 
-    expect(code).toContain("handleApiRoute, matchApiRoute, matchPageRoute, pageRoutes, renderPage");
+    expect(code).toContain(`export {
+  __ensureInstrumentation,
+  getRuntimePageDataKind,
+  handleApiRoute,
+  matchApiRoute,
+  matchPageRoute,
+  pageRoutes,
+  renderPage,
+} from "virtual:vinext-server-entry";`);
   });
 
   it("embeds basePath and trailingSlash alongside config", () => {
@@ -199,6 +211,16 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     // generated entry alongside redirect config.
     expect(code).toContain('"/app"');
     expect(code).toContain("/old");
+  });
+
+  it("embeds App Router crossOrigin for the production server", () => {
+    // Ported from Next.js: test/e2e/app-dir/app-config-crossorigin/index.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-config-crossorigin/index.test.ts
+    const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false, {
+      crossOrigin: "use-credentials",
+    });
+
+    expect(code).toContain('export const __crossOrigin = "use-credentials";');
   });
 
   it("includes config pattern matching function for regex patterns", () => {
@@ -213,12 +235,11 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false, {
       redirects: [{ source: "/old", destination: "/new", permanent: true }],
     });
-    expect(code).toContain("export default createAppRscHandler({");
+    expect(code).toContain("const __appRscHandler = createAppRscHandler({");
+    expect(code).toContain("export default __appRscHandler;");
     expect(code).toContain("configRedirects: __configRedirects");
     expect(code).toContain("dispatchMatchedPage({");
-    expect(code).toContain("    clientReuseManifest,");
     expect(code).toContain("    rootParams,\n    request,");
-    expect(code).toContain("      clientReuseManifest,");
     expect(code).toContain("      rootParams,\n      probeLayoutAt");
     expect(code).toContain("dispatchMatchedRouteHandler({");
     expect(code).toContain("matchRoute,");
@@ -244,7 +265,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
         fallback: [],
       },
     });
-    expect(code).toContain("const __routeMatcher = __createAppRscRouteMatcher(routes);");
+    expect(code).toContain("const __routeMatcher = __createAppRscRouteMatcher(routes, ");
     expect(code).toContain("matchRoute,");
     expect(code).toContain("configRewrites: __configRewrites");
   });
@@ -451,12 +472,84 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     it("keeps request-specific onError wiring in the generated entry", () => {
       const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false);
 
-      expect(code).toContain("createRscOnErrorHandler(pathname, routePath)");
+      expect(code).toContain("createRscOnErrorHandler(pathname, routePath, overrides)");
       expect(code).toContain(
-        "createAppRscOnErrorHandler(_reportRequestError, request, pathname, routePath)",
+        "createAppRscOnErrorHandler(_reportRequestError, request, pathname, routePath, overrides)",
       );
       expect(code).not.toContain("function createRscOnErrorHandler(request, pathname, routePath)");
       expect(code).not.toContain("return __createRscOnErrorHandler({");
     });
+  });
+});
+
+describe("Next-compatible config wrappers", () => {
+  it("supports Sentry's unchanged wrapper without an installed Next package", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-sentry-config-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
+      const sentryPackageJson = createRequire(import.meta.url).resolve(
+        "@sentry/nextjs/package.json",
+      );
+      const sentryScopeDir = path.join(tmpDir, "node_modules", "@sentry");
+      fs.mkdirSync(sentryScopeDir, { recursive: true });
+      fs.symlinkSync(
+        path.dirname(sentryPackageJson),
+        path.join(sentryScopeDir, "nextjs"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "next.config.mjs"),
+        `import { createRequire } from "node:module";
+import { withSentryConfig } from "@sentry/nextjs";
+const require = createRequire(import.meta.url);
+export default withSentryConfig({
+  env: { RESOLVED_NEXT_PACKAGE: require.resolve("next/package.json") },
+});
+`,
+      );
+
+      const runnerPath = path.join(tmpDir, "load-config.mjs");
+      const builtConfigUrl = pathToFileURL(
+        path.resolve("packages/vinext/dist/config/next-config.js"),
+      ).href;
+      fs.writeFileSync(
+        runnerPath,
+        `import { createRequire } from "node:module";
+import { loadNextConfig } from ${JSON.stringify(builtConfigUrl)};
+const root = process.argv[2];
+process.chdir(root);
+const config = await loadNextConfig(root);
+const require = createRequire(root + "/package.json");
+let outsideErrorCode;
+try {
+  require.resolve("next/package.json");
+} catch (error) {
+  outsideErrorCode = error?.code;
+}
+process.stdout.write(JSON.stringify({ config, outsideErrorCode }));
+`,
+      );
+
+      const result = JSON.parse(
+        execFileSync(process.execPath, [runnerPath, tmpDir], {
+          cwd: tmpDir,
+          encoding: "utf8",
+        }),
+      ) as {
+        config: {
+          env?: { RESOLVED_NEXT_PACKAGE?: string };
+          experimental?: { clientTraceMetadata?: string[] };
+        };
+        outsideErrorCode?: string;
+      };
+
+      expect(path.resolve(result.config.env?.RESOLVED_NEXT_PACKAGE ?? "")).toBe(
+        path.resolve("packages/vinext/next-package.json"),
+      );
+      expect(result.config.experimental?.clientTraceMetadata).toEqual(["baggage", "sentry-trace"]);
+      expect(result.outsideErrorCode).toBe("MODULE_NOT_FOUND");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

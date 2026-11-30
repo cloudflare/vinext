@@ -1,17 +1,30 @@
 import type { AppMiddlewareContext } from "./app-middleware.js";
 import type { EdgeApiExecutionRuntime } from "./edge-api-runtime.js";
+import type { MiddlewareResponseMergeOptions } from "./middleware-response-headers.js";
+import {
+  beginRouteCacheability,
+  markRouteCacheabilityDynamic,
+} from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
+import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
+import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
+import { VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
+import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
+import { stripBasePath } from "../utils/base-path.js";
+import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 export type PagesEntry = {
+  getRuntimePageDataKind?: (url: string, request: Request) => RuntimePagesDataKind;
   handleApiRoute?: (
     request: Request,
     url: string,
     ctx: unknown,
     trustedRevalidateOrigin: string | undefined,
     edgeRuntime: EdgeApiExecutionRuntime,
+    initialResponseHeaders?: Headers,
   ) => Promise<Response> | Response;
   matchApiRoute?: (url: string, request: Request) => PagesRouteMatch | null;
   matchPageRoute?: (url: string, request: Request) => PagesRouteMatch | null;
@@ -22,6 +35,7 @@ export type PagesEntry = {
     parsedUrl: unknown,
     middlewareRequestHeaders?: Headers | null,
     options?: { isDataReq?: boolean },
+    initialResponseHeaders?: Headers,
   ) => Promise<Response> | Response;
 };
 
@@ -45,10 +59,10 @@ type RenderPagesFallbackDependencies = {
     requestHeaders: Headers,
     middlewareRequestHeaders: Headers,
   ) => Headers | null;
-  decodePathParams: (pathname: string) => string;
   applyRouteHandlerMiddlewareContext: (
     response: Response,
     middlewareContext: AppMiddlewareContext,
+    options?: MiddlewareResponseMergeOptions,
   ) => Response;
   /**
    * Returns the `__prerender_bypass` Set-Cookie header emitted by a
@@ -73,11 +87,21 @@ type RenderPagesFallbackOptions = {
   appRouteMatch?: AppRouteMatch | null;
   isDataRequest?: boolean;
   isRscRequest: boolean;
+  initialResponseHeaders?: Headers;
   matchKind?: "dynamic" | "static";
   middlewareContext: AppMiddlewareContext;
+  /** Raw (still percent-encoded) Pages route URL; defaults to `url.pathname`. */
   pathname?: string;
   pagesDataRequest?: Request | null;
   request: Request;
+  /**
+   * The basePath `request.url` still carries. The page renderer receives the
+   * URL without it, as in the Pages Router pipeline, so `req.url` and `asPath`
+   * leave it out like Next.js.
+   */
+  requestBasePath?: string;
+  /** The shared cache entry answers every host; a request-time render is not stored. */
+  sharedAcrossHosts?: boolean;
   url: URL;
 };
 
@@ -106,6 +130,25 @@ function applyPagesMiddlewareContext(
 }
 
 /**
+ * The Pages route `renderPagesFallback` renders for a raw (still
+ * percent-encoded) route pathname, matched against the same tries without
+ * rendering it. An entry with a handler but no matcher renders a path no App
+ * route matches unless that render answers 404, so only the render can tell
+ * whether Pages serves it, which `"indeterminate"` reports.
+ */
+export function matchPagesFallbackRoute(
+  pagesEntry: PagesEntry,
+  pathname: string,
+  request: Request,
+): PagesRouteMatch | "indeterminate" | null {
+  const isApiPathname = pathname.startsWith("/api/") || pathname === "/api";
+  const matchRoute = isApiPathname ? pagesEntry.matchApiRoute : pagesEntry.matchPageRoute;
+  if (typeof matchRoute === "function") return matchRoute(pathname, request);
+  const handler = isApiPathname ? pagesEntry.handleApiRoute : pagesEntry.renderPage;
+  return typeof handler === "function" ? "indeterminate" : null;
+}
+
+/**
  * Fallback handler to route App Router requests to the Pages Router when no App Router route matches.
  */
 export async function renderPagesFallback(
@@ -117,17 +160,19 @@ export async function renderPagesFallback(
     appRouteMatch = null,
     isDataRequest = false,
     isRscRequest,
+    initialResponseHeaders,
     matchKind,
     middlewareContext,
     pathname = options.url.pathname,
     pagesDataRequest = null,
     request,
+    requestBasePath = "",
+    sharedAcrossHosts = false,
     url,
   } = options;
   const {
     loadPagesEntry,
     buildRequestHeaders,
-    decodePathParams,
     applyRouteHandlerMiddlewareContext,
     getDraftModeCookieHeader,
   } = dependencies;
@@ -136,24 +181,40 @@ export async function renderPagesFallback(
 
   const pagesEntry = await loadPagesEntry();
 
-  const pagesRequestHeaders = middlewareContext.requestHeaders
+  let pagesRequestHeaders = middlewareContext.requestHeaders
     ? buildRequestHeaders(request.headers, middlewareContext.requestHeaders)
     : null;
-
-  let pagesRequest = request;
-  if (pagesRequestHeaders) {
-    pagesRequest = cloneRequestWithHeaders(request, pagesRequestHeaders);
+  // The App handler never hands the prerender step's 404 request to Pages,
+  // not even after a rewrite that keeps its path, so a 404 marker here was
+  // forwarded by a subrequest or set by middleware. Drop it, or the Pages
+  // handler would treat a rewrite to the 404 path as a miss.
+  if (hasPrerenderNotFoundMarker(pagesRequestHeaders ?? request.headers)) {
+    pagesRequestHeaders = new Headers(pagesRequestHeaders ?? request.headers);
+    pagesRequestHeaders.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
   }
+
+  // Matching only reads headers. Moving the body into a header-overriding
+  // clone before a Pages route claims the request would leave it unusable for
+  // the App Router when no Pages route matches.
+  const matchRequest = pagesRequestHeaders
+    ? new Request(request.url, { headers: pagesRequestHeaders, method: request.method })
+    : request;
+  const claimPagesRequest = () =>
+    pagesRequestHeaders ? cloneRequestWithHeaders(request, pagesRequestHeaders) : request;
 
   const queryIndex = pathname.indexOf("?");
   const pagesPathname = queryIndex === -1 ? pathname : pathname.slice(0, queryIndex);
   const pagesSearch = queryIndex === -1 ? url.search || "" : pathname.slice(queryIndex);
-  const pagesUrl = decodePathParams(pagesPathname) + pagesSearch;
+  // `pathname` is the raw Pages route identity, as in the Pages-only pipeline:
+  // the route trie decodes dynamic captures once. Decoding it here would let
+  // `/%66r/...` select the `fr` locale (and `/%61bout` select `/about`) after
+  // middleware matched the encoded spelling, and decode dynamic params twice.
+  const pagesUrl = pagesPathname + pagesSearch;
   if (pagesPathname.startsWith("/api/") || pagesPathname === "/api") {
     if (typeof pagesEntry.handleApiRoute !== "function") return null;
     const hasApiMatcher = typeof pagesEntry.matchApiRoute === "function";
     const apiMatch = hasApiMatcher
-      ? (pagesEntry.matchApiRoute?.(pagesUrl, pagesRequest) ?? null)
+      ? (pagesEntry.matchApiRoute?.(pagesUrl, matchRequest) ?? null)
       : null;
     if (hasApiMatcher && apiMatch === null) return null;
     if (apiMatch !== null && matchKind === "static" && apiMatch.route.isDynamic) return null;
@@ -166,17 +227,31 @@ export async function renderPagesFallback(
         return null;
       }
     }
+    if (apiMatch !== null) {
+      beginRouteCacheability("pages-api", apiMatch.route.pattern);
+    }
     const executionContext = getRequestExecutionContext();
-    const pagesApiResponse = await pagesEntry.handleApiRoute(
+    const pagesRequest = claimPagesRequest();
+    const apiArgs = [
       pagesRequest,
       pagesUrl,
-      undefined,
-      executionContext?.trustedRevalidateOrigin ?? new URL(pagesRequest.url).origin,
+      executionContext ?? undefined,
+      executionContext?.trustedRevalidateOrigin,
       executionContext?.hostRuntime ?? "node",
-    );
+    ] as const;
+    const pagesApiResponse = await (initialResponseHeaders
+      ? pagesEntry.handleApiRoute(...apiArgs, initialResponseHeaders)
+      : pagesEntry.handleApiRoute(...apiArgs));
+    // An edge API route's WebSocket upgrade cannot be rebuilt with headers.
+    if (isWebSocketUpgradeResponse(pagesApiResponse)) return pagesApiResponse;
     const draftCookie = getDraftModeCookieHeader();
     return applyDraftModeCookie(
-      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext),
+      // A Node-runtime Pages API handler in Next.js writes to the response that
+      // already holds middleware's headers, so its challenges replace
+      // middleware's rather than joining them.
+      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
+        appendResponseChallenges: false,
+      }),
       draftCookie,
     );
   }
@@ -184,7 +259,7 @@ export async function renderPagesFallback(
   if (typeof pagesEntry.renderPage !== "function") return null;
   const hasPageMatcher = typeof pagesEntry.matchPageRoute === "function";
   const pageMatch = hasPageMatcher
-    ? (pagesEntry.matchPageRoute?.(pagesUrl, pagesRequest) ?? null)
+    ? (pagesEntry.matchPageRoute?.(pagesUrl, matchRequest) ?? null)
     : null;
   if (hasPageMatcher && pageMatch === null) return null;
   if (pageMatch !== null && matchKind === "static" && pageMatch.route.isDynamic) return null;
@@ -195,30 +270,53 @@ export async function renderPagesFallback(
   ) {
     return null;
   }
-  const renderRequest = pagesDataRequest
-    ? cloneRequestWithUrl(pagesRequest, pagesDataRequest.url)
-    : pagesRequest;
+  if (pageMatch !== null) {
+    // The bridge runs in the App request environment, while the Pages renderer
+    // can use a separate module graph. Register ownership here so the outer
+    // admission finalizer can apply the Pages manifest decision.
+    beginRouteCacheability("pages-page", pageMatch.route.pattern);
+    const runtimeDataKind = sharedAcrossHosts
+      ? pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest)
+      : undefined;
+    if (runtimeDataKind === "server" || runtimeDataKind === "initial") {
+      // The build keeps the host in the key of a page that names getInitialProps,
+      // or under a custom _app that does. One an imported wrapper attaches is only
+      // seen here, after the key was chosen, and it can read the host this entry
+      // is shared across, so the render isn't stored. It counts as dynamic, as
+      // Next.js counts a getInitialProps page, so a Workers Cache probe of
+      // the shared dispatch classifies it as one too.
+      markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts");
+    }
+  }
+  const pagesRequest = claimPagesRequest();
+  const renderRequestUrl = new URL(pagesDataRequest?.url ?? pagesRequest.url);
+  if (!pagesDataRequest) {
+    renderRequestUrl.pathname = stripBasePath(renderRequestUrl.pathname, requestBasePath);
+  }
+  const renderRequest =
+    renderRequestUrl.href === pagesRequest.url
+      ? pagesRequest
+      : cloneRequestWithUrl(pagesRequest, renderRequestUrl.href);
+  const renderArgs = [
+    renderRequest,
+    pagesUrl,
+    {},
+    getRequestExecutionContext() ?? undefined,
+    middlewareContext.requestHeaders,
+  ] as const;
   const pagesRes = isDataRequest
-    ? await pagesEntry.renderPage(
-        renderRequest,
-        pagesUrl,
-        {},
-        undefined,
-        middlewareContext.requestHeaders,
-        { isDataReq: true },
-      )
-    : await pagesEntry.renderPage(
-        renderRequest,
-        pagesUrl,
-        {},
-        undefined,
-        middlewareContext.requestHeaders,
-      );
+    ? await (initialResponseHeaders
+        ? pagesEntry.renderPage(...renderArgs, { isDataReq: true }, initialResponseHeaders)
+        : pagesEntry.renderPage(...renderArgs, { isDataReq: true }))
+    : await (initialResponseHeaders
+        ? pagesEntry.renderPage(...renderArgs, undefined, initialResponseHeaders)
+        : pagesEntry.renderPage(...renderArgs));
   if (pagesRes.status === 404 && pageMatch === null) return null;
-  return applyDraftModeCookie(
+  const response = applyDraftModeCookie(
     applyPagesMiddlewareContext(pagesRes, middlewareContext),
     getDraftModeCookieHeader(),
   );
+  return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;
 }
 
 /**

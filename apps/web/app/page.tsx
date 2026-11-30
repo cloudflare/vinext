@@ -6,13 +6,13 @@ import { Text } from "@cloudflare/kumo/components/text";
 import {
   ArrowSquareOutIcon,
   ArrowUpRightIcon,
+  BookOpenIcon,
   CloudIcon,
   DatabaseIcon,
   FileCodeIcon,
   GaugeIcon,
   GithubLogoIcon,
   LightningIcon,
-  NewspaperIcon,
   PackageIcon,
   PlugsIcon,
   SparkleIcon,
@@ -21,6 +21,59 @@ import typescript from "shiki/langs/typescript.mjs";
 import githubDarkDefault from "shiki/themes/github-dark-default.mjs";
 import { createHighlighterCore } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import type { Metadata } from "next";
+
+const title = "vinext — The Next.js API surface, reimplemented on Vite";
+const description =
+  "Take any Next.js app and deploy it anywhere with one command. App Router, Pages Router, RSC, ISR — all on Vite.";
+
+export const metadata: Metadata = {
+  alternates: {
+    canonical: "/",
+  },
+  openGraph: {
+    type: "website",
+    locale: "en_US",
+    siteName: "vinext",
+    title,
+    description,
+    url: "/",
+  },
+  twitter: {
+    title,
+    description,
+  },
+};
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      name: "vinext",
+      description,
+      url: "https://vinext.dev",
+      publisher: {
+        "@type": "Organization",
+        name: "Cloudflare",
+        url: "https://www.cloudflare.com",
+      },
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      name: "vinext",
+      description,
+      url: "https://vinext.dev",
+      codeRepository: "https://github.com/cloudflare/vinext",
+      programmingLanguage: "TypeScript",
+      author: {
+        "@type": "Organization",
+        name: "Cloudflare",
+        url: "https://www.cloudflare.com",
+      },
+    },
+  ],
+};
 
 // ISR: 5-minute revalidate. The home page is fully static so the cached
 // output is effectively reused indefinitely between deploys; the revalidate
@@ -35,13 +88,13 @@ const STATS = [
     detail: "Measured against Next.js 16 with Turbopack on a 33-route App Router benchmark app.",
   },
   {
-    value: "~33%",
+    value: "~23%",
     label: "smaller client bundles",
     detail:
-      "185 KB → 125 KB gzipped on the same benchmark. Tree-shaking and a lighter client runtime do the work.",
+      "185 KB → 143 KB gzipped on the same benchmark. Tree-shaking and a lighter client runtime do the work.",
   },
   {
-    value: "92%",
+    value: "94%",
     label: "of the Next.js 16 API surface",
     detail:
       "App Router, Pages Router, RSC, server actions, ISR, middleware, route handlers. Coverage and gaps tracked openly.",
@@ -135,7 +188,7 @@ export default defineConfig({
     description:
       "Add the Cloudflare Vite plugin, Workers Cache for route-level ISR, Workers KV for data caching, and Cloudflare Images optimization.",
     code: `import { cloudflare } from "@cloudflare/vite-plugin";
-import { cdnAdapter } from "@vinext/cloudflare/cache/cdn-adapter";
+import { workersCacheCdnAdapter } from "@vinext/cloudflare/cache/workers-cache-cdn-adapter";
 import { kvDataAdapter } from "@vinext/cloudflare/cache/kv-data-adapter";
 import { imagesOptimizer } from "@vinext/cloudflare/images/images-optimizer";
 import { defineConfig } from "vite";
@@ -145,7 +198,7 @@ export default defineConfig({
   plugins: [
     vinext({
       cache: {
-        cdn: cdnAdapter(),
+        cdn: workersCacheCdnAdapter(),
         data: kvDataAdapter(),
       },
       images: {
@@ -203,6 +256,10 @@ async function CodeExample({ code }: { code: string }) {
 export default function Home() {
   return (
     <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }}
+      />
       <section className="mx-auto flex w-full max-w-6xl flex-col items-center px-6 pb-20 pt-24 text-center">
         <Badge variant="outline" className="mb-6">
           The Next.js API surface, re-implemented on Vite
@@ -211,8 +268,8 @@ export default function Home() {
           Run your Next.js app on Vite. Deploy anywhere.
         </h1>
         <p className="mt-6 max-w-2xl text-lg leading-relaxed text-kumo-subtle">
-          Vinext is a Vite plugin that re-implements the Next.js API from scratch. Keep your{" "}
-          <code className="font-mono text-kumo-default">app/</code>,{" "}
+          Vinext is an open-source Vite plugin from Cloudflare that re-implements the Next.js API
+          from scratch. Keep your <code className="font-mono text-kumo-default">app/</code>,{" "}
           <code className="font-mono text-kumo-default">pages/</code>, and{" "}
           <code className="font-mono text-kumo-default">next.config.js</code> as they are. Get a
           faster dev loop, smaller bundles, and a clean path to deploy on any host.
@@ -228,14 +285,8 @@ export default function Home() {
           >
             Get vinext on GitHub
           </LinkButton>
-          <LinkButton
-            variant="secondary"
-            size="lg"
-            icon={<NewspaperIcon />}
-            href="https://blog.cloudflare.com/vinext/"
-            external
-          >
-            Read the announcement
+          <LinkButton variant="secondary" size="lg" icon={<BookOpenIcon />} href="/docs">
+            Read the docs
           </LinkButton>
         </div>
       </section>
@@ -375,19 +426,13 @@ export default function Home() {
             <code className="font-mono text-kumo-default">next dev</code> keeps working.
           </p>
           <div className="flex flex-col gap-3 sm:flex-row">
-            <LinkButton
-              variant="primary"
-              icon={<CloudIcon />}
-              href="https://github.com/cloudflare/vinext#quick-start"
-              external
-            >
+            <LinkButton variant="primary" icon={<CloudIcon />} href="/docs/getting-started">
               Read the quick start
             </LinkButton>
             <LinkButton
               variant="outline"
               icon={<ArrowUpRightIcon />}
-              href="https://github.com/cloudflare/vinext#migrating-an-existing-nextjs-project"
-              external
+              href="/docs/getting-started/migrating"
             >
               Migration guide
             </LinkButton>

@@ -1,26 +1,9 @@
-import { fileURLToPath } from "node:url";
+import { workersCacheCdnAdapter } from "./workers-cache-cdn-adapter.js";
 
-/**
- * Cloudflare CDN cache adapter - edge-managed page-level ISR backed by the
- * Cloudflare Workers Cache.
- *
- * Unlike the data adapter (which stores cache entries in a durable store and
- * serves HIT/STALE itself), this adapter delegates serving to Cloudflare's
- * edge cache.
- *
- * Workers Cache must be enabled in your Wrangler config for this to work.
- * ```jsonc
- * // wrangler.jsonc
- * {
- *   "cache": {
- *     "enabled": true,
- *   },
- * }
- * ```
- */
-export function cdnAdapter(options?: Record<string, never>) {
-  return {
-    adapter: fileURLToPath(import.meta.resolve("./cdn-adapter.runtime.js")),
-    options,
-  };
-}
+export {
+  DEFAULT_CDN_VERSION_METADATA_BINDING,
+  type CdnAdapterOptions,
+} from "./workers-cache-cdn-adapter.js";
+
+/** @deprecated Use {@link workersCacheCdnAdapter} from `@vinext/cloudflare/cache/workers-cache-cdn-adapter` instead. */
+export const cdnAdapter = workersCacheCdnAdapter;

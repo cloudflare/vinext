@@ -1,7 +1,8 @@
 {
   "name": "vinext",
-  "version": "1.0.0-beta.6",
+  "version": "1.4.7",
   "description": "Run Next.js apps on Vite. Drop-in replacement for the next CLI.",
+  "homepage": "https://vinext.dev/",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -11,7 +12,9 @@
     "vinext": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "THIRD_PARTY_LICENSES.md",
+    "next-package.json"
   ],
   "type": "module",
   "main": "dist/index.js",
@@ -67,6 +70,18 @@
       "types": "./dist/server/fetch-handler.d.ts",
       "import": "./dist/server/fetch-handler.js"
     },
+    "./server/multi-stage": {
+      "types": "./dist/server/multi-stage.d.ts",
+      "import": "./dist/server/multi-stage.js"
+    },
+    "./server/request-stage": {
+      "types": "./dist/server/request-stage.d.ts",
+      "import": "./dist/server/request-stage.js"
+    },
+    "./server/response-stage": {
+      "types": "./dist/server/response-stage.d.ts",
+      "import": "./dist/server/response-stage.js"
+    },
     "./server/app-router-entry": {
       "types": "./dist/server/app-router-entry.d.ts",
       "import": "./dist/server/app-router-entry.js"
@@ -75,9 +90,17 @@
       "types": "./dist/server/pages-router-entry.d.ts",
       "import": "./dist/server/pages-router-entry.js"
     },
+    "./internal/client/vinext-next-data": {
+      "types": "./dist/client/vinext-next-data.d.ts",
+      "import": "./dist/client/vinext-next-data.js"
+    },
     "./internal/server/headers": {
       "types": "./dist/server/headers.d.ts",
       "import": "./dist/server/headers.js"
+    },
+    "./internal/server/http-conditional": {
+      "types": "./dist/server/http-conditional.d.ts",
+      "import": "./dist/server/http-conditional.js"
     },
     "./internal/server/isr-cache": {
       "types": "./dist/server/isr-cache.d.ts",
@@ -87,6 +110,14 @@
       "types": "./dist/server/app-page-cache.d.ts",
       "import": "./dist/server/app-page-cache.js"
     },
+    "./internal/server/app-rsc-cache-busting": {
+      "types": "./dist/server/app-rsc-cache-busting.d.ts",
+      "import": "./dist/server/app-rsc-cache-busting.js"
+    },
+    "./internal/server/app-rsc-vary": {
+      "types": "./dist/server/app-rsc-vary.d.ts",
+      "import": "./dist/server/app-rsc-vary.js"
+    },
     "./internal/server/prerender-manifest": {
       "types": "./dist/server/prerender-manifest.d.ts",
       "import": "./dist/server/prerender-manifest.js"
@@ -95,6 +126,22 @@
       "types": "./dist/server/pregenerated-concrete-paths.d.ts",
       "import": "./dist/server/pregenerated-concrete-paths.js"
     },
+    "./internal/server/cacheability-manifest": {
+      "types": "./dist/server/cacheability-manifest.d.ts",
+      "import": "./dist/server/cacheability-manifest.js"
+    },
+    "./internal/server/cloudflare-workers-tracing": {
+      "types": "./dist/server/cloudflare-workers-tracing.d.ts",
+      "import": "./dist/server/cloudflare-workers-tracing.js"
+    },
+    "./internal/server/response-start-tracing": {
+      "types": "./dist/server/response-start-tracing.d.ts",
+      "import": "./dist/server/response-start-tracing.js"
+    },
+    "./internal/server/websocket-upgrade-response": {
+      "types": "./dist/server/websocket-upgrade-response.d.ts",
+      "import": "./dist/server/websocket-upgrade-response.js"
+    },
     "./internal/build/run-prerender": {
       "types": "./dist/build/run-prerender.d.ts",
       "import": "./dist/build/run-prerender.js"
@@ -102,6 +149,14 @@
     "./internal/build/prerender-paths": {
       "types": "./dist/build/prerender-paths.d.ts",
       "import": "./dist/build/prerender-paths.js"
+    },
+    "./internal/build/lifecycle": {
+      "types": "./dist/build/lifecycle.d.ts",
+      "import": "./dist/build/lifecycle.js"
+    },
+    "./internal/build/report": {
+      "types": "./dist/build/report.d.ts",
+      "import": "./dist/build/report.js"
     },
     "./internal/cache-adapters": {
       "types": "./dist/cache/cache-adapters-virtual.d.ts",
@@ -130,6 +185,10 @@
     "./server/app-rsc-handler": {
       "types": "./dist/server/app-rsc-handler.d.ts",
       "import": "./dist/server/app-rsc-handler.js"
+    },
+    "./server/app-rsc-combined-handler": {
+      "types": "./dist/server/app-rsc-combined-handler.d.ts",
+      "import": "./dist/server/app-rsc-combined-handler.js"
     },
     "./config/config-matchers": {
       "types": "./dist/config/config-matchers.d.ts",
@@ -186,22 +245,26 @@
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "@types/ua-parser-js": "catalog:",
     "@vitejs/plugin-react": "catalog:",
     "@vitejs/plugin-rsc": "catalog:",
     "am-i-vibing": "catalog:",
+    "iconv-lite": "catalog:",
+    "ignore": "catalog:",
     "image-size": "catalog:",
     "pathslash": "catalog:",
     "react-server-dom-webpack": "catalog:",
+    "ua-parser-js": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:"
   },
   "peerDependencies": {
     "@mdx-js/rollup": "^3.0.0",
     "@vitejs/plugin-react": "^5.1.4 || ^6.0.0",
-    "@vitejs/plugin-rsc": "^0.5.34",
-    "react": "^19.2.6",
-    "react-dom": "^19.2.6",
-    "react-server-dom-webpack": "^19.2.6",
+    "@vitejs/plugin-rsc": "^0.5.37",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-server-dom-webpack": "^19.3.1",
     "vite": "^8.0.0"
   },
   "peerDependenciesMeta": {

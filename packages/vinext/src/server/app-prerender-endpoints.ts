@@ -5,9 +5,18 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import {
+  paramsFromJson,
+  staticParamsToJson,
+  staticPathsToJson,
+} from "./prerender-static-params-json.js";
 import type { RootParams } from "vinext/shims/root-params";
+import {
+  runInWorkStoreScope,
+  runOutsideWorkStoreScope,
+} from "vinext/shims/internal/work-store-scope";
 
-type GenerateStaticParams = (args: { params: RootParams }) => unknown;
+type GenerateStaticParams = (args: { params: RootParams; rejectEmptyResults?: boolean }) => unknown;
 
 export type AppPrerenderStaticParamsMap = Record<string, GenerateStaticParams | null | undefined>;
 export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | undefined>;
@@ -19,16 +28,26 @@ type AppPrerenderPageRoute = {
   };
 };
 
+/** `warm` asks for CDN warm-up's metadata routes instead of prerender's. */
+export type AppPrerenderMetadataRoutePathsRequest = {
+  enumerateDynamicPaths: boolean;
+  warm: boolean;
+};
+
 type HandleAppPrerenderEndpointOptions = {
   isPrerenderEnabled?: () => boolean;
-  getMetadataRoutePaths?: () => Promise<unknown>;
+  getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
   staticParamsMap: AppPrerenderStaticParamsMap;
 };
 
-const JSON_HEADERS = { "content-type": "application/json" };
+const JSON_HEADERS = {
+  "cache-control": "no-store",
+  "content-type": "application/json",
+};
+const NO_STORE_HEADERS = { "cache-control": "no-store" };
 
 export async function handleAppPrerenderEndpoint(
   request: Request,
@@ -44,22 +63,35 @@ export async function handleAppPrerenderEndpoint(
   }
 
   if (options.pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH) {
-    if (!options.getMetadataRoutePaths) return null;
-    return handleMetadataRoutesEndpoint(options);
+    return handleMetadataRoutesEndpoint(request, options);
   }
 
   return null;
 }
 
 async function handleMetadataRoutesEndpoint(
+  request: Request,
   options: HandleAppPrerenderEndpointOptions,
 ): Promise<Response> {
   if (!isEnabled(options)) {
-    return notFoundResponse();
+    return notFoundResponse({ headers: NO_STORE_HEADERS });
   }
 
+  const url = new URL(request.url);
+  const pathsRequest = {
+    enumerateDynamicPaths: url.searchParams.get("dynamicPaths") !== "0",
+    warm: url.searchParams.get("warm") === "1",
+  };
   try {
-    return jsonResponse(await options.getMetadataRoutePaths?.());
+    // Listing runs the routes' generators, which Next.js calls with a work
+    // store.
+    // A build without metadata routes lists none, rather than leaving the
+    // request to page routing.
+    const getMetadataRoutePaths = options.getMetadataRoutePaths;
+    const paths = getMetadataRoutePaths
+      ? await runInWorkStoreScope(() => getMetadataRoutePaths(pathsRequest))
+      : [];
+    return jsonResponse(paths);
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -70,12 +102,12 @@ async function handleStaticParamsEndpoint(
   options: HandleAppPrerenderEndpointOptions,
 ): Promise<Response> {
   if (!isEnabled(options)) {
-    return notFoundResponse();
+    return notFoundResponse({ headers: NO_STORE_HEADERS });
   }
 
   const url = new URL(request.url);
   const pattern = url.searchParams.get("pattern");
-  if (!pattern) return new Response("missing pattern", { status: 400 });
+  if (!pattern) return new Response("missing pattern", { headers: NO_STORE_HEADERS, status: 400 });
 
   const generateStaticParams = options.staticParamsMap[pattern];
   if (typeof generateStaticParams !== "function") {
@@ -84,13 +116,18 @@ async function handleStaticParamsEndpoint(
 
   try {
     const params = parseParentParams(url.searchParams.get("parentParams"));
-    const result = await callAppPrerenderStaticParams({
-      fn: generateStaticParams,
-      params,
-      pattern,
-      rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
-    });
-    return jsonResponse(result);
+    // Next.js calls generateStaticParams with a work store, getStaticPaths without.
+    const result = await runInWorkStoreScope(() =>
+      callAppPrerenderStaticParams({
+        fn: generateStaticParams,
+        params,
+        pattern,
+        rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+        rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
+      }),
+    );
+    if (result === null) return jsonNullResponse();
+    return jsonResponse(staticParamsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -101,12 +138,12 @@ async function handlePagesStaticPathsEndpoint(
   options: HandleAppPrerenderEndpointOptions,
 ): Promise<Response> {
   if (!isEnabled(options)) {
-    return notFoundResponse();
+    return notFoundResponse({ headers: NO_STORE_HEADERS });
   }
 
   const url = new URL(request.url);
   const pattern = url.searchParams.get("pattern");
-  if (!pattern) return new Response("missing pattern", { status: 400 });
+  if (!pattern) return new Response("missing pattern", { headers: NO_STORE_HEADERS, status: 400 });
 
   try {
     const pageRoutes = await options.loadPagesRoutes?.();
@@ -118,8 +155,8 @@ async function handlePagesStaticPathsEndpoint(
 
     const locales = parseLocales(url.searchParams.get("locales"));
     const defaultLocale = url.searchParams.get("defaultLocale") ?? "";
-    const result = await getStaticPaths({ locales, defaultLocale });
-    return jsonResponse(result);
+    const result = await runOutsideWorkStoreScope(() => getStaticPaths({ locales, defaultLocale }));
+    return jsonResponse(staticPathsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -137,16 +174,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 function jsonNullResponse(): Response {
-  return new Response("null", {
-    headers: JSON_HEADERS,
-    status: 200,
-  });
+  return new Response(null, { headers: NO_STORE_HEADERS, status: 204 });
 }
 
 function parseParentParams(raw: string | null): RootParams {
   if (!raw) return {};
 
-  const value = JSON.parse(raw);
+  const value = paramsFromJson(JSON.parse(raw));
   if (!isPlainObject(value)) return {};
 
   const params: RootParams = {};

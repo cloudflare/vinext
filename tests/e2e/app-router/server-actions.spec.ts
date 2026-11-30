@@ -1,5 +1,4 @@
 import { test, expect } from "@playwright/test";
-import { RSC_FORM_STATE_GLOBAL } from "../../../packages/vinext/src/server/app-browser-hydration";
 import { waitForAppRouterHydration } from "../helpers";
 
 const BASE = "http://localhost:4174";
@@ -380,6 +379,11 @@ test.describe("useActionState", () => {
       await page.click('button:has-text("Increment")');
 
       await expect(page.locator("#count")).toHaveText("Count: 1");
+      // A static import would load vinext source as CommonJS in this worker, and
+      // later ESM imports of the same modules in the worker would get that copy,
+      // with named exports Node only partially detects.
+      const { RSC_FORM_STATE_GLOBAL } =
+        await import("../../../packages/vinext/src/client/browser-globals.js");
       const html = await page.content();
       expect(html).toContain(RSC_FORM_STATE_GLOBAL);
     } finally {
@@ -455,16 +459,13 @@ test.describe("Server action forwarding loop guard", () => {
     await expect(page.locator("h1")).toHaveText("Action Forward Loop Test");
     await waitForAppRouterHydration(page);
 
-    // Click the action button. Middleware rewrites POST to rewrite-target page,
-    // but vinext's single-worker bundle still finds the action locally.
-    // The action should succeed without any infinite loop / timeout.
+    // Click the action button. Middleware rewrites POST to a page that does not
+    // own the action, so the forwarded request must settle without executing it
+    // or entering another forwarding cycle.
     await page.click("#run-action");
 
-    // Wait for action result to appear (or the boundary text if the action fails)
-    await expect(async () => {
-      const text = await page.locator("#action-result").textContent();
-      expect(text).toContain("action-ok");
-    }).toPass({ timeout: 10_000 });
+    await expect(page.locator("#action-result")).not.toContainText("action-ok");
+    await expect(page.locator("h1")).toHaveText("Action Forward Loop Test");
   });
 
   // This tests the pre-existing "unknown action ID" path, not the new
@@ -509,16 +510,16 @@ test.describe("Data-returning server actions", () => {
     await expect(page.locator("h1")).toHaveText("Action Form Preserved Test");
     await waitForAppRouterHydration(page);
 
-    const renderCount = async () =>
-      parseInt(
-        (await page.locator('[data-testid="server-render-count"]').textContent())!.split(": ")[1],
-        10,
-      );
-    const renderCountBefore = await renderCount();
-
     // Type an edit, then move focus away to trigger the blur action.
     await page.fill("#edit-input", "pending-edit");
+    const actionResponsePromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/action-form-preserved" &&
+        response.headers()["content-type"]?.startsWith("text/x-component") === true,
+    );
     await page.click("#blur-target");
+    const actionResponse = await actionResponsePromise;
 
     // The action's return value surfaces through client state...
     await expect(page.locator('[data-testid="action-result"]')).toHaveText(
@@ -529,7 +530,11 @@ test.describe("Data-returning server actions", () => {
     // ...and the pending edit survives because the server tree was not re-applied.
     await expect(page.locator("#edit-input")).toHaveValue("pending-edit");
 
-    // The page did not re-render on the server.
-    expect(await renderCount()).toBe(renderCountBefore);
+    // Omitting a page root is the stable protocol proof that the server skipped
+    // the rerender. A module-level counter can reset when another parallel dev
+    // test invalidates the Vite module graph.
+    const actionPayload = (await actionResponse.body()).toString("utf8");
+    expect(actionPayload).toContain('"returnValue"');
+    expect(actionPayload).not.toContain('"root"');
   });
 });

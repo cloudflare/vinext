@@ -17,6 +17,11 @@ import {
   MemoryCacheHandler,
 } from "../packages/vinext/src/shims/cache.js";
 import { buildAppPageCacheTags } from "../packages/vinext/src/server/app-page-cache.js";
+import { fnv1a64 } from "../packages/vinext/src/utils/hash.js";
+import {
+  _drainPendingRevalidations,
+  _runWithCacheState,
+} from "../packages/vinext/src/shims/cache-request-state.js";
 
 // ---------------------------------------------------------------------------
 // Mock KV namespace
@@ -27,7 +32,13 @@ function createMockKV(store: Map<string, string> = new Map()) {
   const metadataStore = new Map<string, Record<string, unknown>>();
 
   return {
-    get: vi.fn(async (key: string) => store.get(key) ?? null),
+    // Mirrors Workers KV: an array of keys resolves to a Map, a single key to a string.
+    get: vi.fn(async (key: string | string[]) => {
+      if (Array.isArray(key)) {
+        return new Map(key.map((k) => [k, store.get(k) ?? null]));
+      }
+      return store.get(key) ?? null;
+    }),
     put: vi.fn(
       async (
         key: string,
@@ -65,6 +76,66 @@ function createMockKV(store: Map<string, string> = new Map()) {
       };
     }),
   };
+}
+
+/**
+ * KV double that records every get() in start order, together with the reads
+ * still in flight when it started. `hold(key)` blocks reads of that key until
+ * the returned release() runs, so a test can prove two reads share one hop.
+ */
+function createTracingKV(store: Map<string, string> = new Map()) {
+  const base = createMockKV(store);
+  const calls: Array<{ keys: string[]; options?: unknown; inFlightAtStart: string[] }> = [];
+  const pending = new Map<number, string[]>();
+  const gates = new Map<string, Promise<void>>();
+  const failing = new Set<string>();
+  let nextId = 0;
+
+  const get = vi.fn(async (key: string | string[], options?: unknown) => {
+    const keys = Array.isArray(key) ? key : [key];
+    const id = nextId++;
+    calls.push({ keys, options, inFlightAtStart: [...pending.values()].flat() });
+    pending.set(id, keys);
+    // Snapshot at call time: a real read cannot see a write that lands later.
+    const snapshot = new Map(keys.map((k) => [k, store.get(k) ?? null]));
+    try {
+      await gates.get(keys[0]);
+      const failed = keys.find((k) => failing.has(k));
+      if (failed) throw new Error(`KV read failed: ${failed}`);
+      return Array.isArray(key) ? snapshot : (snapshot.get(key) ?? null);
+    } finally {
+      pending.delete(id);
+    }
+  });
+
+  return {
+    ...base,
+    get,
+    calls,
+    /** Make any read that includes `key` reject. */
+    fail(key: string) {
+      failing.add(key);
+    },
+    /** Block reads of `key` until the returned function runs. */
+    hold(key: string) {
+      let release!: () => void;
+      gates.set(
+        key,
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      );
+      return () => {
+        gates.delete(key);
+        release();
+      };
+    },
+  };
+}
+
+/** Let every already-scheduled task run, without releasing a held read. */
+function flushTasks(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -170,11 +241,31 @@ describe("KVCacheHandler", () => {
 
       const storedKey = kv.put.mock.calls.at(-1)![0] as string;
       expect(new TextEncoder().encode(storedKey).length).toBeLessThanOrEqual(512);
-      expect(storedKey).toMatch(/^docs:cache:__hash:[0-9a-f]{16}$/);
+      expect(storedKey).toMatch(/^docs:cache:__hash:[0-9a-f]{64}$/);
 
       kv.get.mockClear();
       expect(await prefixedHandler.get(logicalKey)).not.toBeNull();
       expect(kv.get).toHaveBeenCalledWith(storedKey);
+    });
+
+    it("keeps oversized logical keys whose fnv1a64 digests collide in separate entries", async () => {
+      // Found by a collision search: the two root param values leave fnv1a64
+      // in the same state, so the full keys collide too. A request choosing
+      // one value must not read the entry cached for the other.
+      const key = (tenant: string) =>
+        `use-cache:build:e2e:fn-id:args:root-params:[["tenant","${tenant}${"x".repeat(500)}"]]`;
+      const privateKey = key("9321894c994f7f38");
+      const publicKey = key("573a3dc6dd8b8674");
+      expect(fnv1a64(privateKey)).toBe(fnv1a64(publicKey));
+
+      await handler.set(privateKey, { ...pageValue, html: "<html>private</html>" });
+
+      const storedKey = kv.put.mock.calls.at(-1)![0] as string;
+      expect(storedKey).toMatch(/^cache:__hash:[0-9a-f]{64}$/);
+      expect(await handler.get(publicKey)).toBeNull();
+      expect(await handler.get(privateKey)).toMatchObject({
+        value: { html: "<html>private</html>" },
+      });
     });
 
     it("measures multibyte logical keys by UTF-8 byte length", async () => {
@@ -184,7 +275,7 @@ describe("KVCacheHandler", () => {
 
       const storedKey = kv.put.mock.calls.at(-1)![0] as string;
       expect(new TextEncoder().encode(storedKey).length).toBeLessThanOrEqual(512);
-      expect(storedKey).toMatch(/^cache:__hash:[0-9a-f]{16}$/);
+      expect(storedKey).toMatch(/^cache:__hash:[0-9a-f]{64}$/);
       expect(await handler.get(logicalKey)).not.toBeNull();
     });
 
@@ -222,6 +313,19 @@ describe("KVCacheHandler", () => {
 
       expect(await freshHandler.get("tagged-with-long-tag")).not.toBeNull();
       expect(kv.get).toHaveBeenCalledWith(tagKey);
+    });
+
+    it("honors tag markers stored before oversized entry keys moved to SHA-256", async () => {
+      // Markers are permanent and outlive entries with short keys, so a tag
+      // revalidated before an upgrade must still invalidate those entries.
+      const tag = "posts:all";
+      store.set(`__tag:__hash:${fnv1a64(tag)}`, String(Date.now()));
+      store.set(
+        "cache:invalidated-before-upgrade",
+        validEntry(pageValue, { tags: [tag], lastModified: Date.now() - 1_000 }),
+      );
+
+      expect(await handler.get("invalidated-before-upgrade")).toBeNull();
     });
   });
 
@@ -573,6 +677,88 @@ describe("KVCacheHandler", () => {
       expect(hit?.cacheControl).toEqual({ revalidate: 60, expire: 300, stale: 30 });
     });
 
+    it("round-trips a revalidate = false policy through stored cacheControl", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_000);
+
+      await handler.set(
+        "static-round-trip",
+        {
+          kind: "APP_PAGE",
+          html: "<div>static</div>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+        },
+        { cacheControl: { revalidate: Infinity } },
+      );
+
+      const stored = JSON.parse(store.get("cache:static-round-trip")!);
+      expect(stored.cacheControl).toEqual({ revalidate: false });
+      expect(stored.revalidateAt).toBeNull();
+      expect(kv.put).toHaveBeenCalledWith("cache:static-round-trip", expect.any(String), {
+        expirationTtl: 30 * 24 * 3600,
+        metadata: { tags: [] },
+      });
+
+      // Staleness comes from the stored policy, not the KV TTL.
+      vi.setSystemTime(1_000 + 29 * 24 * 60 * 60 * 1000);
+      const hit = await handler.get("static-round-trip");
+      expect(hit?.cacheState).toBeUndefined();
+      expect(hit?.cacheControl).toEqual({ revalidate: Infinity });
+      expect(hit?.value?.kind).toBe("APP_PAGE");
+    });
+
+    it("round-trips an infinite cacheLife expire and stale through stored cacheControl", async () => {
+      await handler.set(
+        "infinite-life",
+        {
+          kind: "APP_PAGE",
+          html: "<div>forever</div>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+        },
+        { cacheControl: { revalidate: 60, expire: Infinity, stale: Infinity } },
+      );
+
+      const stored = JSON.parse(store.get("cache:infinite-life")!);
+      expect(stored.cacheControl).toEqual({
+        revalidate: 60,
+        expire: "Infinity",
+        stale: "Infinity",
+      });
+      expect(stored.expireAt).toBeNull();
+
+      // A warm hit replays the producing render's policy, not the route's expireTime.
+      const hit = await handler.get("infinite-life");
+      expect(hit?.cacheControl).toEqual({ revalidate: 60, expire: Infinity, stale: Infinity });
+      expect(hit?.value?.kind).toBe("APP_PAGE");
+    });
+
+    it("round-trips a negative infinite cacheLife stale through stored cacheControl", async () => {
+      await handler.set(
+        "negative-infinite-stale",
+        {
+          kind: "APP_PAGE",
+          html: "<div>stale</div>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+        },
+        { cacheControl: { revalidate: 60, stale: -Infinity } },
+      );
+
+      const stored = JSON.parse(store.get("cache:negative-infinite-stale")!);
+      expect(stored.cacheControl).toEqual({ revalidate: 60, stale: "-Infinity" });
+
+      const hit = await handler.get("negative-infinite-stale");
+      expect(hit?.cacheControl).toEqual({ revalidate: 60, stale: -Infinity });
+    });
+
     it("serves stale when a shorter read-time revalidate has elapsed", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(1_000);
@@ -600,12 +786,439 @@ describe("KVCacheHandler", () => {
   });
 
   describe("tag invalidation", () => {
+    const pageValue = {
+      kind: "PAGES" as const,
+      html: "<html>cached</html>",
+      pageData: {},
+      headers: undefined,
+      status: 200,
+    };
+
+    it.each(["cache:x", "__tag:posts"])(
+      "keeps colon tag %s isolated from another app sharing the KV namespace",
+      async (tag) => {
+        const otherApp = new KVCacheHandler(kv as any, { appPrefix: "__tag" });
+        await otherApp.set("x", pageValue, { tags: ["posts"] });
+        await handler.set("own", pageValue, { tags: [tag] });
+
+        await handler.revalidateTag(tag);
+
+        expect(await new KVCacheHandler(kv as any).get("own")).toBeNull();
+        expect(await new KVCacheHandler(kv as any, { appPrefix: "__tag" }).get("x")).not.toBeNull();
+      },
+    );
+
+    it.each([
+      { label: "valid multibyte colon", tag: `${"é".repeat(100)}:posts`, valid: true },
+      { label: "oversized ASCII", tag: "a".repeat(257), valid: false },
+    ])("validates a public fetch's $label tag before encoding", async ({ tag, valid }) => {
+      const { runWithFetchCache } = await import("../packages/vinext/src/shims/fetch-cache.js");
+      setCacheHandler(handler);
+      try {
+        await runWithFetchCache(async () => {
+          const response = await fetch("data:text/plain,cached", {
+            next: { tags: [tag, null, undefined] as unknown as string[], revalidate: 3600 },
+          });
+          expect(await response.text()).toBe("cached");
+        });
+        const entryKey = kv.put.mock.calls[0][0];
+        const logicalKey = entryKey.slice("cache:".length);
+        expect(await handler.get(logicalKey)).not.toBeNull();
+
+        await _runWithCacheState(async () => {
+          revalidateTag(tag, { expire: 0 });
+          await _drainPendingRevalidations();
+        });
+
+        const after = await new KVCacheHandler(kv as any).get(logicalKey);
+        if (valid) expect(after).toBeNull();
+        else expect(after).not.toBeNull();
+        for (const [key] of kv.put.mock.calls) {
+          expect(new TextEncoder().encode(key).length).toBeLessThanOrEqual(512);
+        }
+      } finally {
+        setCacheHandler(new MemoryCacheHandler());
+      }
+    });
+
+    // Adapted from Next.js's cache handler and public revalidateTag lifecycle tests:
+    // https://github.com/vercel/next.js/blob/canary/test/unit/incremental-cache/file-system-cache.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-static/app-static.test.ts
+    it.each(["data", "context"])(
+      "revalidateTag invalidates colon tags supplied through %s across handler instances",
+      async (source) => {
+        const tags = ["emdash:posts"];
+        await handler.set(
+          "posts",
+          {
+            kind: "FETCH",
+            data: { headers: {}, body: "cached posts", url: "https://example.test/posts" },
+            revalidate: 3600,
+            ...(source === "data" ? { tags } : {}),
+          },
+          source === "context" ? { tags } : undefined,
+        );
+        await handler.set("unrelated", pageValue);
+        expect(await handler.get("posts")).not.toBeNull();
+
+        setCacheHandler(handler);
+        try {
+          await _runWithCacheState(async () => {
+            revalidateTag("emdash:posts", { expire: 0 });
+            await _drainPendingRevalidations();
+          });
+        } finally {
+          setCacheHandler(new MemoryCacheHandler());
+        }
+
+        expect(kv.put).toHaveBeenLastCalledWith(
+          expect.stringMatching(/^__tag:__hash:[0-9a-f]{16}$/),
+          expect.stringMatching(/^\d+$/),
+        );
+        const reader = new KVCacheHandler(kv as any);
+        expect(await reader.get("posts")).toBeNull();
+        expect(await reader.get("unrelated")).not.toBeNull();
+      },
+    );
+
+    it("keeps literal colon tags distinct from hashed tags and cache entries", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_000);
+      const longTag = "é".repeat(256);
+      await handler.revalidateTag(longTag);
+      const hashedTagKey = kv.put.mock.calls.at(-1)![0] as string;
+      const literalTag = hashedTagKey.slice("__tag:".length);
+      // The literal tag used to be rejected. Accepting it must not let it
+      // inherit the unrelated long tag's existing invalidation marker.
+      await handler.set("literal", pageValue, { tags: [literalTag] });
+      expect(await new KVCacheHandler(kv as any).get("literal")).not.toBeNull();
+
+      await handler.set("emdash:posts", pageValue);
+      const entry = store.get("cache:emdash:posts");
+      await handler.revalidateTag([literalTag, "cache:emdash:posts", "__tag:emdash:posts"]);
+      expect(new Set(kv.put.mock.calls.slice(-3).map(([key]) => key)).size).toBe(3);
+      expect(kv.put.mock.calls.at(-3)![0]).not.toBe(hashedTagKey);
+      expect(store.get("cache:emdash:posts")).toBe(entry);
+      expect(await new KVCacheHandler(kv as any).get("literal")).toBeNull();
+    });
+
+    it("invalidates colon softTags without deleting the shared entry", async () => {
+      await handler.set("shared", {
+        kind: "FETCH",
+        data: { headers: {}, body: "shared", url: "https://example.test/shared" },
+        revalidate: 3600,
+      });
+      await handler.revalidateTag("emdash:posts");
+
+      const reader = new KVCacheHandler(kv as any);
+      expect(await reader.get("shared", { softTags: ["emdash:posts"] })).toBeNull();
+      expect(await reader.get("shared")).not.toBeNull();
+      expect(kv.delete).not.toHaveBeenCalled();
+    });
+
     it("revalidateTag persists slash-based path invalidation markers", async () => {
       await handler.revalidateTag(["/revalidate-tag-test", "_N_T_/revalidate-tag-test"]);
 
       expect(store.get("__tag:/revalidate-tag-test")).toMatch(/^\d+$/);
       expect(store.get("__tag:_N_T_/revalidate-tag-test")).toMatch(/^\d+$/);
     });
+
+    // Adapted from Next.js's tags manifest (areTagsStale / areTagsExpired):
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/incremental-cache/tags-manifest.external.ts
+    it("serves entries of a tag revalidated with a profile stale until it expires, across handler instances", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(1_000_000);
+        const value = {
+          kind: "FETCH" as const,
+          data: { headers: {}, body: "posts", url: "https://example.test/posts" },
+          revalidate: 3600,
+        };
+        await handler.set("tagged", value, { revalidate: 3600, tags: ["posts"] });
+        await handler.set("soft-tagged", value, { revalidate: 3600 });
+
+        vi.setSystemTime(1_001_000);
+        await handler.revalidateTag("posts", { expire: 60 });
+
+        // Another isolate reads the persisted marker.
+        let reader = new KVCacheHandler(kv as any);
+        await expect(reader.get("tagged")).resolves.toMatchObject({ cacheState: "stale" });
+        await expect(reader.get("soft-tagged", { softTags: ["posts"] })).resolves.toMatchObject({
+          cacheState: "stale",
+        });
+        expect(store.has("cache:tagged")).toBe(true);
+
+        // An entry written after the revalidation is fresh.
+        vi.setSystemTime(1_002_000);
+        await handler.set("fresh", value, { revalidate: 3600, tags: ["posts"] });
+        expect((await reader.get("fresh"))?.cacheState).toBeUndefined();
+
+        // Once the profile's expire time passes, every entry written before it
+        // is gone. One written later is kept.
+        vi.setSystemTime(1_062_000);
+        await handler.set("after-expiry", value, { revalidate: 3600, tags: ["posts"] });
+        vi.setSystemTime(1_062_001);
+        reader = new KVCacheHandler(kv as any);
+        await expect(reader.get("tagged")).resolves.toBeNull();
+        await expect(reader.get("soft-tagged", { softTags: ["posts"] })).resolves.toBeNull();
+        await expect(reader.get("fresh")).resolves.toBeNull();
+        await expect(reader.get("after-expiry")).resolves.not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // Next.js dates a "use cache" entry from when its generation started:
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-wrapper.ts
+    it("dates an entry from the generation start it is given", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const set = (key: string, tags: string[], timestamp?: unknown, revalidate = 3600) =>
+          handler.set(
+            key,
+            { kind: "FETCH", data: { headers: {}, body: "posts", url: "" }, revalidate },
+            { revalidate, tags, timestamp },
+          );
+
+        // Each generation starts before the revalidation and is stored after it.
+        vi.setSystemTime(1_001_000);
+        await handler.revalidateTag("stale-tag", { expire: 60 });
+        await handler.revalidateTag("expired-tag");
+        vi.setSystemTime(1_002_000);
+        await set("stale", ["stale-tag"], 1_000_000);
+        await set("expired", ["expired-tag"], 1_000_000);
+        await set("aged", [], 1_000_000, 1);
+        // One that started after the revalidation, and writes without a valid start.
+        await set("fresh", ["stale-tag"], 1_001_500);
+        await set("unset", ["stale-tag"]);
+        await set("future", ["stale-tag"], 1_003_000);
+        await set("malformed", ["stale-tag"], Number.NaN);
+
+        const reader = new KVCacheHandler(kv as any);
+        await expect(reader.get("stale")).resolves.toMatchObject({
+          cacheState: "stale",
+          lastModified: 1_000_000,
+        });
+        await expect(reader.get("expired")).resolves.toBeNull();
+        // Its revalidate period counts from the generation start too.
+        await expect(reader.get("aged")).resolves.toMatchObject({ cacheState: "stale" });
+        for (const key of ["fresh", "unset", "future", "malformed"]) {
+          const entry = await reader.get(key);
+          expect(entry?.cacheState, key).toBeUndefined();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("serves stale after the public revalidateTag with a cacheLife profile name", async () => {
+      await handler.set(
+        "posts",
+        {
+          kind: "FETCH",
+          data: { headers: {}, body: "cached posts", url: "https://example.test/posts" },
+          revalidate: 3600,
+        },
+        { revalidate: 3600, tags: ["posts"] },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2));
+
+      setCacheHandler(handler);
+      try {
+        await _runWithCacheState(async () => {
+          revalidateTag("posts", "hours");
+          await _drainPendingRevalidations();
+        });
+      } finally {
+        setCacheHandler(new MemoryCacheHandler());
+      }
+
+      await expect(new KVCacheHandler(kv as any).get("posts")).resolves.toMatchObject({
+        cacheState: "stale",
+      });
+    });
+
+    it("keeps an earlier expiry when a profile without expire revalidates the tag", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const value = {
+          kind: "FETCH" as const,
+          data: { headers: {}, body: "posts", url: "" },
+          revalidate: 3600,
+        };
+        vi.setSystemTime(1_000);
+        await handler.set("before-expiry", value, { revalidate: 3600, tags: ["posts"] });
+        vi.setSystemTime(2_000);
+        await handler.revalidateTag("posts");
+        vi.setSystemTime(3_000);
+        await handler.set("before-stale", value, { revalidate: 3600, tags: ["posts"] });
+        vi.setSystemTime(4_000);
+        await handler.revalidateTag("posts", {});
+
+        expect(JSON.parse(store.get("__tag:posts")!)).toEqual({ stale: 4_000, expired: 2_000 });
+        const reader = new KVCacheHandler(kv as any);
+        await expect(reader.get("before-expiry")).resolves.toBeNull();
+        await expect(reader.get("before-stale")).resolves.toMatchObject({ cacheState: "stale" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("serves entries of a tag revalidated with an infinite expire stale indefinitely", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(1_000);
+        await handler.set("tagged", pageValue, { tags: ["posts"] });
+        vi.setSystemTime(2_000);
+        await handler.revalidateTag("posts", { expire: Infinity });
+
+        expect(JSON.parse(store.get("__tag:posts")!)).toEqual({ stale: 2_000 });
+        vi.setSystemTime(1e12);
+        await expect(new KVCacheHandler(kv as any).get("tagged")).resolves.toMatchObject({
+          cacheState: "stale",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(['{"stale":"soon"}', "{not json", "", " ", "12abc", "{}", '{"other":1}'])(
+      "treats an unreadable profile marker %s as an invalidation",
+      async (marker) => {
+        await handler.set("tagged", pageValue, { tags: ["posts"] });
+        store.set("__tag:posts", marker);
+        await expect(new KVCacheHandler(kv as any).get("tagged")).resolves.toBeNull();
+      },
+    );
+
+    it("expires a revalidate = false entry after 30 days and keeps its invalidation marker", async () => {
+      await handler.set(
+        "static-tagged",
+        {
+          kind: "APP_PAGE",
+          html: "<div>static</div>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+        },
+        { cacheControl: { revalidate: Infinity }, tags: ["posts"] },
+      );
+      expect(kv.put).toHaveBeenLastCalledWith("cache:static-tagged", expect.any(String), {
+        expirationTtl: 30 * 24 * 3600,
+        metadata: { tags: ["posts"] },
+      });
+
+      // The marker has no TTL, so it outlives every entry it invalidates.
+      await handler.revalidateTag("posts");
+      expect(kv.put).toHaveBeenLastCalledWith("__tag:posts", expect.stringMatching(/^\d+$/));
+    });
+
+    it("gives entries without a numeric revalidate the configured TTL", async () => {
+      const ttlSeconds = 90 * 24 * 3600;
+      const longHandler = new KVCacheHandler(kv as any, { ttlSeconds });
+      // unstable_cache writes its default `revalidate: false` as a boolean.
+      await longHandler.set(
+        "unstable-tagged",
+        { kind: "FETCH", data: { headers: {}, body: "{}", url: "" }, revalidate: false } as any,
+        { tags: ["posts"] },
+      );
+      expect(kv.put).toHaveBeenLastCalledWith("cache:unstable-tagged", expect.any(String), {
+        expirationTtl: ttlSeconds,
+        metadata: { tags: ["posts"] },
+      });
+
+      // KV rejects an expirationTtl below 60 seconds.
+      await new KVCacheHandler(kv as any, { ttlSeconds: 30 }).set("short-ttl", {
+        kind: "FETCH",
+        data: { headers: {}, body: "{}", url: "" },
+        revalidate: false,
+      } as any);
+      expect(kv.put).toHaveBeenLastCalledWith("cache:short-ttl", expect.any(String), {
+        expirationTtl: 60,
+        metadata: { tags: [] },
+      });
+
+      // A marker outlives entries written under any earlier ttlSeconds.
+      await new KVCacheHandler(kv as any, { ttlSeconds: 60 }).revalidateTag("posts");
+      expect(kv.put).toHaveBeenLastCalledWith("__tag:posts", expect.stringMatching(/^\d+$/));
+    });
+
+    it("keeps an entry in KV until its expire when that outlasts the TTL", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_000);
+      // cacheLife("max"): stale after 30 days, servable as stale for a year.
+      await handler.set(
+        "max-profile",
+        { kind: "FETCH", data: { headers: {}, body: "{}", url: "" }, revalidate: 2_592_000 } as any,
+        { cacheControl: { revalidate: 2_592_000, expire: 31_536_000, stale: 300 } },
+      );
+      expect(kv.put).toHaveBeenLastCalledWith("cache:max-profile", expect.any(String), {
+        expirationTtl: 31_536_000,
+        metadata: { tags: [] },
+      });
+
+      vi.setSystemTime(1_000 + 31 * 24 * 60 * 60 * 1000);
+      const hit = await handler.get("max-profile");
+      expect(hit?.cacheState).toBe("stale");
+
+      // A shorter expire keeps the configured TTL, and a fractional one rounds up.
+      await handler.set(
+        "short-expire",
+        { kind: "FETCH", data: { headers: {}, body: "{}", url: "" } } as any,
+        {
+          cacheControl: { revalidate: 60, expire: 3600 },
+        },
+      );
+      expect(kv.put).toHaveBeenLastCalledWith("cache:short-expire", expect.any(String), {
+        expirationTtl: 30 * 24 * 3600,
+        metadata: { tags: [] },
+      });
+      await handler.set(
+        "fractional-expire",
+        { kind: "FETCH", data: { headers: {}, body: "{}", url: "" } } as any,
+        {
+          cacheControl: { revalidate: 60, expire: 2_592_000.5 },
+        },
+      );
+      expect(kv.put).toHaveBeenLastCalledWith("cache:fractional-expire", expect.any(String), {
+        expirationTtl: 2_592_001,
+        metadata: { tags: [] },
+      });
+    });
+
+    it.each([
+      [90.9, 90],
+      [2 ** 31, 2_147_483_647],
+    ])(
+      "keeps ttlSeconds %s within the binding's integer range as %s",
+      async (ttlSeconds, expected) => {
+        await new KVCacheHandler(kv as any, { ttlSeconds }).set("ranged-ttl", {
+          kind: "FETCH",
+          data: { headers: {}, body: "{}", url: "" },
+          revalidate: false,
+        } as any);
+        expect(kv.put).toHaveBeenLastCalledWith("cache:ranged-ttl", expect.any(String), {
+          expirationTtl: expected,
+          metadata: { tags: [] },
+        });
+      },
+    );
+
+    it.each([0, -5, Number.NaN, Number.POSITIVE_INFINITY])(
+      "falls back to the 30-day TTL for ttlSeconds %s",
+      async (ttlSeconds) => {
+        await new KVCacheHandler(kv as any, { ttlSeconds }).set("invalid-ttl", {
+          kind: "FETCH",
+          data: { headers: {}, body: "{}", url: "" },
+          revalidate: false,
+        } as any);
+        expect(kv.put).toHaveBeenLastCalledWith("cache:invalid-ttl", expect.any(String), {
+          expirationTtl: 30 * 24 * 3600,
+          metadata: { tags: [] },
+        });
+      },
+    );
 
     it("slash-based path tags invalidate persisted APP_PAGE entries", async () => {
       const entryTime = 1000;
@@ -680,13 +1293,13 @@ describe("KVCacheHandler", () => {
 
       const result = await handler.get("fetch-entry", {
         kind: "FETCH",
-        softTags: ["_N_T_/posts/hello", "_N_T_/posts/hello", "bad:tag", ""],
+        softTags: ["_N_T_/posts/hello", "_N_T_/posts/hello", "bad\\tag", ""],
       });
 
       expect(result).not.toBeNull();
       expect(kv.get).toHaveBeenCalledWith("cache:fetch-entry");
       expect(kv.get).toHaveBeenCalledWith("__tag:_N_T_/posts/hello");
-      expect(kv.get).not.toHaveBeenCalledWith("__tag:bad:tag");
+      expect(kv.get).not.toHaveBeenCalledWith("__tag:bad\\tag");
       expect(kv.get).not.toHaveBeenCalledWith("__tag:");
       expect(kv.get).toHaveBeenCalledTimes(2);
     });
@@ -760,6 +1373,16 @@ describe("KVCacheHandler", () => {
   // -------------------------------------------------------------------------
 
   describe("ctx.waitUntil registration", () => {
+    it("registers a speculative soft-tag read with waitUntil", async () => {
+      const ctx = createMockCtx();
+      const handlerWithCtx = new KVCacheHandler(kv as any, { ctx });
+
+      await handlerWithCtx.get("absent", { softTags: ["soft"] });
+
+      expect(ctx.waitUntil).toHaveBeenCalledOnce();
+      await Promise.all(ctx.registered);
+    });
+
     it("registers corrupt-JSON delete with waitUntil when ctx is provided", async () => {
       const ctx = createMockCtx();
       const handlerWithCtx = new KVCacheHandler(kv as any, { ctx });
@@ -876,8 +1499,9 @@ describe("KVCacheHandler", () => {
       const result1 = await handler.get("tagged-page");
       expect(result1).not.toBeNull();
 
-      // kv.get calls: 1 for the entry + 2 for the tags = 3
-      expect(kv.get).toHaveBeenCalledTimes(3);
+      // kv.get calls: 1 for the entry + 1 bulk read covering both tags = 2
+      expect(kv.get).toHaveBeenCalledTimes(2);
+      expect(kv.get).toHaveBeenCalledWith(["__tag:t1", "__tag:t2"]);
 
       // Reset call counts
       kv.get.mockClear();
@@ -1060,10 +1684,10 @@ describe("KVCacheHandler", () => {
         }),
       );
 
-      // First get() — populates local tag cache (1 entry + 2 tags = 3 calls)
+      // First get() — populates local tag cache (1 entry + 1 bulk tag read = 2 calls)
       const result1 = await handler.get("reset-page");
       expect(result1).not.toBeNull();
-      expect(kv.get).toHaveBeenCalledTimes(3);
+      expect(kv.get).toHaveBeenCalledTimes(2);
       kv.get.mockClear();
 
       // Second get() without reset — tags served from local cache (1 entry only)
@@ -1075,13 +1699,428 @@ describe("KVCacheHandler", () => {
       // Clear the local cache
       handler.resetRequestCache();
 
-      // Third get() after reset — tags must be re-fetched from KV (1 entry + 2 tags = 3 calls)
+      // Third get() after reset — tags re-fetched (1 entry + 1 bulk tag read = 2 calls)
       const result3 = await handler.get("reset-page");
       expect(result3).not.toBeNull();
-      expect(kv.get).toHaveBeenCalledTimes(3);
+      expect(kv.get).toHaveBeenCalledTimes(2);
       expect(kv.get).toHaveBeenCalledWith("cache:reset-page");
-      expect(kv.get).toHaveBeenCalledWith("__tag:t1");
-      expect(kv.get).toHaveBeenCalledWith("__tag:t2");
+      expect(kv.get).toHaveBeenCalledWith(["__tag:t1", "__tag:t2"]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // KV read options
+  // -------------------------------------------------------------------------
+  describe("entry read options", () => {
+    function seedTaggedEntry(store: Map<string, string>, key: string) {
+      store.set(
+        `cache:${key}`,
+        JSON.stringify({
+          value: { kind: "PAGES", html: "<p>hi</p>", pageData: {}, status: 200 },
+          tags: ["t1", "t2"],
+          lastModified: Date.now(),
+          revalidateAt: null,
+        }),
+      );
+    }
+
+    it("passes no options at all when entryCacheTtlSeconds is unset", async () => {
+      const store = new Map<string, string>();
+      const kv = createMockKV(store);
+      seedTaggedEntry(store, "no-ttl");
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("no-ttl")).not.toBeNull();
+
+      for (const call of kv.get.mock.calls) {
+        expect(call).toHaveLength(1);
+      }
+    });
+
+    it("passes cacheTtl on the entry read only, never on tag markers", async () => {
+      const store = new Map<string, string>();
+      const kv = createMockKV(store);
+      seedTaggedEntry(store, "ttl");
+
+      const handler = new KVCacheHandler(kv as never, { entryCacheTtlSeconds: 300 });
+      expect(await handler.get("ttl", { softTags: ["soft1"] })).not.toBeNull();
+
+      expect(kv.get).toHaveBeenCalledWith("cache:ttl", { cacheTtl: 300 });
+      // A colo cache on a marker would hide a revalidateTag() for that long.
+      expect(kv.get).toHaveBeenCalledWith("__tag:soft1");
+      expect(kv.get).toHaveBeenCalledWith(["__tag:t1", "__tag:t2"]);
+    });
+
+    it("raises a cacheTtl below the runtime's 30s floor", async () => {
+      const store = new Map<string, string>();
+      const kv = createMockKV(store);
+      seedTaggedEntry(store, "floor");
+
+      const handler = new KVCacheHandler(kv as never, { entryCacheTtlSeconds: 5 });
+      expect(await handler.get("floor")).not.toBeNull();
+
+      expect(kv.get).toHaveBeenCalledWith("cache:floor", { cacheTtl: 30 });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Read round trips
+  // -------------------------------------------------------------------------
+  describe("read round trips", () => {
+    function seedEntry(store: Map<string, string>, key: string, tags: string[]) {
+      store.set(
+        `cache:${key}`,
+        JSON.stringify({
+          value: { kind: "PAGES", html: "<p>hi</p>", pageData: {}, status: 200 },
+          tags,
+          lastModified: Date.now(),
+          revalidateAt: null,
+        }),
+      );
+    }
+
+    it("reads soft-tag markers while the entry read is still in flight", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "overlap", ["own"]);
+      const release = kv.hold("cache:overlap");
+
+      const handler = new KVCacheHandler(kv as never);
+      const pending = handler.get("overlap", { softTags: ["soft1", "soft2"] });
+      await flushTasks();
+
+      const softCall = kv.calls.find((call) => call.keys[0] === "__tag:soft1");
+      expect(softCall?.keys).toEqual(["__tag:soft1", "__tag:soft2"]);
+      expect(softCall?.inFlightAtStart).toContain("cache:overlap");
+
+      release();
+      expect(await pending).not.toBeNull();
+      // Entry read plus soft markers on hop one, the entry's own tag on hop two.
+      expect(kv.calls.map((call) => call.keys[0])).toEqual([
+        "cache:overlap",
+        "__tag:soft1",
+        "__tag:own",
+      ]);
+    });
+
+    it("reads a tag shared by the soft set and the entry only once", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "dedupe", ["shared", "own"]);
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("dedupe", { softTags: ["shared", "soft-only"] })).not.toBeNull();
+
+      const readKeys = kv.calls.flatMap((call) => call.keys);
+      expect(readKeys.filter((key) => key === "__tag:shared")).toHaveLength(1);
+      expect(readKeys).toEqual([
+        "cache:dedupe",
+        "__tag:shared",
+        "__tag:soft-only",
+        // "shared" came from the soft batch, so hop two reads "own" alone.
+        "__tag:own",
+      ]);
+    });
+
+    it("skips the second hop when the entry has no tags of its own", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "untagged", []);
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("untagged", { softTags: ["soft1"] })).not.toBeNull();
+
+      expect(kv.calls).toHaveLength(2);
+      expect(kv.calls[1].inFlightAtStart).toContain("cache:untagged");
+    });
+
+    it("reads nothing beyond the entry when there are no tags at all", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "plain", []);
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("plain")).not.toBeNull();
+
+      expect(kv.calls.map((call) => call.keys)).toEqual([["cache:plain"]]);
+    });
+
+    it("deletes the entry on entry-tag invalidation but not on soft-tag invalidation", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "soft-hit", ["own"]);
+      store.set("__tag:soft1", String(Date.now() + 1000));
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("soft-hit", { softTags: ["soft1"] })).toBeNull();
+      expect(kv.delete).not.toHaveBeenCalled();
+      expect(store.has("cache:soft-hit")).toBe(true);
+
+      seedEntry(store, "own-hit", ["own"]);
+      store.set("__tag:own", String(Date.now() + 1000));
+      handler.resetRequestCache();
+
+      expect(await handler.get("own-hit", { softTags: ["soft1"] })).toBeNull();
+      expect(kv.delete).toHaveBeenCalledWith("cache:own-hit");
+    });
+
+    it("does not delete a newer stored entry when the configured entry cache is stale", async () => {
+      const store = new Map<string, string>();
+      const kv = createMockKV(store);
+      const value = { kind: "PAGES", html: "<p>hi</p>", pageData: {}, status: 200 };
+      const stale = validEntry(value, { tags: ["own"], lastModified: 1000 });
+      const replacement = validEntry(value, { tags: ["own"], lastModified: 3000 });
+      store.set("cache:edge-cached", replacement);
+      store.set("__tag:own", "2000");
+      kv.get.mockImplementation(async (key: string | string[]) => {
+        if (key === "cache:edge-cached") return stale;
+        if (Array.isArray(key)) {
+          return new Map(key.map((item) => [item, store.get(item) ?? null]));
+        }
+        return store.get(key) ?? null;
+      });
+
+      const handler = new KVCacheHandler(kv as never, { entryCacheTtlSeconds: 300 });
+      expect(await handler.get("edge-cached")).toBeNull();
+
+      expect(kv.delete).not.toHaveBeenCalled();
+      expect(store.get("cache:edge-cached")).toBe(replacement);
+    });
+
+    it("a failing soft-tag read leaves an entry miss as an ordinary miss", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      kv.fail("__tag:soft1");
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("absent", { softTags: ["soft1"] })).toBeNull();
+    });
+
+    it("a failing soft-tag read still rejects a hit that must validate it", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "hit", ["own"]);
+      kv.fail("__tag:soft1");
+
+      const handler = new KVCacheHandler(kv as never);
+      await expect(handler.get("hit", { softTags: ["soft1"] })).rejects.toThrow(
+        "KV read failed: __tag:soft1",
+      );
+    });
+
+    it("a cached invalidated entry tag skips the second hop for the remaining tags", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      seedEntry(store, "known-bad", ["known", "unrelated"]);
+      store.set("__tag:known", String(Date.now() + 1000));
+      // Prime "known" alone, so the entry read below finds it already invalid.
+      const handler = new KVCacheHandler(kv as never);
+      seedEntry(store, "primer", ["known"]);
+      expect(await handler.get("primer")).toBeNull();
+
+      // An unrelated tag that would break the second hop if it were read.
+      kv.fail("__tag:unrelated");
+      kv.calls.length = 0;
+
+      expect(await handler.get("known-bad")).toBeNull();
+      expect(kv.calls.map((call) => call.keys)).toEqual([["cache:known-bad"]]);
+      expect(kv.delete).toHaveBeenCalledWith("cache:known-bad");
+    });
+
+    it("a miss resolves without waiting for the soft-tag batch", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      const release = kv.hold("__tag:soft1");
+      const handler = new KVCacheHandler(kv as never);
+
+      let settled = false;
+      const pending = handler.get("absent", { softTags: ["soft1"] }).then((v) => {
+        settled = true;
+        return v;
+      });
+      await flushTasks();
+      expect(settled).toBe(true);
+      expect(await pending).toBeNull();
+      release();
+    });
+
+    it("a cached invalid entry tag wins over a failing soft-tag read", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      // Cache the "known" marker with a first read, then break the soft batch.
+      seedEntry(store, "primer", ["known"]);
+      store.set("__tag:known", String(Date.now() + 1000));
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("primer")).toBeNull();
+
+      seedEntry(store, "known-bad", ["known"]);
+      kv.fail("__tag:soft1");
+
+      expect(await handler.get("known-bad", { softTags: ["soft1"] })).toBeNull();
+      expect(kv.delete).toHaveBeenCalledWith("cache:known-bad");
+    });
+
+    it("re-reads an expired NaN marker instead of trusting it forever", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      store.set("__tag:bad", "not-a-number");
+      seedEntry(store, "nan", ["bad"]);
+
+      const handler = new KVCacheHandler(kv as never, { tagCacheTtlMs: 0 });
+      expect(await handler.get("nan")).toBeNull();
+
+      // The marker is gone and the cached NaN has expired, so the entry is valid.
+      store.delete("__tag:bad");
+      seedEntry(store, "nan", ["bad"]);
+      kv.calls.length = 0;
+
+      expect(await handler.get("nan")).not.toBeNull();
+      expect(kv.calls.map((call) => call.keys)).toEqual([["cache:nan"], ["__tag:bad"]]);
+    });
+
+    it("re-reads an expired positive marker instead of trusting it forever", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      store.set("__tag:gone", String(Date.now() + 1000));
+      seedEntry(store, "expired", ["gone"]);
+
+      const handler = new KVCacheHandler(kv as never, { tagCacheTtlMs: 0 });
+      expect(await handler.get("expired")).toBeNull();
+
+      store.delete("__tag:gone");
+      seedEntry(store, "expired", ["gone"]);
+      expect(await handler.get("expired")).not.toBeNull();
+    });
+
+    it("a detached prime does not overwrite a revalidateTag it raced", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      const release = kv.hold("__tag:soft1");
+      const handler = new KVCacheHandler(kv as never);
+
+      // A miss detaches the soft-tag prime while its read is still held.
+      expect(await handler.get("absent", { softTags: ["soft1"] })).toBeNull();
+      await handler.revalidateTag("soft1");
+      release();
+      await flushTasks();
+
+      // The stale read must not have erased the newer marker, so an entry
+      // older than the invalidation still reads as invalid.
+      store.set(
+        "cache:after",
+        JSON.stringify({
+          value: { kind: "PAGES", html: "<p>hi</p>", pageData: {}, status: 200 },
+          tags: [],
+          lastModified: 1000,
+          revalidateAt: null,
+        }),
+      );
+      expect(await handler.get("after", { softTags: ["soft1"] })).toBeNull();
+    });
+
+    it("a newer same-millisecond prime wins over an older detached prime", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1000);
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      const releaseOld = kv.hold("__tag:soft1");
+      const handler = new KVCacheHandler(kv as never);
+
+      try {
+        // The detached miss snapshots no marker and remains in flight.
+        expect(await handler.get("absent", { softTags: ["soft1"] })).toBeNull();
+
+        // A newer hit snapshots the marker in the same millisecond.
+        store.set("__tag:soft1", "2000");
+        seedEntry(store, "same-millisecond", []);
+        const releaseNew = kv.hold("__tag:soft1");
+        const pending = handler.get("same-millisecond", { softTags: ["soft1"] });
+
+        // Let the older null result populate first, then the newer marker.
+        releaseOld();
+        await flushTasks();
+        releaseNew();
+
+        expect(await pending).toBeNull();
+      } finally {
+        releaseOld();
+        now.mockRestore();
+      }
+    });
+
+    it("a detached prime does not repopulate the tag cache after reset", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      const release = kv.hold("__tag:soft1");
+      const handler = new KVCacheHandler(kv as never);
+
+      expect(await handler.get("absent", { softTags: ["soft1"] })).toBeNull();
+      handler.resetRequestCache();
+      store.set("__tag:soft1", "2000");
+      release();
+      await flushTasks();
+
+      seedEntry(store, "after-reset", []);
+      const raw = JSON.parse(store.get("cache:after-reset")!);
+      raw.lastModified = 1000;
+      store.set("cache:after-reset", JSON.stringify(raw));
+
+      expect(await handler.get("after-reset", { softTags: ["soft1"] })).toBeNull();
+    });
+
+    it("re-primes soft tags when reset races an in-flight cache hit", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      store.set("__tag:soft1", "2000");
+      seedEntry(store, "reset-hit", []);
+      const raw = JSON.parse(store.get("cache:reset-hit")!);
+      raw.lastModified = 1000;
+      store.set("cache:reset-hit", JSON.stringify(raw));
+
+      const release = kv.hold("__tag:soft1");
+      const handler = new KVCacheHandler(kv as never);
+      const pending = handler.get("reset-hit", { softTags: ["soft1"] });
+      await flushTasks();
+
+      handler.resetRequestCache();
+      release();
+
+      expect(await pending).toBeNull();
+      expect(kv.calls.filter((call) => call.keys[0] === "__tag:soft1")).toHaveLength(2);
+    });
+
+    it("re-primes soft tags when reset races the entry-tag hop", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      store.set("__tag:soft1", "2000");
+      seedEntry(store, "reset-entry-tags", ["own"]);
+      const raw = JSON.parse(store.get("cache:reset-entry-tags")!);
+      raw.lastModified = 1000;
+      store.set("cache:reset-entry-tags", JSON.stringify(raw));
+
+      const release = kv.hold("__tag:own");
+      const handler = new KVCacheHandler(kv as never);
+      const pending = handler.get("reset-entry-tags", { softTags: ["soft1"] });
+      await flushTasks();
+
+      handler.resetRequestCache();
+      release();
+
+      expect(await pending).toBeNull();
+      expect(kv.calls.filter((call) => call.keys[0] === "__tag:soft1")).toHaveLength(2);
+    });
+
+    it("chunks tag marker reads at 100 keys per call", async () => {
+      const store = new Map<string, string>();
+      const kv = createTracingKV(store);
+      const tags = Array.from({ length: 150 }, (_, i) => `t${i}`);
+      seedEntry(store, "many-tags", tags);
+
+      const handler = new KVCacheHandler(kv as never);
+      expect(await handler.get("many-tags")).not.toBeNull();
+
+      const markerCalls = kv.calls.filter((call) => call.keys[0].startsWith("__tag:"));
+      expect(markerCalls.map((call) => call.keys.length)).toEqual([100, 50]);
+      expect(markerCalls[1].inFlightAtStart).toContain("__tag:t0");
     });
   });
 
@@ -1503,7 +2542,7 @@ describe("KVCacheHandler", () => {
     // -------------------------------------------------------------------------
     // Regression: prerender-seeded entries must carry path tags so
     // revalidatePath() can invalidate them. Pre-#1486 fix, `isrSetPrerenderedAppPage`
-    // (and TPR uploads) wrote entries with `tags: []`, so revalidatePath would
+    // wrote entries with `tags: []`, so revalidatePath would
     // mark `__tag:_N_T_/foo` but the cached entry had no matching tag — leaving
     // the stale entry served forever (until natural revalidateAt expiry).
     // -------------------------------------------------------------------------
@@ -1576,4 +2615,3 @@ describe("KVCacheHandler", () => {
 // Ensure the active handler is restored after this file runs, so other test
 // files relying on the default MemoryCacheHandler are not affected.
 setCacheHandler(new MemoryCacheHandler());
-void revalidateTag;

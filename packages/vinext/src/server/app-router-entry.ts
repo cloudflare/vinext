@@ -26,30 +26,40 @@ import "./server-globals.js";
 import rscHandler, {
   __assetPrefix as __rscAssetPrefix,
   __basePath as __rscBasePath,
+  __cacheabilityManifest as __rscCacheabilityManifest,
+  __clientBuildFiles as __rscClientBuildFiles,
+  __ensureInstrumentation,
+  __ensureHybridPagesApplication,
   __imageAllowedWidths as __rscImageAllowedWidths,
   __imageConfig as __rscImageConfig,
+  __prerenderSecret as __rscPrerenderSecret,
 } from "virtual:vinext-rsc-entry";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
+import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
+import { applyCdnResponseIdentityHeaders, validateCdnRequest } from "./cache-control.js";
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
-import {
-  getImageOptimizer,
-  handleConfiguredImageOptimization,
-  isImageOptimizationPath,
-} from "./image-optimization.js";
-import {
-  createStaticAssetRequest,
-  finalizeMissingStaticAssetResponse,
-  resolveStaticAssetSignal,
-} from "./worker-utils.js";
+import { readImageOptimizationSignal } from "./image-optimization.js";
+import { createStaticAssetRequest, resolveStaticAssetSignal } from "./worker-utils.js";
+import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   cloneRequestWithHeaders,
+  cloneRequestWithUrl,
   filterInternalHeaders,
-  isOpenRedirectShaped,
+  guardProtocolRelativeUrl,
 } from "./request-pipeline.js";
-import { VINEXT_PRERENDER_ROUTE_PARAMS_HEADER, VINEXT_REVALIDATE_HOST_HEADER } from "./headers.js";
+import {
+  NEXT_ACTION_HEADER,
+  RSC_ACTION_HEADER,
+  RSC_HEADER,
+  VINEXT_CACHEABILITY_PROBE_HEADER,
+  VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
+  VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_REVALIDATE_HOST_HEADER,
+} from "./headers.js";
 import {
   readTrustedPrerenderRouteParams,
   serializePrerenderRouteParamsHeader,
@@ -61,11 +71,20 @@ import {
 } from "./http-error-responses.js";
 import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import {
+  createWorkerPrerenderDiscoveryContext,
+  createWorkerPrerenderReadinessResponse,
+} from "./worker-prerender-discovery.js";
+import { traceFrameworkRequest } from "./request-tracing.js";
+import type { VinextRequestStageContext } from "./multi-stage.js";
 
 // Precompute the path components used for `_next/static/*` 404 short-circuit
 // detection. Both `__basePath` and `__assetPrefix` are inlined as
 // compile-time constants in the generated RSC entry — see entries/app-rsc-entry.ts.
 const __workerBasePath: string = typeof __rscBasePath === "string" ? __rscBasePath : "";
+const __workerClientBuildFiles: ReadonlySet<string> = new Set(
+  Array.isArray(__rscClientBuildFiles) ? __rscClientBuildFiles : [],
+);
 const __workerAssetPathPrefix: string = assetPrefixPathname(
   typeof __rscAssetPrefix === "string" ? __rscAssetPrefix : "",
 );
@@ -76,55 +95,127 @@ type WorkerAssetEnv = {
   };
 };
 
+function isPotentialCompletedAdmissionRequest(request: Request): boolean {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  if (request.headers.has(NEXT_ACTION_HEADER) || request.headers.has(RSC_ACTION_HEADER))
+    return false;
+  return true;
+}
+
 export default {
+  __ensureInstrumentation,
   async fetch(
     request: Request,
     env?: WorkerAssetEnv,
-    ctx?: ExecutionContextLike,
+    ctx?: ExecutionContextLike & VinextRequestStageContext,
   ): Promise<Response> {
-    return handleRequest(request, env, ctx);
+    const handleFetch = async () => {
+      await __ensureInstrumentation(ctx);
+      const url = new URL(request.url);
+      return traceFrameworkRequest({
+        callback: async () =>
+          applyCdnResponseIdentityHeaders(await handleRequest(request, env, ctx), request),
+        getStatus: (response) => response?.status,
+        headers: request.headers,
+        isRsc: request.headers.get(RSC_HEADER) === "1",
+        method: request.method,
+        target: url.pathname + url.search,
+      });
+    };
+    return ctx ? runWithExecutionContext(ctx, handleFetch) : handleFetch();
   },
 };
 
 async function handleRequest(
   request: Request,
   env: WorkerAssetEnv | undefined,
-  platformCtx: ExecutionContextLike | undefined,
+  platformCtx: (ExecutionContextLike & VinextRequestStageContext) | undefined,
 ): Promise<Response> {
   // The Node production server calls this Worker-style entry with a
   // server-owned loopback origin and must retain its HTTP revalidation path.
   // Cloudflare requests instead receive an in-process dispatcher so the
   // credential never leaves the Worker isolate.
-  const ctx = platformCtx?.trustedRevalidateOrigin
+  const requestCtx = platformCtx?.trustedRevalidateOrigin
     ? platformCtx
     : createWorkerRevalidationContext(platformCtx, (internalRequest, internalCtx) =>
         handleRequest(internalRequest, env, internalCtx),
       );
-
-  // Register config-driven cache adapters before any rendering touches the cache.
+  // Registration must precede admission setup: the active adapter declares
+  // whether a completed response is required before public cache headers.
   registerConfiguredCacheAdapters(env as Record<string, unknown> | undefined);
+  const cdnCacheAdapter = getCdnCacheAdapter();
+  const assets = platformCtx?.assets ?? cdnCacheAdapter.assets ?? env?.ASSETS;
+  let ctx = createWorkerPrerenderDiscoveryContext(requestCtx, request, __rscPrerenderSecret);
+  const readinessResponse = createWorkerPrerenderReadinessResponse(ctx, request);
+  if (readinessResponse) {
+    if (readinessResponse.status === 204) await __ensureHybridPagesApplication(ctx);
+    return (await validateCdnRequest(request)) ?? readinessResponse;
+  }
+  let finalizeCacheabilityResponse:
+    | ((response: Response, ctx: ExecutionContextLike) => Promise<Response>)
+    | undefined;
+  if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
+    // Keep the capture/classification runtime out of every ordinary request.
+    // Authentication still happens before internal headers are removed below.
+    const cacheability = await import("./cacheability-request.js");
+    const probeContext = cacheability.createWorkerCacheabilityContext(
+      ctx,
+      request,
+      __rscPrerenderSecret,
+      cdnCacheAdapter.responseVary,
+    );
+    if (probeContext !== ctx) {
+      ctx = probeContext;
+      finalizeCacheabilityResponse = cacheability.finalizeWorkerCacheabilityResponse;
+      // A staged version can propagate at different times for different edge
+      // cache keys. The deploy client varies this reserved query value on each
+      // retry, but application routing and dynamic API observation must see
+      // the original request identity.
+      const probeUrl = new URL(request.url);
+      if (probeUrl.searchParams.has(VINEXT_CACHEABILITY_PROBE_QUERY_PARAM)) {
+        probeUrl.searchParams.delete(VINEXT_CACHEABILITY_PROBE_QUERY_PARAM);
+        request = cloneRequestWithUrl(request, probeUrl.href);
+      }
+    }
+  }
+  const requiresCompletedResponseAdmission =
+    cdnCacheAdapter.requiresCompletedResponseAdmission === true;
+  if (
+    !finalizeCacheabilityResponse &&
+    (__rscCacheabilityManifest || requiresCompletedResponseAdmission) &&
+    isPotentialCompletedAdmissionRequest(request)
+  ) {
+    const cacheability = await import("./cacheability-request.js");
+    const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
+      ctx,
+      request,
+      __rscCacheabilityManifest,
+      process.env.__VINEXT_BUILD_ID,
+      requiresCompletedResponseAdmission,
+      cdnCacheAdapter.responseVary,
+    );
+    if (admissionContext !== ctx) {
+      ctx = admissionContext;
+      finalizeCacheabilityResponse = cacheability.finalizeWorkerCacheabilityResponse;
+    }
+  }
+
+  // Register the image adapter before rendering can touch it. Cache adapters
+  // were registered above because cacheability admission depends on them.
   registerConfiguredImageOptimizer(env as Record<string, unknown> | undefined);
+
+  const cdnValidationResponse = await validateCdnRequest(request);
+  if (cdnValidationResponse) return cdnValidationResponse;
 
   const url = new URL(request.url);
 
-  if (isImageOptimizationPath(url.pathname) && env?.ASSETS && getImageOptimizer()) {
-    const assetFetcher = env.ASSETS;
-    return handleConfiguredImageOptimization(
-      request,
-      (assetPath) =>
-        Promise.resolve(assetFetcher.fetch(new Request(new URL(assetPath, request.url)))),
-      __rscImageAllowedWidths,
-      __rscImageConfig,
-    );
-  }
-
-  // Block protocol-relative URL open redirects (//evil.com/, /\evil.com/,
-  // /%5Cevil.com/, /%2F/evil.com/). Check BEFORE decode so both literal and
-  // percent-encoded variants are caught — encoded forms survive segment-wise
-  // decoding and would otherwise reach trailing-slash redirect emitters.
-  if (isOpenRedirectShaped(url.pathname)) {
-    return notFoundResponse();
-  }
+  // Redirect repeated slashes / backslashes like Next.js (//evil.com/ →
+  // /evil.com/) and block encoded protocol-relative shapes (/%5Cevil.com/,
+  // /%2F/evil.com/). Check BEFORE decode so both literal and percent-encoded
+  // variants are caught — encoded forms survive segment-wise decoding and
+  // would otherwise reach trailing-slash redirect emitters.
+  const protocolRelativeGuard = guardProtocolRelativeUrl(url.pathname, url.search);
+  if (protocolRelativeGuard) return protocolRelativeGuard;
 
   // Validate that percent-encoding is well-formed. The RSC handler performs
   // the actual decode + normalize; we only check here to return a clean 400
@@ -136,10 +227,24 @@ async function handleRequest(
     return badRequestResponse();
   }
 
+  // Client build files outside `_next/static` are build output like the
+  // hashed assets, so serve them before middleware when the Worker runs first.
+  // They resolve no application route, so they keep the ASSETS cache policy
+  // instead of passing through route cacheability admission.
+  if (assets && (request.method === "GET" || request.method === "HEAD")) {
+    const clientBuildFile = resolveClientBuildFile(
+      url.pathname,
+      __workerBasePath,
+      __workerClientBuildFiles,
+    );
+    if (clientBuildFile) {
+      return await assets.fetch(createStaticAssetRequest(clientBuildFile, request));
+    }
+  }
+
   // Valid assets are served by Cloudflare's ASSETS binding before the worker
-  // is invoked. Missing asset-shaped requests still need to reach middleware
-  // so it can rewrite or respond; a final 404 is converted back to Next.js's
-  // canonical plain-text static-file response below.
+  // is invoked. The shared router classifies misses after middleware and
+  // rewrites; this flag is only needed for the legacy null-result fallback.
   const missingBuildAsset = isNextStaticPath(
     url.pathname,
     __workerBasePath,
@@ -160,6 +265,7 @@ async function handleRequest(
     const filteredHeaders = ctx.isInternalPagesRevalidation
       ? new Headers(request.headers)
       : filterInternalHeaders(request.headers);
+    filteredHeaders.delete(VINEXT_PRERENDER_SECRET_HEADER);
     filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
     const prerenderRouteParamsHeader = serializePrerenderRouteParamsHeader(
       trustedPrerenderRouteParams,
@@ -184,20 +290,50 @@ async function handleRequest(
 
   if (result instanceof Response) {
     let response = result;
-    if (env?.ASSETS) {
-      const assetFetcher = env.ASSETS;
+    // The image endpoint runs through middleware and rewrites like any request;
+    // the handler then signals that the Worker may serve the image itself.
+    // Without an optimizer the Worker serves the source unoptimized, as the
+    // Pages Router Worker and the Node server do.
+    const imageSignal = assets ? readImageOptimizationSignal(response) : null;
+    if (imageSignal && assets) {
+      const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
+        await import("./worker-image-optimization.js");
+      response = await serveWorkerImageOptimization(
+        request,
+        imageSignal,
+        __rscImageAllowedWidths,
+        __rscImageConfig,
+        {
+          assets,
+          basePath: __workerBasePath,
+          assetPathPrefix: __workerAssetPathPrefix,
+          clientBuildFiles: __workerClientBuildFiles,
+          // The source runs outside this request's cacheability context.
+          fetchPublicFile: async (sourceRequest) => {
+            const sourceResult = await runWithExecutionContext(requestCtx, () =>
+              rscHandler(sourceRequest, requestCtx),
+            );
+            return sourceResult instanceof Response
+              ? fetchSignalledPublicFile(sourceResult, sourceRequest, assets)
+              : null;
+          },
+        },
+      );
+    } else if (assets) {
       const assetResponse = await resolveStaticAssetSignal(response, {
-        fetchAsset: (path) =>
-          Promise.resolve(assetFetcher.fetch(createStaticAssetRequest(path, request))),
+        fetchAsset: (path, requestHeaders) =>
+          Promise.resolve(assets.fetch(createStaticAssetRequest(path, request, requestHeaders))),
       });
       if (assetResponse) response = assetResponse;
     }
-    return finalizeMissingStaticAssetResponse(response, missingBuildAsset);
+    return finalizeCacheabilityResponse ? finalizeCacheabilityResponse(response, ctx) : response;
   }
 
   if (result === null || result === undefined) {
-    return missingBuildAsset ? notFoundStaticAssetResponse() : notFoundResponse();
+    const response = missingBuildAsset ? notFoundStaticAssetResponse() : notFoundResponse();
+    return finalizeCacheabilityResponse ? finalizeCacheabilityResponse(response, ctx) : response;
   }
 
-  return new Response(String(result), { status: 200 });
+  const response = new Response(String(result), { status: 200 });
+  return finalizeCacheabilityResponse ? finalizeCacheabilityResponse(response, ctx) : response;
 }

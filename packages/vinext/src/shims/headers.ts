@@ -15,18 +15,46 @@ import {
   NEXT_REQUEST_ID_HEADER,
 } from "../server/headers.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
-import { getOrCreateAls } from "./internal/als-registry.js";
 import { serializeSetCookie, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import {
-  isInsideUnifiedScope,
+  ensureRenderDynamicLatch,
   getRequestContext,
+  isInsideUnifiedScope,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
 import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
+import {
+  createRenderDynamicLatch,
+  getHeadersShimState as _getState,
+  headersShimAls as _als,
+  isInsideAnyCacheScope,
+  markDynamicUsage,
+  markRenderRequestApiUsage,
+  throwIfInsideCacheScope,
+  type ConnectionProbeResult,
+  type ConnectionProbeState,
+  type HeadersAccessPhase,
+  type VinextHeadersShimState,
+} from "./internal/headers-state.js";
+
+export {
+  createRenderDynamicLatch,
+  getHeadersAccessPhase,
+  isInsideAnyCacheScope,
+  isRenderDynamicLatched,
+  markDynamicUsage,
+  markRenderRequestApiUsage,
+  onRenderDynamicLatched,
+  throwIfInsideCacheScope,
+  throwIfStaticGenerationAccessError,
+  type HeadersAccessPhase,
+  type RenderDynamicLatch,
+  type VinextHeadersShimState,
+} from "./internal/headers-state.js";
 
 // ---------------------------------------------------------------------------
 // Request context
@@ -36,6 +64,12 @@ export type HeadersContext = {
   headers: Headers;
   cookies: Map<string, string>;
   accessError?: Error;
+  /**
+   * The route whose `generateStaticParams` runs. There is no HTTP request, so
+   * `connection()` and `draftMode()` reject with `accessError` too, and
+   * revalidation throws, also from a cached function the generator calls.
+   */
+  staticParamsRoute?: string;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
   mutableCookies?: RequestCookies;
@@ -48,58 +82,6 @@ type HeadersContextFromRequestOptions = {
   draftModeSecret?: string;
 };
 
-export type HeadersAccessPhase = "render" | "action" | "route-handler";
-
-export type VinextHeadersShimState = {
-  headersContext: HeadersContext | null;
-  dynamicUsageDetected: boolean;
-  renderRequestApiUsage: Set<RenderRequestApiKind>;
-  connectionProbe: ConnectionProbeState | null;
-  /** Error recorded by throwIfInsideCacheScope for dev diagnostics, persists even if caught by user code. */
-  invalidDynamicUsageError: unknown;
-  pendingSetCookies: string[];
-  draftModeCookieHeader: string | null;
-  phase: HeadersAccessPhase;
-};
-
-type ConnectionProbeState = {
-  active: boolean;
-  dynamicUsageTarget: VinextHeadersShimState;
-  interrupted: boolean;
-  interrupt: () => void;
-  pending: Promise<never>;
-};
-
-type ConnectionProbeResult<T> =
-  | {
-      completed: true;
-      result: T;
-    }
-  | {
-      completed: false;
-    };
-
-// NOTE:
-// - This shim can be loaded under multiple module specifiers in Vite's
-//   multi-environment setup (RSC/SSR). Store the AsyncLocalStorage on
-//   globalThis so `connection()` (next/server) and `consumeDynamicUsage()`
-//   (next/headers) always share it.
-// - We use AsyncLocalStorage so concurrent requests don't stomp each other's
-//   headers/cookies/dynamic-usage state.
-const _FALLBACK_KEY = Symbol.for("vinext.nextHeadersShim.fallback");
-const _g = globalThis as unknown as Record<PropertyKey, unknown>;
-const _als = getOrCreateAls<VinextHeadersShimState>("vinext.nextHeadersShim.als");
-
-const _fallbackState = (_g[_FALLBACK_KEY] ??= {
-  headersContext: null,
-  dynamicUsageDetected: false,
-  renderRequestApiUsage: new Set<RenderRequestApiKind>(),
-  connectionProbe: null,
-  invalidDynamicUsageError: null,
-  pendingSetCookies: [],
-  draftModeCookieHeader: null,
-  phase: "render",
-} satisfies VinextHeadersShimState) as VinextHeadersShimState;
 function splitMiddlewareSetCookieHeader(value: string): string[] {
   const cookies: string[] = [];
   let start = 0;
@@ -180,102 +162,51 @@ function mergeMiddlewareSetCookies(ctx: HeadersContext, rawHeader: string | null
   return merged;
 }
 
-function _getState(): VinextHeadersShimState {
+/**
+ * Run a layout probe without letting its dynamic API usage, fetch tags or
+ * cacheLife reach the request. Next.js has no probe: only the render decides
+ * whether a page is dynamic and how long it is cached.
+ */
+export async function runWithDetachedDynamicUsage<T>(fn: () => T | Promise<T>): Promise<T> {
   if (isInsideUnifiedScope()) {
-    return getRequestContext();
-  }
-  return _als.getStore() ?? _fallbackState;
-}
-
-/**
- * Dynamic usage flag — set when a component calls connection(), cookies(),
- * headers(), or noStore() during rendering. When true, ISR caching is
- * bypassed and the response gets Cache-Control: no-store.
- */
-// (stored on _state)
-
-/**
- * Mark the current render as requiring dynamic (uncached) rendering.
- * Called by connection(), cookies(), headers(), and noStore().
- */
-export function markDynamicUsage(): void {
-  const state = _getState();
-  if (state.headersContext?.forceStatic) {
-    return;
-  }
-  state.dynamicUsageDetected = true;
-  forEachConnectionProbeTarget(state, (target) => {
-    target.dynamicUsageDetected = true;
-  });
-}
-
-function forEachConnectionProbeTarget(
-  state: VinextHeadersShimState,
-  visit: (target: VinextHeadersShimState) => void,
-): void {
-  let target = state.connectionProbe?.dynamicUsageTarget ?? null;
-  const seen = new Set<VinextHeadersShimState>([state]);
-  while (target && !seen.has(target)) {
-    seen.add(target);
-    visit(target);
-    target = target.connectionProbe?.dynamicUsageTarget ?? null;
-  }
-}
-
-function propagateInvalidDynamicUsageError(state: VinextHeadersShimState, error: unknown): void {
-  forEachConnectionProbeTarget(state, (target) => {
-    if (target.invalidDynamicUsageError == null) {
-      target.invalidDynamicUsageError = error;
-    }
-  });
-}
-
-/**
- * Measure dynamic usage in a child async scope without clearing the parent.
- * Concurrent work that already belongs to the request (such as deferred
- * metadata) keeps writing to the parent state and therefore remains visible
- * to the final cache policy.
- */
-export async function runWithIsolatedDynamicUsage<T>(
-  fn: () => T | Promise<T>,
-): Promise<{ result: T; dynamicDetected: boolean }> {
-  const runInChildState = async (childState: VinextHeadersShimState) => {
-    const result = await fn();
-    return { result, dynamicDetected: childState.dynamicUsageDetected };
-  };
-
-  if (isInsideUnifiedScope()) {
-    let childState: VinextHeadersShimState | null = null;
-    return await runWithUnifiedStateMutation(
-      (context) => {
-        context.dynamicUsageDetected = false;
-        childState = context;
-      },
-      () => {
-        if (!childState) {
-          throw new Error("Dynamic usage scope was not initialized");
-        }
-        return runInChildState(childState);
-      },
-    );
+    return await runWithUnifiedStateMutation((context) => {
+      context.dynamicUsageDetected = false;
+      context.renderDynamicLatch = createRenderDynamicLatch();
+      context.renderRequestApiUsage = new Set();
+      // cacheForRequest() values would hand the probe's result to the render
+      // without the dynamic API calls that produced it.
+      context.requestCache = new WeakMap();
+      // The render records its own fetches, tags and cacheLife.
+      context.currentRequestTags = [];
+      context.dynamicFetchUrls = new Set();
+      context.requestScopedCacheLife = null;
+    }, fn);
   }
 
   const childState: VinextHeadersShimState = {
     ..._getState(),
     dynamicUsageDetected: false,
+    renderDynamicLatch: createRenderDynamicLatch(),
+    renderRequestApiUsage: new Set(),
   };
-  return await _als.run(childState, () => runInChildState(childState));
+  return await _als.run(childState, fn);
 }
 
-export function markRenderRequestApiUsage(kind: RenderRequestApiKind): void {
-  _getState().renderRequestApiUsage.add(kind);
-}
-
-export function throwIfStaticGenerationAccessError(): void {
-  const accessError = _getState().headersContext?.accessError;
-  if (accessError) {
-    throw accessError;
-  }
+/**
+ * Run a `dynamicParams` check's `generateStaticParams` apart from the request,
+ * as Next.js runs it in a work store of its own. Unlike a layout probe, it
+ * also memoizes its own fetches, so the render that follows fetches anew, and
+ * reads cached data even during an on-demand revalidation.
+ */
+export async function runStaticParamsCheckDetached<T>(fn: () => Promise<T>): Promise<T> {
+  return await runWithDetachedDynamicUsage(() => {
+    if (!isInsideUnifiedScope()) return fn();
+    return runWithUnifiedStateMutation((context) => {
+      context.currentFetchDedupeEntries = new Map();
+      context.nextFetchId = 1;
+      context.isOnDemandRevalidate = false;
+    }, fn);
+  });
 }
 
 export async function runWithConnectionProbe<T>(
@@ -297,10 +228,6 @@ export async function runWithConnectionProbe<T>(
       probe.interrupted = true;
       interruptProbe();
     },
-    // `connection()` suspends forever inside speculative probes, matching
-    // Next.js's prerender/probe contract: code after `await connection()`
-    // must not run while classifying a route.
-    pending: new Promise<never>(() => {}),
   };
 
   const runInChildState = async (childState: VinextHeadersShimState) => {
@@ -311,11 +238,18 @@ export async function runWithConnectionProbe<T>(
       return await Promise.race([completed, interrupted]);
     } finally {
       probe.active = false;
-      // Async resources created inside this ALS scope retain `childState` after
-      // the probe returns. Restore the inherited probe when nested; otherwise
-      // retain this inactive probe so late dynamic usage can still propagate
-      // to its parent without suspending. Reading the parent at cleanup time
-      // preserves the right lifecycle if an outer probe completed separately.
+      // Async resources created inside this ALS scope retain `childState`, and
+      // through it this probe, after the probe returns. A completed probe would
+      // otherwise leave `interrupted` pending forever, holding Promise.race's
+      // reaction, which captured the caller's async context. workerd holds
+      // async context values through strong handles, so that cycle is never
+      // collected and retained every request's context. The race is already
+      // decided here, so settling `interrupted` only drops the reaction.
+      interruptProbe();
+      // Restore the inherited probe when nested; otherwise retain this inactive
+      // probe so late dynamic usage can still propagate to its parent without
+      // suspending. Reading the parent at cleanup time preserves the right
+      // lifecycle if an outer probe completed separately.
       childState.connectionProbe = parentState.connectionProbe ?? probe;
 
       // Dynamic usage discovered by a speculative probe still classifies the
@@ -353,6 +287,8 @@ export async function runWithConnectionProbe<T>(
 
   const childState: VinextHeadersShimState = {
     ...parentState,
+    // Share the parent's latch, creating it first on a stale fallback state.
+    renderDynamicLatch: ensureRenderDynamicLatch(parentState),
     connectionProbe: probe,
   };
   return await _als.run(childState, () => runInChildState(childState));
@@ -363,7 +299,12 @@ export function suspendConnectionProbe(): Promise<never> | null {
   if (!probe?.active) return null;
 
   probe.interrupt();
-  return probe.pending;
+  // `connection()` suspends forever inside speculative probes, matching
+  // Next.js's prerender/probe contract: code after `await connection()` must
+  // not run while classifying a route. Each call gets its own promise that
+  // the probe does not keep, so the suspended code (and the async context its
+  // continuation captured) is collected with the request.
+  return new Promise<never>(() => {});
 }
 
 export function peekRenderRequestApiUsage(): RenderRequestApiKind[] {
@@ -375,105 +316,6 @@ export function consumeRenderRequestApiUsage(): RenderRequestApiKind[] {
   const observed = [...state.renderRequestApiUsage].sort();
   state.renderRequestApiUsage = new Set<RenderRequestApiKind>();
   return observed;
-}
-
-// ---------------------------------------------------------------------------
-// Cache scope detection — checks whether we're inside "use cache" or
-// unstable_cache() by reading ALS instances stored on globalThis via Symbols.
-// This avoids circular imports between headers.ts, cache.ts, and cache-runtime.ts.
-// The ALS instances are registered by cache-runtime.ts and cache.ts respectively.
-// ---------------------------------------------------------------------------
-
-/** Symbol used by cache-runtime.ts to store the "use cache" ALS on globalThis */
-const _USE_CACHE_ALS_KEY = Symbol.for("vinext.cacheRuntime.contextAls");
-/** Symbol used by cache.ts to store the unstable_cache ALS on globalThis */
-const _UNSTABLE_CACHE_ALS_KEY = Symbol.for("vinext.unstableCache.als");
-
-type UseCacheGuardContext = {
-  variant?: unknown;
-  invalidDynamicUsageError?: unknown;
-};
-
-type CacheScopeStorage = {
-  getStore: () => unknown;
-};
-
-function _getGlobalCacheScopeStorage(key: symbol): CacheScopeStorage | null {
-  const value = Reflect.get(globalThis, key);
-  if (!value || typeof value !== "object") return null;
-
-  const getStore = Reflect.get(value, "getStore");
-  if (typeof getStore !== "function") return null;
-
-  return {
-    getStore: () => getStore.call(value),
-  };
-}
-
-function _getUseCacheGuardContext(): UseCacheGuardContext | null {
-  const store = _getGlobalCacheScopeStorage(_USE_CACHE_ALS_KEY)?.getStore();
-  if (!store || typeof store !== "object") return null;
-  return store;
-}
-
-function _isInsidePublicUseCache(): boolean {
-  const ctx = _getUseCacheGuardContext();
-  // Next.js models "use cache: private" as a private-cache work unit that
-  // carries request headers and cookies. Only public "use cache" scopes freeze
-  // request APIs into persisted cache entries and must reject these reads.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/work-unit-async-storage.external.ts
-  return ctx !== null && ctx.variant !== "private";
-}
-
-function _isInsideUnstableCache(): boolean {
-  return _getGlobalCacheScopeStorage(_UNSTABLE_CACHE_ALS_KEY)?.getStore() === true;
-}
-
-/**
- * Throw if the current execution is inside a "use cache" or unstable_cache()
- * scope. Called by dynamic request APIs (headers, cookies, connection) to
- * prevent request-specific data from being frozen into cached results.
- *
- * @param apiName - The name of the API being called (e.g. "connection()")
- */
-export function throwIfInsideCacheScope(apiName: string): void {
-  if (_isInsidePublicUseCache()) {
-    const error = new Error(
-      `\`${apiName}\` cannot be called inside "use cache". ` +
-        `If you need this data inside a cached function, call \`${apiName}\` ` +
-        "outside and pass the required data as an argument.",
-    );
-    // Record the error on the request context so it survives user try/catch
-    // and can be forwarded to the dev overlay on client-side navigations.
-    // Ported from Next.js: workStore.invalidDynamicUsageError assignment in
-    // packages/next/src/server/app-render/app-render.tsx
-    // https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
-    try {
-      const cacheCtx = _getUseCacheGuardContext();
-      if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
-      const ctx = getRequestContext();
-      if (ctx) ctx.invalidDynamicUsageError = error;
-      propagateInvalidDynamicUsageError(_getState(), error);
-    } catch {
-      // Ignore — best-effort recording for dev diagnostics
-    }
-    throw error;
-  }
-  if (_isInsideUnstableCache()) {
-    const error = new Error(
-      `\`${apiName}\` cannot be called inside a function cached with \`unstable_cache()\`. ` +
-        `If you need this data inside a cached function, call \`${apiName}\` ` +
-        "outside and pass the required data as an argument.",
-    );
-    try {
-      const ctx = getRequestContext();
-      if (ctx) ctx.invalidDynamicUsageError = error;
-      propagateInvalidDynamicUsageError(_getState(), error);
-    } catch {
-      // Ignore
-    }
-    throw error;
-  }
 }
 
 /**
@@ -535,10 +377,6 @@ export function setHeadersAccessPhase(phase: HeadersAccessPhase): HeadersAccessP
   return _setStatePhase(_getState(), phase);
 }
 
-export function getHeadersAccessPhase(): HeadersAccessPhase {
-  return _getState().phase;
-}
-
 /**
  * Set the headers/cookies context for the current RSC render.
  * Called by the framework's RSC entry before rendering each request.
@@ -557,16 +395,79 @@ export function getHeadersContext(): HeadersContext | null {
   return _getState().headersContext;
 }
 
+/** Serialize the effective request-cookie view, including middleware Set-Cookie overlays. */
+export function getEffectiveRequestCookieHeader(): string | null {
+  const context = getHeadersContext();
+  if (!context || context.cookies.size === 0) return null;
+  return [...context.cookies]
+    .map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
+    .join("; ");
+}
+
+export function hasEffectiveRequestCookieChanges(cookieHeader: string | null): boolean {
+  const effective = getHeadersContext()?.cookies;
+  if (!effective) return false;
+  const original = parseEdgeRequestCookieHeader(cookieHeader ?? "");
+  if (effective.size !== original.size) return true;
+  for (const [name, value] of effective) {
+    if (original.get(name) !== value) return true;
+  }
+  return false;
+}
+
+/**
+ * Replace only the request-cookie view for the active request scope.
+ *
+ * Middleware Set-Cookie mutations are visible through `cookies()` during the
+ * same request in Next.js, but they do not rewrite the raw `Cookie` value
+ * returned by `headers()`. The staged App renderer uses this seam to restore
+ * that split view without changing the request Headers object.
+ */
+export function applyEffectiveRequestCookieHeader(cookieHeader: string): void {
+  const state = _getState();
+  const context = state.headersContext;
+  if (!context) return;
+  rebuildCookiesFromHeader(context, cookieHeader);
+  context.readonlyCookies = undefined;
+  context.mutableCookies = undefined;
+}
+
+/** Restore a middleware draft-mode transition inside a staged render scope. */
+export function restoreDraftModeTransition(cookieHeader: string): void {
+  const state = _getState();
+  const context = state.headersContext;
+  if (!context) return;
+  const entry = setCookieNameValue(cookieHeader);
+  if (!entry || entry.name !== DRAFT_MODE_COOKIE) return;
+  context.cookies.set(entry.name, entry.value);
+  context.readonlyCookies = undefined;
+  context.mutableCookies = undefined;
+  context.draftModeEnabled = entry.value === validateDraftModeSecret(context.draftModeSecret ?? "");
+  state.draftModeCookieHeader = cookieHeader;
+}
+
+/** Replace request API inputs while retaining dynamic usage and pending mutations. */
+export function replaceHeadersContext(ctx: HeadersContext): void {
+  _getState().headersContext = ctx;
+}
+
 export function setHeadersContext(ctx: HeadersContext | null): void {
   const state = _getState();
   if (ctx !== null) {
     state.headersContext = ctx;
     state.dynamicUsageDetected = false;
+    state.renderDynamicLatch = createRenderDynamicLatch();
     state.renderRequestApiUsage = new Set();
     state.pendingSetCookies = [];
     state.draftModeCookieHeader = null;
     state.phase = "render";
   } else {
+    // Clearing the context does not end the request: its render can still
+    // be running and its after() callbacks are yet to run, and both must
+    // keep the request's draft-mode cache bypass.
+    if (state.headersContext && isInsideUnifiedScope()) {
+      getRequestContext().draftModeAtHeadersClear = getActiveDraftModeState() === true;
+    }
     state.headersContext = null;
     state.phase = "render";
   }
@@ -595,6 +496,7 @@ export function runWithHeadersContext<T>(
     return runWithUnifiedStateMutation((uCtx) => {
       uCtx.headersContext = ctx;
       uCtx.dynamicUsageDetected = false;
+      uCtx.renderDynamicLatch = createRenderDynamicLatch();
       uCtx.renderRequestApiUsage = new Set();
       uCtx.connectionProbe = null;
       uCtx.pendingSetCookies = [];
@@ -606,6 +508,7 @@ export function runWithHeadersContext<T>(
   const state: VinextHeadersShimState = {
     headersContext: ctx,
     dynamicUsageDetected: false,
+    renderDynamicLatch: createRenderDynamicLatch(),
     renderRequestApiUsage: new Set(),
     connectionProbe: null,
     invalidDynamicUsageError: null,
@@ -680,7 +583,7 @@ class ReadonlyHeadersError extends Error {
     );
   }
 
-  static callable(): never {
+  static callable(this: void): never {
     throw new ReadonlyHeadersError();
   }
 }
@@ -695,7 +598,7 @@ class ReadonlyRequestCookiesError extends Error {
     );
   }
 
-  static callable(): never {
+  static callable(this: void): never {
     throw new ReadonlyRequestCookiesError();
   }
 }
@@ -828,10 +731,12 @@ function _wrapMutableCookies(cookies: RequestCookies): RequestCookies {
 }
 
 function _sealCookies(cookies: RequestCookies): RequestCookies {
+  // Like Next.js's RequestCookiesAdapter.seal, the mutating methods throw when
+  // called, not when read.
   return new Proxy(cookies, {
     get(target, prop) {
-      if (prop === "set" || prop === "delete") {
-        throw new ReadonlyRequestCookiesError();
+      if (prop === "set" || prop === "delete" || prop === "clear") {
+        return ReadonlyRequestCookiesError.callable;
       }
 
       const value = Reflect.get(target, prop, target);
@@ -1067,11 +972,21 @@ const DRAFT_MODE_COOKIE = "__prerender_bypass";
  * Get any Set-Cookie header generated by draftMode().enable()/disable().
  * Called by the framework after rendering to attach the header to the response.
  */
+/** Check a pending draft transition without consuming its outgoing cookie. */
+export function hasDraftModeCookieHeader(): boolean {
+  return _getState().draftModeCookieHeader !== null;
+}
+
 export function getDraftModeCookieHeader(): string | null {
   const state = _getState();
   const header = state.draftModeCookieHeader;
   state.draftModeCookieHeader = null;
   return header;
+}
+
+/** Put back a draft-mode `Set-Cookie` header a dispatch took for a response it won't send. */
+export function restoreDraftModeCookieHeader(header: string): void {
+  _getState().draftModeCookieHeader = header;
 }
 
 function validateDraftModeSecret(secret: string): string {
@@ -1129,10 +1044,14 @@ export function getActiveDraftModeState(): boolean | null {
 /**
  * Read the active request's draft-mode state without recording request API usage.
  * Internal cache implementations use this to bypass persistent reads and writes,
- * matching Next.js's request-level `workStore.isDraftMode` guard.
+ * matching Next.js's request-level `workStore.isDraftMode` guard. Once the
+ * headers context is cleared, the request keeps the state it had then.
  */
 export function isDraftModeEnabled(): boolean {
-  return getActiveDraftModeState() ?? false;
+  return (
+    getActiveDraftModeState() ??
+    (isInsideUnifiedScope() && getRequestContext().draftModeAtHeadersClear === true)
+  );
 }
 
 type DraftModeResult = {
@@ -1184,6 +1103,10 @@ export async function draftMode(): Promise<DraftModeResult> {
   if (!context) {
     throw createDraftModeScopeError("draftMode()");
   }
+  // A cache scope reads disabled draft mode, even in generateStaticParams.
+  if (context.staticParamsRoute !== undefined && context.accessError && !isInsideAnyCacheScope()) {
+    throw context.accessError;
+  }
   // Reading `draftMode()` itself is not dynamic — `isEnabled` is a plain
   // getter and merely calling `draftMode()` does not require bailing out
   // of static prerendering. Only `enable()`/`disable()` mutate state and
@@ -1224,8 +1147,11 @@ export async function draftMode(): Promise<DraftModeResult> {
 // RequestCookies implementation
 // ---------------------------------------------------------------------------
 
-const APPLY_RESPONSE_COOKIE = Symbol("vinext.apply-response-cookie");
-const SYNCHRONIZE_REQUEST_COOKIES = Symbol("vinext.synchronize-request-cookies");
+// Registered symbols: the request context (and its RequestCookies) is shared
+// through globalThis, so another headers module instance — e.g. Vite's
+// prebundled `next/headers` in dev — must be able to call these methods.
+const APPLY_RESPONSE_COOKIE = Symbol.for("vinext.apply-response-cookie");
+const SYNCHRONIZE_REQUEST_COOKIES = Symbol.for("vinext.synchronize-request-cookies");
 
 class RequestCookies {
   private _cookies: Map<string, string>;
@@ -1240,7 +1166,8 @@ class RequestCookies {
       : null;
   }
 
-  get(name: string): ResponseCookie | undefined {
+  get(nameOrOptions: string | { name: string }): ResponseCookie | undefined {
+    const name = typeof nameOrOptions === "string" ? nameOrOptions : nameOrOptions.name;
     if (this._responseCookies) return this._responseCookies.get(name);
     const value = this._cookies.get(name);
     if (value === undefined) return undefined;
@@ -1407,3 +1334,11 @@ function serializeMutableCookie(cookie: ResponseCookie): string {
 
 // Re-export types
 export type { RequestCookies };
+
+// `next/headers` is CommonJS in Next.js, so a default import receives its
+// `module.exports`: the entry's public API (packages/next/headers.js).
+export default {
+  cookies,
+  headers,
+  draftMode,
+};

@@ -3,14 +3,18 @@ import {
   matchRoutePatternPrefix,
   matchRoutePatternWithOptionalDynamicSegments,
 } from "../routing/route-pattern.js";
-import { splitPathnameForRouteMatch } from "../routing/utils.js";
+import { normalizePathnameForRouteMatch, splitPathnameForRouteMatch } from "../routing/utils.js";
 import { stripBasePath } from "../utils/base-path.js";
 import type {
-  RouteManifest,
-  RouteManifestInterception,
-  RouteManifestRoute,
-} from "../routing/app-route-graph.js";
-import { compareAppElementsSlotIds, type AppElementsSlotBinding } from "./app-elements.js";
+  BrowserRouteManifest,
+  BrowserRouteManifestInterception,
+  BrowserRouteManifestRoute,
+} from "../routing/browser-route-manifest.js";
+import {
+  AppElementsWire,
+  compareAppElementsSlotIds,
+  type AppElementsSlotBinding,
+} from "./app-elements.js";
 import {
   resolveRscRedirectLifecycleHop,
   resolveStreamedRscRedirectLifecycleHop,
@@ -32,6 +36,7 @@ import {
   type NavigationTraceFields,
   type NavigationTraceReasonCode,
 } from "./navigation-trace.js";
+import { isInterceptionMatchedUrlPath, normalizePath } from "./normalize-path.js";
 import {
   verifyOperationTokenForCacheReuse,
   type OperationLane,
@@ -56,6 +61,8 @@ export type RouteSnapshot = {
   displayUrl: string;
   matchedUrl: string;
   slotBindings: readonly ParallelSlotBindingSnapshot[];
+  /** The source a payload renders the whole intercepting route for. */
+  wholeInterceptionSource: string | null;
 };
 
 export type InterceptionSnapshot = {
@@ -157,6 +164,9 @@ export type FlightResult = {
   cacheEntryReuseProof?: CacheEntryReuseProof;
   href: string;
   restoredHistorySnapshot?: boolean;
+  // The source beneath the intercepted tree a traversal restores, which this
+  // client committed over that source.
+  suppliedInterceptionSource?: InterceptionSourceIdentity;
   targetSnapshot: RouteSnapshot;
 };
 
@@ -258,7 +268,8 @@ export type EarlyNavigationIntentDecision =
   | {
       kind: "flightNavigation";
       // True for same-path search changes, where a cached full-route payload is
-      // not authoritative because search params are a page input.
+      // not authoritative because search params are a page input, and for a
+      // Link to the exact current URL. Neither shows an optimistic route shell.
       bypassNavigationCache: boolean;
       trace: NavigationTrace;
     };
@@ -321,7 +332,7 @@ export type NavigationPlannerInput = {
   // Graph-owned route topology is the semantic authority for root/layout/slot
   // decisions whenever the caller can supply it. Null keeps the legacy
   // snapshot-only path for low-level tests and unknown route shapes.
-  routeManifest: RouteManifest | null;
+  routeManifest: BrowserRouteManifest | null;
   state: NavigationPlannerState;
   event: NavigationEvent;
 };
@@ -758,14 +769,24 @@ function classifyNavigationReuse(facts: NavigationReuseFacts): NavigationReuseDe
     return createFreshFetchDecision(facts, "refresh");
   }
 
-  if (!facts.bypassNavigationCache && facts.visitedResponse.status === "available") {
+  // Only same-pathname navigations bypass the cache. They skip the optimistic
+  // shell too: Next.js keys segment boundaries without the page's search
+  // params, so such a navigation suspends inside the mounted loading boundary
+  // and the transition keeps the current page until the new one commits. A
+  // loading shell would replace it.
+  // Ref: packages/next/src/client/components/layout-router.tsx (activeStateKey)
+  if (facts.bypassNavigationCache) {
+    return createFreshFetchDecision(facts, "cacheBypassed");
+  }
+
+  if (facts.visitedResponse.status === "available") {
     return {
       kind: "reuseVisitedResponse",
       trace: createNavigationReuseTrace(NavigationTraceReasonCodes.visitedResponseReuse, facts),
     };
   }
 
-  if (!facts.bypassNavigationCache && facts.prefetch.status === "available") {
+  if (facts.prefetch.status === "available") {
     return {
       kind: "consumePrefetch",
       trace: createNavigationReuseTrace(NavigationTraceReasonCodes.prefetchResponseReuse, facts),
@@ -780,14 +801,7 @@ function classifyNavigationReuse(facts: NavigationReuseFacts): NavigationReuseDe
       };
     }
 
-    return createFreshFetchDecision(
-      facts,
-      facts.bypassNavigationCache ? "cacheBypassed" : facts.optimisticRouteShell.reason,
-    );
-  }
-
-  if (facts.bypassNavigationCache) {
-    return createFreshFetchDecision(facts, "cacheBypassed");
+    return createFreshFetchDecision(facts, facts.optimisticRouteShell.reason);
   }
 
   return createFreshFetchDecision(facts, "cacheMiss");
@@ -846,9 +860,9 @@ function splitMatchedUrlIntoRouteParts(matchedUrl: string): string[] {
 }
 
 function findRouteManifestRouteByMatchedUrl(
-  routeManifest: RouteManifest,
+  routeManifest: BrowserRouteManifest,
   matchedUrl: string,
-): RouteManifestRoute | null {
+): BrowserRouteManifestRoute | null {
   const urlParts = splitMatchedUrlIntoRouteParts(matchedUrl);
 
   // RouteManifest preserves buildAppRouteGraph's sortRoutes() order, so the
@@ -863,15 +877,18 @@ function findRouteManifestRouteByMatchedUrl(
   return null;
 }
 
-function routeManifestRouteMatchesUrl(route: RouteManifestRoute, matchedUrl: string): boolean {
+function routeManifestRouteMatchesUrl(
+  route: BrowserRouteManifestRoute,
+  matchedUrl: string,
+): boolean {
   return matchRoutePattern(splitMatchedUrlIntoRouteParts(matchedUrl), route.patternParts) !== null;
 }
 
 function findRouteManifestRouteByIdOrMatchedUrl(options: {
   matchedUrl: string;
   routeId: string;
-  routeManifest: RouteManifest;
-}): RouteManifestRoute | null {
+  routeManifest: BrowserRouteManifest;
+}): BrowserRouteManifestRoute | null {
   const routeId = stripInterceptionContextFromRouteId(options.routeId);
   const route = options.routeManifest.segmentGraph.routes.get(routeId);
   if (route && routeManifestRouteMatchesUrl(route, options.matchedUrl)) {
@@ -892,9 +909,9 @@ function findRouteManifestRouteByIdOrMatchedUrl(options: {
 }
 
 function findRouteManifestRouteForSnapshot(
-  routeManifest: RouteManifest,
+  routeManifest: BrowserRouteManifest,
   snapshot: RouteSnapshot,
-): RouteManifestRoute | null {
+): BrowserRouteManifestRoute | null {
   if (snapshot.interception !== null) {
     return findRouteManifestRouteByIdOrMatchedUrl({
       matchedUrl: snapshot.interception.sourceMatchedUrl,
@@ -911,8 +928,8 @@ function findRouteManifestRouteForSnapshot(
 }
 
 function resolveRouteManifestSlotBindings(
-  routeManifest: RouteManifest,
-  route: RouteManifestRoute,
+  routeManifest: BrowserRouteManifest,
+  route: BrowserRouteManifestRoute,
 ): readonly ParallelSlotBindingSnapshot[] {
   const bindings: ParallelSlotBindingSnapshot[] = [];
   for (const slotId of route.slotIds) {
@@ -929,18 +946,53 @@ function resolveRouteManifestSlotBindings(
 }
 
 function resolveRouteManifestRootLayoutTreePath(
-  routeManifest: RouteManifest,
-  route: RouteManifestRoute,
+  routeManifest: BrowserRouteManifest,
+  route: BrowserRouteManifestRoute,
 ): string | null {
   if (route.rootBoundaryId === null) return null;
   return routeManifest.segmentGraph.rootBoundaries.get(route.rootBoundaryId)?.treePath ?? null;
 }
 
+/**
+ * The topology a payload of the whole intercepting route rendered: the slot
+ * owner's layouts and root layout, which the direct target route's need not
+ * share. Its root layout must head its layouts and be a root boundary the
+ * manifest knows, as its slot bindings name only its layouts.
+ */
+function resolveRenderedRouteTopologySnapshot(
+  routeManifest: BrowserRouteManifest,
+  snapshot: RouteSnapshot,
+): RouteTopologyResolution {
+  const rootLayoutTreePath = snapshot.rootBoundaryId;
+  if (
+    rootLayoutTreePath === null ||
+    snapshot.layoutIds[0] !== AppElementsWire.encodeLayoutId(rootLayoutTreePath)
+  ) {
+    return { kind: "unknown" };
+  }
+  for (const rootBoundary of routeManifest.segmentGraph.rootBoundaries.values()) {
+    if (rootBoundary.treePath !== rootLayoutTreePath) continue;
+    return {
+      kind: "known",
+      topology: {
+        layoutIds: snapshot.layoutIds,
+        rootBoundaryId: rootBoundary.id,
+        rootLayoutTreePath,
+        slotBindings: snapshot.slotBindings,
+      },
+    };
+  }
+  return { kind: "unknown" };
+}
+
 function resolveRouteTopologySnapshot(options: {
-  routeManifest: RouteManifest | null;
+  routeManifest: BrowserRouteManifest | null;
   slotBindingSource: RouteTopologySlotBindingSource;
   snapshot: RouteSnapshot;
 }): RouteTopologyResolution {
+  if (options.routeManifest !== null && options.snapshot.wholeInterceptionSource !== null) {
+    return resolveRenderedRouteTopologySnapshot(options.routeManifest, options.snapshot);
+  }
   const route =
     options.routeManifest === null
       ? null
@@ -968,9 +1020,9 @@ function resolveRouteTopologySnapshot(options: {
 }
 
 function findRouteManifestInterceptionForProof(
-  routeManifest: RouteManifest,
+  routeManifest: BrowserRouteManifest,
   proof: InterceptionSnapshot,
-): RouteManifestInterception | null {
+): BrowserRouteManifestInterception | null {
   const sourceParts = splitMatchedUrlIntoRouteParts(proof.sourceMatchedUrl);
   const targetParts = splitMatchedUrlIntoRouteParts(proof.targetMatchedUrl);
   const targetRoute = findRouteManifestRouteByIdOrMatchedUrl({
@@ -1148,11 +1200,42 @@ function resolveCurrentRootBoundaryCommitSlotPersistence(options: {
   );
   if (preservedLayoutIds.length === 0) return [];
 
-  return resolveDefaultOrUnmatchedSlotPersistenceForLayouts({
+  const defaultOrUnmatchedSlotIds = resolveDefaultOrUnmatchedSlotPersistenceForLayouts({
     currentSlotBindings: options.currentTopology.slotBindings,
     preservedLayoutIds,
     targetSlotBindings: options.targetTopology.slotBindings,
   });
+  const absentActiveSlotIds = resolveAbsentActiveSlotPersistenceForLayouts({
+    currentSlotBindings: options.currentTopology.slotBindings,
+    preservedLayoutIds,
+    targetSlotBindings: options.targetTopology.slotBindings,
+  });
+  return [...new Set([...defaultOrUnmatchedSlotIds, ...absentActiveSlotIds])].sort(
+    compareAppElementsSlotIds,
+  );
+}
+
+function resolveAbsentActiveSlotPersistenceForLayouts(options: {
+  currentSlotBindings: readonly ParallelSlotBindingSnapshot[];
+  preservedLayoutIds: readonly string[];
+  targetSlotBindings: readonly ParallelSlotBindingSnapshot[];
+}): readonly string[] {
+  const preservedLayoutIdSet = new Set(options.preservedLayoutIds);
+  const targetSlotIds = new Set(options.targetSlotBindings.map((binding) => binding.slotId));
+  return options.currentSlotBindings
+    .filter((binding) => {
+      const parsedSlot = AppElementsWire.parseElementKey(binding.slotId);
+      return (
+        binding.state === "active" &&
+        binding.ownerLayoutId !== null &&
+        preservedLayoutIdSet.has(binding.ownerLayoutId) &&
+        parsedSlot?.kind === "slot" &&
+        parsedSlot.name === "children" &&
+        !targetSlotIds.has(binding.slotId)
+      );
+    })
+    .map((binding) => binding.slotId)
+    .sort(compareAppElementsSlotIds);
 }
 
 /**
@@ -1192,7 +1275,40 @@ export function resolveDefaultOrUnmatchedSlotPersistenceForLayouts(options: {
   return preservedSlotIds.sort(compareAppElementsSlotIds);
 }
 
-type VisibleInterceptionSourceIdentity = {
+function resolveInterceptedSourceSlotPersistenceForLayouts(options: {
+  currentSlotBindings: readonly ParallelSlotBindingSnapshot[];
+  preservedLayoutIds: readonly string[];
+  targetInterceptionSlotId: string;
+  targetSlotBindings: readonly ParallelSlotBindingSnapshot[];
+}): readonly string[] {
+  const currentBindings = new Map(
+    options.currentSlotBindings.map((binding) => [binding.slotId, binding]),
+  );
+  const preservedLayoutIdSet = new Set(options.preservedLayoutIds);
+  const preservedSlotIds: string[] = [];
+
+  for (const targetBinding of options.targetSlotBindings) {
+    if (targetBinding.slotId === options.targetInterceptionSlotId) continue;
+    if (targetBinding.state !== "active" || targetBinding.ownerLayoutId === null) continue;
+    if (!preservedLayoutIdSet.has(targetBinding.ownerLayoutId)) continue;
+
+    const currentBinding = currentBindings.get(targetBinding.slotId);
+    if (currentBinding?.state !== "active") continue;
+    if (currentBinding.ownerLayoutId !== targetBinding.ownerLayoutId) continue;
+    if (
+      currentBinding.activeRouteId &&
+      targetBinding.activeRouteId &&
+      currentBinding.activeRouteId !== targetBinding.activeRouteId
+    ) {
+      continue;
+    }
+    preservedSlotIds.push(targetBinding.slotId);
+  }
+
+  return preservedSlotIds.sort(compareAppElementsSlotIds);
+}
+
+export type InterceptionSourceIdentity = {
   matchedUrl: string;
   routeId: string;
 };
@@ -1210,12 +1326,24 @@ type InterceptedPreservationValidation =
 
 function getVisibleInterceptionSourceIdentity(
   snapshot: RouteSnapshot,
-): VisibleInterceptionSourceIdentity {
+  routeManifest: BrowserRouteManifest | null,
+): InterceptionSourceIdentity {
   if (snapshot.interception) {
     return {
       matchedUrl: snapshot.interception.sourceMatchedUrl,
       routeId: snapshot.interception.sourceRouteId,
     };
+  }
+  // The whole intercepting route renders for its source too, though it carries
+  // no interception proof. A link in it intercepts from that same source, as
+  // Next.js keeps sending it as `Next-Url`, so it names the source the way an
+  // interception proof does, once the manifest knows a route for it.
+  const wholeSource = snapshot.wholeInterceptionSource;
+  if (wholeSource !== null && routeManifest !== null && isInterceptionMatchedUrlPath(wholeSource)) {
+    const matchedUrl = normalizePath(normalizePathnameForRouteMatch(wholeSource));
+    if (findRouteManifestRouteByMatchedUrl(routeManifest, matchedUrl) !== null) {
+      return { matchedUrl, routeId: AppElementsWire.encodeRouteId(matchedUrl, null) };
+    }
   }
   const concreteMatchedUrl = matchedUrlFromConcreteRouteId(snapshot.routeId);
   return {
@@ -1349,8 +1477,10 @@ function createCacheEntryProposalFields(
 function validateInterceptedPreservation(options: {
   currentSnapshot: RouteSnapshot;
   currentTopology: RouteTopologySnapshot;
+  lane: OperationLane;
   restoredHistorySnapshot: boolean;
-  routeManifest: RouteManifest | null;
+  routeManifest: BrowserRouteManifest | null;
+  suppliedSource: InterceptionSourceIdentity | null;
   targetSnapshot: RouteSnapshot;
   targetTopology: RouteTopologySnapshot;
 }): InterceptedPreservationValidation {
@@ -1369,7 +1499,12 @@ function validateInterceptedPreservation(options: {
     };
   }
 
-  const sourceIdentity = getVisibleInterceptionSourceIdentity(options.currentSnapshot);
+  // A traversal that restores a tree this client committed for an intercepted
+  // route shows the source that commit put beneath it, not the visible state's.
+  const sourceIdentity =
+    options.lane === "traverse" && options.suppliedSource !== null
+      ? options.suppliedSource
+      : getVisibleInterceptionSourceIdentity(options.currentSnapshot, options.routeManifest);
   if (
     !options.restoredHistorySnapshot &&
     (proof.sourceMatchedUrl !== sourceIdentity.matchedUrl ||
@@ -1403,7 +1538,15 @@ function validateInterceptedPreservation(options: {
     };
   }
 
-  const preservedLayoutIdSet = new Set(preservedLayoutIds);
+  // The slot renders in a layout of the source tree the commit shows: the one
+  // the visible state keeps, or, for a traversal that restores its own tree,
+  // the source's own layouts.
+  const showsOwnSourceTree =
+    options.lane === "traverse" &&
+    (options.restoredHistorySnapshot || options.suppliedSource !== null);
+  const sourceTreeLayoutIdSet = new Set(
+    showsOwnSourceTree ? options.targetTopology.layoutIds : preservedLayoutIds,
+  );
   const targetSlotBinding = options.targetTopology.slotBindings.find(
     (binding) => binding.slotId === proof.slotId,
   );
@@ -1411,7 +1554,7 @@ function validateInterceptedPreservation(options: {
     !targetSlotBinding ||
     targetSlotBinding.state !== "active" ||
     targetSlotBinding.ownerLayoutId === null ||
-    !preservedLayoutIdSet.has(targetSlotBinding.ownerLayoutId)
+    !sourceTreeLayoutIdSet.has(targetSlotBinding.ownerLayoutId)
   ) {
     return {
       kind: "rejected",
@@ -1428,11 +1571,29 @@ function validateInterceptedPreservation(options: {
     };
   }
 
-  const preservePreviousSlotIds = resolveDefaultOrUnmatchedSlotPersistenceForLayouts({
-    currentSlotBindings: options.currentTopology.slotBindings,
-    preservedLayoutIds,
-    targetSlotBindings: options.targetTopology.slotBindings,
-  }).filter((slotId) => slotId !== proof.slotId);
+  // A traversal that restores a committed tree for an intercepted route keeps
+  // no slot the visible state shows, as a traversal without an intercept keeps
+  // none.
+  const preserveDefaultOrUnmatchedSlotIds =
+    options.lane === "traverse" && options.suppliedSource !== null
+      ? []
+      : resolveDefaultOrUnmatchedSlotPersistenceForLayouts({
+          currentSlotBindings: options.currentTopology.slotBindings,
+          preservedLayoutIds,
+          targetSlotBindings: options.targetTopology.slotBindings,
+        }).filter((slotId) => slotId !== proof.slotId);
+  const preserveSourceSlotIds =
+    options.lane === "navigation"
+      ? resolveInterceptedSourceSlotPersistenceForLayouts({
+          currentSlotBindings: options.currentTopology.slotBindings,
+          preservedLayoutIds,
+          targetInterceptionSlotId: proof.slotId,
+          targetSlotBindings: options.targetTopology.slotBindings,
+        })
+      : [];
+  const preservePreviousSlotIds = [
+    ...new Set([...preserveDefaultOrUnmatchedSlotIds, ...preserveSourceSlotIds]),
+  ].sort(compareAppElementsSlotIds);
 
   return {
     kind: "approved",
@@ -1443,7 +1604,7 @@ function validateInterceptedPreservation(options: {
 
 function planFlightResponseArrived(options: {
   event: Extract<NavigationEvent, { kind: "flightResponseArrived" }>;
-  routeManifest: RouteManifest | null;
+  routeManifest: BrowserRouteManifest | null;
   state: NavigationPlannerState;
 }): NavigationDecision {
   const targetSnapshot = options.event.result.targetSnapshot;
@@ -1457,12 +1618,27 @@ function planFlightResponseArrived(options: {
     slotBindingSource: "manifestTarget",
     snapshot: targetSnapshot,
   });
+  // Like Next.js, which compares the rendered router trees, payloads that
+  // render different root layouts never share a document. A rewrite can keep
+  // the display URL the manifest resolves while rendering another root layout,
+  // and the manifest may not be loaded yet.
+  const renderedRootLayoutChanged =
+    classifyRootBoundaryTransition(
+      options.state.visibleSnapshot.rootBoundaryId,
+      targetSnapshot.rootBoundaryId,
+    ) === "rootBoundaryChanged";
   const traceFields = createRootBoundaryTraceFields({
-    currentRootLayoutTreePath:
-      currentTopology.kind === "known" ? currentTopology.topology.rootLayoutTreePath : null,
+    currentRootLayoutTreePath: renderedRootLayoutChanged
+      ? options.state.visibleSnapshot.rootBoundaryId
+      : currentTopology.kind === "known"
+        ? currentTopology.topology.rootLayoutTreePath
+        : null,
     event: options.event,
-    nextRootLayoutTreePath:
-      targetTopology.kind === "known" ? targetTopology.topology.rootLayoutTreePath : null,
+    nextRootLayoutTreePath: renderedRootLayoutChanged
+      ? targetSnapshot.rootBoundaryId
+      : targetTopology.kind === "known"
+        ? targetTopology.topology.rootLayoutTreePath
+        : null,
     state: options.state,
   });
 
@@ -1515,6 +1691,19 @@ function planFlightResponseArrived(options: {
   );
   const cacheEntryProposalFields = createCacheEntryProposalFields(acceptedCacheEntryDecision);
 
+  if (renderedRootLayoutChanged) {
+    return {
+      kind: "hardNavigate",
+      reason: "rootBoundaryChanged",
+      token: options.event.token,
+      trace: createNavigationTrace(
+        NavigationTraceReasonCodes.rootBoundaryChanged,
+        commitTraceFields,
+      ),
+      url: options.event.result.href,
+    };
+  }
+
   // interceptionContext is transport evidence, not authority. Normal payloads
   // can carry it when a request was sent from an intercepted visible world, so
   // only explicit __interception proof enters the preservation branch.
@@ -1531,8 +1720,10 @@ function planFlightResponseArrived(options: {
     const validation = validateInterceptedPreservation({
       currentSnapshot: options.state.visibleSnapshot,
       currentTopology: currentTopology.topology,
+      lane: options.event.token.lane,
       restoredHistorySnapshot: options.event.result.restoredHistorySnapshot === true,
       routeManifest: options.routeManifest,
+      suppliedSource: options.event.result.suppliedInterceptionSource ?? null,
       targetSnapshot,
       targetTopology: targetTopology.topology,
     });

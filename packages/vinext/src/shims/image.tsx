@@ -11,6 +11,10 @@
  * Remote images are validated against `images.remotePatterns` and
  * `images.domains` from next.config.js. Unmatched URLs are blocked
  * in production and warn in development, matching Next.js behavior.
+ *
+ * Prop building lives in the server-safe `image-props.ts`. In the RSC
+ * environment, next/image resolves to a server entry that exports
+ * `getImageProps` from there and this module's Image as a client reference.
  */
 import React, { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as ReactDOM from "react-dom";
@@ -18,117 +22,32 @@ import { Image as UnpicImage } from "@unpic/react";
 import type {
   ImageLoader,
   ImageProps as UpstreamImageProps,
-  ImgProps,
   StaticImageData,
-  StaticImport,
   StaticRequire,
 } from "@vinext/types/next/upstream/dist/shared/lib/get-img-props";
-import { getDeploymentId } from "../utils/deployment-id.js";
-import { hasRemoteMatch, isPrivateIp, type RemotePattern } from "./image-config.js";
+import {
+  __dangerouslyAllowSVG,
+  __globallyUnoptimized,
+  __isDev,
+  RESPONSIVE_WIDTHS,
+  generateImageAttributes,
+  getImageStyle,
+  imageOptimizationUrl,
+  isDataOrBlobUrl,
+  isRemoteUrl,
+  isSvgUrl,
+  parseImageQuality,
+  resolveImageSource,
+  sanitizeBlurDataURL,
+  validateRemoteUrl,
+} from "./image-props.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
 export type { ImageLoader, StaticImageData, StaticRequire };
 export type ImageLoaderProps = Parameters<ImageLoader>[0];
 export type ImageProps = UpstreamImageProps;
 
-/**
- * Image config injected at build time via Vite define.
- * Serialized as JSON — parsed once at module level.
- */
-const __imageRemotePatterns: RemotePattern[] = (() => {
-  try {
-    return JSON.parse(process.env.__VINEXT_IMAGE_REMOTE_PATTERNS ?? "[]");
-  } catch {
-    return [];
-  }
-})();
-const __imageDomains: string[] = (() => {
-  try {
-    return JSON.parse(process.env.__VINEXT_IMAGE_DOMAINS ?? "[]");
-  } catch {
-    return [];
-  }
-})();
-const __hasImageConfig = __imageRemotePatterns.length > 0 || __imageDomains.length > 0;
-const __isDev = process.env.NODE_ENV !== "production";
-const __imageDeviceSizes: number[] = (() => {
-  try {
-    return JSON.parse(
-      process.env.__VINEXT_IMAGE_DEVICE_SIZES ?? "[640,750,828,1080,1200,1920,2048,3840]",
-    );
-  } catch {
-    return [640, 750, 828, 1080, 1200, 1920, 2048, 3840];
-  }
-})();
-const __imageSizes: number[] = (() => {
-  try {
-    return JSON.parse(process.env.__VINEXT_IMAGE_SIZES ?? "[32,48,64,96,128,256,384]");
-  } catch {
-    return [32, 48, 64, 96, 128, 256, 384];
-  }
-})();
-/**
- * Whether dangerouslyAllowSVG is enabled in next.config.js.
- * When false (default), .svg sources auto-skip the optimization endpoint
- * and are served directly, matching Next.js behavior.
- * When true, .svg sources are routed through the optimizer (served as-is
- * with security headers).
- */
-const __dangerouslyAllowSVG = process.env.__VINEXT_IMAGE_DANGEROUSLY_ALLOW_SVG === "true";
-/**
- * Whether dangerouslyAllowLocalIP is enabled in next.config.js.
- * When false (default), remote image URLs with literal private-IP hostnames
- * are blocked to mitigate SSRF risk.
- */
-const __dangerouslyAllowLocalIP = process.env.__VINEXT_IMAGE_DANGEROUSLY_ALLOW_LOCAL_IP === "true";
-const __globallyUnoptimized = process.env.__VINEXT_IMAGE_UNOPTIMIZED === "true";
-
-/**
- * Validate that a remote URL is allowed by the configured remote patterns.
- * Returns true if the URL is allowed, false otherwise.
- *
- * When no remotePatterns/domains are configured, all remote URLs are allowed
- * (backwards-compatible — user hasn't opted into restriction).
- *
- * When patterns ARE configured, only matching URLs are allowed.
- * In development, non-matching URLs produce a console warning.
- * In production, non-matching URLs are blocked (src replaced with empty string).
- *
- * Private-IP hostnames are additionally rejected unless dangerouslyAllowLocalIP
- * is set, mirroring Next.js's fetchExternalImage guard.
- */
-function validateRemoteUrl(src: string): { allowed: boolean; reason?: string } {
-  let url: URL;
-  try {
-    url = new URL(src, "http://n");
-  } catch {
-    return { allowed: false, reason: `Invalid URL: ${src}` };
-  }
-
-  if (!__dangerouslyAllowLocalIP && isPrivateIp(url.hostname)) {
-    // Best-effort guard for literal-IP hostnames only. Domain names resolving
-    // to private IPs cannot be caught without server-side DNS resolution.
-    // See: Next.js fetchExternalImage in packages/next/src/server/image-optimizer.ts
-    return {
-      allowed: false,
-      reason: `Image URL "${src}" resolved to private IP. If this is expected and you understand SSRF risk, use images.dangerouslyAllowLocalIP = true to continue.`,
-    };
-  }
-
-  if (!__hasImageConfig) {
-    // No image config — allow everything (backwards-compatible)
-    return { allowed: true };
-  }
-
-  if (hasRemoteMatch(__imageDomains, __imageRemotePatterns, url)) {
-    return { allowed: true };
-  }
-
-  return {
-    allowed: false,
-    reason: `Image URL "${src}" is not configured in images.remotePatterns or images.domains in next.config.js. See: https://nextjs.org/docs/messages/next-image-unconfigured-host`,
-  };
-}
+export { getImageProps, imageOptimizationUrl } from "./image-props.js";
 
 /**
  * A version of useLayoutEffect that doesn't warn during SSR.
@@ -176,126 +95,34 @@ function createSyntheticLoadEvent(img: HTMLImageElement): React.SyntheticEvent<H
   };
 }
 
-/**
- * Sanitize a blurDataURL to prevent CSS injection.
- *
- * A crafted data URL containing `)` can break out of the `url()` CSS function,
- * allowing injection of arbitrary CSS properties or rules. Characters like `{`,
- * `}`, and `\` can also assist in crafting injection payloads.
- *
- * This validates the URL starts with `data:image/` and rejects characters that
- * could escape the `url()` context. Semicolons are allowed since they're part
- * of valid data URLs (`data:image/png;base64,...`) and harmless inside `url()`.
- *
- * Returns undefined for invalid URLs, which causes the blur placeholder to be
- * skipped gracefully.
- */
-function sanitizeBlurDataURL(url: string): string | undefined {
-  // Must be a data: image URL
-  if (!url.startsWith("data:image/")) return undefined;
-  // Reject characters that can break out of CSS url():
-  //   ) - closes url()
-  //   ( - could open nested functions
-  //   { } - CSS rule boundaries
-  //   \ - CSS escape sequences
-  //   newlines - break CSS parsing
-  if (/[)(}{\\'"\n\r]/.test(url)) return undefined;
-  return url;
+const warnedMessages = new Set<string>();
+
+function warnOnce(message: string): void {
+  if (warnedMessages.has(message)) return;
+  warnedMessages.add(message);
+  console.warn(message);
 }
 
 /**
- * Determine if a src is a remote URL (CDN-optimizable) or local.
+ * Dev-only check that a loaded `fill` image without a narrower `sizes` is
+ * actually rendered close to the viewport width.
+ * Ported from Next.js `handleLoading` in packages/next/src/client/image-component.tsx.
  */
-function isRemoteUrl(src: string): boolean {
-  return src.startsWith("http://") || src.startsWith("https://") || src.startsWith("//");
-}
-
-function isSvgUrl(src: string): boolean {
-  try {
-    return new URL(src, "http://vinext.local").pathname.toLowerCase().endsWith(".svg");
-  } catch {
-    return false;
+function warnFillImageSizes(img: HTMLImageElement, sizesInput: string | undefined): void {
+  if (sizesInput && sizesInput !== "100vw") return;
+  const widthViewportRatio = img.getBoundingClientRect().width / window.innerWidth;
+  if (widthViewportRatio >= 0.6) return;
+  const src = img.src;
+  const origSrc = new URL(src, "http://n").searchParams.get("url") || src;
+  if (sizesInput === "100vw") {
+    warnOnce(
+      `Image with src "${origSrc}" has "fill" prop and "sizes" prop of "100vw", but image is not rendered at full viewport width. Please adjust "sizes" to improve page performance. Read more: https://nextjs.org/docs/api-reference/next/image#sizes`,
+    );
+  } else {
+    warnOnce(
+      `Image with src "${origSrc}" has "fill" but is missing "sizes" prop. Please add it to improve page performance. Read more: https://nextjs.org/docs/api-reference/next/image#sizes`,
+    );
   }
-}
-
-function getFillStyle(
-  style?: React.CSSProperties,
-  backgroundStyle?: React.CSSProperties,
-): React.CSSProperties {
-  return {
-    position: "absolute",
-    inset: 0,
-    width: "100%",
-    height: "100%",
-    objectFit: "cover",
-    ...backgroundStyle,
-    ...style,
-  };
-}
-
-/**
- * Resolve src, width, height, blurDataURL from Image props (string or StaticImageData).
- * Shared by the Image component and getImageProps to keep behavior in sync.
- */
-function resolveImageSource(v: {
-  src: string | StaticImport;
-  width?: number | `${number}`;
-  height?: number | `${number}`;
-  blurDataURL?: string;
-}): { src: string; width?: number; height?: number; blurDataURL?: string } {
-  const staticData = typeof v.src === "object" && "default" in v.src ? v.src.default : v.src;
-  const src = typeof staticData === "string" ? staticData : staticData.src;
-  const sourceWidth = v.width ?? (typeof staticData === "object" ? staticData.width : undefined);
-  const sourceHeight = v.height ?? (typeof staticData === "object" ? staticData.height : undefined);
-  const imgWidth = typeof sourceWidth === "string" ? Number(sourceWidth) : sourceWidth;
-  const imgHeight = typeof sourceHeight === "string" ? Number(sourceHeight) : sourceHeight;
-  const imgBlurDataURL =
-    v.blurDataURL ?? (typeof staticData === "object" ? staticData.blurDataURL : undefined);
-  return { src, width: imgWidth, height: imgHeight, blurDataURL: imgBlurDataURL };
-}
-
-/**
- * Responsive image widths matching Next.js's device sizes config.
- * These are the breakpoints used for srcSet generation.
- * Configurable via `images.deviceSizes` in next.config.js.
- */
-const RESPONSIVE_WIDTHS = [...__imageDeviceSizes].sort((left, right) => left - right);
-const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
-  (left, right) => left - right,
-);
-
-function extractLocalDeploymentId(src: string): { src: string; deploymentId?: string } {
-  let deploymentId = getDeploymentId();
-  if (!src.startsWith("/") || src.startsWith("//")) return { src, deploymentId };
-
-  const queryIndex = src.indexOf("?");
-  if (queryIndex === -1) return { src, deploymentId };
-
-  const params = new URLSearchParams(src.slice(queryIndex + 1));
-  const sourceDeploymentId = params.get("dpl");
-  if (!sourceDeploymentId) return { src, deploymentId };
-
-  deploymentId = sourceDeploymentId;
-  params.delete("dpl");
-  const remainingQuery = params.toString();
-  return {
-    src: src.slice(0, queryIndex) + (remainingQuery ? `?${remainingQuery}` : ""),
-    deploymentId,
-  };
-}
-
-/**
- * Build a `/_next/image` optimization URL.
- *
- * In production (Cloudflare Workers), the worker intercepts this path and uses
- * the Images binding to resize/transcode on the fly. In dev, the Vite dev
- * server handles it as a passthrough (serves the original file).
- */
-export function imageOptimizationUrl(src: string, width: number, quality: number = 75): string {
-  const source = extractLocalDeploymentId(src);
-  const deploymentQuery =
-    source.src.startsWith("/") && source.deploymentId ? `&dpl=${source.deploymentId}` : "";
-  return `/_next/image?url=${encodeURIComponent(source.src)}&w=${width}&q=${quality}${deploymentQuery}`;
 }
 
 function preloadImageResource(input: {
@@ -315,64 +142,7 @@ function preloadImageResource(input: {
   });
 }
 
-/**
- * Generate a srcSet string for responsive images.
- *
- * Each width points to the `/_next/image` optimization endpoint so the
- * server can resize and transcode the image.
- */
-function getImageWidths(width: number): number[] {
-  return [
-    ...new Set(
-      [width, width * 2].map(
-        (targetWidth) =>
-          ALL_IMAGE_WIDTHS.find((configuredWidth) => configuredWidth >= targetWidth) ??
-          ALL_IMAGE_WIDTHS[ALL_IMAGE_WIDTHS.length - 1],
-      ),
-    ),
-  ];
-}
-
-function generateImageAttributes(
-  src: string,
-  width: number,
-  quality: number = 75,
-  sizes?: string,
-): { src: string; srcSet: string } {
-  if (sizes) {
-    const viewportWidthPattern = /(^|\s)(1?\d?\d)vw/g;
-    const viewportPercentages = Array.from(sizes.matchAll(viewportWidthPattern), (match) =>
-      Number.parseInt(match[2], 10),
-    );
-    const minimumWidth =
-      viewportPercentages.length > 0
-        ? RESPONSIVE_WIDTHS[0] * (Math.min(...viewportPercentages) * 0.01)
-        : 0;
-    const candidates = ALL_IMAGE_WIDTHS.filter((candidateWidth) => candidateWidth >= minimumWidth);
-    return {
-      src: imageOptimizationUrl(src, candidates[candidates.length - 1], quality),
-      srcSet: candidates
-        .map(
-          (candidateWidth) =>
-            `${imageOptimizationUrl(src, candidateWidth, quality)} ${candidateWidth}w`,
-        )
-        .join(", "),
-    };
-  }
-
-  const widths = getImageWidths(width);
-  return {
-    src: imageOptimizationUrl(src, widths[widths.length - 1], quality),
-    srcSet: widths
-      .map(
-        (candidateWidth, index) =>
-          `${imageOptimizationUrl(src, candidateWidth, quality)} ${index + 1}x`,
-      )
-      .join(", "),
-  };
-}
-
-const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
+const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   {
     src: srcProp,
     alt,
@@ -394,6 +164,9 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
     unoptimized: _unoptimized,
     overrideSrc,
     loading,
+    // Deprecated props: Next.js consumes them and applies them to fill images only.
+    objectFit,
+    objectPosition,
     ...rest
   },
   ref,
@@ -402,6 +175,7 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // Matches Next.js behavior — prevents double-firing from React re-renders,
   // strict-mode double-invocation, or state updates inside the handler itself.
   // Ported from Next.js: https://github.com/vercel/next.js/pull/93209
+  const legacyFill = { objectFit, objectPosition };
   const lastLoadedSrcRef = useRef<string | undefined>(undefined);
   const lastErrorSrcRef = useRef<string | undefined>(undefined);
 
@@ -447,10 +221,32 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
-  const imageLoading = priority ? "eager" : shouldPreload ? loading : (loading ?? "lazy");
+  // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
+  const isInlineSrc = isDataOrBlobUrl(src);
+  const imageLoading = priority
+    ? "eager"
+    : shouldPreload || isInlineSrc
+      ? loading
+      : (loading ?? "lazy");
+
+  // Next.js treats these sources as unoptimized and skips the fill sizes check.
+  const isUnoptimized =
+    _unoptimized === true ||
+    __globallyUnoptimized ||
+    !src ||
+    isInlineSrc ||
+    (!loader && !__dangerouslyAllowSVG && isSvgUrl(src));
+  const checkFillSizes =
+    __isDev && fill && !isUnoptimized
+      ? (img: HTMLImageElement) => warnFillImageSizes(img, sizes)
+      : undefined;
 
   const [completedBlurSrc, setCompletedBlurSrc] = useState<string | undefined>(undefined);
   const blurComplete = completedBlurSrc === src;
+
+  // Next.js keeps the alt text transparent until the image fails to load
+  // (image-component.tsx: `showAltText`, set by the img's error handler).
+  const [showAltText, setShowAltText] = useState(false);
 
   const markBlurComplete = () => {
     if (placeholder !== "blur") return;
@@ -489,6 +285,7 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
             currentOnLoadingComplete?.(img);
           }
         }
+        checkFillSizes?.(img);
       }
       didInsertRef.current = true;
     }
@@ -496,7 +293,7 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
 
   // Wire onLoadingComplete (deprecated) into onLoad — matches Next.js behavior.
   // onLoad fires first, then onLoadingComplete receives the HTMLImageElement.
-  const handleLoad = onLoadingComplete
+  const handleUserLoad = onLoadingComplete
     ? (e: React.SyntheticEvent<HTMLImageElement>) => {
         if (lastLoadedSrcRef.current === src) return;
         lastLoadedSrcRef.current = src;
@@ -518,23 +315,23 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
             markBlurComplete();
           }
         : undefined;
-
-  const handleError = onError
+  const handleLoad = checkFillSizes
     ? (e: React.SyntheticEvent<HTMLImageElement>) => {
-        if (lastErrorSrcRef.current === src) return;
-        lastErrorSrcRef.current = src;
-        markBlurComplete();
-        onError(e);
+        handleUserLoad?.(e);
+        checkFillSizes(e.currentTarget);
       }
-    : placeholder === "blur"
-      ? () => {
-          if (lastErrorSrcRef.current === src) return;
-          lastErrorSrcRef.current = src;
-          markBlurComplete();
-        }
-      : undefined;
+    : handleUserLoad;
 
-  if (_unoptimized === true || __globallyUnoptimized) {
+  const handleError = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    // If the real image fails to load, this will ensure "alt" is visible.
+    setShowAltText(true);
+    if (lastErrorSrcRef.current === src) return;
+    lastErrorSrcRef.current = src;
+    markBlurComplete();
+    onError?.(e);
+  };
+
+  if (_unoptimized === true || __globallyUnoptimized || isInlineSrc) {
     // Unoptimized images are fetched directly by the browser, so intentionally
     // skip remote URL validation: there is no server-side optimizer fetch and
     // therefore no SSRF surface. This matches Next.js behavior.
@@ -565,18 +362,18 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
         fetchPriority={priorityFetchPriority}
         decoding="async"
         className={className}
-        data-nimg={fill ? "fill" : "1"}
         onLoad={handleLoad}
         onError={handleError}
-        style={fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style }}
+        style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
         {...rest}
+        data-nimg={fill ? "fill" : "1"}
       />
     );
   }
 
   // If a custom loader is provided, use basic img with loader URL
   if (loader) {
-    const resolvedQuality = typeof quality === "string" ? Number(quality) : (quality ?? 75);
+    const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
       shouldPreload,
@@ -597,8 +394,9 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
         className={className}
         onLoad={handleLoad}
         onError={handleError}
-        style={fill ? getFillStyle(style) : style}
+        style={getImageStyle(fill, style, undefined, legacyFill, showAltText)}
         {...rest}
+        data-nimg={fill ? "fill" : "1"}
       />
     );
   }
@@ -653,11 +451,11 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
           decoding="async"
           sizes={imageSizes}
           className={className}
-          data-nimg="fill"
           onLoad={handleLoad}
           onError={handleError}
-          style={getFillStyle(style, blurStyle)}
+          style={getImageStyle(true, style, blurStyle, legacyFill, showAltText)}
           {...rest}
+          data-nimg="fill"
         />
       );
     }
@@ -666,7 +464,9 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
       // @unpic/react forwards additional image props through transformProps and
       // merges `style` with generated layout styles at runtime, but its public
       // React type omits `style`.
-      const unpicRuntimeStyleProps: { style?: React.CSSProperties } = { style };
+      const unpicRuntimeStyleProps: { style?: React.CSSProperties } = {
+        style: getImageStyle(false, style, undefined, undefined, showAltText),
+      };
       preloadImageResource({
         shouldPreload,
         src,
@@ -685,6 +485,7 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
           fetchPriority={priorityFetchPriority}
           sizes={sizes}
           className={className}
+          data-nimg="1"
           {...unpicRuntimeStyleProps}
           background={bg}
           onLoad={handleLoad}
@@ -703,15 +504,15 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // When `unoptimized` is true, bypass the endpoint entirely (Next.js compat).
   // SVG sources auto-skip unless dangerouslyAllowSVG is enabled, matching
   // Next.js behavior where .svg triggers unoptimized=true by default.
-  const imgQuality = typeof quality === "string" ? Number(quality) : (quality ?? 75);
+  const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
   const optimizedAttributes =
-    imgWidth && !fill && !skipOptimization
-      ? generateImageAttributes(src, imgWidth, imgQuality, sizes)
+    (fill || imgWidth) && !skipOptimization
+      ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
     ? optimizedAttributes.srcSet
@@ -766,150 +567,18 @@ const Image = forwardRef<HTMLImageElement, ImageProps>(function Image(
       srcSet={srcSet}
       sizes={imageSizes}
       className={className}
-      data-nimg={fill ? "fill" : "1"}
       onLoad={handleLoad}
       onError={handleError}
-      style={fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style }}
+      style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
       {...rest}
+      data-nimg={fill ? "fill" : "1"}
     />
   );
 });
 
-/**
- * getImageProps — for advanced use cases (picture elements, background images).
- * Returns the props that would be passed to the underlying <img> element.
- */
-export function getImageProps(props: ImageProps): { props: ImgProps } {
-  const {
-    src: srcProp,
-    alt,
-    width,
-    height,
-    fill,
-    preload: _preload,
-    priority,
-    quality: _quality,
-    placeholder,
-    blurDataURL: blurDataURLProp,
-    loader,
-    sizes,
-    className,
-    style,
-    onLoad: _onLoad,
-    onLoadingComplete: _onLoadingComplete,
-    unoptimized: _unoptimized,
-    overrideSrc,
-    loading,
-    ...rest
-  } = props;
-
-  const {
-    src,
-    width: imgWidth,
-    height: imgHeight,
-    blurDataURL: imgBlurDataURL,
-  } = resolveImageSource({ src: srcProp, width, height, blurDataURL: blurDataURLProp });
-  const shouldPreload = _preload === true || priority === true;
-
-  if (_unoptimized === true || __globallyUnoptimized) {
-    // As in the component path, unoptimized images never reach the server-side
-    // optimizer, so remote URL validation is intentionally unnecessary.
-    const renderedSrc = overrideSrc || src;
-    const sanitizedBlurURL = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
-    const blurStyle =
-      placeholder === "blur" && sanitizedBlurURL
-        ? {
-            backgroundImage: `url(${sanitizedBlurURL})`,
-            backgroundSize: "cover",
-            backgroundRepeat: "no-repeat" as const,
-            backgroundPosition: "center" as const,
-          }
-        : undefined;
-    const imageProps: ImgProps = {
-      src: renderedSrc,
-      alt,
-      width: fill ? undefined : imgWidth,
-      height: fill ? undefined : imgHeight,
-      loading: priority ? "eager" : shouldPreload ? loading : (loading ?? "lazy"),
-      fetchPriority: priority ? ("high" as const) : undefined,
-      decoding: "async" as const,
-      className,
-      style: fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style },
-      ...rest,
-      sizes: sizes ?? (fill ? "100vw" : undefined),
-      srcSet: undefined,
-    };
-    return { props: Object.assign(imageProps, { "data-nimg": fill ? "fill" : "1" }) };
-  }
-
-  // Validate remote URLs against configured patterns
-  let blockedInProd = false;
-  if (isRemoteUrl(src)) {
-    const validation = validateRemoteUrl(src);
-    if (!validation.allowed) {
-      if (__isDev) {
-        console.warn(`[next/image] ${validation.reason}`);
-      } else {
-        console.error(`[next/image] ${validation.reason}`);
-        blockedInProd = true;
-      }
-    }
-  }
-
-  // Resolve src through custom loader if provided
-  const imgQuality = typeof _quality === "string" ? Number(_quality) : (_quality ?? 75);
-  const resolvedSrc = blockedInProd
-    ? ""
-    : loader
-      ? loader({ src, width: imgWidth ?? 0, quality: imgQuality })
-      : src;
-
-  // For local images (no loader, not remote), route through optimization endpoint.
-  // When `unoptimized` is true, bypass the endpoint entirely (Next.js compat).
-  // SVG sources auto-skip unless dangerouslyAllowSVG is enabled.
-  const isSvg = isSvgUrl(resolvedSrc);
-  const skipOpt =
-    (isSvg && !__dangerouslyAllowSVG) || blockedInProd || !!loader || isRemoteUrl(resolvedSrc);
-  const optimizedAttributes =
-    imgWidth && !fill && !skipOpt
-      ? generateImageAttributes(resolvedSrc, imgWidth, imgQuality, sizes)
-      : null;
-  const optimizedSrc = skipOpt
-    ? resolvedSrc
-    : optimizedAttributes
-      ? optimizedAttributes.src
-      : imageOptimizationUrl(resolvedSrc, RESPONSIVE_WIDTHS[0], imgQuality);
-
-  // Build srcSet for local images — each width points to /_next/image
-  const srcSet = optimizedAttributes?.srcSet;
-
-  // Blur placeholder styles — sanitize to prevent CSS injection
-  const sanitizedBlurURL = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
-  const blurStyle =
-    placeholder === "blur" && sanitizedBlurURL
-      ? {
-          backgroundImage: `url(${sanitizedBlurURL})`,
-          backgroundSize: "cover",
-          backgroundRepeat: "no-repeat" as const,
-          backgroundPosition: "center" as const,
-        }
-      : undefined;
-
-  const imageProps: ImgProps = {
-    src: optimizedSrc,
-    alt,
-    width: fill ? undefined : imgWidth,
-    height: fill ? undefined : imgHeight,
-    loading: priority ? "eager" : shouldPreload ? loading : (loading ?? "lazy"),
-    fetchPriority: priority ? ("high" as const) : undefined,
-    decoding: "async" as const,
-    srcSet,
-    sizes: sizes ?? (fill ? "100vw" : undefined),
-    className,
-    style: fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style },
-    ...rest,
-  };
-  return { props: Object.assign(imageProps, { "data-nimg": fill ? "fill" : "1" }) };
-}
+// Annotated so declaration emit references ImageProps by name and keeps its
+// @deprecated tags (https://github.com/vercel/next.js/pull/98597).
+const Image: React.ForwardRefExoticComponent<ImageProps & React.RefAttributes<HTMLImageElement>> =
+  ImageImpl;
 
 export default Image;

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import { once } from "node:events";
 import {
+  createPagesApiReqRes,
   createPagesReqRes,
-  getPagesPreviewData,
 } from "../packages/vinext/src/server/pages-node-compat.js";
 import type { NextApiHandler, NextApiRequest, NextApiResponse, PreviewData } from "next";
 
@@ -103,6 +103,27 @@ describe("Pages Node compat response", () => {
     },
   );
 
+  // Next.js only attaches res.revalidate() in apiResolver:
+  // packages/next/src/server/api-utils/node/api-resolver.ts
+  it("only exposes revalidate() on API route responses", () => {
+    const request = new Request("https://example.test/page");
+    const { res: pageRes } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request,
+      url: "/page",
+    });
+    const { res: apiRes } = createPagesApiReqRes({
+      body: undefined,
+      query: {},
+      request,
+      url: "/page",
+    });
+
+    expect(pageRes).not.toHaveProperty("revalidate");
+    expect(typeof apiRes.revalidate).toBe("function");
+  });
+
   it("does not expose process environment variables on the request", () => {
     const previousValue = process.env.VINEXT_API_REQUEST_ENV_TEST;
     process.env.VINEXT_API_REQUEST_ENV_TEST = "secret";
@@ -162,11 +183,15 @@ describe("Pages Node compat response", () => {
     if (!Array.isArray(cookies)) throw new Error("expected Set-Cookie array");
     const cookieHeader = cookies.map((value) => value.split(";", 1)[0]).join("; ");
 
-    const request = new Request("https://example.test/preview", {
-      headers: { cookie: cookieHeader },
+    const { req } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/preview", {
+        headers: { cookie: cookieHeader },
+      }),
+      url: "/preview",
     });
-    expect(getPagesPreviewData(request)).toEqual({ hello: "world" });
-    expect(getPagesPreviewData(request, { isOnDemandRevalidate: true })).toBe(false);
+    expect(req.previewData).toEqual({ hello: "world" });
   });
 
   it("accepts a bypass-only draft mode cookie with empty preview data", () => {
@@ -219,10 +244,15 @@ describe("Pages Node compat response", () => {
       )
       .join("; ");
 
-    const request = new Request("https://example.test/preview", {
-      headers: { cookie: cookieHeader },
+    const { req } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/preview", {
+        headers: { cookie: cookieHeader },
+      }),
+      url: "/preview",
     });
-    expect(getPagesPreviewData(request)).toBe(false);
+    expect(req.previewData).toBe(false);
   });
 
   it("exposes preview state on API requests and clears both cookies", async () => {
@@ -298,5 +328,92 @@ describe("Pages Node compat response", () => {
       expect.stringMatching(/^__prerender_bypass=; Expires=/),
       expect.stringMatching(/^__next_preview_data=; Expires=/),
     ]);
+  });
+});
+
+describe("Pages Node compat appendHeader", () => {
+  function createApiResponse() {
+    return createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/append"),
+      url: "/api/append",
+    });
+  }
+
+  it("validates appended headers at the call site like Node", () => {
+    const { res } = createApiResponse();
+
+    expect(() => res.appendHeader("x-bad", "bad\nvalue")).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_CHAR" }),
+    );
+    expect(() => res.appendHeader("bad name", "1")).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_HTTP_TOKEN" }),
+    );
+    expect(res.getHeader("x-bad")).toBeUndefined();
+  });
+
+  it("rejects appendHeader after writeHead like Node", () => {
+    const { res } = createApiResponse();
+
+    res.writeHead(200);
+    expect(() => res.appendHeader("x-late", "1")).toThrow(
+      expect.objectContaining({ code: "ERR_HTTP_HEADERS_SENT" }),
+    );
+  });
+
+  it("treats Object.prototype names as ordinary headers", async () => {
+    const { res, responsePromise } = createApiResponse();
+
+    res.appendHeader("constructor", "route");
+    res.appendHeader("__proto__", "route");
+    res.end();
+
+    const response = await responsePromise;
+    expect(response.headers.get("constructor")).toBe("route");
+    expect(response.headers.get("__proto__")).toBe("route");
+  });
+
+  it("keeps the caller's array like Node", async () => {
+    const { res, responsePromise } = createApiResponse();
+
+    const values = ["a"];
+    res.appendHeader("x-list", values);
+    values.push("b");
+    res.appendHeader("x-list", "c");
+    expect(res.getHeader("x-list")).toBe(values);
+
+    res.end();
+    const response = await responsePromise;
+    expect(response.headers.get("x-list")).toBe("a, b, c");
+  });
+
+  it("stores Set-Cookie like any other header", async () => {
+    const { res, responsePromise } = createApiResponse();
+
+    res.appendHeader("Set-Cookie", "a=1; Path=/");
+    expect(res.getHeader("Set-Cookie")).toBe("a=1; Path=/");
+    const cookies = ["b=1; Path=/"];
+    res.appendHeader("x-unrelated", "1");
+    res.setHeader("Set-Cookie", cookies);
+    cookies.push("c=1; Path=/");
+    res.appendHeader("Set-Cookie", "d=1; Path=/");
+    expect(res.getHeader("Set-Cookie")).toBe(cookies);
+
+    res.end();
+    const response = await responsePromise;
+    expect(response.headers.getSetCookie()).toEqual(["b=1; Path=/", "c=1; Path=/", "d=1; Path=/"]);
+  });
+
+  it("keeps an existing scalar's type when appending to it", async () => {
+    const { res, responsePromise } = createApiResponse();
+
+    res.setHeader("x-count", 123);
+    res.appendHeader("x-count", "later");
+    expect(res.getHeader("x-count")).toEqual([123, "later"]);
+
+    res.end();
+    const response = await responsePromise;
+    expect(response.headers.get("x-count")).toBe("123, later");
   });
 });

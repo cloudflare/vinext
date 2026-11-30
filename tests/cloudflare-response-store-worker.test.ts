@@ -1,0 +1,1158 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  createVinextResponseStoreHandler,
+  createVinextResponseStoreOptions,
+} from "../packages/cloudflare/src/cache/response-store-adapter.worker.js";
+import createResponseStoreDataCacheAdapter, {
+  captureResponseStoreRscData,
+  deferResponseStoreAdmission,
+} from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
+import createResponseStoreCdnCacheAdapter from "../packages/cloudflare/src/cache/response-store-cdn.runtime.js";
+import { createCanonicalRscRequestHeaders } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
+import {
+  VINEXT_RSC_VARY_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+
+const stages = vi.hoisted(() => ({ request: vi.fn(), response: vi.fn() }));
+
+vi.mock("virtual:vinext-request-stage", () => ({
+  handleRequestStage: stages.request,
+}));
+
+vi.mock("virtual:vinext-response-stage", () => ({
+  handleResponseStage: stages.response,
+}));
+
+describe("Cloudflare Response Store Worker", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  beforeEach(() => {
+    stages.request.mockReset();
+    stages.response.mockReset();
+    stages.request.mockImplementation((request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, { kind: "app-page" }, { cache: "shared" }),
+    );
+  });
+
+  it("preserves explicit browser policy through the shared header builder", () => {
+    const adapter = createResponseStoreCdnCacheAdapter({});
+    expect(
+      adapter.buildResponseHeaders({
+        cacheControl: "max-age=3600",
+        browserCacheControl: "private, max-age=10",
+      }),
+    ).toMatchObject({
+      "Cache-Control": "private, max-age=10",
+      "Cloudflare-CDN-Cache-Control": "public, max-age=3600",
+    });
+  });
+
+  it.each(["unchanged", "vary", "header", "cookie", "status", "marker"])(
+    "preserves browser policy after Response Store composition: %s",
+    async (mutation) => {
+      const store = {
+        fetch: vi.fn(
+          async () =>
+            new Response("cached", {
+              headers: {
+                "Cache-Control": "max-age=10, stale-while-revalidate=60",
+                Age: "2",
+              },
+            }),
+        ),
+        getTagExpiration: vi.fn(),
+        purge: vi.fn(),
+        put: vi.fn(),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      stages.request.mockImplementation(async (request, _env, _context, dispatch) => {
+        const response = await dispatch(
+          request,
+          { kind: "app-route" },
+          {
+            cache: "shared",
+          },
+        );
+        const headers = new Headers(response.headers);
+        if (mutation === "vary") headers.set("Vary", "Accept");
+        if (mutation === "header") headers.set("X-Visitor", "alice");
+        if (mutation === "cookie") headers.set("Set-Cookie", "visitor=alice");
+        if (mutation === "marker")
+          headers.set("x-vinext-cloudflare-shared-response-stage", "forged");
+        return new Response(response.body, { headers, status: mutation === "status" ? 201 : 200 });
+      });
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/api/policy"),
+        {} as never,
+        { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+      );
+      expect(response.headers.get("Cache-Control")).toBe(
+        mutation === "marker" ? "no-store" : "max-age=10, stale-while-revalidate=60",
+      );
+      expect(response.headers.get("X-Vinext-Cache")).toBe(mutation === "marker" ? null : "HIT");
+      expect(response.headers.get("x-vinext-cloudflare-shared-response-stage")).toBeNull();
+      expect(await response.text()).toBe("cached");
+    },
+  );
+
+  it("seals framework variance in opaque requests without changing cached responses", async () => {
+    const requests: Request[] = [];
+    const fetch = vi.fn(async (request: Request) => {
+      requests.push(request);
+      return new Response("cached body", {
+        headers: {
+          "Cache-Control": "public, max-age=60",
+          "Content-Type": "text/plain",
+          Vary: VINEXT_RSC_VARY_HEADER,
+          "X-App-Header": "preserved",
+        },
+        status: 203,
+        statusText: "Cached",
+      });
+    });
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const store = {
+      fetch,
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(async () => mutationResult),
+      put: vi.fn(async () => mutationResult),
+      invalidate: vi.fn(async () => mutationResult),
+      refresh: vi.fn(async () => mutationResult),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+    const env = {} as Parameters<typeof handler.fetch>[1];
+    const context = {
+      passThroughOnException: vi.fn(),
+      waitUntil: vi.fn(),
+    };
+
+    const html = await handler.fetch(new Request("https://example.com/page"), env, context);
+    const rsc = await handler.fetch(
+      new Request("https://example.com/page", { headers: { RSC: "1" } }),
+      env,
+      context,
+    );
+
+    expect(html.status).toBe(203);
+    expect(html.statusText).toBe("Cached");
+    expect(html.headers.get("content-type")).toBe("text/plain");
+    expect(html.headers.get("vary")).toBe(VINEXT_RSC_VARY_HEADER);
+    expect(html.headers.get("x-app-header")).toBe("preserved");
+    expect(await html.text()).toBe("cached body");
+    expect(await rsc.text()).toBe("cached body");
+
+    expect(requests).toHaveLength(2);
+    const [htmlKey, rscKey] = requests as [Request, Request];
+    expect(htmlKey.url).not.toBe(rscKey.url);
+    for (const key of [htmlKey, rscKey]) {
+      expect(new URL(key.url).searchParams.get("__workers_response_store")).toMatch(
+        /^v1\.[0-9a-f]{64}$/,
+      );
+      expect(new URL(key.url).searchParams.has("__vinext_response_store")).toBe(false);
+    }
+    for (const name of VINEXT_RSC_VARY_HEADER.split(",")) {
+      expect(htmlKey.headers.get(name.trim())).toBe("vinext-keyed");
+      expect(rscKey.headers.get(name.trim())).toBe("vinext-keyed");
+    }
+  });
+
+  it("sanitizes response-stage props once on cache hits", async () => {
+    const toJSON = vi.fn(() => ({ kind: "app-page" }));
+    stages.request.mockImplementation((request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, { toJSON }, { cache: "shared" }),
+    );
+    const store = {
+      fetch: vi.fn(
+        async () => new Response("cached", { headers: { "Cache-Control": "public, max-age=60" } }),
+      ),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+
+    const response = await handler.fetch(new Request("https://example.com/hit"), {} as never, {
+      passThroughOnException: vi.fn(),
+      waitUntil: vi.fn(),
+    });
+
+    expect(await response.text()).toBe("cached");
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(stages.response).not.toHaveBeenCalled();
+  });
+
+  it("reuses prepared response-stage props on cache misses", async () => {
+    const toJSON = vi.fn(() => ({ kind: "app-page" }));
+    stages.request.mockImplementation((request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, { toJSON }, { cache: "shared" }),
+    );
+    stages.response.mockResolvedValue(
+      new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const put = vi.fn(
+      async (
+        _request: Request,
+        _response: Response,
+        _options?: { revalidator?: { id: string; args: unknown[] } },
+      ) => mutationResult,
+    );
+    const store = {
+      fetch: vi.fn(
+        async () =>
+          new Response(null, {
+            headers: { "X-Workers-Response-Store": "MISS" },
+            status: 404,
+          }),
+      ),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(async () => mutationResult),
+      put,
+      invalidate: vi.fn(async () => mutationResult),
+      refresh: vi.fn(async () => mutationResult),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+
+    const response = await handler.fetch(new Request("https://example.com/miss"), {} as never, {
+      passThroughOnException: vi.fn(),
+      waitUntil: vi.fn(),
+    });
+
+    expect(await response.text()).toBe("rendered");
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(stages.response).toHaveBeenCalledOnce();
+    const options = put.mock.calls[0]?.[2];
+    expect(options?.revalidator?.args).toHaveLength(1);
+    expect(JSON.parse(String(options?.revalidator?.args[0]))).toEqual({
+      props: { kind: "app-page" },
+      request: {
+        headers: [["host", "example.com"]],
+        method: "GET",
+        url: "https://example.com/miss",
+      },
+    });
+  });
+
+  it.each(["throw", 500, 503, 404] as const)(
+    "renders and repopulates after a failed response lookup (%s)",
+    async (failure) => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      const cancel = vi.fn();
+      const failed = new Response(new ReadableStream({ cancel }), {
+        status: typeof failure === "number" ? failure : 500,
+      });
+      const fetch = vi.fn(async () => {
+        if (failure === "throw") throw new Error("metadata overloaded");
+        return failed;
+      });
+      const store = {
+        fetch,
+        getTagExpiration: vi.fn(),
+        purge: vi.fn(),
+        put: vi.fn(),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      stages.response.mockResolvedValue(
+        new Response("rendered", {
+          headers: { "Cache-Control": "public, max-age=60" },
+        }),
+      );
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/outage"),
+        {} as never,
+        { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("rendered");
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+      expect(store.put).toHaveBeenCalledOnce();
+      expect(errorLog).toHaveBeenCalledOnce();
+      if (failure !== "throw") expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])("handles a fill outage with warmup=%s", async (warmup) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const store = {
+      fetch: vi.fn().mockRejectedValue(new Error("lookup unavailable")),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+      put: vi.fn().mockRejectedValue(new Error("fill unavailable")),
+    };
+    stages.response.mockResolvedValue(
+      new Response("rendered", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      }),
+    );
+    const result = createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/outage", {
+        headers: warmup ? { "User-Agent": "vinext-cloudflare-cdn-warm" } : {},
+      }),
+      {} as never,
+      { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+    );
+    if (warmup) {
+      await expect(result).rejects.toThrow("fill unavailable");
+    } else {
+      const response = await result;
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("rendered");
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    }
+    expect(store.put).toHaveBeenCalledOnce();
+    // No client waits on a warm-up, so it renders the document whole.
+    expect(stages.response.mock.calls[0]?.[5]).toEqual(
+      warmup ? { cache: "shared", renderWholeDocument: true } : { cache: "shared" },
+    );
+  });
+
+  // A page's notFound(), forbidden() and unauthorized() are stored with their
+  // status, as in Next.js.
+  it.each(
+    [401, 403, 404].flatMap((status) =>
+      ["BLOB-FRESH", "BLOB-STALE", "MISS"].map((marker) => ({ marker, status })),
+    ),
+  )("distinguishes a stored $status from a 404 $marker lookup", async ({ marker, status }) => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const store = {
+      fetch: vi.fn(
+        async () =>
+          new Response("stored not found", {
+            status: marker === "MISS" ? 404 : status,
+            headers: {
+              "X-Workers-Response-Store": marker,
+              "Cache-Control": "private, max-age=300",
+            },
+          }),
+      ),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    stages.response.mockResolvedValue(
+      new Response("rendered not found", {
+        status,
+        headers: {
+          "Cache-Control": "private, max-age=300",
+          "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+        },
+      }),
+    );
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/metadata-404"),
+      {} as never,
+      { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+    );
+    const miss = marker === "MISS";
+    expect(response.status).toBe(status);
+    expect(response.headers.get("X-Vinext-Cache")).toBe(miss ? "MISS" : "HIT");
+    expect(response.headers.get("Cache-Control")).toBe("private, max-age=300");
+    expect(await response.text()).toBe(miss ? "rendered not found" : "stored not found");
+    expect(stages.response).toHaveBeenCalledTimes(miss ? 1 : 0);
+    expect(store.put).toHaveBeenCalledTimes(miss ? 1 : 0);
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it.each([301, 302, 307, 308])("preserves a cached %s redirect", async (status) => {
+    const store = {
+      fetch: vi.fn(async () => new Response(null, { status, headers: { Location: "/target" } })),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/redirect"),
+      {} as never,
+      { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+    );
+    expect(response.status).toBe(status);
+    expect(response.headers.get("Location")).toBe("/target");
+    expect(response.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(stages.response).not.toHaveBeenCalled();
+  });
+
+  it.each(["throw", 503] as const)(
+    "re-renders a warmup when its RSC lookup fails (%s)",
+    async (failure) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      stages.request.mockImplementation((request, _env, _context, dispatch) =>
+        dispatch(
+          request,
+          {
+            kind: "app-page",
+            isRscRequest: false,
+            matchKind: "request",
+            interceptionContext: null,
+            interceptionId: null,
+            mountedSlotsHeader: null,
+          },
+          { cache: "shared" },
+        ),
+      );
+      const cancel = vi.fn();
+      const fetch = vi.fn().mockResolvedValueOnce(new Response(new ReadableStream({ cancel })));
+      if (failure === "throw") fetch.mockRejectedValueOnce(new Error("metadata overloaded"));
+      else fetch.mockResolvedValueOnce(new Response("unavailable", { status: failure }));
+      const store = {
+        fetch,
+        getTagExpiration: vi.fn(),
+        purge: vi.fn(),
+        put: vi.fn(async () => ({ backingStoreUpdated: true, edgePurgeAccepted: true })),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      stages.response.mockImplementation(async () => {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("flight").buffer));
+        return new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/warm", {
+          headers: { "User-Agent": "vinext-cloudflare-cdn-warm" },
+        }),
+        {} as never,
+        { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+      );
+      expect(await response.text()).toBe("rendered");
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(store.put).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("serializes response-stage props once on bypasses", async () => {
+    const toJSON = vi.fn(() => ({ kind: "app-page" }));
+    stages.request.mockImplementation((request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, { toJSON }, { cache: "bypass" }),
+    );
+    stages.response.mockResolvedValue(
+      new Response("rendered", { headers: { "Cache-Control": "private, max-age=10" } }),
+    );
+    const store = {
+      fetch: vi.fn(),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+
+    const response = await handler.fetch(new Request("https://example.com/bypass"), {} as never, {
+      passThroughOnException: vi.fn(),
+      waitUntil: vi.fn(),
+    });
+
+    expect(await response.text()).toBe("rendered");
+    expect(response.headers.get("X-Vinext-Cache")).toBe("BYPASS");
+    expect(response.headers.get("Cache-Control")).toBe("private, max-age=10");
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(store.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Cloudflare Response Store Worker query-free cache identity", () => {
+  type PutOptions = { purgeExisting?: boolean; revalidator?: { id: string; args: unknown[] } };
+  type StoredEntry = { body: string; headers: Headers; options?: PutOptions; status: number };
+
+  beforeEach(() => {
+    stages.request.mockReset();
+    stages.response.mockReset();
+  });
+
+  function createMemoryStore() {
+    const entries = new Map<string, StoredEntry>();
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const fetch = vi.fn(async (request: Request) => {
+      const entry = entries.get(request.url);
+      if (!entry) {
+        return new Response(null, { headers: { "X-Workers-Response-Store": "MISS" }, status: 404 });
+      }
+      // The backend marks every stored entry, which tells a stored 404 from
+      // its miss.
+      const headers = new Headers(entry.headers);
+      headers.set("X-Workers-Response-Store", "BLOB-FRESH");
+      return new Response(entry.body, { headers, status: entry.status });
+    });
+    const put = vi.fn(async (request: Request, response: Response, options?: PutOptions) => {
+      entries.set(request.url, {
+        body: await response.text(),
+        headers: new Headers(response.headers),
+        options,
+        status: response.status,
+      });
+      return mutationResult;
+    });
+    return {
+      entries,
+      store: {
+        fetch,
+        getTagExpiration: vi.fn(async () => 0),
+        purge: vi.fn(async () => mutationResult),
+        put,
+        invalidate: vi.fn(async () => mutationResult),
+        refresh: vi.fn(async () => mutationResult),
+      },
+    };
+  }
+
+  function pageProps(resolvedUrl: string) {
+    return {
+      interceptionContext: null,
+      interceptionId: null,
+      isRscRequest: false,
+      kind: "app-page",
+      matchKind: "request",
+      mountedSlotsHeader: null,
+      renderMode: "navigation",
+      resolvedUrl,
+    };
+  }
+
+  function dispatchWithIdentity(withIdentity = true, overrides: Record<string, unknown> = {}) {
+    stages.request.mockImplementation((request: Request, _env, _context, dispatchResponseStage) => {
+      const url = new URL(request.url);
+      const identityUrl = new URL(url);
+      identityUrl.search = "";
+      const props = { ...pageProps(`${url.pathname}${url.search}`), ...overrides };
+      return dispatchResponseStage(
+        request,
+        props,
+        withIdentity
+          ? {
+              cache: "shared",
+              cacheIdentity: {
+                props: { ...props, resolvedUrl: url.pathname },
+                queryFree: true,
+                request: new Request(identityUrl, { headers: request.headers }),
+              },
+            }
+          : { cache: "shared" },
+      );
+    });
+  }
+
+  function context() {
+    return { passThroughOnException: vi.fn(), waitUntil: vi.fn() };
+  }
+
+  function revalidatorInvocation(entry: StoredEntry | undefined) {
+    return JSON.parse(String(entry?.options?.revalidator?.args.at(-1))) as {
+      props: { resolvedUrl: string; isRscRequest: boolean };
+      request: { url: string };
+    };
+  }
+
+  it("serves two queries from one entry keyed and replayed by the identity", async () => {
+    dispatchWithIdentity();
+    const renderedUrls: string[] = [];
+    stages.response.mockImplementation(async (request: Request, _env, _context, props) => {
+      renderedUrls.push(`${request.url} ${(props as { resolvedUrl: string }).resolvedUrl}`);
+      // Data-cache writes replay the render that produced them.
+      await createResponseStoreDataCacheAdapter().set("data-key", null, { revalidate: 60 });
+      return new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } });
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const first = await handler.fetch(
+      new Request("https://example.com/page?q=a"),
+      {} as never,
+      context(),
+    );
+    const second = await handler.fetch(
+      new Request("https://example.com/page?q=b"),
+      {} as never,
+      context(),
+    );
+
+    expect(first.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(await first.text()).toBe("rendered");
+    expect(second.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(await second.text()).toBe("rendered");
+    expect(renderedUrls).toEqual(["https://example.com/page?q=a /page?q=a"]);
+    const [firstKey, secondKey] = store.fetch.mock.calls.map(([request]) => request.url);
+    expect(secondKey).toBe(firstKey);
+    expect(new URL(firstKey!).pathname).toBe("/page");
+    expect(new URL(firstKey!).searchParams.has("q")).toBe(false);
+
+    const routeEntry = entries.get(firstKey!);
+    expect(routeEntry?.options?.revalidator?.id).toBe("vinext:response");
+    expect(revalidatorInvocation(routeEntry)).toMatchObject({
+      props: { resolvedUrl: "/page" },
+      request: { url: "https://example.com/page" },
+    });
+    const dataEntry = [...entries.values()].find(
+      (entry) => entry.options?.revalidator?.id === "vinext:data",
+    );
+    expect(JSON.parse(String(dataEntry?.options?.revalidator?.args[1]))).toMatchObject({
+      props: { resolvedUrl: "/page?q=a" },
+      request: { url: "https://example.com/page?q=a" },
+    });
+  });
+
+  // A Pages page's custom _app can read the request host, so it regenerates
+  // from the request that filled it, while the key names the identity.
+  it("regenerates from the dispatch when the identity asks to", async () => {
+    stages.request.mockImplementation((request: Request, _env, _context, dispatchResponseStage) => {
+      const props = pageProps("/page");
+      return dispatchResponseStage(request, props, {
+        cache: "shared",
+        cacheIdentity: {
+          props: { ...props, requestOrigin: "https://cache-identity.vinext.invalid" },
+          regenerateFromDispatch: true,
+          request: new Request("https://cache-identity.vinext.invalid/page"),
+        },
+      });
+    });
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const first = await handler.fetch(
+      new Request("https://tenant-a.example/page"),
+      {} as never,
+      context(),
+    );
+    await first.text();
+    const second = await handler.fetch(
+      new Request("https://tenant-b.example/page"),
+      {} as never,
+      context(),
+    );
+
+    expect(second.headers.get("X-Vinext-Cache")).toBe("HIT");
+    const [key] = store.fetch.mock.calls.map(([request]) => request.url);
+    expect(new URL(key!).origin).toBe("https://cache-identity.vinext.invalid");
+    expect(revalidatorInvocation(entries.get(key!))).toMatchObject({
+      request: { url: "https://tenant-a.example/page" },
+    });
+
+    // A custom _app reads req.headers.host, which a regeneration keeps.
+    stages.response.mockClear();
+    await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entries.get(key!)!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request(key!),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    const [replayedRequest] = stages.response.mock.calls[0]!;
+    expect((replayedRequest as Request).url).toBe("https://tenant-a.example/page");
+    expect((replayedRequest as Request).headers.get("host")).toBe("tenant-a.example");
+  });
+
+  // A Pages page rendered per request, such as one whose getInitialProps
+  // runs, is keyed by its own host, and its regeneration reads the same host.
+  it("regenerates an entry keyed by its host with that host", async () => {
+    stages.request.mockImplementation((request: Request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, pageProps("/page"), { cache: "shared" }),
+    );
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const response = await handler.fetch(
+      new Request("https://tenant-a.example/page"),
+      {} as never,
+      context(),
+    );
+    await response.text();
+
+    const [key] = store.fetch.mock.calls.map(([request]) => request.url);
+    stages.response.mockClear();
+    await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entries.get(key!)!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request(key!),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    const [replayedRequest] = stages.response.mock.calls[0]!;
+    expect((replayedRequest as Request).url).toBe("https://tenant-a.example/page");
+    expect((replayedRequest as Request).headers.get("host")).toBe("tenant-a.example");
+  });
+
+  it("keys the full request when no identity is given", async () => {
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    for (const query of ["a", "b"]) {
+      const response = await handler.fetch(
+        new Request(`https://example.com/page?q=${query}`),
+        {} as never,
+        context(),
+      );
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+      await response.text();
+    }
+
+    expect(stages.response).toHaveBeenCalledTimes(2);
+    expect(entries.size).toBe(2);
+    expect([...entries.values()].map((entry) => revalidatorInvocation(entry).request.url)).toEqual([
+      "https://example.com/page?q=a",
+      "https://example.com/page?q=b",
+    ]);
+  });
+
+  it("serves clients holding different layouts from one entry", async () => {
+    // Only a render that's never stored reads a navigation's mounted layouts,
+    // so they select no entry.
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const cacheStates: Array<string | null> = [];
+    for (const mountedLayouts of ["0123456789abcdef", "fedcba9876543210"]) {
+      const ctx = context();
+      const response = await handler.fetch(
+        new Request("https://example.com/page", {
+          headers: { RSC: "1", "X-Vinext-Mounted-Layouts": mountedLayouts },
+        }),
+        {} as never,
+        ctx,
+      );
+      cacheStates.push(response.headers.get("X-Vinext-Cache"));
+      await response.text();
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    }
+
+    expect(cacheStates).toEqual(["MISS", "HIT"]);
+    expect(stages.response).toHaveBeenCalledOnce();
+    expect(
+      (stages.response.mock.calls[0]![0] as Request).headers.get("x-vinext-mounted-layouts"),
+    ).toBe("0123456789abcdef");
+    expect(entries.size).toBe(1);
+  });
+
+  it("stores both parts of a page only under a query-free identity", async () => {
+    stages.response.mockImplementation(async () => {
+      captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+      return new Response("html", { headers: { "Cache-Control": "public, max-age=60" } });
+    });
+    const storedUrls = async () => {
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const ctx = context();
+      const response = await handler.fetch(
+        new Request("https://example.com/page?q=a"),
+        {} as never,
+        ctx,
+      );
+      await response.text();
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+      return [...entries.values()].map((entry) => revalidatorInvocation(entry).request.url);
+    };
+
+    dispatchWithIdentity();
+    expect((await storedUrls()).sort()).toEqual([
+      "https://example.com/page",
+      "https://example.com/page?_rsc",
+    ]);
+
+    // An identity that keeps the query, as a public cache policy's does, is
+    // cached per full URL, so it stores its own part.
+    stages.request.mockImplementation((request: Request, _env, _context, dispatchResponseStage) => {
+      const props = pageProps("/page?q=a");
+      return dispatchResponseStage(request, props, {
+        cache: "shared",
+        cacheIdentity: { props, request: new Request(request.url) },
+      });
+    });
+    expect(await storedUrls()).toEqual(["https://example.com/page?q=a"]);
+  });
+
+  it("stores and regenerates App page RSC without the request's params and path headers", async () => {
+    dispatchWithIdentity(true, { isRscRequest: true });
+    const rscHeaders = {
+      "Cache-Control": "public, max-age=60",
+      "X-Vinext-Params": encodeURIComponent(JSON.stringify({ slug: "page" })),
+      "X-Vinext-Rendered-Path-And-Search": encodeURIComponent("/page?q=a"),
+    };
+    stages.response.mockImplementation(async () => new Response("rsc", { headers: rscHeaders }));
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const miss = await handler.fetch(
+      new Request("https://example.com/page?q=a"),
+      {} as never,
+      context(),
+    );
+    // The request stage recomposes both headers for every App page RSC
+    // response, HITs included.
+    expect(miss.headers.get("X-Vinext-Rendered-Path-And-Search")).toBe(
+      encodeURIComponent("/page?q=a"),
+    );
+    await miss.text();
+    const [entry] = [...entries.values()];
+    expect(entry?.headers.get("Cache-Control")).toBe("public, max-age=60");
+    expect(entry?.headers.has("x-vinext-cloudflare-shared-response-stage")).toBe(false);
+    expect(entry?.headers.has("X-Vinext-Params")).toBe(false);
+    expect(entry?.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+
+    stages.response.mockClear();
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entry!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/page"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    const [replayedRequest, , , replayedProps, , replayedOptions] = stages.response.mock.calls[0]!;
+    expect((replayedRequest as Request).url).toBe("https://example.com/page");
+    expect(replayedProps).toMatchObject({ resolvedUrl: "/page" });
+    // No client waits on a regeneration, so it renders the document whole.
+    // Only the store invokes it, for an entry it holds, so admission is known.
+    expect(replayedOptions).toEqual({
+      cache: "shared",
+      regeneratesStoredEntry: true,
+      renderWholeDocument: true,
+    });
+    expect(regenerated.headers.has("X-Vinext-Params")).toBe(false);
+    expect(regenerated.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+  });
+
+  it("stores and regenerates an intercepted App page RSC with its params", async () => {
+    // An intercepted response's params include its target's, which the
+    // request stage doesn't match, so they can't be recomposed.
+    dispatchWithIdentity(true, {
+      interceptionContext: "/feed",
+      isRscRequest: true,
+      matchKind: "interception",
+    });
+    const params = encodeURIComponent(JSON.stringify({ id: "1" }));
+    stages.response.mockImplementation(
+      async () =>
+        new Response("rsc", {
+          headers: {
+            "Cache-Control": "public, max-age=60",
+            "X-Vinext-Params": params,
+            "X-Vinext-Rendered-Path-And-Search": encodeURIComponent("/photos/1?q=a"),
+          },
+        }),
+    );
+    const { entries, store } = createMemoryStore();
+    await (
+      await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/photos/1?q=a"),
+        {} as never,
+        context(),
+      )
+    ).text();
+    const [entry] = [...entries.values()];
+    expect(entry?.headers.get("X-Vinext-Params")).toBe(params);
+    expect(entry?.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entry!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/photos/1"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    expect(regenerated.headers.get("X-Vinext-Params")).toBe(params);
+    expect(regenerated.headers.has("X-Vinext-Rendered-Path-And-Search")).toBe(false);
+  });
+
+  it.each(["private, max-age=10", "no-store", "no-cache"])(
+    "guards provisional browser policy before deferred admission: %s",
+    async (cacheControl) => {
+      dispatchWithIdentity(true, { kind: "app-page", isRscRequest: false });
+      stages.response.mockImplementation(async () => {
+        const response = new Response("provisional", {
+          headers: { "Cache-Control": cacheControl, "Cloudflare-CDN-Cache-Control": "max-age=60" },
+        });
+        return (
+          deferResponseStoreAdmission(response, async (admitted) => {
+            // Completion can discover a late dynamic API and reject admission.
+            await admitted.arrayBuffer();
+            return new Response(null, { headers: { "Cache-Control": "no-store" } });
+          }) ?? response
+        );
+      });
+      const { store } = createMemoryStore();
+      const ctx = context();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/provisional"),
+        {} as never,
+        ctx,
+      );
+      expect(response.headers.get("Cache-Control")).toBe(
+        cacheControl.startsWith("private")
+          ? "no-store, must-revalidate"
+          : cacheControl === "no-cache"
+            ? "no-cache"
+            : cacheControl,
+      );
+      await response.text();
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+      expect(store.put).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["an App route handler", "stored", { isRscRequest: false, kind: "app-route-handler" }],
+    ["an App route handler", "admitted", { isRscRequest: false, kind: "app-route-handler" }],
+    ["an App page HTML response", "stored", { isRscRequest: false, kind: "app-page" }],
+  ])("keeps params and path headers that %s returns when %s", async (_name, path, overrides) => {
+    // The request stage recomposes these headers only for App page RSC
+    // responses, so every other entry must replay them as rendered.
+    dispatchWithIdentity(overrides.kind === "app-page", overrides);
+    const routeHeaders = {
+      "Cache-Control": "public, max-age=60",
+      "X-Vinext-Params": encodeURIComponent(JSON.stringify({ slug: "route" })),
+      "X-Vinext-Rendered-Path-And-Search": encodeURIComponent("/route"),
+    };
+    stages.response.mockImplementation(async () => {
+      const response = new Response("route", { headers: routeHeaders });
+      return path === "admitted"
+        ? (deferResponseStoreAdmission(response, async (admitted) => admitted) ?? response)
+        : response;
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    for (const expectedStatus of ["MISS", "HIT"]) {
+      const ctx = context();
+      const response = await handler.fetch(
+        new Request("https://example.com/route"),
+        {} as never,
+        ctx,
+      );
+      expect(response.headers.get("X-Vinext-Cache")).toBe(expectedStatus);
+      if (path === "admitted" && expectedStatus === "MISS") {
+        expect(response.headers.get("Cache-Control")).toBe("no-store, must-revalidate");
+      }
+      expect(response.headers.get("X-Vinext-Params")).toBe(routeHeaders["X-Vinext-Params"]);
+      expect(response.headers.get("X-Vinext-Rendered-Path-And-Search")).toBe(
+        routeHeaders["X-Vinext-Rendered-Path-And-Search"],
+      );
+      await response.text();
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    }
+    expect(stages.response).toHaveBeenCalledTimes(1);
+
+    const [entry] = [...entries.values()];
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entry!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/route"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    expect(regenerated.headers.get("X-Vinext-Params")).toBe(routeHeaders["X-Vinext-Params"]);
+    expect(regenerated.headers.get("X-Vinext-Rendered-Path-And-Search")).toBe(
+      routeHeaders["X-Vinext-Rendered-Path-And-Search"],
+    );
+  });
+
+  it("seeds the canonical RSC entry under the identity during warmup", async () => {
+    dispatchWithIdentity();
+    stages.response.mockImplementation(async () => {
+      captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+      return new Response("html", { headers: { "Cache-Control": "public, max-age=60" } });
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const warmup = await handler.fetch(
+      new Request("https://example.com/page?q=a", {
+        headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+      }),
+      {} as never,
+      context(),
+    );
+    await warmup.text();
+
+    // The seed is stored first, so a failed write leaves the document missing too.
+    const invocations = [...entries.values()].map(revalidatorInvocation);
+    expect(invocations).toEqual([
+      expect.objectContaining({
+        props: expect.objectContaining({ isRscRequest: true, resolvedUrl: "/page" }),
+        request: expect.objectContaining({ url: "https://example.com/page?_rsc" }),
+      }),
+      expect.objectContaining({
+        props: expect.objectContaining({ isRscRequest: false, resolvedUrl: "/page" }),
+        request: expect.objectContaining({ url: "https://example.com/page" }),
+      }),
+    ]);
+    // Both parts regenerate together.
+    expect([...entries.values()].map((entry) => entry.options?.revalidator?.args[0])).toEqual([
+      "vinext:page-parts",
+      "vinext:page-parts",
+    ]);
+    // Neither write purges an edge copy. Regenerations write the other part
+    // the same way.
+    expect([...entries.values()].map((entry) => entry.options?.purgeExisting)).toEqual([
+      undefined,
+      undefined,
+    ]);
+
+    // A later canonical RSC navigation with any query reaches the seeded entry.
+    stages.response.mockClear();
+    stages.request.mockImplementation((_request, _env, _context, dispatchResponseStage) => {
+      const props = { ...pageProps("/page"), isRscRequest: true };
+      return dispatchResponseStage(
+        new Request("https://example.com/page?q=b&_rsc", {
+          headers: createCanonicalRscRequestHeaders(),
+        }),
+        { ...props, resolvedUrl: "/page?q=b" },
+        {
+          cache: "shared",
+          cacheIdentity: {
+            props,
+            queryFree: true,
+            request: new Request("https://example.com/page?_rsc", {
+              headers: createCanonicalRscRequestHeaders(),
+            }),
+          },
+        },
+      );
+    });
+    const rsc = await handler.fetch(
+      new Request("https://example.com/page?q=b&_rsc"),
+      {} as never,
+      context(),
+    );
+    expect(rsc.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(await rsc.text()).toBe("rsc");
+    expect(stages.response).not.toHaveBeenCalled();
+  });
+
+  // As in Next.js, the page's RSC entry takes its document's status, and a
+  // redirect is a 200 that carries its location. The request stage sends a
+  // marked 403 or 404 to a Link's segment prefetch as a 200.
+  it.each([
+    { documentStatus: 404, location: null, marker: "404", rscStatus: 404 },
+    { documentStatus: 403, location: null, marker: "403", rscStatus: 403 },
+    { documentStatus: 307, location: "/target", marker: null, rscStatus: 200 },
+  ])(
+    "seeds the RSC entry of a $documentStatus document with status $rscStatus",
+    async ({ documentStatus, location, marker, rscStatus }) => {
+      dispatchWithIdentity();
+      stages.response.mockImplementation(async () => {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        return new Response("html", {
+          headers: {
+            "Cache-Control": "public, max-age=60",
+            ...(location ? { Location: location } : {}),
+          },
+          status: documentStatus,
+        });
+      });
+      const { entries, store } = createMemoryStore();
+
+      const warmup = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/page", {
+          headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+        }),
+        {} as never,
+        context(),
+      );
+      await warmup.text();
+
+      const stored = [...entries.values()].map((entry) => ({
+        body: entry.body,
+        location: entry.headers.get("Location"),
+        marker: entry.headers.get(VINEXT_SPECIAL_ERROR_STATUS_HEADER),
+        status: entry.status,
+      }));
+      expect(stored).toEqual([
+        { body: "rsc", location, marker, status: rscStatus },
+        { body: "html", location, marker: null, status: documentStatus },
+      ]);
+    },
+  );
+
+  it("stores, serves and regenerates an admitted RSC response with its completed status", async () => {
+    dispatchWithIdentity(true, { isRscRequest: true });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("rsc", {
+        headers: { "Cache-Control": "no-store, must-revalidate" },
+      });
+      return (
+        deferResponseStoreAdmission(
+          response,
+          async (admitted) =>
+            new Response(await admitted.arrayBuffer(), {
+              headers: { "Cache-Control": "public, max-age=60" },
+              status: 403,
+            }),
+        ) ?? response
+      );
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const missContext = context();
+    const miss = await handler.fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      missContext,
+    );
+    expect(miss.status).toBe(200);
+    expect(await miss.text()).toBe("rsc");
+    await Promise.all(missContext.waitUntil.mock.calls.map(([promise]) => promise));
+    const [entry] = [...entries.values()];
+    expect(entry?.status).toBe(403);
+
+    const hit = await handler.fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      context(),
+    );
+    expect(hit.status).toBe(403);
+    expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(await hit.text()).toBe("rsc");
+
+    stages.response.mockImplementation(
+      async () =>
+        new Response("regenerated", {
+          headers: { "Cache-Control": "public, max-age=60" },
+          status: 403,
+        }),
+    );
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: entry!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/page"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    expect(regenerated.status).toBe(403);
+    expect(await regenerated.text()).toBe("regenerated");
+  });
+});

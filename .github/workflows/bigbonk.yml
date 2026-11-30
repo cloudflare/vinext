@@ -12,16 +12,26 @@ concurrency:
 
 jobs:
   bonk:
+    # The alcora-dev GitHub App is allowed by exact login: it is a Bot with no
+    # author association, so it would fail the human checks below. Its comments
+    # must start with /bigbonk so a triage reply that echoes reporter text can't
+    # trigger a run.
     if: >-
-      github.event.sender.type != 'Bot' &&
-      contains(github.event.comment.body, '/bigbonk') &&
       (
-        github.event.comment.author_association == 'MEMBER' ||
-        github.event.comment.author_association == 'COLLABORATOR' ||
-        github.event.comment.author_association == 'OWNER'
+        github.event.comment.user.login == 'alcora-dev[bot]' &&
+        startsWith(github.event.comment.body, '/bigbonk')
+      ) ||
+      (
+        github.event.sender.type != 'Bot' &&
+        contains(github.event.comment.body, '/bigbonk') &&
+        (
+          github.event.comment.author_association == 'MEMBER' ||
+          github.event.comment.author_association == 'COLLABORATOR' ||
+          github.event.comment.author_association == 'OWNER'
+        )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     permissions:
       id-token: write
       contents: write
@@ -37,17 +47,24 @@ jobs:
       - uses: ./.github/actions/setup
 
       - name: Run Bonk
-        uses: ask-bonk/ask-bonk/github@8c7a8314f4f4865e2e41e5718dfabc4ab7a2274b # main
+        # Fork of Cloudflare-Studio/ask-bonk@2c20fe3 whose turn runner skips
+        # `opencode github run`'s collaborator check, which refuses every GitHub App.
+        uses: james-elicx/ask-bonk/github@8b31f5a4d57319184bac710b65c6d1128d763ec3 # app-actors
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_AI_GATEWAY_ACCOUNT_ID }}
           CLOUDFLARE_GATEWAY_ID: ${{ secrets.CF_AI_GATEWAY_NAME }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_AI_GATEWAY_TOKEN }}
+          OPENCODE_CONFIG_CONTENT: '{"permission":{"external_directory":{"/home/runner/work/**":"allow"},"question":"deny","doom_loop":"deny"}}'
         with:
+          # Stop Bonk before the job's timeout-minutes so it can report the outcome itself.
+          timeout: "10m"
           oidc_base_url: https://ask-bonk.cloudflare-exponent.workers.dev/auth
-          model: "cloudflare-ai-gateway/anthropic/claude-opus-4-8"
+          model: "cloudflare-ai-gateway/openai/gpt-5.6-sol"
           mentions: "/bigbonk"
           variant: "high"
-          permissions: write
-          opencode_dev: false
-          opencode_version: 1.15.13
+          # ask-bonk checks the commenter's repo collaborator permission, which is
+          # "none" for GitHub Apps; alcora-dev[bot] is already gated by login above.
+          permissions: ${{ github.event.comment.user.login == 'alcora-dev[bot]' && 'any' || 'write' }}
+          opencode_dev: true
+          opencode_version: latest
           agent: viguy

@@ -11,47 +11,101 @@
  *   traffic and revalidates in the background (the `UPDATING` cache status).
  * - `set` is a no-op: the platform caches the *response* based on its
  *   cache headers, so there is nothing to persist at the origin.
- * - `buildResponseHeaders` emits the SWR policy as `CDN-Cache-Control`
+ * - `buildResponseHeaders` emits the SWR policy as `Cloudflare-CDN-Cache-Control`
  *   (`public, max-age=…, stale-while-revalidate=…`) so the edge caches and
- *   revalidates, while the browser-facing `Cache-Control` is
- *   `public, max-age=0, must-revalidate` so a browser never serves a stored copy
- *   without revalidating against the edge. A `Cache-Tag` header lets entries be
- *   purged by tag. Note the edge directive uses `max-age` (not `s-maxage`):
+ *   revalidates. Explicit endpoint Cache-Control is preserved for clients,
+ *   independently of shared admission. Framework-managed responses default to
+ *   `private, max-age=0, must-revalidate`. A `Cache-Tag`
+ *   header lets entries be purged by tag. Note the edge directive uses `max-age`
+ *   (not `s-maxage`):
  *   the framework computes the policy with `s-maxage` for shared caches, but
- *   `CDN-Cache-Control` is already CDN-scoped so `max-age` is the correct knob
+ *   `Cloudflare-CDN-Cache-Control` is already CDN-scoped so `max-age` is the correct knob
  *   for the edge to honor max-age + stale-while-revalidate.
  * - `revalidateTag` purges the edge via the request context's `cache.purge({ tags })`.
+ *   A stale-while-revalidate invalidation (`revalidateTag` with durations
+ *   other than `expire: 0`) uses `cache.invalidate({ tags })` instead, so the
+ *   edge keeps serving the stale response while it refetches in the background.
  *
- * Tag alignment: the tags emitted in `Cache-Tag` come from the page's render
- * tags (already canonicalised via `encodeCacheTag`), and the framework's
- * `revalidateTag` / `revalidatePath` pass the same canonical form to this
- * adapter's `revalidateTag`, so a purge targets exactly the responses that
- * carried the tag.
+ * Tags use fixed-size lowercase digests before emission and purge because
+ * Workers Cache tags are case-insensitive printable ASCII, while Next.js tags
+ * are case-sensitive arbitrary strings.
  *
  * The default export is the adapter factory the generated
  * `virtual:vinext-cache-adapters` registration imports; configure it from
- * vite.config via the {@link cdnAdapter} builder in `./cdn-adapter.ts` (which
+ * vite.config via the {@link workersCacheCdnAdapter} builder in `./workers-cache-cdn-adapter.ts` (which
  * `require.resolve`s this file).
  */
 
-import type {
-  CdnCacheAdapter,
-  CdnCacheableHeaderInput,
-  CdnResponseHeaders,
+import {
+  isNonCacheableCacheControl,
+  splitCacheControlDirectives,
+  type CdnCacheAdapter,
+  type CdnCacheableHeaderInput,
+  type CdnResponseHeaders,
 } from "vinext/shims/cdn-cache";
 import type { CacheHandlerValue, IncrementalCacheValue } from "vinext/shims/cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { fnv1a64 } from "vinext/internal/utils/hash";
+import { getVinextCdnBuildIdentity, VINEXT_CDN_BUILD_ID_HEADER } from "./cdn-build-id.js";
+import { VINEXT_EXPECTED_WORKER_VERSION_HEADER } from "../version-headers.js";
+import { invalidateOrPurge, isStaleTagInvalidation } from "./workers-cache-invalidation.js";
 
-const NON_CACHEABLE_DIRECTIVE_RE = /\b(?:private|no-store|no-cache)\b/i;
+type WorkersCachePurgeError = {
+  code: number;
+  message: string;
+};
+
+type WorkersCachePurgeResult = {
+  errors: WorkersCachePurgeError[];
+  success: boolean;
+};
+
+const DEFAULT_VERSION_METADATA_BINDING = "CF_VERSION_METADATA";
+const WORKER_VERSION_OVERRIDE_HEADER = "Cloudflare-Workers-Version-Overrides";
+
+type WorkerVersionMetadata = {
+  id: string;
+};
+
+type CdnAdapterOptions = {
+  versionMetadataBinding?: string;
+};
+
+function versionValidationFailure(message: string, status = 500): Response {
+  return Response.json(
+    { error: message },
+    {
+      status,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    },
+  );
+}
+
 const CACHEABLE_EDGE_DIRECTIVE_RE = /(?:^|,)\s*(?:s-maxage|max-age)\s*=/i;
 const EDGE_POLICY_HEADERS = ["CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"] as const;
 
-/** Remove every response header whose cache semantics are owned by Cloudflare. */
-function clearCloudflareCdnResponseHeaders(cacheControl: string): CdnResponseHeaders {
+function getBuildIdentityResponseHeader(): CdnResponseHeaders {
+  const buildId = getVinextCdnBuildIdentity();
+  return buildId ? { [VINEXT_CDN_BUILD_ID_HEADER]: buildId } : {};
+}
+
+/** Disable shared caching while preserving an explicit client policy. */
+function clearCloudflareCdnResponseHeaders(
+  cacheControl: string,
+  browserCacheControl?: string,
+): CdnResponseHeaders {
   return {
-    "Cache-Control": cacheControl,
+    ...getBuildIdentityResponseHeader(),
+    "Cache-Control": browserCacheControl ?? cacheControl,
     "CDN-Cache-Control": null,
-    "Cloudflare-CDN-Cache-Control": null,
+    // An explicit browser policy must never admit a rejected response through
+    // the cache's Cache-Control fallback.
+    "Cloudflare-CDN-Cache-Control":
+      browserCacheControl !== undefined && !isNonCacheableCacheControl(browserCacheControl)
+        ? "no-store"
+        : null,
     "Cache-Tag": null,
   };
 }
@@ -59,7 +113,7 @@ function clearCloudflareCdnResponseHeaders(cacheControl: string): CdnResponseHea
 /** Interpret Cloudflare's edge policy before core applies a replacement policy. */
 function hasExplicitCloudflareNonCacheableResponsePolicy(headers: Headers): boolean {
   const edgePolicies = EDGE_POLICY_HEADERS.map((name) => headers.get(name));
-  if (edgePolicies.some((value) => value && NON_CACHEABLE_DIRECTIVE_RE.test(value))) {
+  if (edgePolicies.some((value) => value && isNonCacheableCacheControl(value))) {
     return true;
   }
 
@@ -68,13 +122,32 @@ function hasExplicitCloudflareNonCacheableResponsePolicy(headers: Headers): bool
   );
   const browserPolicy = headers.get("Cache-Control");
   return Boolean(
-    !hasCacheableEdgePolicy && browserPolicy && NON_CACHEABLE_DIRECTIVE_RE.test(browserPolicy),
+    !hasCacheableEdgePolicy && browserPolicy && isNonCacheableCacheControl(browserPolicy),
   );
+}
+
+/** Shared-cache policy headers in the order Cloudflare honors them. */
+const RESPONSE_POLICY_PRECEDENCE = [
+  "Cloudflare-CDN-Cache-Control",
+  "CDN-Cache-Control",
+  "Cache-Control",
+] as const;
+
+/** Name the highest-precedence policy header Cloudflare honors on a response. */
+function readCloudflareResponsePolicyHeaderName(headers: Headers): string | null {
+  return RESPONSE_POLICY_PRECEDENCE.find((name) => headers.has(name)) ?? null;
+}
+
+function readCloudflareResponseCacheControl(headers: Headers): string | null {
+  const name = readCloudflareResponsePolicyHeaderName(headers);
+  return name ? headers.get(name) : null;
 }
 
 /** The request-context cache surface this adapter relies on (narrowed from `unknown`). */
 type WorkersCacheLike = {
-  purge(options: { tags: string[] }): Promise<unknown>;
+  // Miniflare currently resolves undefined; production Workers returns the
+  // documented result object.
+  purge(options: { tags: string[] }): Promise<WorkersCachePurgeResult | undefined>;
 };
 
 function getWorkersCache(): WorkersCacheLike | null {
@@ -94,7 +167,7 @@ const NO_STORE = "no-store";
  * revalidate (against the edge) rather than serving a stored copy — so the user
  * always sees edge-fresh content while still permitting conditional 304s.
  */
-const BROWSER_REVALIDATE = "public, max-age=0, must-revalidate";
+const BROWSER_REVALIDATE = "private, max-age=0, must-revalidate";
 
 /**
  * A concrete stale window (1 year) substituted for a value-less
@@ -111,46 +184,124 @@ const UNBOUNDED_SWR_SECONDS = 31_536_000; // 1 year
 /**
  * Convert the framework's shared-cache policy into a CDN-scoped one:
  * `s-maxage=…` → `max-age=…` (the edge honors `max-age` inside
- * `CDN-Cache-Control`), give a value-less `stale-while-revalidate` an explicit
+ * `Cloudflare-CDN-Cache-Control`), give a value-less `stale-while-revalidate` an explicit
  * seconds value (Cloudflare ignores the bare directive), and ensure a leading
  * `public`.
  */
 function toEdgeCacheControl(cacheControl: string): string {
-  const withMaxAge = cacheControl
-    .replace(/\bs-maxage=/g, "max-age=")
-    // Bare `stale-while-revalidate` (not followed by `=`) → explicit window.
-    .replace(/\bstale-while-revalidate\b(?!=)/g, `stale-while-revalidate=${UNBOUNDED_SWR_SECONDS}`);
-  return /\bpublic\b/.test(withMaxAge) ? withMaxAge : `public, ${withMaxAge}`;
+  const directives = splitCacheControlDirectives(cacheControl);
+  const hasSharedMaxAge = directives.some((directive) => /^s-maxage\s*=/i.test(directive));
+  const withMaxAge = directives
+    .filter((directive) => !hasSharedMaxAge || !/^max-age\s*=/i.test(directive))
+    .map((directive) =>
+      directive
+        .replace(/^s-maxage\s*=/i, "max-age=")
+        // Bare `stale-while-revalidate` (not followed by `=`) → explicit window.
+        .replace(/^stale-while-revalidate$/i, `stale-while-revalidate=${UNBOUNDED_SWR_SECONDS}`),
+    )
+    .join(", ");
+  return directives.some((directive) => /^public$/i.test(directive))
+    ? withMaxAge
+    : `public, ${withMaxAge}`;
 }
 
 /**
- * Cloudflare's `Cache-Tag` header budget is 16 KB total with each tag capped at
- * 1024 bytes. Keep a conservative ceiling so a page with a large tag set never
- * produces an oversized (silently-dropped) header.
+ * Cloudflare's `Cache-Tag` header budget is 16 KB total. Fixed-size digests let
+ * the full Next.js tag set fit without dropping valid long or Unicode tags.
  */
-const MAX_CACHE_TAG_BYTES = 8 * 1024;
-const MAX_SINGLE_TAG_BYTES = 1024;
+const MAX_CACHE_TAG_BYTES = 16 * 1024;
+const CACHE_TAG_PREFIX = "vinext-";
+
+// Cloudflare caps a tag purge or invalidation request at 100 tags.
+// https://developers.cloudflare.com/cache/how-to/purge-cache/#availability-and-limits
+const MAX_TAGS_PER_PURGE = 100;
+
+/** Encode a case-sensitive Next.js tag into a fixed Workers Cache tag. */
+export function encodeCloudflareCacheTag(tag: string): string {
+  // Two domain-separated 64-bit rounds keep accidental collisions negligible
+  // while staying synchronous for the response-header interface.
+  return `${CACHE_TAG_PREFIX}${fnv1a64(`0:${tag}`)}${fnv1a64(`1:${tag}`)}`;
+}
 
 /**
- * Build a `Cache-Tag` header value from canonicalised tags. Tags containing a
- * comma (the header separator) or exceeding the per-tag size are skipped, and
- * the whole value is bounded to stay within Cloudflare's limit.
+ * Build a complete `Cache-Tag` header value from canonicalised tags. Returning
+ * null makes the response uncacheable rather than caching with incomplete
+ * invalidation metadata.
  */
 function formatCacheTag(tags: readonly string[]): string | null {
-  const parts: string[] = [];
-  let total = 0;
-  for (const tag of tags) {
-    if (!tag || tag.includes(",") || tag.length > MAX_SINGLE_TAG_BYTES) continue;
-    // +1 accounts for the joining comma.
-    const next = total + tag.length + (parts.length > 0 ? 1 : 0);
-    if (next > MAX_CACHE_TAG_BYTES) break;
-    parts.push(tag);
-    total = next;
-  }
-  return parts.length > 0 ? parts.join(",") : null;
+  const value = tags.map(encodeCloudflareCacheTag).join(",");
+  return value && value.length <= MAX_CACHE_TAG_BYTES ? value : null;
 }
 
 export class CloudflareCdnCacheAdapter implements CdnCacheAdapter {
+  readonly requiresCompletedResponseAdmission = true;
+  // Workers Cache keys the dispatched path and query, not the host, so the
+  // response stage keys a shared dispatch by core's host-free identity.
+  // https://developers.cloudflare.com/workers/cache/cache-keys/
+  readonly responseStageCacheIdentity = "host-free" as const;
+  readonly responseVary = "verbatim" as const;
+  readonly responsePolicy = {
+    isHeader(name: string): boolean {
+      const normalized = name.toLowerCase();
+      return EDGE_POLICY_HEADERS.some((header) => header.toLowerCase() === normalized);
+    },
+    readCacheControl(headers: Headers): string | null {
+      return readCloudflareResponseCacheControl(headers);
+    },
+    readCacheControlHeaderName(headers: Headers): string | null {
+      return readCloudflareResponsePolicyHeaderName(headers);
+    },
+    hasExplicitNonCacheablePolicy(headers: Headers, baseline?: Headers): boolean {
+      if (baseline) {
+        for (const name of EDGE_POLICY_HEADERS) {
+          const value = headers.get(name);
+          if (value !== baseline.get(name) && value !== null && isNonCacheableCacheControl(value)) {
+            return true;
+          }
+        }
+        const browserPolicy = headers.get("Cache-Control");
+        return Boolean(
+          browserPolicy !== baseline.get("Cache-Control") &&
+          browserPolicy &&
+          isNonCacheableCacheControl(browserPolicy),
+        );
+      }
+      return hasExplicitCloudflareNonCacheableResponsePolicy(headers);
+    },
+  };
+
+  constructor(
+    private readonly versionMetadata?: WorkerVersionMetadata,
+    private readonly versionMetadataBinding = DEFAULT_VERSION_METADATA_BINDING,
+  ) {}
+
+  validateRequest(request: Request): Response | null {
+    const expectedVersionId = request.headers.get(VINEXT_EXPECTED_WORKER_VERSION_HEADER);
+    if (expectedVersionId === null) return null;
+
+    if (!request.headers.has(WORKER_VERSION_OVERRIDE_HEADER)) {
+      return versionValidationFailure(
+        `received ${VINEXT_EXPECTED_WORKER_VERSION_HEADER} without ${WORKER_VERSION_OVERRIDE_HEADER}.`,
+      );
+    }
+
+    if (!this.versionMetadata) {
+      return versionValidationFailure(
+        `Cloudflare CDN prewarming requires the \`${this.versionMetadataBinding}\` version metadata binding. ` +
+          `Add "version_metadata": { "binding": "${this.versionMetadataBinding}" } to the active Wrangler environment. ` +
+          `Named environments do not inherit this binding from the top level.`,
+      );
+    }
+
+    if (expectedVersionId !== this.versionMetadata.id) {
+      return versionValidationFailure(
+        `Cloudflare invoked Worker version ${this.versionMetadata.id}, but vinext warmup expected ${expectedVersionId}.`,
+        503,
+      );
+    }
+    return null;
+  }
+
   // The Cloudflare edge revalidates by re-requesting the origin (UPDATING),
   // so the origin must not also run in-process background regeneration.
   readonly ownsBackgroundRevalidation = false;
@@ -172,7 +323,19 @@ export class CloudflareCdnCacheAdapter implements CdnCacheAdapter {
     // intentionally empty
   }
 
+  buildResponseIdentityHeaders(): CdnResponseHeaders {
+    return getBuildIdentityResponseHeader();
+  }
+
   buildResponseHeaders(input: CdnCacheableHeaderInput): CdnResponseHeaders {
+    // App Page MISS streams may discover request-bound dynamic APIs after the
+    // response object is created. Only the outer Worker admission boundary may
+    // replace this private policy after clean EOF; without that proof, the CDN
+    // must fail closed.
+    if (input.pendingDynamicCheck) {
+      return clearCloudflareCdnResponseHeaders(NO_STORE);
+    }
+
     // No cacheable policy → nobody stores it.
     if (!input.cacheControl) {
       return clearCloudflareCdnResponseHeaders(NO_STORE);
@@ -181,41 +344,92 @@ export class CloudflareCdnCacheAdapter implements CdnCacheAdapter {
     // A non-cacheable policy (no-store / no-cache / private) must never be
     // promoted to an edge cache. Clear any cacheable headers this adapter owns
     // in case middleware stamped them before the final policy was known.
-    if (/\b(?:no-store|no-cache|private)\b/.test(input.cacheControl)) {
-      return clearCloudflareCdnResponseHeaders(input.cacheControl);
+    if (isNonCacheableCacheControl(input.cacheControl)) {
+      return clearCloudflareCdnResponseHeaders(input.cacheControl, input.browserCacheControl);
     }
 
-    // SWR policy on CDN-Cache-Control (edge caches + revalidates); the browser
-    // is told to revalidate every reuse so it never serves a stale stored copy.
-    const headers: CdnResponseHeaders = {
-      "Cache-Control": BROWSER_REVALIDATE,
-      "CDN-Cache-Control": toEdgeCacheControl(input.cacheControl),
-      "Cloudflare-CDN-Cache-Control": null,
-      "Cache-Tag": input.tags ? formatCacheTag(input.tags) : null,
+    // Use Cloudflare's consumed edge-only header rather than CDN-Cache-Control.
+    // The latter is forwarded to downstream CDNs, where the private inner
+    // cache key and request-stage personalization are no longer available.
+    // Keep an admitted endpoint's explicit browser policy, or require browser
+    // revalidation by default; explicitly authored client policy stays unchanged.
+    const cacheTag = input.tags?.length ? formatCacheTag(input.tags) : null;
+    if (input.tags?.length && !cacheTag) {
+      return clearCloudflareCdnResponseHeaders(NO_STORE, input.browserCacheControl);
+    }
+
+    return {
+      ...getBuildIdentityResponseHeader(),
+      "Cache-Control": input.browserCacheControl ?? BROWSER_REVALIDATE,
+      "CDN-Cache-Control": null,
+      "Cloudflare-CDN-Cache-Control": toEdgeCacheControl(input.cacheControl),
+      "Cache-Tag": cacheTag,
     };
-
-    return headers;
   }
 
-  hasExplicitNonCacheableResponsePolicy(headers: Headers): boolean {
-    return hasExplicitCloudflareNonCacheableResponsePolicy(headers);
-  }
-
-  /** Purge edge-cached responses by tag via the request context's `cache.purge`. */
-  async revalidateTag(tags: string | string[], _durations?: { expire?: number }): Promise<void> {
+  /**
+   * Invalidate edge-cached responses by tag via the request context's cache.
+   * Stale tags map to `cache.invalidate`, so the edge serves the stale response
+   * while it refetches; expired tags map to `cache.purge`.
+   */
+  async revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void> {
     const cache = getWorkersCache();
     if (!cache) return; // no host cache in the request context (e.g. Node dev)
 
     const tagList = (Array.isArray(tags) ? tags : [tags]).filter(
-      (t): t is string => typeof t === "string" && t.length > 0,
+      (t): t is string => typeof t === "string",
     );
     if (tagList.length === 0) return;
 
-    await cache.purge({ tags: tagList });
+    const encodedTags = [...new Set(tagList.map(encodeCloudflareCacheTag))];
+    const operation = isStaleTagInvalidation(durations) ? "invalidate" : "purge";
+    const chunks: string[][] = [];
+    for (let i = 0; i < encodedTags.length; i += MAX_TAGS_PER_PURGE) {
+      chunks.push(encodedTags.slice(i, i + MAX_TAGS_PER_PURGE));
+    }
+    // Settle every chunk before reporting, so no started purge is left
+    // un-awaited (Workers can cancel it).
+    const settled = await Promise.allSettled(
+      chunks.map(
+        async (chunk) =>
+          (await (operation === "invalidate"
+            ? invalidateOrPurge(cache, { tags: chunk })
+            : cache.purge({ tags: chunk }))) as WorkersCachePurgeResult | undefined,
+      ),
+    );
+    const rejection = settled.find((result) => result.status === "rejected");
+    if (rejection) throw rejection.reason;
+    const failures = settled.flatMap((result) =>
+      result.status === "fulfilled" && result.value?.success === false ? [result.value] : [],
+    );
+    if (failures.length > 0) {
+      const errors = failures
+        .flatMap((result) => result.errors)
+        .map(({ code, message }) => `${code}: ${message}`)
+        .join(", ");
+      throw new Error(`[vinext] Workers Cache ${operation} failed${errors ? `: ${errors}` : ""}`);
+    }
   }
 }
 
 // Config-driven adapter factory (default export).
-const createCloudflareCdnCacheAdapter = (): CdnCacheAdapter => new CloudflareCdnCacheAdapter();
+const createCloudflareCdnCacheAdapter = ({
+  env,
+  options,
+}: {
+  env?: Record<string, unknown>;
+  options?: CdnAdapterOptions;
+} = {}): CdnCacheAdapter => {
+  const binding = options?.versionMetadataBinding ?? DEFAULT_VERSION_METADATA_BINDING;
+  const candidate = env?.[binding];
+  const versionMetadata =
+    candidate &&
+    typeof candidate === "object" &&
+    "id" in candidate &&
+    typeof candidate.id === "string"
+      ? { id: candidate.id }
+      : undefined;
+  return new CloudflareCdnCacheAdapter(versionMetadata, binding);
+};
 
 export default createCloudflareCdnCacheAdapter;

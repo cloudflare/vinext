@@ -1,5 +1,5 @@
 /**
- * Prerendering phase for vinext build.
+ * Prerendering phase for vite build.
  *
  * Classifies every route, renders static and ISR routes to HTML/JSON/RSC files,
  * and writes a `vinext-prerender.json` build index.
@@ -19,11 +19,15 @@
 import path from "pathslash";
 import fs from "node:fs";
 import os from "node:os";
-import type { Server as HttpServer } from "node:http";
 import type { Route } from "../routing/pages-router.js";
-import type { AppRoute } from "../routing/app-router.js";
+import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { buildPregeneratedConcretePathTable } from "../server/prerender-manifest.js";
+import {
+  paramsToJson,
+  staticParamsFromJson,
+  staticPathsFromJson,
+} from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
 import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
 import {
@@ -35,14 +39,27 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import { createValidFileMatcher, findFileWithExtensions } from "../routing/file-matcher.js";
-import { normalizeStaticPathsEntry, type StaticPathsEntry } from "../routing/route-pattern.js";
+import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
+import {
+  interceptionMarkerPatternParam,
+  normalizeStaticPathname,
+  normalizeStaticPathsEntry,
+  type StaticPathsEntry,
+} from "../routing/route-pattern.js";
+import { extractLocaleFromUrl } from "../server/pages-i18n.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { navigationRuntimeRscBootstrapExpression } from "../server/app-ssr-stream.js";
+import { createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
 import {
   NEXT_CACHE_TAGS_HEADER,
+  VINEXT_CACHE_HEADER,
   VINEXT_METADATA_ROUTE_CACHE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -52,18 +69,21 @@ import {
   serializePrerenderRouteParamsHeader,
   type PrerenderRouteParamsPayload,
 } from "../server/prerender-route-params.js";
-import { startProdServer } from "../server/prod-server.js";
 import {
   prerenderPoolAvailable,
   resolvePrerenderPoolSize,
+  startPrerenderProdServer,
   startPrerenderServerPool,
+  type PrerenderProdServer,
   type PrerenderServerPool,
 } from "./prerender-server-pool.js";
 import { readPrerenderSecret } from "./server-manifest.js";
 import {
+  assertNormalizedPagePath,
   getAppRouteOutputPath,
   getOutputPath,
   getRscOutputPath,
+  PagePathMismatchError,
 } from "../utils/prerender-output-paths.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
@@ -73,8 +93,8 @@ import {
   markAppPprDynamicFallbackShellHtml,
 } from "../server/app-ppr-fallback-shell.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
+import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
-import { isMetadataResponseCacheable } from "../server/metadata-route-cache-policy.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -96,15 +116,17 @@ function getErrorMessageWithStack(err: Error): string {
 async function startOptionalPrerenderServerPool(
   outDir: string,
   poolSize: number,
+  rscEntryPath?: string,
+  serverDir?: string,
 ): Promise<PrerenderServerPool | null> {
   try {
-    return await startPrerenderServerPool(outDir, poolSize);
+    return await startPrerenderServerPool(outDir, poolSize, { rscEntryPath, serverDir });
   } catch (e) {
     // The pool is a performance optimization layered over the already-running
-    // in-process prerender server. Startup failure is still before any route has
+    // single prerender server. Startup failure is still before any route has
     // rendered, so degrade; render-time worker failures remain fatal later.
     console.warn(
-      `[vinext] prerender render pool failed to start; falling back to single-process render: ${
+      `[vinext] prerender render pool failed to start; falling back to single-server render: ${
         e instanceof Error ? e.message : String(e)
       }`,
     );
@@ -117,6 +139,12 @@ async function startOptionalPrerenderServerPool(
 // server, connection reset) so only genuine user-function errors are marked
 // fatal to the build. Refs cloudflare/vinext#1982
 class PrerenderUserFunctionError extends Error {}
+
+// A generateStaticParams/getStaticPaths result that breaks the route's param
+// contract (a non-string single segment, a non-array catch-all, a dot
+// segment). Next.js throws from build/static-paths/app.ts validateParams,
+// which fails `next build` in every mode, so prerenderApp marks it fatal too.
+class InvalidStaticParamsError extends Error {}
 
 // The prerender static-params / static-paths endpoints return the real error
 // thrown by a user's generateStaticParams/getStaticPaths as `{ error }` in a 500
@@ -167,8 +195,14 @@ export type PrerenderRouteResult =
       router: "app" | "pages" | "metadata";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
-      /** Original HTTP status for prerendered App Route-style responses. */
+      /** Original HTTP status for prerendered route responses. */
       responseStatus?: number;
+      /** Pages source returned notFound, distinct from the custom 404 document. */
+      notFound?: true;
+      /** Original Pages redirect props, including client navigation semantics. */
+      redirectProps?: object;
+      /** Pages locale rendered for this public pathname. */
+      locale?: string;
       /** Cache tags collected while rendering this route. */
       tags?: string[];
       /** Raw app-tree segments used to derive App Route implicit tags. */
@@ -179,7 +213,7 @@ export type PrerenderRouteResult =
   | {
       route: string;
       status: "skipped";
-      reason: "ssr" | "dynamic" | "no-static-params" | "api" | "internal";
+      reason: "ssr" | "dynamic" | "no-static-params" | "empty-static-params" | "api" | "internal";
     }
   | {
       route: string;
@@ -267,6 +301,16 @@ type PrerenderAppOptions = {
    * Absolute path to the pre-built RSC handler bundle (e.g. `dist/server/index.js`).
    */
   rscBundlePath: string;
+  /**
+   * Root directory for build metadata and sibling server artifacts. Defaults
+   * to the RSC entry's directory for compatibility with standalone callers.
+   */
+  serverDir?: string;
+  /**
+   * Root of the complete production build passed to the local prerender
+   * server. Defaults to the parent of `serverDir` for standalone callers.
+   */
+  buildOutDir?: string;
 } & PrerenderOptions;
 
 // ─── Internal option extensions ───────────────────────────────────────────────
@@ -274,8 +318,12 @@ type PrerenderAppOptions = {
 // field used by `runPrerender` to share a single prod server across both prerender
 // phases in a hybrid build.
 
+/** Health checks are optional so tests can pass a plain in-process server. */
+type SharedPrerenderProdServer = Pick<PrerenderProdServer, "port"> &
+  Partial<Pick<PrerenderProdServer, "assertHealthy" | "recordRenderError">>;
+
 type PrerenderPagesOptionsInternal = PrerenderPagesOptions & {
-  _prodServer?: { server: HttpServer; port: number };
+  _prodServer?: SharedPrerenderProdServer;
   /**
    * Prerender secret to use when `_prodServer` is provided and `pagesBundlePath`
    * is absent (hybrid builds). Read from `vinext-server.json` by `runPrerender`
@@ -285,13 +333,10 @@ type PrerenderPagesOptionsInternal = PrerenderPagesOptions & {
 };
 
 type PrerenderAppOptionsInternal = PrerenderAppOptions & {
-  _prodServer?: { server: HttpServer; port: number };
+  _prodServer?: SharedPrerenderProdServer;
 };
 
 // ─── Concurrency helpers ──────────────────────────────────────────────────────
-
-/** Sentinel path used to trigger 404 rendering without a real route match. */
-const NOT_FOUND_SENTINEL_PATH = "/__vinext_nonexistent_for_404__";
 
 const DEFAULT_CONCURRENCY = Math.min(os.availableParallelism(), 8);
 
@@ -316,8 +361,9 @@ const RSC_RUNTIME_DONE_SCRIPT = `${RSC_RUNTIME_BOOTSTRAP_EXPRESSION}.done=true`;
  * Throws on partial or malformed embeds (chunks present but no done marker,
  * tampered chunk JSON, etc.) — those are real vinext-internal regressions.
  *
- * Safe regex usage: safeJsonStringify (used by createRscEmbedTransform) escapes
- * all '<' and '>' in the embedded JSON, preventing false </script> matches.
+ * Safe regex usage: scriptSafeJsonStringify (used by createRscEmbedTransform)
+ * escapes every '<' that begins "</script" (case-insensitive) in the embedded
+ * JSON, preventing false </script> matches.
  */
 export function extractRscPayloadFromPrerenderedHtml(html: string): Uint8Array | null {
   const scriptPattern = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi;
@@ -453,6 +499,8 @@ export function buildUrlFromParams(
   const result: string[] = [];
 
   for (const part of parts) {
+    // A marker-prefixed segment, `(.):id`, keeps its marker before the value.
+    const markerParam = interceptionMarkerPatternParam(part);
     if (part.endsWith("+") || part.endsWith("*")) {
       const paramName = part.slice(1, -1);
       const value = params[paramName];
@@ -461,8 +509,8 @@ export function buildUrlFromParams(
       } else if (value) {
         result.push(encodeURIComponent(String(value)));
       }
-    } else if (part.startsWith(":")) {
-      const paramName = part.slice(1);
+    } else if (markerParam || part.startsWith(":")) {
+      const paramName = markerParam?.name ?? part.slice(1);
       const value = params[paramName];
       if (value === undefined || value === null) {
         throw new Error(
@@ -470,7 +518,7 @@ export function buildUrlFromParams(
             `Check that generateStaticParams (or getStaticPaths) returns an object with a "${paramName}" key.`,
         );
       }
-      result.push(encodeURIComponent(String(value)));
+      result.push(`${markerParam?.marker ?? ""}${encodeURIComponent(String(value))}`);
     } else {
       result.push(part);
     }
@@ -494,8 +542,10 @@ function metadataOutputPath(servedUrl: string): string | null {
 function emitStaticMetadataFiles(
   metadataRoutes: readonly MetadataFileRoute[],
   outDir: string,
+  basePath = "",
 ): string[] {
   const outputFiles: string[] = [];
+  const outputPrefix = basePath.replace(/^\//, "").replace(/\/$/, "");
   for (const route of metadataRoutes) {
     if (route.isDynamic) continue;
 
@@ -503,11 +553,25 @@ function emitStaticMetadataFiles(
     // scanMetadataFiles controls servedUrl; this remains defensive against malformed route data.
     if (!outputPath) continue;
 
-    const fullPath = path.join(outDir, ...outputPath.split("/"));
+    const namespacedOutputPath = outputPrefix ? `${outputPrefix}/${outputPath}` : outputPath;
+    const fullPath = path.join(outDir, ...namespacedOutputPath.split("/"));
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
     fs.copyFileSync(route.filePath, fullPath);
-    outputFiles.push(outputPath);
+    outputFiles.push(namespacedOutputPath);
   }
+  return outputFiles;
+}
+
+function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean): string[] {
+  const outputFiles = ["404.html"];
+  if (trailingSlash) outputFiles.push("404/index.html");
+
+  for (const outputFile of outputFiles) {
+    const fullPath = path.join(outDir, ...outputFile.split("/"));
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, html, "utf-8");
+  }
+
   return outputFiles;
 }
 
@@ -518,42 +582,55 @@ export type StaticParamsMap = Record<
 >;
 
 /**
- * Resolve parent dynamic segment params for a route.
+ * Next.js fails `output: "export"` on any generateStaticParams call that
+ * returns no params (build/static-paths/app.ts callGenerateStaticParams).
+ */
+function emptyStaticExportParamsError(pattern: string): Error {
+  return new Error(
+    `Page "${pattern}" returned an empty array from "generateStaticParams()". ` +
+      `With "output: export", at least one route must be generated. ` +
+      `See more info here: https://nextjs.org/docs/messages/generate-static-params`,
+  );
+}
+
+/**
+ * Resolve the params a route's layouts above its own pattern generate.
  * Handles top-down generateStaticParams resolution for nested dynamic routes.
  *
  * Uses the `staticParamsMap` (pattern → generateStaticParams) exported from
- * the production bundle.
+ * the production bundle. As in Next.js, which walks every segment of the
+ * route's own loader tree top-down and passes each parent param set to the
+ * next generateStaticParams (build/static-paths/app.ts
+ * generateRouteStaticParams), every layout of the route contributes, including
+ * one at the last dynamic segment when static segments follow it. The layouts
+ * at the route's full pattern compose with its page under
+ * `staticParamsMap[route.pattern]`, so they're left to the caller. A page or a
+ * route group's layout at the same prefix belongs to a sibling route and never
+ * supplies params.
+ *
+ * An App Route handler inherits no layouts: Next.js builds its segments from
+ * the route module alone (build/segment-config/app/app-segments.ts
+ * collectAppRouteSegments), so it has no parent params. A layout that returns
+ * no params passes each parent set through unchanged, as Next.js does outside
+ * Cache Components, except under `output: "export"`, where Next.js rejects any
+ * generateStaticParams that returns no params (build/static-paths/app.ts
+ * callGenerateStaticParams).
  */
 export async function resolveParentParams(
   childRoute: AppRoute,
   staticParamsMap: StaticParamsMap,
+  options: { staticExport?: boolean } = {},
 ): Promise<Record<string, string | string[]>[]> {
-  const { patternParts } = childRoute;
-
-  // The last dynamic segment belongs to the child route itself — its params
-  // are resolved by the child's own generateStaticParams. We only collect
-  // params from earlier (parent) dynamic segments.
-  let lastDynamicIdx = -1;
-  for (let i = patternParts.length - 1; i >= 0; i--) {
-    if (patternParts[i].startsWith(":")) {
-      lastDynamicIdx = i;
-      break;
-    }
-  }
-
   type GenerateStaticParamsFn = (opts: {
     params: Record<string, string | string[]>;
   }) => Promise<unknown>;
 
+  if (childRoute.routePath && !childRoute.pagePath) return [];
+
   const parentSegments: GenerateStaticParamsFn[] = [];
-
-  let prefixPattern = "";
-  for (let i = 0; i < lastDynamicIdx; i++) {
-    const part = patternParts[i];
-    prefixPattern += "/" + part;
-    if (!part.startsWith(":")) continue;
-
-    const fn = staticParamsMap[prefixPattern];
+  for (const group of appRouteLayoutStaticParamsGroups(childRoute)) {
+    if (group.pattern === childRoute.pattern) continue;
+    const fn = staticParamsMap[group.key];
     if (typeof fn === "function") {
       parentSegments.push(fn);
     }
@@ -561,22 +638,31 @@ export async function resolveParentParams(
 
   if (parentSegments.length === 0) return [];
 
-  let currentParams: Record<string, string | string[]>[] = [{}];
-  let resolvedAnyParent = false;
+  let currentParams: Record<string, string | string[]>[] = [];
 
   for (const generateStaticParams of parentSegments) {
     const nextParams: Record<string, string | string[]>[] = [];
     let resolvedThisParent = false;
+    // With no parent sets yet (no earlier provider, or every earlier one
+    // returned []), Next.js calls the next generateStaticParams once with `{}`
+    // (build/static-paths/app.ts generateRouteStaticParams).
+    const hasParentSets = currentParams.length > 0;
 
-    for (const parentParams of currentParams) {
+    for (const parentParams of hasParentSets ? currentParams : [{}]) {
       const results = await generateStaticParams({ params: parentParams });
       // `null` is the CF Workers Proxy sentinel: the proxy has no
       // generateStaticParams for this pattern. Skip and let later providers run.
       if (results === null) continue;
       if (!Array.isArray(results)) return [];
+      if (options.staticExport && results.length === 0) {
+        throw emptyStaticExportParamsError(childRoute.pattern);
+      }
 
       resolvedThisParent = true;
-      resolvedAnyParent = true;
+      if (results.length === 0 && hasParentSets) {
+        nextParams.push(parentParams);
+        continue;
+      }
       for (const result of results) {
         nextParams.push({ ...parentParams, ...result });
       }
@@ -587,10 +673,182 @@ export async function resolveParentParams(
     }
   }
 
-  return resolvedAnyParent ? currentParams : [];
+  return currentParams;
+}
+
+type DynamicPatternParam = { name: string; optional: boolean; repeat: boolean };
+
+function getDynamicPatternParams(pattern: string): DynamicPatternParam[] {
+  return pattern
+    .split("/")
+    .map((segment) => {
+      const markerParam = interceptionMarkerPatternParam(segment);
+      return markerParam ? `:${markerParam.name}` : segment;
+    })
+    .filter((segment) => segment.startsWith(":"))
+    .map((segment) => ({
+      name: segment.slice(1, segment.endsWith("+") || segment.endsWith("*") ? -1 : undefined),
+      optional: segment.endsWith("*"),
+      repeat: segment.endsWith("+") || segment.endsWith("*"),
+    }));
+}
+
+/** The Next.js page path for a route pattern: `/blog/:slug*` → `/blog/[[...slug]]`. */
+function patternToNextPage(pattern: string): string {
+  return pattern
+    .split("/")
+    .map((segment) => {
+      const markerParam = interceptionMarkerPatternParam(segment);
+      if (markerParam) return `${markerParam.marker}[${markerParam.name}]`;
+      if (!segment.startsWith(":")) return segment;
+      if (segment.endsWith("*")) return `[[...${segment.slice(1, -1)}]]`;
+      if (segment.endsWith("+")) return `[...${segment.slice(1, -1)}]`;
+      return `[${segment.slice(1)}]`;
+    })
+    .join("/");
+}
+
+export function validateDiscoveredParams(
+  value: unknown,
+  pattern: string,
+  source: "generateStaticParams" | "getStaticPaths",
+  options: { partialPrerender?: boolean } = {},
+): Record<string, string | string[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new InvalidStaticParamsError(`${source} must return parameter objects for ${pattern}.`);
+  }
+
+  const params = { ...(value as Record<string, unknown>) };
+  for (const { name, optional, repeat } of getDynamicPatternParams(pattern)) {
+    const hasValue = Object.prototype.hasOwnProperty.call(params, name);
+    let paramValue = params[name];
+    if (
+      optional &&
+      hasValue &&
+      (paramValue === null || paramValue === undefined || paramValue === false)
+    ) {
+      paramValue = [];
+      params[name] = paramValue;
+    }
+    // Under partial prerendering the params after a missing one are left to
+    // a fallback shell, so Next.js checks only those before it.
+    if (!paramValue && options.partialPrerender) break;
+    if (repeat ? !Array.isArray(paramValue) : typeof paramValue !== "string") {
+      // Next.js's message (build/static-paths/app.ts and pages.ts validateParams).
+      throw new InvalidStaticParamsError(
+        `A required parameter (${name}) was not provided as ${repeat ? "an array" : "a string"} received ${typeof paramValue} in ${source} for ${patternToNextPage(pattern)}`,
+      );
+    }
+    if (Array.isArray(paramValue) && !paramValue.every((entry) => typeof entry === "string")) {
+      throw new InvalidStaticParamsError(
+        `Parameter ${name} from ${source} for ${pattern} must be an array of strings.`,
+      );
+    }
+    const values = Array.isArray(paramValue) ? paramValue : [paramValue];
+    if (values.some((entry) => entry === "." || entry === "..")) {
+      throw new InvalidStaticParamsError(
+        `Parameter ${name} from ${source} for ${pattern} must not contain dot path segments.`,
+      );
+    }
+  }
+  return params as Record<string, string | string[]>;
+}
+
+/**
+ * The param sets of an App route that become concrete paths, following
+ * Next.js's buildAppStaticPaths (build/static-paths/app.ts). Unless every set
+ * names every pathname param (hadAllParamsGenerated), none is prerendered.
+ * Otherwise every set is checked against the route's pathname params
+ * (validateParams), and, outside a partial prerender, a set with an empty
+ * required value is skipped rather than built into a path with an empty
+ * segment. An array, including an optional catch-all's empty one, is never
+ * empty in that sense. Under `output: "export"` incomplete sets fail the
+ * build instead, as Next.js requires every export path to be generated.
+ */
+export function routeStaticParamSets(
+  route: Pick<AppRoute, "pattern">,
+  paramSets: readonly unknown[],
+  options: { partialPrerender?: boolean; staticExport?: boolean } = {},
+): Record<string, string | string[]>[] {
+  const patternParams = getDynamicPatternParams(route.pattern);
+  const objects = paramSets.map((value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new InvalidStaticParamsError(
+        `generateStaticParams must return parameter objects for ${route.pattern}.`,
+      );
+    }
+    return value;
+  });
+  const missingParamNames = patternParams
+    .filter(({ name }) => objects.some((params) => !(name in params)))
+    .map(({ name }) => name);
+  if (missingParamNames.length > 0) {
+    if (options.staticExport && objects.length > 0) {
+      throw new InvalidStaticParamsError(
+        `Page "${route.pattern}" returned incomplete params from "generateStaticParams()". With "output: export", every params object must include all dynamic route parameters. Missing: ${missingParamNames.map((name) => `"${name}"`).join(", ")}. See more info here: https://nextjs.org/docs/messages/generate-static-params`,
+      );
+    }
+    // Under partial prerendering Next.js still validates each set up to its
+    // first missing param (build/static-paths/app.ts buildAppStaticPaths).
+    if (options.partialPrerender) {
+      for (const value of objects) {
+        validateDiscoveredParams(value, route.pattern, "generateStaticParams", {
+          partialPrerender: true,
+        });
+      }
+    }
+    return [];
+  }
+
+  const materializable: Record<string, string | string[]>[] = [];
+  for (const value of objects) {
+    const params = validateDiscoveredParams(value, route.pattern, "generateStaticParams", {
+      partialPrerender: options.partialPrerender,
+    });
+    // A set with an empty value (an empty string, or under partial
+    // prerendering any falsy one) names no concrete path.
+    if (patternParams.some(({ name }) => !params[name])) continue;
+    materializable.push(params);
+  }
+  return materializable;
+}
+
+/**
+ * The param sets a route's layouts generate, standing in for the route's own
+ * when none of the segments at its full pattern has generateStaticParams.
+ * Next.js prerenders none of a route's paths unless every set fills every
+ * pathname param (build/static-paths/app.ts hadAllParamsGenerated), so
+ * incomplete sets leave the route without static params (`null`). Complete
+ * sets still go through routeStaticParamSets.
+ */
+export function layoutOnlyParamSets(
+  route: Pick<AppRoute, "params" | "pattern">,
+  parentParamSets: Record<string, string | string[]>[],
+): Record<string, string | string[]>[] | null {
+  const complete =
+    parentParamSets.length > 0 &&
+    parentParamSets.every((params) => route.params.every((name) => name in params));
+  return complete ? parentParamSets : null;
 }
 
 // ─── Pages Router Prerender ───────────────────────────────────────────────────
+
+export function localizePagesPath(
+  pathname: string,
+  locale: string | undefined,
+  i18n: ResolvedNextConfig["i18n"],
+): string {
+  if (!i18n || !locale) return pathname;
+  if (locale === i18n.defaultLocale) {
+    // Keep the canonical public URL unless its first segment names a locale:
+    // /fr is French home, whereas /en/fr is the English page named fr.
+    const firstSegment = pathname.split("/")[1]?.toLowerCase();
+    if (!i18n.locales.some((candidate) => candidate.toLowerCase() === firstSegment)) {
+      return pathname;
+    }
+  }
+  return pathname === "/" ? `/${locale}` : `/${locale}${pathname}`;
+}
 
 /**
  * Run the prerender phase for Pages Router.
@@ -640,9 +898,17 @@ export async function prerenderPages({
   const restorePrerenderPhase = enterPrerenderPhase();
   // ownedProdServerHandle: a prod server we started ourselves and must close in finally.
   // When the caller passes options._prodServer we use that and do NOT close it.
-  let ownedProdServerHandle: { server: HttpServer; port: number } | null = null;
+  let ownedProdServerHandle = null as PrerenderProdServer | null;
   // Forked render-server pool (declared out here so the finally can close it).
   let renderPool: PrerenderServerPool | null = null;
+  const recordRenderError = (err: unknown): void => {
+    renderPool?.recordRenderError(err);
+    (ownedProdServerHandle ?? options._prodServer)?.recordRenderError?.(err);
+  };
+  const assertRenderServersHealthy = (): void => {
+    renderPool?.assertHealthy();
+    (ownedProdServerHandle ?? options._prodServer)?.assertHealthy?.();
+  };
   try {
     // Read the prerender secret written at build time by vinext:server-manifest.
     // When _prerenderSecret is provided by the caller (hybrid builds where
@@ -656,26 +922,28 @@ export async function prerenderPages({
       console.warn(
         "[vinext] Warning: prerender secret not found. " +
           "/__vinext/prerender/* endpoints will return 403 and dynamic routes will produce no paths. " +
-          "Run `vinext build` to regenerate the secret.",
+          "Run `vite build` to regenerate the secret.",
       );
     }
 
     // Use caller-provided prod server if available; otherwise start our own.
-    const prodServer: { server: HttpServer; port: number } = options._prodServer
-      ? options._prodServer
-      : await (async () => {
-          const srv = await startProdServer({
-            port: 0,
-            host: "127.0.0.1",
-            // pagesBundlePath is guaranteed non-null: the guard above ensures
-            // either _prodServer or pagesBundlePath is provided.
-            outDir: path.dirname(path.dirname(pagesBundlePath!)),
-            noCompression: true,
-            purpose: "prerender",
-          });
-          ownedProdServerHandle = srv;
-          return srv;
-        })();
+    // Assigned in this function body (not a nested closure) so the finally
+    // sees ownedProdServerHandle as possibly set rather than narrowed to null.
+    let prodServer: SharedPrerenderProdServer;
+    if (options._prodServer) {
+      prodServer = options._prodServer;
+    } else {
+      // pagesBundlePath is guaranteed non-null: the guard above ensures
+      // either _prodServer or pagesBundlePath is provided.
+      ownedProdServerHandle = await startPrerenderProdServer(
+        path.dirname(path.dirname(pagesBundlePath!)),
+        {
+          serverDir: path.dirname(pagesBundlePath!),
+          serverEntryPath: pagesBundlePath,
+        },
+      );
+      prodServer = ownedProdServerHandle;
+    }
 
     const baseUrl = `http://127.0.0.1:${prodServer.port}`;
     const secretHeaders: Record<string, string> = prerenderSecret
@@ -702,18 +970,28 @@ export async function prerenderPages({
     };
 
     // Render servers the per-route fetches are load-balanced across. Starts as
-    // the single in-process server (`baseUrl`); when there are enough routes
+    // the single prerender server (`baseUrl`); when there are enough routes
     // (and we started our own server, i.e. not a hybrid shared server) we fork
     // a pool of production servers below and repoint these ports at them so
     // rendering — which is CPU-bound and otherwise serialized on one core —
     // spreads across cores. getStaticPaths/secret endpoints keep using
-    // `baseUrl` (the in-process server).
+    // `baseUrl` (the single prerender server).
     let renderPorts: number[] = [prodServer.port];
     let renderRoundRobin = 0;
-    const renderPage = (urlPath: string) => {
+    const renderPage = (urlPath: string, headers: Record<string, string> = {}) => {
       const port = renderPorts[renderRoundRobin++ % renderPorts.length];
-      return fetch(`http://127.0.0.1:${port}${urlPath}`, {
-        headers: secretHeaders,
+      // The manual redirect mode below is needed to export redirects returned
+      // by getStaticProps. Avoid confusing the framework's own canonical 308
+      // with one of those application redirects by requesting the configured
+      // trailing-slash form up front, as Next.js's export worker does.
+      const routeRequestPath =
+        config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+      const requestPath =
+        config.basePath && routeRequestPath === "/" && !config.trailingSlash
+          ? config.basePath
+          : `${config.basePath ?? ""}${routeRequestPath}`;
+      return fetch(`http://127.0.0.1:${port}${requestPath}`, {
+        headers: { ...secretHeaders, ...headers },
         redirect: "manual",
       });
     };
@@ -752,8 +1030,8 @@ export async function prerenderPages({
                 );
                 return { paths: [], fallback: false };
               }
-              if (text === "null") return { paths: [], fallback: false };
-              return JSON.parse(text) as {
+              if (res.status === 204 || text === "null") return { paths: [], fallback: false };
+              return staticPathsFromJson(JSON.parse(text)) as {
                 paths: Array<StaticPathsEntry>;
                 fallback: unknown;
               };
@@ -768,6 +1046,8 @@ export async function prerenderPages({
       urlPath: string;
       params: Record<string, string | string[]>;
       revalidate: number | false;
+      hasStaticProps: boolean;
+      locale?: string;
     };
     const pagesToRender: PageToRender[] = [];
 
@@ -779,7 +1059,11 @@ export async function prerenderPages({
       // that non-2xx response as a prerender failure.
       if (route.pattern === "/404") continue;
 
-      const { type, revalidate: classifiedRevalidate } = classifyPagesRoute(route.filePath);
+      const {
+        type,
+        revalidate: classifiedRevalidate,
+        hasStaticProps = false,
+      } = classifyPagesRoute(route.filePath);
 
       // Route type detection uses static file analysis (classifyPagesRoute).
       // Rendering is always done via HTTP through a local prod server, so we
@@ -825,8 +1109,12 @@ export async function prerenderPages({
         // the whole prerender, matching Next.js. Refs cloudflare/vinext#1982
         let pathsResult: { paths?: Array<StaticPathsEntry>; fallback?: unknown } | undefined;
         try {
-          pathsResult = await route.module.getStaticPaths({ locales: [], defaultLocale: "" });
+          pathsResult = await route.module.getStaticPaths({
+            locales: [...(config.i18n?.locales ?? [])],
+            defaultLocale: config.i18n?.defaultLocale ?? "",
+          });
         } catch (e) {
+          recordRenderError(e);
           results.push({
             route: route.pattern,
             status: "error",
@@ -854,27 +1142,83 @@ export async function prerenderPages({
         // the whole prerender.
         const paths: Array<StaticPathsEntry> = pathsResult?.paths ?? [];
         let entryError: string | null = null;
+        let entryFatal = false;
+        const seenPaths = new Set<string>();
         for (const item of paths) {
-          const normalized = normalizeStaticPathsEntry(item, route.pattern);
-          if ("error" in normalized) {
-            entryError = normalized.error;
-            break;
+          let locale = config.i18n?.defaultLocale;
+          let pathEntry = item;
+          if (config.i18n && typeof item === "string") {
+            const localized = extractLocaleFromUrl(item, config.i18n);
+            locale = localized.locale;
+            pathEntry = localized.url;
+          } else if (item && typeof item === "object" && item.locale !== undefined) {
+            locale = item.locale;
           }
-          const { params } = normalized;
           try {
-            const urlPath = buildUrlFromParams(route.pattern, params);
-            pagesToRender.push({ route, urlPath, params, revalidate });
+            // A string path is already encoded, so `%2E%2E` is a `..` segment
+            // too. Next.js fails the build on one even when it matches no route.
+            // Like its escapePathDelimiters, a decoded `/` stays in its segment.
+            if (typeof pathEntry === "string") {
+              assertNormalizedPagePath(
+                normalizeStaticPathname(pathEntry)
+                  .split("/")
+                  .map((segment) => {
+                    try {
+                      return decodeURIComponent(segment).replaceAll("/", "%2F");
+                    } catch {
+                      return segment;
+                    }
+                  })
+                  .join("/"),
+              );
+            }
+            const normalized = normalizeStaticPathsEntry(pathEntry, route.pattern);
+            if ("error" in normalized) throw new Error(normalized.error);
+            if (locale !== undefined && !config.i18n?.locales.includes(locale)) {
+              throw new Error(
+                `Invalid locale returned from getStaticPaths for ${route.pattern}: ${locale}`,
+              );
+            }
+            const { params } = normalized;
+            const urlPath = localizePagesPath(
+              buildUrlFromParams(route.pattern, params),
+              locale,
+              config.i18n,
+            );
+            // A `.` or `..` param resolves this page to another path, and `..`
+            // can climb out of the output directory. Next.js's normalizePagePath
+            // fails the build on it.
+            assertNormalizedPagePath(urlPath);
+            if (!seenPaths.has(urlPath)) {
+              seenPaths.add(urlPath);
+              pagesToRender.push({ route, urlPath, params, revalidate, hasStaticProps, locale });
+            }
           } catch (e) {
             entryError = (e as Error).message;
+            entryFatal = e instanceof PagePathMismatchError;
             break;
           }
         }
         if (entryError) {
-          results.push({ route: route.pattern, status: "error", error: entryError });
+          results.push({
+            route: route.pattern,
+            status: "error",
+            error: entryError,
+            ...(entryFatal ? { fatal: true as const } : {}),
+          });
           continue;
         }
       } else {
-        pagesToRender.push({ route, urlPath: route.pattern, params: {}, revalidate });
+        for (const locale of config.i18n?.locales ?? [undefined]) {
+          pagesToRender.push({
+            route,
+            urlPath: localizePagesPath(route.pattern, locale, config.i18n),
+            params: {},
+            revalidate,
+            hasStaticProps,
+            locale,
+          });
+        }
       }
     }
 
@@ -887,7 +1231,12 @@ export async function prerenderPages({
       const poolSize = resolvePrerenderPoolSize(pagesToRender.length, concurrency);
       if (poolSize > 1) {
         const poolOutDir = path.dirname(path.dirname(pagesBundlePath));
-        renderPool = await startOptionalPrerenderServerPool(poolOutDir, poolSize);
+        renderPool = await startOptionalPrerenderServerPool(
+          poolOutDir,
+          poolSize,
+          undefined,
+          path.dirname(pagesBundlePath),
+        );
         if (renderPool) renderPorts = renderPool.ports;
       }
     }
@@ -897,12 +1246,69 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, revalidate }) => {
+      async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
         let result: PrerenderRouteResult;
         try {
           const response = await renderPage(urlPath);
+          // Only the page render for this exact URL confirms "0". Rewrites to other
+          // pages, files, API routes, or proxies may be request-conditional, so
+          // leave those paths to runtime rather than freezing the build result.
+          if (
+            mode === "default" &&
+            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0"
+          ) {
+            void response.body?.cancel().catch(() => {});
+            const skipped: PrerenderRouteResult = {
+              route: route.pattern,
+              status: "skipped",
+              reason: "dynamic",
+            };
+            onProgress?.({
+              completed: ++completed,
+              total: pagesToRender.length,
+              route: urlPath,
+              status: skipped.status,
+            });
+            return skipped;
+          }
+          const contentType = response.headers.get("content-type");
+          // getStaticProps terminal responses carry the framework's MISS marker.
+          // A middleware/config/_app early response must not become a snapshot.
+          const isStaticPropsResponse =
+            mode === "default" &&
+            hasStaticProps &&
+            response.headers.get(VINEXT_CACHE_HEADER) === "MISS";
+          const notFound = isStaticPropsResponse && response.status === 404;
+          const redirect =
+            isStaticPropsResponse && [301, 302, 303, 307, 308].includes(response.status);
+          // A custom `/500` answers with status 500, like Next.js, but is still
+          // a rendered page. A marked render error means `/500` itself failed.
+          const renderedOk =
+            response.ok ||
+            (route.pattern === "/500" &&
+              response.status === 500 &&
+              response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== "1");
+          let redirectProps: object | undefined;
+          if (redirect) {
+            const props: unknown = await response.json();
+            if (
+              !isUnknownRecord(props) ||
+              !isUnknownRecord(props.pageProps) ||
+              typeof props.pageProps.__N_REDIRECT !== "string" ||
+              props.pageProps.__N_REDIRECT_STATUS !== response.status ||
+              (props.pageProps.__N_REDIRECT_BASE_PATH !== undefined &&
+                typeof props.pageProps.__N_REDIRECT_BASE_PATH !== "boolean")
+            ) {
+              throw new Error(`Invalid prerendered Pages redirect props for ${urlPath}`);
+            }
+            redirectProps = props;
+          }
           const outputFiles: string[] = [];
-          const htmlOutputPath = getOutputPath(urlPath, config.trailingSlash);
+          const htmlOutputPath = getOutputPath(
+            urlPath,
+            config.trailingSlash,
+            mode === "export" ? config.basePath : "",
+          );
           const htmlFullPath = path.join(outDir, htmlOutputPath);
 
           if (response.status >= 300 && response.status < 400) {
@@ -919,7 +1325,7 @@ export async function prerenderPages({
             fs.writeFileSync(htmlFullPath, html, "utf-8");
             outputFiles.push(htmlOutputPath);
           } else {
-            if (!response.ok) {
+            if (!renderedOk && !notFound) {
               throw new Error(`renderPage returned ${response.status} for ${urlPath}`);
             }
             const html = await response.text();
@@ -928,19 +1334,36 @@ export async function prerenderPages({
             outputFiles.push(htmlOutputPath);
           }
 
+          // A getStaticProps render reports the revalidate it returned; no
+          // report means `false`. Other responses keep the source classification.
+          const renderedRevalidate = isStaticPropsResponse
+            ? (readPrerenderCacheLifeHeader(response.headers)?.revalidate ?? false)
+            : revalidate;
+
           result = {
             route: route.pattern,
             status: "rendered",
             outputFiles,
-            revalidate,
+            revalidate: renderedRevalidate,
             // Pages Router cache metadata comes only from getStaticProps.revalidate;
             // Next.js applies expireTime as the fallback when no route expire exists.
-            ...(typeof revalidate === "number" ? { expire: config.expireTime } : {}),
+            ...(typeof renderedRevalidate === "number" ? { expire: config.expireTime } : {}),
             router: "pages",
             ...(urlPath !== route.pattern ? { path: urlPath } : {}),
+            ...(locale ? { locale } : {}),
+            ...(renderedOk ? { responseStatus: response.status } : {}),
+            ...(renderedOk && contentType ? { headers: { "content-type": contentType } } : {}),
+            ...(notFound ? { notFound: true, responseStatus: 404 } : {}),
+            ...(redirect
+              ? {
+                  responseStatus: response.status,
+                  redirectProps,
+                  headers: { location: response.headers.get("location") ?? "/" },
+                }
+              : {}),
           };
         } catch (e) {
-          renderPool?.recordRenderError(e);
+          recordRenderError(e);
           const err = e as Error;
           result = {
             route: route.pattern,
@@ -962,35 +1385,60 @@ export async function prerenderPages({
     // A worker that crashed mid-render makes its routes fail with connection
     // errors that are otherwise recorded as non-fatal — fail the build loudly
     // instead of shipping partial output.
-    renderPool?.assertHealthy();
+    assertRenderServersHealthy();
 
     // ── Render 404 page ───────────────────────────────────────────────────
-    const hasCustom404 = findFileWithExtensions(path.join(pagesDir, "404"), fileMatcher);
-    const hasErrorPage = findFileWithExtensions(path.join(pagesDir, "_error"), fileMatcher);
-    if (hasCustom404 || hasErrorPage) {
+    const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
+    const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
+    for (const locale of config.i18n?.locales ?? [undefined]) {
+      if (!hasCustom404 && !hasErrorPage) break;
       try {
-        const notFoundRes = await renderPage(hasCustom404 ? "/404" : NOT_FOUND_SENTINEL_PATH);
+        const notFoundRes = await renderPage(
+          localizePagesPath(hasCustom404 ? "/404" : PRERENDER_NOT_FOUND_PATH, locale, config.i18n),
+          hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
+        );
+        // Same rule as the page loop: a conditional rewrite of the 404 path to
+        // another file, API, or page must not become the deployment-wide 404.
+        if (
+          mode === "default" &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0"
+        ) {
+          void notFoundRes.body?.cancel().catch(() => {});
+          continue;
+        }
         const contentType = notFoundRes.headers.get("content-type") ?? "";
         if (notFoundRes.status === 404 && contentType.includes("text/html")) {
           const html404 = await notFoundRes.text();
-          const fullPath = path.join(outDir, "404.html");
-          fs.writeFileSync(fullPath, html404, "utf-8");
+          const pathname = localizePagesPath("/404", locale, config.i18n);
+          let outputFiles: string[];
+          if (pathname === "/404") {
+            outputFiles = emitStatic404Files(outDir, html404, config.trailingSlash);
+          } else {
+            const outputPath = getOutputPath(pathname, config.trailingSlash);
+            const fullPath = path.join(outDir, outputPath);
+            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+            fs.writeFileSync(fullPath, html404, "utf8");
+            outputFiles = [outputPath];
+          }
           results.push({
             route: "/404",
             status: "rendered",
-            outputFiles: ["404.html"],
+            outputFiles,
             revalidate: false,
             router: "pages",
+            headers: { "content-type": contentType },
+            ...(pathname !== "/404" ? { path: pathname } : {}),
+            ...(locale ? { locale } : {}),
           });
         }
       } catch (e) {
         // No custom 404. When the render-worker pool is active, a transport
         // failure here is still captured by assertHealthy() below so a crashed
         // worker cannot silently skip an existing custom 404.
-        renderPool?.recordRenderError(e);
+        recordRenderError(e);
       }
     }
-    renderPool?.assertHealthy();
+    assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
     if (!skipManifest)
@@ -1004,9 +1452,7 @@ export async function prerenderPages({
     try {
       if (renderPool) await renderPool.close();
       setCacheHandler(previousHandler);
-      if (ownedProdServerHandle) {
-        await new Promise<void>((resolve) => ownedProdServerHandle!.server.close(() => resolve()));
-      }
+      if (ownedProdServerHandle) await ownedProdServerHandle.close();
     } finally {
       restorePrerenderPhase();
     }
@@ -1019,11 +1465,11 @@ export async function prerenderPages({
  * Starts a local production server and fetches every static/ISR route via HTTP.
  * Works for both plain Node and Cloudflare Workers builds — the CF Workers bundle
  * (`dist/server/index.js`) is a standard Node-compatible server entry, so no
- * wrangler/miniflare is needed. Writes HTML files, `.rsc` files, and
+ * wrangler/miniflare is needed. Writes HTML files, Flight payloads, and
  * `vinext-prerender.json` to `outDir`.
  *
  * If the bundle does not exist, an error is thrown directing the user to run
- * `vinext build` first.
+ * `vite build` first.
  *
  * Speculative static rendering: routes classified as 'unknown' (no explicit
  * config, non-dynamic URL) are attempted with an empty headers/cookies context.
@@ -1037,6 +1483,8 @@ export async function prerenderApp({
   config,
   mode,
   rscBundlePath,
+  serverDir = path.dirname(rscBundlePath),
+  buildOutDir = path.dirname(serverDir),
   ...options
 }: PrerenderAppOptionsInternal): Promise<PrerenderResult> {
   const manifestDir = options.manifestDir ?? outDir;
@@ -1056,17 +1504,23 @@ export async function prerenderApp({
   // shared hybrid server.
   const restorePrerenderPhase = enterPrerenderPhase();
 
-  const serverDir = path.dirname(rscBundlePath);
-
   let rscHandler: (request: Request) => Promise<Response>;
   let staticParamsMap: StaticParamsMap = {};
   // ownedProdServer: a prod server we started ourselves and must close in finally.
   // When the caller passes options._prodServer we use that and do NOT close it.
-  let ownedProdServerHandle: { server: HttpServer; port: number } | null = null;
+  let ownedProdServerHandle = null as PrerenderProdServer | null;
   // Forked render-server pool (declared out here so the finally can close it).
   let renderPool: PrerenderServerPool | null = null;
+  const recordRenderError = (err: unknown): void => {
+    renderPool?.recordRenderError(err);
+    (ownedProdServerHandle ?? options._prodServer)?.recordRenderError?.(err);
+  };
+  const assertRenderServersHealthy = (): void => {
+    renderPool?.assertHealthy();
+    (ownedProdServerHandle ?? options._prodServer)?.assertHealthy?.();
+  };
   // Render servers the per-route fetches are load-balanced across. Starts as the
-  // single in-process server; repointed at the forked pool below for large apps.
+  // single prerender server; repointed at the forked pool below for large apps.
   let renderPorts: number[] = [];
   let renderRoundRobin = 0;
 
@@ -1082,24 +1536,23 @@ export async function prerenderApp({
       console.warn(
         "[vinext] Warning: prerender secret not found. " +
           "/__vinext/prerender/* endpoints will return 403 and generateStaticParams will not be called. " +
-          "Run `vinext build` to regenerate the secret.",
+          "Run `vite build` to regenerate the secret.",
       );
     }
 
     // Use caller-provided prod server if available; otherwise start our own.
-    const prodServer: { server: HttpServer; port: number } = options._prodServer
-      ? options._prodServer
-      : await (async () => {
-          const srv = await startProdServer({
-            port: 0,
-            host: "127.0.0.1",
-            outDir: path.dirname(serverDir),
-            noCompression: true,
-            purpose: "prerender",
-          });
-          ownedProdServerHandle = srv;
-          return srv;
-        })();
+    // Assigned in this function body (not a nested closure) so the finally
+    // sees ownedProdServerHandle as possibly set rather than narrowed to null.
+    let prodServer: SharedPrerenderProdServer;
+    if (options._prodServer) {
+      prodServer = options._prodServer;
+    } else {
+      ownedProdServerHandle = await startPrerenderProdServer(buildOutDir, {
+        rscEntryPath: rscBundlePath,
+        serverDir,
+      });
+      prodServer = ownedProdServerHandle;
+    }
 
     const baseUrl = `http://127.0.0.1:${prodServer.port}`;
     renderPorts = [prodServer.port];
@@ -1109,7 +1562,7 @@ export async function prerenderApp({
 
     rscHandler = (req: Request) => {
       // Forward the request to a prod server (round-robin across the render
-      // pool when one was forked; otherwise the single in-process server).
+      // pool when one was forked; otherwise the single prerender server).
       // `redirect: "manual"` ensures pages that call `redirect()` surface as
       // their original 3xx response — otherwise fetch follows the Location
       // header server-side, the prerender harness sees a 200 for the
@@ -1151,14 +1604,19 @@ export async function prerenderApp({
     staticParamsMap = new Proxy({} as typeof staticParamsMap, {
       get(_target, pattern: string) {
         return async ({ params }: { params: Record<string, string | string[]> }) => {
-          const cacheKey = `${pattern}\0${JSON.stringify(params)}`;
+          // Keeps a parent's own undefined param, which Next.js passes through.
+          const parentParamsJson = JSON.stringify(paramsToJson(params));
+          const cacheKey = `${pattern}\0${parentParamsJson}`;
           const cached = staticParamsCache.get(cacheKey);
           if (cached !== undefined) return cached;
           const request = (async () => {
             const search = new URLSearchParams({ pattern });
             if (Object.keys(params).length > 0) {
-              search.set("parentParams", JSON.stringify(params));
+              search.set("parentParams", parentParamsJson);
             }
+            // Next.js fails an export on any empty generateStaticParams result,
+            // so a composed resolver must not pass parents through one.
+            if (mode === "export") search.set("rejectEmptyResults", "1");
             const res = await fetch(`${baseUrl}/__vinext/prerender/static-params?${search}`, {
               headers: secretHeaders,
             });
@@ -1180,8 +1638,8 @@ export async function prerenderApp({
               );
               return null;
             }
-            if (text === "null") return null;
-            return JSON.parse(text) as Record<string, string | string[]>[];
+            if (res.status === 204 || text === "null") return null;
+            return staticParamsFromJson(JSON.parse(text)) as Record<string, string | string[]>[];
           })();
           // Only cache on success — a rejected or error promise must not poison
           // subsequent lookups for the same route/params combo.
@@ -1283,19 +1741,32 @@ export async function prerenderApp({
             continue;
           }
 
-          const parentParamSets = await resolveParentParams(route, staticParamsMap);
+          const parentParamSets = await resolveParentParams(route, staticParamsMap, {
+            staticExport: mode === "export",
+          });
           let paramSets: Record<string, string | string[]>[] | null;
 
           if (parentParamSets.length > 0) {
             paramSets = [];
             for (const parentParams of parentParamSets) {
               const childResults = await generateStaticParamsFn({ params: parentParams });
-              // null means route has no generateStaticParams (CF Workers Proxy case)
+              // null means the route's own segments have no generateStaticParams
+              // (CF Workers Proxy case), so its layouts' params stand alone.
               if (childResults === null) {
-                paramSets = null;
+                paramSets = layoutOnlyParamSets(route, parentParamSets);
                 break;
               }
               if (Array.isArray(childResults)) {
+                if (mode === "export" && childResults.length === 0) {
+                  throw emptyStaticExportParamsError(route.pattern);
+                }
+                // As for a layout, an empty own result passes the parent set
+                // through (build/static-paths/app.ts generateRouteStaticParams);
+                // routeStaticParamSets below still drops it if incomplete.
+                if (childResults.length === 0) {
+                  (paramSets as Record<string, string | string[]>[]).push(parentParams);
+                  continue;
+                }
                 for (const childParams of childResults) {
                   (paramSets as Record<string, string | string[]>[]).push({
                     ...parentParams,
@@ -1307,9 +1778,28 @@ export async function prerenderApp({
                 break;
               }
             }
+            // Check every final set, layout-only or composed with the page,
+            // against the route before building its URL.
+            if (paramSets !== null) {
+              paramSets = routeStaticParamSets(route, paramSets, {
+                partialPrerender: config.cacheComponents === true,
+                staticExport: mode === "export",
+              });
+            }
           } else {
             const results = await generateStaticParamsFn({ params: {} });
-            paramSets = Array.isArray(results) || results === null ? results : [];
+            if (mode === "export" && Array.isArray(results) && results.length === 0) {
+              throw emptyStaticExportParamsError(route.pattern);
+            }
+            // The resolver can reach the page after an empty layout result at
+            // the same pattern, so check these sets against the route too.
+            paramSets =
+              results === null
+                ? null
+                : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
+                    partialPrerender: config.cacheComponents === true,
+                    staticExport: mode === "export",
+                  });
           }
 
           // null: route has no generateStaticParams (CF Workers Proxy returned null)
@@ -1327,8 +1817,13 @@ export async function prerenderApp({
           }
 
           if (paramSets.length === 0) {
-            // Empty params — skip with warning
-            results.push({ route: route.pattern, status: "skipped", reason: "no-static-params" });
+            // No concrete artifact is emitted, but the route remains SSG and
+            // may be generated on demand at runtime.
+            results.push({
+              route: route.pattern,
+              status: "skipped",
+              reason: "empty-static-params",
+            });
             continue;
           }
 
@@ -1388,6 +1883,7 @@ export async function prerenderApp({
             }
           }
         } catch (e) {
+          recordRenderError(e);
           const err = e as Error;
           const detail = config.enablePrerenderSourceMaps
             ? getErrorMessageWithStack(err)
@@ -1396,9 +1892,12 @@ export async function prerenderApp({
             route: route.pattern,
             status: "error",
             error: `Failed to call generateStaticParams(): ${detail}`,
-            // Only a thrown user generateStaticParams (a 500 from the endpoint) is
-            // fatal to the build; transport/fetch failures stay non-fatal. #1982
-            ...(e instanceof PrerenderUserFunctionError ? { fatal: true as const } : {}),
+            // Only a thrown user generateStaticParams (a 500 from the endpoint) or
+            // a result that breaks the route's param contract is fatal to the
+            // build; transport/fetch failures stay non-fatal. #1982
+            ...(e instanceof PrerenderUserFunctionError || e instanceof InvalidStaticParamsError
+              ? { fatal: true as const }
+              : {}),
           });
         }
       } else if (type === "unknown") {
@@ -1498,22 +1997,24 @@ export async function prerenderApp({
             rscHandler(request),
           );
           if (!response.ok) {
+            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             await response.body?.cancel();
             return {
               route: routePattern,
               status: "error",
               error: `Metadata route returned ${response.status}`,
+              ...(fatal ? { fatal: true as const } : {}),
             };
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
-          if (!isMetadataResponseCacheable(response)) {
+          const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
+          if (requestCacheLife?.revalidate === 0) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
 
-          const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
           const collectedTags = readPrerenderCacheTagsHeader(response.headers);
-          const cacheValue = await buildAppRouteCacheValue(response);
+          const cacheValue = await buildAppRouteCacheValue(response, cacheControl);
           cacheValue.headers[VINEXT_METADATA_ROUTE_CACHE_HEADER] = "1";
           const outputPath = getAppRouteOutputPath(urlPath);
           const fullPath = path.join(outDir, outputPath);
@@ -1522,7 +2023,7 @@ export async function prerenderApp({
 
           const renderedCacheControl = resolveRenderedCacheControl(
             requestCacheLife ?? {},
-            cacheControl,
+            "",
             config.expireTime,
           );
           const renderedRevalidate = renderedCacheControl.revalidate ?? false;
@@ -1564,7 +2065,23 @@ export async function prerenderApp({
         if (isSpeculative) {
           htmlHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
         }
-        const htmlRequest = new Request(`http://localhost${urlPath}`, { headers: htmlHeaders });
+        // Match Next.js's export worker: when trailingSlash is enabled, render
+        // the canonical slash form instead of letting the request pipeline
+        // return a 308 that the exporter would misclassify as a failed route.
+        // Keep urlPath unchanged for route and manifest identity. Exported
+        // artifacts are rooted under basePath alongside the client assets so
+        // an ordinary static host can serve the output tree verbatim.
+        // Ported from Next.js: packages/next/src/export/worker.ts
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        const routeRequestPath =
+          config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+        const requestPath =
+          config.basePath && routeRequestPath === "/" && !config.trailingSlash
+            ? config.basePath
+            : `${config.basePath ?? ""}${routeRequestPath}`;
+        const htmlRequest = new Request(`http://localhost${requestPath}`, {
+          headers: htmlHeaders,
+        });
         const htmlRender = await runWithHeadersContext(
           headersContextFromRequest(htmlRequest),
           async () => {
@@ -1573,16 +2090,26 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            if (!response.ok || cacheControl.includes("no-store")) {
+            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+            // As in Next.js's build, the page's own special error that
+            // escaped the shell is written with its status and location.
+            const specialError =
+              mode === "export" ? null : readPrerenderSpecialErrorHeader(response.headers);
+            const isSpecialError = specialError !== null;
+            const ok = response.ok || isSpecialError;
+            if (!ok || cacheControl.includes("no-store")) {
               await response.body?.cancel();
               return {
                 cacheControl,
                 linkHeader,
                 html: null,
-                ok: response.ok,
+                ok,
                 requestCacheLife: null,
                 tags: [],
                 status: response.status,
+                fatal,
+                specialErrorLocation: null,
+                isSpecialError,
               };
             }
 
@@ -1599,18 +2126,22 @@ export async function prerenderApp({
               requestCacheLife: responseCacheLife ?? processCacheLife,
               status: response.status,
               tags: cacheTags,
+              fatal: false,
+              specialErrorLocation: specialError?.location ?? null,
+              isSpecialError,
             };
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
         if (!htmlRender.ok) {
-          if (isSpeculative) {
+          if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           return {
             route: routePattern,
             status: "error",
             error: `RSC handler returned ${htmlRender.status}`,
+            ...(htmlRender.fatal ? { fatal: true as const } : {}),
           };
         }
 
@@ -1636,15 +2167,17 @@ export async function prerenderApp({
           : htmlRender.html;
 
         // Reconstruct the RSC payload from the inline bootstrap chunks already
-        // streamed into the HTML body. The generated RSC entry performs
-        // framing-aware hint normalization at the stream source, so the
-        // resulting `.rsc` file contains the same Flight bytes.
+        // streamed into the HTML body. The embedded chunks rebuild React's
+        // stream byte for byte, so the resulting Flight artifact contains the
+        // same bytes.
         //
         // Falls back to a second invocation with `RSC: 1` when the HTML has
         // no chunk scripts at all — covers cases where middleware
         // short-circuits the App Router pipeline with a custom 200 HTML
         // response that never went through createRscEmbedTransform.
-        let rscData = extractRscPayloadFromPrerenderedHtml(html);
+        // A special error's document embeds its boundary's payload, not the
+        // page's, so the page's comes from an RSC request, as on a runtime miss.
+        let rscData = htmlRender.isSpecialError ? null : extractRscPayloadFromPrerenderedHtml(html);
         if (rscData === null) {
           const rscHeaders = new Headers({ Accept: "text/x-component", RSC: "1" });
           if (prerenderRouteParamsHeader !== null) {
@@ -1653,9 +2186,12 @@ export async function prerenderApp({
           if (isSpeculative) {
             rscHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
           }
-          const rscRequest = new Request(`http://localhost${urlPath}`, {
-            headers: rscHeaders,
-          });
+          // The RSC request carries its cache-busting `_rsc` param, which an
+          // App page's RSC request otherwise redirects to add.
+          const rscRequest = new Request(
+            `http://localhost${await createRscRequestUrl(requestPath, rscHeaders)}`,
+            { headers: rscHeaders },
+          );
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
@@ -1671,14 +2207,24 @@ export async function prerenderApp({
         const outputFiles: string[] = [];
 
         // Write HTML
-        const htmlOutputPath = getOutputPath(urlPath, config.trailingSlash);
+        const htmlOutputPath = getOutputPath(
+          urlPath,
+          config.trailingSlash,
+          mode === "export" ? config.basePath : "",
+        );
         const htmlFullPath = path.join(outDir, htmlOutputPath);
         fs.mkdirSync(path.dirname(htmlFullPath), { recursive: true });
         fs.writeFileSync(htmlFullPath, html, "utf-8");
         outputFiles.push(htmlOutputPath);
 
-        // Write RSC payload (.rsc file)
-        const rscOutputPath = getRscOutputPath(urlPath);
+        // Next.js writes export-mode Flight payloads as `.txt` so a plain
+        // static host serves a portable `text/plain` content type. Normal
+        // server prerenders retain vinext's internal `.rsc` artifact shape.
+        const rscOutputPath = getRscOutputPath(urlPath, {
+          mode,
+          trailingSlash: config.trailingSlash,
+          basePath: mode === "export" ? config.basePath : "",
+        });
         const rscFullPath = path.join(outDir, rscOutputPath);
         fs.mkdirSync(path.dirname(rscFullPath), { recursive: true });
         fs.writeFileSync(rscFullPath, rscData);
@@ -1710,12 +2256,22 @@ export async function prerenderApp({
           ...(renderedStale === undefined ? {} : { stale: renderedStale }),
           router: "app",
           ...(htmlRender.tags.length > 0 ? { tags: htmlRender.tags } : {}),
-          ...(htmlRender.linkHeader ? { headers: { link: htmlRender.linkHeader } } : {}),
+          ...(htmlRender.linkHeader || htmlRender.specialErrorLocation !== null
+            ? {
+                headers: {
+                  ...(htmlRender.linkHeader ? { link: htmlRender.linkHeader } : {}),
+                  ...(htmlRender.specialErrorLocation !== null
+                    ? { location: htmlRender.specialErrorLocation }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(htmlRender.isSpecialError ? { responseStatus: htmlRender.status } : {}),
           ...(urlPath !== routePattern ? { path: urlPath } : {}),
           ...(isFallback ? { fallback: true } : {}),
         };
       } catch (e) {
-        renderPool?.recordRenderError(e);
+        recordRenderError(e);
         if (isSpeculative) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
@@ -1734,7 +2290,12 @@ export async function prerenderApp({
     if (!options._prodServer && prerenderPoolAvailable()) {
       const poolSize = resolvePrerenderPoolSize(urlsToRender.length, concurrency);
       if (poolSize > 1) {
-        renderPool = await startOptionalPrerenderServerPool(path.dirname(serverDir), poolSize);
+        renderPool = await startOptionalPrerenderServerPool(
+          buildOutDir,
+          poolSize,
+          rscBundlePath,
+          serverDir,
+        );
         if (renderPool) renderPorts = renderPool.ports;
       }
     }
@@ -1754,32 +2315,37 @@ export async function prerenderApp({
 
     // Fail loudly if a render worker crashed mid-build (otherwise its routes
     // fail with connection errors recorded as non-fatal → partial output).
-    renderPool?.assertHealthy();
+    assertRenderServersHealthy();
 
     const outputFiles =
       mode === "export" && metadataRoutes.length > 0
-        ? emitStaticMetadataFiles(metadataRoutes, outDir)
+        ? emitStaticMetadataFiles(metadataRoutes, outDir, config.basePath)
         : [];
 
     // ── Render 404 page ───────────────────────────────────────────────────────
-    // Fetch a known-nonexistent URL to get the App Router's not-found response.
-    // The RSC handler returns 404 with full HTML for the not-found.tsx page (or
-    // the default Next.js 404). Write it to 404.html for static deployment.
+    // Fetch the not-found path, which no route matches while prerendering, to
+    // get the App Router's not-found response. The RSC handler returns 404
+    // with full HTML for the not-found.tsx page (or the default Next.js 404).
+    // Write it to 404.html for static deployment.
     try {
-      const notFoundRequest = new Request(`http://localhost${NOT_FOUND_SENTINEL_PATH}`);
+      const notFoundPath =
+        config.trailingSlash && !PRERENDER_NOT_FOUND_PATH.endsWith("/")
+          ? `${PRERENDER_NOT_FOUND_PATH}/`
+          : PRERENDER_NOT_FOUND_PATH;
+      const notFoundRequest = new Request(
+        `http://localhost${config.basePath ?? ""}${notFoundPath}`,
+        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+      );
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
       if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
-        const fullPath = path.join(outDir, "404.html");
-        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-        fs.writeFileSync(fullPath, html404, "utf-8");
         results.push({
           route: "/404",
           status: "rendered",
-          outputFiles: ["404.html"],
+          outputFiles: emitStatic404Files(outDir, html404, config.trailingSlash),
           revalidate: false,
           router: "app",
         });
@@ -1789,9 +2355,9 @@ export async function prerenderApp({
       // failure here is still captured by assertHealthy() below so a crashed
       // worker cannot silently skip an existing custom 404 (mirrors the
       // Pages Router 404 path).
-      renderPool?.recordRenderError(e);
+      recordRenderError(e);
     }
-    renderPool?.assertHealthy();
+    assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
     if (!skipManifest)
@@ -1808,9 +2374,7 @@ export async function prerenderApp({
     try {
       if (renderPool) await renderPool.close();
       setCacheHandler(previousHandler);
-      if (ownedProdServerHandle) {
-        await new Promise<void>((resolve) => ownedProdServerHandle!.server.close(() => resolve()));
-      }
+      if (ownedProdServerHandle) await ownedProdServerHandle.close();
     } finally {
       restorePrerenderPhase();
     }
@@ -1866,6 +2430,20 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
       cacheLife.stale === undefined
       ? null
       : cacheLife;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the special-error marker: the page's stored headers, or null. */
+function readPrerenderSpecialErrorHeader(headers: Headers): { location: string | null } | null {
+  const value = headers.get(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER);
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const location = (parsed as { location?: unknown }).location;
+    return { location: typeof location === "string" ? location : null };
   } catch {
     return null;
   }
@@ -1934,6 +2512,9 @@ export function writePrerenderIndex(
         ...(r.routeSegments ? { routeSegments: r.routeSegments } : {}),
         ...(r.headers ? { headers: r.headers } : {}),
         ...(typeof r.responseStatus === "number" ? { responseStatus: r.responseStatus } : {}),
+        ...(r.notFound ? { notFound: true as const } : {}),
+        ...(r.redirectProps ? { redirectProps: r.redirectProps } : {}),
+        ...(r.locale ? { locale: r.locale } : {}),
         ...(r.path ? { path: r.path } : {}),
         ...(r.fallback ? { fallback: true } : {}),
       };

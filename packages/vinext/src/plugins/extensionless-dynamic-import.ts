@@ -2,22 +2,24 @@ import MagicString from "magic-string";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
-import { parseAst, type Alias, type Plugin } from "vite";
+import type { Alias, ESTree, Plugin } from "vite";
 import {
   DYNAMIC_IMPORT_PRESCAN,
-  hasRange,
-  isAstRecord,
-  nodeArray,
+  parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
   walkAst,
-  type AstRecord,
 } from "./ast-utils.js";
 import { createTransformCache } from "./transform-cache.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
-import { escapeRegExp } from "../utils/regex.js";
+import {
+  escapeRegExp,
+  exactRegExpLiteral,
+  prefixRegExpLiteral,
+  queryAwareExactRegExpLiteral,
+} from "../utils/regex.js";
 
 const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
 type ExtensionlessImport = {
@@ -122,9 +124,9 @@ function transformExtensionlessImports(
 ): TransformResult {
   const lang = scriptParserLanguage(id)!;
 
-  let ast: unknown;
+  let ast: ESTree.Program;
   try {
-    ast = parseAst(code, { lang });
+    ast = parseProgram(code, { lang });
   } catch {
     return null;
   }
@@ -148,7 +150,7 @@ function transformExtensionlessImports(
 }
 
 function collectExtensionlessImports(
-  ast: unknown,
+  ast: ESTree.Program,
   code: string,
   config: TransformConfig,
   id: string,
@@ -166,19 +168,17 @@ function collectExtensionlessImports(
 }
 
 function parseExtensionlessImport(
-  node: AstRecord,
+  node: ESTree.Node,
   code: string,
   config: TransformConfig,
   id: string,
 ): ExtensionlessImport | null {
-  if (node.type !== "ImportExpression" || !hasRange(node)) return null;
+  if (node.type !== "ImportExpression") return null;
   if (node.options != null) return null;
   const source = node.source;
-  if (!isAstRecord(source) || source.type !== "TemplateLiteral" || !hasRange(source)) return null;
-  if (nodeArray(source.expressions).length === 0) return null;
+  if (source.type !== "TemplateLiteral" || source.expressions.length === 0) return null;
 
-  const quasis = nodeArray(source.quasis);
-  const quasiTexts = quasis.map(templateElementText);
+  const quasiTexts = source.quasis.map(templateElementText);
   if (quasiTexts.some((text) => text == null)) return null;
   const texts = quasiTexts as string[];
   const first = texts[0];
@@ -245,6 +245,7 @@ function resolvePackageImport(
   if (matchedExport === null) return null;
 
   const { keyMatch, exportValue } = matchedExport;
+  const packageRoot = resolveRealDirectory(packageInfo.packageRoot);
   for (const target of resolveExportTargets(exportValue, exportConditions)) {
     if (!target.startsWith("./")) continue;
     const targetParts = decodePackageTarget(target);
@@ -254,13 +255,13 @@ function resolvePackageImport(
     const decodedCapture = decodeRequestCapturePattern(keyMatch.capture);
     if (decodedCapture === null) continue;
     const absoluteGlob = path.resolve(
-      packageInfo.packageRoot,
+      packageRoot,
       `${targetPrefix.slice(2)}${decodedCapture}${targetSuffix}`,
     );
-    const absolutePrefix = path.resolve(packageInfo.packageRoot, targetPrefix.slice(2));
+    const absolutePrefix = path.resolve(packageRoot, targetPrefix.slice(2));
     if (
-      !isWithinPackage(packageInfo.packageRoot, absoluteGlob) ||
-      !isWithinPackage(packageInfo.packageRoot, absolutePrefix)
+      !isWithinPackage(packageRoot, absoluteGlob) ||
+      !isWithinPackage(packageRoot, absolutePrefix)
     ) {
       continue;
     }
@@ -375,8 +376,28 @@ function aliasesMayMatch(aliases: readonly Alias[], requestPattern: string): boo
   const requestPrefix = requestPattern.slice(0, requestPattern.indexOf("*"));
   return aliases.some((alias) => {
     const { find } = alias;
-    // Arbitrary regular-expression/template intersection is not decidable.
-    if (find instanceof RegExp) return !isViteInternalAlias(alias);
+    if (find instanceof RegExp) {
+      // Exact tsconfig `paths` keys are anchored literals: `^key$`.
+      const literal = exactRegExpLiteral(find);
+      if (literal !== null) return matchesTemplatePattern(requestPattern, literal);
+      // Exact tsconfig `paths` keys: `^key(?=[?#]|$)` matches `key`, `key?*`
+      // and `key#*`, and the dynamic part can supply the `?` or `#`.
+      const queryAwareLiteral = queryAwareExactRegExpLiteral(find);
+      if (queryAwareLiteral !== null) {
+        return (
+          matchesTemplatePattern(requestPattern, queryAwareLiteral) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}?*`) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}#*`)
+        );
+      }
+      // Declaration-only wildcard keys match below a literal prefix: `^key/`.
+      const prefix = prefixRegExpLiteral(find);
+      if (prefix !== null) {
+        return requestPrefix.startsWith(prefix) || prefix.startsWith(requestPrefix);
+      }
+      // Arbitrary regular-expression/template intersection is not decidable.
+      return !isViteInternalAlias(alias);
+    }
     if (matchesTemplatePattern(requestPattern, find)) return true;
     const aliasPrefix = `${find}/`;
     return requestPrefix.startsWith(aliasPrefix) || aliasPrefix.startsWith(requestPrefix);
@@ -626,7 +647,10 @@ function buildPackageGlobPatterns(
 }
 
 function resolveImporterDirectory(id: string): string {
-  const directory = path.dirname(id.split(/[?#]/, 1)[0]);
+  return resolveRealDirectory(path.dirname(id.split(/[?#]/, 1)[0]));
+}
+
+function resolveRealDirectory(directory: string): string {
   try {
     return toSlash(fs.realpathSync.native(directory));
   } catch {
@@ -666,11 +690,8 @@ function isImportPrefix(value: string): boolean {
   return true;
 }
 
-function templateElementText(value: unknown): string | null {
-  if (!isAstRecord(value) || value.type !== "TemplateElement") return null;
-  const templateValue = value.value;
-  if (typeof templateValue !== "object" || templateValue === null) return null;
-  const cooked = Reflect.get(templateValue, "cooked");
+function templateElementText(value: ESTree.TemplateElement): string | null {
+  const { cooked } = value.value;
   return typeof cooked === "string" ? cooked : null;
 }
 

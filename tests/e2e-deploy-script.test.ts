@@ -4,9 +4,27 @@ import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vite-plus/test";
 
 describe("Next.js deploy harness", () => {
+  it("initializes cloned ecosystem repos before invoking Vite", () => {
+    const workflow = fs.readFileSync(path.resolve(".github/workflows/ecosystem-run.yml"), "utf8");
+    const script = fs.readFileSync(path.resolve("scripts/test-repos.sh"), "utf8");
+    const initCommand = "vinext init --platform=node --skip-check --no-install";
+
+    expect(workflow.indexOf(initCommand)).toBeGreaterThan(workflow.indexOf("Install vinext"));
+    expect(workflow.indexOf(initCommand)).toBeLessThan(workflow.indexOf("vite build"));
+    expect(script.indexOf(initCommand)).toBeGreaterThan(script.indexOf("npm install vinext"));
+    expect(script.slice(script.indexOf(initCommand))).toContain("./node_modules/.bin/vite build");
+    expect(script.indexOf(initCommand)).toBeLessThan(script.indexOf("npx vite dev"));
+    expect(workflow.slice(workflow.indexOf(initCommand))).toMatch(
+      /vinext init[^\n]+--no-install\n\s+npm install --legacy-peer-deps/,
+    );
+    expect(script.slice(script.indexOf(initCommand))).toMatch(
+      /vinext init[^\n]+--no-install[^\n]*\n[\s\S]*?npm install --legacy-peer-deps/,
+    );
+  });
+
   it("enables Next.js test-only client instrumentation in deploy shards", () => {
     const workflow = fs.readFileSync(
-      path.resolve(".github/workflows/nextjs-deploy-suite.yml"),
+      path.resolve(".github/workflows/nextjs-deploy-suite-run.yml"),
       "utf8",
     );
     const deployShard = workflow.match(
@@ -16,6 +34,26 @@ describe("Next.js deploy harness", () => {
     expect(deployShard).toBeDefined();
     expect(deployShard).toContain("NEXT_TEST_MODE: deploy");
     expect(deployShard).toContain("__NEXT_TEST_MODE: e2e");
+  });
+
+  it("keeps historical compatibility backfills explicit and isolated", () => {
+    const workflow = fs.readFileSync(
+      path.resolve(".github/workflows/nextjs-deploy-suite-run.yml"),
+      "utf8",
+    );
+
+    expect(workflow).toContain("backfill-date:");
+    expect(workflow).toContain("Backfills require a full 40-character vinext commit SHA");
+    expect(workflow).toContain("path: historical-vinext");
+    expect(workflow).toContain("VINEXT_HARNESS_DIR: ${{ github.workspace }}");
+    expect(workflow).toContain(
+      "VINEXT_FALLBACK_BUILD_ID: ${{ inputs.backfill-date && inputs.vinext-ref || '' }}",
+    );
+    expect(workflow).toContain("`backfill:${backfillDate}:${process.env.VINEXT_REF}`");
+    expect(workflow).toContain("{ createdAt: backfillCreatedAt }");
+    expect(workflow).toMatch(
+      /if \[ -n "\$\{BACKFILL_DATE\}" \]; then\n\s+if \[ "\$\{EVENT_NAME\}" = workflow_dispatch \] && \[ "\$\{TRIGGER_REF\}" = refs\/heads\/main \]; then\n\s+results=true/,
+    );
   });
 
   it("does not recursively append failure diagnostics to deploy logs", () => {
@@ -88,11 +126,32 @@ describe("Next.js deploy harness", () => {
       fs.mkdirSync(path.join(workspaceRoot, "packages/vinext/dist"), { recursive: true });
       fs.mkdirSync(path.join(workspaceRoot, "packages/cloudflare/dist"), { recursive: true });
       fs.mkdirSync(path.join(workspaceRoot, "packages/types/next"), { recursive: true });
+      for (const packageName of ["react", "react-dom", "react-server-dom-webpack"]) {
+        const packageRoot = path.join(
+          workspaceRoot,
+          packageName === "react-server-dom-webpack"
+            ? "packages/vinext/node_modules"
+            : "node_modules",
+          packageName,
+        );
+        fs.mkdirSync(packageRoot, { recursive: true });
+        fs.writeFileSync(
+          path.join(packageRoot, "package.json"),
+          JSON.stringify({ name: packageName, version: "19.2.7" }),
+        );
+      }
       fs.writeFileSync(
         path.join(workspaceRoot, "packages/types/next/index.d.ts"),
         'declare module "next" {}\n',
       );
-      fs.writeFileSync(path.join(appRoot, "package.json"), '{"name":"fixture"}\n');
+      fs.mkdirSync(path.join(appRoot, "app"));
+      fs.writeFileSync(
+        path.join(appRoot, "package.json"),
+        JSON.stringify({
+          name: "fixture",
+          dependencies: { react: "latest", "react-dom": "^19.0.0" },
+        }),
+      );
 
       execFileSync(process.execPath, ["-e", injection!], {
         cwd: appRoot,
@@ -112,9 +171,13 @@ describe("Next.js deploy harness", () => {
       const localTypes = JSON.parse(
         fs.readFileSync(path.join(appRoot, ".vinext-local-types-package/package.json"), "utf8"),
       );
+      const fixture = JSON.parse(fs.readFileSync(path.join(appRoot, "package.json"), "utf8"));
       expect(localVinext.dependencies["@vinext/types"]).toBe("file:../.vinext-local-types-package");
       expect(localCloudflare.peerDependencies.vinext).toBe("file:../.vinext-local-package");
       expect(localTypes.name).toBe("@vinext/types");
+      expect(fixture.dependencies.react).toBe("19.2.7");
+      expect(fixture.dependencies["react-dom"]).toBe("19.2.7");
+      expect(fixture.devDependencies["react-server-dom-webpack"]).toBe("19.2.7");
       expect(fs.existsSync(path.join(appRoot, ".vinext-local-types-package/next/index.d.ts"))).toBe(
         true,
       );
@@ -123,10 +186,95 @@ describe("Next.js deploy harness", () => {
     }
   });
 
-  it("initializes fixtures for the Node deployment platform", () => {
+  it("materializes a historical vinext workspace without newer sibling packages", () => {
+    const repoRoot = path.resolve(".");
+    const script = fs.readFileSync(path.join(repoRoot, "scripts/e2e-deploy.sh"), "utf8");
+    const injection = script.match(
+      /node <<'EOF' >> "\$\{BUILD_LOG\}" 2>&1\n([\s\S]*?)\nEOF\n/,
+    )?.[1];
+    expect(injection).toBeDefined();
+
+    const tempRoot = fs.mkdtempSync(path.join(process.cwd(), ".e2e-deploy-history-test-"));
+    try {
+      const workspaceRoot = path.join(tempRoot, "workspace");
+      const appRoot = path.join(tempRoot, "app");
+      const vinextRoot = path.join(workspaceRoot, "packages/vinext");
+      fs.mkdirSync(path.join(vinextRoot, "dist"), { recursive: true });
+      fs.mkdirSync(appRoot, { recursive: true });
+      fs.writeFileSync(
+        path.join(workspaceRoot, "package.json"),
+        JSON.stringify({
+          private: true,
+          packageManager: "pnpm@10.30.0",
+          devDependencies: {
+            "@vitejs/plugin-rsc": "^0.5.19",
+            react: "19.2.4",
+            "react-dom": "19.2.4",
+            "react-server-dom-webpack": "19.2.4",
+            vite: "^7.3.1",
+          },
+          dependencies: { "@mdx-js/react": "^3.1.1", "@mdx-js/rollup": "^3.1.1" },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(workspaceRoot, "pnpm-workspace.yaml"),
+        "packages:\n  - packages/*\n",
+      );
+      fs.writeFileSync(
+        path.join(vinextRoot, "package.json"),
+        JSON.stringify({
+          name: "vinext",
+          version: "0.0.5",
+          type: "module",
+          main: "dist/index.js",
+          bin: { vinext: "./dist/cli.js" },
+          files: ["dist"],
+          peerDependencies: { react: "^19.2.4", "react-dom": "^19.2.4", vite: "^7.0.0" },
+          dependencies: { "@vitejs/plugin-rsc": "^0.5.19" },
+        }),
+      );
+      for (const packageName of ["react", "react-dom", "react-server-dom-webpack"]) {
+        const packageRoot = path.join(vinextRoot, "node_modules", packageName);
+        fs.mkdirSync(packageRoot, { recursive: true });
+        fs.writeFileSync(
+          path.join(packageRoot, "package.json"),
+          JSON.stringify({ name: packageName, version: "19.2.4" }),
+        );
+      }
+      fs.writeFileSync(path.join(appRoot, "package.json"), JSON.stringify({ name: "fixture" }));
+
+      execFileSync(process.execPath, ["-e", injection!], {
+        cwd: appRoot,
+        env: {
+          ...process.env,
+          VINEXT_DIR: workspaceRoot,
+          VINEXT_HARNESS_DIR: repoRoot,
+        },
+        stdio: "pipe",
+      });
+
+      const fixture = JSON.parse(fs.readFileSync(path.join(appRoot, "package.json"), "utf8"));
+      expect(fixture.devDependencies.vinext).toBe("file:.vinext-local-package");
+      expect(fixture.devDependencies.vite).toBe("^7.0.0");
+      expect(fs.existsSync(path.join(appRoot, ".vinext-local-package/package.json"))).toBe(true);
+      expect(fs.existsSync(path.join(appRoot, ".vinext-local-cloudflare-package"))).toBe(false);
+      expect(fs.existsSync(path.join(appRoot, ".vinext-local-types-package"))).toBe(false);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the direct Vite lifecycle without breaking historical backfills", () => {
     const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
 
-    expect(script).toContain('"${VINEXT_BIN}" init --platform=node --skip-check --force');
+    expect(script).toContain('if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then');
+    expect(script).toContain(
+      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1',
+    );
+    expect(script).toContain('"${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1');
+    expect(script).toContain(
+      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force --prerender',
+    );
   });
 
   it("runs the installed vinext binary directly after pnpm install", () => {
@@ -134,9 +282,16 @@ describe("Next.js deploy harness", () => {
 
     expect(script).toContain('VINEXT_BIN="./node_modules/.bin/vinext"');
     expect(script).toContain('if [ ! -x "${VINEXT_BIN}" ]; then');
-    expect(script).toContain('"${VINEXT_BIN}" build --prerender-all');
+    expect(script).toContain('VITE_BIN="./node_modules/.bin/vite"');
+    expect(script).toContain('"${VITE_BIN}" build');
     expect(script).toContain('"${VINEXT_BIN}" start --port "${PORT}" --hostname 127.0.0.1');
     expect(script).not.toContain("run_pnpm exec vinext");
+  });
+
+  it("falls back to the historical commit when old bundles have no build ID", () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+
+    expect(script).toContain("process.env.VINEXT_FALLBACK_BUILD_ID");
   });
 
   it("normalizes non-pnpm packageManager pins before pnpm install", () => {
@@ -152,7 +307,7 @@ describe("Next.js deploy harness", () => {
   it("removes install-time deprecation noise from application cliOutput", () => {
     const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
 
-    expect(script).toContain('"${VINEXT_DIR}/scripts/filter-e2e-install-log.sh"');
+    expect(script).toContain('"${VINEXT_HARNESS_DIR}/scripts/filter-e2e-install-log.sh"');
     expect(script).toContain('>> "${BUILD_LOG}"');
 
     const output = execFileSync("bash", ["scripts/filter-e2e-install-log.sh"], {

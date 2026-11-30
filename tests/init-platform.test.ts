@@ -6,6 +6,8 @@ import {
   parseDataCacheArg,
   parseCdnCacheArg,
   parseImageOptimizationArg,
+  parseNameArg,
+  parseResponseStoreModeArg,
   parsePrerenderArg,
   parseWarmCdnCacheArg,
   resolveCloudflareInitOptions,
@@ -27,20 +29,55 @@ describe("parsePlatformArg", () => {
   });
 });
 
+describe("parseNameArg", () => {
+  it("parses both supported flag forms", () => {
+    expect(parseNameArg(["--name", "storefront"])).toBe("storefront");
+    expect(parseNameArg(["--name=storefront-production-2"])).toBe("storefront-production-2");
+    expect(parseNameArg(["--platform=cloudflare"])).toBeUndefined();
+  });
+
+  it("rejects missing values", () => {
+    expect(() => parseNameArg(["--name"])).toThrow("--name requires a Worker name");
+    expect(() => parseNameArg(["--name", "--force"])).toThrow("--name requires a Worker name");
+    expect(() => parseNameArg(["--name="])).toThrow("--name requires a Worker name");
+  });
+
+  it.each([
+    "Storefront",
+    "store_front",
+    "store front",
+    "-storefront",
+    "storefront-",
+    "a".repeat(64),
+  ])("rejects the invalid Worker name %j", (name) => {
+    expect(() => parseNameArg([`--name=${name}`])).toThrow(`Invalid --name value "${name}"`);
+  });
+
+  it("accepts a Worker name at the length limit", () => {
+    expect(parseNameArg([`--name=${"a".repeat(63)}`])).toBe("a".repeat(63));
+  });
+});
+
 describe("Cloudflare init choices", () => {
   it("parses cache and image flags", () => {
     expect(parseDataCacheArg(["--data-cache=none"])).toBe("none");
+    expect(parseCdnCacheArg(["--cdn-cache=none"])).toBe("none");
     expect(parseCdnCacheArg(["--cdn-cache", "data-cache"])).toBe("data-cache");
+    expect(parseCdnCacheArg(["--cdn-cache=response-store"])).toBe("response-store");
     expect(parseCdnCacheArg(["--cdn-cache=workers-cache"])).toBe("workers-cache");
+    expect(parseCdnCacheArg(["--cdn-cache=static-assets"])).toBe("static-assets");
     expect(parseImageOptimizationArg(["--image-optimization=none"])).toBe("none");
+    expect(parseResponseStoreModeArg(["--response-store-mode=self-contained"])).toBe(
+      "self-contained",
+    );
   });
 
-  it("defaults to KV data, Workers Cache CDN, and Cloudflare Images", async () => {
+  it("defaults to no cache and Cloudflare Images", async () => {
     await expect(
       resolveCloudflareInitOptions([], { env: {}, isInteractive: false }),
     ).resolves.toEqual({
-      dataCache: "kv",
-      cdnCache: "workers-cache",
+      dataCache: "none",
+      cdnCache: "none",
       imageOptimization: "cloudflare-images",
     });
   });
@@ -48,7 +85,9 @@ describe("Cloudflare init choices", () => {
   it("tells agents to ask and rerun with public Cloudflare flags", async () => {
     await expect(
       resolveCloudflareInitOptions([], { env: { CODEX_THREAD_ID: "test" } }),
-    ).rejects.toThrow("--cdn-cache=..., --data-cache=..., and --image-optimization=...");
+    ).rejects.toThrow(
+      "--cdn-cache=..., --response-store-mode=..., --data-cache=..., and --image-optimization=...",
+    );
   });
 
   it("uses explicit Cloudflare choices in agent environments", async () => {
@@ -66,26 +105,38 @@ describe("Cloudflare init choices", () => {
     });
   });
 
+  it("accepts Static Assets non-interactively", async () => {
+    await expect(
+      resolveCloudflareInitOptions(
+        ["--cdn-cache=static-assets", "--data-cache=none", "--image-optimization=none"],
+        { env: { CODEX_THREAD_ID: "test" } },
+      ),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "static-assets",
+      imageOptimization: "none",
+    });
+  });
+
   it("requires agents to pass the CDN cache choice with other Cloudflare choices", async () => {
     await expect(
       resolveCloudflareInitOptions(["--data-cache=kv", "--image-optimization=none"], {
         env: { CODEX_THREAD_ID: "test" },
       }),
-    ).rejects.toThrow("--cdn-cache=..., --data-cache=..., and --image-optimization=...");
+    ).rejects.toThrow(
+      "--cdn-cache=..., --response-store-mode=..., --data-cache=..., and --image-optimization=...",
+    );
   });
 
   it("rejects legacy CDN cache choices", () => {
     expect(() => parseCdnCacheArg(["--cdn-cache=kv"])).toThrow(
-      "Expected workers-cache or data-cache",
-    );
-    expect(() => parseCdnCacheArg(["--cdn-cache=none"])).toThrow(
-      "Expected workers-cache or data-cache",
+      "Expected none or response-store or workers-cache or static-assets or data-cache",
     );
   });
 
   it("prompts for CDN cache before the other Cloudflare choices", async () => {
     const prompts: string[] = [];
-    const answers = ["2", "2", "2"];
+    const answers = ["yes", "2", "2", "2"];
     const output = new PassThrough();
     await expect(
       resolveCloudflareInitOptions([], {
@@ -99,19 +150,115 @@ describe("Cloudflare init choices", () => {
       }),
     ).resolves.toEqual({
       dataCache: "none",
-      cdnCache: "data-cache",
+      cdnCache: "workers-cache",
       imageOptimization: "none",
     });
     expect(prompts).toEqual([
-      "  Choose a CDN cache:\n    1. Workers Cache (default)\n    2. Data cache\n  CDN cache [1]: ",
+      "  Enable caching? [y/N]: ",
+      "  Choose a CDN cache:\n    1. Workers Response Store (default)\n    2. Workers Cache\n    3. Data cache\n    4. Static Assets (read-only)\n  CDN cache [1]: ",
       "  Choose a data cache:\n    1. Cloudflare KV (default)\n    2. None\n  Data cache [1]: ",
       "  Choose image optimization:\n    1. Cloudflare Images (default)\n    2. None\n  Image optimization [1]: ",
     ]);
-    expect(output.read()?.toString()).toBe("\n\n\n");
+    expect(output.read()?.toString()).toBe("\n\n\n\n");
+  });
+
+  it("offers the read-only Static Assets cache", async () => {
+    const answers = ["yes", "4", "2", "2"];
+    await expect(
+      resolveCloudflareInitOptions([], {
+        env: {},
+        isInteractive: true,
+        question: async () => answers.shift() ?? "",
+      }),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "static-assets",
+      imageOptimization: "none",
+    });
+  });
+
+  it("keeps caching disabled when the opt-in prompt is declined", async () => {
+    const prompts: string[] = [];
+    const output = new PassThrough();
+    await expect(
+      resolveCloudflareInitOptions([], {
+        env: {},
+        isInteractive: true,
+        output,
+        question: async (prompt) => {
+          prompts.push(prompt);
+          return "";
+        },
+      }),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "none",
+      imageOptimization: "cloudflare-images",
+    });
+    expect(prompts).toEqual([
+      "  Enable caching? [y/N]: ",
+      "  Choose image optimization:\n    1. Cloudflare Images (default)\n    2. None\n  Image optimization [1]: ",
+    ]);
+    expect(output.read()?.toString()).toBe("\n\n");
+  });
+
+  it("defaults to Workers Response Store after caching is enabled", async () => {
+    const answers = ["yes", "", "", ""];
+    await expect(
+      resolveCloudflareInitOptions([], {
+        env: {},
+        isInteractive: true,
+        question: async () => answers.shift() ?? "",
+      }),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "response-store",
+      imageOptimization: "cloudflare-images",
+      responseStoreMode: "service-binding",
+    });
+  });
+
+  it("lets interactive setup choose a self-contained Response Store", async () => {
+    const answers = ["yes", "1", "2", "2"];
+    await expect(
+      resolveCloudflareInitOptions([], {
+        env: {},
+        isInteractive: true,
+        question: async () => answers.shift() ?? "",
+      }),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "response-store",
+      imageOptimization: "none",
+      responseStoreMode: "self-contained",
+    });
+  });
+
+  it("accepts a Response Store mode non-interactively", async () => {
+    await expect(
+      resolveCloudflareInitOptions(
+        ["--response-store-mode=self-contained", "--image-optimization=none"],
+        { env: {}, isInteractive: false },
+      ),
+    ).resolves.toEqual({
+      dataCache: "none",
+      cdnCache: "response-store",
+      imageOptimization: "none",
+      responseStoreMode: "self-contained",
+    });
+  });
+
+  it("rejects a Response Store mode with another cache", async () => {
+    await expect(
+      resolveCloudflareInitOptions(
+        ["--cdn-cache=workers-cache", "--response-store-mode=self-contained"],
+        { env: {}, isInteractive: false },
+      ),
+    ).rejects.toThrow("can only be used with --cdn-cache=response-store");
   });
 
   it("preserves an explicit CDN cache flag during interactive setup", async () => {
-    const answers = ["2", "2"];
+    const answers = ["2"];
     await expect(
       resolveCloudflareInitOptions(["--cdn-cache=data-cache"], {
         env: {},
@@ -119,13 +266,13 @@ describe("Cloudflare init choices", () => {
         question: async () => answers.shift() ?? "",
       }),
     ).resolves.toEqual({
-      dataCache: "none",
+      dataCache: "kv",
       cdnCache: "data-cache",
       imageOptimization: "none",
     });
   });
 
-  it("prompts interactively for a missing CDN cache choice before honoring other flags", async () => {
+  it("derives the Data cache CDN choice from an explicit KV data cache", async () => {
     const prompts: string[] = [];
     const output = new PassThrough();
     await expect(
@@ -135,7 +282,7 @@ describe("Cloudflare init choices", () => {
         output,
         question: async (prompt) => {
           prompts.push(prompt);
-          return "2";
+          return "";
         },
       }),
     ).resolves.toEqual({
@@ -143,15 +290,13 @@ describe("Cloudflare init choices", () => {
       cdnCache: "data-cache",
       imageOptimization: "none",
     });
-    expect(prompts).toEqual([
-      "  Choose a CDN cache:\n    1. Workers Cache (default)\n    2. Data cache\n  CDN cache [1]: ",
-    ]);
-    expect(output.read()?.toString()).toBe("\n");
+    expect(prompts).toEqual([]);
+    expect(output.read()).toBeNull();
   });
 
   it("does not add a section break when repeating an invalid choice", async () => {
     const prompts: string[] = [];
-    const answers = ["invalid", "2", "2", "2"];
+    const answers = ["yes", "invalid", "3", "2"];
     const output = new PassThrough();
     await resolveCloudflareInitOptions([], {
       env: {},
@@ -163,12 +308,12 @@ describe("Cloudflare init choices", () => {
       },
     });
 
-    expect(prompts[0]).toMatch(/^  Choose a CDN cache:/);
+    expect(prompts[0]).toMatch(/^  Enable caching/);
     expect(prompts[1]).toMatch(/^  Choose a CDN cache:/);
-    expect(prompts[2]).toMatch(/^  Choose a data cache:/);
+    expect(prompts[2]).toMatch(/^  Choose a CDN cache:/);
     expect(prompts[3]).toMatch(/^  Choose image optimization:/);
     expect(output.read()?.toString()).toBe(
-      "  Please choose Workers Cache (1) or Data cache (2).\n\n\n\n",
+      "\n  Please choose Workers Response Store (1), Workers Cache (2), Data cache (3), or Static Assets (4).\n\n\n",
     );
   });
 });
@@ -225,15 +370,20 @@ describe("prerender init choice", () => {
 
 describe("warm CDN cache init choice", () => {
   it("parses explicit warm CDN cache flags", () => {
+    expect(parseWarmCdnCacheArg(["--warm-cache"])).toBe(true);
+    expect(parseWarmCdnCacheArg(["--no-warm-cache"])).toBe(false);
+    expect(parseWarmCdnCacheArg(["--warm-cache=true"])).toBe(true);
+    expect(parseWarmCdnCacheArg(["--warm-cache=false"])).toBe(false);
     expect(parseWarmCdnCacheArg(["--experimental-warm-cdn-cache"])).toBe(true);
     expect(parseWarmCdnCacheArg(["--no-experimental-warm-cdn-cache"])).toBe(false);
     expect(parseWarmCdnCacheArg(["--experimental-warm-cdn-cache=true"])).toBe(true);
     expect(parseWarmCdnCacheArg(["--experimental-warm-cdn-cache=false"])).toBe(false);
+    expect(parseWarmCdnCacheArg(["--experimental-warm-cdn-cache", "--no-warm-cache"])).toBe(false);
   });
 
   it("rejects unsupported explicit values", () => {
-    expect(() => parseWarmCdnCacheArg(["--experimental-warm-cdn-cache=maybe"])).toThrow(
-      "--experimental-warm-cdn-cache expects true or false",
+    expect(() => parseWarmCdnCacheArg(["--warm-cache=maybe"])).toThrow(
+      "--warm-cache expects true or false",
     );
   });
 
@@ -260,9 +410,7 @@ describe("warm CDN cache init choice", () => {
         },
       }),
     ).resolves.toBe(false);
-    expect(prompts).toEqual([
-      "  Enable Workers Cache experimental pre-warm during deploy? [y/N]: ",
-    ]);
+    expect(prompts).toEqual(["  Enable cache pre-warm during deploy? [y/N]: "]);
     expect(output.read()?.toString()).toBe("\n");
   });
 });
@@ -326,26 +474,171 @@ describe("resolveInitPlatform", () => {
 });
 
 describe("resolveInitOptions", () => {
-  it("defaults Cloudflare Workers Cache init away from CDN pre-warming", async () => {
+  it("rejects --ignore-wrangler-config with the legacy setup before init runs", async () => {
+    await expect(
+      resolveInitOptions(
+        [
+          "--platform=cloudflare",
+          "--ignore-wrangler-config",
+          "--legacy-wrangler-cloudflare-init",
+          "--cdn-cache=none",
+          "--data-cache=none",
+          "--image-optimization=none",
+        ],
+        { env: {}, isInteractive: false },
+      ),
+    ).rejects.toThrow("cannot be combined with --legacy-wrangler-cloudflare-init");
+  });
+
+  it("opts into legacy Wrangler config only on Cloudflare", async () => {
+    const options = await resolveInitOptions(
+      [
+        "--platform=cloudflare",
+        "--legacy-wrangler-cloudflare-init",
+        "--cdn-cache=none",
+        "--data-cache=none",
+      ],
+      { env: {}, isInteractive: false },
+    );
+    expect(options.cloudflare?.legacyWrangler).toBe(true);
+    expect(
+      (
+        await resolveInitOptions(
+          ["--legacy-wrangler-cloudflare-init", "--cdn-cache=none", "--image-optimization=none"],
+          {
+            env: { CODEX_THREAD_ID: "test" },
+          },
+        )
+      ).platform,
+    ).toBe("cloudflare");
+    await expect(
+      resolveInitOptions(["--platform=node", "--legacy-wrangler-cloudflare-init"], {
+        env: {},
+        isInteractive: false,
+      }),
+    ).rejects.toThrow("--legacy-wrangler-cloudflare-init requires --platform=cloudflare");
+  });
+
+  it("passes --name through only for Cloudflare init", async () => {
+    const options = await resolveInitOptions(
+      ["--platform=cloudflare", "--name=storefront", "--cdn-cache=none"],
+      { env: {}, isInteractive: false },
+    );
+    expect(options.cloudflare?.name).toBe("storefront");
+    await expect(
+      resolveInitOptions(["--platform=node", "--name=storefront"], {
+        env: {},
+        isInteractive: false,
+      }),
+    ).rejects.toThrow("--name requires --platform=cloudflare");
+  });
+
+  it("keeps prerender available for Node init", async () => {
+    await expect(
+      resolveInitOptions(["--platform=node", "--prerender"], {
+        env: { CODEX_THREAD_ID: "test" },
+      }),
+    ).resolves.toEqual({ platform: "node", prerender: true, cloudflare: undefined });
+  });
+
+  it.each(["--experimental-cf", "--experimental-cf=true", "--experimental-cf=false"])(
+    "ignores the retired %s flag without changing platform selection or config",
+    async (flag) => {
+      for (const platform of ["cloudflare", "node"]) {
+        const args = [`--platform=${platform}`];
+        const prompts = { env: {}, isInteractive: false };
+        expect(await resolveInitOptions([...args, flag], prompts)).toEqual(
+          await resolveInitOptions(args, prompts),
+        );
+      }
+      await expect(
+        resolveInitOptions([flag], { env: { CODEX_THREAD_ID: "test" } }),
+      ).rejects.toThrow("needs a deployment target");
+      const legacy = ["--legacy-wrangler-cloudflare-init"];
+      const prompts = { env: {}, isInteractive: false };
+      expect(await resolveInitOptions([...legacy, flag], prompts)).toEqual(
+        await resolveInitOptions(legacy, prompts),
+      );
+    },
+  );
+
+  it("defaults Cloudflare init to no cache", async () => {
     await expect(resolveInitOptions([], { env: {}, isInteractive: false })).resolves.toEqual({
       platform: "cloudflare",
       prerender: false,
       cloudflare: {
-        dataCache: "kv",
-        cdnCache: "workers-cache",
+        dataCache: "none",
+        cdnCache: "none",
         imageOptimization: "cloudflare-images",
         warmCdnCache: false,
       },
     });
   });
 
-  it("shares the full vinext init option selection flow", async () => {
+  it("shares the full Cloudflare init option selection flow", async () => {
     await expect(
       resolveInitOptions(
         [
           "--platform=cloudflare",
           "--cdn-cache=data-cache",
-          "--data-cache=none",
+          "--data-cache=kv",
+          "--image-optimization=none",
+        ],
+        { env: { CODEX_THREAD_ID: "test" } },
+      ),
+    ).resolves.toEqual({
+      platform: "cloudflare",
+      prerender: false,
+      cloudflare: {
+        dataCache: "kv",
+        cdnCache: "data-cache",
+        imageOptimization: "none",
+        warmCdnCache: false,
+      },
+    });
+  });
+
+  it("uses Workers Response Store as the default cache choice", async () => {
+    const prompts: string[] = [];
+    const answers = ["yes", "", "", "", ""];
+
+    await expect(
+      resolveInitOptions(["--platform=cloudflare"], {
+        env: {},
+        isInteractive: true,
+        question: async (prompt) => {
+          prompts.push(prompt);
+          return answers.shift() ?? "";
+        },
+      }),
+    ).resolves.toEqual({
+      platform: "cloudflare",
+      prerender: false,
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "response-store",
+        imageOptimization: "cloudflare-images",
+        responseStoreMode: "service-binding",
+        warmCdnCache: false,
+      },
+    });
+
+    expect(prompts).toEqual([
+      "  Enable caching? [y/N]: ",
+      "  Choose a CDN cache:\n    1. Workers Response Store (default)\n    2. Workers Cache\n    3. Data cache\n    4. Static Assets (read-only)\n  CDN cache [1]: ",
+      "  Choose a Workers Response Store mode:\n    1. Service binding (default)\n    2. Self-contained\n  Response Store mode [1]: ",
+      "  Choose image optimization:\n    1. Cloudflare Images (default)\n    2. None\n  Image optimization [1]: ",
+      "  Pre-render all static routes after build? (not served by Cloudflare deploy unless using Static Assets) [y/N]: ",
+      "  Enable cache pre-warm during deploy? [y/N]: ",
+    ]);
+  });
+
+  it("accepts explicit Cloudflare prerendering with a non-Static Assets cache", async () => {
+    await expect(
+      resolveInitOptions(
+        [
+          "--platform=cloudflare",
+          "--cdn-cache=response-store",
           "--image-optimization=none",
           "--prerender",
         ],
@@ -356,49 +649,41 @@ describe("resolveInitOptions", () => {
       prerender: true,
       cloudflare: {
         dataCache: "none",
-        cdnCache: "data-cache",
+        cdnCache: "response-store",
         imageOptimization: "none",
+        responseStoreMode: "service-binding",
         warmCdnCache: false,
+        prerender: true,
       },
     });
   });
 
-  it("asks whether to pre-warm Workers Cache after the prerender prompt", async () => {
-    const prompts: string[] = [];
-    const answers = ["", "", "", "n", ""];
-
+  it("does not allow disabling the Static Assets cache's required prerendering", async () => {
     await expect(
-      resolveInitOptions(["--platform=cloudflare"], {
+      resolveInitOptions(["--platform=cloudflare", "--cdn-cache=static-assets", "--no-prerender"], {
         env: {},
-        isInteractive: true,
-        question: async (prompt) => {
-          prompts.push(prompt);
-          return answers.shift() ?? "";
-        },
+        isInteractive: false,
       }),
-    ).resolves.toEqual({
-      platform: "cloudflare",
-      prerender: false,
-      cloudflare: {
-        dataCache: "kv",
-        cdnCache: "workers-cache",
-        imageOptimization: "cloudflare-images",
-        warmCdnCache: false,
-      },
-    });
-
-    expect(prompts).toEqual([
-      "  Choose a CDN cache:\n    1. Workers Cache (default)\n    2. Data cache\n  CDN cache [1]: ",
-      "  Choose a data cache:\n    1. Cloudflare KV (default)\n    2. None\n  Data cache [1]: ",
-      "  Choose image optimization:\n    1. Cloudflare Images (default)\n    2. None\n  Image optimization [1]: ",
-      "  Pre-render all static routes after build? [y/N]: ",
-      "  Enable Workers Cache experimental pre-warm during deploy? [y/N]: ",
-    ]);
+    ).rejects.toThrow("--no-prerender cannot be used with --cdn-cache=static-assets");
   });
 
-  it("does not ask about pre-warming when Data cache is selected for CDN cache", async () => {
+  it("warns in the optional Cloudflare prerender prompt", async () => {
     const prompts: string[] = [];
-    const answers = ["2", "", "", ""];
+    const answers = ["", "", "yes"];
+    await resolveInitOptions(["--platform=cloudflare"], {
+      env: {},
+      isInteractive: true,
+      question: async (prompt) => {
+        prompts.push(prompt);
+        return answers.shift() ?? "";
+      },
+    });
+    expect(prompts.some((prompt) => prompt.includes("Cloudflare deploy"))).toBe(true);
+  });
+
+  it("asks about pre-warming when Data cache is selected for CDN cache", async () => {
+    const prompts: string[] = [];
+    const answers = ["yes", "3", "", ""];
 
     await expect(
       resolveInitOptions(["--platform=cloudflare"], {
@@ -421,25 +706,52 @@ describe("resolveInitOptions", () => {
     });
 
     expect(prompts).toEqual([
-      "  Choose a CDN cache:\n    1. Workers Cache (default)\n    2. Data cache\n  CDN cache [1]: ",
-      "  Choose a data cache:\n    1. Cloudflare KV (default)\n    2. None\n  Data cache [1]: ",
+      "  Enable caching? [y/N]: ",
+      "  Choose a CDN cache:\n    1. Workers Response Store (default)\n    2. Workers Cache\n    3. Data cache\n    4. Static Assets (read-only)\n  CDN cache [1]: ",
       "  Choose image optimization:\n    1. Cloudflare Images (default)\n    2. None\n  Image optimization [1]: ",
-      "  Pre-render all static routes after build? [y/N]: ",
+      "  Pre-render all static routes after build? (not served by Cloudflare deploy unless using Static Assets) [y/N]: ",
+      "  Enable cache pre-warm during deploy? [y/N]: ",
     ]);
   });
 
-  it("rejects warm CDN cache when Data cache is selected for CDN cache", async () => {
+  it("rejects disabling the selected Data cache", async () => {
     await expect(
       resolveInitOptions(
         [
           "--platform=cloudflare",
           "--cdn-cache=data-cache",
-          "--data-cache=kv",
+          "--data-cache=none",
           "--image-optimization=none",
-          "--experimental-warm-cdn-cache",
         ],
         { env: {}, isInteractive: false },
       ),
-    ).rejects.toThrow("--experimental-warm-cdn-cache requires --cdn-cache=workers-cache");
+    ).rejects.toThrow("--cdn-cache=data-cache requires --data-cache=kv");
+  });
+
+  it.each(["data-cache", "static-assets"] as const)(
+    "accepts cache warming with --cdn-cache=%s",
+    async (cdnCache) => {
+      await expect(
+        resolveInitOptions(
+          [
+            "--platform=cloudflare",
+            `--cdn-cache=${cdnCache}`,
+            `--data-cache=${cdnCache === "data-cache" ? "kv" : "none"}`,
+            "--image-optimization=none",
+            "--warm-cache",
+          ],
+          { env: { CODEX_THREAD_ID: "test" } },
+        ),
+      ).resolves.toMatchObject({ cloudflare: { cdnCache, warmCdnCache: true } });
+    },
+  );
+
+  it("rejects cache warming when caching is disabled", async () => {
+    await expect(
+      resolveInitOptions(
+        ["--platform=cloudflare", "--cdn-cache=none", "--image-optimization=none", "--warm-cache"],
+        { env: { CODEX_THREAD_ID: "test" } },
+      ),
+    ).rejects.toThrow("--warm-cache requires a cache");
   });
 });

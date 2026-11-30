@@ -1,10 +1,16 @@
-import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
+import { execFileSync, spawnSync, type ExecFileSyncOptions } from "node:child_process";
+import fs from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 import {
   buildNodeCliInvocation,
+  resolveCfBin,
   resolveWranglerBin,
   validateWranglerEnvName,
   type DeployOptions,
 } from "./deploy.js";
+import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
+import { buildVersionAnnotationArgs } from "./version-annotations.js";
+import { parseCdnWarmupDeploymentUrl } from "./worker-deployment-url.js";
 import { parseWorkersDevUrl } from "./workers-dev-url.js";
 
 export { parseWorkersDevUrl } from "./workers-dev-url.js";
@@ -12,6 +18,7 @@ export { parseWorkersDevUrl } from "./workers-dev-url.js";
 export type WranglerVersionUploadResult = {
   versionId: string;
   previewUrl: string | null;
+  workerName: string | null;
   output: string;
 };
 
@@ -26,6 +33,7 @@ export type WranglerVersionTraffic = {
 };
 
 export type WranglerDeploymentStatus = {
+  deploymentId: string | null;
   versions: WranglerVersionTraffic[];
   output: string;
 };
@@ -35,10 +43,33 @@ type WranglerVersionArgs = {
   env: string | undefined;
 };
 
+type CfVersionArgs = {
+  args: string[];
+  mode: string | undefined;
+};
+
 type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function readBuildOutputWorkerName(root: string): string {
+  const configPath = resolveBuildOutputDefaultWorkerConfigPath(root);
+  let config: unknown;
+  try {
+    config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (cause) {
+    throw new Error(
+      "Could not read the generated Cloudflare Build Output config. Rebuild the app before deploying.",
+      { cause },
+    );
+  }
+  const name = isRecord(config) ? config.name : undefined;
+  if (typeof name !== "string" || name.length === 0) {
+    throw new Error("The generated Cloudflare Build Output config does not declare a Worker name.");
+  }
+  return name;
 }
 
 function parseJsonObject(output: string): JsonRecord | unknown[] | null {
@@ -80,10 +111,20 @@ function findPreviewUrlInUploadJson(parsed: JsonRecord | unknown[] | null): stri
 }
 
 export function parseVersionId(output: string): string | null {
+  const versionIdPattern =
+    "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  const labeledVersionId = output.match(
+    new RegExp(`Worker\\s+Version\\s+ID\\s*:\\s*(${versionIdPattern})\\b`, "i"),
+  )?.[1];
+  if (labeledVersionId) return labeledVersionId;
+  return output.match(new RegExp(`\\b${versionIdPattern}\\b`))?.[0] ?? null;
+}
+
+export function parseUploadedWorkerName(output: string): string | null {
   return (
-    output.match(
-      /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/,
-    )?.[0] ?? null
+    stripVTControlCharacters(output).match(
+      /^\s*(?:[│|]\s*)?Uploaded\s+(\S+)\s+\(\d+(?:\.\d+)?\s+sec\)\s*$/im,
+    )?.[1] ?? null
   );
 }
 
@@ -91,16 +132,22 @@ export function parseWranglerVersionUploadOutput(output: string): WranglerVersio
   const parsed = parseJsonObject(output);
   const versionId = findVersionIdInUploadJson(parsed) ?? parseVersionId(output);
   const previewUrl = findPreviewUrlInUploadJson(parsed) ?? parseWorkersDevUrl(output);
+  const workerName = parseUploadedWorkerName(output);
 
   if (!versionId) {
     throw new Error("Could not detect Worker version ID from `wrangler versions upload` output.");
   }
 
-  return { versionId, previewUrl, output };
+  return { versionId, previewUrl, workerName, output };
 }
 
 export function buildWranglerVersionUploadArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config"> & { previewAlias?: string },
+  options: Pick<
+    DeployOptions,
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+  > & {
+    previewAlias?: string;
+  },
 ): WranglerVersionArgs {
   const args = ["versions", "upload"];
   const env = options.env || (options.preview ? "preview" : undefined);
@@ -116,12 +163,24 @@ export function buildWranglerVersionUploadArgs(
   if (options.previewAlias) {
     args.push("--preview-alias", options.previewAlias);
   }
+  args.push(...buildVersionAnnotationArgs(options));
   return { args, env };
+}
+
+export function buildCfVersionUploadArgs(
+  options: Pick<DeployOptions, "preview" | "env" | "message" | "tag"> & { previewAlias?: string },
+): CfVersionArgs {
+  const mode = options.env || (options.preview ? "preview" : undefined);
+  const args = ["workers", "versions", "create", "--prebuilt"];
+  if (mode) args.push("--mode", validateWranglerEnvName(mode));
+  if (options.previewAlias) args.push("--preview-alias", options.previewAlias);
+  args.push(...buildVersionAnnotationArgs(options));
+  return { args, mode };
 }
 
 export function buildWranglerVersionDeployArgs(
   versionTraffic: readonly WranglerVersionTraffic[],
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
 ): WranglerVersionArgs {
   const args = [
     "versions",
@@ -143,7 +202,7 @@ export function buildWranglerVersionDeployArgs(
 }
 
 export function buildWranglerDeploymentsStatusArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
 ): WranglerVersionArgs {
   const args = ["deployments", "status", "--json"];
   const env = options.env || (options.preview ? "preview" : undefined);
@@ -160,7 +219,7 @@ export function buildWranglerDeploymentsStatusArgs(
 }
 
 export function buildWranglerTriggersDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
 ): WranglerVersionArgs {
   const args = ["triggers", "deploy"];
   const env = options.env || (options.preview ? "preview" : undefined);
@@ -180,6 +239,7 @@ function runWranglerCommand(
   root: string,
   args: string[],
   execute: typeof execFileSync = execFileSync,
+  verbose = false,
 ): string {
   const wranglerBin = resolveWranglerBin(root);
   const invocation = buildNodeCliInvocation(wranglerBin, args);
@@ -190,12 +250,52 @@ function runWranglerCommand(
     shell: false,
   };
   const output = execute(invocation.file, invocation.args, execOpts) as string;
-  if (output.trim()) {
+  if (verbose && output.trim()) {
     for (const line of output.trim().split("\n")) {
       console.log(`  ${line}`);
     }
   }
   return output;
+}
+
+/**
+ * cf writes its log, including `Worker Version ID:` and deployed URLs, to stderr and only JSON
+ * results to stdout, so `output` holds both streams and `stdout` stays parseable as JSON.
+ */
+function runCfCommand(
+  root: string,
+  args: string[],
+  execute: typeof spawnSync = spawnSync,
+  verbose = false,
+): { stdout: string; output: string } {
+  const invocation = buildNodeCliInvocation(resolveCfBin(root), args);
+  const result = execute(invocation.file, invocation.args, {
+    cwd: root,
+    stdio: "pipe",
+    encoding: "utf-8",
+    shell: false,
+  });
+  const stdout = result.stdout ?? "";
+  const stderr = result.stderr ?? "";
+  if (result.error) {
+    throw Object.assign(result.error, {
+      status: result.status,
+      signal: result.signal,
+      stdout,
+      stderr,
+    });
+  }
+  if (result.status !== 0) {
+    throw Object.assign(
+      new Error(`Command failed: ${[invocation.file, ...invocation.args].join(" ")}\n${stderr}`),
+      { status: result.status, signal: result.signal, stdout, stderr },
+    );
+  }
+  const output = [stdout, stderr].filter(Boolean).join("\n");
+  if (verbose && output.trim()) {
+    for (const line of output.trim().split("\n")) console.log(`  ${line}`);
+  }
+  return { stdout, output };
 }
 
 function errorText(error: unknown): string {
@@ -226,8 +326,8 @@ function isMissingWorkerVersionUploadError(error: unknown): boolean {
 
 function withInitialDeployRequiredMessage(): Error {
   const message =
-    "CDN pre-warm needs an existing Cloudflare Worker before it can upload a new Worker version. " +
-    "Run `vinext-cloudflare deploy` once without `--experimental-warm-cdn-cache` to create the Worker, then rerun your pre-warm deploy.";
+    "Version upload needs an existing Cloudflare Worker. " +
+    "Run `vinext-cloudflare deploy` once normally to create the Worker, then rerun the version-based deploy.";
   return new Error(message);
 }
 
@@ -252,12 +352,110 @@ export function parseWranglerDeploymentStatusOutput(output: string): WranglerDep
     throw new Error("Could not parse `wrangler deployments status --json` output.");
   }
 
-  return { versions: parseDeploymentVersions(parsed), output };
+  const deployment = Array.isArray(parsed) ? parsed.at(-1) : parsed;
+  const deploymentId = findStringInRecord(deployment, ["id", "deployment_id", "deploymentId"]);
+  return { deploymentId, versions: parseDeploymentVersions(parsed), output };
+}
+
+/** The first entry is the deployment currently serving traffic. */
+export function parseCfDeploymentStatusOutput(output: string): WranglerDeploymentStatus {
+  const parsed = parseJsonObject(output);
+  if (!isRecord(parsed) || !Array.isArray(parsed.deployments) || !parsed.deployments.length) {
+    throw new Error(
+      "Could not parse the active deployment from `cf workers deployments list` output.",
+    );
+  }
+  const current = parsed.deployments[0];
+  const deploymentId = findStringInRecord(current, ["id", "deployment_id", "deploymentId"]);
+  const versions = parseDeploymentVersions(current);
+  if (!deploymentId || !versions.length) {
+    throw new Error(
+      "The active `cf workers deployments list` entry is missing its ID or versions.",
+    );
+  }
+  return { deploymentId, versions, output };
+}
+
+export function runCfDeploymentStatus(
+  root: string,
+  options: { name: string; env?: string; verbose?: boolean },
+  execute: typeof spawnSync = spawnSync,
+): WranglerDeploymentStatus {
+  const { stdout } = runCfCommand(
+    root,
+    [
+      "workers",
+      "deployments",
+      "list",
+      "--worker",
+      options.name,
+      ...(options.env ? ["--mode", validateWranglerEnvName(options.env)] : []),
+    ],
+    execute,
+    options.verbose,
+  );
+  return parseCfDeploymentStatusOutput(stdout);
+}
+
+export function runCfVersionDeploy(
+  root: string,
+  versionTraffic: readonly WranglerVersionTraffic[],
+  options: { name: string; env?: string; verbose?: boolean },
+  _phase: "stage" | "promote-warmed" | "promote-uploaded" = "promote-uploaded",
+  execute: typeof spawnSync = spawnSync,
+): WranglerVersionDeployResult {
+  const versions = versionTraffic.map(({ versionId, percentage }) => ({
+    version_id: versionId,
+    percentage,
+  }));
+  const { output } = runCfCommand(
+    root,
+    [
+      "workers",
+      "deployments",
+      "create",
+      "--worker",
+      options.name,
+      "--strategy",
+      "percentage",
+      "--versions",
+      JSON.stringify(versions),
+      ...(options.env ? ["--mode", validateWranglerEnvName(options.env)] : []),
+    ],
+    execute,
+    options.verbose,
+  );
+  return { deployedUrl: parseWorkersDevUrl(output), output };
+}
+
+export function runCfTriggersDeploy(
+  root: string,
+  options: { env?: string; verbose?: boolean },
+  execute: typeof spawnSync = spawnSync,
+): WranglerVersionDeployResult {
+  const { output } = runCfCommand(
+    root,
+    [
+      "workers",
+      "triggers",
+      "deploy",
+      "--prebuilt",
+      ...(options.env ? ["--mode", validateWranglerEnvName(options.env)] : []),
+    ],
+    execute,
+    options.verbose,
+  );
+  return { deployedUrl: parseCdnWarmupDeploymentUrl(output), output };
 }
 
 export function runWranglerVersionUpload(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config"> & { previewAlias?: string },
+  options: Pick<
+    DeployOptions,
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+  > & {
+    previewAlias?: string;
+  },
   execute: typeof execFileSync = execFileSync,
 ): WranglerVersionUploadResult {
   const { args, env } = buildWranglerVersionUploadArgs(options);
@@ -267,7 +465,11 @@ export function runWranglerVersionUpload(
     console.log("\n  Uploading Worker version for production...");
   }
   try {
-    return parseWranglerVersionUploadOutput(runWranglerCommand(root, args, execute));
+    const upload = parseWranglerVersionUploadOutput(
+      runWranglerCommand(root, args, execute, options.verbose === true),
+    );
+    console.log(`  Worker version ID: ${upload.versionId}`);
+    return upload;
   } catch (error) {
     if (isMissingWorkerVersionUploadError(error)) {
       throw withInitialDeployRequiredMessage();
@@ -276,10 +478,38 @@ export function runWranglerVersionUpload(
   }
 }
 
+export function runCfVersionUpload(
+  root: string,
+  options: Pick<
+    DeployOptions,
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+  > & {
+    previewAlias?: string;
+  },
+  execute: typeof spawnSync = spawnSync,
+): WranglerVersionUploadResult {
+  const workerName = readBuildOutputWorkerName(root);
+  const { args, mode } = buildCfVersionUploadArgs(options);
+  console.log(
+    mode
+      ? `\n  Uploading Worker Build Output in mode: ${mode}...`
+      : "\n  Uploading Worker Build Output...",
+  );
+  try {
+    const result = parseWranglerVersionUploadOutput(
+      runCfCommand(root, args, execute, options.verbose === true).output,
+    );
+    return { ...result, workerName };
+  } catch (error) {
+    if (isMissingWorkerVersionUploadError(error)) throw withInitialDeployRequiredMessage();
+    throw error;
+  }
+}
+
 export function runWranglerVersionDeploy(
   root: string,
   versionTraffic: readonly WranglerVersionTraffic[],
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
   phase: "stage" | "promote-warmed" | "promote-uploaded" = "promote-uploaded",
   execute: typeof execFileSync = execFileSync,
 ): WranglerVersionDeployResult {
@@ -292,27 +522,31 @@ export function runWranglerVersionDeploy(
   } else {
     console.log(`\n  Promoting uploaded Worker version to ${target}...`);
   }
-  const output = runWranglerCommand(root, args, execute);
+  const output = runWranglerCommand(root, args, execute, options.verbose === true);
   return { deployedUrl: parseWorkersDevUrl(output), output };
 }
 
 export function runWranglerDeploymentStatus(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
   execute: typeof execFileSync = execFileSync,
 ): WranglerDeploymentStatus {
   const { args, env } = buildWranglerDeploymentsStatusArgs(options);
-  if (env) {
-    console.log(`\n  Reading current Worker deployment for env: ${env}...`);
-  } else {
-    console.log("\n  Reading current Worker deployment...");
+  if (options.verbose) {
+    if (env) {
+      console.log(`\n  Reading current Worker deployment for env: ${env}...`);
+    } else {
+      console.log("\n  Reading current Worker deployment...");
+    }
   }
-  return parseWranglerDeploymentStatusOutput(runWranglerCommand(root, args, execute));
+  return parseWranglerDeploymentStatusOutput(
+    runWranglerCommand(root, args, execute, options.verbose === true),
+  );
 }
 
 export function runWranglerTriggersDeploy(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "verbose">,
   execute: typeof execFileSync = execFileSync,
 ): WranglerVersionDeployResult {
   const { args, env } = buildWranglerTriggersDeployArgs(options);
@@ -321,6 +555,6 @@ export function runWranglerTriggersDeploy(
   } else {
     console.log("\n  Applying Worker triggers...");
   }
-  const output = runWranglerCommand(root, args, execute);
-  return { deployedUrl: parseWorkersDevUrl(output), output };
+  const output = runWranglerCommand(root, args, execute, options.verbose === true);
+  return { deployedUrl: parseCdnWarmupDeploymentUrl(output), output };
 }

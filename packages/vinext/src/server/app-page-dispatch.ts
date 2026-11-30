@@ -1,20 +1,26 @@
 import { type ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
-import type { ClassificationReason } from "../build/layout-classification-types.js";
-import { _captureRequestScopedCacheLifeAccessors } from "vinext/shims/cache-request-state";
-import type { RootParams } from "vinext/shims/root-params";
+import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import {
+  _captureRequestScopedCacheLifeAccessors,
+  _isOnDemandRevalidate,
+} from "vinext/shims/cache-request-state";
+import { setRootParams, type RootParams } from "vinext/shims/root-params";
 import type { PprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import {
   consumeDynamicUsage,
   consumeInvalidDynamicUsageError,
+  getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
   getHeadersContext,
   isDraftModeRequest,
   peekDynamicUsage,
   peekRenderRequestApiUsage,
-  runWithIsolatedDynamicUsage,
+  runWithConnectionProbe,
+  runStaticParamsCheckDetached,
+  runWithDetachedDynamicUsage,
   setHeadersContext,
 } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -30,42 +36,58 @@ import {
   peekDynamicFetchObservations,
   runWithFetchDedupe,
   setCurrentFetchCacheMode,
+  setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
   setCurrentFetchSoftTags,
   setRefreshStaleFetchesInForeground,
 } from "vinext/shims/fetch-cache";
-import { AppElementsWire, type AppOutgoingElements } from "./app-elements.js";
+import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
 import {
+  resolveAppPageLayoutHttpAccessBoundary,
+  resolveAppPageRootHttpAccessBoundaryTreePosition,
   resolveAppPageParentHttpAccessBoundary,
-  resolveAppPageParentHttpAccessBoundaryModule,
 } from "./app-page-boundary.js";
+import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
+import { isAppClientReference } from "./app-render-dependency.js";
 import {
+  resolveAppPageSpecialErrorStoredHeaders,
   buildAppPageSpecialErrorResponse,
-  probeAppPageThrownError,
+  resolveAppPageCaughtAccessBoundaries,
+  resolveAppPageShellSpecialError,
   resolveAppPageSpecialError,
   type AppPageFontPreload,
   type AppPageSpecialError,
-  type LayoutClassificationOptions,
 } from "./app-page-execution.js";
 import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
-import { resolveAppPageNavigationParams } from "./app-page-element-builder.js";
+import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  resolveAppPageInterceptSegmentConfig,
+  type AppPageInterceptSegmentConfig,
+} from "./app-page-intercept-segment-config.js";
+import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
+import type { AppPageFallbackRouteHead, AppPagePreparedRouteHead } from "./app-page-head.js";
+import {
+  type AppPageInterceptState,
   buildAppPageElement,
+  checkAppPageRouteDynamicParams,
+  markInterceptionSourceRender,
   resolveAppPageInterceptionRerenderTarget,
   resolveAppPageIntercept,
-  validateAppPageDynamicParams,
+  resolveAppPageInterceptState,
+  resolveAppPageInterceptionSourceRootParams,
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
-import { renderAppPageLifecycle } from "./app-page-render.js";
+import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
 import {
   consumeAppPageRenderObservationState,
   discardAppPageRenderState,
 } from "./app-page-render-observation.js";
 import {
   mergeMiddlewareResponseHeaders,
+  resolveUncacheableCacheControl,
   type AppPageMiddlewareContext,
 } from "./app-page-response.js";
 import {
@@ -80,17 +102,41 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
-import { createAppPageTreePath } from "./app-page-route-wiring.js";
-import type { AppPageSsrHandler } from "./app-page-stream.js";
-import { VINEXT_PRERENDER_SPECULATIVE_HEADER } from "./headers.js";
-import type { ClientReuseManifestParseResult } from "./client-reuse-manifest.js";
-import { buildAppPageTags } from "./implicit-tags.js";
-import type { AppPageCacheSetter, ISRCacheEntry } from "./isr-cache.js";
+import { createAppPageRscErrorTracker, type AppPageSsrHandler } from "./app-page-stream.js";
 import {
-  createAppLayoutParamAccessTracker,
-  isAppLayoutObservationUnsafeForStaticReuse,
-  type AppLayoutParamAccessTracker,
-} from "./app-layout-param-observation.js";
+  NEXT_ROUTER_PREFETCH_HEADER,
+  VINEXT_INTERCEPTION_ID_HEADER,
+  VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PARAMS_HEADER,
+  VINEXT_PRERENDER_SPECULATIVE_HEADER,
+} from "./headers.js";
+import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
+import { markRouteMissResponse } from "./route-miss-response.js";
+import { buildAppPageTags } from "./implicit-tags.js";
+import { resolveAppPageTraceOperation } from "./app-page-tracing.js";
+import {
+  coalesceOnDemandResponse,
+  type AppPageCacheSetter,
+  type ISRCacheEntry,
+} from "./isr-cache.js";
+import {
+  beginRouteCacheability,
+  isRouteCacheabilityIdentityProbe,
+  isRouteCacheabilityProbe,
+  markRouteCacheabilityPatternDynamic,
+  readRouteCacheabilityState,
+} from "vinext/shims/cacheability-classification";
+import {
+  cacheabilityManifestPageState,
+  type CacheabilityManifest,
+  type CacheabilityRepresentation,
+} from "./cacheability-manifest.js";
+import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
+import { traceResponseStart } from "./response-start-tracing.js";
+import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
+import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
+import { isUnknownRecord } from "../utils/record.js";
+import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -106,6 +152,7 @@ type AppPageBackgroundRegenerationErrorContext = {
   routerKind: "App Router";
   routePath: string;
   routeType: "render";
+  shouldReport?: (error: unknown) => boolean;
 };
 type AppPageBackgroundRegenerator = (
   key: string,
@@ -114,6 +161,7 @@ type AppPageBackgroundRegenerator = (
 ) => void;
 
 type AppPageDispatchIntercept<TPage = unknown> = {
+  interceptionId?: string | null;
   interceptionGraphId?: string | null;
   // Lazy-loaded layout modules: typed `unknown` because they arrive as
   // dynamically-imported modules (read sites cast to AppPageModule). Matches the
@@ -125,11 +173,21 @@ type AppPageDispatchIntercept<TPage = unknown> = {
   interceptLoadings?: readonly unknown[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
   interceptNotFoundBranchSegments?: readonly string[] | null;
+  interceptNotFounds?: readonly unknown[] | null;
+  interceptNotFoundTreePositions?: readonly number[] | null;
   notFound?: unknown;
   notFoundTreePosition?: number | null;
+  interceptForbiddens?: readonly unknown[] | null;
+  interceptForbiddenTreePositions?: readonly number[] | null;
+  interceptUnauthorizeds?: readonly unknown[] | null;
+  interceptUnauthorizedTreePositions?: readonly number[] | null;
+  interceptErrors?: readonly unknown[] | null;
+  interceptErrorTreePositions?: readonly number[] | null;
   matchedParams: AppPageParams;
   sourceMatchedParams?: AppPageParams;
+  ownerDefault?: unknown;
   page: TPage;
+  rendersWholeInterceptingRoute?: boolean;
   slotId?: string | null;
   slotKey: string;
   sourceRouteIndex: number;
@@ -139,6 +197,7 @@ type AppPageDispatchIntercept<TPage = unknown> = {
 };
 
 type AppPageDispatchInterceptOptions<TPage = unknown> = {
+  interceptionId?: string | null;
   interceptGraphId?: string | null;
   interceptionContext: string | null;
   interceptLayouts?: readonly unknown[] | null;
@@ -149,6 +208,15 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptNotFoundBranchSegments?: readonly string[] | null;
   interceptNotFound?: unknown;
   interceptNotFoundTreePosition?: number | null;
+  interceptForbiddens?: readonly unknown[] | null;
+  interceptForbiddenTreePositions?: readonly number[] | null;
+  interceptUnauthorizeds?: readonly unknown[] | null;
+  interceptUnauthorizedTreePositions?: readonly number[] | null;
+  interceptErrors?: readonly unknown[] | null;
+  interceptErrorTreePositions?: readonly number[] | null;
+  interceptNotFounds?: readonly unknown[] | null;
+  interceptNotFoundTreePositions?: readonly number[] | null;
+  interceptOwnerDefault?: unknown;
   interceptPage: TPage;
   interceptParams: AppPageParams;
   interceptSlotId?: string | null;
@@ -157,6 +225,7 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptSourcePageSegments?: readonly string[] | null;
   interceptTargetPatternParts?: readonly string[] | null;
   interceptTargetRouteGraphId?: string | null;
+  rendersWholeInterceptingRoute?: boolean;
 };
 
 type AppPageModule = {
@@ -166,27 +235,22 @@ type AppPageModule = {
 };
 
 type AppPageDispatchSlot = {
+  configLayouts?: readonly (AppPageModule | null | undefined)[] | null;
+  configLayoutTreePositions?: readonly number[] | null;
   default?: AppPageModule | null;
+  layout?: AppPageModule | null;
+  layoutIndex?: number;
   loading?: AppPageModule | null;
   loadings?: readonly (AppPageModule | null | undefined)[] | null;
+  name?: string;
+  ownerTreePosition?: number | null;
   page?: AppPageModule | null;
+  routeSegments?: readonly string[] | null;
   slotPatternParts?: readonly string[] | null;
   slotParamNames?: readonly string[] | null;
 };
 
-type LayoutSegmentConfigClassification = Readonly<{
-  kind: "dynamic" | "static";
-  reason: ClassificationReason;
-}>;
-
-type EffectiveLayoutClassifications = Readonly<{
-  buildTimeClassifications: ReadonlyMap<number, "static" | "dynamic"> | null;
-  buildTimeReasons: ReadonlyMap<number, ClassificationReason> | null | undefined;
-}>;
-
 export type AppPageDispatchRoute = {
-  __buildTimeClassifications?: LayoutClassificationOptions["buildTimeClassifications"];
-  __buildTimeReasons?: LayoutClassificationOptions["buildTimeReasons"];
   error?: AppPageModule | null;
   errors?: readonly (AppPageModule | null | undefined)[];
   forbidden?: AppPageModule | null;
@@ -200,14 +264,48 @@ export type AppPageDispatchRoute = {
   loadingTreePositions?: readonly number[];
   notFound?: AppPageModule | null;
   notFounds?: readonly (AppPageModule | null | undefined)[];
+  page?: AppPageModule | null;
   params: readonly string[];
   pattern: string;
+  rootParamNames?: readonly string[];
   routeSegments: readonly string[];
+  segmentForbiddens?: readonly (AppPageModule | null | undefined)[];
+  segmentForbiddenTreePositions?: readonly number[];
+  segmentNotFounds?: readonly (AppPageModule | null | undefined)[];
+  segmentNotFoundTreePositions?: readonly number[];
+  segmentUnauthorizeds?: readonly (AppPageModule | null | undefined)[];
+  segmentUnauthorizedTreePositions?: readonly number[];
   slots?: Readonly<Record<string, AppPageDispatchSlot>>;
   unauthorized?: AppPageModule | null;
   unauthorizedTreePosition?: number | null;
   unauthorizeds?: readonly (AppPageModule | null | undefined)[];
 };
+
+/**
+ * The route as a render shows it, which its fallbacks resolve their layouts,
+ * boundaries and head from. A whole intercepting route shows it as its own
+ * tree (see app-page-whole-intercepting-route.ts): down to the slot owner's
+ * folder, with the owner's `default` as its page and the other slots' defaults.
+ * So none of the files below that folder catches its errors or wraps its
+ * fallbacks, and no page it doesn't render heads them, whichever of them an
+ * earlier render loaded.
+ */
+function resolveRenderedRoute<TRoute extends AppPageDispatchRoute>(
+  route: TRoute,
+  interceptOpts: unknown,
+): TRoute {
+  if (
+    !isUnknownRecord(interceptOpts) ||
+    interceptOpts.rendersInterceptionSource !== true ||
+    interceptOpts.rendersWholeInterceptingRoute !== true
+  ) {
+    return route;
+  }
+  const ownerDefault = isUnknownRecord(interceptOpts.interceptOwnerDefault)
+    ? (interceptOpts.interceptOwnerDefault as TRoute["page"])
+    : null;
+  return toWholeInterceptingRouteRender(route, interceptOpts.interceptSlotKey, ownerDefault);
+}
 
 function getActiveLoadingTreePositions(route: AppPageDispatchRoute): number[] {
   const positions: number[] = [];
@@ -270,6 +368,8 @@ export type AppPagePprState = PprFallbackShellState;
 export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   /** Configured basePath (e.g. "/blog"). Used to prefix redirect Locations. */
   basePath?: string;
+  /** Bypass shared RSC caches when the client-supplied interception context was not verified. */
+  bypassInterceptionContextCache?: boolean;
   /**
    * Allow-list of OpenTelemetry propagation keys (from
    * `experimental.clientTraceMetadata`) to surface as `<meta>` tags in the
@@ -287,19 +387,28 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     params: AppPageParams,
     opts: AppPageDispatchInterceptOptions | undefined,
     searchParams: URLSearchParams,
-    layoutParamAccess?: AppLayoutParamAccessTracker,
     options?: {
+      isForceStatic?: boolean;
+      isUncacheableRender?: boolean;
+      routeTreeOnlyPrefetchShell?: boolean;
+      /** Layouts the navigating client holds, which the render may leave out. */
+      mountedLayouts?: ReadonlySet<string> | null;
       observeMetadataSearchParamsAccess?: boolean;
       observePageSearchParamsAccess?: boolean;
       serveStreamingMetadata?: boolean;
+      placeStreamedMetadataInHead?: boolean;
+      /** Receives the route's head once the render starts resolving it. */
+      onHeadPrepared?: (head: AppPagePreparedRouteHead) => void;
     },
   ) => Promise<AppPageElement>;
-  clientReuseManifest?: ClientReuseManifestParseResult;
   cleanPathname: string;
   displayPathname?: string;
   clearRequestContext: () => void;
-  createRscOnErrorHandler: (pathname: string, routePath: string) => AppPageBoundaryOnError;
-  debugClassification?: (layoutId: string, reason: ClassificationReason) => void;
+  createRscOnErrorHandler: (
+    pathname: string,
+    routePath: string,
+    overrides?: AppRenderErrorContextOverrides,
+  ) => AppPageBoundaryOnError;
   draftModeSecret: string;
   dynamicConfig?: string;
   dynamicStaleTimeSeconds?: number;
@@ -307,11 +416,14 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   /**
    * Hydrate a source route's lazy page/route-handler modules before reading
    * `route.page` (e.g. for fetch-cache-mode resolution) on intercept and ISR
-   * revalidation targets obtained via `getSourceRoute`. Idempotent.
+   * revalidation targets obtained via `getSourceRoute`. Idempotent. With the
+   * opts of a render of the whole intercepting route, only what it shows.
    */
-  ensureRouteLoaded?: (route: TRoute) => unknown;
+  ensureRouteLoaded?: (route: TRoute, interceptOpts?: unknown) => unknown;
   fetchCache?: FetchCacheMode | null;
   findIntercept: (pathname: string) => AppPageDispatchIntercept | null;
+  /** This request's intercept, which dispatch resolves once before rendering. */
+  interceptState?: AppPageInterceptState<TRoute, unknown>;
   formState?: ReactFormState | null;
   actionError?: unknown;
   actionFailed?: boolean;
@@ -321,25 +433,39 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   getFontStyles: () => string[];
   getNavigationContext: () => NavigationContext | null;
   getSourceRoute: (sourceRouteIndex: number) => TRoute | undefined;
+  /**
+   * Whether `generateStaticParams` is exported at or below the route's last
+   * dynamic segment (`lastDynamicSegmentHasGenerateStaticParams`).
+   */
   hasGenerateStaticParams: boolean;
-  hasCustomGlobalError?: boolean;
+  /** Whether any segment of the route exports `generateStaticParams`. */
+  hasAnyGenerateStaticParams: boolean;
   hasPageDefaultExport: boolean;
   hasPageModule: boolean;
   handlerStart: number;
   htmlLimitedBots?: string;
   interceptionContext: string | null;
   isEdgeRuntime?: boolean;
+  /**
+   * Whether the route's loader tree resolves `runtime = "edge"` (or
+   * `"experimental-edge"`), which disables static generation outside
+   * `cacheComponents`. Every parallel branch merges at each node, as
+   * in Next.js's Turbopack build (`collectAppPageStaticGenerationRuntimes`).
+   */
+  isStaticGenerationEdgeRuntime?: boolean;
   isProgressiveActionRender?: boolean;
   isProduction: boolean;
   isRscRequest: boolean;
   isrDebug?: AppPageDebugLogger;
   isrGet: AppPageCacheGetter;
+  isrFallbackShellHtmlKey: (pathname: string) => string;
   isrHtmlKey: (pathname: string) => string;
   isrRscKey: (
     pathname: string,
     mountedSlotsHeader?: string | null,
     renderMode?: AppRscRenderMode,
     interceptionContext?: string | null,
+    interceptionId?: string | null,
   ) => string;
   isrSet: AppPageCacheSetter;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
@@ -360,24 +486,53 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
    * has a transient gap. Falls through to a fresh render instead.
    */
   renderedConcreteUrlPaths?: ReadonlySet<string>;
+  /**
+   * Called on a dynamicParams = false miss. When it returns true, routing
+   * resumes with the fallback rewrites, so the miss renders no 404.
+   */
+  resumeRoutingAfterMiss?: () => boolean;
   skipStaticParamsValidation?: boolean;
   staticParamsValidationParams?: AppPageParams;
+  /**
+   * An interception's own `dynamicParams` check, which replaces the matched
+   * route's (see withResolvedIntercept).
+   */
+  interceptStaticParams?: AppPageInterceptStaticParams;
   rootParams?: RootParams;
-  probeLayoutAt: (layoutIndex: number, layoutParamAccess?: AppLayoutParamAccessTracker) => unknown;
-  probePage: (searchParams?: URLSearchParams) => unknown;
+  probeLayoutAt: (layoutIndex: number) => unknown;
   expireSeconds?: number;
   renderErrorBoundaryPage: (
     error: unknown,
     errorOrigin?: "rsc" | "ssr",
+    /** The params the route rendered under, when not the request's. */
+    params?: AppPageParams,
+    /** The route as the render showed it, which a whole intercepting route trims. */
+    route?: TRoute,
+    /** The runtime the render ran under: an interception's own, from its segment config. */
+    isEdgeRuntime?: boolean,
   ) => Promise<Response | null>;
   renderHttpAccessFallbackPage: (
     statusCode: number,
     opts: {
       boundaryComponent?: unknown;
       boundaryModule?: AppPageModule | null;
+      /** Boundary whose metadata the head uses, when not `boundaryModule`. */
+      headBoundaryModule?: AppPageModule | null;
+      /** Layouts whose metadata the head uses, when more than `layouts`. */
+      headLayouts?: readonly AppPageModule[];
       intercept?: AppPageDispatchInterceptOptions | null;
+      /** The document may be stored, so it must not carry the request's query. */
+      isCacheCandidate?: boolean;
+      /** The runtime the render ran under: an interception's own, from its segment config. */
+      isEdgeRuntime?: boolean;
       layouts?: readonly AppPageModule[];
       matchedParams: AppPageParams;
+      /** The route's render threw the signal, so the document keeps the route's head. */
+      routeHead?: AppPageFallbackRouteHead;
+      /** The route as the render showed it, which a whole intercepting route trims. */
+      route?: TRoute;
+      /** Render the root not-found as if no route matched, as Next.js routing does. */
+      routeMiss?: boolean;
     },
     middlewareContext: AppPageMiddlewareContext | null,
   ) => Promise<Response | null>;
@@ -393,7 +548,15 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   revalidateSeconds: number | null;
   renderedPathAndSearch?: string | null;
   resolveRouteFetchCacheMode?: (route: TRoute) => FetchCacheMode | null;
+  resolveRouteRevalidateSeconds?: (route: TRoute) => number | null;
   resolveRouteDynamicConfig?: (route: TRoute) => string | null | undefined;
+  /**
+   * `isAppPageStaticEligible` for another route, from that route's own segment
+   * config, `generateStaticParams`, dynamism and runtime. A direct intercepted
+   * RSC response renders its source route, so it takes the source's
+   * cacheability.
+   */
+  resolveRouteStaticEligible: (route: TRoute) => boolean;
   rootForbiddenModule?: AppPageModule | null;
   rootNotFoundModule?: AppPageModule | null;
   rootUnauthorizedModule?: AppPageModule | null;
@@ -408,88 +571,13 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     searchParams: URLSearchParams;
   }) => void;
   renderMode?: AppRscRenderMode;
+  /**
+   * Render the document whole before its first byte, with streamed metadata in
+   * `<head>`, as a background regeneration does. The adapter sets this for a
+   * render no client is waiting on, such as its regeneration or a warm-up.
+   */
+  renderWholeDocument?: boolean;
 };
-
-/**
- * Request-time counterpart to the build-time `classifyLayoutSegmentConfig`
- * (`build/report.ts`). Both classify a layout by its `dynamic`/`revalidate`
- * segment config and agree on the shared cases (the build-time version
- * normalizes `revalidate = false` to `Infinity` upstream, so both treat it as
- * static); keep them aligned when either changes.
- *
- * The meaningful difference is scope, not logic: this request-time pass reads
- * the resolved module value, so it classifies layouts that were never captured
- * at build time (e.g. dev mode). Its result is merged on top of the build-time
- * classification map in `createEffectiveLayoutClassifications`, so such layouts
- * are classified here where they previously were not.
- */
-function classifyLayoutSegmentConfigFromModule(
-  layout: AppPageModule | null | undefined,
-): LayoutSegmentConfigClassification | null {
-  if (!layout) return null;
-
-  switch (layout.dynamic) {
-    case "force-dynamic":
-      return {
-        kind: "dynamic",
-        reason: { layer: "segment-config", key: "dynamic", value: "force-dynamic" },
-      };
-    case "force-static":
-    case "error":
-      return {
-        kind: "static",
-        reason: { layer: "segment-config", key: "dynamic", value: layout.dynamic },
-      };
-  }
-
-  if (layout.revalidate === false || layout.revalidate === Infinity) {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "revalidate", value: Infinity },
-    };
-  }
-  if (layout.revalidate === 0) {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "revalidate", value: 0 },
-    };
-  }
-
-  return null;
-}
-
-function createEffectiveLayoutClassifications(
-  route: AppPageDispatchRoute,
-  includeReasons: boolean,
-): EffectiveLayoutClassifications {
-  const classifications = new Map(route.__buildTimeClassifications ?? []);
-  const reasons = includeReasons ? new Map(route.__buildTimeReasons ?? []) : null;
-
-  for (let index = 0; index < route.layouts.length; index++) {
-    const classification = classifyLayoutSegmentConfigFromModule(route.layouts[index]);
-    if (classification === null) continue;
-
-    // Precedence: when a layout's module segment config classifies, it is
-    // authoritative and overrides the build-time map for that layout — even if
-    // a Layer 1/2 build-time classifier marked it differently for a
-    // non-segment-config reason. Downstream consumers should treat this merged
-    // result, not `__buildTimeClassifications`, as the source of truth.
-    classifications.set(index, classification.kind);
-    reasons?.set(index, classification.reason);
-  }
-
-  return {
-    buildTimeClassifications: classifications.size > 0 ? classifications : null,
-    buildTimeReasons: reasons && reasons.size > 0 ? reasons : null,
-  };
-}
-
-function getEffectiveLayoutClassifications(
-  route: AppPageDispatchRoute,
-  debugClassification: DispatchAppPageOptions<AppPageDispatchRoute>["debugClassification"],
-): EffectiveLayoutClassifications {
-  return createEffectiveLayoutClassifications(route, debugClassification !== undefined);
-}
 
 export function shouldReadAppPageCache(options: {
   isProgressiveActionRender: boolean;
@@ -538,9 +626,11 @@ async function runAppPageRevalidationContext<
     cleanPathname: string;
     displayPathname?: string;
     currentFetchCacheMode?: FetchCacheMode | null;
+    currentFetchRevalidate?: number | null;
     draftModeSecret: string;
     dynamicConfig?: string;
     params: AppPageParams;
+    rootParams?: RootParams;
     routePattern: string;
     routeSegments: readonly string[];
     setNavigationContext: DispatchAppPageOptions<AppPageDispatchRoute>["setNavigationContext"];
@@ -558,22 +648,26 @@ async function runAppPageRevalidationContext<
   const requestContext = createRequestContext({
     headersContext,
     currentFetchCacheMode: options.currentFetchCacheMode ?? null,
+    currentFetchRevalidate: options.currentFetchRevalidate ?? null,
     currentForceDynamicFetchDefault: options.dynamicConfig === "force-dynamic",
     executionContext: getRequestExecutionContext(),
+    rootParams: options.rootParams ?? null,
     unstableCacheRevalidation: "foreground",
   });
 
-  const revalidation = runWithRequestContext(requestContext, async () => {
-    ensureFetchPatch();
-    setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
-    setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
-    options.setNavigationContext({
-      pathname: options.displayPathname ?? options.cleanPathname,
-      searchParams: new URLSearchParams(),
-      params: options.params,
-    });
-    return await runWithFetchDedupe(renderFn);
-  });
+  const revalidation = runWithRequestContext(requestContext, () =>
+    runInWorkStoreScope(async () => {
+      ensureFetchPatch();
+      setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
+      setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+      options.setNavigationContext({
+        pathname: options.displayPathname ?? options.cleanPathname,
+        searchParams: new URLSearchParams(),
+        params: options.params,
+      });
+      return await runWithFetchDedupe(renderFn);
+    }),
+  );
   try {
     return await revalidation;
   } finally {
@@ -586,6 +680,7 @@ function toInterceptOptions(
   intercept: AppPageDispatchIntercept,
 ): AppPageDispatchInterceptOptions {
   return {
+    interceptionId: intercept.interceptionId ?? null,
     interceptGraphId: intercept.interceptionGraphId ?? null,
     interceptionContext,
     interceptLayouts: intercept.interceptLayouts,
@@ -596,6 +691,14 @@ function toInterceptOptions(
     interceptNotFoundBranchSegments: intercept.interceptNotFoundBranchSegments,
     interceptNotFound: intercept.notFound,
     interceptNotFoundTreePosition: intercept.notFoundTreePosition,
+    interceptForbiddens: intercept.interceptForbiddens,
+    interceptForbiddenTreePositions: intercept.interceptForbiddenTreePositions,
+    interceptUnauthorizeds: intercept.interceptUnauthorizeds,
+    interceptUnauthorizedTreePositions: intercept.interceptUnauthorizedTreePositions,
+    interceptErrors: intercept.interceptErrors,
+    interceptErrorTreePositions: intercept.interceptErrorTreePositions,
+    interceptNotFounds: intercept.interceptNotFounds,
+    interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
     interceptPage: intercept.page,
     interceptParams: intercept.matchedParams,
     interceptSlotId: intercept.slotId ?? null,
@@ -604,30 +707,253 @@ function toInterceptOptions(
     interceptSourcePageSegments: intercept.sourcePageSegments ?? null,
     interceptTargetPatternParts: intercept.targetPatternParts ?? null,
     interceptTargetRouteGraphId: intercept.targetRouteGraphId ?? null,
+    // The segment config of an interception of the matched route reads these
+    // before its render marks them, so it sees the tree that renders.
+    ...(intercept.rendersWholeInterceptingRoute === true && {
+      interceptOwnerDefault: intercept.ownerDefault ?? null,
+      rendersWholeInterceptingRoute: true,
+    }),
   };
+}
+
+/**
+ * Whether an interception renders, in the matched page's place, a module
+ * without a default export: a sibling interception's own page, or, for a
+ * whole intercepting route, the slot owner's `default` it renders as its
+ * children or its intercepting page (see app-page-element-builder.ts). It
+ * answers as a matched page without one.
+ */
+function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boolean {
+  if (!isUnknownRecord(interceptOpts)) return false;
+  const pages =
+    interceptOpts.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY &&
+    interceptOpts.interceptPage
+      ? [interceptOpts.interceptPage]
+      : interceptOpts.rendersInterceptionSource === true &&
+          interceptOpts.rendersWholeInterceptingRoute === true
+        ? [interceptOpts.interceptOwnerDefault, interceptOpts.interceptPage]
+        : [];
+  return pages.some((page) => isUnknownRecord(page) && !page.default);
+}
+
+/**
+ * Workers Cache never admits a path its deploy manifest gives no state: a
+ * listed path that used a dynamic API, or an unlisted path of a route without
+ * on-demand ISR. Next.js serves those per request, so they render normally,
+ * with real values. Without a manifest, admission uses the `runtime` policy
+ * and every path keeps candidate mode, as on core.
+ */
+function hasNoManifestAdmissionState(routePattern: string): boolean {
+  const admission = readRouteCacheabilityState()?.admission;
+  return (
+    admission?.policy === "manifest" &&
+    admission.representation !== undefined &&
+    admission.routePathname !== undefined &&
+    cacheabilityManifestPageState(
+      admission.manifest as CacheabilityManifest,
+      { kind: "app-page", pattern: routePattern },
+      admission.representation as CacheabilityRepresentation,
+      admission.routePathname,
+    ) === null
+  );
 }
 
 export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
-  const dispatch = () => runWithFetchDedupe(() => dispatchAppPageInner(options));
+  const dispatch = () =>
+    runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+  let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
-    return await dispatch();
+    response = await dispatch();
+  } else {
+    response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
 
-  return await options.pprRuntime.run(options.pprFallbackShell, dispatch);
+  return options.isRscRequest ? response : traceResponseStart(response);
+}
+
+type AppPageInterceptStaticParams = {
+  dynamicConfig: string | undefined;
+  dynamicParamsConfig: boolean | undefined;
+  fetchCache: FetchCacheMode | null;
+  generateStaticParams: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
+  hasGenerateStaticParams: boolean;
+  isDynamicRoute: boolean;
+  isStaticGenerationEdgeRuntime: boolean;
+  params: AppPageParams;
+  revalidateSeconds: number | null;
+  rootParamNames: readonly string[];
+  routeSegments: readonly string[];
+};
+
+/**
+ * Resolves the request's intercept once, for the render and its cache reads.
+ *
+ * Next.js renders an interception as its own route even when its source is the
+ * matched route (`app/shots/[id]` beside `app/shots/@modal/(.)[id]`, from
+ * `/shots/1` to `/shots/2`). vinext renders that through the matched route's
+ * own page render, so the interception's segment config replaces the route's
+ * before that render reads it.
+ *
+ * Its `dynamicParams` and `generateStaticParams` come from that route too,
+ * whichever route renders it: the owner's layouts, the intercepting route's
+ * layouts and page, with the params it renders with. The target page's never
+ * apply, so a param the interception doesn't generate answers 404 as Next.js
+ * does, and one only the target rejects still intercepts.
+ */
+async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<DispatchAppPageOptions<TRoute>> {
+  const interceptState = await resolveAppPageInterceptState({
+    cleanPathname: options.cleanPathname,
+    currentRoute: options.route,
+    findIntercept: options.findIntercept,
+    getSourceRoute: options.getSourceRoute,
+    interceptState: options.interceptState,
+    isRscRequest: options.isRscRequest,
+  });
+  if (interceptState.kind === "none") return { ...options, interceptState };
+  const interceptOpts = toInterceptOptions(options.interceptionContext, interceptState.intercept);
+  let configRoute = options.route;
+  if (interceptState.kind === "source-route") {
+    // The matched route is already loaded. Another source loads here, as its
+    // render will load it, before its layouts' config is read.
+    configRoute = interceptState.sourceRoute;
+    await options.ensureRouteLoaded?.(
+      configRoute,
+      markInterceptionSourceRender(interceptOpts, interceptState.intercept),
+    );
+  }
+  const config = resolveAppPageInterceptSegmentConfig(configRoute, {
+    ...interceptOpts,
+    interceptOwnerDefaultForStaticParams: interceptState.intercept.ownerDefault,
+  });
+  const interceptStaticParams: AppPageInterceptStaticParams = {
+    dynamicConfig: config.staticParamsDynamicConfig,
+    dynamicParamsConfig: config.dynamicParamsConfig,
+    // Next.js starts the generators without a fetchCache; each source of the
+    // interception's breadth-first chain sets its own segment's.
+    fetchCache: null,
+    generateStaticParams: config.generateStaticParams,
+    // Next.js prerenders the interception's paths from that tree, on its
+    // runtime, whatever the target's.
+    hasGenerateStaticParams: config.hasGenerateStaticParams,
+    isDynamicRoute: config.isDynamicRoute,
+    isStaticGenerationEdgeRuntime: config.isStaticGenerationEdgeRuntime,
+    params: interceptState.intercept.matchedParams,
+    revalidateSeconds: config.staticParamsRevalidateSeconds,
+    // The interception renders below the source's root layout.
+    rootParamNames: configRoute.rootParamNames ?? [],
+    routeSegments: config.routeSegments,
+  };
+  if (interceptState.kind === "source-route") {
+    return { ...options, interceptState, interceptStaticParams };
+  }
+  return {
+    ...options,
+    interceptState,
+    interceptStaticParams,
+    dynamicConfig: config.dynamicConfig,
+    dynamicStaleTimeSeconds: config.dynamicStaleTimeSeconds,
+    fetchCache: config.fetchCacheMode,
+    hasAnyGenerateStaticParams: config.hasAnyGenerateStaticParams,
+    hasGenerateStaticParams: config.hasGenerateStaticParams,
+    isEdgeRuntime: config.isEdgeRuntime,
+    isStaticGenerationEdgeRuntime: config.isStaticGenerationEdgeRuntime,
+    revalidateSeconds: config.revalidateSeconds,
+  };
 }
 
 async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
   const route = options.route;
+  beginRouteCacheability("app-page", route.pattern);
+  if (isRouteCacheabilityIdentityProbe()) {
+    options.clearRequestContext();
+    return new Response(null, { status: 204 });
+  }
   const dynamicConfig = options.dynamicConfig;
-  const currentRevalidateSeconds = options.revalidateSeconds;
+  const interceptionId = options.isRscRequest
+    ? options.request.headers.get(VINEXT_INTERCEPTION_ID_HEADER)
+    : null;
   const isForceStatic = dynamicConfig === "force-static";
   const isDynamicError = dynamicConfig === "error";
   const isForceDynamic = dynamicConfig === "force-dynamic";
+  // Only routes Next.js classifies as static or SSG from their config are
+  // full-page cache candidates. Every other route renders per request and is
+  // never stored, whatever its revalidate or cacheLife. cacheComponents builds
+  // (PPR fallback shells) follow a different model and keep their own rules.
+  const isNextStaticEligible = isAppPageStaticEligible({
+    dynamicConfig,
+    hasGenerateStaticParams: options.hasGenerateStaticParams,
+    isDynamicRoute: route.isDynamic,
+    isStaticGenerationEdgeRuntime: options.isStaticGenerationEdgeRuntime === true,
+    revalidateSeconds: options.revalidateSeconds,
+  });
+  let isStaticEligible = options.pprRuntime !== undefined || isNextStaticEligible;
+  // Next.js also prerenders a route whose last dynamic segment has no
+  // generator when its generators give every row every param. Only running
+  // them tells, so vinext learns it from the `dynamicParams = false` check,
+  // which runs them anyway. Such a route's GET and HEAD requests read the
+  // cache, and a miss is stored only once the check shows every parent's rows
+  // have every param. An entry is stored only after that check, so a hit
+  // needs none.
+  const method = options.request.method.toUpperCase();
+  const isEveryParamCacheCandidate =
+    options.isProduction &&
+    options.pprRuntime === undefined &&
+    !isNextStaticEligible &&
+    route.isDynamic &&
+    options.dynamicParamsConfig === false &&
+    options.hasAnyGenerateStaticParams === true &&
+    options.interceptStaticParams === undefined &&
+    options.skipStaticParamsValidation !== true &&
+    (method === "GET" || method === "HEAD") &&
+    isAppPageStaticEligible({
+      dynamicConfig,
+      hasGenerateStaticParams: true,
+      isDynamicRoute: true,
+      isStaticGenerationEdgeRuntime: options.isStaticGenerationEdgeRuntime === true,
+      revalidateSeconds: options.revalidateSeconds,
+    });
+  // Next.js defaults every static or SSG route to `revalidate = false`, so a
+  // render that uses no dynamic API is stored until it is revalidated. This
+  // includes a generateStaticParams route whose generator returns no concrete
+  // paths, on the first on-demand render of an unknown path. Dev has no ISR.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/index.ts
+  // Any segment's generator still sets this default, which the fetch shim and
+  // cacheComponents fallback shells read.
+  const hasStaticRevalidateDefault =
+    options.isProduction && options.pprRuntime === undefined && isNextStaticEligible;
+  const currentRevalidateSeconds =
+    options.revalidateSeconds ??
+    (hasStaticRevalidateDefault || options.hasAnyGenerateStaticParams ? Infinity : null);
+  if (isRouteCacheabilityProbe()) {
+    // A route that isn't static or SSG is never stored, so its probe reports
+    // the whole pattern dynamic, whichever of its paths discovery listed.
+    const isRouteStaticEligible =
+      options.pprRuntime !== undefined ||
+      isAppPageStaticEligible({
+        dynamicConfig: options.dynamicConfig,
+        hasGenerateStaticParams: options.hasGenerateStaticParams,
+        isDynamicRoute: route.isDynamic,
+        isStaticGenerationEdgeRuntime: options.isStaticGenerationEdgeRuntime === true,
+        revalidateSeconds: options.revalidateSeconds ?? null,
+      });
+    // The check below decides for a route only the generators classify.
+    const patternDynamicReason = isForceDynamic
+      ? 'dynamic = "force-dynamic"'
+      : currentRevalidateSeconds === 0
+        ? "revalidate = 0"
+        : !isRouteStaticEligible && !isEveryParamCacheCandidate
+          ? "route is not statically generated"
+          : null;
+    if (patternDynamicReason) markRouteCacheabilityPatternDynamic(patternDynamicReason);
+  }
   const isPrerender = process.env.VINEXT_PRERENDER === "1";
+  let traceOperation: "prerender" | "render" = isPrerender ? "prerender" : "render";
   const serveStreamingMetadata = shouldServeStreamingMetadata(
     options.request.headers.get("user-agent") ?? "",
     options.htmlLimitedBots,
@@ -638,7 +964,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const placeGeneratedMetadataInBody =
     (!isPrerender || options.pprFallbackShell !== undefined) && serveStreamingMetadata;
   const isPrefetchDynamicShell = options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL;
-  const isDraftMode = isDraftModeRequest(options.request, options.draftModeSecret);
+  // Middleware can enable or disable draft mode for this request.
+  const isDraftMode =
+    getActiveDraftModeState() ?? isDraftModeRequest(options.request, options.draftModeSecret);
   const requestHeadersContext = getHeadersContext();
   const shouldUseEmptySearchParams = isForceStatic || isPrefetchDynamicShell;
   const hasRequestSearchParams =
@@ -646,26 +974,43 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const pageSearchParams = shouldUseEmptySearchParams
     ? new URLSearchParams()
     : options.searchParams;
-  const layoutParamAccess = createAppLayoutParamAccessTracker();
-  const activeLoadingTreePositions = getActiveLoadingTreePositions(route);
-  const hasActiveLoadingBoundary = activeLoadingTreePositions.length > 0;
 
   setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], route.routeSegments));
   setCurrentFetchCacheMode(options.fetchCache ?? null);
+  setCurrentFetchRevalidate(currentRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(isForceDynamic);
 
-  if (options.hasPageModule && !options.hasPageDefaultExport) {
+  const respondWithoutPageDefaultExport = () => {
     options.clearRequestContext();
-    return new Response("Page has no default export", { status: 500 });
+    return applyIneligibleRouteCachePolicy(
+      new Response("Page has no default export", { status: 500 }),
+      {
+        isDraftMode,
+        isDynamicError,
+        isForceDynamic,
+        isForceStatic,
+        isPrerender,
+        isProduction: options.isProduction,
+        isProgressiveActionRender: options.isProgressiveActionRender === true,
+        isRscRequest: options.isRscRequest,
+        isStaticEligible,
+        middlewareContext: options.middlewareContext,
+        peekDynamicUsage,
+        revalidateSeconds: currentRevalidateSeconds,
+        scriptNonce: options.scriptNonce,
+      },
+    );
+  };
+  if (options.hasPageModule && !options.hasPageDefaultExport) {
+    return respondWithoutPageDefaultExport();
   }
 
+  // The cacheComponents exemption only covers caching. Methods follow the
+  // route's own Next.js classification.
   const methodResponse = resolveAppPageMethodResponse({
-    dynamicConfig,
-    hasGenerateStaticParams: options.hasGenerateStaticParams,
-    isDynamicRoute: route.isDynamic,
+    isStaticEligible: isNextStaticEligible,
     middlewareHeaders: options.middlewareContext.headers,
     request: options.request,
-    revalidateSeconds: currentRevalidateSeconds,
   });
   if (methodResponse) {
     options.clearRequestContext();
@@ -696,7 +1041,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     });
   }
 
-  if (
+  const isCacheEligibleRender =
+    options.bypassInterceptionContextCache !== true &&
     shouldReadAppPageCache({
       isDraftMode,
       isForceDynamic,
@@ -705,14 +1051,111 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isRscRequest: options.isRscRequest,
       revalidateSeconds: currentRevalidateSeconds,
       scriptNonce: options.scriptNonce,
-    })
-  ) {
+    });
+  // Next.js never stores a path the Workers Cache manifest gives no state, so
+  // its render neither reads, serves nor regenerates a core ISR entry. Its
+  // completed response already skips core writes under admission. PPR
+  // fallback shells follow cacheComponents' model instead.
+  const isNeverStoredPath =
+    options.pprRuntime === undefined && hasNoManifestAdmissionState(route.pattern);
+  const isStoredRender = !isRouteCacheabilityProbe() && isCacheEligibleRender && !isNeverStoredPath;
+  // Like Next.js's ResponseCache, an authorized on-demand revalidation never
+  // serves the stored entry: it renders in the foreground and stores that.
+  const isOnDemandRevalidate = _isOnDemandRevalidate();
+  const shouldReadCache = isStoredRender && !isOnDemandRevalidate;
+  // A render without PPR sends only the route tree for a loading-shell prefetch
+  // without a loading boundary. With Cache Components, Next.js renders layouts
+  // for every production prefetch (isRoutePPREnabled), so only dev does.
+  const routeTreeOnlyPrefetchShell =
+    options.pprFallbackShell === undefined &&
+    (options.pprRuntime === undefined || !options.isProduction);
+  const resolveRenderCacheability = (isRenderStaticEligible: boolean) => {
+    // A render that may be stored, and so must not let the request's query
+    // reach its output unless it turns out dynamic. The Workers Cache deploy
+    // probe renders this way too, so its manifest matches the runtime. A
+    // cacheComponents page is stored under the same key, so it's gated too.
+    // Only the build's PPR fallback shell renders follow their own model.
+    const isCacheCandidate =
+      isCacheEligibleRender &&
+      isRenderStaticEligible &&
+      options.pprFallbackShell === undefined &&
+      !isNeverStoredPath;
+    // A render that can never be stored and, in production, is never sent
+    // with static cache headers. Only it may skip the layouts a navigation's
+    // client holds.
+    const isUncacheableRender =
+      !(isCacheEligibleRender && isRenderStaticEligible) && routeTreeOnlyPrefetchShell;
+    // A navigation names the layouts it holds, so a render that's never
+    // stored can leave them out, as Next.js renders only below where a
+    // navigation diverges. A stored payload stays whole for every client that
+    // reads it.
+    const mountedLayouts =
+      isUncacheableRender &&
+      options.isRscRequest &&
+      (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
+      options.interceptionContext === null &&
+      options.isProgressiveActionRender !== true
+        ? parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER))
+        : null;
+    return { isCacheCandidate, isUncacheableRender, mountedLayouts };
+  };
+  let { isCacheCandidate, isUncacheableRender, mountedLayouts } =
+    resolveRenderCacheability(isStaticEligible);
+  if (shouldReadCache && (isStaticEligible || isEveryParamCacheCandidate)) {
+    traceOperation = resolveAppPageTraceOperation({
+      hasRequestSearchParams,
+      isDynamicError,
+      isForceStatic,
+      isKnownPrerenderedRoute: options.renderedConcreteUrlPaths !== undefined,
+      isPrerender,
+    });
     const { readAppPageCacheResponse } = await import("./app-page-cache.js");
+    const reportedSsrRevalidationErrors = new Set<unknown>();
+    let revalidationRscErrorTracker: ReturnType<typeof createAppPageRscErrorTracker> | null = null;
+    // The route, params and intercept a render for this request's cache entry
+    // uses. A hit sends the same navigation params a fresh render would.
+    const resolveCacheRenderTarget = async () => {
+      const revalidationTarget = await resolveAppPageInterceptionRerenderTarget({
+        cleanPathname: options.cleanPathname,
+        currentParams: options.params,
+        currentRoute: route,
+        findIntercept: options.findIntercept,
+        getRouteParamNames(sourceRoute) {
+          return sourceRoute.params;
+        },
+        getSourceRoute(sourceRouteIndex) {
+          return options.getSourceRoute(sourceRouteIndex);
+        },
+        interceptState: options.interceptState,
+        isRscRequest: options.isRscRequest,
+        toInterceptOpts(intercept) {
+          return toInterceptOptions(options.interceptionContext, intercept);
+        },
+      });
+      // Hydrate the (possibly different) source route before reading its
+      // slots for navigation params and its page module for fetch-cache-mode
+      // resolution.
+      await options.ensureRouteLoaded?.(revalidationTarget.route, revalidationTarget.interceptOpts);
+      // Use the full navigationParams (not narrowed params) as the base so
+      // interception-specific extras from a source-route intercept survive
+      // the slot param merge.  resolveAppPageNavigationParams preserves all
+      // base keys and overlays active slot params on top; when narrowed
+      // params were used here, non-slot extras were silently dropped.
+      const mergedNavigationParams = resolveAppPageNavigationParams(
+        revalidationTarget.route,
+        revalidationTarget.navigationParams,
+        options.cleanPathname,
+        revalidationTarget.interceptOpts,
+      );
+      revalidationTarget.navigationParams = mergedNavigationParams;
+      return revalidationTarget;
+    };
     const cachedPageResponse = await readAppPageCacheResponse({
       cleanPathname: options.cleanPathname,
       clearRequestContext: options.clearRequestContext,
       hasRequestSearchParams,
       isEdgeRuntime: options.isEdgeRuntime,
+      isRoutePPREnabled: options.pprRuntime !== undefined,
       isRscRequest: options.isRscRequest,
       isrDebug: options.isrDebug,
       isrGet: options.isrGet,
@@ -720,9 +1163,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isrRscKey: options.isrRscKey,
       isrSet: options.isrSet,
       interceptionContext: options.interceptionContext,
+      interceptionId,
       middlewareHeaders: options.middlewareContext.headers,
       middlewareStatus: options.middlewareContext.status,
       mountedSlotsHeader: options.mountedSlotsHeader,
+      async resolveParams() {
+        return (await resolveCacheRenderTarget()).navigationParams;
+      },
+      renderedPathAndSearch: options.renderedPathAndSearch,
       renderMode: options.renderMode,
       expireSeconds: options.expireSeconds,
       revalidateSeconds: resolveAppPageCacheReadRevalidateSeconds({
@@ -730,52 +1178,76 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         isForceStatic,
         revalidateSeconds: currentRevalidateSeconds,
       }),
-      renderFreshPageForCache: async () => {
-        const revalidationTarget = await resolveAppPageInterceptionRerenderTarget({
-          cleanPathname: options.cleanPathname,
-          currentParams: options.params,
-          currentRoute: route,
-          findIntercept: options.findIntercept,
-          getRouteParamNames(sourceRoute) {
-            return sourceRoute.params;
-          },
-          getSourceRoute(sourceRouteIndex) {
-            return options.getSourceRoute(sourceRouteIndex);
-          },
-          isRscRequest: options.isRscRequest,
-          toInterceptOpts(intercept) {
-            return toInterceptOptions(options.interceptionContext, intercept);
-          },
-        });
-        // Use the full navigationParams (not narrowed params) as the base so
-        // interception-specific extras from a source-route intercept survive
-        // the slot param merge.  resolveAppPageNavigationParams preserves all
-        // base keys and overlays active slot params on top; when narrowed
-        // params were used here, non-slot extras were silently dropped.
-        const mergedNavigationParams = resolveAppPageNavigationParams(
-          revalidationTarget.route,
-          revalidationTarget.navigationParams,
-          options.cleanPathname,
-          revalidationTarget.interceptOpts,
-        );
-        revalidationTarget.navigationParams = mergedNavigationParams;
+      // As in Next.js, a path generated at build time answers its RSC requests
+      // from the cache, and its regeneration renders the document.
+      isDynamicRscRequest:
+        options.pprRuntime !== undefined &&
+        options.isRscRequest &&
+        options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) !== "1" &&
+        options.renderedConcreteUrlPaths?.has(options.cleanPathname) !== true,
+      renderFreshPageForCache: async ({ renderDocument }) => {
+        const revalidationTarget = await resolveCacheRenderTarget();
+        // An interception regenerates as its own route, under its own config.
+        const revalidationInterceptConfig = revalidationTarget.interceptOpts
+          ? resolveAppPageInterceptSegmentConfig(
+              revalidationTarget.route,
+              revalidationTarget.interceptOpts,
+            )
+          : null;
 
-        // Hydrate the (possibly different) source route before reading its
-        // page module for fetch-cache-mode resolution.
-        await options.ensureRouteLoaded?.(revalidationTarget.route);
-        const revalidationDynamicConfig =
-          options.resolveRouteDynamicConfig?.(revalidationTarget.route) ??
-          (revalidationTarget.route === route ? dynamicConfig : undefined);
+        const revalidationDynamicConfig = revalidationInterceptConfig
+          ? revalidationInterceptConfig.dynamicConfig
+          : (options.resolveRouteDynamicConfig?.(revalidationTarget.route) ??
+            (revalidationTarget.route === route ? dynamicConfig : undefined));
+        // An interception of the matched route already seeded this request's
+        // revalidate from its own config, so its regeneration reuses that seed.
+        const revalidationConfigRevalidateSeconds = revalidationInterceptConfig
+          ? revalidationTarget.route === route
+            ? currentRevalidateSeconds
+            : revalidationInterceptConfig.revalidateSeconds
+          : (options.resolveRouteRevalidateSeconds?.(revalidationTarget.route) ??
+            (revalidationTarget.route === route ? currentRevalidateSeconds : null));
+        // A stale entry intercepted from another route regenerates as that
+        // interception, so the entry takes the interception's revalidate, not
+        // the matched route's read seed. A static interception without one
+        // keeps `revalidate = false`.
+        const revalidationRouteRevalidateSeconds =
+          revalidationTarget.route === route
+            ? undefined
+            : (revalidationConfigRevalidateSeconds ??
+              (revalidationDynamicConfig === "force-static" ||
+              revalidationDynamicConfig === "error" ||
+              (options.isProduction &&
+                options.pprRuntime === undefined &&
+                (revalidationInterceptConfig?.isStaticEligible ??
+                  options.resolveRouteStaticEligible(revalidationTarget.route)))
+                ? Infinity
+                : null));
+        const revalidationRootParams =
+          resolveAppPageInterceptionSourceRootParams(
+            revalidationTarget.route,
+            revalidationTarget.params,
+            revalidationTarget.interceptOpts,
+          ) ?? options.rootParams;
+        const revalidationRouteHead: RouteHeadRef = {
+          observeSearchParams: revalidationDynamicConfig !== "force-static",
+          searchParams: new URLSearchParams(),
+          streamMetadata: false,
+          value: null,
+        };
         return runAppPageRevalidationContext(
           {
             cleanPathname: options.cleanPathname,
             displayPathname: options.displayPathname,
-            currentFetchCacheMode:
-              options.resolveRouteFetchCacheMode?.(revalidationTarget.route) ??
-              (revalidationTarget.route === route ? (options.fetchCache ?? null) : null),
+            currentFetchCacheMode: revalidationInterceptConfig
+              ? revalidationInterceptConfig.fetchCacheMode
+              : (options.resolveRouteFetchCacheMode?.(revalidationTarget.route) ??
+                (revalidationTarget.route === route ? (options.fetchCache ?? null) : null)),
+            currentFetchRevalidate: revalidationConfigRevalidateSeconds,
             draftModeSecret: options.draftModeSecret,
             dynamicConfig: revalidationDynamicConfig,
             params: revalidationTarget.navigationParams,
+            rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
             routeSegments: revalidationTarget.route.routeSegments,
             setNavigationContext: options.setNavigationContext,
@@ -787,19 +1259,34 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               revalidationTarget.params,
               revalidationTarget.interceptOpts,
               new URLSearchParams(),
-              undefined,
               {
+                isForceStatic: revalidationDynamicConfig === "force-static",
                 observeMetadataSearchParamsAccess: revalidationDynamicConfig !== "force-static",
                 observePageSearchParamsAccess: revalidationDynamicConfig !== "force-static",
-                // Cache regeneration produces a complete static artifact, so metadata
-                // must be resolved into <head> before the artifact is stored.
-                serveStreamingMetadata: false,
+                // A stale loading shell regenerates in the shape it was stored.
+                routeTreeOnlyPrefetchShell,
+                // As in Next.js, a regeneration streams metadata as the
+                // request that triggered it does, into the <head> of a
+                // document it renders whole.
+                serveStreamingMetadata: placeGeneratedMetadataInBody,
+                placeStreamedMetadataInHead: true,
+                onHeadPrepared(head) {
+                  revalidationRouteHead.value = head;
+                },
               },
             );
-            const revalidatedOnError = options.createRscOnErrorHandler(
+            const baseRevalidatedOnError = options.createRscOnErrorHandler(
               options.cleanPathname,
               revalidationTarget.route.pattern,
+              { revalidateReason: "stale" },
             );
+            const baseRevalidatedOnSsrError = options.createRscOnErrorHandler(
+              options.cleanPathname,
+              revalidationTarget.route.pattern,
+              { renderSource: "server-rendering", revalidateReason: "stale" },
+            );
+            const rscErrorTracker = createAppPageRscErrorTracker(baseRevalidatedOnError);
+            revalidationRscErrorTracker = rscErrorTracker;
             // No inner runWithFetchDedupe here: this renderFn is already
             // wrapped in runWithFetchDedupe by runAppPageRevalidationContext.
             const rendered = await renderAppPageCacheArtifacts({
@@ -814,24 +1301,114 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               getNavigationContext: options.getNavigationContext,
               loadSsrHandler: options.loadSsrHandler,
               mountedSlotsHeader: options.mountedSlotsHeader,
+              // As in a request render, a stored document that streams a
+              // special error a boundary caught carries `self.__next_f`.
+              mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
               navigationParams: revalidationTarget.navigationParams,
-              onError: revalidatedOnError,
+              isCapturedRscError: rscErrorTracker.isCapturedError,
+              isStaticGenerationRscError: rscErrorTracker.isStaticGenerationError,
+              onError: rscErrorTracker.onRenderError,
+              onSsrError(error) {
+                reportedSsrRevalidationErrors.add(error);
+                return baseRevalidatedOnSsrError(error, undefined, undefined);
+              },
               reactMaxHeadersLength: options.reactMaxHeadersLength,
+              // A regeneration of an RSC variant's entry alone needs no
+              // document for its shell's special error.
+              resolveCaughtNotFoundBoundaries: renderDocument
+                ? (error, countPageRejections) =>
+                    resolveAppPageCaughtAccessBoundaries(
+                      error,
+                      rscErrorTracker.getCapturedAccessFallbackErrors(),
+                      {
+                        catchesRouteSignals: catchesAppPageRouteSignals(revalidationTarget.route),
+                        countPageRejections,
+                      },
+                    )
+                : undefined,
+              async renderShellSpecialError(error, caughtDocument) {
+                const specialError = resolveAppPageShellSpecialError(
+                  error,
+                  rscErrorTracker.getCapturedSpecialErrors(error),
+                );
+                // generateMetadata()'s special error rejects the shell only
+                // when the triggering request blocks on metadata, as an
+                // html-limited bot does, and is then stored like the page's.
+                if (!specialError) return null;
+                // An RSC request's generateMetadata() special error would leave
+                // its status beside a document that the request's user agent
+                // didn't decide, so the previous entry is kept.
+                if (options.isRscRequest && specialError.fromMetadata === true) return null;
+                if (renderDocument && caughtDocument) {
+                  return {
+                    headers: resolveAppPageSpecialErrorStoredHeaders(
+                      specialError,
+                      options.basePath,
+                    ),
+                    html: caughtDocument.html,
+                    linkHeader: caughtDocument.linkHeader,
+                    status: specialError.statusCode,
+                  };
+                }
+                // A regeneration of an RSC variant's entry alone needs no
+                // document. The special error's own document renders as the
+                // triggering request does, so an RSC request stores its RSC
+                // entry alone and leaves the document to an HTML request.
+                if (!renderDocument || options.isRscRequest) {
+                  return {
+                    headers: resolveAppPageSpecialErrorStoredHeaders(
+                      specialError,
+                      options.basePath,
+                    ),
+                    html: "",
+                    status: specialError.statusCode,
+                  };
+                }
+                // The fallback boundaries are resolved for the matched route.
+                if (revalidationTarget.route !== route) return null;
+                const document = await renderPageSpecialError(
+                  {
+                    ...options,
+                    params: revalidationTarget.params,
+                    route: resolveRenderedRoute(route, revalidationTarget.interceptOpts),
+                  },
+                  specialError,
+                  false,
+                  revalidationTarget.interceptOpts,
+                  true,
+                  undefined,
+                  revalidationRouteHead,
+                );
+                // As on a miss, only the special error's own document is stored.
+                if (document.status !== specialError.statusCode) return null;
+                return {
+                  headers: resolveAppPageSpecialErrorStoredHeaders(specialError, options.basePath),
+                  html: await document.text(),
+                  // Only the renderer's own Link, as on a miss: middleware's is
+                  // merged again on replay.
+                  linkHeader: getFrameworkLinkHeader(document.headers) ?? undefined,
+                  status: specialError.statusCode,
+                };
+              },
               renderToReadableStream: options.renderToReadableStream,
-              rootParams: options.rootParams,
+              rootParams: revalidationRootParams,
               route: revalidationTarget.route,
               waitForAllReady: true,
               isForceStatic: revalidationDynamicConfig === "force-static",
             });
             options.clearRequestContext();
             return {
+              headers: rendered.headers,
               html: rendered.html,
               htmlRenderObservation: rendered.htmlRenderObservation,
               linkHeader: rendered.linkHeader,
               rscData: rendered.rscData!,
-              rscRenderObservation: rendered.rscRenderObservation,
+              rscRenderObservation: rendered.rscRenderObservation!,
               tags: rendered.tags,
               cacheControl: rendered.cacheControl,
+              revalidateSeconds: revalidationRouteRevalidateSeconds,
+              status: rendered.status,
+              usedDynamicApi: rendered.usedDynamicApi,
             };
           },
         );
@@ -841,6 +1418,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           routerKind: "App Router",
           routePath: route.pattern,
           routeType: "render",
+          shouldReport: (error) =>
+            !reportedSsrRevalidationErrors.has(error) &&
+            !revalidationRscErrorTracker?.isCapturedError(error),
         });
       },
     });
@@ -849,32 +1429,104 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     }
   }
 
-  // Next.js' production force-dynamic routes are absent from the prerender
-  // manifest, so they never enter its generated-path fallback gate. Dev still
-  // resolves and exact-matches generateStaticParams for the same route.
-  if (options.skipStaticParamsValidation !== true && !(options.isProduction && isForceDynamic)) {
-    const dynamicParamsResponse = await validateAppPageDynamicParams({
-      enforceStaticParamsOnly: options.dynamicParamsConfig === false,
-      generateStaticParams: options.generateStaticParams,
-      isDynamicRoute: route.isDynamic,
-      params: options.staticParamsValidationParams ?? options.params,
-    });
+  // Next.js renders an unlisted param on demand in draft mode.
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
+  if (options.skipStaticParamsValidation !== true && !isDraftMode) {
+    const interceptStaticParams = options.interceptStaticParams;
+    const staticParamsCheck = await runStaticParamsCheckDetached(() =>
+      checkAppPageRouteDynamicParams(
+        interceptStaticParams
+          ? {
+              ...interceptStaticParams,
+              isProduction: options.isProduction,
+              isRoutePPREnabled: options.pprRuntime !== undefined,
+              pathname: options.cleanPathname,
+              routePattern: route.pattern,
+            }
+          : {
+              confirmEveryParamGenerated: isEveryParamCacheCandidate,
+              dynamicConfig,
+              dynamicParamsConfig: options.dynamicParamsConfig,
+              fetchCache: options.fetchCache,
+              routeSegments: route.routeSegments,
+              generateStaticParams: options.generateStaticParams,
+              hasGenerateStaticParams: options.hasGenerateStaticParams,
+              isDynamicRoute: route.isDynamic,
+              isProduction: options.isProduction,
+              isRoutePPREnabled: options.pprRuntime !== undefined,
+              isStaticGenerationEdgeRuntime: options.isStaticGenerationEdgeRuntime === true,
+              params: options.staticParamsValidationParams ?? options.params,
+              pathname: options.cleanPathname,
+              revalidateSeconds: options.revalidateSeconds,
+              rootParamNames: route.rootParamNames ?? [],
+              routePattern: route.pattern,
+            },
+      ),
+    );
+    const dynamicParamsResponse = staticParamsCheck.response;
     if (dynamicParamsResponse) {
-      // A generated-param miss belongs to a matched App route, so render the
-      // route's not-found boundary just like a page-level notFound() signal.
-      // The plain response remains a defensive fallback if boundary rendering
-      // is unavailable, but the normal path must include Next.js's canonical
-      // not-found markup (and custom not-found.tsx when present).
+      // Next.js rejects a generated-param miss while routing, so it renders
+      // the root not-found as if no route matched. None of this route's
+      // layouts or generateMetadata may run with the rejected params. The
+      // plain response remains a defensive fallback if boundary rendering is
+      // unavailable.
+      // Undo this route's config too: its fetch defaults, and the static
+      // headers context and search params of force-static / dynamic = "error".
+      const navigationContext = options.getNavigationContext();
+      if (navigationContext) {
+        options.setNavigationContext({
+          ...navigationContext,
+          params: {},
+          searchParams: options.searchParams,
+        });
+      }
+      setRootParams(null);
+      setHeadersContext(requestHeadersContext);
+      setCurrentFetchSoftTags([]);
+      setCurrentFetchCacheMode(null);
+      setCurrentFetchRevalidate(null);
+      setCurrentForceDynamicFetchDefault(false);
+      // Routing discards this response, so it marks nothing for the request.
+      if (options.resumeRoutingAfterMiss?.()) return new Response(null, { status: 404 });
       const renderedNotFound = await options.renderHttpAccessFallbackPage(
         404,
-        { matchedParams: options.params },
+        { matchedParams: {}, routeMiss: true },
         options.middlewareContext,
       );
+      const cachePolicy = {
+        dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,
+        isDraftMode,
+        isDynamicError,
+        isForceDynamic,
+        isForceStatic,
+        isPrerender,
+        isProduction: options.isProduction,
+        isProgressiveActionRender: options.isProgressiveActionRender === true,
+        isRscRequest: options.isRscRequest,
+        isStaticEligible,
+        middlewareContext: options.middlewareContext,
+        peekDynamicUsage,
+        revalidateSeconds: currentRevalidateSeconds,
+        scriptNonce: options.scriptNonce,
+      };
       if (renderedNotFound) {
-        return renderedNotFound;
+        return markRouteMissResponse(
+          applyIneligibleRouteCachePolicy(renderedNotFound, cachePolicy),
+        );
       }
       options.clearRequestContext();
-      return dynamicParamsResponse;
+      return markRouteMissResponse(
+        applyIneligibleRouteCachePolicy(dynamicParamsResponse, cachePolicy),
+      );
+    }
+    if (isEveryParamCacheCandidate) {
+      if (staticParamsCheck.generatesEveryParam) {
+        isStaticEligible = true;
+        ({ isCacheCandidate, isUncacheableRender, mountedLayouts } =
+          resolveRenderCacheability(true));
+      } else if (isRouteCacheabilityProbe()) {
+        markRouteCacheabilityPatternDynamic("route is not statically generated");
+      }
     }
   }
 
@@ -891,37 +1543,50 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return fallbackShellResponse;
   }
 
-  let interceptDynamicConfig: string | null | undefined;
-  let interceptDynamicConfigResolved = false;
+  let interceptConfig: AppPageInterceptSegmentConfig | null = null;
+  // Whether the intercepted response's render is force-dynamic or
+  // revalidate = 0, from the config activated for it.
+  let isInterceptKnownDynamic = false;
+  // Whether it is force-static or dynamic = "error", so its render can't read
+  // the request.
+  let isInterceptRequestIndependent = false;
+  // The head the page's render prepared, for its special-error fallback.
+  const renderedRouteHead: RouteHeadRef = {
+    observeSearchParams: !isForceStatic,
+    searchParams: pageSearchParams,
+    streamMetadata: placeGeneratedMetadataInBody && options.renderWholeDocument !== true,
+    value: null,
+  };
+  const onHeadPrepared = (head: AppPagePreparedRouteHead) => {
+    renderedRouteHead.value = head;
+  };
+  let interceptPageHasNoDefaultExport = false;
   const interceptResult = await resolveAppPageIntercept<
     TRoute,
     unknown,
     AppPageDispatchInterceptOptions,
     AppPageElement
   >({
-    async buildPageElement(
-      interceptRoute,
-      interceptParams,
-      interceptOpts,
-      interceptSearchParams,
-      interceptLayoutParamAccess,
-    ) {
+    async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
+      if (rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+        interceptPageHasNoDefaultExport = true;
+        return null;
+      }
       // Deliberately no save/restore around buildPageElement: when this
       // callback runs, resolveAppPageIntercept returns the intercept response
       // directly and the dispatch never falls through to the original route.
       // The intercept route's fetch defaults must also stay active past this
       // call — its server components fetch lazily during the
       // renderToReadableStream in renderInterceptResponse below.
-      const sourceDynamicConfig = interceptDynamicConfigResolved
-        ? interceptDynamicConfig
-        : options.resolveRouteDynamicConfig?.(interceptRoute);
-      if (sourceDynamicConfig === "force-static" || sourceDynamicConfig === "error") {
+      interceptConfig ??= resolveAppPageInterceptSegmentConfig(interceptRoute, interceptOpts!);
+      const interceptDynamicConfig = interceptConfig.dynamicConfig;
+      if (interceptDynamicConfig === "force-static" || interceptDynamicConfig === "error") {
         const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
         setHeadersContext(
           createStaticGenerationHeadersContext({
             draftModeEnabled: isDraftMode,
             draftModeSecret: options.draftModeSecret,
-            dynamicConfig: sourceDynamicConfig,
+            dynamicConfig: interceptDynamicConfig,
             routeKind: "page",
             routePattern: interceptRoute.pattern,
           }),
@@ -929,18 +1594,33 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       } else {
         setHeadersContext(requestHeadersContext);
       }
-      setCurrentFetchCacheMode(options.resolveRouteFetchCacheMode?.(interceptRoute) ?? null);
-      setCurrentForceDynamicFetchDefault(sourceDynamicConfig === "force-dynamic");
+      isInterceptKnownDynamic =
+        interceptDynamicConfig === "force-dynamic" || interceptConfig.revalidateSeconds === 0;
+      isInterceptRequestIndependent =
+        interceptDynamicConfig === "force-static" || interceptDynamicConfig === "error";
+      setCurrentFetchCacheMode(interceptConfig.fetchCacheMode);
+      setCurrentFetchRevalidate(interceptConfig.revalidateSeconds);
+      setCurrentForceDynamicFetchDefault(interceptDynamicConfig === "force-dynamic");
+      const interceptRootParams = resolveAppPageInterceptionSourceRootParams(
+        interceptRoute,
+        interceptParams,
+        interceptOpts,
+      );
+      if (interceptRootParams) setRootParams(interceptRootParams);
       return options.buildPageElement(
         interceptRoute,
         interceptParams,
         interceptOpts,
         interceptSearchParams,
-        interceptLayoutParamAccess,
         {
-          observeMetadataSearchParamsAccess: sourceDynamicConfig !== "force-static",
-          observePageSearchParamsAccess: sourceDynamicConfig !== "force-static",
+          isForceStatic: interceptDynamicConfig === "force-static",
+          observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
+          observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
+          isUncacheableRender,
+          routeTreeOnlyPrefetchShell,
           serveStreamingMetadata: placeGeneratedMetadataInBody,
+          placeStreamedMetadataInHead: options.renderWholeDocument === true,
+          onHeadPrepared,
         },
       );
     },
@@ -955,12 +1635,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     getSourceRoute(sourceRouteIndex) {
       return options.getSourceRoute(sourceRouteIndex);
     },
+    interceptState: options.interceptState,
     isRscRequest: options.isRscRequest,
-    layoutParamAccess,
     resolveNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts) {
       return resolveAppPageNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts);
     },
-    renderInterceptResponse(sourceRoute, interceptElement) {
+    renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
+      if (interceptPageHasNoDefaultExport) return respondWithoutPageDefaultExport();
       const interceptOnError = options.createRscOnErrorHandler(
         options.cleanPathname,
         sourceRoute.pattern,
@@ -974,6 +1655,32 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         "Content-Type": VINEXT_RSC_CONTENT_TYPE,
         Vary: VINEXT_RSC_VARY_HEADER,
       });
+      // The client reads useParams() from this header, as for any page, so
+      // the intercepted target's params reach it, not just the source's.
+      if (Object.keys(navigationParams).length > 0) {
+        interceptHeaders.set(
+          VINEXT_PARAMS_HEADER,
+          encodeURIComponent(JSON.stringify(navigationParams)),
+        );
+      }
+      // This response renders the interception, so it takes the interception's
+      // cacheability and dynamic config, not the matched target's. One that
+      // can't be static, a render known dynamic before it starts, or a
+      // draft-mode request is never cacheable, like a page's own render. In
+      // production, so is any other interception that can read the request:
+      // this response is never stored and can still reach a dynamic API as it
+      // streams. Middleware's policy still wins, merged after, as in the RSC
+      // builder.
+      const isInterceptStaticEligible =
+        options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true;
+      if (
+        !isInterceptStaticEligible ||
+        isDraftMode ||
+        isInterceptKnownDynamic ||
+        (options.isProduction && !isInterceptRequestIndependent)
+      ) {
+        interceptHeaders.set("Cache-Control", resolveUncacheableCacheControl(options.isProduction));
+      }
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);
       applyRscCompatibilityIdHeader(interceptHeaders);
       applyRscDeploymentIdHeader(interceptHeaders);
@@ -982,11 +1689,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         headers: interceptHeaders,
       });
     },
-    async resolveSearchParams(sourceRoute, searchParams) {
-      await options.ensureRouteLoaded?.(sourceRoute);
-      interceptDynamicConfig = options.resolveRouteDynamicConfig?.(sourceRoute);
-      interceptDynamicConfigResolved = true;
-      return interceptDynamicConfig === "force-static" ? new URLSearchParams() : searchParams;
+    async resolveSearchParams(sourceRoute, searchParams, interceptOpts) {
+      await options.ensureRouteLoaded?.(sourceRoute, interceptOpts);
+      interceptConfig = resolveAppPageInterceptSegmentConfig(sourceRoute, interceptOpts);
+      return interceptConfig.dynamicConfig === "force-static"
+        ? new URLSearchParams()
+        : searchParams;
     },
     searchParams: options.searchParams,
     setNavigationContext: options.setNavigationContext,
@@ -997,47 +1705,73 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (interceptResult.response) {
     return interceptResult.response;
   }
+  if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
+    return respondWithoutPageDefaultExport();
+  }
 
+  // A route that renders as an interception's source renders under the
+  // source's params and root params, and so do its error page and the
+  // fallbacks of its special errors.
+  const renderParams = interceptResult.params ?? options.params;
+  const sourceRootParams = resolveAppPageInterceptionSourceRootParams(
+    route,
+    renderParams,
+    interceptResult.interceptOpts,
+  );
+  if (sourceRootParams) setRootParams(sourceRootParams);
+  const renderRootParams = sourceRootParams ?? options.rootParams;
+  const renderedRoute = resolveRenderedRoute(route, interceptResult.interceptOpts);
+  const specialErrorOptions =
+    renderParams === options.params && renderedRoute === route
+      ? options
+      : { ...options, params: renderParams, route: renderedRoute };
   const buildCurrentPageElement = () =>
     buildAppPageElement({
       buildPageElement() {
+        // Each render owns its head. A PPR fallback shell's warm-up render
+        // runs first and is discarded, so the final render's fallback must
+        // never reuse the warm-up's head promises.
+        renderedRouteHead.value = null;
         if (options.actionFailed) {
           throw options.actionError;
         }
         return options.buildPageElement(
           route,
-          options.params,
+          renderParams,
           interceptResult.interceptOpts,
           pageSearchParams,
-          layoutParamAccess,
           {
+            isForceStatic,
             observeMetadataSearchParamsAccess: !isForceStatic,
             observePageSearchParamsAccess: !isForceStatic,
+            isUncacheableRender,
+            routeTreeOnlyPrefetchShell,
+            // An intercepted render keeps every layout its interception wraps.
+            mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
+            placeStreamedMetadataInHead: options.renderWholeDocument === true,
+            onHeadPrepared,
           },
         );
       },
-      async probePageSpecialError() {
-        if (hasActiveLoadingBoundary) {
-          return null;
-        }
-        const pageError = await probeAppPageThrownError({
-          probePage: () => options.probePage(pageSearchParams),
-          runWithSuppressedHookWarning(probe) {
-            return options.runWithSuppressedHookWarning(probe);
-          },
-        });
-        return resolveAppPageSpecialError(pageError);
-      },
       renderErrorBoundaryPage(buildError) {
-        return options.renderErrorBoundaryPage(buildError);
+        return options.renderErrorBoundaryPage(
+          buildError,
+          undefined,
+          renderParams,
+          renderedRoute,
+          options.isEdgeRuntime,
+        );
       },
       renderSpecialError(specialError) {
         return renderPageSpecialError(
-          options,
+          specialErrorOptions,
           specialError,
           serveStreamingMetadata,
           interceptResult.interceptOpts,
+          false,
+          undefined,
+          renderedRouteHead,
         );
       },
       resolveSpecialError: resolveAppPageSpecialError,
@@ -1058,26 +1792,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     discardAppPageRenderState();
   }
 
-  const pageBuildResult = await buildCurrentPageElement();
-  if (pageBuildResult.response) {
-    return pageBuildResult.response;
-  }
-
   const navigationParams = resolveAppPageNavigationParams(
     route,
-    options.params,
+    interceptResult.navigationParams ?? options.params,
     options.cleanPathname,
     interceptResult.interceptOpts,
-  );
-  options.setNavigationContext({
-    pathname: options.displayPathname ?? options.cleanPathname,
-    searchParams: pageSearchParams,
-    params: navigationParams,
-  });
-
-  const layoutClassifications = getEffectiveLayoutClassifications(
-    route,
-    options.debugClassification,
   );
   const activeFallbackShellState = options.pprRuntime?.getState() ?? null;
   const pprFallbackShellSignal = activeFallbackShellState?.abortController.signal;
@@ -1085,9 +1804,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const isSpeculativePrerender =
     isPrerender && options.request.headers.get(VINEXT_PRERENDER_SPECULATIVE_HEADER) === "1";
   const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
+  // Next.js's ResponseCache awaits an on-demand revalidation's writes before
+  // it answers, so `await res.revalidate()` resolves once the entry is stored.
+  const onDemandCacheWrites: Promise<void>[] | null = isOnDemandRevalidate ? [] : null;
 
-  return renderAppPageLifecycle({
+  const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
     basePath: options.basePath,
+    bypassInterceptionContextCache: options.bypassInterceptionContextCache,
+    catchesRouteSignals: catchesAppPageRouteSignals(route),
     clientTraceMetadata: options.clientTraceMetadata,
     reactMaxHeadersLength: options.reactMaxHeadersLength,
     cleanPathname: options.cleanPathname,
@@ -1096,11 +1820,19 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     peekDynamicUsage,
     consumeInvalidDynamicUsageError,
     consumeRenderObservationState: consumeAppPageRenderObservationState,
-    createRscOnErrorHandler(pathname, routePath) {
-      return options.createRscOnErrorHandler(pathname, routePath);
+    createRscOnErrorHandler(pathname, routePath, overrides) {
+      return options.createRscOnErrorHandler(pathname, routePath, overrides);
     },
-    element: pageBuildResult.element,
-    clientReuseManifest: options.clientReuseManifest,
+    async prepareElement() {
+      const pageBuildResult = await buildCurrentPageElement();
+      if (pageBuildResult.response) return { response: pageBuildResult.response };
+      options.setNavigationContext({
+        pathname: options.displayPathname ?? options.cleanPathname,
+        searchParams: pageSearchParams,
+        params: navigationParams,
+      });
+      return { element: pageBuildResult.element };
+    },
     getDraftModeCookieHeader,
     getFontLinks: options.getFontLinks,
     getFontPreloads: options.getFontPreloads,
@@ -1116,8 +1848,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       return requestCacheLife.peek();
     },
     handlerStart: options.handlerStart,
-    hasLoadingBoundary: hasActiveLoadingBoundary,
-    omitPendingDynamicCacheState: hasRequestSearchParams,
+    // Only candidate HTML renders gate searchParams, so their MISS is final.
+    omitPendingDynamicCacheState:
+      hasRequestSearchParams && !(isCacheCandidate && !options.isRscRequest),
     formState: options.formState ?? null,
     isProgressiveActionRender: options.isProgressiveActionRender === true,
     isDynamicError,
@@ -1125,21 +1858,23 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isForceDynamic,
     isForceStatic,
     isEdgeRuntime: options.isEdgeRuntime === true,
+    isStaticEligible,
+    isCacheCandidate,
     isPrerender,
+    isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
+    // An RSC payload streams either way; only a document waits for SSR.
+    renderWholeDocument: options.renderWholeDocument === true && !options.isRscRequest,
     isProduction: options.isProduction,
     isRscRequest: options.isRscRequest,
+    traceOperation,
     isrDebug: options.isrDebug,
     isrHtmlKey: options.isrHtmlKey,
     isrRscKey: options.isrRscKey,
     isrSet: options.isrSet,
     interceptionContext: options.interceptionContext,
+    interceptionId,
     expireSeconds: options.expireSeconds,
-    // A loading convention at tree position N wraps descendants, but not a
-    // layout co-located at N. Probing any deeper async layout before creating
-    // the RSC stream would serialize on work that its ancestor Suspense
-    // boundary is specifically meant to stream behind.
-    layoutCount: getAppPageLayoutProbeCount(route, activeLoadingTreePositions),
     loadSsrHandler: options.loadSsrHandler,
     middlewareContext: options.middlewareContext,
     navigationParams,
@@ -1152,115 +1887,314 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           options.pprRuntime!.beginFinalRender(activeFallbackShellState);
         }
       : undefined,
-    layoutParamAccess,
-    rootParams: options.rootParams,
+    rootParams: renderRootParams,
     peekRenderObservationState() {
       return {
         dynamicFetches: peekDynamicFetchObservations(),
         requestApis: peekRenderRequestApiUsage(),
       };
     },
-    probeLayoutAt(layoutIndex) {
-      return options.probeLayoutAt(layoutIndex, layoutParamAccess);
-    },
-    probePage() {
-      return options.probePage(pageSearchParams);
-    },
-    probePageBeforeRender: options.isRscRequest,
-    classification: {
-      getLayoutId(index) {
-        const treePosition = route.layoutTreePositions?.[index] ?? 0;
-        return AppElementsWire.encodeLayoutId(
-          createAppPageTreePath([...route.routeSegments], treePosition),
-        );
-      },
-      buildTimeClassifications: layoutClassifications.buildTimeClassifications,
-      buildTimeReasons: layoutClassifications.buildTimeReasons,
-      debugClassification: options.debugClassification,
-      isLayoutObservationDynamic(layoutId) {
-        return isAppLayoutObservationUnsafeForStaticReuse(
-          layoutParamAccess.getLayoutObservation(layoutId),
-        );
-      },
-      async runWithIsolatedDynamicScope(fn) {
-        return runWithIsolatedDynamicUsage(fn);
-      },
-    },
     dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,
     revalidateSeconds: currentRevalidateSeconds,
     mountedSlotsHeader: options.mountedSlotsHeader,
     renderMode: options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION,
     renderErrorBoundaryResponse(renderError, errorOrigin) {
-      return options.renderErrorBoundaryPage(renderError, errorOrigin);
+      return options.renderErrorBoundaryPage(
+        renderError,
+        errorOrigin,
+        renderParams,
+        renderedRoute,
+        options.isEdgeRuntime,
+      );
     },
-    renderLayoutSpecialError(specialError, layoutIndex) {
-      return renderLayoutSpecialError(options, specialError, layoutIndex, serveStreamingMetadata);
-    },
-    renderPageSpecialError(specialError) {
+    renderPageSpecialError(specialError, renderOptions) {
       return renderPageSpecialError(
-        options,
+        specialErrorOptions,
         specialError,
         serveStreamingMetadata,
         interceptResult.interceptOpts,
+        renderOptions?.isCacheCandidate === true,
+        renderOptions?.caughtDocument,
+        renderedRouteHead,
       );
     },
     renderToReadableStream: options.renderToReadableStream,
-    hasCustomGlobalError: options.hasCustomGlobalError,
     prerenderToReadableStream: options.prerenderToReadableStream,
     routePattern: route.pattern,
-    runWithSuppressedHookWarning(probe) {
-      return options.runWithSuppressedHookWarning(probe);
-    },
     scriptNonce: options.scriptNonce,
     waitUntil(cachePromise) {
+      onDemandCacheWrites?.push(cachePromise);
       getRequestExecutionContext()?.waitUntil(cachePromise);
     },
-  });
+  };
+  const renderResponse = async () => {
+    const response = await renderAppPageLifecycle(lifecycleOptions);
+    // Each write reads its own branch of the render's streams, so it completes
+    // while the response's branch stays unread.
+    if (onDemandCacheWrites) await Promise.all(onDemandCacheWrites);
+    return response;
+  };
+  // Concurrent on-demand revalidations of one stored entry share a single
+  // render, as Next.js batches ResponseCache work by its key and
+  // isOnDemandRevalidate. A mounted-slots RSC variant is never stored.
+  if (
+    isOnDemandRevalidate &&
+    isStoredRender &&
+    isStaticEligible &&
+    !(options.isRscRequest && options.mountedSlotsHeader)
+  ) {
+    const cacheKey = options.isRscRequest
+      ? options.isrRscKey(
+          options.cleanPathname,
+          null,
+          options.renderMode,
+          options.interceptionContext,
+          interceptionId,
+        )
+      : options.isrHtmlKey(options.cleanPathname);
+    return coalesceOnDemandResponse(
+      `${options.request.method}:${cacheKey}`,
+      options.request.method,
+      renderResponse,
+    );
+  }
+  return renderResponse();
 }
 
-async function renderLayoutSpecialError<TRoute extends AppPageDispatchRoute>(
+/**
+ * Whether the route's own boundaries catch its page's HTTP access fallback in
+ * the document. Next.js wraps only each segment's `children` in them, so the
+ * route's named parallel slots keep rendering beside the boundary, which a
+ * fallback document shaped like the boundary leaves out. As Next.js stores
+ * one error shell whichever user agent renders it, the route alone decides.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+export function catchesAppPageRouteSignals(route: Pick<AppPageDispatchRoute, "slots">): boolean {
+  return Object.keys(route.slots ?? {}).length > 0;
+}
+
+/** One render's head, once it prepares one, and how that render resolves it. */
+type RouteHeadRef = Omit<AppPageFallbackRouteHead, "prepared"> & {
+  value: AppPagePreparedRouteHead | null;
+};
+
+/**
+ * A signal the route's own render threw keeps the route's head, reusing the
+ * one that render prepared. A progressive server action's signal doesn't:
+ * Next.js answers it with a not-found tree in place of the page
+ * (`createNotFoundLoaderTree`), so the page's metadata never applies.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+ */
+function resolveFallbackRouteHead<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
-  specialError: AppPageSpecialError,
-  layoutIndex: number,
-  serveStreamingMetadata: boolean,
-): Promise<Response> {
-  return buildAppPageSpecialErrorResponse({
-    basePath: options.basePath,
-    buildRscRedirectFlightStream: (rscOptions) =>
-      buildRscRedirectFlightStream({
-        renderToReadableStream: options.renderToReadableStream,
-        digest: rscOptions.digest,
-      }),
-    clearRequestContext: options.clearRequestContext,
-    getAndClearPendingCookies,
-    serveStreamingMetadata,
-    isEdgeRuntime: options.isEdgeRuntime,
-    isRscRequest: options.isRscRequest,
-    middlewareContext: options.middlewareContext,
-    renderFallbackPage(statusCode) {
-      const parentBoundaryModule = resolveAppPageParentHttpAccessBoundaryModule({
-        layoutIndex,
-        rootForbiddenModule: options.rootForbiddenModule,
-        rootNotFoundModule: options.rootNotFoundModule,
-        rootUnauthorizedModule: options.rootUnauthorizedModule,
-        routeForbiddenModules: options.route.forbiddens,
-        routeNotFoundModules: options.route.notFounds,
-        routeUnauthorizedModules: options.route.unauthorizeds,
-        statusCode,
-      });
-      const fallbackOptions: Parameters<typeof options.renderHttpAccessFallbackPage>[1] = {
-        layouts: options.route.layouts.slice(0, layoutIndex),
-        matchedParams: options.params,
-      };
-      if (parentBoundaryModule) {
-        fallbackOptions.boundaryComponent = parentBoundaryModule.default;
-        fallbackOptions.boundaryModule = parentBoundaryModule;
+  renderedRouteHead: RouteHeadRef | null,
+): AppPageFallbackRouteHead | null {
+  if (options.actionFailed || !renderedRouteHead) return null;
+  const { value, ...render } = renderedRouteHead;
+  return { ...render, prepared: value };
+}
+
+/**
+ * The outermost layout above every loading boundary whose subtree throws the
+ * HTTP access fallback with `statusCode`. The document's shell rejected with
+ * one that a component nothing tags threw: one a layout renders, the page
+ * renders or a template. This runs only on that error path, as a layout's own
+ * component tags what it throws.
+ */
+async function findAppPageLayoutSubtreeSpecialErrorIndex<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  statusCode: number,
+  limit: number,
+): Promise<number | null> {
+  const layoutCount = Math.min(
+    limit,
+    getAppPageLayoutProbeCount(options.route, getActiveLoadingTreePositions(options.route)),
+  );
+  if (layoutCount === 0) return null;
+  // The render's own dynamic usage already decides how the fallback is stored.
+  return await runWithDetachedDynamicUsage(() =>
+    options.runWithSuppressedHookWarning(async () => {
+      for (let layoutIndex = 0; layoutIndex < layoutCount; layoutIndex++) {
+        const outcome = await runWithConnectionProbe(async () => {
+          try {
+            await options.probeLayoutAt(layoutIndex);
+            return false;
+          } catch (error) {
+            const specialError = resolveAppPageSpecialError(error);
+            return (
+              specialError?.kind === "http-access-fallback" &&
+              specialError.statusCode === statusCode
+            );
+          }
+        });
+        if (outcome.completed && outcome.result) return layoutIndex;
       }
-      return options.renderHttpAccessFallbackPage(statusCode, fallbackOptions, null);
-    },
-    request: options.request,
-    specialError,
+      return null;
+    }),
+  );
+}
+
+/**
+ * The fallback for a special error a layout threw, or a parallel slot that
+ * layout renders: the boundary above the layout catches it. With
+ * `insideLayout`, the layout re-renders around its own segment's boundary
+ * instead. Without a segment boundary, Next.js' built-in not-found,
+ * forbidden or unauthorized page renders inside the root layout, or without
+ * it when the root layout, or a slot beside it outside `insideLayout`, threw.
+ */
+function renderLayoutBoundaryFallback<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  statusCode: number,
+  layoutIndex: number,
+  fallbackOptions: {
+    headLayouts: readonly AppPageModule[];
+    insideLayout?: boolean;
+    intercept?: AppPageDispatchInterceptOptions | null;
+    isCacheCandidate?: boolean;
+    routeHead: AppPageFallbackRouteHead | null;
+  },
+): Promise<Response | null> {
+  const { route } = options;
+  const layoutTreePositions = route.layoutTreePositions ?? [];
+  const boundaryModules =
+    statusCode === 403
+      ? route.segmentForbiddens
+      : statusCode === 401
+        ? route.segmentUnauthorizeds
+        : route.segmentNotFounds;
+  const boundaryTreePositions =
+    statusCode === 403
+      ? route.segmentForbiddenTreePositions
+      : statusCode === 401
+        ? route.segmentUnauthorizedTreePositions
+        : route.segmentNotFoundTreePositions;
+  const insideLayout = fallbackOptions.insideLayout === true;
+  const ownLayoutTreePosition = layoutTreePositions[layoutIndex];
+  // Inside the layout, its own segment's boundary catches too.
+  const layoutTreePosition =
+    ownLayoutTreePosition === undefined || !insideLayout
+      ? ownLayoutTreePosition
+      : ownLayoutTreePosition + 1;
+  const renderedLayoutCount = insideLayout ? layoutIndex + 1 : layoutIndex;
+  const boundary =
+    layoutTreePosition === undefined
+      ? null
+      : resolveAppPageLayoutHttpAccessBoundary({
+          boundaryModules: boundaryModules ?? [],
+          boundaryTreePositions: boundaryTreePositions ?? [],
+          layoutTreePosition,
+        });
+  // Without a segment boundary, Next.js renders its built-in not-found,
+  // forbidden or unauthorized page.
+  const boundaryModule = boundary?.module ?? getDefaultHttpAccessFallbackModule(statusCode);
+  if (!boundaryModule) return Promise.resolve(null);
+  // The boundary replaces its segment's children, so layouts below its
+  // segment do not render around it. It never renders above the root layout.
+  const boundaryTreePosition = Math.max(
+    boundary?.treePosition ?? 0,
+    resolveAppPageRootHttpAccessBoundaryTreePosition(
+      route.routeSegments,
+      layoutTreePositions,
+      layoutTreePosition,
+    ),
+  );
+  // Next.js takes the head from the route's deepest boundary file, which
+  // can sit below the one that catches the error.
+  const headBoundary = resolveAppPageLayoutHttpAccessBoundary({
+    boundaryModules: boundaryModules ?? [],
+    boundaryTreePositions: boundaryTreePositions ?? [],
+    layoutTreePosition: Number.POSITIVE_INFINITY,
   });
+  return options.renderHttpAccessFallbackPage(
+    statusCode,
+    {
+      boundaryComponent: boundaryModule.default,
+      boundaryModule,
+      headBoundaryModule: headBoundary?.module ?? boundaryModule,
+      headLayouts: fallbackOptions.headLayouts,
+      ...(fallbackOptions.intercept ? { intercept: fallbackOptions.intercept } : {}),
+      ...(fallbackOptions.isCacheCandidate ? { isCacheCandidate: true } : {}),
+      isEdgeRuntime: options.isEdgeRuntime,
+      layouts: route.layouts.filter(
+        (_, index) =>
+          index < renderedLayoutCount && (layoutTreePositions[index] ?? 0) <= boundaryTreePosition,
+      ),
+      matchedParams: options.params,
+      route,
+      ...(fallbackOptions.routeHead ? { routeHead: fallbackOptions.routeHead } : {}),
+    },
+    null,
+  );
+}
+
+/**
+ * The fallback for a page's `notFound()` / `forbidden()` / `unauthorized()`.
+ * Next.js wraps each segment's children in its boundaries, with or without a
+ * layout, so the route's deepest boundary catches the signal and replaces
+ * every layout below its segment. Without one, the built-in not-found,
+ * forbidden or unauthorized page renders inside the root layout. Returns
+ * `null` for routes without segment data.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function renderPageSegmentBoundaryFallback<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  statusCode: number,
+  intercept: AppPageDispatchInterceptOptions | null | undefined,
+  isCacheCandidate: boolean,
+  routeHead: AppPageFallbackRouteHead | null,
+): Promise<Response | null> | null {
+  const { route } = options;
+  const boundaryModules =
+    statusCode === 403
+      ? route.segmentForbiddens
+      : statusCode === 401
+        ? route.segmentUnauthorizeds
+        : route.segmentNotFounds;
+  const boundaryTreePositions =
+    statusCode === 403
+      ? route.segmentForbiddenTreePositions
+      : statusCode === 401
+        ? route.segmentUnauthorizedTreePositions
+        : route.segmentNotFoundTreePositions;
+  if (!boundaryTreePositions) return null;
+  const boundary = resolveAppPageLayoutHttpAccessBoundary({
+    boundaryModules: boundaryModules ?? [],
+    boundaryTreePositions,
+    layoutTreePosition: Number.POSITIVE_INFINITY,
+  });
+  const boundaryModule = boundary?.module ?? getDefaultHttpAccessFallbackModule(statusCode);
+  if (!boundaryModule) return Promise.resolve(null);
+  const layoutTreePositions = route.layoutTreePositions ?? [];
+  // The root segment's boundary renders inside the root layout, including a
+  // first-layer route group's layout, as Turbopack copies it into the group.
+  // No boundary renders above the root layout.
+  const boundaryTreePosition = Math.max(
+    boundary?.treePosition ?? 0,
+    resolveAppPageRootHttpAccessBoundaryTreePosition(
+      route.routeSegments,
+      layoutTreePositions,
+      Number.POSITIVE_INFINITY,
+    ),
+  );
+  return options.renderHttpAccessFallbackPage(
+    statusCode,
+    {
+      boundaryComponent: boundaryModule.default,
+      boundaryModule,
+      // Every layout on the route still contributes metadata.
+      headLayouts: route.layouts,
+      intercept,
+      ...(isCacheCandidate ? { isCacheCandidate } : {}),
+      isEdgeRuntime: options.isEdgeRuntime,
+      layouts: route.layouts.filter(
+        (_, index) => (layoutTreePositions[index] ?? 0) <= boundaryTreePosition,
+      ),
+      matchedParams: options.params,
+      route,
+      ...(routeHead ? { routeHead } : {}),
+    },
+    null,
+  );
 }
 
 async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
@@ -1268,7 +2202,11 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
   specialError: AppPageSpecialError,
   serveStreamingMetadata: boolean,
   intercept: AppPageDispatchInterceptOptions | null | undefined,
+  isCacheCandidate = false,
+  caughtDocument?: Response,
+  renderedRouteHead: RouteHeadRef | null = null,
 ): Promise<Response> {
+  const routeHead = resolveFallbackRouteHead(options, renderedRouteHead);
   return buildAppPageSpecialErrorResponse({
     basePath: options.basePath,
     buildRscRedirectFlightStream: (rscOptions) =>
@@ -1282,7 +2220,66 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
     isEdgeRuntime: options.isEdgeRuntime,
     isRscRequest: options.isRscRequest,
     middlewareContext: options.middlewareContext,
-    renderFallbackPage(statusCode) {
+    async renderFallbackPage(statusCode) {
+      // Boundaries in the route's tree caught it in the page's own document.
+      if (caughtDocument) return caughtDocument;
+      if (specialError.kind === "http-access-fallback") {
+        // A layout's signal is caught above that layout, so the layouts above
+        // it contribute the head. One a component the layout renders threw
+        // carries no tag, so it's found among the layouts above the tagged
+        // ones, which it would be caught outside of.
+        let layoutIndex = specialError.layoutIndex ?? null;
+        if (specialError.unattributed === true) {
+          layoutIndex =
+            (await findAppPageLayoutSubtreeSpecialErrorIndex(
+              options,
+              statusCode,
+              layoutIndex ??
+                (specialError.slotLayoutIndex === undefined
+                  ? options.route.layouts.length
+                  : specialError.slotLayoutIndex + 1),
+            )) ?? layoutIndex;
+        }
+        if (layoutIndex !== null) {
+          return renderLayoutBoundaryFallback(options, statusCode, layoutIndex, {
+            headLayouts: options.route.layouts.slice(0, layoutIndex),
+            intercept,
+            isCacheCandidate,
+            routeHead,
+          });
+        }
+      }
+      // A slot's signal is caught above the layout that renders it.
+      if (
+        specialError.kind === "http-access-fallback" &&
+        specialError.slotLayoutIndex !== undefined
+      ) {
+        return renderLayoutBoundaryFallback(options, statusCode, specialError.slotLayoutIndex, {
+          // Every layout on the route still contributes metadata.
+          headLayouts: options.route.layouts,
+          // Next.js re-renders a root layout that has a named slot around the
+          // root segment's not-found, keeping the document's <html> and <body>
+          // (`isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot`). A server
+          // root layout gets that fallback for not-found only, so forbidden and
+          // unauthorized bubble above it; a client one gets all three.
+          insideLayout:
+            specialError.slotLayoutIndex === 0 &&
+            (statusCode === 404 || isAppClientReference(options.route.layouts[0]?.default)),
+          intercept,
+          isCacheCandidate,
+          routeHead,
+        });
+      }
+      const pageBoundaryFallback = renderPageSegmentBoundaryFallback(
+        options,
+        statusCode,
+        intercept,
+        isCacheCandidate,
+        routeHead,
+      );
+      if (pageBoundaryFallback) return pageBoundaryFallback;
+      // Routes without segment data resolve the boundary from the files
+      // beside each layout.
       // `forbidden()` / `unauthorized()` / `notFound()` should be caught by the
       // nearest ancestor boundary. When the page (the deepest segment) calls
       // one of these and an intermediate layout has no matching boundary file,
@@ -1317,7 +2314,11 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
         (routeBoundaryModule === null || routeBoundaryModule === parentBoundaryModule);
       const fallbackOptions: Parameters<typeof options.renderHttpAccessFallbackPage>[1] = {
         intercept,
+        ...(isCacheCandidate ? { isCacheCandidate } : {}),
+        isEdgeRuntime: options.isEdgeRuntime,
         matchedParams: options.params,
+        route: options.route,
+        ...(routeHead ? { routeHead } : {}),
       };
       if (useLayoutAlignedBoundary && boundaryLayoutIndex !== null) {
         fallbackOptions.layouts = options.route.layouts.slice(0, boundaryLayoutIndex + 1);

@@ -1,11 +1,16 @@
-import { AppElementsWire } from "./app-elements.js";
+import { AppElementsWire, isSameOriginRefreshPathname } from "./app-elements.js";
 import type { TraverseDirection } from "./navigation-planner.js";
 import { isNonNegativeSafeInteger } from "../utils/number.js";
+import { isBfcacheSegmentId } from "./app-bfcache-identity.js";
 
 const VINEXT_PREVIOUS_NEXT_URL_HISTORY_STATE_KEY = "__vinext_previousNextUrl";
 const VINEXT_HISTORY_INDEX_HISTORY_STATE_KEY = "__vinext_historyIndex";
 const VINEXT_BFCACHE_IDS_HISTORY_STATE_KEY = "__vinext_bfcacheIds";
 const VINEXT_BFCACHE_VERSION_HISTORY_STATE_KEY = "__vinext_bfcacheVersion";
+const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
+const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
+const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
+const VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY = "__vinext_activeRoutePaths";
 
 type HistoryStateRecord = {
   [key: string]: unknown;
@@ -62,6 +67,13 @@ export class HistoryStateSnapshotCache<TState> {
     const oldestIndex = this.#snapshots.keys().next().value;
     if (typeof oldestIndex === "number") {
       this.#snapshots.delete(oldestIndex);
+    }
+  }
+
+  /** Point every entry that remembered `previous` at `next` instead. */
+  replaceState(previous: TState, next: TState): void {
+    for (const snapshot of this.#snapshots.values()) {
+      if (snapshot.state === previous) snapshot.state = next;
     }
   }
 
@@ -156,6 +168,10 @@ export class RestorableClientStateController<TState> {
     });
   }
 
+  replaceHistoryStateSnapshots(previous: TState, next: TState): void {
+    this.#snapshots.replaceState(previous, next);
+  }
+
   resolveHistoryStateSnapshotRestore(
     historyState: unknown,
   ): HistoryStateSnapshotRestoreDecision<TState> {
@@ -196,6 +212,7 @@ export function createHistoryStateWithPreviousNextUrl(
 export function createHistoryStateWithNavigationMetadata(
   state: unknown,
   metadata: {
+    activeRoutePaths?: readonly string[] | null;
     bfcacheIds?: BfcacheIdMap | null;
     bfcacheVersion?: number | null;
     previousNextUrl: string | null;
@@ -206,6 +223,16 @@ export function createHistoryStateWithNavigationMetadata(
   const bfcacheIdsWereCleared =
     metadata.bfcacheIds !== undefined &&
     (metadata.bfcacheIds === null || Object.keys(metadata.bfcacheIds).length === 0);
+
+  if (metadata.activeRoutePaths !== undefined) {
+    if (metadata.activeRoutePaths === null || metadata.activeRoutePaths.length === 0) {
+      delete nextState[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
+    } else {
+      nextState[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY] = [
+        ...new Set(metadata.activeRoutePaths),
+      ];
+    }
+  }
 
   if (metadata.previousNextUrl === null) {
     delete nextState[VINEXT_PREVIOUS_NEXT_URL_HISTORY_STATE_KEY];
@@ -251,32 +278,139 @@ export function createExternalHistoryStatePreservingMetadata(
   const traversalIndex = readHistoryStateTraversalIndex(currentHistoryState);
   const bfcacheIds = readHistoryStateBfcacheIds(currentHistoryState);
   const bfcacheVersion = readHistoryStateBfcacheVersion(currentHistoryState);
+  const treeSnapshotId = readHistoryStateTreeSnapshotId(currentHistoryState);
+  const activeRoutePaths = readHistoryStateActiveRoutePaths(currentHistoryState);
 
-  if (previousNextUrl === null && traversalIndex === null && bfcacheIds === null) {
-    return callerState;
-  }
-
-  return createHistoryStateWithNavigationMetadata(callerState, {
+  const state = createHistoryStateWithNavigationMetadata(callerState, {
+    activeRoutePaths,
     bfcacheIds,
     bfcacheVersion: bfcacheIds === null ? undefined : bfcacheVersion,
     previousNextUrl,
     traversalIndex,
   });
+  // Like Next.js' copied router tree, this identifies an entry whose browser
+  // URL may differ while its rendered App Router tree remains the copied one.
+  return {
+    ...state,
+    ...createExternalHistoryStateMarker(),
+    ...(treeSnapshotId === null
+      ? {}
+      : {
+          [VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY]: true,
+          [VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY]: treeSnapshotId,
+        }),
+  };
+}
+
+function createExternalHistoryStateMarker(): Record<string, true> {
+  return { [VINEXT_EXTERNAL_HISTORY_STATE_KEY]: true };
+}
+
+export function isExternalHistoryState(state: unknown): boolean {
+  return readHistoryStateRecord(state)?.[VINEXT_EXTERNAL_HISTORY_STATE_KEY] === true;
+}
+
+/**
+ * Mirrors Next.js' `data?.__NA` guard in its patched History API. Passing a
+ * previously captured App Router history entry back to pushState/replaceState
+ * is an internal traversal write, not a new shallow-routing entry. App-owned
+ * entries always carry a traversal index after bootstrap; externally patched
+ * entries are distinguished by their explicit external marker.
+ */
+export function isAppOwnedHistoryState(state: unknown): boolean {
+  return !isExternalHistoryState(state) && readHistoryStateTraversalIndex(state) !== null;
+}
+
+export function createAppOwnedHistoryState(state: unknown): unknown {
+  const nextState = cloneHistoryState(state);
+  delete nextState[VINEXT_EXTERNAL_HISTORY_STATE_KEY];
+  return Object.keys(nextState).length > 0 ? nextState : null;
+}
+
+export function createHistoryStateWithTreeSnapshotId(
+  state: unknown,
+  treeSnapshotId: string | null,
+): unknown {
+  const nextState = cloneHistoryState(state);
+  const previousTreeSnapshotId = readHistoryStateTreeSnapshotId(nextState);
+  if (isTreeSnapshotId(treeSnapshotId)) {
+    nextState[VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY] = treeSnapshotId;
+    if (previousTreeSnapshotId !== treeSnapshotId) {
+      delete nextState[VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY];
+    }
+  } else {
+    delete nextState[VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY];
+    delete nextState[VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY];
+  }
+  return Object.keys(nextState).length > 0 ? nextState : null;
+}
+
+export function createHistoryStateWithTreeSnapshotClaim(state: unknown, claimed: boolean): unknown {
+  const nextState = cloneHistoryState(state);
+  if (claimed && readHistoryStateTreeSnapshotId(nextState) !== null) {
+    nextState[VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY] = true;
+  } else {
+    delete nextState[VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY];
+  }
+  return Object.keys(nextState).length > 0 ? nextState : null;
+}
+
+export function isHistoryStateTreeSnapshotClaimed(state: unknown): boolean {
+  return readHistoryStateRecord(state)?.[VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY] === true;
+}
+
+export function clearHistoryStateTreeSnapshotId(state: unknown): unknown {
+  return createHistoryStateWithTreeSnapshotId(state, null);
+}
+
+export function readHistoryStateTreeSnapshotId(state: unknown): string | null {
+  const value = readHistoryStateRecord(state)?.[VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY];
+  return isTreeSnapshotId(value) ? value : null;
+}
+
+function isTreeSnapshotId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function readHistoryStateActiveRoutePaths(state: unknown): readonly string[] | null {
+  const value = readHistoryStateRecord(state)?.[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
+  if (!Array.isArray(value)) return null;
+  const paths: string[] = [];
+  for (const entry of value) {
+    if (!isSameOriginRefreshPathname(entry)) return null;
+    paths.push(entry);
+  }
+  return paths.length > 0 ? [...new Set(paths)] : null;
+}
+
+/**
+ * The pathnames, without basePath, at which a refresh or traversal refetches
+ * the active slots: the URL of the navigation that rendered each slot, which
+ * the client records on its binding. The slots the current page rendered carry
+ * its own URL, which the refresh request already covers. A binding without
+ * one falls back to its route path.
+ */
+export function resolveActiveRoutePaths(
+  slotBindings: readonly {
+    activeRouteId?: string | null;
+    refreshPathname?: string;
+    state: string;
+  }[],
+): string[] {
+  const paths = new Set<string>();
+  for (const binding of slotBindings) {
+    if (binding.state !== "active" || binding.activeRouteId == null) continue;
+    const route = AppElementsWire.parseElementKey(binding.activeRouteId);
+    if (route?.kind === "route" && route.interceptionContext === null) {
+      paths.add(binding.refreshPathname ?? route.path);
+    }
+  }
+  return [...paths];
 }
 
 export function readHistoryStatePreviousNextUrl(state: unknown): string | null {
   const value = readHistoryStateRecord(state)?.[VINEXT_PREVIOUS_NEXT_URL_HISTORY_STATE_KEY];
   return typeof value === "string" ? value : null;
-}
-
-export function isBfcacheSegmentId(id: string): boolean {
-  const parsed = AppElementsWire.parseElementKey(id);
-  return (
-    parsed?.kind === "layout" ||
-    parsed?.kind === "page" ||
-    parsed?.kind === "slot" ||
-    parsed?.kind === "template"
-  );
 }
 
 export function readHistoryStateBfcacheIds(state: unknown): BfcacheIdMap | null {
@@ -321,8 +455,9 @@ export function createHashOnlyHistoryStatePreservingNavigationMetadata(state: un
   const previousNextUrl = readHistoryStatePreviousNextUrl(state);
   const bfcacheIds = readHistoryStateBfcacheIds(state);
   const bfcacheVersion = readHistoryStateBfcacheVersion(state);
+  const activeRoutePaths = readHistoryStateActiveRoutePaths(state);
 
-  if (previousNextUrl === null && bfcacheIds === null) {
+  if (previousNextUrl === null && bfcacheIds === null && activeRoutePaths === null) {
     return null;
   }
 
@@ -330,6 +465,7 @@ export function createHashOnlyHistoryStatePreservingNavigationMetadata(state: un
   // commitHashOnlyNavigation path. This shim fallback only preserves metadata
   // that can be safely transported without the browser router runtime.
   return createHistoryStateWithNavigationMetadata(null, {
+    activeRoutePaths,
     bfcacheIds,
     bfcacheVersion: bfcacheIds === null ? undefined : bfcacheVersion,
     previousNextUrl,

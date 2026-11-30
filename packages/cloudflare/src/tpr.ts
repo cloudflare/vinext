@@ -1,34 +1,26 @@
 /**
- * TPR: Traffic-aware Pre-Rendering
+ * TPR: traffic-aware pre-warm route selection
  *
- * Uses Cloudflare zone analytics to determine which pages actually get
- * traffic, and pre-renders only those during deploy. The pre-rendered
- * HTML is uploaded to KV in the same format ISR uses at runtime — no
- * runtime changes needed.
+ * Uses Cloudflare zone analytics to determine which routes should be fed into
+ * the standard CDN pre-warming flow.
  *
  * Flow:
- *   1. Parse wrangler config to find custom domain and KV namespace
+ *   1. Find the custom domain in the generated Worker or Wrangler config
  *   2. Resolve the Cloudflare zone for the custom domain
  *   3. Query zone analytics (GraphQL) for top pages by request count
- *   4. Walk ranked list until coverage threshold is met
- *   5. Start the built production server locally
- *   6. Fetch each hot route to produce HTML
- *   7. Upload pre-rendered HTML to KV (same KVCacheEntry format ISR reads)
+ *   4. Return the ranked candidates for standard route resolution and selection
  *
- * TPR is an experimental feature enabled via --experimental-tpr. It
- * gracefully skips when no custom domain, no API token, no traffic data,
- * or no KV namespace is configured.
+ * TPR is enabled via
+ * --traffic-aware-warm-cache. It gracefully skips when no custom
+ * domain, API token, or traffic data exists.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
-import { VINEXT_REVALIDATE_HEADER } from "vinext/internal/server/headers";
-import { isrCacheKey } from "vinext/internal/server/isr-cache";
-import { buildAppPageCacheTags } from "vinext/internal/server/app-page-cache";
-import { createKvKeySpace } from "./cache/kv-key.js";
+import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
+import { parseWranglerConfig } from "./wrangler-config.js";
+
+export { parseWranglerConfig };
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -37,479 +29,41 @@ export type TPROptions = {
   root: string;
   /** Wrangler config path, relative to root unless absolute. */
   config?: string;
-  /** Traffic coverage percentage (0–100). Default: 90. */
-  coverage: number;
-  /** Hard cap on number of pages to pre-render. Default: 1000. */
-  limit: number;
+  /** Wrangler environment whose custom domain should be analyzed. */
+  env?: string;
+  /** Explicit domain used to resolve the analytics zone, overriding Wrangler routes. */
+  hostname?: string;
+  /** Read domains from generated Build Output instead of a Wrangler config. */
+  typedConfig?: boolean;
   /** Analytics lookback window in hours. Default: 24. */
   window: number;
+  /** Built static assets directory; requests for its files are not rendered pages. */
+  assetsDir?: string;
+  /** Next.js basePath; public files are served below it but built at the assets root. */
+  basePath?: string;
 };
 
-export type TPRResult = {
-  /** Total unique page paths found in analytics. */
-  totalPaths: number;
-  /** Number of pages successfully pre-rendered and uploaded. */
-  prerenderedCount: number;
-  /** Actual traffic coverage achieved (percentage). */
-  coverageAchieved: number;
-  /** Wall-clock duration of the TPR step in milliseconds. */
-  durationMs: number;
+export type TPRRouteResult = {
+  /** Requests only a metadata route may serve (filterMetadataTrafficPaths). */
+  metadataCandidates?: TrafficEntry[];
+  routes: TrafficEntry[];
+  /** Custom-domain origin from typed Build Output for staged pre-warming. */
+  targetUrl?: string;
   /** If TPR was skipped, the reason. */
   skipped?: string;
 };
 
-type TrafficEntry = {
+export type TrafficEntry = {
   path: string;
   requests: number;
 };
 
-type SelectedRoutes = {
+export type SelectedRoutes = {
   routes: TrafficEntry[];
   totalRequests: number;
   coveredRequests: number;
   coveragePercent: number;
 };
-
-type PrerenderResult = {
-  html: string;
-  status: number;
-  headers: Record<string, string>;
-};
-
-type WranglerConfig = {
-  accountId?: string;
-  kvNamespaceId?: string;
-  customDomain?: string;
-  name?: string;
-  legacyEnv?: boolean;
-  env?: Record<string, WranglerEnvironmentConfig>;
-};
-
-export type WranglerEnvironmentConfig = {
-  customDomain?: string;
-  name?: string;
-};
-
-// ─── Wrangler Config Parsing ─────────────────────────────────────────────────
-
-/**
- * Parse wrangler config (JSONC or TOML) to extract the fields TPR needs:
- * account_id, VINEXT_KV_CACHE KV namespace ID, and custom domain.
- */
-export function parseWranglerConfig(root: string, configPath?: string): WranglerConfig | null {
-  if (configPath) {
-    const filepath = path.resolve(root, configPath);
-    if (!fs.existsSync(filepath)) return null;
-    const content = fs.readFileSync(filepath, "utf-8");
-    if (filepath.endsWith(".toml")) {
-      return extractFromTOML(content);
-    }
-    try {
-      const json = JSON.parse(stripJsonCommentsAndTrailingCommas(content));
-      return extractFromJSON(json);
-    } catch {
-      return null;
-    }
-  }
-
-  // Try JSONC / JSON first
-  for (const filename of ["wrangler.jsonc", "wrangler.json"]) {
-    const filepath = path.join(root, filename);
-    if (fs.existsSync(filepath)) {
-      const content = fs.readFileSync(filepath, "utf-8");
-      try {
-        const json = JSON.parse(stripJsonCommentsAndTrailingCommas(content));
-        return extractFromJSON(json);
-      } catch {
-        continue;
-      }
-    }
-  }
-
-  // Try TOML
-  const tomlPath = path.join(root, "wrangler.toml");
-  if (fs.existsSync(tomlPath)) {
-    const content = fs.readFileSync(tomlPath, "utf-8");
-    return extractFromTOML(content);
-  }
-
-  return null;
-}
-
-/**
- * Strip single-line (//), multi-line comments, and trailing commas from JSONC
- * while preserving strings that contain comment-like text or commas.
- */
-function stripJsonCommentsAndTrailingCommas(str: string): string {
-  let result = "";
-  let inString = false;
-  let inSingleLine = false;
-  let inMultiLine = false;
-  let escapeNext = false;
-
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-    const next = str[i + 1];
-
-    if (escapeNext) {
-      if (!inSingleLine && !inMultiLine) result += ch;
-      escapeNext = false;
-      continue;
-    }
-
-    if (ch === "\\" && inString) {
-      result += ch;
-      escapeNext = true;
-      continue;
-    }
-
-    if (inSingleLine) {
-      if (ch === "\n") {
-        inSingleLine = false;
-        result += ch;
-      }
-      continue;
-    }
-
-    if (inMultiLine) {
-      if (ch === "*" && next === "/") {
-        inMultiLine = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (ch === '"' && !inString) {
-      inString = true;
-      result += ch;
-      continue;
-    }
-
-    if (ch === '"' && inString) {
-      inString = false;
-      result += ch;
-      continue;
-    }
-
-    if (!inString && ch === "/" && next === "/") {
-      inSingleLine = true;
-      i++;
-      continue;
-    }
-
-    if (!inString && ch === "/" && next === "*") {
-      inMultiLine = true;
-      i++;
-      continue;
-    }
-
-    if (!inString && ch === "," && isJsonTrailingComma(str, i + 1)) {
-      continue;
-    }
-
-    result += ch;
-  }
-
-  return result;
-}
-
-function isJsonTrailingComma(str: string, start: number): boolean {
-  for (let i = start; i < str.length; i++) {
-    const ch = str[i];
-    const next = str[i + 1];
-    if (ch === undefined) return false;
-    if (/\s/.test(ch)) {
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < str.length && str[i] !== "\n") {
-        i++;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < str.length) {
-        if (str[i] === "*" && str[i + 1] === "/") {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    return ch === "}" || ch === "]";
-  }
-
-  return false;
-}
-
-function extractFromJSON(config: Record<string, unknown>): WranglerConfig {
-  const result: WranglerConfig = {};
-
-  if (typeof config.name === "string" && config.name.length > 0) {
-    result.name = config.name;
-  }
-
-  if (typeof config.legacy_env === "boolean") {
-    result.legacyEnv = config.legacy_env;
-  }
-
-  // account_id
-  if (typeof config.account_id === "string") {
-    result.accountId = config.account_id;
-  }
-
-  // KV namespace ID for VINEXT_KV_CACHE
-  if (Array.isArray(config.kv_namespaces)) {
-    const vinextKV = config.kv_namespaces.find(
-      (ns: Record<string, unknown>) =>
-        ns &&
-        typeof ns === "object" &&
-        (ns.binding === "VINEXT_KV_CACHE" || ns.binding === "VINEXT_CACHE"),
-    );
-    if (vinextKV && typeof vinextKV.id === "string" && vinextKV.id !== "<your-kv-namespace-id>") {
-      result.kvNamespaceId = vinextKV.id;
-    }
-  }
-
-  // Custom domain — check routes[] and custom_domains[]
-  const domain = extractDomainFromRoutes(config.routes) ?? extractDomainFromCustomDomains(config);
-  if (domain) result.customDomain = domain;
-
-  const env = extractEnvConfigs(config.env);
-  if (env) result.env = env;
-
-  return result;
-}
-
-function extractEnvConfigs(envs: unknown): Record<string, WranglerEnvironmentConfig> | undefined {
-  if (!envs || typeof envs !== "object" || Array.isArray(envs)) return undefined;
-
-  const result: Record<string, WranglerEnvironmentConfig> = {};
-  for (const [envName, rawConfig] of Object.entries(envs)) {
-    if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) continue;
-    const envConfig = extractEnvironmentConfig(rawConfig as Record<string, unknown>);
-    if (envConfig.name || envConfig.customDomain) {
-      result[envName] = envConfig;
-    }
-  }
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function extractEnvironmentConfig(config: Record<string, unknown>): WranglerEnvironmentConfig {
-  const result: WranglerEnvironmentConfig = {};
-  if (typeof config.name === "string" && config.name.length > 0) {
-    result.name = config.name;
-  }
-  const domain = extractDomainFromRoutes(config.routes) ?? extractDomainFromCustomDomains(config);
-  if (domain) result.customDomain = domain;
-  return result;
-}
-
-function extractDomainFromRoutes(routes: unknown): string | null {
-  if (!Array.isArray(routes)) return null;
-
-  for (const route of routes) {
-    if (typeof route === "string") {
-      const domain = cleanDomain(route);
-      if (domain && !domain.includes("workers.dev")) return domain;
-    } else if (route && typeof route === "object") {
-      const r = route as Record<string, unknown>;
-      const pattern =
-        typeof r.zone_name === "string"
-          ? r.zone_name
-          : typeof r.pattern === "string"
-            ? r.pattern
-            : null;
-      if (pattern) {
-        const domain = cleanDomain(pattern);
-        if (domain && !domain.includes("workers.dev")) return domain;
-      }
-    }
-  }
-  return null;
-}
-
-function extractDomainFromCustomDomains(config: Record<string, unknown>): string | null {
-  // Workers Custom Domains: "custom_domains": ["example.com"]
-  if (Array.isArray(config.custom_domains)) {
-    for (const d of config.custom_domains) {
-      if (typeof d === "string" && !d.includes("workers.dev")) {
-        return cleanDomain(d);
-      }
-    }
-  }
-  return null;
-}
-
-/** Strip protocol and trailing wildcards from a route pattern to get a bare domain. */
-function cleanDomain(raw: string): string | null {
-  const cleaned = raw
-    .replace(/^https?:\/\//, "")
-    .replace(/\/\*$/, "")
-    .replace(/\/+$/, "")
-    .split("/")[0]; // Take only the host part
-  return cleaned || null;
-}
-
-/**
- * Simple extraction of specific fields from wrangler.toml content.
- * Not a full TOML parser — just enough for the fields we need.
- */
-function extractFromTOML(content: string): WranglerConfig {
-  const result: WranglerConfig = {};
-
-  const nameMatch = content.match(/^name\s*=\s*"([^"]+)"/m);
-  if (nameMatch) result.name = nameMatch[1];
-
-  const legacyEnvMatch = content.match(/^legacy_env\s*=\s*(true|false)\s*$/m);
-  if (legacyEnvMatch) result.legacyEnv = legacyEnvMatch[1] === "true";
-
-  // account_id = "..."
-  const accountMatch = content.match(/^account_id\s*=\s*"([^"]+)"/m);
-  if (accountMatch) result.accountId = accountMatch[1];
-
-  // KV namespace with binding = "VINEXT_KV_CACHE"
-  // Look for [[kv_namespaces]] blocks
-  const kvBlocks = content.split(/\[\[kv_namespaces\]\]/);
-  for (let i = 1; i < kvBlocks.length; i++) {
-    const block = kvBlocks[i].split(/\[\[/)[0]; // Take until next section
-    const bindingMatch = block.match(/binding\s*=\s*"([^"]+)"/);
-    const idMatch = block.match(/\bid\s*=\s*"([^"]+)"/);
-    if (
-      (bindingMatch?.[1] === "VINEXT_KV_CACHE" || bindingMatch?.[1] === "VINEXT_CACHE") &&
-      idMatch?.[1] &&
-      idMatch[1] !== "<your-kv-namespace-id>"
-    ) {
-      result.kvNamespaceId = idMatch[1];
-    }
-  }
-
-  // routes — both string and table forms
-  // route = "example.com/*"
-  const routeMatch = content.match(/^route\s*=\s*"([^"]+)"/m);
-  if (routeMatch) {
-    const domain = cleanDomain(routeMatch[1]);
-    if (domain && !domain.includes("workers.dev")) {
-      result.customDomain = domain;
-    }
-  }
-
-  // [[routes]] blocks
-  if (!result.customDomain) {
-    const routeBlocks = content.split(/\[\[routes\]\]/);
-    for (let i = 1; i < routeBlocks.length; i++) {
-      const block = routeBlocks[i].split(/\[\[/)[0];
-      const patternMatch = block.match(/pattern\s*=\s*"([^"]+)"/);
-      if (patternMatch) {
-        const domain = cleanDomain(patternMatch[1]);
-        if (domain && !domain.includes("workers.dev")) {
-          result.customDomain = domain;
-          break;
-        }
-      }
-    }
-  }
-
-  const env = extractEnvConfigsFromTOML(content);
-  if (env) result.env = env;
-
-  return result;
-}
-
-function extractEnvConfigsFromTOML(
-  content: string,
-): Record<string, WranglerEnvironmentConfig> | undefined {
-  const result: Record<string, WranglerEnvironmentConfig> = {};
-
-  for (const section of getTomlSections(content)) {
-    const envName = section.header.match(/^env\.([^.]+)$/)?.[1];
-    if (envName) {
-      const envConfig = result[envName] ?? {};
-      const nameMatch = section.body.match(/^name\s*=\s*"([^"]+)"/m);
-      if (nameMatch) envConfig.name = nameMatch[1];
-      const domain =
-        extractTomlScalarRouteDomain(section.body) ?? extractTomlRoutesArrayDomain(section.body);
-      if (domain) envConfig.customDomain = domain;
-      if (envConfig.name || envConfig.customDomain) {
-        result[envName] = envConfig;
-      }
-      continue;
-    }
-
-    const routesEnvName = section.header.match(/^env\.([^.]+)\.routes$/)?.[1];
-    if (routesEnvName) {
-      const envConfig = result[routesEnvName] ?? {};
-      const domain = extractTomlRouteBlockDomain(section.body);
-      if (domain) envConfig.customDomain = domain;
-      if (envConfig.name || envConfig.customDomain) {
-        result[routesEnvName] = envConfig;
-      }
-    }
-  }
-
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function getTomlSections(content: string): Array<{ header: string; body: string }> {
-  const sections: Array<{ header: string; body: string }> = [];
-  let currentHeader: string | null = null;
-  let currentBody: string[] = [];
-
-  for (const line of content.split("\n")) {
-    const header = parseTomlSectionHeader(line);
-    if (header) {
-      if (currentHeader) {
-        sections.push({ header: currentHeader, body: currentBody.join("\n") });
-      }
-      currentHeader = header;
-      currentBody = [];
-    } else if (currentHeader) {
-      currentBody.push(line);
-    }
-  }
-
-  if (currentHeader) {
-    sections.push({ header: currentHeader, body: currentBody.join("\n") });
-  }
-
-  return sections;
-}
-
-function parseTomlSectionHeader(line: string): string | null {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
-  const isArrayHeader = trimmed.startsWith("[[") && trimmed.endsWith("]]");
-  const start = isArrayHeader ? 2 : 1;
-  const end = isArrayHeader ? trimmed.length - 2 : trimmed.length - 1;
-  const header = trimmed.slice(start, end).trim();
-  return header.length > 0 ? header : null;
-}
-
-function extractTomlScalarRouteDomain(section: string): string | null {
-  const routeMatch = section.match(/^route\s*=\s*"([^"]+)"/m);
-  if (!routeMatch) return null;
-  const domain = cleanDomain(routeMatch[1]);
-  return domain && !domain.includes("workers.dev") ? domain : null;
-}
-
-function extractTomlRoutesArrayDomain(section: string): string | null {
-  const routesMatch = section.match(/^routes\s*=\s*\[([\s\S]*?)\]/m);
-  if (!routesMatch) return null;
-  const patternMatch = (routesMatch[1] ?? "").match(/(?:pattern\s*=\s*)?"([^"]+)"/);
-  if (!patternMatch) return null;
-  const domain = cleanDomain(patternMatch[1]);
-  return domain && !domain.includes("workers.dev") ? domain : null;
-}
-
-function extractTomlRouteBlockDomain(section: string): string | null {
-  const patternMatch = section.match(/^(?:pattern|zone_name)\s*=\s*"([^"]+)"/m);
-  if (!patternMatch) return null;
-  const domain = cleanDomain(patternMatch[1]);
-  return domain && !domain.includes("workers.dev") ? domain : null;
-}
 
 // ─── Cloudflare API ──────────────────────────────────────────────────────────
 
@@ -562,26 +116,6 @@ async function resolveZoneId(domain: string, apiToken: string): Promise<string |
   return null;
 }
 
-/** Resolve the account ID associated with the API token. */
-async function resolveAccountId(apiToken: string): Promise<string | null> {
-  const response = await fetch("https://api.cloudflare.com/client/v4/accounts?per_page=1", {
-    headers: {
-      Authorization: `Bearer ${apiToken}`,
-      "Content-Type": "application/json",
-    },
-  });
-
-  if (!response.ok) return null;
-
-  const data = (await response.json()) as {
-    success: boolean;
-    result?: Array<{ id: string }>;
-  };
-  if (!data.success || !data.result?.length) return null;
-
-  return data.result[0].id;
-}
-
 // ─── Traffic Querying ────────────────────────────────────────────────────────
 
 /**
@@ -596,19 +130,19 @@ async function queryTraffic(
   const now = new Date();
   const start = new Date(now.getTime() - windowHours * 60 * 60 * 1000);
 
-  const query = `{
+  const query = `query($zoneTag: string!, $start: Time!, $end: Time!) {
     viewer {
-      zones(filter: { zoneTag: "${zoneTag}" }) {
+      zones(filter: { zoneTag: $zoneTag }) {
         httpRequestsAdaptiveGroups(
           limit: 10000
-          orderBy: [sum_requests_DESC]
+          orderBy: [count_DESC]
           filter: {
-            datetime_geq: "${start.toISOString()}"
-            datetime_lt: "${now.toISOString()}"
+            datetime_geq: $start
+            datetime_lt: $end
             requestSource: "eyeball"
           }
         ) {
-          sum { requests }
+          count
           dimensions { clientRequestPath }
         }
       }
@@ -621,7 +155,14 @@ async function queryTraffic(
       Authorization: `Bearer ${apiToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ query }),
+    body: JSON.stringify({
+      query,
+      variables: {
+        zoneTag,
+        start: start.toISOString(),
+        end: now.toISOString(),
+      },
+    }),
   });
 
   if (!response.ok) {
@@ -634,7 +175,7 @@ async function queryTraffic(
       viewer?: {
         zones?: Array<{
           httpRequestsAdaptiveGroups?: Array<{
-            sum: { requests: number };
+            count: number;
             dimensions: { clientRequestPath: string };
           }>;
         }>;
@@ -649,29 +190,94 @@ async function queryTraffic(
   const groups = data.data?.viewer?.zones?.[0]?.httpRequestsAdaptiveGroups;
   if (!groups || groups.length === 0) return [];
 
-  return filterTrafficPaths(
-    groups.map((g) => ({
-      path: g.dimensions.clientRequestPath,
-      requests: g.sum.requests,
-    })),
+  return groups.map((g) => ({
+    path: g.dimensions.clientRequestPath,
+    requests: g.count,
+  }));
+}
+
+/** URL pathnames of every file in the built static assets directory. */
+function readStaticAssetPaths(assetsDir: string): Set<string> {
+  if (!fs.existsSync(assetsDir)) return new Set();
+  return new Set(
+    fs
+      .readdirSync(assetsDir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(
+        (entry) =>
+          `/${path.relative(assetsDir, path.join(entry.parentPath, entry.name)).split(path.sep).join("/")}`,
+      ),
   );
 }
 
+/** Whether a request path names a built asset file, with or without basePath. */
+function isStaticAssetPath(assetPaths: Set<string>, pathname: string, basePath = ""): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  // Public files sit at the assets root but are served below basePath.
+  return (
+    assetPaths.has(decoded) ||
+    (Boolean(basePath) &&
+      decoded.startsWith(`${basePath}/`) &&
+      assetPaths.has(decoded.slice(basePath.length)))
+  );
+}
+
+type TrafficPathKind = "candidate" | "metadata-candidate" | null;
+
+function classifyTrafficPath(
+  pathname: string,
+  assetPaths: Set<string> | undefined,
+  basePath: string | undefined,
+): TrafficPathKind {
+  if (!pathname.startsWith("/")) return null;
+  // Cloudflare answers its reserved /cdn-cgi/ endpoints before the Worker runs.
+  if (pathname.startsWith("/cdn-cgi/")) return null;
+  if (assetPaths && isStaticAssetPath(assetPaths, pathname, basePath)) return null;
+  // Internal routes
+  if (pathname.startsWith("/_next/") || pathname.startsWith("/__vinext/")) return null;
+  // Static asset extensions and API routes aren't pages, but the Worker serves
+  // file-based metadata such as app/favicon.ico or app/api/opengraph-image.tsx
+  // at such paths, so only a metadata route may claim them.
+  if (
+    /\.(js|css|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot|map|webp|avif)$/i.test(pathname) ||
+    pathname.startsWith("/api/")
+  ) {
+    return "metadata-candidate";
+  }
+  return "candidate";
+}
+
+function filterTrafficPathsByKind(
+  entries: TrafficEntry[],
+  kind: Exclude<TrafficPathKind, null>,
+  options: { assetsDir?: string; basePath?: string },
+): TrafficEntry[] {
+  const assetPaths = options.assetsDir ? readStaticAssetPaths(options.assetsDir) : undefined;
+  return entries.filter((e) => classifyTrafficPath(e.path, assetPaths, options.basePath) === kind);
+}
+
 /** Filter out non-page requests (static assets, API routes, internal routes). */
-function filterTrafficPaths(entries: TrafficEntry[]): TrafficEntry[] {
-  return entries.filter((e) => {
-    if (!e.path.startsWith("/")) return false;
-    // Static assets
-    if (/\.(js|css|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot|map|webp|avif)$/i.test(e.path))
-      return false;
-    // API routes
-    if (e.path.startsWith("/api/")) return false;
-    // Internal routes
-    if (e.path.startsWith("/_next/") || e.path.startsWith("/__vinext/")) return false;
-    // RSC requests
-    if (e.path.endsWith(".rsc")) return false;
-    return true;
-  });
+export function filterTrafficPaths(
+  entries: TrafficEntry[],
+  options: { assetsDir?: string; basePath?: string } = {},
+): TrafficEntry[] {
+  return filterTrafficPathsByKind(entries, "candidate", options);
+}
+
+/**
+ * The requests {@link filterTrafficPaths} drops only for their asset extension
+ * or `/api/` prefix: no page renders them, but a metadata route may.
+ */
+export function filterMetadataTrafficPaths(
+  entries: TrafficEntry[],
+  options: { assetsDir?: string; basePath?: string } = {},
+): TrafficEntry[] {
+  return filterTrafficPathsByKind(entries, "metadata-candidate", options);
 }
 
 // ─── Route Selection ─────────────────────────────────────────────────────────
@@ -680,7 +286,7 @@ function filterTrafficPaths(entries: TrafficEntry[]): TrafficEntry[] {
  * Walk the ranked traffic list, accumulating request counts until the
  * coverage target is met or the hard cap is reached.
  */
-function selectRoutes(
+export function selectRoutes(
   traffic: TrafficEntry[],
   coverageTarget: number,
   limit: number,
@@ -709,440 +315,83 @@ function selectRoutes(
   };
 }
 
-// ─── Pre-rendering ───────────────────────────────────────────────────────────
+// ─── Route resolution ─────────────────────────────────────────────────────────
 
-/** Pre-render port — high number to avoid collisions with dev servers. */
-const PRERENDER_PORT = 19384;
-
-/** Max time to wait for the local server to start (ms). */
-const SERVER_STARTUP_TIMEOUT = 30_000;
-
-/** Max concurrent fetch requests during pre-rendering. */
-const FETCH_CONCURRENCY = 10;
-
-const NON_CACHEABLE_CACHE_CONTROL_RE = /\b(?:no-store|no-cache|private)\b/i;
-
-function getTprHeader(headers: Record<string, string>, name: string): string | undefined {
-  const normalizedName = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === normalizedName) return value;
+/**
+ * Build Output `domains` entries are a hostname string or
+ * `{ hostname, production, previews }`; only production domains serve live traffic.
+ */
+function findProductionDomain(domains: unknown[]): string | undefined {
+  for (const domain of domains) {
+    if (typeof domain === "string") {
+      if (domain.length > 0) return domain;
+    } else if (domain && typeof domain === "object") {
+      const { hostname, production } = domain as { hostname?: unknown; production?: unknown };
+      if (production === true && typeof hostname === "string" && hostname.length > 0) {
+        return hostname;
+      }
+    }
   }
   return undefined;
 }
 
-function hasNonCacheableCacheControl(headers: Record<string, string>): boolean {
-  const cacheControl = getTprHeader(headers, "cache-control");
-  return cacheControl ? NON_CACHEABLE_CACHE_CONTROL_RE.test(cacheControl) : false;
-}
-
-function readTprRevalidateHeader(headers: Record<string, string>): number | undefined {
-  const revalidateHeader = getTprHeader(headers, VINEXT_REVALIDATE_HEADER);
-  if (revalidateHeader === undefined) return undefined;
-
-  return Number(revalidateHeader);
-}
-
-function isTprCacheable(headers: Record<string, string>): boolean {
-  if (hasNonCacheableCacheControl(headers)) return false;
-
-  const revalidate = readTprRevalidateHeader(headers);
-  return revalidate === undefined || (Number.isFinite(revalidate) && revalidate > 0);
-}
-
 /**
- * Start a local production server, fetch each route to produce HTML,
- * and return the results. Pages that fail to render are skipped.
+ * Resolve ranked traffic paths. The standard CDN pre-warming flow owns route
+ * matching, coverage selection, rendering, and cache admission.
  */
-async function prerenderRoutes(
-  routes: string[],
-  root: string,
-  hostDomain?: string,
-): Promise<Map<string, PrerenderResult>> {
-  const results = new Map<string, PrerenderResult>();
-  let failedCount = 0;
-  const port = PRERENDER_PORT;
-
-  // Verify dist/ exists
-  const distDir = path.join(root, "dist");
-  if (!fs.existsSync(distDir)) {
-    console.log("  TPR: Skipping pre-render — dist/ directory not found");
-    return results;
-  }
-
-  // Start the local production server as a subprocess
-  const serverProcess = startLocalServer(root, port);
-
-  try {
-    await waitForServer(port, SERVER_STARTUP_TIMEOUT);
-
-    // Fetch routes in batches to limit concurrency
-    for (let i = 0; i < routes.length; i += FETCH_CONCURRENCY) {
-      const batch = routes.slice(i, i + FETCH_CONCURRENCY);
-      const promises = batch.map(async (routePath) => {
-        try {
-          const response = await fetch(`http://127.0.0.1:${port}${routePath}`, {
-            headers: {
-              "User-Agent": "vinext-tpr/1.0",
-              ...(hostDomain ? { Host: hostDomain } : {}),
-            },
-            redirect: "manual", // Don't follow redirects — cache the redirect itself
-          });
-
-          // Only cache successful, cacheable responses (2xx and 3xx)
-          if (response.status < 400) {
-            const headers: Record<string, string> = {};
-            response.headers.forEach((value, key) => {
-              // Only keep relevant headers
-              if (
-                key === "content-type" ||
-                key === "cache-control" ||
-                key === VINEXT_REVALIDATE_HEADER ||
-                key === "location"
-              ) {
-                headers[key] = value;
-              }
-            });
-
-            if (!isTprCacheable(headers)) return;
-
-            const html = await response.text();
-            results.set(routePath, {
-              html,
-              status: response.status,
-              headers,
-            });
-          }
-        } catch {
-          // Skip pages that fail to render — they may depend on
-          // request-specific data (cookies, headers, auth) that
-          // isn't available during pre-rendering.
-          failedCount++;
-        }
-      });
-
-      await Promise.all(promises);
-    }
-
-    if (failedCount > 0) {
-      console.log(`  TPR: ${failedCount} page(s) failed to pre-render (skipped)`);
-    }
-  } finally {
-    serverProcess.kill("SIGTERM");
-    // Give it a moment to clean up
-    await new Promise<void>((resolve) => {
-      serverProcess.on("exit", resolve);
-      setTimeout(resolve, 2000);
-    });
-  }
-
-  return results;
-}
-
-/**
- * Spawn a subprocess running the vinext production server.
- * Uses the same Node.js binary and resolves vinext from the project root so
- * linked/package-manager-managed installs use the app's vinext peer.
- */
-function startLocalServer(root: string, port: number): ChildProcess {
-  const prodServerPath = resolveVinextProdServerPath(root);
-  const outDir = path.join(root, "dist");
-
-  const script = [
-    `import(${JSON.stringify(pathToFileURL(prodServerPath).href)})`,
-    `.then(m => m.startProdServer({ port: ${port}, host: "127.0.0.1", outDir: ${JSON.stringify(outDir)} }))`,
-    `.catch(e => { console.error("[vinext-tpr] Server failed to start:", e); process.exit(1); });`,
-  ].join("");
-
-  const proc = spawn(process.execPath, ["--input-type=module", "-e", script], {
-    cwd: root,
-    stdio: "pipe",
-    env: { ...process.env, NODE_ENV: "production" },
-  });
-
-  // Forward server errors to the parent's stderr for debugging
-  proc.stderr?.on("data", (chunk: Buffer) => {
-    const msg = chunk.toString().trim();
-    if (msg) console.error(`  [tpr-server] ${msg}`);
-  });
-
-  return proc;
-}
-
-export function resolveVinextProdServerPath(root: string): string {
-  return createRequire(path.join(root, "package.json")).resolve("vinext/server/prod-server");
-}
-
-/** Poll the local server until it responds or the timeout is reached. */
-async function waitForServer(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
-      const response = await fetch(`http://127.0.0.1:${port}/`, {
-        redirect: "manual",
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      // Any response means the server is up
-      await response.text(); // consume body
-      return;
-    } catch {
-      await new Promise<void>((r) => setTimeout(r, 300));
-    }
-  }
-  throw new Error(`Local production server failed to start within ${timeoutMs / 1000}s`);
-}
-
-// ─── KV Upload ───────────────────────────────────────────────────────────────
-
-/** KV bulk API accepts up to 10,000 pairs per request */
-const KV_BATCH_SIZE = 10_000;
-
-/** Maximum KV expiration TTL: 30 days */
-const MAX_KV_TTL_SECONDS = 30 * 24 * 3600;
-
-/**
- * Build KV bulk API pairs from pre-rendered entries.
- *
- * Key format matches the runtime KVCacheHandler exactly:
- *   createKvKeySpace().entryKey(isrCacheKey("app", pathname, buildId) + ":html")
- *   → "cache:app:<buildId>:<pathname>:html"
- */
-export function buildTprKVPairs(
-  entries: Map<string, PrerenderResult>,
-  buildId: string | undefined,
-  defaultRevalidateSeconds: number,
-): Array<{ key: string; value: string; expiration_ttl: number }> {
-  const now = Date.now();
-  const pairs: Array<{ key: string; value: string; expiration_ttl: number }> = [];
-  const keySpace = createKvKeySpace(undefined);
-
-  for (const [routePath, result] of entries) {
-    if (!isTprCacheable(result.headers)) continue;
-
-    const revalidateSeconds = readTprRevalidateHeader(result.headers) ?? defaultRevalidateSeconds;
-    if (!Number.isFinite(revalidateSeconds) || revalidateSeconds <= 0) continue;
-
-    const revalidateAt = now + revalidateSeconds * 1000;
-
-    // 30-day TTL matches runtime KVCacheHandler.set().
-    const kvTtl = MAX_KV_TTL_SECONDS;
-
-    // Path-derived implicit tags so revalidatePath()/revalidateTag() can
-    // invalidate TPR-seeded entries. Without this the seeded entry has no
-    // tags and tag-based invalidation can never reach it (#1486).
-    const tags = buildAppPageCacheTags(routePath, []);
-
-    const entry = {
-      value: {
-        kind: "APP_PAGE" as const,
-        html: result.html,
-        headers: result.headers,
-        status: result.status,
-      },
-      tags,
-      lastModified: now,
-      revalidateAt,
-    };
-
-    const cacheKey = keySpace.entryKey(isrCacheKey("app", routePath, buildId) + ":html");
-
-    pairs.push({
-      key: cacheKey,
-      value: JSON.stringify(entry),
-      expiration_ttl: kvTtl,
-    });
-  }
-
-  return pairs;
-}
-
-/**
- * Upload pre-rendered pages to KV using the Cloudflare REST API.
- * Writes in the same KVCacheEntry format that KVCacheHandler reads
- * at runtime, so ISR serves these entries without any code changes.
- */
-async function uploadToKV(
-  entries: Map<string, PrerenderResult>,
-  namespaceId: string,
-  accountId: string,
-  apiToken: string,
-  defaultRevalidateSeconds: number,
-  buildId?: string,
-): Promise<void> {
-  const pairs = buildTprKVPairs(entries, buildId, defaultRevalidateSeconds);
-  for (let i = 0; i < pairs.length; i += KV_BATCH_SIZE) {
-    const batch = pairs.slice(i, i + KV_BATCH_SIZE);
-    const response = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/storage/kv/namespaces/${namespaceId}/bulk`,
-      {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(batch),
-      },
-    );
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(
-        `KV bulk upload failed (batch ${Math.floor(i / KV_BATCH_SIZE) + 1}): ${response.status} — ${text}`,
-      );
-    }
-  }
-}
-
-// ─── Main Entry ──────────────────────────────────────────────────────────────
-
-/** Default revalidation TTL for pre-rendered pages (1 hour). */
-const DEFAULT_REVALIDATE_SECONDS = 3600;
-
-/**
- * Run the TPR pipeline: query traffic, select routes, pre-render, upload.
- *
- * Designed to be called between the build step and wrangler deploy in the
- * `vinext-cloudflare deploy` pipeline. Gracefully skips (never errors) when
- * the prerequisites aren't met.
- */
-export async function runTPR(options: TPROptions): Promise<TPRResult> {
-  const startTime = Date.now();
-  const { root, config, coverage, limit, window: windowHours } = options;
-
-  const skip = (reason: string): TPRResult => ({
-    totalPaths: 0,
-    prerenderedCount: 0,
-    coverageAchieved: 0,
-    durationMs: Date.now() - startTime,
+export async function resolveTPRRoutes(options: TPROptions): Promise<TPRRouteResult> {
+  const { root, config, window: windowHours } = options;
+  const wranglerConfig =
+    options.hostname || options.typedConfig ? null : parseWranglerConfig(root, config);
+  const buildOutputConfigPath =
+    options.typedConfig && !options.hostname
+      ? resolveBuildOutputDefaultWorkerConfigPath(root)
+      : null;
+  const typedDomains: unknown =
+    buildOutputConfigPath && fs.existsSync(buildOutputConfigPath)
+      ? (JSON.parse(fs.readFileSync(buildOutputConfigPath, "utf8")) as { domains?: unknown })
+          .domains
+      : undefined;
+  const hostname =
+    options.hostname ??
+    (Array.isArray(typedDomains) ? findProductionDomain(typedDomains) : undefined) ??
+    wranglerConfig?.env?.[options.env ?? ""]?.customDomain ??
+    wranglerConfig?.customDomain;
+  // Wrangler's analytics domain may be zone_name rather than the route host.
+  // Its warmup origin continues to come from the deployed triggers.
+  const targetUrl = options.typedConfig && hostname ? `https://${hostname}` : undefined;
+  const skip = (reason: string): TPRRouteResult => ({
+    routes: [],
+    targetUrl,
     skipped: reason,
   });
-
-  // ── 1. Check for API token ────────────────────────────────────
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
-  if (!apiToken) {
-    return skip("no CLOUDFLARE_API_TOKEN set");
-  }
-
-  // ── 2. Parse wrangler config ──────────────────────────────────
-  const wranglerConfig = parseWranglerConfig(root, config);
-  if (!wranglerConfig) {
+  if (!apiToken) return skip("no CLOUDFLARE_API_TOKEN set");
+  if (!wranglerConfig && !options.hostname && !options.typedConfig)
     return skip("could not parse wrangler config");
-  }
-
-  // ── 3. Check for custom domain ────────────────────────────────
-  if (!wranglerConfig.customDomain) {
+  if (!hostname) {
     return skip("no custom domain — zone analytics unavailable");
   }
 
-  // ── 4. Check for KV namespace ─────────────────────────────────
-  if (!wranglerConfig.kvNamespaceId) {
-    return skip("no VINEXT_KV_CACHE KV namespace configured");
-  }
+  console.log(`  TPR: Analyzing zone traffic for ${hostname} (last ${windowHours}h)`);
 
-  // ── 5. Resolve account ID ─────────────────────────────────────
-  const accountId = wranglerConfig.accountId ?? (await resolveAccountId(apiToken));
-  if (!accountId) {
-    return skip("could not resolve Cloudflare account ID");
-  }
+  const zoneId = await resolveZoneId(hostname, apiToken);
+  if (!zoneId) return skip(`could not resolve zone for ${hostname}`);
 
-  // ── 6. Resolve zone ID ────────────────────────────────────────
-  console.log(`  TPR: Analyzing traffic for ${wranglerConfig.customDomain} (last ${windowHours}h)`);
-
-  const zoneId = await resolveZoneId(wranglerConfig.customDomain, apiToken);
-  if (!zoneId) {
-    return skip(`could not resolve zone for ${wranglerConfig.customDomain}`);
-  }
-
-  // ── 7. Query traffic data ─────────────────────────────────────
   let traffic: TrafficEntry[];
   try {
     traffic = await queryTraffic(zoneId, apiToken, windowHours);
-  } catch (err) {
-    return skip(`analytics query failed: ${err instanceof Error ? err.message : String(err)}`);
+  } catch (error) {
+    return skip(
+      `analytics query failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
-
-  if (traffic.length === 0) {
+  const filterOptions = { assetsDir: options.assetsDir, basePath: options.basePath };
+  const metadataCandidates = filterMetadataTrafficPaths(traffic, filterOptions);
+  traffic = filterTrafficPaths(traffic, filterOptions);
+  if (traffic.length === 0 && metadataCandidates.length === 0) {
     return skip("no traffic data available (first deploy?)");
   }
 
-  // ── 8. Select routes by coverage ──────────────────────────────
-  const selection = selectRoutes(traffic, coverage, limit);
-
-  console.log(
-    `  TPR: ${traffic.length.toLocaleString()} unique paths — ` +
-      `${selection.routes.length} pages cover ${Math.round(selection.coveragePercent)}% of traffic`,
-  );
-
-  if (selection.routes.length === 0) {
-    return {
-      totalPaths: traffic.length,
-      prerenderedCount: 0,
-      coverageAchieved: 0,
-      durationMs: Date.now() - startTime,
-      skipped: "no pre-renderable routes after filtering",
-    };
-  }
-
-  // ── 9. Pre-render selected routes ─────────────────────────────
-  console.log(`  TPR: Pre-rendering ${selection.routes.length} pages...`);
-
-  const routePaths = selection.routes.map((r) => r.path);
-  let rendered: Map<string, PrerenderResult>;
-  try {
-    rendered = await prerenderRoutes(routePaths, root, wranglerConfig.customDomain);
-  } catch (err) {
-    return skip(`pre-rendering failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  if (rendered.size === 0) {
-    return {
-      totalPaths: traffic.length,
-      prerenderedCount: 0,
-      coverageAchieved: selection.coveragePercent,
-      durationMs: Date.now() - startTime,
-      skipped: "all pages failed to pre-render (request-dependent?)",
-    };
-  }
-
-  // ── 10. Upload to KV ──────────────────────────────────────────
-  // Read buildId from the BUILD_ID file written by vinext:build-id plugin.
-  let buildId: string;
-  try {
-    buildId = fs.readFileSync(path.join(root, "dist", "server", "BUILD_ID"), "utf-8").trim();
-  } catch {
-    // BUILD_ID is written by vinext:build-id during every production build.
-    // If missing, the build output is likely corrupted or incomplete.
-    // Proceeding without buildId would write keys that never match runtime.
-    console.warn(
-      "  TPR: Could not read BUILD_ID from dist/server/ — KV keys will not match runtime. Skipping KV upload.",
-    );
-    return skip("BUILD_ID not found in dist/server/ — build output may be incomplete");
-  }
-
-  try {
-    await uploadToKV(
-      rendered,
-      wranglerConfig.kvNamespaceId,
-      accountId,
-      apiToken,
-      DEFAULT_REVALIDATE_SECONDS,
-      buildId,
-    );
-  } catch (err) {
-    return skip(`KV upload failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  const durationMs = Date.now() - startTime;
-  console.log(
-    `  TPR: Pre-rendered ${rendered.size} pages in ${(durationMs / 1000).toFixed(1)}s → KV cache`,
-  );
-
-  return {
-    totalPaths: traffic.length,
-    prerenderedCount: rendered.size,
-    coverageAchieved: selection.coveragePercent,
-    durationMs,
-  };
+  return { metadataCandidates, routes: traffic, targetUrl };
 }

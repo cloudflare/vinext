@@ -18,13 +18,47 @@
  * The result is valid JSON that is also safe to embed in any HTML context
  * without additional escaping.
  */
+const HTML_UNSAFE_JSON_CHAR_RE = /[<>&\u2028\u2029]/;
+const HTML_UNSAFE_JSON_CHARS_RE = /[<>&\u2028\u2029]/g;
+const HTML_UNSAFE_JSON_ESCAPES: Readonly<Record<string, string>> = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
+
+function escapeHtmlUnsafeJsonChar(char: string): string {
+  return HTML_UNSAFE_JSON_ESCAPES[char];
+}
+
 export function safeJsonStringify(data: unknown): string {
-  return JSON.stringify(data)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
+  // One scan instead of five chained replace() passes. Most payloads contain
+  // none of these characters, so the common case returns without copying.
+  const json = JSON.stringify(data);
+  if (json === undefined) throw new TypeError("Cannot serialize value as JSON");
+  if (!HTML_UNSAFE_JSON_CHAR_RE.test(json)) return json;
+  return json.replace(HTML_UNSAFE_JSON_CHARS_RE, escapeHtmlUnsafeJsonChar);
+}
+
+/**
+ * Minimal escaping for JSON that is only ever embedded as the content of a
+ * classic inline <script> element. The HTML spec only forbids "<!--",
+ * "<script" and "</script" (ASCII case-insensitive) in script content, so
+ * only a '<' that begins one of those is escaped; '>' and '&' have no
+ * meaning there.
+ * https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
+ *
+ * Used for the large RSC payload chunks: leaving markup such as "<p>" intact
+ * lets compression match it against the identical SSR markup. Do not use
+ * this for values that can land outside a script element.
+ */
+const SCRIPT_UNSAFE_JSON_CHARS_RE = /<(?=!--|\/?script)|[\u2028\u2029]/gi;
+
+export function scriptSafeJsonStringify(data: unknown): string {
+  const json = JSON.stringify(data);
+  if (json === undefined) throw new TypeError("Cannot serialize value as JSON");
+  return json.replace(SCRIPT_UNSAFE_JSON_CHARS_RE, escapeHtmlUnsafeJsonChar);
 }
 
 export function escapeHtmlAttr(value: string): string {

@@ -24,7 +24,6 @@ import path from "pathslash";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { ValidFileMatcher } from "../routing/file-matcher.js";
 import {
-  resolveMiddlewareModuleHandler,
   runGeneratedMiddleware,
   type MiddlewareModule,
   type MiddlewareResult,
@@ -44,24 +43,6 @@ export { matchPattern, matchesMiddleware } from "./middleware-matcher.js";
 export function isProxyFile(filePath: string): boolean {
   const base = path.basename(filePath);
   return base === "proxy" || base.startsWith("proxy.");
-}
-
-/**
- * Resolve the middleware/proxy handler function from a module's exports.
- * Matches Next.js behavior: for proxy files, check `proxy` then `default`;
- * for middleware files, check `middleware` then `default`.
- *
- * Throws if the file exists but doesn't export a valid function, matching
- * Next.js's ProxyMissingExportError behavior.
- *
- * @see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/middleware.ts
- * @see https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/proxy-missing-export/proxy-missing-export.test.ts
- */
-export function resolveMiddlewareHandler(mod: MiddlewareModule, filePath: string) {
-  return resolveMiddlewareModuleHandler(mod, {
-    filePath,
-    isProxy: isProxyFile(filePath),
-  });
 }
 
 /**
@@ -159,6 +140,9 @@ export async function runMiddleware(
   trailingSlash?: boolean,
   isDataRequest?: boolean,
   normalizedPathname?: string,
+  isStaleDataRequest?: boolean,
+  skipTrailingSlashRedirect?: boolean,
+  restoreLocaleRootTrailingSlash?: boolean,
 ): Promise<MiddlewareResult> {
   // Load the middleware module via the direct-call ModuleRunner.
   // This bypasses the hot channel entirely and is safe with all Vite plugin
@@ -171,18 +155,20 @@ export async function runMiddleware(
   return runGeneratedMiddleware({
     basePath,
     filePath: middlewarePath,
-    // The dev server only invokes this with Vite-stripped URLs — basePath is
-    // removed before the request reaches the pipeline (the dev adapter
-    // hardcodes `hadBasePath: true` in its PagesPipelineDeps for the same
-    // reason), so it cannot be derived from the request URL here.
+    // The dev adapter restores the basePath it stripped before calling this,
+    // and treats every request as inside the basePath (it hardcodes
+    // `hadBasePath: true` in its PagesPipelineDeps too).
     hadBasePath: true,
     i18nConfig,
     includeErrorDetails: process.env.NODE_ENV !== "production",
     isDataRequest,
+    isStaleDataRequest,
     isProxy: isProxyFile(middlewarePath),
     module: mod,
     normalizedPathname,
     request,
+    restoreLocaleRootTrailingSlash,
+    skipTrailingSlashRedirect,
     trailingSlash,
   });
 }

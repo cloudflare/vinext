@@ -8,10 +8,12 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeEach, afterEach } from "vite-plus/test";
-import { createBuilder, parseAst } from "vite";
+import { pathToFileURL } from "node:url";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
+import { createBuilder, createLogger, mergeConfig, parseAst, resolveConfig } from "vite";
 import { augmentSsrManifestFromBundle as _augmentSsrManifestFromBundle } from "../packages/vinext/src/build/ssr-manifest.js";
 import {
+  EXPORT_ALL_CANDIDATE_FILTER as _EXPORT_ALL_CANDIDATE_FILTER,
   hasExportAllCandidate as _hasExportAllCandidate,
   hasServerExportCandidate as _hasServerExportCandidate,
   stripServerExports as _stripServerExportsImpl,
@@ -21,20 +23,33 @@ import {
   createClientManualChunks,
   getClientTreeshakeConfig,
   createRscFrameworkChunkOutputConfig,
+  createMultiStageCodeSplittingConfig,
+  createMultiStageChunkFileNames,
   RSC_FRAMEWORK_CHUNK_TEST,
+  sanitizeRscChunkFileName,
   isRscFrameworkModule,
 } from "../packages/vinext/src/build/client-build-config.js";
 import {
   computeDynamicImportPreloads,
   computeLazyChunks,
 } from "../packages/vinext/src/utils/lazy-chunks.js";
-import { transformNextDynamicPreloadMetadata as _transformNextDynamicPreloadMetadata } from "../packages/vinext/src/plugins/dynamic-preload-metadata.js";
-import { collectAssetTags } from "../packages/vinext/src/server/pages-asset-tags.js";
+import {
+  createDynamicPreloadMetadataPlugin,
+  transformNextDynamicPreloadMetadata as _transformNextDynamicPreloadMetadata,
+} from "../packages/vinext/src/plugins/dynamic-preload-metadata.js";
+import {
+  collectAssetTags,
+  getSharedChunkFiles,
+} from "../packages/vinext/src/server/pages-asset-tags.js";
 import { setPagesClientAssets } from "../packages/vinext/src/server/pages-client-assets.js";
 import { computeClientRuntimeMetadata } from "../packages/vinext/src/utils/client-runtime-metadata.js";
-import { manifestFileWithBase } from "../packages/vinext/src/utils/manifest-paths.js";
+import {
+  manifestFileWithBase,
+  SSR_MANIFEST_SHARED_CHUNKS_KEY,
+} from "../packages/vinext/src/utils/manifest-paths.js";
 import { asyncHooksStubPlugin as _asyncHooksStubPlugin } from "../packages/vinext/src/plugins/async-hooks-stub.js";
 import { aliasEntriesToRecord } from "./helpers.js";
+import { injectPregeneratedConcretePaths } from "../packages/vinext/src/build/inject-pregenerated-paths.js";
 
 // `stripServerExports` returns `{ code, map }`; these tests assert on the
 // transformed source, so unwrap to the code string (null is preserved).
@@ -46,6 +61,7 @@ const _stripServerExports = (code: string): string | null =>
 // shims-chunk tests would need a real path.
 const clientManualChunks = createClientManualChunks("/vinext/shims/");
 const appClientManualChunks = createClientManualChunks("/vinext/shims/", true);
+const appOnlyClientManualChunks = createClientManualChunks("/vinext/shims/", true, false);
 
 // The vinext config hook mutates process.env.NODE_ENV as a side effect (matching
 // Next.js behavior). Save/restore globally so tests that call config() don't
@@ -166,16 +182,89 @@ describe("clientManualChunks", () => {
 
   it("keeps shared vinext shims in the runtime chunk", () => {
     expect(clientManualChunks("/vinext/shims/link.js")).toBe("vinext");
-    expect(clientManualChunks("/vinext/shims/navigation.js")).toBe("vinext");
     expect(appClientManualChunks("/vinext/shims/navigation.js")).toBe("vinext");
   });
 
+  it("leaves Pages Router page-owned client shims to the pages that import them", () => {
+    expect(clientManualChunks("/vinext/shims/dynamic.js")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/dynamic-preload-chunks.tsx")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/form.tsx")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/image.tsx?client")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/image-config.ts")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/image-props.js")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/legacy-image.tsx")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/offline.ts")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/script.tsx")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/web-vitals.ts")).toBeUndefined();
+    // The Pages client entry imports these, so they stay in the runtime chunk.
+    expect(clientManualChunks("/vinext/shims/router.ts")).toBe("vinext");
+    expect(clientManualChunks("/vinext/shims/head.ts")).toBe("vinext");
+  });
+
+  it("gives the App Router navigation runtime its own chunk when there are Pages Router pages", () => {
+    for (const shim of [
+      "app-router-navigation.ts",
+      "app-router-scroll-state.ts",
+      "internal/app-prefetch-rsc-request.ts",
+    ]) {
+      expect(clientManualChunks(`/vinext/shims/${shim}`)).toBe("vinext-app-router");
+      expect(appClientManualChunks(`/vinext/shims/${shim}`)).toBe("vinext-app-router");
+      // Every App-only page loads the runtime, so it stays in "vinext".
+      expect(appOnlyClientManualChunks(`/vinext/shims/${shim}`)).toBe("vinext");
+    }
+    // next/link, next/router and the config matchers import these too, so
+    // they stay out of the runtime chunk.
+    for (const id of [
+      "client/navigation-runtime.js",
+      "server/headers.js",
+      "utils/external-url.js",
+      "utils/html-limited-bots.js",
+    ]) {
+      expect(clientManualChunks(`/vinext/${id}`)).toBe("vinext");
+      expect(appClientManualChunks(`/vinext/${id}`)).toBe("vinext");
+    }
+    expect(appClientManualChunks("/vinext/server/navigation-planner.js")).toBeUndefined();
+  });
+
+  it("gives the next/navigation hooks their own chunk in Pages Router builds", () => {
+    for (const shim of [
+      "internal/navigation-untracked.ts",
+      "internal/pages-router-accessor.ts",
+      "navigation.ts",
+      "navigation-context-state.ts",
+      "navigation-errors.ts",
+      "ppr-fallback-shell.ts",
+      "readonly-url-search-params.ts",
+      "unrecognized-action-error.ts",
+    ]) {
+      expect(clientManualChunks(`/vinext/shims/${shim}`)).toBe("vinext-navigation");
+      expect(appClientManualChunks(`/vinext/shims/${shim}`)).toBe("vinext");
+    }
+    // next/error imports next/navigation, so it loads only with the pages that use it.
+    expect(clientManualChunks("/vinext/shims/error.tsx")).toBeUndefined();
+    // The Pages router lazily loads config matchers through this module's imports.
+    expect(clientManualChunks("/vinext/shims/internal/hybrid-client-route-owner.ts")).toBe(
+      "vinext",
+    );
+  });
+
+  it("keeps the shared client instrumentation state in the runtime chunk", () => {
+    // Both client entries import it, and so does next/navigation: outside
+    // "vinext", the navigation chunk would import the entry chunk.
+    expect(clientManualChunks("/vinext/client/instrumentation-client-state.js")).toBe("vinext");
+    expect(appClientManualChunks("/vinext/client/instrumentation-client-state.js")).toBe("vinext");
+    expect(clientManualChunks("/vinext/client/instrumentation-client.js")).toBeUndefined();
+  });
+
   it("leaves App Router route-owned client shims behind their dynamic boundaries", () => {
+    expect(appClientManualChunks("/vinext/shims/app-router-tree-context.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/compat-router.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/dynamic.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/link.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/router.ts")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/image.tsx?client")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/image-config.ts")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/image-props.js")).toBeUndefined();
     expect(
       appClientManualChunks("/vinext/shims/internal/hybrid-client-route-owner.js"),
     ).toBeUndefined();
@@ -195,6 +284,31 @@ describe("clientManualChunks", () => {
   });
 });
 
+describe("App Router client build chunks", () => {
+  it.each([
+    // Every App-only page loads the runtime, so it stays in "vinext".
+    ["app-layout-error", "vinext"],
+    ["app-basic", "vinext-app-router"],
+  ])("puts the navigation runtime of %s in %s", async (fixture, chunkName) => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const mainPlugin = vinext().find(
+      (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    const result = await (mainPlugin as any).config(
+      { root: path.resolve(import.meta.dirname, "fixtures", fixture), build: {}, plugins: [] },
+      { command: "build" },
+    );
+    const { groups } = result.environments.client.build.rolldownOptions.output.codeSplitting as {
+      groups: { name(id: string): string | null }[];
+    };
+    const runtimeId = path.resolve(
+      import.meta.dirname,
+      "../packages/vinext/src/shims/app-router-navigation.ts",
+    );
+    expect(groups.map((group) => group.name(runtimeId)).filter(Boolean)).toEqual([chunkName]);
+  });
+});
+
 describe("createClientManualChunks (installed layout)", () => {
   // The shimsDir MUST contain node_modules — that's the regression: an installed
   // copy's shims were swallowed by the node_modules early return.
@@ -203,9 +317,7 @@ describe("createClientManualChunks (installed layout)", () => {
   it("groups shims under node_modules into the vinext chunk", () => {
     const chunks = createClientManualChunks(installedShimsDir);
     expect(chunks("/app/node_modules/vinext/dist/shims/slot.js")).toBe("vinext");
-    expect(chunks("/app/node_modules/vinext/dist/shims/navigation-context-state.js")).toBe(
-      "vinext",
-    );
+    expect(chunks("/app/node_modules/vinext/dist/shims/internal/router-context.js")).toBe("vinext");
     expect(chunks("/app/node_modules/vinext/dist/shims/slot.js?v=abc")).toBe("vinext");
   });
 
@@ -232,7 +344,235 @@ describe("createClientManualChunks (installed layout)", () => {
   });
 });
 
+describe.each([false, true])("generated .vinext files (bundled dev: %s)", (bundledDev) => {
+  it.each([undefined, "**/user-cache/**", [/user-cache/, "**/other-cache/**"]])(
+    "excludes generated files from watching and preserves user ignores (%j)",
+    async (ignored) => {
+      const { default: vinext } = await import("../packages/vinext/src/index.js");
+      const config = await resolveConfig(
+        {
+          root: path.resolve(import.meta.dirname, "fixtures/pages-basic"),
+          configFile: false,
+          plugins: [vinext()],
+          experimental: { bundledDev },
+          server: { watch: { ignored, exclude: ignored, usePolling: true } },
+        },
+        "serve",
+      );
+      expect(config.server.watch?.ignored).toEqual([
+        ...(ignored === undefined ? [] : Array.isArray(ignored) ? ignored : [ignored]),
+        /(?:^|[/\\])\.vinext(?:[/\\]|$)/,
+      ]);
+      expect(config.server.watch?.exclude).toEqual([
+        ...(ignored === undefined ? [] : Array.isArray(ignored) ? ignored : [ignored]),
+        /(?:^|[/\\])\.vinext(?:[/\\]|$)/,
+      ]);
+      expect(config.server.watch?.usePolling).toBe(true);
+    },
+  );
+
+  it("preserves an explicitly disabled watcher", async () => {
+    const { default: vinext } = await import("../packages/vinext/src/index.js");
+    const config = await resolveConfig(
+      {
+        root: path.resolve(import.meta.dirname, "fixtures/pages-basic"),
+        configFile: false,
+        plugins: [vinext()],
+        experimental: { bundledDev },
+        server: { watch: null },
+      },
+      "serve",
+    );
+    expect(config.server.watch).toBeNull();
+  });
+});
+
 // ─── optimizeDeps.exclude — prevents esbuild scanning virtual module imports ─
+
+describe("next-intl dependency optimization", () => {
+  const dependencies = [
+    "@formatjs/intl-localematcher",
+    "negotiator",
+    "@formatjs/fast-memoize",
+    "intl-messageformat",
+  ];
+  const clientDependencies = ["next-intl > use-intl", "next-intl > use-intl/react"];
+  const legacyClientDependencies = [
+    "next-intl > use-intl/_IntlProvider",
+    "next-intl > use-intl/_useLocale",
+  ];
+
+  it.each([
+    { scenario: "Cloudflare dev", expected: dependencies, clientExpected: clientDependencies },
+    { scenario: "Node dev", cloudflare: false, expected: [], clientExpected: clientDependencies },
+    { scenario: "production", command: "build", expected: [], clientExpected: [] },
+    { scenario: "without next-intl", nextIntl: false, expected: [], clientExpected: [] },
+    {
+      scenario: "resolvable but undeclared next-intl without request config",
+      declared: false,
+      requestConfig: false,
+      expected: [],
+      clientExpected: [],
+    },
+    {
+      scenario: "without request config",
+      requestConfig: false,
+      expected: [],
+      clientExpected: clientDependencies,
+    },
+    {
+      scenario: "request config without a direct declaration",
+      declared: false,
+      expected: dependencies,
+      clientExpected: clientDependencies,
+    },
+    {
+      scenario: "next-intl 3.x exports",
+      legacy: true,
+      expected: dependencies,
+      clientExpected: [...clientDependencies, ...legacyClientDependencies],
+    },
+    {
+      scenario: "top-level noDiscovery",
+      topLevelNoDiscovery: true,
+      expected: [],
+      clientExpected: [],
+    },
+    {
+      scenario: "environment discovery overrides top-level noDiscovery",
+      topLevelNoDiscovery: true,
+      noDiscovery: false,
+      clientNoDiscovery: false,
+      expected: dependencies,
+      clientExpected: clientDependencies,
+    },
+    {
+      scenario: "RSC noDiscovery",
+      noDiscovery: true,
+      expected: [],
+      clientExpected: clientDependencies,
+    },
+    {
+      scenario: "client noDiscovery",
+      clientNoDiscovery: true,
+      expected: dependencies,
+      clientExpected: [],
+    },
+    {
+      scenario: "client exclusions",
+      clientExcluded: true,
+      expected: dependencies,
+      clientExpected: ["next-intl > use-intl"],
+    },
+    {
+      scenario: "explicit exclusions",
+      excluded: true,
+      expected: ["@formatjs/intl-localematcher", "intl-messageformat"],
+      clientExpected: [],
+    },
+    {
+      scenario: "dependencies unavailable from root",
+      missing: true,
+      expected: ["@formatjs/intl-localematcher", "negotiator"],
+      clientExpected: clientDependencies,
+    },
+  ])("preserves optimizer behavior for $scenario", async (options) => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-next-intl-optimizer-"));
+    try {
+      await fsp.mkdir(path.join(root, "app"));
+      await fsp.writeFile(path.join(root, "app/page.tsx"), "export default function Page() {}");
+      await fsp.writeFile(path.join(root, "next.config.mjs"), "export default {};");
+      await fsp.writeFile(
+        path.join(root, "package.json"),
+        JSON.stringify({
+          dependencies:
+            options.nextIntl === false || options.declared === false ? {} : { "next-intl": "*" },
+        }),
+      );
+      await fsp.mkdir(path.join(root, "i18n"));
+      if (options.requestConfig !== false)
+        await fsp.writeFile(path.join(root, "i18n/request.ts"), "export default {};");
+      // Only config resolution runs here. Mock installed packages with actual
+      // files so missing/isolated dependencies exercise Node's resolver.
+      const installed = options.missing ? dependencies.slice(0, 2) : dependencies;
+      for (const name of [...installed, ...(options.nextIntl === false ? [] : ["next-intl"])]) {
+        const dir = path.join(root, "node_modules", name);
+        await fsp.mkdir(dir, { recursive: true });
+        await fsp.writeFile(
+          path.join(dir, "package.json"),
+          JSON.stringify({ name, main: "index.js" }),
+        );
+        await fsp.writeFile(path.join(dir, "index.js"), "module.exports = {};");
+      }
+      if (options.nextIntl !== false) {
+        // use-intl is nested under next-intl, as with an isolated installation.
+        const dir = path.join(root, "node_modules/next-intl/node_modules/use-intl");
+        await fsp.mkdir(dir, { recursive: true });
+        await fsp.writeFile(
+          path.join(dir, "package.json"),
+          JSON.stringify({
+            name: "use-intl",
+            exports: {
+              ".": "./index.js",
+              "./react": "./react.js",
+              ...(options.legacy
+                ? { "./_IntlProvider": "./index.js", "./_useLocale": "./react.js" }
+                : {}),
+            },
+          }),
+        );
+        for (const file of ["index.js", "react.js"])
+          await fsp.writeFile(path.join(dir, file), "module.exports = {};");
+      }
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const main = vinext({ rsc: false }).find((plugin: any) => plugin.name === "vinext:config");
+      const result = await (main as any).config(
+        {
+          root,
+          build: {},
+          plugins: options.cloudflare === false ? [] : [{ name: "vite-plugin-cloudflare" }],
+          optimizeDeps: {
+            noDiscovery: options.topLevelNoDiscovery,
+            include: ["user-selected"],
+            exclude: options.excluded ? ["negotiator", "use-intl"] : [],
+          },
+          environments: {
+            client: {
+              optimizeDeps: {
+                noDiscovery: options.clientNoDiscovery,
+                exclude: options.clientExcluded ? ["use-intl/react"] : [],
+              },
+            },
+            rsc: {
+              optimizeDeps: {
+                noDiscovery: options.noDiscovery,
+                exclude: options.excluded ? ["@formatjs/fast-memoize"] : [],
+              },
+            },
+          },
+        },
+        { command: options.command ?? "serve" },
+      );
+      const includes = result.environments.rsc.optimizeDeps.include;
+      expect(includes).toContain("user-selected");
+      expect(dependencies.filter((id) => includes.includes(id))).toEqual(options.expected);
+      const clientIncludes = result.environments.client.optimizeDeps.include;
+      expect(
+        [...clientDependencies, ...legacyClientDependencies].filter((id) =>
+          clientIncludes.includes(id),
+        ),
+      ).toEqual(options.clientExpected);
+      // An optimized next/link would carry its own copy of vinext's navigation state.
+      expect(clientIncludes).not.toContain("next/link");
+      for (const name of ["client", "ssr"]) {
+        const otherIncludes = result.environments[name].optimizeDeps.include ?? [];
+        expect(dependencies.filter((id) => otherIncludes.includes(id))).toEqual([]);
+      }
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("optimizeDeps.exclude for vinext", () => {
   const rscClientShimExcludes = [
@@ -243,6 +583,21 @@ describe("optimizeDeps.exclude for vinext", () => {
     "vinext/shims/script",
     "vinext/shims/slot",
     "vinext/shims/offline",
+  ];
+  // Bare specifiers vinext resolves to its shims. An installed vinext lives in
+  // node_modules, so the optimizer would otherwise pre-bundle a second copy.
+  const nextShimExcludes = [
+    "next/link",
+    "next/link.js",
+    "next/navigation",
+    "next/navigation.js",
+    "next/error",
+    "next/form",
+    "next/script",
+    "next/router",
+    "next/headers",
+    "next/dist/client/components/navigation",
+    "next/dist/shared/lib/app-router-context.shared-runtime",
   ];
 
   it("excludes vinext at top level for Pages Router builds", async () => {
@@ -279,9 +634,13 @@ describe("optimizeDeps.exclude for vinext", () => {
       const result = await (mainPlugin as any).config(mockConfig, {
         command: "build",
       });
-
       expect(result.optimizeDeps?.exclude).toContain("vinext");
       expect(result.optimizeDeps?.exclude).toContain("@vercel/og");
+      for (const shimExclude of nextShimExcludes) {
+        // The Pages Router client pre-bundles its runtime with the shims.
+        expect(result.optimizeDeps?.exclude).not.toContain(shimExclude);
+        expect(result.environments.ssr.optimizeDeps?.exclude).toContain(shimExclude);
+      }
       // Incoming excludes from other plugins must survive the merge
       expect(result.optimizeDeps?.exclude).toContain("@lingui/macro");
       // No duplicates
@@ -291,6 +650,9 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(
         aliasEntriesToRecord(result.resolve.alias)["vinext/server/pages-client-assets"],
       ).toMatch(/server\/pages-client-assets\.ts$/);
+      // Dep optimizers resolve only through resolve.alias, so a pre-bundled
+      // library's next/image import must still reach the shim.
+      expect(aliasEntriesToRecord(result.resolve.alias)["next/image"]).toMatch(/shims[\\/]image$/);
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -410,7 +772,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(result.environments.ssr.optimizeDeps?.exclude).toContain("vinext");
       expect(result.environments.client.optimizeDeps?.exclude).toContain("vinext");
       expect(result.define?.["process.env.__VINEXT_HAS_PAGES_ROUTER"]).toBe('"false"');
-      for (const shimExclude of rscClientShimExcludes) {
+      for (const shimExclude of [...rscClientShimExcludes, ...nextShimExcludes]) {
         expect(result.optimizeDeps?.exclude).toContain(shimExclude);
         expect(result.environments.rsc.optimizeDeps?.exclude).toContain(shimExclude);
         expect(result.environments.ssr.optimizeDeps?.exclude).toContain(shimExclude);
@@ -464,7 +826,9 @@ describe("optimizeDeps.exclude for vinext", () => {
   const ssrExternalReactEntries = [
     "react",
     "react-dom",
+    "react-dom/server",
     "react-dom/server.edge",
+    "react-dom/static",
     "react-dom/static.edge",
     "react/jsx-runtime",
     "react/jsx-dev-runtime",
@@ -525,8 +889,28 @@ describe("optimizeDeps.exclude for vinext", () => {
       // applies top-level ssr.* as defaults for environments.ssr.*, so
       // setting noExternal: true here would force-bundle React despite
       // external: true and recreate the duplicate-React bug.
-      expect(result.ssr?.noExternal).toBeUndefined();
+      expect(result.ssr?.noExternal).not.toBe(true);
+      expect(result.ssr?.noExternal).not.toContain("react");
       expect(result.ssr?.external).toBe(true);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 15000);
+
+  // @vercel/og 1.x throws on native import; it only runs once
+  // vinext:og-harfbuzz has transformed it, so `ssr.external: true` must not
+  // externalize it in any Node server environment.
+  it("keeps @vercel/og in the transform pipeline when ssr.external: true", async () => {
+    const fixture = await setupAppRouterConfigTest("vinext-og-no-external-");
+
+    try {
+      const result = await fixture.config({ ssr: { external: true } });
+
+      expect(result.ssr.noExternal).toEqual(["@vercel/og"]);
+      expect(result.environments.rsc.resolve.external).toBe(true);
+      expect(result.environments.rsc.resolve.noExternal).toEqual(["@vercel/og"]);
+      expect(result.environments.ssr.resolve.external).toBe(true);
+      expect(result.environments.ssr.resolve.noExternal).toEqual(["@vercel/og"]);
     } finally {
       await fixture.cleanup();
     }
@@ -596,7 +980,7 @@ describe("optimizeDeps.exclude for vinext", () => {
   }, 15000);
 
   // Regression: `ipaddr.js` is imported by the next/image client shim for
-  // server-side private-IP validation. It's already in ssr.resolve.external,
+  // server-side private-IP validation. Dev keeps it in ssr.resolve.external,
   // but the SSR dep optimizer would still pre-bundle it on first request,
   // producing a `(ssr) ✨ new dependencies optimized: ipaddr.js` log and the
   // accompanying full reload. Excluding it from the SSR optimizer avoids the
@@ -647,6 +1031,21 @@ describe("optimizeDeps.exclude for vinext", () => {
       // optimizer alone — ipaddr.js shouldn't appear in either direction.
       const rscExclude = result.environments.rsc.optimizeDeps?.exclude ?? [];
       expect(rscExclude).not.toContain("ipaddr.js");
+
+      // Dev loads the UMD module natively, but production builds must bundle
+      // it: a bare import in dist/server is not resolvable from the app under
+      // pnpm's strict layout.
+      expect(result.ssr.external).toContain("ipaddr.js");
+      expect(result.environments.ssr.resolve.external).toContain("ipaddr.js");
+      const buildPlugin = vinext().find(
+        (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      const buildResult = await (buildPlugin as any).config(
+        { root: tmpDir, build: {}, plugins: [] },
+        { command: "build" },
+      );
+      expect(buildResult.ssr.external).not.toContain("ipaddr.js");
+      expect(buildResult.environments.ssr.resolve.external).not.toContain("ipaddr.js");
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -689,6 +1088,16 @@ describe("optimizeDeps.exclude for vinext", () => {
           "process.env.NODE_ENV"
         ],
       ).toBe(JSON.stringify("development"));
+
+      expect(result.environments.ssr.resolve.external).toContain("ipaddr.js");
+      const buildPlugin = vinext().find(
+        (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      const buildResult = await (buildPlugin as any).config(
+        { root: tmpDir, build: {}, plugins: [] },
+        { command: "build" },
+      );
+      expect(buildResult.environments.ssr.resolve.external).not.toContain("ipaddr.js");
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -733,9 +1142,19 @@ describe("optimizeDeps.exclude for vinext", () => {
         },
       };
       (mainPlugin as any).configEnvironment("worker", workerEnvConfig);
+      await (mainPlugin as any).configResolved({
+        cacheDir: path.join(tmpDir, ".vite"),
+        command: "serve",
+        configFile: false,
+        environments: { worker: workerEnvConfig },
+        logger: createLogger("silent"),
+        plugins: [],
+      });
 
       expect(workerEnvConfig.optimizeDeps.entries).toContain("already-present.ts");
-      expect(workerEnvConfig.optimizeDeps.entries).toContain("pages/**/*.{tsx,ts,jsx,js}");
+      expect(workerEnvConfig.optimizeDeps.entries).toEqual(
+        expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+      );
       expect(workerEnvConfig.optimizeDeps.include).toContain("already-included");
       expect(workerEnvConfig.optimizeDeps.include).toContain("react");
       expect(workerEnvConfig.optimizeDeps.include).toContain("react-dom");
@@ -743,6 +1162,12 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(workerEnvConfig.optimizeDeps.include).toContain(
         "use-sync-external-store/with-selector",
       );
+      expect(workerEnvConfig.optimizeDeps.include).toContain(
+        "vinext > @vitejs/plugin-rsc/react/rsc",
+      );
+      // next/image shim deps, discovered mid-startup otherwise.
+      expect(workerEnvConfig.optimizeDeps.include).toContain("vinext > @unpic/react");
+      expect(workerEnvConfig.optimizeDeps.include).toContain("vinext > ipaddr.js");
       expect(workerEnvConfig.optimizeDeps.exclude).toContain("already-excluded");
       expect(workerEnvConfig.optimizeDeps.exclude).toContain("vinext");
       expect(workerEnvConfig.optimizeDeps.exclude).toContain("vinext/server/fetch-handler");
@@ -751,6 +1176,258 @@ describe("optimizeDeps.exclude for vinext", () => {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 15000);
+
+  it("drops shim specifiers from explicit dev optimizer includes", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) => p.name === "vinext:config" && typeof p.configResolved === "function",
+    );
+    expect(mainPlugin).toBeDefined();
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-shim-include-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+    await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "app", "page.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+    try {
+      await (mainPlugin as any).config({ root: tmpDir, build: {} }, { command: "serve" });
+
+      // Vite pre-bundles included specifiers even when they are excluded.
+      const client = {
+        consumer: "client",
+        optimizeDeps: {
+          include: [
+            "next/link",
+            "next/navigation.js",
+            "some-lib > next/link",
+            "vinext/shims/link",
+            "some-lib",
+            "some-lib > nested-dep",
+            // Vite expands globs later, from the installed package's files.
+            "next/*",
+            "vinext/shims/**",
+            "some-lib > next/{link,image}",
+            "some-lib/*",
+            "@scope/lib/*",
+            "next/dist/compiled/semver/*.js",
+          ],
+        },
+      };
+      const ssr = { consumer: "server", optimizeDeps: { include: ["next/headers", "some-lib"] } };
+      // Client environments that other plugins create get the same treatment.
+      const browser = { consumer: "client", optimizeDeps: { include: ["next/link"] } };
+      await (mainPlugin as any).configResolved({
+        cacheDir: path.join(tmpDir, ".vite"),
+        command: "serve",
+        configFile: false,
+        environments: { client, ssr, browser },
+        logger: createLogger("silent"),
+        plugins: [],
+      });
+
+      expect(client.optimizeDeps.include).toEqual([
+        "some-lib",
+        "some-lib > nested-dep",
+        "some-lib/*",
+        "@scope/lib/*",
+        "next/dist/compiled/semver/*.js",
+        "use-sync-external-store/shim",
+        "use-sync-external-store/shim/index.js",
+        "use-sync-external-store/shim/with-selector",
+        "use-sync-external-store/shim/with-selector.js",
+        "use-sync-external-store/with-selector",
+        "use-sync-external-store/with-selector.js",
+        "vinext > @unpic/react",
+        "vinext > ipaddr.js",
+        "vinext > web-vitals",
+      ]);
+      expect(ssr.optimizeDeps.include).toEqual(["some-lib"]);
+      expect(browser.optimizeDeps.include).not.toContain("next/link");
+      expect(browser.optimizeDeps.include).toContain("vinext > ipaddr.js");
+
+      // A filtered next/image include no longer pre-bundles the shim's
+      // dependencies, so noDiscovery keeps them while the optimizer runs.
+      const noDiscoveryClient = { optimizeDeps: { noDiscovery: true, include: ["next/image"] } };
+      const disabledClient = { optimizeDeps: { noDiscovery: true } };
+      for (const environment of [noDiscoveryClient, disabledClient]) {
+        await (mainPlugin as any).configResolved({
+          cacheDir: path.join(tmpDir, ".vite"),
+          command: "serve",
+          configFile: false,
+          environments: { client: environment },
+          logger: createLogger("silent"),
+          plugins: [],
+        });
+      }
+      expect(noDiscoveryClient.optimizeDeps.include).toEqual([
+        "vinext > @unpic/react",
+        "vinext > ipaddr.js",
+        "vinext > web-vitals",
+      ]);
+      expect(disabledClient.optimizeDeps).toEqual({ noDiscovery: true });
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
+  it("leaves the Pages Router client optimizer's shim includes alone", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) => p.name === "vinext:config" && typeof p.configResolved === "function",
+    );
+    expect(mainPlugin).toBeDefined();
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-shim-include-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+    await fsp.mkdir(path.join(tmpDir, "pages"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "pages", "index.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+    try {
+      await (mainPlugin as any).config({ root: tmpDir, build: {} }, { command: "serve" });
+
+      // The client pre-bundles the shims with the Pages Router runtime, so
+      // they share one copy of their module state.
+      const client = { consumer: "client", optimizeDeps: { include: ["next/link", "some-lib"] } };
+      const ssr = { consumer: "server", optimizeDeps: { include: ["next/link", "some-lib"] } };
+      await (mainPlugin as any).configResolved({
+        cacheDir: path.join(tmpDir, ".vite"),
+        command: "serve",
+        configFile: false,
+        environments: { client, ssr },
+        logger: createLogger("silent"),
+        plugins: [],
+      });
+
+      expect(client.optimizeDeps.include).toEqual(["next/link", "some-lib"]);
+      expect(ssr.optimizeDeps.include).toEqual(["some-lib"]);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
+  it("keeps shims out of optimizers that other plugins create", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) =>
+        p.name === "vinext:config" &&
+        typeof p.config === "function" &&
+        typeof p.configEnvironment === "function",
+    );
+    expect(mainPlugin).toBeDefined();
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-custom-server-env-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+    await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "app", "page.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+    try {
+      await (mainPlugin as any).config({ root: tmpDir, build: {} }, { command: "serve" });
+
+      const userPlugin = { name: "user-optimizer-plugin" };
+      const custom: any = {
+        consumer: "server",
+        optimizeDeps: {
+          exclude: ["already-excluded"],
+          rolldownOptions: { plugins: [userPlugin] },
+        },
+      };
+      const client: any = { consumer: "client", optimizeDeps: {} };
+      const browser: any = { consumer: "client" };
+      (mainPlugin as any).configEnvironment("custom-worker", custom);
+      (mainPlugin as any).configEnvironment("client", client);
+      (mainPlugin as any).configEnvironment("browser", browser);
+
+      expect(custom.optimizeDeps.exclude).toEqual(
+        expect.arrayContaining(["already-excluded", "vinext", "next/link", "next/headers"]),
+      );
+      const pluginNames = custom.optimizeDeps.rolldownOptions.plugins.map((p: any) => p.name);
+      expect(pluginNames).toContain("user-optimizer-plugin");
+      expect(pluginNames).toContain("builtin:esm-external-require");
+      // The browser optimizer already turns require() of excluded ids into imports.
+      expect(client.optimizeDeps.rolldownOptions).toBeUndefined();
+      // App Router client environments load the shims raw, like the runtime.
+      expect(browser.optimizeDeps.exclude).toEqual(
+        expect.arrayContaining(["vinext", "next/link", "next/navigation"]),
+      );
+      expect(browser.optimizeDeps.rolldownOptions).toBeUndefined();
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
+  it("resolves React's edge Fizz entries in Cloudflare server environments", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    const edgePlugin = plugins.find((p: any) => p.name === "vinext:cloudflare-react-dom-edge");
+    expect(mainPlugin).toBeDefined();
+    expect(edgePlugin).toBeDefined();
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-cf-react-dom-edge-"));
+    await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "app", "page.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+    try {
+      const resolveIn = async (consumer: "client" | "server", id: string, name = "ssr") => {
+        const resolve = vi.fn(async (target: string) => ({ id: target }));
+        const result = await (edgePlugin as any).resolveId.handler.call(
+          { environment: { name, config: { consumer } }, resolve },
+          id,
+          "/app/entry.ts",
+          {},
+        );
+        return { result, resolve };
+      };
+
+      // Without the Cloudflare plugin, React's exports map picks the build.
+      expect((await resolveIn("server", "react-dom/server")).result).toBeUndefined();
+
+      await (mainPlugin as any).config(
+        { root: tmpDir, build: {}, plugins: [{ name: "vite-plugin-cloudflare" }] },
+        { command: "build" },
+      );
+
+      for (const id of ["react-dom/server", "react-dom/static"]) {
+        const { result, resolve } = await resolveIn("server", id);
+        expect(result).toEqual({ id: `${id}.edge` });
+        expect(resolve).toHaveBeenCalledWith(`${id}.edge`, "/app/entry.ts", { skipSelf: true });
+      }
+      // The Pages Router Worker environment is named after the Worker.
+      expect((await resolveIn("server", "react-dom/server", "my_worker")).result).toEqual({
+        id: "react-dom/server.edge",
+      });
+      // Server Components keep React's react-server entries, and browser code
+      // keeps React's browser build.
+      expect((await resolveIn("server", "react-dom/server", "rsc")).result).toBeUndefined();
+      expect((await resolveIn("client", "react-dom/server")).result).toBeUndefined();
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 
   it("uses server package conditions in RSC and SSR environments", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
@@ -817,78 +1494,335 @@ describe("optimizeDeps.exclude for vinext", () => {
     );
   }, 15000);
 
-  it("suppresses missing optional Cloudflare Pages Router worker optimizer warnings", async () => {
-    const vinext = (await import("../packages/vinext/src/index.js")).default;
-    const plugins = vinext();
-    const mainPlugin = plugins.find(
-      (p: any) =>
-        p.name === "vinext:config" &&
-        typeof p.config === "function" &&
-        typeof p.configResolved === "function",
-    );
-    expect(mainPlugin).toBeDefined();
-
-    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-cf-pages-dev-optwarn-"));
-    await fsp.mkdir(path.join(tmpDir, "pages"), { recursive: true });
-    await fsp.writeFile(
-      path.join(tmpDir, "pages", "index.tsx"),
-      `export default function Home() { return <h1>Home</h1>; }`,
-    );
-    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
-
-    try {
-      await (mainPlugin as any).config(
-        {
-          root: tmpDir,
-          build: {},
-          plugins: [{ name: "vite-plugin-cloudflare" }],
-        },
-        { command: "serve" },
+  it.each([
+    { include: [], exclude: ["@vitejs/plugin-rsc"] },
+    { include: ["@vitejs/plugin-rsc/react/rsc"], exclude: [] },
+  ])(
+    "respects worker opt-outs of the nested plugin-rsc include (%o)",
+    async ({ include, exclude }) => {
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const plugins = vinext();
+      const mainPlugin = plugins.find(
+        (p: any) =>
+          p.name === "vinext:config" &&
+          typeof p.config === "function" &&
+          typeof p.configResolved === "function",
       );
+      expect(mainPlugin).toBeDefined();
 
-      const warned: string[] = [];
-      const logger = {
-        hasWarned: false,
-        info() {},
-        warn(msg: string) {
-          warned.push(msg);
-        },
-        warnOnce(msg: string) {
-          warned.push(msg);
-        },
-        error() {},
-        clearScreen() {},
-        hasErrorLogged() {
-          return false;
-        },
-      };
+      const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-cf-pages-dev-rsc-include-"));
+      await fsp.mkdir(path.join(tmpDir, "pages"), { recursive: true });
+      await fsp.writeFile(
+        path.join(tmpDir, "pages", "index.tsx"),
+        `export default function Home() { return <h1>Home</h1>; }`,
+      );
+      await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
 
-      await (mainPlugin as any).configResolved({
-        cacheDir: path.join(tmpDir, "node_modules", ".vite"),
-        command: "serve",
+      try {
+        await (mainPlugin as any).config(
+          {
+            root: tmpDir,
+            build: {},
+            plugins: [{ name: "vite-plugin-cloudflare" }],
+          },
+          { command: "serve" },
+        );
+
+        const workerConfig = { optimizeDeps: { include: [...include], exclude: [...exclude] } };
+        (mainPlugin as any).configEnvironment("worker", workerConfig);
+        await (mainPlugin as any).configResolved({
+          cacheDir: path.join(tmpDir, "node_modules", ".vite"),
+          command: "serve",
+          configFile: false,
+          environments: { worker: workerConfig },
+          logger: createLogger("silent"),
+          plugins: [],
+        });
+
+        expect(workerConfig.optimizeDeps.include).not.toContain(
+          "vinext > @vitejs/plugin-rsc/react/rsc",
+        );
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+    15000,
+  );
+
+  it.each([false, true])(
+    "scopes optional worker warnings (explicit include: %s)",
+    async (explicit) => {
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const plugins = vinext();
+      const mainPlugin = plugins.find(
+        (p: any) =>
+          p.name === "vinext:config" &&
+          typeof p.config === "function" &&
+          typeof p.configResolved === "function",
+      );
+      expect(mainPlugin).toBeDefined();
+
+      const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-cf-pages-dev-optwarn-"));
+      await fsp.mkdir(path.join(tmpDir, "pages"), { recursive: true });
+      await fsp.writeFile(
+        path.join(tmpDir, "pages", "index.tsx"),
+        `export default function Home() { return <h1>Home</h1>; }`,
+      );
+      await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+      try {
+        await (mainPlugin as any).config(
+          {
+            root: tmpDir,
+            build: {},
+            plugins: [{ name: "vite-plugin-cloudflare" }],
+          },
+          { command: "serve" },
+        );
+
+        const workerConfig = {
+          optimizeDeps: {
+            include: explicit ? ["use-sync-external-store/with-selector"] : [],
+          },
+        };
+        (mainPlugin as any).configEnvironment("worker", workerConfig);
+        const warned: string[] = [];
+        const logger = {
+          hasWarned: false,
+          info() {},
+          warn(msg: string) {
+            warned.push(msg);
+          },
+          warnOnce(msg: string) {
+            warned.push(msg);
+          },
+          error() {},
+          clearScreen() {},
+          hasErrorLogged() {
+            return false;
+          },
+        };
+
+        const resolvedConfig = {
+          cacheDir: path.join(tmpDir, "node_modules", ".vite"),
+          command: "serve",
+          configFile: false,
+          environments: { worker: workerConfig },
+          logger,
+          plugins: [],
+        };
+        await (mainPlugin as any).configResolved(resolvedConfig);
+
+        const optionalWarnings = [
+          "Failed to resolve dependency: use-sync-external-store/with-selector, present in worker 'optimizeDeps.include'",
+          "Failed to resolve dependency: \x1b[36muse-sync-external-store/with-selector\x1b[39m, present in worker 'optimizeDeps.include'",
+        ];
+        const actionableWarnings = [
+          "Failed to resolve dependency: other-package, present in worker 'optimizeDeps.include'",
+          "Failed to resolve dependency: use-sync-external-store/with-selector, present in client 'optimizeDeps.include'",
+        ];
+        for (const warning of [...optionalWarnings, ...actionableWarnings])
+          resolvedConfig.logger.warn(warning);
+
+        expect(warned).toEqual([...(explicit ? optionalWarnings : []), ...actionableWarnings]);
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+    15000,
+  );
+
+  it.each([
+    { name: "automatic entries", config: {}, visibleClientIds: [] },
+    {
+      name: "explicit top-level include",
+      config: { optimizeDeps: { include: ["use-sync-external-store/shim"] } },
+      visibleClientIds: ["use-sync-external-store/shim"],
+    },
+    {
+      name: "explicit client include",
+      config: {
+        environments: {
+          client: { optimizeDeps: { include: ["use-sync-external-store/shim"] } },
+        },
+      },
+      visibleClientIds: ["use-sync-external-store/shim"],
+    },
+    {
+      name: "disabled automatic entries",
+      config: {
+        optimizeDeps: { noDiscovery: true, include: ["use-sync-external-store/shim"] },
+      },
+      visibleClientIds: "all" as const,
+    },
+  ])(
+    "scopes optional client optimizer warnings: $name",
+    async (options) => {
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const plugins = vinext();
+      const mainPlugin = plugins.find(
+        (p: any) =>
+          p.name === "vinext:config" &&
+          typeof p.config === "function" &&
+          typeof p.configResolved === "function",
+      );
+      expect(mainPlugin).toBeDefined();
+
+      const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-app-dev-optwarn-"));
+      const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+      await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+      await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+      await fsp.writeFile(
+        path.join(tmpDir, "app", "page.tsx"),
+        `export default function Home() { return <h1>Home</h1>; }`,
+      );
+      await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+      try {
+        const config = mergeConfig(
+          options.config,
+          await (mainPlugin as any).config(
+            { root: tmpDir, build: {}, plugins: [], ...options.config },
+            { command: "serve" },
+          ),
+        );
+        const clientConfig = mergeConfig(
+          { optimizeDeps: config.optimizeDeps },
+          config.environments.client,
+        );
+
+        const warned: string[] = [];
+        const logger = {
+          hasWarned: false,
+          info() {},
+          warn(msg: string) {
+            warned.push(msg);
+          },
+          warnOnce(msg: string) {
+            warned.push(msg);
+          },
+          error() {},
+          clearScreen() {},
+          hasErrorLogged() {
+            return false;
+          },
+        };
+
+        const resolvedConfig = {
+          cacheDir: path.join(tmpDir, "node_modules", ".vite"),
+          command: "serve",
+          configFile: false,
+          environments: { client: clientConfig },
+          logger,
+          plugins: [],
+        };
+        await (mainPlugin as any).configResolved(resolvedConfig);
+
+        const expectedWarnings: string[] = [];
+        for (const id of [
+          "use-sync-external-store/shim",
+          "use-sync-external-store/shim/index.js",
+          "use-sync-external-store/shim/with-selector",
+          "use-sync-external-store/shim/with-selector.js",
+          "use-sync-external-store/with-selector",
+          "use-sync-external-store/with-selector.js",
+        ]) {
+          for (const specifier of [id, `\x1b[36m${id}\x1b[39m`]) {
+            const warning = `Failed to resolve dependency: ${specifier}, present in client 'optimizeDeps.include'`;
+            resolvedConfig.logger.warn(warning);
+            if (
+              options.visibleClientIds === "all" ||
+              options.visibleClientIds.some((visible) => visible === id)
+            ) {
+              expectedWarnings.push(warning);
+            }
+          }
+        }
+
+        const actionableWarnings = [
+          "Failed to resolve dependency: use-sync-external-store/shim, present in ssr 'optimizeDeps.include'",
+          "Failed to resolve dependency: other-package, present in client 'optimizeDeps.include'",
+          "Failed to resolve dependency: use-sync-external-store/shim/unknown, present in client 'optimizeDeps.include'",
+          "Failed to resolve dependency: other-package > use-sync-external-store/shim, present in client 'optimizeDeps.include'",
+          "Cannot optimize dependency: use-sync-external-store/shim, present in client 'optimizeDeps.include'",
+        ];
+        for (const warning of actionableWarnings) resolvedConfig.logger.warn(warning);
+
+        expect(warned).toEqual([...expectedWarnings, ...actionableWarnings]);
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+    15000,
+  );
+
+  it.each([
+    { name: "dev defaults", expected: true },
+    { name: "production", command: "build", expected: false },
+    { name: "top-level noDiscovery", topLevel: { noDiscovery: true }, expected: false },
+    { name: "client noDiscovery", client: { noDiscovery: true }, expected: false },
+    {
+      name: "client discovery override",
+      topLevel: { noDiscovery: true },
+      client: { noDiscovery: false },
+      expected: true,
+    },
+    {
+      name: "package exclusion",
+      topLevel: { exclude: ["use-sync-external-store"] },
+      expected: false,
+    },
+    {
+      name: "client package exclusion",
+      client: { exclude: ["use-sync-external-store"] },
+      expected: false,
+    },
+    {
+      name: "subpath exclusion",
+      client: { exclude: ["use-sync-external-store/shim"] },
+      expected: false,
+      selectorExpected: true,
+    },
+  ])("respects optional client optimizer settings: $name", async (options) => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugin = vinext().find((p: any) => p.name === "vinext:config") as any;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-store-optdeps-"));
+    await fsp.mkdir(path.join(root, "app"));
+    await fsp.writeFile(path.join(root, "app/page.tsx"), "export default () => null;");
+    try {
+      const nestedInclude = "example-lib > use-sync-external-store/shim";
+      const config = await plugin.config(
+        {
+          root,
+          build: {},
+          optimizeDeps: { ...options.topLevel, include: [nestedInclude] },
+          environments: { client: { optimizeDeps: options.client } },
+        },
+        { command: options.command ?? "serve" },
+      );
+      const clientConfig = mergeConfig(
+        { optimizeDeps: options.topLevel },
+        mergeConfig(config.environments.client, { optimizeDeps: options.client }),
+      );
+      await plugin.configResolved({
+        cacheDir: path.join(root, ".vite"),
+        command: options.command ?? "serve",
         configFile: false,
-        environments: {},
-        logger,
+        environments: { client: clientConfig },
+        logger: createLogger("silent"),
         plugins: [],
       });
-
-      logger.warn(
-        "Failed to resolve dependency: use-sync-external-store/with-selector, present in worker 'optimizeDeps.include'",
+      const includes = clientConfig.optimizeDeps.include as string[];
+      expect(includes).toContain(nestedInclude);
+      expect(includes.includes("use-sync-external-store/shim")).toBe(options.expected);
+      expect(includes.includes("use-sync-external-store/shim/index.js")).toBe(options.expected);
+      expect(includes.includes("use-sync-external-store/with-selector")).toBe(
+        options.selectorExpected ?? options.expected,
       );
-      logger.warn(
-        "Failed to resolve dependency: \x1b[36muse-sync-external-store/with-selector\x1b[39m, present in worker 'optimizeDeps.include'",
-      );
-      logger.warn(
-        "Failed to resolve dependency: other-package, present in worker 'optimizeDeps.include'",
-      );
-
-      expect(warned).toEqual([
-        "Failed to resolve dependency: other-package, present in worker 'optimizeDeps.include'",
-      ]);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await fsp.rm(root, { recursive: true, force: true });
     }
-  }, 15000);
+  });
 });
 
 // ─── process.env.NODE_ENV define ─────────────────────────────────────────────
@@ -920,7 +1854,7 @@ describe("process.env.NODE_ENV define", () => {
     );
     await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
 
-    return { mainPlugin: mainPlugin as any, tmpDir, fsp };
+    return { mainPlugin: mainPlugin as any, plugins, tmpDir, fsp };
   }
 
   it("is injected as production for build", async () => {
@@ -1336,6 +2270,244 @@ describe("treeshake config integration", () => {
     }
   }, 15000);
 
+  it.each([
+    ["top-level build", (output: object) => ({ build: { rolldownOptions: { output } } })],
+    [
+      "client environment",
+      (output: object) => ({
+        environments: { client: { build: { rolldownOptions: { output } } } },
+      }),
+    ],
+  ])(
+    "honors user client file names from the %s config",
+    async (_label, toUserConfig) => {
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-client-file-names-"));
+      const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+      await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+      await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+      await fsp.writeFile(
+        path.join(tmpDir, "app", "layout.tsx"),
+        `export default function Layout({ children }) { return <html><body>{children}</body></html> }`,
+      );
+      await fsp.writeFile(
+        path.join(tmpDir, "app", "page.tsx"),
+        `export default function Page() { return <p>home</p> }`,
+      );
+
+      try {
+        const defaultBuilder = await createBuilder({
+          root: tmpDir,
+          configFile: false,
+          plugins: [vinext({ appDir: tmpDir })],
+          logLevel: "silent",
+        });
+        const defaultOutput = defaultBuilder.environments.client.config.build.rolldownOptions
+          .output as Record<string, unknown>;
+        expect(defaultOutput.entryFileNames).toBe("_next/static/chunks/[hash].js");
+        expect(defaultOutput.chunkFileNames).toBe("_next/static/chunks/[hash].js");
+        expect(defaultOutput.assetFileNames).toEqual(expect.any(Function));
+
+        const builder = await createBuilder({
+          root: tmpDir,
+          configFile: false,
+          plugins: [vinext({ appDir: tmpDir })],
+          logLevel: "silent",
+          ...toUserConfig({
+            entryFileNames: "_next/static/chunks/[name]-[hash].js",
+            chunkFileNames: "_next/static/chunks/[name]-[hash].js",
+          }),
+        });
+        const output = builder.environments.client.config.build.rolldownOptions.output as Record<
+          string,
+          unknown
+        >;
+        expect(output.entryFileNames).toBe("_next/static/chunks/[name]-[hash].js");
+        expect(output.chunkFileNames).toBe("_next/static/chunks/[name]-[hash].js");
+        // Unset names keep vinext's defaults, and chunk grouping is preserved.
+        expect(output.assetFileNames).toEqual(expect.any(Function));
+        expect(output.codeSplitting).toMatchObject({ minSize: 10_000 });
+
+        // Server environments emit asset URLs too, so they must follow the
+        // user's asset names even when those are set only on the client.
+        const assetBuilder = await createBuilder({
+          root: tmpDir,
+          configFile: false,
+          plugins: [vinext({ appDir: tmpDir })],
+          logLevel: "silent",
+          ...toUserConfig({ assetFileNames: "_next/static/media/[hash][extname]" }),
+        });
+        for (const name of ["client", "rsc", "ssr"]) {
+          const envOutput = assetBuilder.environments[name].config.build.rolldownOptions
+            .output as Record<string, unknown>;
+          expect(envOutput.assetFileNames).toBe("_next/static/media/[hash][extname]");
+        }
+
+        // A client-environment override also replaces an inherited top-level
+        // name, while an explicit server-environment name is kept.
+        const layeredBuilder = await createBuilder({
+          root: tmpDir,
+          configFile: false,
+          plugins: [vinext({ appDir: tmpDir })],
+          logLevel: "silent",
+          build: {
+            rolldownOptions: {
+              output: { assetFileNames: "_next/static/media/top-[hash][extname]" },
+            },
+          },
+          environments: {
+            client: {
+              build: {
+                rolldownOptions: {
+                  output: { assetFileNames: "_next/static/media/client-[hash][extname]" },
+                },
+              },
+            },
+            ssr: {
+              build: {
+                rolldownOptions: {
+                  output: { assetFileNames: "_next/static/media/top-[hash][extname]" },
+                },
+              },
+            },
+          },
+        });
+        const layeredAssetFileNames = (name: string) =>
+          (
+            layeredBuilder.environments[name].config.build.rolldownOptions.output as Record<
+              string,
+              unknown
+            >
+          ).assetFileNames;
+        expect(layeredAssetFileNames("client")).toBe("_next/static/media/client-[hash][extname]");
+        expect(layeredAssetFileNames("rsc")).toBe("_next/static/media/client-[hash][extname]");
+        // Kept even though it equals the inherited top-level name.
+        expect(layeredAssetFileNames("ssr")).toBe("_next/static/media/top-[hash][extname]");
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+    30_000,
+  );
+
+  it("warns when user client file names are outside the assets directory, unhashed or not .js", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    const clientAssetsDefaultsPlugin = plugins.find(
+      (p: any) =>
+        p.name === "vinext:css-url-assets-defaults" && typeof p.configEnvironment === "function",
+    );
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-client-file-names-warn-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+    await fsp.mkdir(path.join(tmpDir, "pages"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "pages", "index.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      await (mainPlugin as any).config(
+        { root: tmpDir, build: {}, plugins: [] },
+        { command: "build" },
+      );
+      const result = (clientAssetsDefaultsPlugin as any).configEnvironment(
+        "client",
+        {
+          build: {
+            rolldownOptions: {
+              output: {
+                chunkFileNames: "[hash].js",
+                entryFileNames: () => "entry.js",
+                assetFileNames: "_next/static/media/[name]",
+              },
+            },
+          },
+        },
+        { command: "build" },
+      );
+
+      // Every name is user-provided, so vinext adds no output defaults.
+      expect(result.build.rolldownOptions).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0]?.[0]);
+      expect(message).toContain('chunkFileNames: "[hash].js" (outside "_next/static/")');
+      expect(message).toContain(
+        'assetFileNames: "_next/static/media/[name]" (no [hash], not ending in [extname], basename not starting with "[name]." or "[name]-")',
+      );
+      expect(message).not.toContain("entryFileNames");
+
+      warn.mockClear();
+      (clientAssetsDefaultsPlugin as any).configEnvironment(
+        "client",
+        {
+          build: {
+            rolldownOptions: {
+              output: {
+                entryFileNames: "_next/static/chunks/[hash].mjs",
+                chunkFileNames: "_next/static/chunks/[name]-[hash].js",
+                assetFileNames: "_next/static/media/[name]-[hash].[ext]",
+              },
+            },
+          },
+        },
+        { command: "build" },
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain(
+        'entryFileNames: "_next/static/chunks/[hash].mjs" (not ".js")',
+      );
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain("chunkFileNames");
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain("assetFileNames");
+
+      for (const assetFileNames of [
+        "_next/static/media/[hash][extname]",
+        "_next/static/media/[name]_[hash][extname]",
+        "_next/static/media/[hash]-[name][extname]",
+      ]) {
+        warn.mockClear();
+        (clientAssetsDefaultsPlugin as any).configEnvironment(
+          "client",
+          { build: { rolldownOptions: { output: { assetFileNames } } } },
+          { command: "build" },
+        );
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]?.[0])).toContain(
+          `assetFileNames: ${JSON.stringify(assetFileNames)} (basename not starting with "[name]." or "[name]-")`,
+        );
+      }
+
+      // Plain Pages SSR keeps the server naming it used to inherit from the
+      // top-level client output, as defaults that yield to user config.
+      expect(
+        (clientAssetsDefaultsPlugin as any).configEnvironment("ssr", {}, { command: "build" }),
+      ).toEqual({
+        build: {
+          rolldownOptions: {
+            output: {
+              assetFileNames: expect.any(Function),
+              chunkFileNames: "_next/static/chunks/[name]-[hash].js",
+            },
+          },
+        },
+      });
+      expect(
+        (clientAssetsDefaultsPlugin as any).configEnvironment(
+          "ssr",
+          { build: { rolldownOptions: { output: { chunkFileNames: "server/[name].js" } } } },
+          { command: "build" },
+        ).build.rolldownOptions.output,
+      ).toEqual({ assetFileNames: expect.any(Function) });
+    } finally {
+      warn.mockRestore();
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
   it("multi-env build scopes treeshake to client environment only", async () => {
     // In App Router builds (multi-env), treeshake must NOT be set globally
     // (which would leak into RSC/SSR) — it should only appear on the client
@@ -1402,7 +2574,16 @@ describe("treeshake config integration", () => {
       expect(
         (clientAssetsDefaultsPlugin as any).configEnvironment("client", {}, { command: "build" }),
       ).toEqual({
-        build: { assetsInlineLimit: 0 },
+        build: {
+          assetsInlineLimit: 0,
+          rolldownOptions: {
+            output: {
+              entryFileNames: "_next/static/chunks/[hash].js",
+              chunkFileNames: "_next/static/chunks/[hash].js",
+              assetFileNames: expect.any(Function),
+            },
+          },
+        },
       });
       expect(
         (clientAssetsDefaultsPlugin as any).configEnvironment("ssr", {}, { command: "build" }),
@@ -1536,8 +2717,9 @@ describe("treeshake config integration", () => {
       // output config should include the min chunk size setting.
       const output = getBuildBundlerOptions(result).output;
       expect(output).toBeDefined();
-      expect(output.entryFileNames).toBe("_next/static/chunks/[name]-[hash].js");
-      expect(output.chunkFileNames).toBe("_next/static/chunks/[name]-[hash].js");
+      // File names are client-environment defaults that yield to user config.
+      expect(output.entryFileNames).toBeUndefined();
+      expect(output.chunkFileNames).toBeUndefined();
       if (output.codeSplitting) {
         expect(output.codeSplitting.minSize).toBe(10_000);
       } else {
@@ -1816,6 +2998,47 @@ describe("computeLazyChunks", () => {
     expect(lazy).not.toContain("assets/main.js");
   });
 
+  it("treats Pages Router page and _app chunks as eager, keeping their dynamic imports lazy", () => {
+    const manifest = {
+      "virtual:vinext-client-entry": {
+        file: "assets/entry.js",
+        src: "virtual:vinext-client-entry",
+        isEntry: true,
+        dynamicImports: ["pages/index.tsx", "pages/_app.tsx"],
+      },
+      "pages/index.tsx": {
+        file: "assets/index.js",
+        isDynamicEntry: true,
+        imports: ["_shared.js"],
+        dynamicImports: ["components/heavy.tsx"],
+      },
+      "pages/_app.tsx": {
+        file: "assets/app.js",
+        isDynamicEntry: true,
+      },
+      "_shared.js": {
+        file: "assets/shared.js",
+      },
+      "components/heavy.tsx": {
+        file: "assets/heavy.js",
+        isDynamicEntry: true,
+      },
+      "virtual:vinext-app-browser-entry": {
+        file: "assets/app-browser-entry.js",
+        isEntry: true,
+        dynamicImports: ["components/client-reference.tsx"],
+      },
+      "components/client-reference.tsx": {
+        file: "assets/client-reference.js",
+        isDynamicEntry: true,
+      },
+    };
+    expect(computeLazyChunks(manifest).sort()).toEqual([
+      "assets/client-reference.js",
+      "assets/heavy.js",
+    ]);
+  });
+
   it("returns empty array for empty manifest", () => {
     expect(computeLazyChunks({})).toEqual([]);
   });
@@ -1893,8 +3116,9 @@ describe("computeLazyChunks", () => {
   it("handles realistic mermaid-like scenario", () => {
     // Simulates: client entry -> page (dynamic) -> streamdown (static from page)
     //            streamdown -> mermaid (dynamic via React.lazy)
-    // The page itself is dynamic from the entry (vinext pattern), but
-    // mermaid is dynamic from streamdown — mermaid should be lazy
+    // The page is a route loader of the Pages client entry, so it and its
+    // static imports are eager, but mermaid is dynamic from streamdown — mermaid
+    // should be lazy
     const manifest = {
       "virtual:vinext-client-entry": {
         file: "assets/vinext-client-entry-abc.js",
@@ -1930,12 +3154,10 @@ describe("computeLazyChunks", () => {
     const lazy = computeLazyChunks(manifest);
     // Mermaid should be lazy — only reachable through dynamic imports
     expect(lazy).toContain("assets/mermaid-NOHMQCX5.js");
-    // Pages are dynamic from entry — they should also be lazy
-    expect(lazy).toContain("assets/index-page.js");
-    expect(lazy).toContain("assets/about-page.js");
-    // streamdown is statically imported by a page, but the page itself is
-    // dynamic from entry — so streamdown is also lazy
-    expect(lazy).toContain("assets/streamdown-chunk.js");
+    // Page chunks and their static imports load with the page's HTML
+    expect(lazy).not.toContain("assets/index-page.js");
+    expect(lazy).not.toContain("assets/about-page.js");
+    expect(lazy).not.toContain("assets/streamdown-chunk.js");
     // Framework and entry should NOT be lazy
     expect(lazy).not.toContain("assets/vinext-client-entry-abc.js");
     expect(lazy).not.toContain("assets/framework-xyz.js");
@@ -1971,9 +3193,9 @@ describe("computeDynamicImportPreloads", () => {
 
     expect(computeDynamicImportPreloads(manifest)).toEqual({
       "app/dynamic/widget.tsx": [
+        "_next/static/widget-helper.js",
         "_next/static/widget.js",
         "_next/static/widget.css",
-        "_next/static/widget-helper.js",
       ],
     });
   });
@@ -2421,7 +3643,8 @@ describe("next/dynamic preload metadata transform", () => {
   it("normalises a symlinked resolved path to the real root-relative manifest key", async () => {
     // pnpm/Cloudflare resolve modules through symlinks; the resolved id may not
     // share the (possibly symlinked) root prefix. Without realpath normalisation
-    // the module is dropped and the preload silently disappears.
+    // it would get a `../` key that misses the manifest key, and the preload
+    // would silently disappear.
     const realRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-dpm-real-"));
     const linkParent = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-dpm-link-"));
     const linkRoot = path.join(linkParent, "root");
@@ -2448,6 +3671,87 @@ describe("next/dynamic preload metadata transform", () => {
       await fsp.rm(realRoot, { recursive: true, force: true });
       await fsp.rm(linkParent, { recursive: true, force: true });
     }
+  });
+
+  it("keys a module outside the root like Vite's manifest, with `../` segments", async () => {
+    // Monorepo workspace package (https://github.com/cloudflare/vinext/issues/3723):
+    // Vite keys the dynamic entry `path.relative(config.root, id)`, so dropping
+    // the escaping key would leave the boundary without preload/CSS links.
+    const workspaceRoot = path.resolve("/monorepo");
+    const appRoot = path.join(workspaceRoot, "apps/web");
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const HeroBanner = dynamic(() => import("@acme/ui/hero-banner"));`,
+    ].join("\n");
+
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      path.join(appRoot, "app/page.tsx"),
+      appRoot,
+      async () => path.join(workspaceRoot, "packages/ui/src/hero-banner.tsx?v=1"),
+    );
+
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["../../packages/ui/src/hero-banner.tsx"] }`,
+    );
+  });
+});
+
+describe("next/dynamic preload metadata plugin: node_modules call sites", () => {
+  const root = path.resolve("/repo");
+  const code = [
+    `import dynamic from "next/dynamic";`,
+    `const Widget = dynamic(() => import("./widget.js"));`,
+  ].join("\n");
+
+  async function transformAs(command: "build" | "serve", id: string) {
+    const plugin = createDynamicPreloadMetadataPlugin(() => ["transpiled-lib"]);
+    (plugin.configResolved as (config: { root: string; command: string }) => void)({
+      root,
+      command,
+    });
+    const { handler } = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    return handler.call(
+      {
+        resolve: async (_specifier: string, importer: string) => ({
+          id: path.join(path.dirname(importer), "widget.js"),
+        }),
+      },
+      code,
+      id,
+    );
+  }
+
+  // Turbopack (Next.js 16's default bundler) treats node_modules as foreign code
+  // unless the package is in transpilePackages, and only runs its next/dynamic
+  // transform on non-foreign code: crates/next-core/src/util.rs
+  // (foreign_code_context_condition) and next_{client,server}/transforms.rs.
+  it("adds metadata to a call site in a transpilePackages dependency", async () => {
+    const result = await transformAs(
+      "build",
+      path.join(
+        root,
+        "node_modules/.pnpm/transpiled-lib@1.0.0/node_modules/transpiled-lib/host.js",
+      ),
+    );
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["node_modules/.pnpm/transpiled-lib@1.0.0/node_modules/transpiled-lib/widget.js"] }`,
+    );
+  });
+
+  it("leaves a call site in a foreign dependency untouched", async () => {
+    const result = await transformAs("build", path.join(root, "node_modules/foreign-lib/host.js"));
+    expect(result).toBeNull();
+  });
+
+  it("skips dependencies in dev, where the preload map does not exist", async () => {
+    const result = await transformAs(
+      "serve",
+      path.join(root, "node_modules/transpiled-lib/host.js"),
+    );
+    expect(result).toBeNull();
   });
 });
 
@@ -2476,6 +3780,132 @@ describe("augmentSsrManifestFromBundle", () => {
       "assets/vinext.js",
       "assets/framework.js",
     ]);
+  });
+
+  it("lists transitive static imports and records the Pages entry's import graph as shared", () => {
+    const bundle = {
+      "assets/entry.js": {
+        type: "chunk" as const,
+        fileName: "assets/entry.js",
+        isEntry: true,
+        facadeModuleId: "\0virtual:vinext-client-entry",
+        imports: ["assets/runtime.js"],
+        modules: { "\0virtual:vinext-client-entry": {} },
+      },
+      "assets/runtime.js": {
+        type: "chunk" as const,
+        fileName: "assets/runtime.js",
+        imports: ["assets/helpers.js"],
+        modules: { "/app/lib/runtime.ts": {} },
+      },
+      "assets/helpers.js": {
+        type: "chunk" as const,
+        fileName: "assets/helpers.js",
+        imports: ["assets/runtime.js"],
+        modules: { "/app/lib/helpers.ts": {} },
+      },
+      "assets/about.js": {
+        type: "chunk" as const,
+        fileName: "assets/about.js",
+        imports: ["assets/runtime.js"],
+        modules: { "/app/pages/about.tsx": {} },
+      },
+    };
+
+    const augmented = _augmentSsrManifestFromBundle({}, bundle, "/app");
+
+    expect(augmented["pages/about.tsx"]).toEqual([
+      "assets/about.js",
+      "assets/runtime.js",
+      "assets/helpers.js",
+    ]);
+    expect(augmented[SSR_MANIFEST_SHARED_CHUNKS_KEY]).toEqual([
+      "assets/entry.js",
+      "assets/runtime.js",
+      "assets/helpers.js",
+    ]);
+  });
+
+  it("records shared runtime chunks by chunk name for hash-only file names", () => {
+    const bundle = {
+      "_next/static/chunks/aB3_x-9Z.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/aB3_x-9Z.js",
+        name: "vinext-client-entry",
+        isEntry: true,
+        facadeModuleId: "\0virtual:vinext-client-entry",
+        modules: { "/app/pages/index.tsx": {} },
+      },
+      "_next/static/chunks/Qw1-2eR_.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/Qw1-2eR_.js",
+        name: "index",
+        isEntry: true,
+        facadeModuleId: "\0virtual:vinext-client-entry",
+        modules: {},
+      },
+      "_next/static/chunks/Fr4m3w0k.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/Fr4m3w0k.js",
+        name: "framework",
+        modules: {},
+      },
+      "_next/static/chunks/V1n3xtRt.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/V1n3xtRt.js",
+        name: "vinext",
+        modules: {},
+      },
+      "_next/static/chunks/Ab0utPg1.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/Ab0utPg1.js",
+        name: "about",
+        modules: { "/app/pages/about.tsx": {} },
+      },
+      // An application chunk whose name merely contains the entry name is
+      // not part of the shared runtime.
+      "_next/static/chunks/D3bugCh1.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/D3bugCh1.js",
+        name: "vinext-client-entry-debug",
+        modules: { "/app/lib/vinext-client-entry-debug.ts": {} },
+      },
+      // Hybrid builds also emit the App Router browser entry, which Pages
+      // documents must not load.
+      "_next/static/chunks/4ppEntry.js": {
+        type: "chunk" as const,
+        fileName: "_next/static/chunks/4ppEntry.js",
+        name: "index",
+        isEntry: true,
+        facadeModuleId: "\0virtual:vinext-app-browser-entry",
+        modules: {},
+      },
+    };
+
+    const augmented = _augmentSsrManifestFromBundle({}, bundle, "/app", "/docs/");
+
+    expect(augmented[SSR_MANIFEST_SHARED_CHUNKS_KEY]).toEqual([
+      "docs/_next/static/chunks/aB3_x-9Z.js",
+      "docs/_next/static/chunks/Qw1-2eR_.js",
+      "docs/_next/static/chunks/Fr4m3w0k.js",
+      "docs/_next/static/chunks/V1n3xtRt.js",
+    ]);
+    expect(getSharedChunkFiles(augmented)).toBe(augmented[SSR_MANIFEST_SHARED_CHUNKS_KEY]);
+  });
+
+  it("omits the shared runtime chunk key when no shared chunks are emitted", () => {
+    const bundle = {
+      "assets/about.js": {
+        type: "chunk" as const,
+        fileName: "assets/about.js",
+        name: "about",
+        modules: { "/app/pages/about.tsx": {} },
+      },
+    };
+
+    const augmented = _augmentSsrManifestFromBundle({}, bundle, "/app");
+
+    expect(augmented).not.toHaveProperty([SSR_MANIFEST_SHARED_CHUNKS_KEY]);
   });
 
   it("adds CSS and asset metadata from the containing chunk", () => {
@@ -2705,13 +4135,13 @@ describe("collectAssetTags lazy chunk filtering", () => {
 
     const tags = simulateAssetTagFiltering(ssrFiles, lazyChunks);
 
-    // Entry and framework should have modulepreload + script tags
+    // Entry, framework and the rendered page chunk should have modulepreload + script tags
     expect(tags).toContain('<link rel="modulepreload" href="/assets/entry.js" />');
     expect(tags).toContain('<script type="module" src="/assets/entry.js" crossorigin></script>');
     expect(tags).toContain('<link rel="modulepreload" href="/assets/framework.js" />');
+    expect(tags).toContain('<link rel="modulepreload" href="/assets/page-index.js" />');
 
-    // Page chunk and mermaid are lazy — should have NO tags at all
-    expect(tags.join("\n")).not.toContain("page-index.js");
+    // Mermaid is lazy — should have NO tags at all
     expect(tags.join("\n")).not.toContain("mermaid-big.js");
   });
 
@@ -2882,6 +4312,11 @@ describe("collectAssetTags lazy chunk filtering", () => {
       "virtual:vinext-client-entry": {
         file: "cdn/_next/static/chunks/entry-abc.js",
         isEntry: true,
+        dynamicImports: ["pages/index.tsx"],
+      },
+      "pages/index.tsx": {
+        file: "cdn/_next/static/chunks/page-index.js",
+        isDynamicEntry: true,
         dynamicImports: ["src/widget.tsx"],
       },
       "src/widget.tsx": {
@@ -2926,6 +4361,171 @@ describe("collectAssetTags lazy chunk filtering", () => {
 });
 
 // ─── vinext:async-hooks-stub ───────────────────────────────────────────────────
+
+describe("vinext:react-server-dom-node", () => {
+  type ResolveIdHandler = (
+    this: unknown,
+    id: string,
+    importer: string | undefined,
+    options: object,
+  ) => unknown;
+
+  // Returns the id the Flight server entry is resolved to in a server
+  // environment with these conditions, whose SSR environment (where Fizz
+  // renders) has `ssrConditions`, `ssrExternal` and `ssrExternalConditions`
+  // (Vite's default unless given), or undefined when it is left alone.
+  async function resolvedFlightEntry(
+    id: string,
+    conditions: string[],
+    ssrConditions: string[] | null = conditions,
+    environmentName = "rsc",
+    ssrExternal: true | string[] = [],
+    ssrExternalConditions: string[] = ["node", "module-sync"],
+  ) {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugin = (vinext() as any[])
+      .flat(Infinity)
+      .find((p: any) => p?.name === "vinext:react-server-dom-node");
+    let resolved: string | undefined;
+    await (plugin.resolveId as { handler: ResolveIdHandler }).handler.call(
+      {
+        environment: {
+          name: environmentName,
+          config: { consumer: "server", resolve: { conditions } },
+          getTopLevelConfig: () => ({
+            environments: ssrConditions
+              ? {
+                  ssr: {
+                    resolve: {
+                      conditions: ssrConditions,
+                      external: ssrExternal,
+                      externalConditions: ssrExternalConditions,
+                    },
+                  },
+                }
+              : {},
+          }),
+        },
+        resolve: async (target: string) => {
+          resolved = target;
+          return { id: target };
+        },
+      },
+      id,
+      "/app/entry.js",
+      {},
+    );
+    return resolved;
+  }
+
+  const SERVER = "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
+  const STATIC = "react-server-dom-webpack/static.edge";
+
+  it("pairs the Flight server with react-dom's Node build on Node", async () => {
+    expect(await resolvedFlightEntry(SERVER, ["module", "node"])).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+    expect(await resolvedFlightEntry(STATIC, ["module", "node"])).toBe(
+      "react-server-dom-webpack/static.node",
+    );
+  });
+
+  // react-dom maps `deno` to server.node.js but to static.browser.js.
+  it("follows react-dom's own map for the deno condition", async () => {
+    expect(await resolvedFlightEntry(SERVER, ["deno", "node"])).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+    expect(await resolvedFlightEntry(SERVER, ["deno"])).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+    expect(await resolvedFlightEntry(STATIC, ["deno", "node"])).toBeUndefined();
+  });
+
+  it("keeps the edge build where react-dom's Fizz build is not Node's", async () => {
+    // react-dom/server's Bun and edge builds schedule with setTimeout, as the
+    // Flight server's edge build does.
+    expect(await resolvedFlightEntry(SERVER, ["bun", "node"])).toBeUndefined();
+    expect(await resolvedFlightEntry(STATIC, ["bun", "node"])).toBe(
+      "react-server-dom-webpack/static.node",
+    );
+    expect(await resolvedFlightEntry(SERVER, ["workerd", "node"])).toBeUndefined();
+    expect(await resolvedFlightEntry(STATIC, ["edge-light"])).toBeUndefined();
+  });
+
+  // Fizz renders in the SSR environment, whose conditions are its own.
+  it("follows the SSR environment's conditions, not the RSC environment's", async () => {
+    // react-dom maps `worker` to its browser builds.
+    expect(await resolvedFlightEntry(SERVER, ["node"], ["worker", "node"])).toBeUndefined();
+    expect(await resolvedFlightEntry(STATIC, ["node"], ["worker", "node"])).toBeUndefined();
+    expect(await resolvedFlightEntry(SERVER, ["workerd"], ["node"])).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+    // Without an SSR environment, the environment's own conditions decide.
+    expect(await resolvedFlightEntry(SERVER, ["node"], null)).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+  });
+
+  // As in Node dev, where vinext externalizes React for the SSR environment.
+  it("follows Node's own resolution of an externalized react-dom", async () => {
+    expect(
+      await resolvedFlightEntry(SERVER, ["node"], ["worker", "node"], "rsc", ["react-dom"]),
+    ).toBe("@vitejs/plugin-rsc/vendor/react-server-dom/server.node");
+    expect(await resolvedFlightEntry(STATIC, ["node"], ["worker", "node"], "rsc", true)).toBe(
+      "react-server-dom-webpack/static.node",
+    );
+    // An entry's own subpath externalizes only that entry.
+    expect(
+      await resolvedFlightEntry(SERVER, ["node"], ["worker", "node"], "rsc", ["react-dom/server"]),
+    ).toBe("@vitejs/plugin-rsc/vendor/react-server-dom/server.node");
+    expect(
+      await resolvedFlightEntry(STATIC, ["node"], ["worker", "node"], "rsc", ["react-dom/server"]),
+    ).toBeUndefined();
+    expect(
+      await resolvedFlightEntry(STATIC, ["node"], ["worker", "node"], "rsc", ["react-dom/static"]),
+    ).toBe("react-server-dom-webpack/static.node");
+    expect(
+      await resolvedFlightEntry(SERVER, ["node"], ["worker", "node"], "rsc", ["react-dom/static"]),
+    ).toBeUndefined();
+  });
+
+  // The server runs with the conditions Vite resolves externals with, which
+  // can name another runtime than the one building.
+  it("follows the SSR environment's externalConditions for an externalized react-dom", async () => {
+    expect(
+      await resolvedFlightEntry(SERVER, ["node"], ["node"], "rsc", true, ["bun", "node"]),
+    ).toBeUndefined();
+    expect(
+      await resolvedFlightEntry(SERVER, ["node"], ["node"], "rsc", true, ["worker", "node"]),
+    ).toBeUndefined();
+    expect(
+      await resolvedFlightEntry(STATIC, ["node"], ["node"], "rsc", true, ["bun", "node"]),
+    ).toBe("react-server-dom-webpack/static.node");
+  });
+
+  // Vite's default externalConditions name no runtime, so the one building
+  // stands in for it, but an explicit target decides.
+  it("follows the building runtime only where externalConditions are Vite's default", async () => {
+    Object.defineProperty(process.versions, "bun", { value: "1.3.0", configurable: true });
+    try {
+      expect(await resolvedFlightEntry(SERVER, ["node"], ["node"], "rsc", true)).toBeUndefined();
+      expect(await resolvedFlightEntry(SERVER, ["node"], ["node"], "rsc", true, ["node"])).toBe(
+        "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+      );
+    } finally {
+      Reflect.deleteProperty(process.versions, "bun");
+    }
+    expect(await resolvedFlightEntry(SERVER, ["node"], ["node"], "rsc", true)).toBe(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/server.node",
+    );
+  });
+
+  // plugin-rsc imports the Flight server in the RSC environment only.
+  it("keeps an edge Flight server import in any other server environment", async () => {
+    expect(await resolvedFlightEntry(SERVER, ["node"], ["node"], "ssr")).toBeUndefined();
+    expect(await resolvedFlightEntry(STATIC, ["node"], ["node"], "custom")).toBeUndefined();
+  });
+});
 
 describe("vinext:async-hooks-stub", () => {
   const VIRTUAL_ID = "\0vinext:async-hooks-stub";
@@ -3016,12 +4616,24 @@ describe("stripServerExports", () => {
     expect(_hasServerExportCandidate("export default function Page() {}")).toBe(false);
   });
 
-  it("cheaply identifies export-all syntax without matching multiplication", () => {
-    expect(_hasExportAllCandidate(`export * from './other-page';`)).toBe(true);
-    expect(_hasExportAllCandidate(`export\n*\nfrom './other-page';`)).toBe(true);
-    expect(_hasExportAllCandidate(`export /* comment */ * from './other-page';`)).toBe(true);
-    expect(_hasExportAllCandidate(`export // comment\n* from './other-page';`)).toBe(true);
-    expect(_hasExportAllCandidate(`export const area = width * height;`)).toBe(false);
+  it("cheaply identifies export-all syntax without matching multiplication", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugin = vinext().find((p: any) => p.name === "vinext:validate-page-exports") as any;
+    const codeFilter = plugin?.transform?.filter?.code;
+    expect(codeFilter).toBe(_EXPORT_ALL_CANDIDATE_FILTER);
+
+    for (const code of [
+      `export * from './other-page';`,
+      `export\n*\nfrom './other-page';`,
+      `export /* comment */ * from './other-page';`,
+      `export // comment\n* from './other-page';`,
+    ]) {
+      expect(_hasExportAllCandidate(code)).toBe(true);
+      expect(codeFilter.test(code)).toBe(true);
+    }
+    const multiplication = `export const area = width * height;`;
+    expect(_hasExportAllCandidate(multiplication)).toBe(false);
+    expect(codeFilter.test(multiplication)).toBe(false);
   });
 
   it("rejects export-all declarations in page modules", () => {
@@ -3618,6 +5230,79 @@ export default function Page() { return null; }
     expect(() => parseAst(result!)).not.toThrow();
   });
 
+  it("does not treat class field keys as references to same-named helpers", () => {
+    const code = `
+import { Component } from 'react';
+import { loader, query } from '../lib/db';
+
+async function getPosts() {
+  return query('select id, title from posts');
+}
+
+export async function getServerSideProps() {
+  return { props: { posts: await getPosts(), extra: await loader() } };
+}
+
+export default class PostsPage extends Component {
+  getPosts = () => this.props.posts;
+  static query;
+  accessor loader = null;
+  render() { return this.getPosts(); }
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).not.toBeNull();
+    expect(result).not.toContain("../lib/db");
+    expect(result).not.toContain("async function getPosts");
+    expect(result).toContain("getPosts = () => this.props.posts");
+    expect(result).toContain("static query;");
+    expect(result).toContain("accessor loader = null;");
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper referenced from a computed class field key", () => {
+    const code = `
+import { query } from '../lib/db';
+
+function getPosts() { return query('posts'); }
+
+export async function getServerSideProps() {
+  return { props: { posts: await getPosts() } };
+}
+
+export default class PostsPage {
+  [getPosts] = true;
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).not.toBeNull();
+    expect(result).toContain("../lib/db");
+    expect(result).toContain("function getPosts()");
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("does not treat meta properties or import attribute keys as references", () => {
+    const code = `
+import data from './data.json' with { type: 'json' };
+import { meta, target, type } from '../lib/server-helpers';
+
+export async function getServerSideProps() {
+  return { props: { value: meta() + target() + type(data) } };
+}
+
+export default function Page() {
+  return import.meta.url + String(function f() { return new.target; });
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).not.toBeNull();
+    expect(result).not.toContain("server-helpers");
+    expect(result).not.toContain("data.json");
+    expect(result).toContain("import.meta.url");
+    expect(result).toContain("new.target");
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
   it("partially prunes object destructuring dependencies", () => {
     // Ported from Next.js: test/unit/babel-plugin-next-ssg-transform.test.ts
     const code = `
@@ -3717,6 +5402,1201 @@ export default function Page() { return null; }
     expect(result).not.toContain("./secret");
     expect(result).not.toContain(".config");
     expect(result).not.toContain("props: { secret }");
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside an if block", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+if (process.env.FEATURE) {
+  getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      if (process.env.FEATURE) {
+        ;
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a braceless if", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+if (process.env.FEATURE) getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+else getServerSideProps = undefined;
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      if (process.env.FEATURE) ;
+      else ;
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a try block", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+export let getStaticProps;
+try { getStaticProps = async () => ({ props: { key: SIGNING_KEY } }); } catch {}
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      try { ; } catch {}
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a switch case", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+switch (process.env.MODE) {
+  case "private":
+    getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      switch (process.env.MODE) {
+        case "private":
+          ;
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a logical expression", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+process.env.FEATURE && (getServerSideProps = async () => ({ props: { key: SIGNING_KEY } }));
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      process.env.FEATURE && (void 0);
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a block-scoped var declaration", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+if (process.env.FEATURE) {
+  var getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      if (process.env.FEATURE) {
+        ;
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside both branches of an if/else", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+if (process.env.FEATURE) {
+  var getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+} else {
+  var getServerSideProps = async () => ({ props: { key: SIGNING_KEY.slice(1) } });
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      if (process.env.FEATURE) {
+        ;
+      } else {
+        ;
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a block after a top-level var declaration", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+export var getServerSideProps;
+if (process.env.FEATURE) {
+  var getServerSideProps = async () => ({ props: { key: SIGNING_KEY } });
+}
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      if (process.env.FEATURE) {
+        ;
+      }
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a braceless loop body", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+for (const mode of ["private"]) var getServerSideProps = async () => ({ props: { key: SIGNING_KEY, mode } });
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      for (const mode of ["private"]) ;
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside an argument of a kept declaration", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+const client = connect(SIGNING_KEY), registered = register((getServerSideProps = async () => ({ props: { key: client.key } })));
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      const registered = register((void 0));
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a for-loop head", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+for (var attempt = 0, getServerSideProps = async () => ({ props: { key: SIGNING_KEY } }); attempt < 1; attempt++) {}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      for (var attempt = 0; attempt < 1; attempt++) {}
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a member target of a destructuring assignment", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps = async () => ({ props: {} });
+[getServerSideProps.config] = [SIGNING_KEY];
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a destructuring default", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps, visible;
+[getServerSideProps, visible = (getServerSideProps = async () => ({ props: { key: SIGNING_KEY } }))] = [];
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let visible;
+      [, visible = void 0] = [];
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a for…of head declaration", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+for (var getServerSideProps of [async () => ({ props: { key: SIGNING_KEY } })]) {}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a bare for…of head", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getServerSideProps;
+if (process.env.FEATURE) for (getServerSideProps of [async () => ({ props: { key: SIGNING_KEY } })]);
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      if (process.env.FEATURE) ;
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned inside a for…in head pattern", () => {
+    const code = `import { SIGNING_KEY } from '../lib/server-config';
+let getStaticProps;
+for ([getStaticProps] in { [SIGNING_KEY]: true }) {}
+export { getStaticProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes nested assignments to helpers that become unused", () => {
+    const code = `
+import secret from './secret';
+let cache;
+function Page() { cache = 1; return null; }
+export function getStaticProps() {
+  if (!cache) { cache = secret; }
+  return { props: { cache } };
+}
+export default Page;
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+      function Page() { ; return null; }
+
+      export default Page;
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the value of a dead helper assigned in expression position", () => {
+    // Matches Turbopack, which keeps the right-hand side of the assignment.
+    const code = `
+import { createStore } from './store';
+let store;
+function useStore() { return store ??= createStore(); }
+export function getServerSideProps() { return { props: { store: store ?? null } }; }
+export default function Page() { return useStore().value; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      import { createStore } from './store';
+
+      function useStore() { return (createStore()); }
+
+      export default function Page() { return useStore().value; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps nested assignments to a var scoped by a class static block", () => {
+    const code = `
+import { secret } from './secret';
+class Store {
+  static {
+    var getServerSideProps;
+    getServerSideProps = createValue();
+    Store.value = getServerSideProps;
+  }
+}
+export async function getServerSideProps() { return { props: { secret } }; }
+export default function Page() { return Store.value; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+      class Store {
+        static {
+          var getServerSideProps;
+          getServerSideProps = createValue();
+          Store.value = getServerSideProps;
+        }
+      }
+
+      export default function Page() { return Store.value; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes a data export assigned in a parameter default next to a body var", () => {
+    // A function body's `var` is not visible from its parameter defaults.
+    const code = `
+import { secret } from './secret';
+let getServerSideProps;
+function init(value = (getServerSideProps = async () => ({ props: { secret } }))) {
+  var getServerSideProps;
+  return value;
+}
+init();
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+      function init(value = (void 0)) {
+        var getServerSideProps;
+        return value;
+      }
+      init();
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps loops whose heads write live bindings", () => {
+    const code = `
+import { items } from './items';
+export function getStaticProps() { return { props: {} }; }
+for (const item of items) console.log(item);
+for (var other of items) console.log(other);
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      import { items } from './items';
+
+      for (const item of items) console.log(item);
+      for (var other of items) console.log(other);
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("prunes data exports from a loop head and redirects its dead helpers", () => {
+    const code = `
+let loader, visible;
+for ([loader, visible] of [[0, 1]]) console.log(visible);
+for (var [getStaticProps = loader, other] of [[0, 1]]) console.log(other);
+export { getStaticProps };
+export default function Page() { return visible + other; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let visible;
+      for ([({ x: 0 }).x, visible] of [[0, 1]]) console.log(visible);
+      for (var [, other] of [[0, 1]]) console.log(other);
+
+      export default function Page() { return visible + other; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("drops the dependencies of pruned destructuring defaults in an assignment", () => {
+    const code = `import secret from './secret';
+let getServerSideProps, visible;
+({ getServerSideProps = secret, visible } = source);
+export { getServerSideProps };
+export default function Page() { return visible; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let visible;
+      ({ visible } = source);
+
+      export default function Page() { return visible; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("drops the dependencies of pruned destructuring defaults in a declaration", () => {
+    const code = `import secret from './secret';
+export const { getStaticProps = secret, visible } = source;
+export default function Page() { return visible; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      export const { visible } = source;
+      export default function Page() { return visible; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps writes to a catch binding in a var redeclaration", () => {
+    const code = `var getStaticProps;
+try { throw []; } catch (getStaticProps) {
+  for (var getStaticProps of getStaticProps) {}
+}
+export { getStaticProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      try { throw []; } catch (getStaticProps) {
+        for (var getStaticProps of getStaticProps) {}
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps writes to a catch binding in a parameter default", () => {
+    const code = `export let getServerSideProps;
+try { throw {}; } catch ({ getServerSideProps, fallback = (getServerSideProps = 1) }) {
+  console.log(getServerSideProps, fallback);
+}
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      try { throw {}; } catch ({ getServerSideProps, fallback = (getServerSideProps = 1) }) {
+        console.log(getServerSideProps, fallback);
+      }
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("prunes pattern targets in an assignment that die in a later pass", () => {
+    const code = `import secret from './secret';
+let getServerSideProps, helper, live;
+[getServerSideProps = helper, helper = secret, live] = [];
+export { getServerSideProps };
+export default function Page() { return live; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let live;
+      [, , live] = [];
+
+      export default function Page() { return live; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("prunes pattern targets in a loop head that die in a later pass", () => {
+    const code = `import secret from './secret';
+let getServerSideProps, helper, live;
+for ([getServerSideProps = helper, helper = secret, live] of [[]]);
+export { getServerSideProps };
+export default function Page() { return live; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let live;
+      for ([, , live] of [[]]);
+
+      export default function Page() { return live; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a binding read by a switch discriminant next to a case-scoped shadow", () => {
+    const code = `
+import secret from './secret';
+if (flag) var loader = secret;
+switch (consume(loader)) { case 0: let loader; }
+export { loader as getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      import secret from './secret';
+      if (flag) var loader = secret;
+      switch (consume(loader)) { case 0: let loader; }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a destructuring initializer that a surviving target at the top level reads", () => {
+    const code = `import source from './source';
+var { getServerSideProps, visible } = source;
+export { getServerSideProps };
+export default function Page() { return visible; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import source from './source';
+      var { visible } = source;
+
+      export default function Page() { return visible; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a destructuring initializer that a surviving target in a block reads", () => {
+    const code = `import source from './source';
+if (flag) { var { getServerSideProps, visible } = source; }
+export { getServerSideProps };
+export default function Page() { return visible; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import source from './source';
+      if (flag) { var { visible } = source; }
+
+      export default function Page() { return visible; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the catch-bound target of a var declarator", () => {
+    const code = `
+import secret from './secret';
+var getServerSideProps, helper = secret;
+getServerSideProps = () => helper;
+try { throw 0; } catch (helper) {
+  var [getServerSideProps, helper] = [null, 42];
+  console.log(helper);
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+
+      try { throw 0; } catch (helper) {
+        var [, helper] = [null, 42];
+        console.log(helper);
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps loops whose heads write only dead helpers running", () => {
+    const code = `
+let helper, count = 0;
+for (helper of [1, 2]) count++;
+for (var other in { a: 1 }) count++;
+export function getStaticProps() { return { props: { helper, other } }; }
+export default function Page() { return count; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let count = 0;
+      for (({ x: 0 }).x of [1, 2]) count++;
+      for (var other in { a: 1 }) count++;
+
+      export default function Page() { return count; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the destructuring reads of a helper-only loop head", () => {
+    const code = `
+let helper, reads = 0;
+const value = { get secret() { reads++; return 1; }, get other() { reads++; return 2; } };
+for ({ secret: helper, other: helper = reads } of [value]) {}
+for (var { secret: kept, other = reads } of [value]) {}
+for ({ helper } of [value]) {}
+export function getStaticProps() { return { props: { helper, kept, other } }; }
+export default function Page() { return reads; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let reads = 0;
+      const value = { get secret() { reads++; return 1; }, get other() { reads++; return 2; } };
+      for ({ secret: ({ x: 0 }).x, other: ({ x: 0 }).x = reads } of [value]) {}
+      for (var { secret: kept, other: other = reads } of [value]) {}
+      for ({ helper: ({ x: 0 }).x } of [value]) {}
+
+      export default function Page() { return reads; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the dependencies of helper defaults in a pruned var loop head", () => {
+    const code = `
+import secret from "./secret";
+for (var [getStaticProps = () => ({ props: { helper } }), helper = secret, live] of [[, , 1]]) {}
+export { getStaticProps };
+export default function Page() { return live; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      import secret from "./secret";
+      for (var [, helper = secret, live] of [[, , 1]]) {}
+
+      export default function Page() { return live; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("rewrites a helper-only loop head without introducing a binding", () => {
+    // Direct eval can name any binding, so the throwaway target is a member of a
+    // fresh object rather than a generated identifier.
+    const code = `
+let helper, values = [];
+for (helper of [1, 2]) values.push(eval("__vinext_\\u0075nused"));
+export function getStaticProps() { return { props: { helper } }; }
+export default function Page() { return values; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let values = [];
+      for (({ x: 0 }).x of [1, 2]) values.push(eval("__vinext_\\u0075nused"));
+
+      export default function Page() { return values; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps helpers written through member targets in patterns and loop heads", () => {
+    // A member target can run a setter, so it reads its root.
+    const code = `
+let total = 0;
+const helper = { set value(v) { total += v; } };
+for (helper.value of [1, 2]) {}
+[helper.value] = [3];
+export function getStaticProps() { return { props: { helper } }; }
+export default function Page() { return total; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      let total = 0;
+      const helper = { set value(v) { total += v; } };
+      for (helper.value of [1, 2]) {}
+      [helper.value] = [3];
+
+      export default function Page() { return total; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("prunes the module targets of a var declarator that also writes a catch binding", () => {
+    const code = `
+import secret from './secret';
+var getServerSideProps;
+try { throw 0; } catch (error) {
+  var [getServerSideProps = secret, error] = [, 42];
+  console.log(error);
+}
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+      try { throw 0; } catch (error) {
+        var [, error] = [, 42];
+        console.log(error);
+      }
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("removes destructuring co-targets that only the data export reads", () => {
+    const code = `
+import secret from './secret';
+const [getServerSideProps, helper] = [() => ({ props: { helper } }), secret];
+export { getServerSideProps };
+export default function Page() { return null; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+
+
+
+      export default function Page() { return null; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a catch clause", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  try { throw new Error("x"); } catch (label) { void label; }
+  return label(2);
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        try { throw new Error("x"); } catch (label) { void label; }
+        return label(2);
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a switch", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  switch (label(3)) {
+    case "a": const label = 0; return String(label);
+    default: return "b";
+  }
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        switch (label(3)) {
+          case "a": const label = 0; return String(label);
+          default: return "b";
+        }
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a class static block", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  class Widget { static { var label = 0; void label; } static value = label(5); }
+  return Widget.value;
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        class Widget { static { var label = 0; void label; } static value = label(5); }
+        return Widget.value;
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a nested var", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  if (Math.random() > 2) { var label2 = label(6); }
+  function inner() { if (true) { var label = 1; } return label; }
+  return String(inner()) + label2;
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        if (Math.random() > 2) { var label2 = label(6); }
+        function inner() { if (true) { var label = 1; } return label; }
+        return String(inner()) + label2;
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a loop", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  let out = "";
+  for (const label of [1]) out += label;
+  for (let i = 0; i < 1; i++) out += label(i);
+  return out;
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        let out = "";
+        for (const label of [1]) out += label;
+        for (let i = 0; i < 1; i++) out += label(i);
+        return out;
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps a helper shared with the client when the client use is in a parameter default", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let getServerSideProps;
+if (process.env.ENABLED) {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+}
+export { getServerSideProps };
+export default function Page() {
+  const read = (label = 1) => label;
+  return label(read());
+}
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+
+      if (process.env.ENABLED) {
+        ;
+      }
+
+      export default function Page() {
+        const read = (label = 1) => label;
+        return label(read());
+      }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the client half of a try block that also assigns the data export", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let cache;
+let getServerSideProps;
+try {
+  getServerSideProps = async () => ({ props: { value: label(1) } });
+  cache = label(2);
+} catch {}
+export { getServerSideProps };
+export default function Page() { return cache; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+      let cache;
+
+      try {
+        ;
+        cache = label(2);
+      } catch {}
+
+      export default function Page() { return cache; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the client half of a switch case that also assigns the data export", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let cache;
+let getServerSideProps;
+switch (process.env.MODE) {
+  case "ssr":
+    getServerSideProps = async () => ({ props: { value: label(1) } });
+    cache = label(2);
+    break;
+}
+export { getServerSideProps };
+export default function Page() { return cache; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+      let cache;
+
+      switch (process.env.MODE) {
+        case "ssr":
+          ;
+          cache = label(2);
+          break;
+      }
+
+      export default function Page() { return cache; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the client half of a class static block that also assigns the data export", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let cache;
+let getServerSideProps;
+class Init {
+  static {
+    getServerSideProps = async () => ({ props: { value: label(1) } });
+    cache = label(2);
+  }
+}
+export { getServerSideProps };
+export default function Page() { return cache; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+      let cache;
+
+      class Init {
+        static {
+          ;
+          cache = label(2);
+        }
+      }
+
+      export default function Page() { return cache; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the client half of a block with nested vars that also assigns the data export", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let cache;
+if (process.env.ENABLED) {
+  var getServerSideProps = async () => ({ props: { value: label(1) } });
+  var nested = label(2);
+  cache = nested;
+}
+export { getServerSideProps };
+export default function Page() { return cache; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+      let cache;
+      if (process.env.ENABLED) {
+        ;
+        var nested = label(2);
+        cache = nested;
+      }
+
+      export default function Page() { return cache; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps the client half of a loop body that also assigns the data export", () => {
+    const code = `import { format } from "./format";
+const label = (value) => format(value);
+let cache;
+let getServerSideProps;
+for (const mode of ["ssr"]) {
+  if (mode) getServerSideProps = async () => ({ props: { value: label(1) } });
+  cache = label(2);
+}
+export { getServerSideProps };
+export default function Page() { return cache; }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "import { format } from "./format";
+      const label = (value) => format(value);
+      let cache;
+
+      for (const mode of ["ssr"]) {
+        if (mode) ;
+        cache = label(2);
+      }
+
+      export default function Page() { return cache; }
+      "
+    `);
+    expect(() => parseAst(result!)).not.toThrow();
+  });
+
+  it("keeps nested assignments to shadowing locals", () => {
+    const code = `
+import { visible } from './visible';
+let getServerSideProps;
+function helper(getServerSideProps) {
+  getServerSideProps = visible;
+  return getServerSideProps;
+}
+export { getServerSideProps };
+export default function Page() { return helper(); }
+`;
+    const result = _stripServerExports(code);
+    expect(result).toMatchInlineSnapshot(`
+      "
+      import { visible } from './visible';
+
+      function helper(getServerSideProps) {
+        getServerSideProps = visible;
+        return getServerSideProps;
+      }
+
+      export default function Page() { return helper(); }
+      "
+    `);
     expect(() => parseAst(result!)).not.toThrow();
   });
 
@@ -3903,6 +6783,7 @@ describe("createRscFrameworkChunkOutputConfig", () => {
     expect(config).not.toHaveProperty("advancedChunks");
     expect(config).not.toHaveProperty("manualChunks");
     expect(config).toEqual({
+      sanitizeFileName: sanitizeRscChunkFileName,
       codeSplitting: {
         groups: [
           {
@@ -3913,6 +6794,659 @@ describe("createRscFrameworkChunkOutputConfig", () => {
         ],
       },
     });
+  });
+
+  it("removes virtual-id markers without changing ordinary chunk names", () => {
+    expect(
+      sanitizeRscChunkFileName(
+        "framework~\\0virtual_vinext-response-stage~\0virtual_vinext-request-stage.js",
+      ),
+    ).toBe("framework~virtual_vinext-response-stage~_virtual_vinext-request-stage.js");
+    expect(sanitizeRscChunkFileName("bad:name\\chunk/part?.js")).toBe("bad_name_chunk_part_.js");
+    expect(sanitizeRscChunkFileName("framework-a1b2c3.js")).toBe("framework-a1b2c3.js");
+  });
+});
+
+describe("createMultiStageChunkFileNames", () => {
+  it("keeps router stage chunks beside the server entry", () => {
+    const fileName = createMultiStageChunkFileNames("_next/static", undefined);
+    expect(fileName({ name: "app-router-entry" } as never)).toBe("app-router-entry-[hash].js");
+    expect(fileName({ name: "pages-router-entry" } as never)).toBe("pages-router-entry-[hash].js");
+    expect(fileName({ name: "app-response-stage-entry" } as never)).toBe(
+      "app-response-stage-entry-[hash].js",
+    );
+    expect(fileName({ name: "pages-request-stage-entry" } as never)).toBe(
+      "pages-request-stage-entry-[hash].js",
+    );
+    expect(fileName({ name: "pages-response-stage-entry" } as never)).toBe(
+      "pages-response-stage-entry-[hash].js",
+    );
+    expect(fileName({ name: "_virtual_vinext-rsc-entry" } as never)).toBe(
+      "_virtual_vinext-rsc-entry-[hash].js",
+    );
+    expect(fileName({ name: "_virtual_vinext-response-stage" } as never)).toBe(
+      "_virtual_vinext-response-stage-[hash].js",
+    );
+    expect(fileName({ name: "vinext-stage-runtime~virtual_vinext-response-stage" } as never)).toBe(
+      "vinext-stage-runtime~virtual_vinext-response-stage-[hash].js",
+    );
+    expect(fileName({ name: "_virtual_vinext-request-stage" } as never)).toBe(
+      "_virtual_vinext-request-stage-[hash].js",
+    );
+    expect(fileName({ name: "vinext-stage-runtime~virtual_vinext-request-stage" } as never)).toBe(
+      "vinext-stage-runtime~virtual_vinext-request-stage-[hash].js",
+    );
+    expect(fileName({ name: "request-runtime" } as never)).toBe(
+      "_next/static/request-runtime-[hash].js",
+    );
+    expect(fileName({ name: "runtime~\\0virtual_stage" } as never)).toBe(
+      "_next/static/runtime~virtual_stage-[hash].js",
+    );
+    expect(
+      fileName({
+        moduleIds: ["/repo/packages/vinext/src/server/app-ssr-entry.ts"],
+        name: "vinext-stage-runtime~index",
+      } as never),
+    ).toBe("vinext-stage-runtime~index-[hash].js");
+  });
+
+  it("preserves a host-provided chunk filename function", () => {
+    let calls = 0;
+    const existing = (chunk: { name: string }) => {
+      calls += 1;
+      return `host/${chunk.name}.js`;
+    };
+    const fileName = createMultiStageChunkFileNames("_next/static", existing as never);
+    expect(fileName({ name: "ordinary" } as never)).toBe("host/ordinary.js");
+    expect(fileName({ name: "runtime~\\0virtual_stage" } as never)).toBe(
+      "host/runtime~virtual_stage.js",
+    );
+    expect(calls).toBe(2);
+  });
+
+  it("emits independent stages without renaming resolved host inputs", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+
+    for (const hostInput of ["virtual:host-main", ["virtual:host-main", "virtual:host-admin"]]) {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-http-stage-inputs-"));
+      try {
+        await fsp.symlink(
+          path.resolve(import.meta.dirname, "../node_modules"),
+          path.join(root, "node_modules"),
+          "junction",
+        );
+        await fsp.mkdir(path.join(root, "src"), { recursive: true });
+        const files = {
+          "virtual:host-admin": path.join(root, "src/admin.ts"),
+          "virtual:host-main": path.join(root, "src/worker.ts"),
+        };
+        await Promise.all([
+          fsp.writeFile(files["virtual:host-main"], 'export const host = "main";\n'),
+          fsp.writeFile(files["virtual:host-admin"], 'export const host = "admin";\n'),
+          fsp.writeFile(path.join(root, "src/request-stage.ts"), "export default {};\n"),
+          fsp.writeFile(path.join(root, "src/response-stage.ts"), "export default {};\n"),
+        ]);
+        const entries = {
+          request: path.join(root, "src/request-stage.ts"),
+          response: path.join(root, "src/response-stage.ts"),
+        };
+        const builder = await createBuilder({
+          root,
+          configFile: false,
+          plugins: [
+            {
+              name: "resolve-host-inputs",
+              enforce: "pre",
+              resolveId(id) {
+                return files[id as keyof typeof files];
+              },
+            },
+            vinext({
+              disableAppRouter: true,
+              cache: {
+                cdn: {
+                  adapter: "/adapter/cache.js",
+                  output: { entries, entry: entries.request, type: "multi-stage" },
+                },
+              },
+            }),
+          ],
+          build: {
+            outDir: "dist",
+            rolldownOptions: {
+              input: hostInput,
+              output: { entryFileNames: "[name].js" },
+            },
+            ssr: true,
+          },
+          logLevel: "silent",
+        });
+
+        await builder.buildApp();
+
+        const outputFiles = await fsp.readdir(path.join(root, "dist"), { recursive: true });
+        const outputBasenames = outputFiles.map((file) => path.basename(file));
+        expect(outputBasenames).toContain("worker.js");
+        expect(outputBasenames.includes("admin.js")).toBe(Array.isArray(hostInput));
+        expect(
+          outputBasenames.some((file) => /^vinext-request-stage-.+\.[cm]?js$/.test(file)),
+          outputBasenames.join("\n"),
+        ).toBe(true);
+        expect(
+          outputBasenames.some((file) => /^vinext-response-stage-.+\.[cm]?js$/.test(file)),
+        ).toBe(true);
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    }
+  }, 30_000);
+
+  it.each(["cjs", "commonjs", "iife", "umd"] as const)(
+    "rejects %s output before emitting independent stages",
+    async (format) => {
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-http-stage-format-"));
+      try {
+        await fsp.mkdir(path.join(root, "src"), { recursive: true });
+        const hostEntry = path.join(root, "src/worker.ts");
+        const entries = {
+          request: path.join(root, "src/request-stage.ts"),
+          response: path.join(root, "src/response-stage.ts"),
+        };
+        await Promise.all([
+          fsp.writeFile(hostEntry, 'export const host = "main";\n'),
+          fsp.writeFile(entries.request, "export default {};\n"),
+          fsp.writeFile(entries.response, "export default {};\n"),
+        ]);
+        const builder = await createBuilder({
+          root,
+          configFile: false,
+          plugins: [
+            vinext({
+              disableAppRouter: true,
+              cache: {
+                cdn: {
+                  adapter: "/adapter/cache.js",
+                  output: { entries, entry: entries.request, type: "multi-stage" },
+                },
+              },
+            }),
+          ],
+          build: {
+            outDir: "dist",
+            rolldownOptions: { input: hostEntry, output: { format } },
+            ssr: true,
+          },
+          logLevel: "silent",
+        });
+
+        await expect(builder.buildApp()).rejects.toThrow(
+          `[vinext] Multi-stage output requires an ES module format; ${JSON.stringify(format)} cannot represent independently deployable request and response entries.`,
+        );
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("keeps every App response-stage output self-contained across output arrays", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-stage-output-array-"));
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await Promise.all([
+        fsp.mkdir(path.join(root, "app"), { recursive: true }),
+        fsp.mkdir(path.join(root, "stage"), { recursive: true }),
+      ]);
+      await Promise.all([
+        fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" })),
+        fsp.writeFile(
+          path.join(root, "app/layout.tsx"),
+          "export default function Layout({ children }) { return <html><body>{children}</body></html>; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "app/page.tsx"),
+          "export default function Page() { return <main>page</main>; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/adapter.ts"),
+          "export default function createAdapter() { return { ownsBackgroundRevalidation: false, async get() { return null; }, async set() {}, buildResponseHeaders() { return {}; }, async revalidateTag() {} }; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/request.ts"),
+          'export const load = () => import("virtual:vinext-request-stage"); export default {};\n',
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/response.ts"),
+          'export const load = () => import("virtual:vinext-response-stage"); export default {};\n',
+        ),
+      ]);
+
+      const requestEntry = path.join(root, "stage/request.ts");
+      const responseEntry = path.join(root, "stage/response.ts");
+      const outputDirs = ["common", "esm", "second"].map((name) => path.join(root, "dist", name));
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [
+          vinext({
+            appDir: root,
+            rscOutDir: outputDirs[0],
+            cache: {
+              cdn: {
+                adapter: path.join(root, "stage/adapter.ts"),
+                output: {
+                  entries: { request: requestEntry, response: responseEntry },
+                  entry: requestEntry,
+                  type: "multi-stage",
+                },
+              },
+            },
+          }),
+        ],
+        environments: {
+          rsc: {
+            build: {
+              manifest: true,
+              rolldownOptions: {
+                output: [
+                  { dir: outputDirs[1], format: "es" },
+                  { dir: outputDirs[2], format: "es" },
+                ],
+              },
+            },
+          },
+        },
+        logLevel: "silent",
+      });
+
+      await builder.buildApp();
+
+      for (const [index, outputDir] of outputDirs.entries()) {
+        await expect(
+          fsp.readFile(path.join(outputDir, "vinext-client-assets.js"), "utf8"),
+        ).resolves.toContain("export default");
+        const outputFiles = await fsp.readdir(outputDir, { recursive: true });
+        const responseStageFile = outputFiles.find((file) =>
+          /^vinext-response-stage-.+\.js$/.test(path.basename(file)),
+        );
+        expect(responseStageFile).toBeDefined();
+        const responseStage = (await import(
+          `${pathToFileURL(path.join(outputDir, responseStageFile!)).href}?output=${index}`
+        )) as { load(): Promise<unknown> };
+        await expect(responseStage.load()).resolves.toBeDefined();
+      }
+
+      const canonicalServerDir = path.join(root, "dist/server");
+      await fsp.writeFile(
+        path.join(canonicalServerDir, "vinext-prerender.json"),
+        JSON.stringify({
+          buildId: "test",
+          pregeneratedConcretePaths: [["/blog/:slug", ["/blog/post-a"]]],
+        }),
+      );
+      injectPregeneratedConcretePaths(
+        root,
+        path.join(outputDirs[0], "index.js"),
+        canonicalServerDir,
+        [outputDirs[0]],
+      );
+      for (const outputDir of outputDirs) {
+        await expect(
+          fsp.readFile(path.join(outputDir, "__vinext_pregenerated_concrete_paths.js"), "utf8"),
+        ).resolves.toContain("/blog/post-a");
+      }
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("keeps every Pages response-stage output self-contained across output arrays", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-stage-output-array-"));
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await Promise.all([
+        fsp.mkdir(path.join(root, "pages"), { recursive: true }),
+        fsp.mkdir(path.join(root, "stage"), { recursive: true }),
+      ]);
+      await Promise.all([
+        fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" })),
+        fsp.writeFile(
+          path.join(root, "pages/index.tsx"),
+          "export default function Page() { return <main>page</main>; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/adapter.ts"),
+          "export default function createAdapter() { return { ownsBackgroundRevalidation: false, async get() { return null; }, async set() {}, buildResponseHeaders() { return {}; }, async revalidateTag() {} }; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/request.ts"),
+          'export const load = () => import("virtual:vinext-request-stage"); export default {};\n',
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/response.ts"),
+          'export const load = () => import("virtual:vinext-response-stage"); export default {};\n',
+        ),
+      ]);
+
+      const requestEntry = path.join(root, "stage/request.ts");
+      const responseEntry = path.join(root, "stage/response.ts");
+      const outputDirs = ["esm", "second"].map((name) => path.join(root, "dist", name));
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [
+          vinext({
+            disableAppRouter: true,
+            cache: {
+              cdn: {
+                adapter: path.join(root, "stage/adapter.ts"),
+                output: {
+                  entries: { request: requestEntry, response: responseEntry },
+                  entry: requestEntry,
+                  type: "multi-stage",
+                },
+              },
+            },
+          }),
+        ],
+        build: {
+          outDir: path.join(root, "dist/common"),
+          rolldownOptions: {
+            input: requestEntry,
+            output: outputDirs.map((dir) => ({ dir, format: "es" as const })),
+          },
+          ssr: true,
+        },
+        logLevel: "silent",
+      });
+
+      await builder.buildApp();
+
+      for (const [index, outputDir] of outputDirs.entries()) {
+        await expect(
+          fsp.readFile(path.join(outputDir, "vinext-client-assets.js"), "utf8"),
+        ).resolves.toContain("export default");
+        const outputFiles = await fsp.readdir(outputDir, { recursive: true });
+        // The browser `client` environment inherits top-level `build.ssr` in
+        // buildApp(); only the `ssr` environment may emit the stage entry.
+        const responseStageFiles = outputFiles.filter((file) =>
+          /^vinext-response-stage-.+\.js$/.test(path.basename(file)),
+        );
+        expect(responseStageFiles).toHaveLength(1);
+        const responseStage = (await import(
+          `${pathToFileURL(path.join(outputDir, responseStageFiles[0]!)).href}?output=${index}`
+        )) as { load(): Promise<unknown> };
+        await expect(responseStage.load()).resolves.toBeDefined();
+      }
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("keeps transform-only response-stage outputs self-contained across output arrays", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-stage-host-output-array-"));
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await Promise.all([
+        fsp.mkdir(path.join(root, "app"), { recursive: true }),
+        fsp.mkdir(path.join(root, "stage"), { recursive: true }),
+      ]);
+      const hostEntry = path.join(root, "stage/host.ts");
+      await Promise.all([
+        fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" })),
+        fsp.writeFile(
+          path.join(root, "app/layout.tsx"),
+          "export default function Layout({ children }) { return <html><body>{children}</body></html>; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "app/page.tsx"),
+          "export default function Page() { return <main>page</main>; }\n",
+        ),
+        fsp.writeFile(
+          path.join(root, "stage/adapter.ts"),
+          "export default function createAdapter() { return { ownsBackgroundRevalidation: false, async get() { return null; }, async set() {}, buildResponseHeaders() { return {}; }, async revalidateTag() {} }; }\n",
+        ),
+        fsp.writeFile(
+          hostEntry,
+          'export const loadResponse = () => import("virtual:vinext-response-stage"); export default {};\n',
+        ),
+      ]);
+
+      const outputDirs = ["common", "esm", "second"].map((name) => path.join(root, "dist", name));
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [
+          vinext({
+            appDir: root,
+            rscOutDir: outputDirs[0],
+            cache: {
+              cdn: {
+                adapter: path.join(root, "stage/adapter.ts"),
+                output: {
+                  entry: hostEntry,
+                  transformHostEntry({ code, id }) {
+                    return id === hostEntry ? code : null;
+                  },
+                  type: "multi-stage",
+                },
+              },
+            },
+          }),
+        ],
+        environments: {
+          rsc: {
+            build: {
+              manifest: true,
+              rolldownOptions: {
+                output: [
+                  { dir: outputDirs[1], format: "es" },
+                  { dir: outputDirs[2], format: "es" },
+                ],
+              },
+            },
+          },
+        },
+        logLevel: "silent",
+      });
+
+      await builder.buildApp();
+
+      for (const [index, outputDir] of outputDirs.entries()) {
+        await expect(
+          fsp.readFile(path.join(outputDir, "vinext-client-assets.js"), "utf8"),
+        ).resolves.toContain("export default");
+        const outputFiles = (await fsp.readdir(outputDir, { recursive: true })).filter((file) =>
+          file.endsWith(".js"),
+        );
+        const responseStageFile = (
+          await Promise.all(
+            outputFiles.map(async (file) => [
+              file,
+              await fsp.readFile(path.join(outputDir, file), "utf8"),
+            ]),
+          )
+        ).find(([, source]) => source.includes("vinext-client-assets.js"))?.[0];
+        expect(responseStageFile).toBeDefined();
+        await expect(
+          import(`${pathToFileURL(path.join(outputDir, responseStageFile!)).href}?output=${index}`),
+        ).resolves.toBeDefined();
+      }
+
+      const canonicalServerDir = path.join(root, "dist/server");
+      await fsp.writeFile(
+        path.join(canonicalServerDir, "vinext-prerender.json"),
+        JSON.stringify({
+          buildId: "test",
+          pregeneratedConcretePaths: [["/blog/:slug", ["/blog/post-a"]]],
+        }),
+      );
+      injectPregeneratedConcretePaths(
+        root,
+        path.join(outputDirs[0], "index.js"),
+        canonicalServerDir,
+        [outputDirs[0]],
+      );
+      for (const outputDir of outputDirs) {
+        await expect(
+          fsp.readFile(path.join(outputDir, "__vinext_pregenerated_concrete_paths.js"), "utf8"),
+        ).resolves.toContain("/blog/post-a");
+      }
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("applies App stage isolation only to the RSC environment", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-stage-output-hooks-"));
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await fsp.mkdir(path.join(root, "app"), { recursive: true });
+      await fsp.writeFile(
+        path.join(root, "app/page.tsx"),
+        "export default function Page() { return <main>page</main>; }\n",
+      );
+      const entries = {
+        request: path.join(root, "request-stage.ts"),
+        response: path.join(root, "response-stage.ts"),
+      };
+      const plugins = vinext({
+        appDir: root,
+        cache: {
+          cdn: {
+            adapter: "/adapter/cache.js",
+            output: { entries, entry: entries.request, type: "multi-stage" },
+          },
+        },
+      });
+      const configPlugin = plugins.find(
+        (plugin: any) => plugin.name === "vinext:config" && typeof plugin.config === "function",
+      );
+      const outputPlugin = plugins.find(
+        (plugin: any) => plugin.name === "vinext:multi-stage-server-output",
+      );
+      expect(configPlugin).toBeDefined();
+      expect(outputPlugin).toBeDefined();
+      await (configPlugin as any).config(
+        { build: {}, plugins: [], root },
+        { command: "build", mode: "production" },
+      );
+
+      const ssrEmit = vi.fn();
+      const ssrContext = {
+        emitFile: ssrEmit,
+        environment: { config: { build: { ssr: true } }, name: "ssr" },
+      };
+      await (outputPlugin as any).buildStart.call(ssrContext);
+      expect(
+        await (outputPlugin as any).outputOptions.call(ssrContext, {
+          chunkFileNames: "ssr/[name].js",
+        }),
+      ).toBeUndefined();
+      expect(ssrEmit).not.toHaveBeenCalled();
+
+      const auxiliaryEmit = vi.fn();
+      const auxiliaryContext = {
+        emitFile: auxiliaryEmit,
+        environment: {
+          config: { build: { ssr: true }, consumer: "server" },
+          name: "response_store_service_binding",
+        },
+      };
+      await (outputPlugin as any).buildStart.call(auxiliaryContext);
+      expect(
+        await (outputPlugin as any).outputOptions.call(auxiliaryContext, {
+          chunkFileNames: "auxiliary/[name].js",
+        }),
+      ).toBeUndefined();
+      expect(auxiliaryEmit).not.toHaveBeenCalled();
+
+      const customClientEmit = vi.fn();
+      const customClientContext = {
+        emitFile: customClientEmit,
+        environment: {
+          config: { build: { ssr: true }, consumer: "client" },
+          name: "browser-extension",
+        },
+      };
+      await (outputPlugin as any).buildStart.call(customClientContext);
+      expect(
+        await (outputPlugin as any).outputOptions.call(customClientContext, {
+          chunkFileNames: "browser/[name].js",
+        }),
+      ).toBeUndefined();
+      expect(customClientEmit).not.toHaveBeenCalled();
+
+      const rscEmit = vi.fn();
+      const rscContext = {
+        emitFile: rscEmit,
+        environment: { config: { build: { ssr: true } }, name: "rsc" },
+      };
+      await (outputPlugin as any).buildStart.call(rscContext);
+      expect(rscEmit).toHaveBeenCalledTimes(2);
+
+      for (const directory of ["esm", "cjs"]) {
+        const hostGroup = { name: `${directory}-host`, test: /host/ };
+        const output = await (outputPlugin as any).outputOptions.call(rscContext, {
+          chunkFileNames: `${directory}/[name].js`,
+          codeSplitting: { groups: [hostGroup] },
+          entryFileNames: `${directory}/entry-[name].js`,
+        });
+        expect(output.entryFileNames).toBe(`${directory}/entry-[name].js`);
+        expect(output.codeSplitting.groups).toContain(hostGroup);
+        expect(output.chunkFileNames({ name: "ordinary" })).toBe(`${directory}/ordinary.js`);
+        expect(output.chunkFileNames({ name: "app-router-entry" })).toBe(
+          "app-router-entry-[hash].js",
+        );
+      }
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("createMultiStageCodeSplittingConfig", () => {
+  it("keeps vinext stage chunks entry-aware without dropping host groups", () => {
+    const existing = { groups: [{ name: "host", test: /host/ }] };
+    const config = createMultiStageCodeSplittingConfig(existing);
+
+    const stageGroup = config.groups[0];
+    expect(stageGroup).toMatchObject({
+      entriesAware: true,
+      name: "vinext-stage-runtime",
+    });
+    expect(stageGroup?.test).toBeInstanceOf(RegExp);
+    const test = stageGroup!.test as RegExp;
+    for (const id of [
+      "/repo/packages/vinext/src/server/app-elements.ts",
+      "/repo/packages/vinext/dist/server/app-elements.js",
+      "/app/node_modules/vinext/dist/server/app-elements.js",
+      "/app/node_modules/.pnpm/vinext@1.0.0/node_modules/vinext/dist/server/app-elements.js",
+    ]) {
+      expect(test.test(id), id).toBe(true);
+    }
+    expect(test.test("/app/node_modules/not-vinext/dist/server/app-elements.js")).toBe(false);
+    expect(config.groups[1]).toBe(existing.groups[0]);
   });
 });
 

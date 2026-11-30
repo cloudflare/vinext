@@ -1,5 +1,5 @@
 /**
- * Build report — prints a Next.js-style route table after `vinext build`.
+ * Build report — prints a Next.js-style route table after `vite build`.
  *
  * Classifies every discovered route as:
  *   ○  Static   — confirmed static: force-static or revalidate=Infinity
@@ -26,7 +26,6 @@ import type { ESTree } from "vite";
 import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { findDir } from "../utils/project.js";
-import type { LayoutBuildClassification } from "./layout-classification-types.js";
 import type { PrerenderResult } from "./prerender.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -162,6 +161,15 @@ export function hasExportedName(code: string, name: string): boolean {
   return false;
 }
 
+/**
+ * Whether the module's runtime value exports include the given name. Type-only
+ * exports and re-export aliases under another name don't count.
+ */
+export function hasRuntimeExportedName(code: string, name: string): boolean {
+  const program = parseRouteModule(code);
+  return program !== null && hasRuntimeExportedNameInProgram(program, name);
+}
+
 function hasNamedExportInProgram(program: Program, name: string): boolean {
   for (const node of program.body) {
     if (node.type !== "ExportNamedDeclaration") continue;
@@ -175,6 +183,25 @@ function hasNamedExportInProgram(program: Program, name: string): boolean {
     }
   }
   return false;
+}
+
+function hasRuntimeExportedNameInProgram(program: Program, name: string): boolean {
+  for (const node of program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
+    if (declarationHasBindingName(node.declaration, name)) return true;
+
+    for (const specifier of node.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      if (moduleExportNameValue(specifier.exported ?? specifier.local) === name) return true;
+    }
+  }
+  return false;
+}
+
+function hasRuntimeExportAllInProgram(program: Program): boolean {
+  return program.body.some(
+    (node) => node.type === "ExportAllDeclaration" && node.exportKind !== "type",
+  );
 }
 
 function unwrapStaticExpression(expression: Expression): Expression {
@@ -357,6 +384,20 @@ function isStaticMatcherConditions(value: unknown): value is Array<Record<string
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     return Object.values(item).every((entry) => typeof entry === "string");
   });
+}
+
+/**
+ * Extracts the value of `export const <name> = true` or `= false`.
+ * Handles TypeScript annotations/assertions.
+ * Returns null if the export is absent or not a boolean literal.
+ */
+export function extractExportConstBoolean(code: string, name: string): boolean | null {
+  const initializer = findExportedConstInitializer(code, name);
+  if (initializer === null) return null;
+  const expression = unwrapStaticExpression(initializer);
+  return expression.type === "Literal" && typeof expression.value === "boolean"
+    ? expression.value
+    : null;
 }
 
 /**
@@ -601,55 +642,6 @@ function propertyName(key: PropertyKey): string | null {
   return null;
 }
 
-// ─── Layout segment config classification ────────────────────────────────────
-
-/**
- * Classifies a layout file by its segment config exports (`dynamic`, `revalidate`).
- *
- * Returns a tagged `LayoutBuildClassification` carrying both the decision and
- * the specific segment-config field that produced it. `{ kind: "absent" }`
- * means no segment config is present and the caller should defer to the next
- * layer (module graph analysis).
- *
- * Unlike page classification, positive `revalidate` values are not meaningful
- * for layout skip decisions — ISR is a page-level concept. Only the extremes
- * (`revalidate = 0` → dynamic, `revalidate = Infinity` → static) are decisive.
- */
-export function classifyLayoutSegmentConfig(code: string): LayoutBuildClassification {
-  const program = parseRouteModule(code);
-  const dynamicValue = program ? extractExportConstStringFromProgram(program, "dynamic") : null;
-  if (dynamicValue === "force-dynamic") {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "dynamic", value: "force-dynamic" },
-    };
-  }
-  if (dynamicValue === "force-static" || dynamicValue === "error") {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "dynamic", value: dynamicValue },
-    };
-  }
-
-  const revalidateValue = program
-    ? extractExportConstNumberFromProgram(program, "revalidate")
-    : null;
-  if (revalidateValue === Infinity) {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "revalidate", value: Infinity },
-    };
-  }
-  if (revalidateValue === 0) {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "revalidate", value: 0 },
-    };
-  }
-
-  return { kind: "absent" };
-}
-
 // ─── Route classification ─────────────────────────────────────────────────────
 
 /**
@@ -659,6 +651,8 @@ export function classifyLayoutSegmentConfig(code: string): LayoutBuildClassifica
  * API routes (files under pages/api/) are always `api`.
  */
 export function classifyPagesRoute(filePath: string): {
+  hasStaticProps?: boolean;
+  hasServerSideProps?: boolean;
   type: RouteType;
   revalidate?: number;
 } {
@@ -678,20 +672,20 @@ export function classifyPagesRoute(filePath: string): {
   const program = parseRouteModule(code);
 
   if (program && hasNamedExportInProgram(program, "getServerSideProps")) {
-    return { type: "ssr" };
+    return { hasServerSideProps: true, type: "ssr" };
   }
 
   if (program && hasNamedExportInProgram(program, "getStaticProps")) {
     const revalidate = extractGetStaticPropsRevalidateFromProgram(program, code);
 
     if (revalidate === null || revalidate === false || revalidate === Infinity) {
-      return { type: "static" };
+      return { hasStaticProps: true, type: "static" };
     }
     if (revalidate === 0) {
       return { type: "ssr" };
     }
     // Positive number → ISR
-    return { type: "isr", revalidate };
+    return { hasStaticProps: true, type: "isr", revalidate };
   }
 
   return { type: "static" };
@@ -754,6 +748,52 @@ export function classifyAppRoute(
   // without running the build (dynamic API calls like headers() are invisible
   // to static analysis). Report as unknown rather than falsely claiming static.
   return { type: "unknown" };
+}
+
+/**
+ * Return whether a Route Handler has a GET contract that Next.js considers
+ * eligible for static generation. This intentionally examines only the route
+ * module's direct segment config; request-time dynamic usage is decided by the
+ * staged Worker probe after the module has executed to completion.
+ *
+ * Ported from Next.js:
+ * packages/next/src/server/route-modules/app-route/helpers/is-static-gen-enabled.ts
+ */
+export function classifyAppRouteHandler(filePath: string): {
+  hasGet: boolean;
+  staticGenerationEnabled: boolean;
+} {
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return { hasGet: false, staticGenerationEnabled: false };
+  }
+
+  const program = parseRouteModule(code);
+  if (!program) return { hasGet: false, staticGenerationEnabled: false };
+
+  const dynamicValue = extractExportConstStringFromProgram(program, "dynamic");
+  const revalidateValue = extractExportConstNumberFromProgram(program, "revalidate");
+  const hasGet = hasRuntimeExportedNameInProgram(program, "GET");
+  const hasNonStaticMethod = ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"].some((method) =>
+    hasRuntimeExportedNameInProgram(program, method),
+  );
+  // A value-bearing export star can contribute any HTTP method. Resolving it
+  // would require walking and parsing the module graph, so fail closed instead
+  // of incorrectly warming a module that may export a non-static method.
+  const hasUnknownRuntimeExports = hasRuntimeExportAllInProgram(program);
+  return {
+    hasGet,
+    staticGenerationEnabled:
+      !hasNonStaticMethod &&
+      !hasUnknownRuntimeExports &&
+      (dynamicValue === "force-static" ||
+        dynamicValue === "error" ||
+        revalidateValue === Infinity ||
+        (revalidateValue !== null && revalidateValue > 0) ||
+        hasRuntimeExportedNameInProgram(program, "generateStaticParams")),
+  };
 }
 
 // ─── Row building ─────────────────────────────────────────────────────────────

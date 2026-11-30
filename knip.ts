@@ -31,6 +31,8 @@ export default {
     ".": {
       entry: [
         "scripts/*.{js,ts,mjs,mts}",
+        // Loaded by Oxlint from the string paths in vite.config.ts.
+        "oxlint-plugins/*.ts",
         "tests/**/*.test.ts",
         "tests/helpers.ts",
         // Filesystem route entries in the standalone Vite/Worker fixture.
@@ -41,8 +43,28 @@ export default {
         // Vite's filesystem route/worker discovery rather than static imports.
         "tests/e2e/web-worker/fixtures/**/{vite.config.ts,*.worker.ts}",
         "tests/e2e/nextjs-worker/fixture/**/*.{js,ts,tsx}",
+        "tests/e2e/cacheability-components/fixture/{next.config.ts,vite.config.ts,app/**/{page,route}.{ts,tsx}}",
+        "tests/e2e/cloudflare-static-export/fixture/{vite.config.ts,app/**/route.ts}",
       ],
       project: ["tests/**/*.{js,ts}", "!tests/fixtures/**"],
+      ignoreDependencies: [
+        // Loaded dynamically by @vitejs/plugin-react when the React Compiler
+        // integration test enables `react: { compiler: true }`.
+        "oxc-transform-react",
+        // OG tests resolve these from vinext's @vercel/og install, not the root workspace.
+        "@vercel/og",
+        // The CommonJS syntax tests resolve this from vinext's install, not the root workspace.
+        "vite-plugin-commonjs",
+        // The Static Assets worker test resolves this from the Cloudflare fixture's wrangler install.
+        "miniflare",
+        // scripts/version.mts resolves release APIs from the pinned Changesets CLI,
+        // keeping its dependency tree authoritative instead of installing separate copies.
+        "@manypkg/get-packages",
+        "@changesets/config",
+        "@changesets/get-release-plan",
+        "@changesets/apply-release-plan",
+        "@changesets/should-skip-package",
+      ],
     },
     "packages/vinext": {
       entry: [
@@ -58,12 +80,16 @@ export default {
         // Runtime helpers imported by generated virtual entries. The imports
         // are emitted as strings, so knip cannot trace them statically.
         "src/client/react-instance-bootstrap.ts",
+        "src/client/route-announcer.ts",
         "src/server/app-middleware.ts",
         "src/server/app-page-dispatch.ts",
         "src/server/app-page-head.ts",
         "src/server/app-page-ppr-runtime.ts",
         "src/server/app-prerender-static-params.ts",
+        "src/server/app-route-handler-dispatch.ts",
         "src/server/app-route-module-loader.ts",
+        "src/server/nitro-public-files.ts",
+        "src/server/nitro-public-files-plugin.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module
         // by the generated hydration entries (import "vinext/instrumentation-client"),
         // so its public surface (clientInstrumentationHooks, getClientInstrumentationHooks)
@@ -84,28 +110,32 @@ export default {
         // so knip cannot trace the import statically.
         "src/server/prerender-work-unit-setup.ts",
         "src/server/app-page-element-builder.ts",
+        "src/server/app-page-request.ts",
         "src/server/app-hook-warning-suppression.ts",
         "src/server/app-post-middleware-context.ts",
+        "src/server/app-route-handler-middleware-context.ts",
+        "src/server/app-request-stage-context.ts",
+        "src/server/app-request-stage-independent-entry.ts",
         "src/server/app-request-context.ts",
         "src/server/app-rsc-error-handler.ts",
         "src/server/isr-cache.ts",
-        "src/server/rsc-stream-hints.ts",
+        "src/server/rsc-render-stream.ts",
         // #726-CACHE-01/04 defines the disabled proof boundary before runtime
         // observation recording or cache reuse is wired in later slices.
         "src/server/cache-proof.ts",
-        // #726-SKIP layout-safety observation foundation. Consumed by the
-        // planner, dispatch wiring, and render in later slices.
-        "src/server/app-layout-param-observation.ts",
-        // #726-SKIP static layout reuse proof model. Consumed by render in a
-        // later slice; standalone planner + helpers here.
-        "src/server/skip-cache-proof.ts",
-        "src/server/static-layout-client-reuse-proof.ts",
       ],
       project: ["src/**/*.{ts,tsx}"],
     },
     "packages/cloudflare": {
       entry: [...entriesFromPackageJson("packages/cloudflare/package.json")],
       project: ["src/**/*.{ts,tsx}"],
+    },
+    "packages/workers-response-store": {
+      entry: [
+        ...entriesFromPackageJson("packages/workers-response-store/package.json"),
+        "example/service-binding/{cache-worker,user-worker}.ts",
+      ],
+      project: ["src/**/*.{ts,tsx}", "example/**/*.ts"],
     },
     "packages/create-vinext-app": {
       entry: [...entriesFromPackageJson("packages/create-vinext-app/package.json")],
@@ -119,8 +149,13 @@ export default {
         "vite",
       ],
     },
+    "apps/web": {
+      entry: ["cloudflare.config.ts", "worker/index.ts"],
+      // Resolved by the Vite plugin from the auxiliary Worker's config entrypoint.
+      ignoreDependencies: ["@cloudflare/workers-response-store"],
+    },
   },
-  ignoreWorkspaces: ["examples/**", "tests/fixtures/**", "benchmarks/**"],
+  ignoreWorkspaces: ["examples/**", "tests/fixtures/**", "tests/e2e/**/fixture", "benchmarks/**"],
   ignoreDependencies: [
     // Imported only by declarations vendored from Next.js. @next/env and
     // sharp are covered by ambient stubs in @vinext/types; server-only is a
@@ -153,16 +188,19 @@ export default {
     "cloudflare",
   ],
   ignoreBinaries: [
-    // workspace's own bin, invoked in CI
+    // Consumer-project bins invoked in CI after installing into a cloned repo.
+    "vite",
     "vinext",
     // system/user-project binaries invoked by runtime scripts
     "ps",
     "taskkill",
     "eslint",
+    "oxlint",
     "gh",
     "jq",
   ],
   ignoreFiles: [
+    "tests/e2e/cloudflare-static-export/fixture/dist/**",
     "tests/e2e/app-router/nextjs-compat/playwright.nextjs-compat.config.ts",
     "tests/e2e/app-front-redirect-issue/fixture/**/*.{js,ts,tsx}",
     // stub module loaded via `path.resolve()` as a Vite alias target

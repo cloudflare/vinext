@@ -1,11 +1,13 @@
 import path from "node:path";
 import { defineConfig } from "vite-plus";
 import { randomUUID } from "node:crypto";
+import { createOgHarfbuzzPlugin } from "./packages/vinext/src/plugins/og-harfbuzz.js";
 
 const SHIMS_SRC = path.resolve(import.meta.dirname, "packages/vinext/src/shims");
 const VINEXT_SRC = path.resolve(import.meta.dirname, "packages/vinext/src");
 const CLOUDFLARE_SRC = path.resolve(import.meta.dirname, "packages/cloudflare/src");
 const MSW_SETUP = path.resolve(import.meta.dirname, "tests/_msw/setup.ts");
+const FLIGHT_CODEC_SETUP = path.resolve(import.meta.dirname, "tests/_setup/flight-codec.ts");
 
 // Resolve own-workspace sources directly in tests so the vinext <->
 // @vinext/cloudflare dependency edge points at source (single module instance,
@@ -30,7 +32,14 @@ export default defineConfig({
     singleQuote: false,
     trailingComma: "all",
     ignorePatterns: [
+      // Kept byte-for-byte comparable with Sentry's upstream Next.js fixture.
+      "tests/e2e/sentry-nextjs-16-static/fixture/**",
       "tests/fixtures/ecosystem/**",
+      // Ported from next-intl's playground; kept in upstream style for diffing.
+      "tests/fixtures/cf-next-intl/**",
+      "tests/e2e/cloudflare-next-intl/**",
+      "tests/fixtures/cf-next-intl-example/**",
+      "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
     ],
@@ -38,6 +47,8 @@ export default defineConfig({
   lint: {
     ignorePatterns: [
       "fixtures/ecosystem/**",
+      // Kept byte-for-byte comparable with Sentry's upstream Next.js fixture.
+      "tests/e2e/sentry-nextjs-16-static/fixture/**",
       "tests/fixtures/**",
       "tests/fixtures/ecosystem/**",
       "examples/**",
@@ -50,8 +61,8 @@ export default defineConfig({
     },
     plugins: ["typescript", "unicorn", "import", "react"],
     jsPlugins: [
-      "./oxlint-plugins/prefer-import-alias.js",
-      "./oxlint-plugins/prefer-shared-utils.js",
+      "./oxlint-plugins/prefer-import-alias.ts",
+      "./oxlint-plugins/prefer-shared-utils.ts",
     ],
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
@@ -182,28 +193,37 @@ export default defineConfig({
 
     projects: [
       {
+        plugins: [createOgHarfbuzzPlugin()],
         resolve: {
           alias: WORKSPACE_SRC_ALIAS,
         },
         test: {
           name: "unit",
-          setupFiles: [MSW_SETUP],
+          server: { deps: { inline: ["@vercel/og"] } },
+          setupFiles: [MSW_SETUP, FLIGHT_CODEC_SETUP],
           // `scripts/**` covers the release-tooling unit tests
           // (scripts/create-changeset.test.ts, scripts/version.test.ts), which
           // are pure-logic and have no fixture/server dependencies.
           include: ["tests/**/*.test.ts", "scripts/**/*.test.ts"],
           exclude: [
-            "tests/fixtures/**/node_modules/**",
-            // Integration tests: spin up Vite dev servers against shared fixture
-            // dirs. Must run serially to avoid Vite deps optimizer cache races
-            // (node_modules/.vite/*) that produce "outdated pre-bundle" 500s.
+            "tests/**/node_modules/**",
+            "tests/e2e/**",
+            // Integration tests spin up Vite dev servers against shared fixture
+            // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-package-scope.test.ts",
+            "tests/app-layout-not-found-route-group.test.ts",
+            "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-route-client-preloads-production.test.ts",
             "tests/app-router-client-preloading.test.ts",
             "tests/app-router-deployment-id.test.ts",
             "tests/app-router-dev-server.test.ts",
+            "tests/app-router-dev-externals.test.ts",
             "tests/app-router-external-rewrite.test.ts",
             "tests/app-router-font-google-prod.test.ts",
+            "tests/app-router-font-route-isolation.test.ts",
             "tests/app-router-isr-codegen.test.ts",
             "tests/app-router-malformed-url.test.ts",
             "tests/app-router-metadata-routes.test.ts",
@@ -215,36 +235,61 @@ export default defineConfig({
             "tests/app-router-production-build.test.ts",
             "tests/app-router-production-server.test.ts",
             "tests/app-router-route-file-collision.test.ts",
-            "tests/app-router-rsc-flight-hint.test.ts",
             "tests/app-router-rsc-plugin.test.ts",
+            "tests/app-router-rsc-renderer.test.ts",
             "tests/app-router-static-export.test.ts",
             "tests/app-router-worker-entry.test.ts",
+            "tests/app-search-params-gate-production.test.ts",
+            "tests/app-ssr-collection-production.test.ts",
+            "tests/app-ssr-collection-worker.test.ts",
             "tests/api-handler.test.ts",
+            "tests/cjs-globals-runtime.test.ts",
             "tests/cjs.test.ts",
+            "tests/cf-static-export-not-found-worker.test.ts",
             "tests/client-global-define.test.ts",
+            "tests/cloudflare-pages-asset-names.test.ts",
+            "tests/connection-probe-worker.test.ts",
+            "tests/dep-scan-bundled-deps.test.ts",
             "tests/dev-route-discovery.test.ts",
+            "tests/dynamic-requests-build.test.ts",
             "tests/ecosystem.test.ts",
             "tests/entry-templates.test.ts",
             "tests/esm-externals.test.ts",
             "tests/features.test.ts",
             "tests/favicon-short-circuit.test.ts",
             "tests/hybrid-i18n-api-handoff.test.ts",
+            "tests/skip-trailing-slash-redirect.test.ts",
             "tests/image-optimization-parity.test.ts",
+            "tests/instrumentation-dev.test.ts",
+            "tests/invalid-static-asset-404.test.ts",
             "tests/middleware-matcher-auth.test.ts",
+            "tests/next-image-alias.test.ts",
+            "tests/next-shim-default-imports.test.ts",
+            "tests/next-intl-cloudflare.test.ts",
+            "tests/instrumentation-next-runtime.test.ts",
             "tests/node-modules-css.test.ts",
+            "tests/node-request-cancellation.test.ts",
+            "tests/og-inline-resolve.test.ts",
             "tests/optimize-deps-jsx-in-js.test.ts",
             "tests/optimize-imports-integration.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
             "tests/pages-router-concurrency.test.ts",
+            "tests/pages-router-font-route-isolation.test.ts",
+            "tests/pages-router-nitro.test.ts",
             "tests/pages-router.test.ts",
+            "tests/pages-server-only-use-server.test.ts",
             "tests/process-browser-define.test.ts",
             "tests/postcss-resolve.test.ts",
+            "tests/prerender-404-dynamic-root.test.ts",
             "tests/prerender.test.ts",
+            "tests/request-retention-worker.test.ts",
             "tests/sass-tsconfig-paths.test.ts",
+            "tests/standalone-workspace-versions.test.ts",
             "tests/static-export.test.ts",
             "tests/tsconfig-path-alias-resolution.test.ts",
             "tests/vite-hmr-websocket.test.ts",
+            "tests/websocket-upgrade-worker.test.ts",
             "tests/nextjs-compat/**/*.test.ts",
             // Flaky under parallelism due to 1 MiB buffer allocation pressure.
             "tests/kv-cache-handler.test.ts",
@@ -252,11 +297,16 @@ export default defineConfig({
         },
       },
       {
+        plugins: [createOgHarfbuzzPlugin()],
         resolve: {
           alias: WORKSPACE_SRC_ALIAS,
         },
         test: {
           name: "integration",
+          server: { deps: { inline: ["@vercel/og"] } },
+          env: {
+            VINEXT_PARALLEL_INTEGRATION: "true",
+          },
           // MSW is intentionally NOT installed in the integration project.
           // Integration tests spin up in-process HTTP servers and fixture
           // dev servers and exercise them via `fetch("http://127.0.0.1:<port>/...")`.
@@ -270,11 +320,18 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-package-scope.test.ts",
+            "tests/app-layout-not-found-route-group.test.ts",
+            "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-route-client-preloads-production.test.ts",
             "tests/app-router-client-preloading.test.ts",
             "tests/app-router-deployment-id.test.ts",
             "tests/app-router-dev-server.test.ts",
+            "tests/app-router-dev-externals.test.ts",
             "tests/app-router-external-rewrite.test.ts",
             "tests/app-router-font-google-prod.test.ts",
+            "tests/app-router-font-route-isolation.test.ts",
             "tests/app-router-isr-codegen.test.ts",
             "tests/app-router-malformed-url.test.ts",
             "tests/app-router-metadata-routes.test.ts",
@@ -286,43 +343,68 @@ export default defineConfig({
             "tests/app-router-production-build.test.ts",
             "tests/app-router-production-server.test.ts",
             "tests/app-router-route-file-collision.test.ts",
-            "tests/app-router-rsc-flight-hint.test.ts",
             "tests/app-router-rsc-plugin.test.ts",
+            "tests/app-router-rsc-renderer.test.ts",
             "tests/app-router-static-export.test.ts",
             "tests/app-router-worker-entry.test.ts",
+            "tests/app-search-params-gate-production.test.ts",
+            "tests/app-ssr-collection-production.test.ts",
+            "tests/app-ssr-collection-worker.test.ts",
             "tests/api-handler.test.ts",
+            "tests/cjs-globals-runtime.test.ts",
             "tests/cjs.test.ts",
+            "tests/cf-static-export-not-found-worker.test.ts",
             "tests/client-global-define.test.ts",
+            "tests/cloudflare-pages-asset-names.test.ts",
+            "tests/connection-probe-worker.test.ts",
+            "tests/dep-scan-bundled-deps.test.ts",
             "tests/dev-route-discovery.test.ts",
+            "tests/dynamic-requests-build.test.ts",
             "tests/ecosystem.test.ts",
             "tests/entry-templates.test.ts",
             "tests/esm-externals.test.ts",
             "tests/favicon-short-circuit.test.ts",
             "tests/features.test.ts",
             "tests/hybrid-i18n-api-handoff.test.ts",
+            "tests/skip-trailing-slash-redirect.test.ts",
             "tests/image-optimization-parity.test.ts",
+            "tests/instrumentation-dev.test.ts",
+            "tests/invalid-static-asset-404.test.ts",
             "tests/kv-cache-handler.test.ts",
             "tests/middleware-matcher-auth.test.ts",
+            "tests/next-image-alias.test.ts",
+            "tests/next-shim-default-imports.test.ts",
+            "tests/next-intl-cloudflare.test.ts",
+            "tests/instrumentation-next-runtime.test.ts",
             "tests/node-modules-css.test.ts",
+            "tests/node-request-cancellation.test.ts",
+            "tests/og-inline-resolve.test.ts",
             "tests/optimize-deps-jsx-in-js.test.ts",
             "tests/optimize-imports-integration.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
             "tests/pages-router-concurrency.test.ts",
+            "tests/pages-router-font-route-isolation.test.ts",
+            "tests/pages-router-nitro.test.ts",
             "tests/pages-router.test.ts",
+            "tests/pages-server-only-use-server.test.ts",
             "tests/process-browser-define.test.ts",
             "tests/postcss-resolve.test.ts",
+            "tests/prerender-404-dynamic-root.test.ts",
             "tests/prerender.test.ts",
+            "tests/request-retention-worker.test.ts",
             "tests/sass-tsconfig-paths.test.ts",
+            "tests/standalone-workspace-versions.test.ts",
             "tests/static-export.test.ts",
             "tests/tsconfig-path-alias-resolution.test.ts",
             "tests/vite-hmr-websocket.test.ts",
+            "tests/websocket-upgrade-worker.test.ts",
             "tests/nextjs-compat/**/*.test.ts",
           ],
           testTimeout: 30000,
-          // Serial execution prevents Vite deps optimizer cache races when
-          // multiple test files share the same fixture directory.
-          fileParallelism: false,
+          fileParallelism: true,
+          maxWorkers: 3,
+          sequence: { groupOrder: 1 },
         },
       },
     ],

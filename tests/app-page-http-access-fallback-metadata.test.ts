@@ -1,11 +1,39 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createHttpAccessFallbackMetadataPlan,
+  createRouteNotFoundHeadPlanOptions,
   resolveHttpAccessFallbackMetadata,
   resolveHttpAccessFallbackViewport,
 } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
+import { unauthorized } from "../packages/vinext/src/shims/navigation-errors.js";
 
 describe("HTTP-access fallback metadata planning", () => {
+  it.each([
+    { convention: "not-found" as const, expected: "/docs/not-found" },
+    { convention: "forbidden" as const, expected: "/docs/forbidden" },
+    { convention: "unauthorized" as const, expected: "/docs/unauthorized" },
+  ])("uses the $convention convention and module owner route", ({ convention, expected }) => {
+    const rootLayout = {};
+    const nestedLayout = {};
+    const boundary = {};
+    const plan = createHttpAccessFallbackMetadataPlan({
+      boundaryModule: boundary,
+      boundaryParams: {},
+      boundaryRouteSegments: ["docs"],
+      errorConvention: convention,
+      layoutModules: [rootLayout, nestedLayout],
+      layoutTreePositions: [0, 1],
+      params: {},
+      routeSegments: ["docs", "missing"],
+    });
+
+    expect(plan.map(({ moduleRoute }) => moduleRoute)).toEqual([
+      `/${convention}`,
+      `/docs/${convention}`,
+      expected,
+    ]);
+  });
+
   it("places the fallback convention at every active leaf in owner order", () => {
     const rootLayout = {};
     const nestedLayout = {};
@@ -17,6 +45,7 @@ describe("HTTP-access fallback metadata planning", () => {
     const plan = createHttpAccessFallbackMetadataPlan({
       boundaryModule: boundary,
       boundaryParams: { locale: "en" },
+      errorConvention: "not-found",
       layoutModules: [rootLayout, nestedLayout],
       layoutTreePositions: [0, 1],
       parallelBranches: [
@@ -84,6 +113,7 @@ describe("HTTP-access fallback metadata planning", () => {
     const viewport = await resolveHttpAccessFallbackViewport<Record<string, unknown>>({
       boundaryModule: boundary,
       boundaryParams: { locale: "en" },
+      errorConvention: "not-found",
       layoutModules: [],
       parallelBranches: [
         {
@@ -119,6 +149,7 @@ describe("HTTP-access fallback metadata planning", () => {
     const plan = createHttpAccessFallbackMetadataPlan({
       boundaryModule: boundary,
       boundaryParams: {},
+      errorConvention: "not-found",
       layoutModules: [rootLayout],
       layoutTreePositions: [0],
       parallelBranches: [
@@ -175,6 +206,7 @@ describe("HTTP-access fallback metadata planning", () => {
     const metadataPromise = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
       boundaryModule: boundary,
       boundaryParams: {},
+      errorConvention: "not-found",
       layoutModules: [rootLayout],
       metadataRoutes: [],
       params: {},
@@ -190,5 +222,78 @@ describe("HTTP-access fallback metadata planning", () => {
       title: "Not found",
     });
     expect(boundaryParents).toEqual(["Root description"]);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/unauthorized/default/unauthorized-default.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/unauthorized/default/unauthorized-default.test.ts
+  // ("should be able to navigate to page with calling unauthorized in metadata").
+  // The default boundary has no generateMetadata(), so it never reads the
+  // parent that the layout's failure rejected. That parent must not surface
+  // as an unhandled rejection, which crashes a prerender worker.
+  it("doesn't leak the parent of a source that never reads it", async () => {
+    const unhandledRejections: unknown[] = [];
+    const captureUnhandledRejection = (error: unknown) => {
+      unhandledRejections.push(error);
+    };
+    process.on("unhandledRejection", captureUnhandledRejection);
+
+    try {
+      const metadataPromise = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        boundaryModule: { default: () => null },
+        boundaryParams: {},
+        errorConvention: "unauthorized",
+        layoutModules: [
+          {},
+          {
+            async generateMetadata() {
+              unauthorized();
+            },
+          },
+        ],
+        layoutTreePositions: [0, 1],
+        metadataRoutes: [],
+        params: {},
+        routePath: "/metadata-layout-unauthorized",
+        routeSegments: ["metadata-layout-unauthorized"],
+      });
+
+      await expect(metadataPromise).rejects.toMatchObject({
+        digest: "NEXT_HTTP_ERROR_FALLBACK;401",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", captureUnhandledRejection);
+    }
+  });
+
+  describe("the not-found head a route falls back to", () => {
+    const rootLayout = {};
+    const manifestRootNotFound = {};
+    const planOptions = (segmentNotFoundTreePositions?: number[]) =>
+      createRouteNotFoundHeadPlanOptions({
+        parallelBranches: [],
+        params: {},
+        primaryParallelBranch: null,
+        rootNotFoundModule: manifestRootNotFound,
+        route: {
+          layouts: [rootLayout],
+          layoutTreePositions: [1],
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["studio", "[[...tool]]"],
+          ...(segmentNotFoundTreePositions ? { segmentNotFoundTreePositions } : {}),
+        },
+      });
+
+    // With several root layouts, the manifest's root not-found can belong to
+    // another root layout's tree (issue #4304).
+    it("ignores the manifest's root not-found for a route with segment data", () => {
+      expect(planOptions([]).boundaryModule).toBeNull();
+    });
+
+    it("uses the manifest's root not-found for a route without segment data", () => {
+      expect(planOptions().boundaryModule).toBe(manifestRootNotFound);
+    });
   });
 });

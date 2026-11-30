@@ -19,6 +19,8 @@ import os from "node:os";
 import path from "pathslash";
 import { fileURLToPath } from "node:url";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
+import { startProdServer } from "../server/prod-server.js";
+import { FATAL_UNHANDLED_NEXT_API_EXIT_CODE } from "../server/socket-error-backstop.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_ENTRY = path.join(__dirname, "prerender-server-entry.js");
@@ -81,6 +83,61 @@ export type PrerenderServerPool = {
   close: () => Promise<void>;
 };
 
+/** A started prerender production server and its health checks. */
+export type PrerenderProdServer = {
+  port: number;
+  /** Throw if the server's process exited unexpectedly. */
+  assertHealthy: () => void;
+  /** Record a failed fetch to this server (see {@link PrerenderServerPool}). */
+  recordRenderError: (err: unknown) => void;
+  close: () => Promise<void>;
+};
+
+type PrerenderServerOptions = {
+  rscEntryPath?: string;
+  serverDir?: string;
+  serverEntryPath?: string;
+};
+
+/**
+ * Start the production server the prerender phase talks to.
+ *
+ * Like Next.js's static workers, application modules run in a forked process
+ * rather than the build process. Handles that a user module opens at import
+ * time (timers, database pools, sockets) then end with the child, instead of
+ * keeping `vite build` alive after it reports completion. Falls back to an
+ * in-process server when the forkable entry is unavailable (running from
+ * source).
+ */
+export async function startPrerenderProdServer(
+  outDir: string,
+  options: PrerenderServerOptions = {},
+): Promise<PrerenderProdServer> {
+  if (prerenderPoolAvailable()) {
+    const pool = await startPrerenderServerPool(outDir, 1, { ...options, silent: false });
+    return {
+      port: pool.ports[0]!,
+      assertHealthy: pool.assertHealthy,
+      recordRenderError: pool.recordRenderError,
+      close: pool.close,
+    };
+  }
+  const { server, port } = await startProdServer({
+    port: 0,
+    host: "127.0.0.1",
+    outDir,
+    ...options,
+    noCompression: true,
+    purpose: "prerender",
+  });
+  return {
+    port,
+    assertHealthy() {},
+    recordRenderError() {},
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 /**
  * Choose how many render processes to fork for `routeCount` routes.
  *
@@ -126,8 +183,9 @@ function isWorkerTransportError(err: unknown): boolean {
 export async function startPrerenderServerPool(
   outDir: string,
   size: number,
-  entry = WORKER_ENTRY,
+  options: PrerenderServerOptions & { entry?: string; silent?: boolean } = {},
 ): Promise<PrerenderServerPool> {
+  const { entry = WORKER_ENTRY, rscEntryPath, serverDir, serverEntryPath, silent = true } = options;
   const children: ChildProcess[] = [];
   let shuttingDown = false;
   let crash: { port?: number; code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -147,6 +205,13 @@ export async function startPrerenderServerPool(
           VINEXT_PRERENDER: "1",
           NEXT_PHASE: PHASE_PRODUCTION_BUILD,
           VINEXT_PRERENDER_OUTDIR: outDir,
+          ...(rscEntryPath ? { VINEXT_PRERENDER_RSC_ENTRY_PATH: rscEntryPath } : {}),
+          ...(serverDir ? { VINEXT_PRERENDER_SERVER_DIR: serverDir } : {}),
+          ...(serverEntryPath ? { VINEXT_PRERENDER_SERVER_ENTRY_PATH: serverEntryPath } : {}),
+          ...(silent ? {} : { VINEXT_PRERENDER_SERVER_LOG: "1" }),
+          // enablePrerenderSourceMaps turns source maps on in the build
+          // process at runtime; carry that over to the child.
+          ...(process.sourceMapsEnabled ? { VINEXT_PRERENDER_SOURCE_MAPS: "1" } : {}),
         },
         // Inherit stdout/stderr so server-side errors surface; keep IPC.
         stdio: ["ignore", "inherit", "inherit", "ipc"],
@@ -164,22 +229,28 @@ export async function startPrerenderServerPool(
           child.off("error", onError);
           child.off("exit", onStartupExit);
         };
-        const onMessage = (msg: { type?: string; port?: number; error?: string }) => {
-          cleanupStartupListeners();
-          if (msg?.type === "ready" && typeof msg.port === "number") {
+        const onMessage = (msg: { type?: unknown; port?: unknown; error?: unknown }) => {
+          // Application code also runs in the child and may use its IPC channel;
+          // only vinext's own startup messages settle the worker.
+          if (msg?.type === "vinext:prerender-server-ready" && typeof msg.port === "number") {
+            cleanupStartupListeners();
+            const port = msg.port;
             // Once ready, a later exit before close() is a crash — record it so
             // assertHealthy() can fail the build instead of shipping partial output.
             child.once("exit", (code, signal) => {
               if (!shuttingDown && !crash) {
                 // First crash is enough to fail the build; keep the earliest
                 // port/code in the error rather than collecting every exit.
-                crash = { port: msg.port, code, signal };
+                crash = { port, code, signal };
               }
             });
-            resolve(msg.port);
-          } else {
+            resolve(port);
+          } else if (msg?.type === "vinext:prerender-server-error") {
+            cleanupStartupListeners();
             reject(
-              new Error(`[vinext] prerender render server failed: ${msg?.error ?? "unknown"}`),
+              new Error(
+                `[vinext] prerender render server failed: ${typeof msg.error === "string" ? msg.error : "unknown"}`,
+              ),
             );
           }
         };
@@ -198,7 +269,7 @@ export async function startPrerenderServerPool(
           }
         };
 
-        child.once("message", onMessage);
+        child.on("message", onMessage);
         child.once("error", onError);
         // A child killed by signal reports code === null; reject on either so an
         // OOM-killed (SIGKILL) startup fails fast instead of waiting out the 60s
@@ -215,11 +286,20 @@ export async function startPrerenderServerPool(
     };
     const assertHealthy = (): void => {
       if (crash) {
+        // Killed by a signal (the OOM killer's SIGKILL, V8's heap-limit abort)
+        // the worker printed nothing useful; an exit code means it ran its
+        // own exit path, which may have printed an error to the inherited
+        // stderr.
+        const reason =
+          crash.signal !== null
+            ? `This is often an out-of-memory kill — try a lower --prerender-concurrency.`
+            : crash.code === FATAL_UNHANDLED_NEXT_API_EXIT_CODE
+              ? `A Next.js API that uses exceptions to signal framework behavior was uncaught; its error is printed above.`
+              : `Any error it printed is above.`;
         throw new Error(
           `[vinext] A prerender render worker (port ${crash.port}) exited unexpectedly ` +
             `(code ${crash.code}, signal ${crash.signal}) during the build. ` +
-            `Prerender output is incomplete; failing the build. ` +
-            `This is often an out-of-memory kill — try a lower --prerender-concurrency.`,
+            `Prerender output is incomplete; failing the build. ${reason}`,
         );
       }
       if (renderTransportError) {

@@ -5,6 +5,10 @@
  * verifying route matching, 404/500 fallback, _next/data envelope,
  * i18n redirect, 405 method check, and internal-error guard.
  */
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import React from "react";
+import { renderToReadableStream } from "react-dom/server.edge";
 import { afterEach, describe, it, expect, vi } from "vite-plus/test";
 import {
   createPagesPageHandler,
@@ -24,9 +28,25 @@ import {
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import {
   getRevalidateSecret,
+  isrCacheKey,
+  pagesIsrCacheKey,
+  isrSet,
   PRERENDER_REVALIDATE_HEADER,
 } from "../packages/vinext/src/server/isr-cache.js";
 import { after } from "../packages/vinext/src/shims/server.js";
+import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_REVALIDATED_CACHE_TAG_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import { pagesPathCacheTag } from "../packages/vinext/src/server/pages-cache-tag.js";
+import { generatePagesETag } from "../packages/vinext/src/server/pages-page-response.js";
+import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  CACHEABILITY_REQUEST_STATE,
+  type RouteCacheabilityState,
+} from "../packages/vinext/src/shims/cacheability-classification.js";
 
 afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
 
@@ -124,7 +144,6 @@ function makeOpts(
         },
       });
     },
-    renderIsrPassToStringAsync: async (_element) => "<html><body>isr</body></html>",
     safeJsonStringify: (v) => JSON.stringify(v),
     sanitizeDestination: (d) => d,
     createPageElement: (_PageComp, _AppComp, _props) => null,
@@ -187,11 +206,203 @@ describe("createPagesPageHandler — after() lifecycle", () => {
   });
 });
 
+describe("createPagesPageHandler — pre-render response headers", () => {
+  it("lets getServerSideProps override config cache policy", async () => {
+    // Ported from Next.js:
+    // test/e2e/middleware-custom-matchers/app/pages/index.js
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-custom-matchers/app/pages/index.js
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: {
+                  getHeader(name: string): string | string[] | number | undefined;
+                  setHeader(name: string, value: string): void;
+                };
+              }) => {
+                expect(res.getHeader("x-config-variant")).toBe("preview");
+                expect(res.getHeader("x-from-middleware")).toBe("present");
+                res.setHeader("Cache-Control", "private, no-store");
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const initialHeaders = new Headers({
+      "Cache-Control": "public, s-maxage=60",
+      Vary: "x-visitor",
+      "x-config-variant": "preview",
+      "x-from-middleware": "present",
+    });
+    const response = await handler(makeRequest(), "/", null, null, null, initialHeaders);
+
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("Vary")).toBe("x-visitor");
+    expect(response.headers.get("x-config-variant")).toBe("preview");
+    expect(response.headers.get("x-from-middleware")).toBe("present");
+  });
+});
+
+describe("createPagesPageHandler — fallback: false marker", () => {
+  it("reports a rejection for a route pattern a header value cannot carry", async () => {
+    // `pages/日本/[slug].tsx`: the marker holds the pattern percent-encoded.
+    const route = makeRoute(
+      "/日本/:slug",
+      makePageModule({
+        getStaticPaths: async () => ({ paths: [], fallback: false }),
+        getStaticProps: async () => ({ props: {} }),
+      }),
+    );
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [route],
+        matchRoute: (_url, routes) => ({ route: routes[0], params: { slug: "unlisted" } }),
+      }),
+    );
+
+    const response = await handler(
+      makeRequest("/%E6%97%A5%E6%9C%AC/unlisted"),
+      "/%E6%97%A5%E6%9C%AC/unlisted",
+      null,
+      null,
+      { reportNoFallback: true },
+    );
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(
+      encodeURIComponent("/日本/:slug"),
+    );
+    // A cache in front of the Workers response stage must not keep it.
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
+  it("strips the internal marker from a response page code sets it on", async () => {
+    // Only the handler's own `fallback: false` rejection may carry the marker
+    // the request pipeline resumes routing on.
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { setHeader(name: string, value: string): void };
+              }) => {
+                res.setHeader(VINEXT_PAGES_NO_FALLBACK_HEADER, "/");
+                return { notFound: true };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const response = await handler(makeRequest(), "/", null, null, { reportNoFallback: true });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Route miss → 404 fallback
 // ---------------------------------------------------------------------------
 
 describe("createPagesPageHandler — route miss", () => {
+  it("preserves a forced error status when serving a prerendered page", async () => {
+    const adapter = Object.assign(new DefaultCdnCacheAdapter(), { hasPrerenderedPages: true });
+    vi.spyOn(adapter, "get").mockResolvedValue({
+      lastModified: 0,
+      cacheControl: { revalidate: false },
+      value: {
+        kind: "PAGES",
+        html: "prebuilt error",
+        pageData: {},
+        status: 200,
+        headers: undefined,
+      },
+    });
+    setCdnCacheAdapter(adapter);
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [makeRoute("/500")] }));
+    const response = await handler(makeRequest("/500"), "/500", null, null, { statusCode: 500 });
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe("prebuilt error");
+  });
+
+  it.each(["/404", "/_error"])(
+    "reads %s not-found HTML under its prerender key",
+    async (pattern) => {
+      const adapter = Object.assign(new DefaultCdnCacheAdapter(), { hasPrerenderedPages: true });
+      const get = vi.spyOn(adapter, "get").mockResolvedValue({
+        lastModified: 0,
+        cacheControl: { revalidate: false },
+        value: {
+          kind: "PAGES",
+          html: "prebuilt 404",
+          pageData: {},
+          status: 404,
+          headers: undefined,
+        },
+      });
+      setCdnCacheAdapter(adapter);
+      const route = makeRoute(pattern);
+      const handler = createPagesPageHandler(
+        makeOpts({ pageRoutes: [route], errorPageRoute: pattern === "/_error" ? route : null }),
+      );
+      const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+      expect(get).toHaveBeenCalledExactlyOnceWith(pagesIsrCacheKey("/404", "test-build-id"));
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-vinext-cache")).toBe("HIT");
+      expect(await response.text()).toBe("prebuilt 404");
+    },
+  );
+
+  it.each([
+    ["a route miss", "/missing"],
+    ["a rewrite to /404", "/404"],
+  ])("reads an ISR /404 entry for %s past a rejecting page", async (_name, routeUrl) => {
+    // A rewrite that resumed routing past a `fallback: false` page and reached
+    // no route, or `/404` itself, renders `/404` under its own identity.
+    const adapter = new DefaultCdnCacheAdapter();
+    const get = vi.spyOn(adapter, "get").mockResolvedValue({
+      lastModified: Date.now(),
+      cacheControl: { revalidate: 60 },
+      value: {
+        kind: "PAGES",
+        html: "stored 404",
+        pageData: {},
+        status: 404,
+        headers: undefined,
+      },
+    });
+    setCdnCacheAdapter(adapter);
+    const getStaticProps = vi.fn(async () => ({ props: {}, revalidate: 60 }));
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/404", makePageModule({ getStaticProps }))] }),
+    );
+
+    const response = await handler(makeRequest("/missing"), routeUrl, null, null, {
+      noFallbackRoutes: ["/:slug"],
+    });
+
+    expect(get).toHaveBeenCalledWith(pagesIsrCacheKey("/404", "test-build-id"));
+    expect(getStaticProps).not.toHaveBeenCalled();
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("stored 404");
+  });
+
   it("returns default 404 when no custom 404 page and no _error page", async () => {
     const handler = createPagesPageHandler(makeOpts({ pageRoutes: [] }));
     const res = await handler(makeRequest("/missing"), "/missing", null, null, null);
@@ -247,12 +458,18 @@ describe("createPagesPageHandler — route miss", () => {
           "X-Example-Cache-Tag": input.tags?.join(",") ?? null,
         };
       },
-      hasExplicitNonCacheableResponsePolicy(headers) {
-        const edgePolicy = headers.get("X-Example-Edge-Policy");
-        if (edgePolicy && /(?:private|no-store|no-cache)/i.test(edgePolicy)) return true;
-        return Boolean(
-          !edgePolicy && /(?:private|no-store|no-cache)/i.test(headers.get("Cache-Control") ?? ""),
-        );
+      responsePolicy: {
+        isHeader: (name) => name.toLowerCase() === "x-example-edge-policy",
+        readCacheControl: (headers) =>
+          headers.get("X-Example-Edge-Policy") ?? headers.get("Cache-Control"),
+        hasExplicitNonCacheablePolicy(headers) {
+          const edgePolicy = headers.get("X-Example-Edge-Policy");
+          if (edgePolicy && /(?:private|no-store|no-cache)/i.test(edgePolicy)) return true;
+          return Boolean(
+            !edgePolicy &&
+            /(?:private|no-store|no-cache)/i.test(headers.get("Cache-Control") ?? ""),
+          );
+        },
       },
     };
     setCdnCacheAdapter(edgeAdapter);
@@ -356,7 +573,7 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
       }),
     );
     const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
-    const request = new Request("http://localhost/redirect", {
+    const request = new Request("http://localhost/alias", {
       headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret() },
     });
 
@@ -364,7 +581,116 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
 
     expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
     expect(response.headers.get("x-vinext-cache")).toBeNull();
+    expect(response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER)).toBe(
+      encodeURIComponent("_N_T_/redirect"),
+    );
   });
+});
+
+describe("createPagesPageHandler — percent-encoded pathname cache tags", () => {
+  // `/users/%40alice` and `/users/@alice` share one Pages ISR entry. Each
+  // spelling's edge copy must carry the decoded path tag that
+  // res.revalidate("/users/@alice") and revalidatePath("/users/@alice") purge.
+  function captureCacheTags(): void {
+    setCdnCacheAdapter({
+      ownsBackgroundRevalidation: false,
+      async get() {
+        return null;
+      },
+      async set() {},
+      async revalidateTag() {},
+      buildResponseHeaders(input) {
+        return {
+          "Cache-Control": input.cacheControl,
+          "X-Example-Cache-Tag": input.tags?.join(",") ?? null,
+        };
+      },
+    });
+  }
+
+  function makeUsersHandler(getStaticProps: () => Promise<Record<string, unknown>>) {
+    const usersRoute: PageRoute = {
+      ...makeRoute("/users/:handle", makePageModule({ getStaticProps })),
+      params: ["handle"],
+    };
+    const notFoundRoute = makeRoute(
+      "/404",
+      makePageModule({ getStaticProps: async () => ({ props: {}, revalidate: 6000 }) }),
+    );
+    return createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [usersRoute, notFoundRoute],
+        matchRoute: (url, routes) => {
+          const pathname = url.split("?")[0];
+          const exact = routes.find((route) => route.pattern === pathname);
+          const handle = /^\/users\/([^/]+)$/.exec(pathname)?.[1];
+          const params: Record<string, string> = handle
+            ? { handle: decodeURIComponent(handle) }
+            : {};
+          if (exact) return { route: exact, params };
+          return handle ? { route: usersRoute, params } : null;
+        },
+      }),
+    );
+  }
+
+  it.each([
+    ["/", "_N_T_/"],
+    ["/users/", "_N_T_/users"],
+    ["/users/%40alice", "_N_T_/users/@alice"],
+    ["/a%2fb", "_N_T_/a%2Fb"],
+    ["/caf%C3%A9", "_N_T_/caf%C3%A9"],
+    ["/caf\u00e9", "_N_T_/caf%C3%A9"],
+    ["/bad%E0%A4%A", "_N_T_/bad%E0%A4%A"],
+  ])("derives the path tag for %s from the ISR key identity", (pathname, tag) => {
+    expect(pagesPathCacheTag(pathname)).toBe(tag);
+  });
+
+  it.each([
+    ["props", async () => ({ props: {}, revalidate: false })],
+    ["notFound", async () => ({ notFound: true, revalidate: 7 })],
+    [
+      "redirect",
+      async () => ({ redirect: { destination: "/target", permanent: false }, revalidate: 60 }),
+    ],
+  ])("tags an encoded %s response with the decoded path", async (kind, getStaticProps) => {
+    captureCacheTags();
+    const handler = makeUsersHandler(getStaticProps);
+    const handle = `${kind}-${Date.now()}`;
+
+    const response = await handler(
+      makeRequest(`/users/%40${handle}`),
+      `/users/%40${handle}`,
+      null,
+      null,
+      null,
+    );
+
+    expect(response.headers.get("x-example-cache-tag")).toBe(`_N_T_/users/@${handle}`);
+  });
+
+  it.each([
+    ["props", "%40", "@", async () => ({ props: {}, revalidate: false })],
+    ["notFound", "%40", "@", async () => ({ notFound: true, revalidate: 7 })],
+    // Headers trim trailing whitespace, so the reported tag must stay URI-encoded.
+    ["trailing-space props", "%20", " ", async () => ({ props: {}, revalidate: false })],
+  ])(
+    "reports the decoded path tag after an encoded on-demand %s revalidation",
+    async (_kind, encoded, decoded, getStaticProps) => {
+      const handler = makeUsersHandler(getStaticProps);
+      const handle = `on-demand-${Date.now()}`;
+      const request = new Request(`http://localhost/users/${handle}${encoded}`, {
+        headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret() },
+      });
+
+      const response = await handler(request, `/users/${handle}${encoded}`, null, null, null);
+
+      expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+      expect(
+        decodeURIComponent(response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER) ?? ""),
+      ).toBe(`_N_T_/users/${handle}${decoded}`);
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -377,6 +703,179 @@ describe("createPagesPageHandler — no default export", () => {
     const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
     const res = await handler(makeRequest("/"), "/", null, null, null);
     expect(res.status).toBe(500);
+    expect(res.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+// The prerenderer keeps a 500 from the custom `/500` page as its rendered
+// output, so a `/500` that could not render must be marked.
+describe("createPagesPageHandler — prerender render errors", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("marks the plain 500 for a page without a default export", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const routes = [makeRoute("/500", {})]; // no `default`
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
+    const res = await handler(makeRequest("/500"), "/500", null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+  });
+
+  it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const route = makeRoute(
+      "/500",
+      makePageModule({
+        getStaticProps: async () => ({
+          redirect: { destination: "javascript:alert(1)", permanent: false },
+        }),
+      }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const res = await handler(makeRequest("/500"), "/500", null, null, null);
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe("Invalid redirect destination");
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("createPagesPageHandler — status pages", () => {
+  it.each([
+    ["/404", 404],
+    ["/500", 500],
+  ])("answers a direct %s request with %i", async (pattern, status) => {
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [makeRoute(pattern)] }));
+    const res = await handler(makeRequest(pattern), pattern, null, null, null);
+    expect(res.status).toBe(status);
+  });
+
+  // Next.js only seeds the status page's res, so a status `_app` sets wins.
+  it.each(["/404", "/500"])("keeps a status _app sets on a direct %s request", async (pattern) => {
+    const AppComponent = Object.assign(() => null, {
+      getInitialProps: async ({ ctx }: { ctx: { res: { statusCode: number } } }) => {
+        ctx.res.statusCode = 202;
+        return { pageProps: {} };
+      },
+    });
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute(pattern)], AppComponent }),
+    );
+    const res = await handler(makeRequest(pattern), pattern, null, null, null);
+    expect(res.status).toBe(202);
+  });
+
+  // Next.js renders only a successful `/500` page as HTML for a data request;
+  // its notFound and redirect results keep the data protocol.
+  function setMissingCdnCache(): void {
+    const adapter = new DefaultCdnCacheAdapter();
+    vi.spyOn(adapter, "get").mockResolvedValue(null);
+    vi.spyOn(adapter, "set").mockResolvedValue();
+    setCdnCacheAdapter(adapter);
+  }
+
+  it("keeps the data protocol for a /500 getStaticProps notFound", async () => {
+    setMissingCdnCache();
+    const route = makeRoute(
+      "/500",
+      makePageModule({ getStaticProps: async () => ({ notFound: true }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const url = "/_next/data/test-build-id/500.json";
+    const res = await handler(makeRequest(url), url, null, null, null);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ notFound: true });
+  });
+
+  it("keeps the data protocol for a /500 getStaticProps redirect", async () => {
+    setMissingCdnCache();
+    const route = makeRoute(
+      "/500",
+      makePageModule({
+        getStaticProps: async () => ({ redirect: { destination: "/", permanent: false } }),
+      }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const url = "/_next/data/test-build-id/500.json";
+    const res = await handler(makeRequest(url), url, null, null, null);
+    expect(res.headers.get("location")).toBeNull();
+    const body = (await res.json()) as { pageProps: Record<string, unknown> };
+    expect(body.pageProps.__N_REDIRECT).toBe("/");
+  });
+
+  it("renders a getStaticProps /500 data request miss as its 500 page", async () => {
+    setMissingCdnCache();
+    const route = makeRoute(
+      "/500",
+      makePageModule({ getStaticProps: async () => ({ props: {} }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const url = "/_next/data/test-build-id/500.json";
+    const res = await handler(makeRequest(url), url, null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).toContain("page");
+  });
+
+  it("renders the error fallback when a /500 data request render throws", async () => {
+    setMissingCdnCache();
+    const defaults = makeOpts();
+    let renders = 0;
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [makeRoute("/500")],
+        renderToReadableStream: async (element) => {
+          renders++;
+          if (renders === 1) throw new Error("render failure");
+          return defaults.renderToReadableStream(element);
+        },
+      }),
+    );
+    const url = "/_next/data/test-build-id/500.json";
+    const res = await handler(makeRequest(url), url, null, null, null);
+    expect(renders).toBe(2);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
+  // Next.js stores no status for a Pages entry, so a cached status page still
+  // answers with its own status, even from an entry stored with 200.
+  it.each([
+    ["HIT", "/500"],
+    ["STALE", "/500"],
+    ["HIT", "/_next/data/test-build-id/500.json"],
+    ["STALE", "/_next/data/test-build-id/500.json"],
+  ])("answers a cached getStaticProps /500 %s for %s with 500", async (state, url) => {
+    const adapter = new DefaultCdnCacheAdapter();
+    vi.spyOn(adapter, "get").mockResolvedValue({
+      lastModified: 0,
+      ...(state === "STALE" ? { cacheState: "stale" as const } : {}),
+      cacheControl: { revalidate: state === "STALE" ? 1 : false },
+      value: {
+        kind: "PAGES",
+        html: "<html><body>cached 500</body></html>",
+        pageData: { pageProps: {} },
+        status: 200,
+        headers: undefined,
+      },
+    });
+    vi.spyOn(adapter, "set").mockResolvedValue();
+    setCdnCacheAdapter(adapter);
+    const route = makeRoute(
+      "/500",
+      makePageModule({ getStaticProps: async () => ({ props: {}, revalidate: 1 }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const res = await handler(makeRequest(url), url, null, null, null);
+    expect(res.headers.get("x-vinext-cache")).toBe(state);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).toContain("cached 500");
   });
 });
 
@@ -405,6 +904,63 @@ describe("createPagesPageHandler — _next/data", () => {
     expect(body).toHaveProperty("pageProps");
   });
 
+  it("renders a page whose basePath-free path starts with the basePath and /_next/data", async () => {
+    // /docs/docs/_next/data/... under basePath "/docs" reaches the handler as
+    // the page path /docs/_next/data/..., not as a data request for /about.
+    const docsRoute = makeRoute("/docs/[...slug]");
+    const matchedUrls: string[] = [];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [makeRoute("/about"), docsRoute],
+        matchRoute: (url, r) => {
+          const p = url.split("?")[0];
+          matchedUrls.push(p);
+          const route = p.startsWith("/docs/") ? docsRoute : r.find((rt) => rt.pattern === p);
+          return route ? { route, params: {} } : null;
+        },
+        vinextConfig: {
+          basePath: "/docs",
+          assetPrefix: "",
+          trailingSlash: false,
+          disableOptimizedLoading: true,
+        },
+      }),
+    );
+    const pageUrl = "/docs/_next/data/test-build-id/about.json";
+    const res = await handler(makeRequest(pageUrl), pageUrl, null, null, null);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(matchedUrls).toEqual([pageUrl]);
+  });
+
+  it("preserves staged Set-Cookie values separately on Pages data responses", async () => {
+    const stagedHeaders = new Headers();
+    stagedHeaders.append("Set-Cookie", "middleware=one; Path=/");
+    stagedHeaders.append("Set-Cookie", "config=two; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/");
+    const route = makeRoute(
+      "/about",
+      makePageModule({
+        getServerSideProps: async ({ res }: { res: { getHeader(name: string): unknown } }) => {
+          expect(res.getHeader("Set-Cookie")).toEqual(stagedHeaders.getSetCookie());
+          return { props: {} };
+        },
+      }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const dataUrl = "/_next/data/test-build-id/about.json";
+
+    const response = await handler(
+      makeRequest(dataUrl),
+      dataUrl,
+      null,
+      stagedHeaders,
+      null,
+      stagedHeaders,
+    );
+
+    expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
+  });
+
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
     const handler = createPagesPageHandler(makeOpts());
     const badUrl = "/_next/data/wrong-build-id/about.json";
@@ -412,6 +968,49 @@ describe("createPagesPageHandler — _next/data", () => {
     expect(res.status).toBe(404);
     const ct = res.headers.get("content-type");
     expect(ct).toContain("application/json");
+  });
+
+  it("uses the HTML path tag for cacheable static-props data responses", async () => {
+    const cacheInputs: Array<{ cacheControl: string; tags?: readonly string[] }> = [];
+    setCdnCacheAdapter({
+      ownsBackgroundRevalidation: false,
+      async get() {
+        return null;
+      },
+      async set() {},
+      async revalidateTag() {},
+      buildResponseHeaders(input) {
+        cacheInputs.push(input);
+        return {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "X-Example-Cache-Tag": input.tags?.join(",") ?? null,
+          "X-Example-Edge-Policy": input.cacheControl,
+        };
+      },
+    });
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/about",
+            makePageModule({
+              getStaticProps: async () => ({ props: {}, revalidate: 60 }),
+            }),
+          ),
+        ],
+      }),
+    );
+    const dataUrl = "/_next/data/test-build-id/about.json";
+
+    const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+    expect(response.status).toBe(200);
+    expect(cacheInputs).toEqual([
+      expect.objectContaining({
+        tags: ["_N_T_/about"],
+      }),
+    ]);
+    expect(response.headers.get("X-Example-Cache-Tag")).toBe("_N_T_/about");
   });
 
   it("preserves no-middleware trailingSlash data request resolvedUrl and asPath", async () => {
@@ -527,6 +1126,54 @@ describe("createPagesPageHandler — preview responses", () => {
     );
   });
 
+  it("bypasses the fetch cache in preview renders", async () => {
+    let upstreamCalls = 0;
+    const upstream = http.createServer((_req, res) => {
+      upstreamCalls++;
+      res.end(`token-${upstreamCalls}`);
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const { port } = upstream.address() as AddressInfo;
+      const upstreamUrl = `http://127.0.0.1:${port}/data?run=${Date.now()}`;
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: [
+            makeRoute(
+              "/about",
+              makePageModule({
+                getServerSideProps: async () => {
+                  const res = await fetch(upstreamUrl, { next: { revalidate: false } });
+                  return { props: { token: await res.text() } };
+                },
+              }),
+            ),
+          ],
+        }),
+      );
+      const dataUrl = "/_next/data/test-build-id/about.json";
+      const previewCookie = makePreviewCookieHeader({ draft: true });
+      const readToken = async (cookie?: string) => {
+        const request = new Request(`http://localhost${dataUrl}`, {
+          headers: cookie ? { cookie } : {},
+        });
+        const response = await handler(request, dataUrl, null, null, null);
+        return ((await response.json()) as { pageProps: { token: string } }).pageProps.token;
+      };
+
+      expect(await readToken()).toBe("token-1");
+      expect(await readToken()).toBe("token-1");
+      expect(await readToken(previewCookie)).toBe("token-2");
+      expect(await readToken(previewCookie)).toBe("token-3");
+      expect(await readToken()).toBe("token-1");
+      expect(upstreamCalls).toBe(3);
+    } finally {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
   it("clears both cookies when preview data is tampered on a preview-capable page", async () => {
     const handler = createPagesPageHandler(
       makeOpts({
@@ -637,78 +1284,208 @@ describe("createPagesPageHandler — preview responses", () => {
     ]);
   });
 
-  it("preserves headers set by getServerSideProps before a notFound result", async () => {
-    // Next.js keeps one ServerResponse while rendering the source and 404
-    // pages, so headers set before `notFound: true` remain on the response.
-    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
-    const pageRoute = makeRoute(
-      "/missing",
-      makePageModule({
-        getServerSideProps: async ({
-          res,
-        }: {
-          res: { setHeader(name: string, value: string | string[]): void };
-        }) => {
-          res.setHeader("Content-Length", "1");
-          res.setHeader("Content-Type", "application/vnd.atlas.not-found+html");
-          res.setHeader("Surrogate-Control", "max-age=600s, delta=noop");
-          res.setHeader("Transfer-Encoding", "chunked");
-          return { notFound: true };
+  it.each(
+    [false, true].flatMap((prerendered) => [false, true].map((gsp) => ({ prerendered, gsp }))),
+  )(
+    "preserves getServerSideProps notFound headers (prerendered: $prerendered, GSP: $gsp)",
+    async ({ prerendered, gsp }) => {
+      // Next.js keeps one ServerResponse while rendering the source and 404
+      // pages, so headers set before `notFound: true` remain on the response.
+      // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
+      const pageRoute = makeRoute(
+        "/missing",
+        makePageModule({
+          getServerSideProps: async ({
+            res,
+          }: {
+            res: { setHeader(name: string, value: string | string[]): void };
+          }) => {
+            res.setHeader("Content-Length", "1");
+            res.setHeader("Content-Type", "application/vnd.atlas.not-found+html");
+            res.setHeader("Surrogate-Control", "max-age=600s, delta=noop");
+            res.setHeader("Transfer-Encoding", "chunked");
+            res.setHeader("Set-Cookie", ["session=expired; Path=/", "notice=missing; Path=/"]);
+            return { notFound: true };
+          },
+        }),
+      );
+      const notFoundRoute = makeRoute(
+        "/404",
+        makePageModule(gsp ? { getStaticProps: () => ({ props: {} }) } : {}),
+      );
+      if (prerendered) {
+        const adapter = Object.assign(new DefaultCdnCacheAdapter(), { hasPrerenderedPages: true });
+        vi.spyOn(adapter, "get").mockResolvedValue({
+          lastModified: 0,
+          cacheControl: { revalidate: false },
+          value: {
+            kind: "PAGES",
+            html: "prebuilt 404",
+            pageData: {},
+            status: 404,
+            headers: undefined,
+          },
+        });
+        setCdnCacheAdapter(adapter);
+      }
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [pageRoute, notFoundRoute] }));
+
+      const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(response.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+      expect(response.headers.get("content-type")).toBe("application/vnd.atlas.not-found+html");
+      expect(response.headers.getSetCookie()).toEqual([
+        "session=expired; Path=/",
+        "notice=missing; Path=/",
+      ]);
+      expect(response.headers.get("transfer-encoding")).toBeNull();
+    },
+  );
+
+  it.each([
+    { gsp: false, stale: false },
+    { gsp: true, stale: false },
+    { gsp: true, stale: true },
+  ])(
+    "keeps cached notFound ETags consistent after source headers (GSP: $gsp, stale: $stale)",
+    async ({ gsp, stale }) => {
+      // Next.js overwrites the source ETag with the rendered payload's validator
+      // before testing freshness, while retaining the existing response headers.
+      // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-payload.ts
+      // Bot ETag coverage: test/e2e/streaming-ssr-edge/streaming-ssr-edge.test.ts
+      const html = "prebuilt 404";
+      const etag = generatePagesETag(html);
+      const sourceEtag = '"source-page"';
+      const adapter = Object.assign(new DefaultCdnCacheAdapter(), {
+        hasPrerenderedPages: true,
+        ownsBackgroundRevalidation: false,
+      });
+      vi.spyOn(adapter, "get").mockResolvedValue({
+        lastModified: 0,
+        cacheState: stale ? "stale" : "fresh",
+        cacheControl: { revalidate: false },
+        value: {
+          kind: "PAGES",
+          html,
+          pageData: {},
+          status: 404,
+          headers: undefined,
         },
-      }),
-    );
-    const notFoundRoute = makeRoute("/404");
-    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [pageRoute, notFoundRoute] }));
+      });
+      setCdnCacheAdapter(adapter);
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: [
+            makeRoute(
+              "/missing",
+              makePageModule({
+                getServerSideProps: ({
+                  res,
+                }: {
+                  res: { setHeader(name: string, value: string): void };
+                }) => {
+                  res.setHeader("ETag", sourceEtag);
+                  res.setHeader("Cache-Control", "private, no-store");
+                  res.setHeader("Set-Cookie", "session=expired; Path=/");
+                  res.setHeader("X-Source", "missing");
+                  return { notFound: true };
+                },
+              }),
+            ),
+            makeRoute("/404", makePageModule(gsp ? { getStaticProps: () => ({ props: {} }) } : {})),
+          ],
+        }),
+      );
+      for (const [ifNoneMatch, requestCacheControl, status] of [
+        [undefined, undefined, 404],
+        [sourceEtag, undefined, 404],
+        [etag, undefined, 304],
+        [etag, "no-cache", 404],
+      ] as const) {
+        const headers = new Headers({ "User-Agent": "Googlebot" });
+        if (ifNoneMatch) headers.set("If-None-Match", ifNoneMatch);
+        if (requestCacheControl) headers.set("Cache-Control", requestCacheControl);
+        const response = await handler(
+          new Request("http://localhost/missing", { headers }),
+          "/missing",
+          null,
+          null,
+          null,
+        );
+        expect(response.status).toBe(status);
+        expect(response.headers.get("etag")).toBe(etag);
+        expect(response.headers.get("cache-control")).toBe("private, no-store");
+        expect(response.headers.getSetCookie()).toEqual(["session=expired; Path=/"]);
+        expect(response.headers.get("x-source")).toBe("missing");
+        expect(await response.text()).toBe(status === 304 ? "" : html);
+      }
 
-    const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+      const unrelated = await handler(
+        makeRequest("/other-missing"),
+        "/other-missing",
+        null,
+        null,
+        null,
+      );
+      expect(unrelated.status).toBe(404);
+      expect(unrelated.headers.get("set-cookie")).toBeNull();
+      expect(unrelated.headers.get("x-source")).toBeNull();
+      expect(unrelated.headers.get("etag")).toBeNull();
+    },
+  );
 
-    expect(response.status).toBe(404);
-    expect(response.headers.get("content-length")).toBeNull();
-    expect(response.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
-    expect(response.headers.get("content-type")).toBe("application/vnd.atlas.not-found+html");
-    expect(response.headers.get("transfer-encoding")).toBeNull();
-  });
-
-  it("lets recursively rendered notFound headers replace source gSSP headers", async () => {
-    let appInitialPropsCalls = 0;
-    const AppComponent = Object.assign(() => null, {
-      getInitialProps({
-        ctx,
-      }: {
-        ctx: { res: { setHeader(name: string, value: string | string[]): void } };
-      }) {
-        appInitialPropsCalls += 1;
-        ctx.res.setHeader("X-Response-Phase", `app-${appInitialPropsCalls}`);
-        ctx.res.setHeader("Set-Cookie", [`app-${appInitialPropsCalls}=1; Path=/`]);
-        return { pageProps: {} };
-      },
-    });
-    const pageRoute = makeRoute(
-      "/missing",
-      makePageModule({
-        getServerSideProps: async ({
-          res,
+  it.each([false, true])(
+    "lets notFound headers replace source gSSP headers (res.end: %s)",
+    async (endResponse) => {
+      let appInitialPropsCalls = 0;
+      const AppComponent = Object.assign(() => null, {
+        getInitialProps({
+          ctx,
         }: {
-          res: { setHeader(name: string, value: string | string[]): void };
-        }) => {
-          res.setHeader("X-Response-Phase", "source-gssp");
-          res.setHeader("Set-Cookie", ["source-gssp=1; Path=/"]);
-          return { notFound: true };
+          ctx: {
+            res: {
+              setHeader(name: string, value: string | string[]): void;
+              end(body: string): void;
+            };
+          };
+        }) {
+          appInitialPropsCalls += 1;
+          ctx.res.setHeader("X-Response-Phase", `app-${appInitialPropsCalls}`);
+          ctx.res.setHeader("Set-Cookie", [`app-${appInitialPropsCalls}=1; Path=/`]);
+          if (endResponse && appInitialPropsCalls === 2) ctx.res.end("error handled");
+          return { pageProps: {} };
         },
-      }),
-    );
-    const notFoundRoute = makeRoute("/404");
-    const handler = createPagesPageHandler(
-      makeOpts({ AppComponent, pageRoutes: [pageRoute, notFoundRoute] }),
-    );
+      });
+      const pageRoute = makeRoute(
+        "/missing",
+        makePageModule({
+          getServerSideProps: async ({
+            res,
+          }: {
+            res: { setHeader(name: string, value: string | string[]): void };
+          }) => {
+            res.setHeader("X-Response-Phase", "source-gssp");
+            res.setHeader("Set-Cookie", ["source-gssp=1; Path=/"]);
+            return { notFound: true };
+          },
+        }),
+      );
+      const notFoundRoute = makeRoute("/404");
+      const handler = createPagesPageHandler(
+        makeOpts({ AppComponent, pageRoutes: [pageRoute, notFoundRoute] }),
+      );
 
-    const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+      const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
 
-    expect(response.status).toBe(404);
-    expect(appInitialPropsCalls).toBe(2);
-    expect(response.headers.get("x-response-phase")).toBe("app-2");
-    expect(response.headers.getSetCookie()).toEqual(["app-2=1; Path=/"]);
-  });
+      expect(response.status).toBe(404);
+      expect(appInitialPropsCalls).toBe(2);
+      expect(response.headers.get("x-response-phase")).toBe("app-2");
+      expect(response.headers.getSetCookie()).toEqual(["app-2=1; Path=/"]);
+      if (endResponse) expect(await response.text()).toBe("error handled");
+    },
+  );
 
   it("preserves adapter-unowned headers on preview responses", () => {
     setCdnCacheAdapter(new DefaultCdnCacheAdapter());
@@ -726,6 +1503,23 @@ describe("createPagesPageHandler — preview responses", () => {
     expect(response.headers.get("cache-control")).toBe(PAGES_PREVIEW_CACHE_CONTROL);
     expect(response.headers.get("x-example-edge-policy")).toBe("s-maxage=6000");
     expect(response.headers.get("x-example-cache-tag")).toBe("draft-404");
+  });
+
+  it("keeps invalid preview-cookie cleanup private", () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const response = finalizePagesPreviewResponse(
+      new Response("stale preview", {
+        headers: {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "CDN-Cache-Control": "public, s-maxage=60",
+        },
+      }),
+      { data: false, shouldClear: true },
+    );
+
+    expect(response.headers.get("cache-control")).toBe(PAGES_PREVIEW_CACHE_CONTROL);
+    expect(response.headers.get("cdn-cache-control")).toBeNull();
+    expect(response.headers.getSetCookie()).toHaveLength(2);
   });
 
   it("does not expose preview notFound responses to shared Cloudflare caching", async () => {
@@ -847,6 +1641,579 @@ describe("createPagesPageHandler — 405 method check", () => {
 // i18n redirect — 307 short-circuit from resolvePagesI18nRequest
 // ---------------------------------------------------------------------------
 
+describe("createPagesPageHandler — stale ISR regeneration", () => {
+  function serveStaleEntry() {
+    const adapter = new DefaultCdnCacheAdapter();
+    vi.spyOn(adapter, "get").mockResolvedValue({
+      lastModified: 0,
+      cacheState: "stale",
+      cacheControl: { revalidate: 1 },
+      value: {
+        kind: "PAGES",
+        html: '<html><head></head><body><div id="__next"><p>stale</p></div></body></html>',
+        pageData: { pageProps: { value: "stale" } },
+        status: 200,
+        headers: undefined,
+      },
+    });
+    const set = vi.spyOn(adapter, "set").mockResolvedValue();
+    setCdnCacheAdapter(adapter);
+    // Earlier tests' scheduled writes can land on this adapter, so only look
+    // at this page's key.
+    return () => set.mock.calls.filter(([key]) => key === pagesIsrCacheKey("/", "test-build-id"));
+  }
+
+  function makeStaticPage(page: (props: Record<string, unknown>) => React.ReactNode) {
+    return makeOpts({
+      pageRoutes: [
+        makeRoute(
+          "/",
+          makePageModule({
+            getStaticProps: async () => ({ props: { value: "fresh" }, revalidate: 1 }),
+          }),
+        ),
+      ],
+      renderToReadableStream,
+      createPageElement: (_Page, _App, props) => page(props),
+      enhancePageElement: (_Page, _App, props) => page(props),
+    });
+  }
+
+  it("regenerates the whole document instead of patching the cached shell", async () => {
+    // Next.js re-runs its full render on regeneration, `_document` included.
+    const pageWrites = serveStaleEntry();
+
+    let documentRenders = 0;
+    const DocumentComponent = Object.assign(
+      ({ docValue }: { docValue: string }) =>
+        React.createElement(
+          "html",
+          null,
+          React.createElement(
+            "head",
+            null,
+            React.createElement("meta", { name: "doc", content: docValue }),
+          ),
+          React.createElement(
+            "body",
+            null,
+            React.createElement(Main),
+            React.createElement(NextScript),
+          ),
+        ),
+      {
+        async getInitialProps(ctx: {
+          defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+        }) {
+          documentRenders += 1;
+          return { ...(await ctx.defaultGetInitialProps(ctx)), docValue: `doc-${documentRenders}` };
+        },
+      },
+    );
+    const handler = createPagesPageHandler({
+      ...makeStaticPage((props) =>
+        React.createElement("p", null, String((props.pageProps as { value: string }).value)),
+      ),
+      DocumentComponent:
+        DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    expect(await response.text()).toContain("<p>stale</p>");
+
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+    const [, entry, context] = pageWrites()[0] ?? [];
+    expect(context).toMatchObject({ cacheControl: { revalidate: 1 } });
+    if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+    expect(documentRenders).toBe(1);
+    expect(entry.pageData).toEqual({ pageProps: { value: "fresh" } });
+    expect(entry.status).toBe(200);
+    expect(entry.html).toContain('<meta name="doc" content="doc-1"/>');
+    expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
+    expect(entry.html).toContain('"props":{"pageProps":{"value":"fresh"}}');
+    expect(entry.html).not.toContain("stale");
+  });
+
+  it("waits for every Suspense boundary before storing a regeneration", async () => {
+    // Next.js renders a regeneration with `allReady` resolved. React flushes
+    // late boundaries inline here either way, so hold `allReady` directly.
+    const pageWrites = serveStaleEntry();
+    let releaseAllReady: (() => void) | undefined;
+    const allReady = new Promise<void>((resolve) => {
+      releaseAllReady = resolve;
+    });
+    const handler = createPagesPageHandler({
+      ...makeStaticPage(() => null),
+      async renderToReadableStream() {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("<p>fresh</p>"));
+            controller.close();
+          },
+        });
+        return Object.assign(stream, { allReady });
+      },
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    await response.text();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pageWrites()).toHaveLength(0);
+
+    releaseAllReady?.();
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("renders the document shell with every Suspense boundary resolved too", async () => {
+    const pageWrites = serveStaleEntry();
+    const releases: Array<() => void> = [];
+    const DocumentComponent = () =>
+      React.createElement(
+        "html",
+        null,
+        React.createElement("body", null, React.createElement(Main)),
+      );
+    const handler = createPagesPageHandler({
+      ...makeStaticPage(() => React.createElement("p", null, "fresh")),
+      DocumentComponent:
+        DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+      async renderToReadableStream(element) {
+        const stream = await renderToReadableStream(element);
+        const allReady = new Promise<void>((resolve) => releases.push(resolve));
+        return Object.assign(stream, { allReady });
+      },
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    await response.text();
+
+    // The page body renders first, then the `_document` shell.
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    releases[0]?.();
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pageWrites()).toHaveLength(0);
+
+    releases[1]?.();
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("keeps the route status when `_document` changes the response status", async () => {
+    // Next.js stores no status for a Pages entry, so a status `_document` set
+    // on its res never replays from the cache.
+    const pageWrites = serveStaleEntry();
+    const DocumentComponent = Object.assign(
+      () =>
+        React.createElement(
+          "html",
+          null,
+          React.createElement("body", null, React.createElement(Main)),
+        ),
+      {
+        async getInitialProps(ctx: {
+          res: { statusCode: number };
+          defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+        }) {
+          ctx.res.statusCode = 404;
+          return ctx.defaultGetInitialProps(ctx);
+        },
+      },
+    );
+    const handler = createPagesPageHandler({
+      ...makeStaticPage(() => React.createElement("p", null, "fresh")),
+      DocumentComponent:
+        DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    await response.text();
+
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+    const [, entry] = pageWrites()[0] ?? [];
+    if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+    expect(entry.status).toBe(200);
+    expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
+  });
+
+  it("still stores the regeneration when `_document` ends the response", async () => {
+    // Next.js ignores a response sent from `_document` for getStaticProps pages.
+    const pageWrites = serveStaleEntry();
+    const DocumentComponent = Object.assign(
+      () =>
+        React.createElement(
+          "html",
+          null,
+          React.createElement("body", null, React.createElement(Main)),
+        ),
+      {
+        async getInitialProps(ctx: {
+          res: { end: (body?: string) => void };
+          defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+        }) {
+          const props = await ctx.defaultGetInitialProps(ctx);
+          ctx.res.end("ended by document");
+          return props;
+        },
+      },
+    );
+    const handler = createPagesPageHandler({
+      ...makeStaticPage(() => React.createElement("p", null, "fresh")),
+      DocumentComponent:
+        DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    await response.text();
+
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+    const [, entry] = pageWrites()[0] ?? [];
+    if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+    expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
+    expect(entry.html).not.toContain("ended by document");
+  });
+
+  it("reports a failed regeneration without writing the entry", async () => {
+    const pageWrites = serveStaleEntry();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const DocumentComponent = Object.assign(() => null, {
+      async getInitialProps() {
+        throw new Error("document failed");
+      },
+    });
+    const handler = createPagesPageHandler({
+      ...makeStaticPage(() => React.createElement("p", null, "fresh")),
+      DocumentComponent:
+        DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+    });
+
+    try {
+      const response = await handler(makeRequest(), "/", null, null, null);
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      await vi.waitFor(() =>
+        expect(consoleError).toHaveBeenCalledWith(
+          expect.stringContaining("ISR background regeneration failed"),
+          expect.objectContaining({ message: "document failed" }),
+        ),
+      );
+      expect(pageWrites()).toHaveLength(0);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
+
+describe("createPagesPageHandler — getStaticProps page whose response was sent", () => {
+  // Next.js ignores a sent response for getStaticProps pages (`isResSent(res)
+  // && !isSSG` in render.tsx): it still renders and stores the entry, and the
+  // visitor gets the sent response.
+  function serveEntry(cacheState: "miss" | "stale") {
+    const adapter = new DefaultCdnCacheAdapter();
+    vi.spyOn(adapter, "get").mockResolvedValue(
+      cacheState === "miss"
+        ? null
+        : {
+            lastModified: 0,
+            cacheState: "stale",
+            cacheControl: { revalidate: 1 },
+            value: {
+              kind: "PAGES",
+              html: '<html><head></head><body><div id="__next"><p>stale</p></div></body></html>',
+              pageData: { pageProps: { value: "stale" } },
+              status: 200,
+              headers: undefined,
+            },
+          },
+    );
+    const set = vi.spyOn(adapter, "set").mockResolvedValue();
+    setCdnCacheAdapter(adapter);
+    return () => set.mock.calls.filter(([key]) => key === pagesIsrCacheKey("/", "test-build-id"));
+  }
+
+  type SendingContext = {
+    res: { writeHead: (status: number, headers: Record<string, string>) => void; end: () => void };
+  };
+  function sendLoginRedirect(res: SendingContext["res"]) {
+    res.writeHead(302, { Location: "/login" });
+    res.end();
+  }
+
+  function makeHandler(
+    sender: "_app" | "_document",
+    overrides: Partial<Pick<CreatePagesPageHandlerOptions, "renderToReadableStream">> & {
+      getStaticProps?: () => Promise<Record<string, unknown>>;
+    } = {},
+  ) {
+    const page = (props: Record<string, unknown>) =>
+      React.createElement("p", null, String((props.pageProps as { value: string }).value));
+    return createPagesPageHandler({
+      ...makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getStaticProps:
+                overrides.getStaticProps ??
+                (async () => ({ props: { value: "fresh" }, revalidate: 1 })),
+            }),
+          ),
+        ],
+        renderToReadableStream: overrides.renderToReadableStream ?? renderToReadableStream,
+        createPageElement: (_Page, _App, props) => page(props),
+        enhancePageElement: (_Page, _App, props) => page(props),
+      }),
+      AppComponent: Object.assign(() => null, {
+        async getInitialProps({ ctx }: { ctx: SendingContext }) {
+          if (sender === "_app") sendLoginRedirect(ctx.res);
+          return { pageProps: {} };
+        },
+      }) as unknown as CreatePagesPageHandlerOptions["AppComponent"],
+      DocumentComponent: Object.assign(
+        () =>
+          React.createElement(
+            "html",
+            null,
+            React.createElement("body", null, React.createElement(Main)),
+          ),
+        {
+          async getInitialProps(
+            ctx: SendingContext & {
+              defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+            },
+          ) {
+            const props = await ctx.defaultGetInitialProps(ctx);
+            if (sender === "_document") sendLoginRedirect(ctx.res);
+            return props;
+          },
+        },
+      ) as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+    });
+  }
+
+  it.each(["_app", "_document"] as const)(
+    "stores a MISS render and returns the response %s sent",
+    async (sender) => {
+      const pageWrites = serveEntry("miss");
+
+      const response = await makeHandler(sender)(makeRequest(), "/", null, null, null);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/login");
+
+      await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+      const [, entry] = pageWrites()[0] ?? [];
+      if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+      expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
+      // Next.js stores no status for a Pages entry, so the sent 302 never
+      // replays from the cache.
+      expect(entry.status).toBe(200);
+    },
+  );
+
+  it("returns the sent response without waiting for the rest of the render", async () => {
+    const pageWrites = serveEntry("miss");
+    let releaseBody: (() => void) | undefined;
+    let renders = 0;
+    const handler = makeHandler("_app", {
+      async renderToReadableStream(element) {
+        const stream = await renderToReadableStream(element);
+        renders += 1;
+        // Hold the page body open; the `_document` shell renders normally.
+        if (renders > 1) return stream;
+        const held = new Promise<void>((resolve) => {
+          releaseBody = resolve;
+        });
+        return stream.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            async flush() {
+              await held;
+            },
+          }),
+        );
+      },
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.status).toBe(302);
+    await vi.waitFor(() => expect(releaseBody).toBeDefined());
+    expect(pageWrites()).toHaveLength(0);
+
+    releaseBody?.();
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("returns the sent response while getStaticProps is still running", async () => {
+    const pageWrites = serveEntry("miss");
+    let releaseProps: (() => void) | undefined;
+    const handler = makeHandler("_app", {
+      async getStaticProps() {
+        await new Promise<void>((resolve) => {
+          releaseProps = resolve;
+        });
+        return { props: { value: "fresh" }, revalidate: 1 };
+      },
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("/login");
+    expect(pageWrites()).toHaveLength(0);
+
+    releaseProps?.();
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("runs after() callbacks once the sent response closes", async () => {
+    const pageWrites = serveEntry("miss");
+    let callbackRan = false;
+    let releaseProps: (() => void) | undefined;
+    const handler = makeHandler("_app", {
+      async getStaticProps() {
+        after(() => {
+          callbackRan = true;
+        });
+        await new Promise<void>((resolve) => {
+          releaseProps = resolve;
+        });
+        return { props: { value: "fresh" }, revalidate: 1 };
+      },
+    });
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+    expect(response.status).toBe(302);
+    expect(callbackRan).toBe(false);
+
+    // `getStaticProps` is still pending, but the visitor's response is done.
+    await response.text();
+    await vi.waitFor(() => expect(callbackRan).toBe(true));
+    releaseProps?.();
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("keeps the sent response out of the shared response cache", async () => {
+    const pageWrites = serveEntry("miss");
+    const state: RouteCacheabilityState = { captureDeadlineAt: Date.now() + 1_000, mode: "admit" };
+    const background: Promise<unknown>[] = [];
+    const context = {
+      waitUntil(promise: Promise<unknown>) {
+        background.push(promise);
+      },
+    };
+    Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+
+    const response = await runWithExecutionContext(context, () =>
+      makeHandler("_app")(makeRequest(), "/", null, null, null),
+    );
+    expect(response.status).toBe(302);
+    expect(state.finalResponseVetoReason).toBeDefined();
+
+    // The ISR entry itself is still stored.
+    await Promise.all(background);
+    await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+  });
+
+  it("reports an on-demand revalidation as regenerated", async () => {
+    const pageWrites = serveEntry("miss");
+    const request = new Request("http://localhost/", {
+      headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret() },
+    });
+
+    const response = await makeHandler("_app")(request, "/", null, null, null);
+    expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER)).toBe(
+      encodeURIComponent("_N_T_/"),
+    );
+    expect(pageWrites()).toHaveLength(1);
+  });
+
+  it("keeps the sent response when the page fails afterwards", async () => {
+    serveEntry("miss");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        async getStaticProps() {
+          throw new Error("getStaticProps failed");
+        },
+      })(makeRequest(), "/", null, null, null);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/login");
+      await vi.waitFor(() =>
+        expect(consoleError).toHaveBeenCalledWith(
+          "[vinext] SSR error:",
+          expect.objectContaining({ message: "getStaticProps failed" }),
+        ),
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it.each(["_app", "_document"] as const)(
+    "stores a stale regeneration when %s sends the response",
+    async (sender) => {
+      const pageWrites = serveEntry("stale");
+
+      const response = await makeHandler(sender)(makeRequest(), "/", null, null, null);
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(await response.text()).toContain("<p>stale</p>");
+
+      await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+      const [, entry] = pageWrites()[0] ?? [];
+      if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+      expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
+    },
+  );
+});
+
+describe("createPagesPageHandler — i18n ISR identity", () => {
+  it("ignores old domain-only entries even when the build ID is unchanged", async () => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    await isrSet(
+      isrCacheKey(
+        "pages",
+        "/about::i18n=" + encodeURIComponent("domain:example.com"),
+        "test-build-id",
+      ),
+      {
+        kind: "PAGES",
+        html: "old domain-only HTML",
+        pageData: { locale: "fr" },
+        headers: undefined,
+        status: 200,
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    const handler = createPagesPageHandler(
+      makeOpts({
+        i18nConfig: {
+          locales: ["en", "fr"],
+          defaultLocale: "en",
+          domains: [{ domain: "example.com", defaultLocale: "en" }],
+        },
+        pageRoutes: [
+          makeRoute(
+            "/about",
+            makePageModule({
+              getStaticProps: ({ locale }: { locale: string }) => ({
+                props: { locale },
+                revalidate: 3600,
+              }),
+            }),
+          ),
+        ],
+      }),
+    );
+    const response = await handler(new Request("http://example.com/about"), "/about", null, null, {
+      isDataReq: true,
+    });
+    expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(await response.json()).toMatchObject({ pageProps: { locale: "en" } });
+  });
+});
+
 describe("createPagesPageHandler — i18n redirect", () => {
   // getLocaleRedirect fires when pathname === "/" and the Accept-Language
   // header prefers a non-default locale. The handler must return a 307
@@ -897,6 +2264,12 @@ describe("createPagesPageHandler — i18n redirect", () => {
 
 describe("createPagesPageHandler — internal error guard", () => {
   it("returns 500 text when __isInternalErrorRender is set and render throws", async () => {
+    let finishReporting!: () => void;
+    const reportingFinished = new Promise<void>((resolve) => {
+      finishReporting = resolve;
+    });
+    const onRequestError = vi.fn(() => reportingFinished);
+    globalThis.__VINEXT_onRequestErrorHandler__ = onRequestError;
     const errorRoute = makeRoute("/_error", makePageModule());
     const handler = createPagesPageHandler(
       makeOpts({
@@ -912,13 +2285,27 @@ describe("createPagesPageHandler — internal error guard", () => {
         },
       }),
     );
-    const res = await handler(makeRequest("/_error"), "/_error", null, null, {
+    let responseSettled = false;
+    const responsePromise = handler(makeRequest("/_error"), "/_error", null, null, {
       __isInternalErrorRender: true,
       __forcedRoute: errorRoute,
+    }).then((response) => {
+      responseSettled = true;
+      return response;
     });
-    expect(res.status).toBe(500);
-    const body = await res.text();
-    expect(body).toBe("Internal Server Error");
+
+    try {
+      // Ported from Next.js: packages/next/src/server/route-modules/pages/pages-handler.ts
+      // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
+      await vi.waitFor(() => expect(onRequestError).toHaveBeenCalledOnce());
+      expect(responseSettled).toBe(false);
+      finishReporting();
+      const res = await responsePromise;
+      expect(res.status).toBe(500);
+      await expect(res.text()).resolves.toBe("Internal Server Error");
+    } finally {
+      delete globalThis.__VINEXT_onRequestErrorHandler__;
+    }
   });
 
   it("falls back to 500 text on data request even without __isInternalErrorRender", async () => {
@@ -1159,8 +2546,11 @@ describe("createPagesPageHandler — x-nextjs-deployment-id", () => {
     process.env.__VINEXT_DEPLOYMENT_ID = DEPLOYMENT_ID;
     try {
       // Next.js pages-handler.ts guards the success-path header with
-      // `!isErrorPage && !is500Page`; mirror that exclusion here.
-      for (const pattern of ["/_error", "/500"]) {
+      // `!isErrorPage && !is500Page`, and renders /500 as its HTML document.
+      for (const [pattern, status] of [
+        ["/_error", 200],
+        ["/500", 500],
+      ] as const) {
         const routes = [makeRoute(pattern)];
         const handler = createPagesPageHandler(
           makeOpts({
@@ -1173,7 +2563,7 @@ describe("createPagesPageHandler — x-nextjs-deployment-id", () => {
         );
         const dataUrl = `/_next/data/test-build-id${pattern}.json`;
         const res = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
-        expect(res.status).toBe(200);
+        expect(res.status).toBe(status);
         expect(res.headers.get("x-nextjs-deployment-id")).toBeNull();
       }
     } finally {

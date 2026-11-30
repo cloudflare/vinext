@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { compileClientMiddlewareMatchers } from "../packages/vinext/src/entries/pages-client-entry.js";
 import ReactDOMServer from "react-dom/server";
 import type { ElementType, ReactNode } from "react";
 import {
@@ -21,6 +22,10 @@ import {
 } from "../packages/vinext/src/server/headers.js";
 import type { VinextLinkPrefetchRoute } from "../packages/vinext/src/client/vinext-next-data.js";
 import type { RouteManifest } from "../packages/vinext/src/routing/app-route-graph.js";
+import type {
+  NavigationRuntime,
+  NavigationRuntimeNavigate,
+} from "../packages/vinext/src/client/navigation-runtime.js";
 
 type CapturedEffect = () => void | (() => void);
 
@@ -38,6 +43,7 @@ type CapturedClickEvent = {
 type CapturedIntentEvent = Pick<MouseEvent, "currentTarget">;
 
 type CapturedAnchorProps = {
+  href?: string;
   onClick?: (event: CapturedClickEvent) => void | Promise<void>;
   onMouseEnter?: (event: CapturedIntentEvent) => void;
   onTouchStart?: (event: CapturedIntentEvent) => void;
@@ -59,8 +65,18 @@ const linkPrefetchRoutes = [
     patternParts: ["same-origin-intent-prefetch-target"],
     isDynamic: false,
   },
-  { canPrefetchLoadingShell: true, patternParts: ["blog", ":slug"], isDynamic: true },
-  { canPrefetchLoadingShell: false, patternParts: ["products", ":id"], isDynamic: true },
+  {
+    canPrefetchLoadingShell: true,
+    patternParts: ["blog", ":slug"],
+    isDynamic: true,
+    rendersDynamically: true,
+  },
+  {
+    canPrefetchLoadingShell: false,
+    patternParts: ["products", ":id"],
+    isDynamic: true,
+    rendersDynamically: true,
+  },
   { canPrefetchLoadingShell: false, patternParts: ["clothing", ":product"], isDynamic: true },
   {
     canPrefetchLoadingShell: false,
@@ -75,6 +91,11 @@ const linkPrefetchRoutes = [
   },
 ] satisfies VinextLinkPrefetchRoute[];
 
+/** A successful App Router prefetch response; prefetches drop non-Flight responses. */
+function createFlightResponse(body: BodyInit, headers: Record<string, string> = {}): Response {
+  return new Response(body, { headers: { "content-type": "text/x-component", ...headers } });
+}
+
 function createTestNavigationRuntime(
   navigate: unknown,
   routeManifest: RouteManifest | null = null,
@@ -88,6 +109,7 @@ function createTestNavigationRuntime(
       getPrefetchRouterState: () => ({
         pathAndSearch: "/current",
         routeId: "route:/current",
+        routeMiss: false,
       }),
       navigate,
     },
@@ -115,10 +137,10 @@ type MockReactAnchorCaptureOptions = {
 
 // This is a tactical escape hatch for Link only. It intercepts React and JSX
 // runtime output because the current E2E setup cannot honestly reach the
-// production-only Link prefetch path. It mocks useEffect synchronously and
-// captures element creation before reconciliation, so it cannot test commit
-// scheduling, cleanup, re-renders, or conditional effect execution. Do not
-// reuse it as a component harness.
+// production-only Link prefetch path. It mocks useEffect and useLayoutEffect
+// synchronously and captures element creation before reconciliation, so it
+// cannot test commit scheduling, cleanup, re-renders, or conditional effect
+// execution. Do not reuse it as a component harness.
 function mockReactAnchorCaptureForLinkOnly_DO_NOT_REUSE(
   options: MockReactAnchorCaptureOptions,
 ): void {
@@ -142,7 +164,8 @@ function mockReactAnchorCaptureForLinkOnly_DO_NOT_REUSE(
         ...actual,
         createElement,
         useEffect,
-        default: { ...mockDefault, useEffect },
+        useLayoutEffect: useEffect,
+        default: { ...mockDefault, useEffect, useLayoutEffect: useEffect },
       };
     }
 
@@ -395,6 +418,33 @@ describe("Link prefetch pure decisions", () => {
         expected: "/path?tab=1#section",
       },
       {
+        name: "same-origin URL with a // pathname",
+        input: {
+          href: "https://example.com//evil.com/path?q=1",
+          basePath: "",
+          currentOrigin: "https://example.com",
+        },
+        expected: "/evil.com/path?q=1",
+      },
+      {
+        name: "same-origin URL with a // pathname after basePath",
+        input: {
+          href: "https://example.com/docs//evil.com/path",
+          basePath: "/docs",
+          currentOrigin: "https://example.com",
+        },
+        expected: "/evil.com/path",
+      },
+      {
+        name: "same-origin URL with a // pathname before basePath",
+        input: {
+          href: "https://example.com//docs/path",
+          basePath: "/docs",
+          currentOrigin: "https://example.com",
+        },
+        expected: "/path",
+      },
+      {
         name: "same-origin without required basePath",
         input: {
           href: "https://example.com/path",
@@ -411,6 +461,16 @@ describe("Link prefetch pure decisions", () => {
 
     for (const testCase of cases) {
       expect(getLinkPrefetchHref(testCase.input), testCase.name).toBe(testCase.expected);
+    }
+
+    // Link's mount effect only calls getLinkPrefetchHref() (and reads the
+    // window origin) for absolute hrefs, relying on relative ones round-tripping.
+    for (const href of ["/", "/local?q=1#h", "/docs/path", "?q=1", "#h", "relative/path"]) {
+      for (const basePath of ["", "/docs"]) {
+        for (const currentOrigin of ["https://example.com", undefined]) {
+          expect(getLinkPrefetchHref({ href, basePath, currentOrigin }), href).toBe(href);
+        }
+      }
     }
   });
 });
@@ -1070,10 +1130,13 @@ describe("Link onNavigate prop", () => {
 
 describe("Pages Router Link onClick semantics", () => {
   async function renderPagesRouterLinkAndClick(args: {
-    href: string | { pathname?: string; query?: Record<string, string>; hash?: string };
+    href: React.ComponentProps<
+      typeof import("../packages/vinext/src/shims/link.js").default
+    >["href"];
     props?: Record<string, unknown>;
     currentHref?: string;
     pagesRouterAsPath?: string;
+    pagesRouterPathname?: string;
     locale?: string;
   }) {
     vi.resetModules();
@@ -1169,7 +1232,14 @@ describe("Pages Router Link onClick semantics", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         RouterContext.Provider,
-        { value: {} as never },
+        {
+          value: (args.pagesRouterPathname === undefined
+            ? {}
+            : {
+                pathname: args.pagesRouterPathname,
+                asPath: args.pagesRouterAsPath ?? args.pagesRouterPathname,
+              }) as never,
+        },
         React.createElement(
           IsolatedLink,
           { href: args.href, prefetch: false, ...args.props },
@@ -1199,7 +1269,14 @@ describe("Pages Router Link onClick semantics", () => {
     // observe side effects.
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
-    return { clickEvent, pushState, replaceState, dispatchEvent, pagesRouterCalls };
+    return {
+      anchorHref: capturedAnchorProps?.href,
+      clickEvent,
+      pushState,
+      replaceState,
+      dispatchEvent,
+      pagesRouterCalls,
+    };
   }
 
   it("fires the onClick prop on Link click", async () => {
@@ -1307,6 +1384,75 @@ describe("Pages Router Link onClick semantics", () => {
     ]);
   });
 
+  it("normalises a dynamic route pattern before forwarding an explicit as value", async () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await renderPagesRouterLinkAndClick({
+        href: "/posts//[id]",
+        props: { as: "/posts/1" },
+      });
+
+      expect(result.pagesRouterCalls).toEqual([
+        { href: "/posts/[id]", as: "/posts/1", replace: false },
+      ]);
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Invalid href '/posts//[id]'"),
+      );
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("resolves object href and as values before Pages Router navigation", async () => {
+    const result = await renderPagesRouterLinkAndClick({
+      href: { protocol: "http:", pathname: "route" },
+      props: { as: { protocol: "http:", pathname: "mask" } },
+      currentHref: "http://example.com/dir/current",
+      pagesRouterPathname: "/dir/current",
+      pagesRouterAsPath: "/dir/current",
+    });
+
+    expect(result.anchorHref).toBe("/dir/mask");
+    expect(result.pagesRouterCalls).toEqual([
+      { href: "/dir/route", as: "/dir/mask", replace: false },
+    ]);
+  });
+
+  it("resolves relative string href and as values before Pages Router navigation", async () => {
+    const result = await renderPagesRouterLinkAndClick({
+      href: "route",
+      props: { as: "mask" },
+      currentHref: "http://example.com/dir/current",
+      pagesRouterPathname: "/dir/current",
+      pagesRouterAsPath: "/dir/current",
+    });
+
+    expect(result.anchorHref).toBe("/dir/mask");
+    expect(result.pagesRouterCalls).toEqual([
+      { href: "/dir/route", as: "/dir/mask", replace: false },
+    ]);
+  });
+
+  it("leaves same-scheme relative object hrefs outside basePath to the browser", async () => {
+    const previousBasePath = process.env.__NEXT_ROUTER_BASEPATH;
+    process.env.__NEXT_ROUTER_BASEPATH = "/docs";
+    try {
+      const result = await renderPagesRouterLinkAndClick({
+        href: { protocol: "http:", pathname: "sibling" },
+        currentHref: "http://example.com/docs/dir/current",
+        pagesRouterPathname: "/dir/current",
+        pagesRouterAsPath: "/dir/current",
+      });
+
+      expect(result.anchorHref).toBe("http:sibling");
+      expect(result.clickEvent.defaultPrevented).toBe(false);
+      expect(result.pagesRouterCalls).toEqual([]);
+    } finally {
+      if (previousBasePath === undefined) delete process.env.__NEXT_ROUTER_BASEPATH;
+      else process.env.__NEXT_ROUTER_BASEPATH = previousBasePath;
+    }
+  });
+
   it("preserves a basePath page when navigating to a hash link", async () => {
     // Ported from Next.js: test/e2e/basepath/query-hash.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/query-hash.test.ts
@@ -1390,7 +1536,7 @@ async function renderIsolatedLink(options: {
   });
 
   const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) =>
-    Promise.resolve(new Response("")),
+    Promise.resolve(createFlightResponse("")),
   );
   const navigate = vi.fn();
   const pagePrefetchLinks: CapturedPrefetchLinkElement[] = [];
@@ -1467,10 +1613,26 @@ async function renderIsolatedLink(options: {
       effect();
     }
 
+    // Mounts one more Link from the same module instance and runs its effects.
+    const mountAnotherLink = (href: string): void => {
+      const firstEffect = effects.length;
+      capturedAnchorProps = undefined;
+      ReactDOMServer.renderToString(
+        React.createElement(IsolatedLink, { href, ...options.props }, "target"),
+      );
+      // The render above reassigns capturedAnchorProps through captureAnchor.
+      const anotherAnchorProps = capturedAnchorProps as CapturedAnchorProps | undefined;
+      anotherAnchorProps?.ref?.({ href } as HTMLAnchorElement);
+      for (const effect of effects.slice(firstEffect)) {
+        effect();
+      }
+    };
+
     return {
       anchor,
       capturedAnchorProps,
       fetch,
+      mountAnotherLink,
       navigate,
       pagePrefetchLinks,
       restoreNodeEnv,
@@ -1808,7 +1970,8 @@ describe("Link prefetch scheduling", () => {
       href: "/viewport-prefetch-target",
       nodeEnv: "production",
     });
-    const { invalidatePrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+    const { invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
@@ -1832,6 +1995,388 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("reuses the App Router prefetch module imports across prefetches", async () => {
+    // Production builds wrap each dynamic import() in Vite's preload helper,
+    // which scans the document for a CSP nonce on every call. Re-mocking the
+    // modules after the first prefetch makes a repeated import() observable.
+    const prefetchModuleSpecifiers = [
+      "../packages/vinext/src/server/app-elements.js",
+      "../packages/vinext/src/server/app-rsc-cache-busting.js",
+      "../packages/vinext/src/shims/internal/app-prefetch-rsc-request.js",
+      "../packages/vinext/src/server/app-rsc-render-mode.js",
+      "../packages/vinext/src/server/headers.js",
+    ];
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks();
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+
+      const reimported = vi.fn();
+      for (const specifier of prefetchModuleSpecifiers) {
+        vi.doMock(specifier, async () => {
+          reimported(specifier);
+          return vi.importActual(specifier);
+        });
+      }
+
+      invalidatePrefetchCache();
+      await flushPrefetchTasks();
+
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+      expect(reimported).not.toHaveBeenCalled();
+    } finally {
+      for (const specifier of prefetchModuleSpecifiers) vi.doUnmock(specifier);
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a dynamically rendered Link's loading shell instead of its page", async () => {
+    // Next.js's automatic prefetch of a route it renders dynamically never
+    // renders the page, with or without search params. It is kept for the
+    // static period, so a hover doesn't fetch again, and a cache invalidation
+    // re-prefetches the same cheap shell.
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+    for (const href of ["/products/1", "/products/1?tab=reviews"]) {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({ href, nodeEnv: "production" });
+      const { getPrefetchCache, invalidatePrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        await waitForFetchCalls(result.fetch, 1);
+        expectCanonicalRscFetchCall(
+          result.fetch.mock.calls[0],
+          "/products/1",
+          expect.objectContaining({ priority: "low" }),
+        );
+        expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
+          APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+        );
+        const entry = Array.from(getPrefetchCache().values())[0];
+        await entry?.pending;
+        expect(entry?.cacheForNavigation).toBe(false);
+
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(1);
+
+        invalidatePrefetchCache();
+        await waitForFetchCalls(result.fetch, 2);
+        expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
+          APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+        );
+      } finally {
+        result.restoreNodeEnv();
+      }
+    }
+  });
+
+  it("skips a Link's loading shell while a navigation would reuse its visited response", async () => {
+    // Ported from Next.js: test/e2e/app-dir/segment-cache/optimistic-route-cache-keying-regression
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({ href: "/products/1", nodeEnv: "production" });
+
+    try {
+      let navigationFreshUntil: number | null = Date.now() + 180_000;
+      const readVisitedResponseForFullPrefetch = vi.fn(
+        (_rscUrls: readonly string[], _context: string | null, _slots: string | null) => ({
+          navigatedAt: Date.now(),
+          navigationFreshUntil,
+          response: {
+            buffer: new TextEncoder().encode("visited").buffer,
+            contentType: "text/x-component",
+            paramsHeader: null,
+            renderedPathAndSearch: null,
+            url: "/products/1",
+          },
+        }),
+      );
+      const runtime = Reflect.get(
+        window,
+        Symbol.for("vinext.navigationRuntime"),
+      ) as NavigationRuntime;
+      runtime.functions.readVisitedResponseForFullPrefetch = readVisitedResponseForFullPrefetch;
+
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks(
+        () =>
+          readVisitedResponseForFullPrefetch.mock.calls.length > 0 ||
+          result.fetch.mock.calls.length > 0,
+      );
+
+      expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.stringContaining("/products/1")]),
+        null,
+        null,
+      );
+      expect(result.fetch).not.toHaveBeenCalled();
+
+      // Once a navigation wouldn't reuse it, the shell is fetched.
+      navigationFreshUntil = null;
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await waitForFetchCalls(result.fetch, 1);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a dynamically rendered search-param Link's loading shell instead of its page", async () => {
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/blog/hello?ref=home",
+      nodeEnv: "production",
+    });
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      expectCanonicalRscFetchCall(
+        result.fetch.mock.calls[0],
+        "/blog/hello",
+        expect.objectContaining({ priority: "low" }),
+      );
+      expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("keeps re-prefetching a loading shell whose rewrite destination adds search params", async () => {
+    // The rewritten href has search params, so the route can't be cached for
+    // navigation, but the Link's own href has none: its prefetch is a loading
+    // shell rather than a page render, so the invalidation keeps it.
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/deals/1",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_CLIENT_REWRITES__: {
+          beforeFiles: [{ source: "/deals/:id", destination: "/products/:id?promo=1" }],
+          afterFiles: [],
+          fallback: [],
+        },
+      },
+    });
+    const { invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+
+      invalidatePrefetchCache();
+      await waitForFetchCalls(result.fetch, 2);
+      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("registers the visible-link ping once per navigation runtime", async () => {
+    stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+    });
+    const runtimeKey = Symbol.for("vinext.navigationRuntime");
+    const runtime = Reflect.get(window, runtimeKey) as NavigationRuntime;
+
+    try {
+      const functions = runtime.functions;
+      const pingVisibleLinks = functions.pingVisibleLinks;
+      expect(pingVisibleLinks).toBeTypeOf("function");
+
+      // Another Link on the same runtime leaves the registered table alone.
+      result.mountAnotherLink("/intent-prefetch-target");
+      expect(runtime.functions).toBe(functions);
+
+      // A function table replaced without the ping gets it back.
+      runtime.functions = { navigate: result.navigate as NavigationRuntimeNavigate };
+      result.mountAnotherLink("/touch-prefetch-target");
+      expect(runtime.functions.pingVisibleLinks).toBe(pingVisibleLinks);
+      expect(runtime.functions.navigate).toBe(result.navigate);
+
+      // A malformed function table is replaced with a valid runtime.
+      Reflect.set(runtime, "functions", null);
+      expect(() => result.mountAnotherLink("/products/1")).not.toThrow();
+      const recovered = Reflect.get(window, runtimeKey) as NavigationRuntime;
+      expect(recovered.functions.pingVisibleLinks).toBe(pingVisibleLinks);
+
+      // So does a replacement runtime.
+      const replacement = createTestNavigationRuntime(vi.fn(), null);
+      Reflect.set(window, runtimeKey, replacement);
+      result.mountAnotherLink("/blog/hello");
+      const installed = Reflect.get(window, runtimeKey) as NavigationRuntime;
+      expect(installed).toBe(replacement);
+      expect(installed.functions.pingVisibleLinks).toBe(pingVisibleLinks);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("validates the navigation runtime once per runtime instead of on every Link render", async () => {
+    // A shallow Link only viewport-prefetches under the App Router, so
+    // observe() calls show which router each Link resolved.
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+      props: { shallow: true },
+    });
+    const runtimeKey = Symbol.for("vinext.navigationRuntime");
+    // Full validation reads the RSC bootstrap's chunk list once.
+    const createCountedRscBootstrap = () => {
+      let reads = 0;
+      const bootstrap = {};
+      Object.defineProperty(bootstrap, "rsc", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return [];
+        },
+      });
+      return { bootstrap, reads: () => reads };
+    };
+
+    try {
+      expect(observer.observe).toHaveBeenCalledTimes(1);
+      const runtime = Reflect.get(window, runtimeKey) as NavigationRuntime;
+
+      // A registered bootstrap is validated by the next Link only.
+      const counted = createCountedRscBootstrap();
+      runtime.bootstrap = { routeManifest: null, rsc: undefined };
+      Reflect.set(runtime.bootstrap, "rsc", counted.bootstrap);
+      result.mountAnotherLink("/intent-prefetch-target");
+      result.mountAnotherLink("/touch-prefetch-target");
+      expect(counted.reads()).toBe(1);
+      expect(observer.observe).toHaveBeenCalledTimes(3);
+
+      // A replacement runtime is validated again, and Links follow it.
+      const replacementCounted = createCountedRscBootstrap();
+      const replacement = createTestNavigationRuntime(undefined);
+      Reflect.set(replacement.bootstrap, "rsc", replacementCounted.bootstrap);
+      Reflect.set(window, runtimeKey, replacement);
+      result.mountAnotherLink("/blog/hello");
+      expect(replacementCounted.reads()).toBe(1);
+      expect(observer.observe).toHaveBeenCalledTimes(3);
+
+      // A malformed function table goes through full validation.
+      Reflect.set(replacement, "functions", null);
+      expect(() => result.mountAnotherLink("/products/1")).not.toThrow();
+      expect(replacementCounted.reads()).toBe(2);
+      expect(observer.observe).toHaveBeenCalledTimes(3);
+
+      // So does the valid table that replaces it, once for the render and
+      // once for the mount registering the visible-link ping on it.
+      Reflect.set(replacement, "functions", { navigate: result.navigate });
+      result.mountAnotherLink("/clothing/shirt");
+      expect(replacementCounted.reads()).toBe(4);
+      expect(observer.observe).toHaveBeenCalledTimes(4);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("rejects a navigation runtime whose cached function table is broken in place", async () => {
+    // An earlier Pages Router suite mocks this module without restoring it.
+    vi.doUnmock("../packages/vinext/src/client/pages-router-link-navigation.js");
+    const pagesRouter = {
+      push: vi.fn(() => Promise.resolve(true)),
+      reload: vi.fn(),
+      replace: vi.fn(() => Promise.resolve(true)),
+    };
+    const result = await renderIsolatedLink({
+      href: "/target",
+      nodeEnv: "production",
+      props: { prefetch: false },
+      windowOverrides: { next: { router: pagesRouter } },
+    });
+
+    try {
+      // The render above validated and cached this runtime. Breaking another
+      // capability on the same table invalidates it for full validation, so
+      // the click must not take the App Router branch.
+      const runtime = Reflect.get(window, Symbol.for("vinext.navigationRuntime"));
+      Reflect.set((runtime as NavigationRuntime).functions, "loadRouteManifest", null);
+      const onClick = result.capturedAnchorProps.onClick;
+      if (onClick === undefined) {
+        throw new Error("Expected rendered Link anchor to expose an onClick handler");
+      }
+      await onClick({
+        button: 0,
+        currentTarget: { hasAttribute: () => false, target: "" },
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      });
+
+      expect(result.navigate).not.toHaveBeenCalled();
+      expect(pagesRouter.push).toHaveBeenCalledTimes(1);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("re-prefetches visible loading-shell, dynamically rendered, statically generated, and explicit full Links after invalidation", async () => {
+    for (const { href, props } of [
+      { href: "/blog/hello", props: undefined },
+      { href: "/products/1", props: undefined },
+      { href: "/clothing/1", props: undefined },
+      { href: "/products/1", props: { prefetch: true } },
+    ]) {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({ href, nodeEnv: "production", props });
+      const { invalidatePrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        await flushPrefetchTasks();
+        const callsBeforeInvalidation = result.fetch.mock.calls.length;
+        expect(callsBeforeInvalidation).toBeGreaterThan(0);
+
+        invalidatePrefetchCache();
+        await waitForFetchCalls(result.fetch, callsBeforeInvalidation + 1);
+        expectCanonicalRscFetchCall(
+          result.fetch.mock.calls[callsBeforeInvalidation],
+          href,
+          expect.objectContaining({ priority: "low" }),
+        );
+      } finally {
+        result.restoreNodeEnv();
+      }
+    }
+  });
+
   it("re-prefetches a visible Link when the exact cache entry has gone stale", async () => {
     const observer = stubIntersectionObserver();
 
@@ -1847,7 +2392,8 @@ describe("Link prefetch scheduling", () => {
       expect(result.fetch).toHaveBeenCalledTimes(1);
 
       // Manually expire the cached entry
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const cache = getPrefetchCache();
       const now = 1_000_000;
       for (const [, entry] of cache) {
@@ -1933,7 +2479,8 @@ describe("Link prefetch scheduling", () => {
       expect(
         (fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
       ).toBe("1");
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entry = Array.from(getPrefetchCache().values())[0];
       expect(entry?.cacheForNavigation).toBe(false);
       expect(entry?.optimisticRouteShell).toBe(true);
@@ -1942,7 +2489,78 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("sends an ordinary contextual loading-shell prefetch", async () => {
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/blog/hello",
+      nodeEnv: "production",
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+
+      const [input, init] = result.fetch.mock.calls[0]!;
+      expect(input).toMatch(/^\/blog\/hello\?_rsc=.+$/);
+      const headers = new Headers((init as RequestInit).headers);
+      expect(headers.get("accept")).toBe("text/x-component");
+      expect(headers.get("rsc")).toBe("1");
+      expect(headers.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+      expect(headers.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
+      expect(headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("1");
+      expect(headers.get("next-router-state-tree")).not.toBeNull();
+      expect(headers.get("next-url")).not.toBeNull();
+      expect(headers.get("x-vinext-rsc-state-fingerprint")).not.toBeNull();
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("uses the contextual basePath root for an explicit full Link prefetch", async () => {
+    vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
+    vi.stubEnv("__VINEXT_TRAILING_SLASH", "false");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/",
+      nodeEnv: "production",
+      props: { prefetch: true },
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      expect(result.fetch.mock.calls[0]?.[0]).toMatch(/^\/docs\?_rsc=.+$/);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("keeps Link prefetch requests contextual", async () => {
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/blog/hello",
+      nodeEnv: "production",
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+      const input = result.fetch.mock.calls[0]?.[0];
+      expect(typeof input).toBe("string");
+      if (typeof input === "string") expect(input).toContain("/blog/hello?_rsc=");
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
   it("prefetches visible links with search params as non-consumable shells", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
@@ -1976,7 +2594,8 @@ describe("Link prefetch scheduling", () => {
       expect((fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe(
         "1",
       );
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entry = Array.from(getPrefetchCache().values())[0];
       expect(entry?.cacheForNavigation).toBe(false);
       expect(entry?.optimisticRouteShell).toBe(true);
@@ -1986,7 +2605,43 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("prefetches visible links with search params as loading shells without Cache Components", async () => {
+    // Without PPR, Next.js's automatic prefetch never renders a page that may
+    // read searchParams (walkTreeWithFlightRouterState()), so a page that
+    // requires a query never runs with an empty one (issue #4637).
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target?searchParam=a",
+      nodeEnv: "production",
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      const fetchedInput = result.fetch.mock.calls[0]?.[0];
+      expect(typeof fetchedInput).toBe("string");
+      const fetchedUrl = new URL(fetchedInput as string, "https://example.com");
+      expect(fetchedUrl.pathname).toBe("/viewport-prefetch-target");
+      expect(fetchedUrl.searchParams.get("searchParam")).toBe("a");
+      const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const entry = Array.from(getPrefetchCache().values())[0];
+      expect(entry?.cacheForNavigation).toBe(false);
+      expect(entry?.optimisticRouteShell).toBe(true);
+      expect(entry?.searchAgnosticShell).not.toBe(true);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
   it("prefetches a loading shell when a search-agnostic shell already covers another query", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
@@ -1996,10 +2651,10 @@ describe("Link prefetch scheduling", () => {
 
     try {
       const { getPrefetchCache, prefetchRscResponse } =
-        await import("../packages/vinext/src/shims/navigation.js");
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       prefetchRscResponse(
         "/viewport-prefetch-target?searchParam=a_PPR&_rsc=first",
-        Promise.resolve(new Response("target-page-with-search-param")),
+        Promise.resolve(createFlightResponse("target-page-with-search-param")),
         null,
         null,
         undefined,
@@ -2097,7 +2752,8 @@ describe("Link prefetch scheduling", () => {
       expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
         null,
       );
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entry = Array.from(getPrefetchCache().values())[0];
       expect(entry?.cacheForNavigation).toBe(true);
       expect(entry?.optimisticRouteShell).toBe(false);
@@ -2139,7 +2795,8 @@ describe("Link prefetch scheduling", () => {
       expect(headers?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
       expect(headers?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("1");
 
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entry = Array.from(getPrefetchCache().values())[0];
       expect(entry?.cacheForNavigation).toBe(false);
       expect(entry?.optimisticRouteShell).toBe(true);
@@ -2173,7 +2830,7 @@ describe("Link prefetch scheduling", () => {
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
-      href: "/products/1",
+      href: "/clothing/1",
       nodeEnv: "production",
     });
 
@@ -2181,7 +2838,8 @@ describe("Link prefetch scheduling", () => {
       observer.dispatchIntersectingEntry(result.anchor);
       await waitForFetchCalls(result.fetch, 1);
 
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entry = Array.from(getPrefetchCache().values())[0];
       await entry?.pending;
 
@@ -2192,35 +2850,118 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
-  it("honors a zero response stale time for automatic dynamic full prefetches", async () => {
-    vi.stubEnv("__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME", "0");
-    vi.stubEnv("__NEXT_CLIENT_ROUTER_STATIC_STALETIME", "300");
-    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
-    const observer = stubIntersectionObserver();
+  it("keeps an automatic full prefetch whose page rendered dynamically as learning-only", async () => {
+    // Next.js prefetches only the route tree of a page it renders dynamically,
+    // keeps it for the static period, and fetches the page on navigation,
+    // whatever staleTimes.dynamic is.
+    for (const dynamicStaleTime of ["0", "30"]) {
+      vi.stubEnv("__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME", dynamicStaleTime);
+      vi.stubEnv("__NEXT_CLIENT_ROUTER_STATIC_STALETIME", "300");
+      vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      const observer = stubIntersectionObserver();
 
-    const result = await renderIsolatedLink({
-      href: "/products/1",
-      nodeEnv: "production",
-    });
-    result.fetch.mockResolvedValueOnce(
-      new Response("", { headers: { [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "0" } }),
-    );
+      const result = await renderIsolatedLink({
+        href: "/clothing/1",
+        nodeEnv: "production",
+      });
+      result.fetch.mockResolvedValueOnce(
+        createFlightResponse("", { [VINEXT_DYNAMIC_STALE_TIME_HEADER]: dynamicStaleTime }),
+      );
 
-    try {
-      observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        await waitForFetchCalls(result.fetch, 1);
 
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
-      const entry = Array.from(getPrefetchCache().values())[0];
-      await entry?.pending;
+        const { getPrefetchCache } =
+          await import("../packages/vinext/src/shims/app-router-navigation.js");
+        const entry = Array.from(getPrefetchCache().values())[0];
+        await entry?.pending;
 
-      expect(entry?.cacheForNavigation).toBe(true);
-      expect(entry?.expiresAt).toBe(1_000_000);
-    } finally {
-      result.restoreNodeEnv();
+        expect(entry?.cacheForNavigation).toBe(false);
+        expect(entry?.expiresAt).toBe(1_300_000);
+
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        result.restoreNodeEnv();
+      }
     }
   });
+  it("upgrades a learning-only full prefetch to a full prefetch on unstable_dynamicOnHover intent", async () => {
+    for (const settledBeforeHover of [true, false]) {
+      for (const [dynamicStaleTime, expiresAt] of [
+        ["0", 1_300_000],
+        ["30", 1_030_000],
+      ] as const) {
+        vi.stubEnv("__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME", dynamicStaleTime);
+        vi.stubEnv("__NEXT_CLIENT_ROUTER_STATIC_STALETIME", "300");
+        vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+        const observer = stubIntersectionObserver();
 
+        const result = await renderIsolatedLink({
+          href: "/clothing/1",
+          nodeEnv: "production",
+          props: { unstable_dynamicOnHover: true },
+        });
+        let respond!: () => void;
+        result.fetch.mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            respond = () =>
+              resolve(
+                createFlightResponse("", {
+                  [VINEXT_DYNAMIC_STALE_TIME_HEADER]: dynamicStaleTime,
+                }),
+              );
+          }),
+        );
+
+        try {
+          observer.dispatchIntersectingEntry(result.anchor);
+          await waitForFetchCalls(result.fetch, 1);
+          const { getPrefetchCache } =
+            await import("../packages/vinext/src/shims/app-router-navigation.js");
+          const entry = Array.from(getPrefetchCache().values())[0];
+          if (settledBeforeHover) {
+            respond();
+            await entry?.pending;
+            expect(entry?.cacheForNavigation).toBe(false);
+          }
+
+          result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+          await flushPrefetchTasks();
+          respond();
+          await entry?.pending;
+
+          if (settledBeforeHover) {
+            // Like Next.js's FetchStrategy.Full upgrade, the page that
+            // rendered dynamically is fetched again rather than reused.
+            expect(entry?.cacheForNavigation).toBe(false);
+            const replacement = await vi.waitFor(() => {
+              const next = Array.from(getPrefetchCache().values()).find(
+                (candidate) => candidate !== entry && candidate.prefetchKind === "navigation",
+              );
+              expect(next).toBeDefined();
+              return next;
+            });
+            await replacement?.pending;
+            expect(Array.from(getPrefetchCache().values())).not.toContain(entry);
+            expect(replacement?.cacheForNavigation).toBe(true);
+            // The replacement renders the page, not another shell.
+            const replacementHeaders = new Headers(
+              (result.fetch.mock.calls.at(-1)?.[1] as RequestInit | undefined)?.headers,
+            );
+            expect(replacementHeaders.get("next-router-prefetch")).toBeNull();
+            expect(replacementHeaders.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBeNull();
+          } else {
+            expect(entry).toMatchObject({ cacheForNavigation: true, expiresAt });
+          }
+        } finally {
+          result.restoreNodeEnv();
+        }
+      }
+    }
+  });
   it("full-prefetches visible dynamic links when prefetch is explicitly true", async () => {
     const observer = stubIntersectionObserver();
 
@@ -2259,6 +3000,62 @@ describe("Link prefetch scheduling", () => {
       expect(
         (shellFetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER),
       ).toBe(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("fulfills an explicit full Link prefetch from a recent navigation's visited response instead of fetching", async () => {
+    // Ported from Next.js: test/e2e/app-dir/segment-cache/force-stale/force-stale.test.ts
+    // ("during a "full" prefetch, read from bfcache before issuing new prefetch request")
+    const now = 1_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/blog/hello",
+      nodeEnv: "production",
+      props: { prefetch: true },
+    });
+
+    try {
+      const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const visitedResponse = {
+        buffer: new TextEncoder().encode("visited").buffer,
+        contentType: "text/x-component",
+        dynamicStaleTimeSeconds: 0,
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: "/blog/hello",
+      };
+      const navigatedAt = now - navigation.PREFETCH_CACHE_TTL + 1;
+      const readVisitedResponseForFullPrefetch = vi.fn(() => ({
+        navigatedAt,
+        navigationFreshUntil: null,
+        response: visitedResponse,
+      }));
+      const runtime = Reflect.get(
+        window,
+        Symbol.for("vinext.navigationRuntime"),
+      ) as NavigationRuntime;
+      runtime.functions.readVisitedResponseForFullPrefetch = readVisitedResponseForFullPrefetch;
+
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks(
+        () =>
+          readVisitedResponseForFullPrefetch.mock.calls.length > 0 ||
+          result.fetch.mock.calls.length > 0,
+      );
+
+      // The visited response fulfills the prefetch, even though its dynamic
+      // stale time of zero rules out a navigation reuse.
+      expect(readVisitedResponseForFullPrefetch).toHaveBeenCalledTimes(1);
+      expect(result.fetch).not.toHaveBeenCalled();
+      const seeded = Array.from(navigation.getPrefetchCache().values()).find(
+        (entry) => entry.snapshot === visitedResponse,
+      );
+      expect(seeded?.cacheForNavigation).toBe(true);
+      expect(seeded?.expiresAt).toBe(navigatedAt + navigation.PREFETCH_CACHE_TTL);
     } finally {
       result.restoreNodeEnv();
     }
@@ -2349,7 +3146,7 @@ describe("Link prefetch scheduling", () => {
       nodeEnv: "production",
       props: { prefetch: true },
     });
-    const navigation = await import("../packages/vinext/src/shims/navigation.js");
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
     let resolveLearningPrefetch!: (response: Response) => void;
     result.fetch.mockImplementationOnce(
       () =>
@@ -2495,7 +3292,7 @@ describe("Link prefetch scheduling", () => {
     const { createRscRequestHeaders, createRscRequestUrl } =
       await import("../packages/vinext/src/server/app-rsc-cache-busting.js");
     const { consumePrefetchResponse, getPrefetchCache, getPrefetchedUrls } =
-      await import("../packages/vinext/src/shims/navigation.js");
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
     const rscUrl = await createRscRequestUrl("/intent-prefetch-target", createRscRequestHeaders());
     const snapshot = {
       buffer: new TextEncoder().encode("flight").buffer,
@@ -2542,7 +3339,7 @@ describe("Link prefetch scheduling", () => {
       nodeEnv: "production",
     });
     const { getPrefetchCache, getPrefetchedUrls } =
-      await import("../packages/vinext/src/shims/navigation.js");
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
@@ -2583,11 +3380,12 @@ describe("Link prefetch scheduling", () => {
       nodeEnv: "production",
       props: { unstable_dynamicOnHover: true },
     });
-    const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+    const { getPrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
 
     result.fetch
       .mockImplementationOnce(() => shellPromise)
-      .mockImplementationOnce(() => Promise.resolve(new Response("full")));
+      .mockImplementationOnce(() => Promise.resolve(createFlightResponse("full")));
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
@@ -2609,7 +3407,7 @@ describe("Link prefetch scheduling", () => {
       if (resolveShell === undefined) {
         throw new Error("Expected shell prefetch resolver");
       }
-      resolveShell(new Response(shellBody));
+      resolveShell(createFlightResponse(shellBody));
       await flushPrefetchTasks();
       expect(result.fetch).toHaveBeenCalledTimes(1);
 
@@ -2727,6 +3525,11 @@ describe("Link prefetch scheduling", () => {
       );
       const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
       const headers = fetchInit?.headers as Headers | undefined;
+      const input = result.fetch.mock.calls[0]?.[0];
+      expect(typeof input).toBe("string");
+      if (typeof input === "string") {
+        expect(new URL(input, "https://example.com").searchParams.get("_rsc")).not.toBe("");
+      }
       expect(headers?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       );
@@ -2754,7 +3557,7 @@ describe("Link prefetch scheduling", () => {
       });
       result.fetch
         .mockImplementationOnce(() => routeTreeResponse)
-        .mockImplementation(() => Promise.resolve(new Response("")));
+        .mockImplementation(() => Promise.resolve(createFlightResponse("")));
 
       observer.dispatchIntersectingEntry(result.anchor);
       await waitForFetchCalls(result.fetch, 1);
@@ -2764,7 +3567,8 @@ describe("Link prefetch scheduling", () => {
       expect(routeTreeHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBeNull();
       expect(routeTreeHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
       expect(routeTreeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const routeTreeEntry = Array.from(getPrefetchCache().values()).find(
         (entry) => entry.prefetchKind === "route-tree",
       );
@@ -2775,7 +3579,7 @@ describe("Link prefetch scheduling", () => {
       await flushPrefetchTasks();
       expect(result.fetch).toHaveBeenCalledTimes(1);
 
-      releaseRouteTree?.(new Response(""));
+      releaseRouteTree?.(createFlightResponse(""));
       await waitForFetchCalls(result.fetch, 2);
 
       expect(result.fetch).toHaveBeenCalledTimes(2);
@@ -2818,7 +3622,9 @@ describe("Link prefetch scheduling", () => {
       });
       result.fetch
         .mockImplementationOnce(() => routeTreeResponse)
-        .mockImplementation(() => Promise.resolve(new Response("concrete root-param page")));
+        .mockImplementation(() =>
+          Promise.resolve(createFlightResponse("concrete root-param page")),
+        );
 
       observer.dispatchIntersectingEntry(result.anchor);
       await waitForFetchCalls(result.fetch, 1);
@@ -2828,7 +3634,7 @@ describe("Link prefetch scheduling", () => {
       expect(routeTreeHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
       expect(routeTreeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
 
-      releaseRouteTree?.(new Response(""));
+      releaseRouteTree?.(createFlightResponse(""));
       await waitForFetchCalls(result.fetch, 2);
 
       expectCanonicalRscFetchCall(
@@ -2844,7 +3650,8 @@ describe("Link prefetch scheduling", () => {
       expect(typeof pageRequestUrl).toBe("string");
       expect(pageRequestUrl as string).not.toContain("%5Bvalue%5D");
 
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const navigationEntry = Array.from(getPrefetchCache().values()).find(
         (entry) => entry.prefetchKind === "navigation",
       );
@@ -2862,7 +3669,8 @@ describe("Link prefetch scheduling", () => {
       nodeEnv: "production",
       props: { unstable_dynamicOnHover: true },
     });
-    const { invalidatePrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+    const { invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
@@ -2884,7 +3692,8 @@ describe("Link prefetch scheduling", () => {
       expect(
         (hoverFetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER),
       ).toBeNull();
-      const { getPrefetchCache } = await import("../packages/vinext/src/shims/navigation.js");
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
       const entries = Array.from(getPrefetchCache().values());
       expect(entries).toEqual(
         expect.arrayContaining([
@@ -2906,6 +3715,102 @@ describe("Link prefetch scheduling", () => {
           priority: "low",
         }),
       );
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("promotes only prefetch entries for the hovered // pathname on the app origin", async () => {
+    stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/.//attacker.example/z",
+      nodeEnv: "production",
+      props: { unstable_dynamicOnHover: true },
+    });
+    const { createRscRequestHeaders, createRscRequestUrl } =
+      await import("../packages/vinext/src/server/app-rsc-cache-busting.js");
+    const { getPrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const targetRscUrl = await createRscRequestUrl(
+      "/.//attacker.example/z",
+      createRscRequestHeaders(),
+    );
+    // A rendered-path alias key for a different page whose path starts with
+    // "//". Resolved against the page URL it would read as pathname
+    // "//attacker.example/z" on host "a".
+    const otherPageKey = "//a//attacker.example/z";
+    const createEntry = () => ({
+      cacheForNavigation: false,
+      outcome: "cache-seeded" as const,
+      snapshot: {
+        buffer: new TextEncoder().encode("flight").buffer,
+        contentType: "text/x-component",
+        mountedSlotsHeader: null,
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: targetRscUrl,
+      },
+      timestamp: Date.now(),
+    });
+
+    try {
+      getPrefetchCache().set(targetRscUrl, createEntry());
+      getPrefetchCache().set(otherPageKey, createEntry());
+
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+
+      expect(getPrefetchCache().get(targetRscUrl)?.cacheForNavigation).toBe(true);
+      expect(getPrefetchCache().get(otherPageKey)?.cacheForNavigation).toBe(false);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("promotes only prefetch entries from the hovered Link's interception and slot context", async () => {
+    stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/photos/1",
+      nodeEnv: "production",
+      props: { unstable_dynamicOnHover: true },
+    });
+    const { createRscRequestHeaders, createRscRequestUrl } =
+      await import("../packages/vinext/src/server/app-rsc-cache-busting.js");
+    const { getPrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const targetRscUrl = await createRscRequestUrl("/photos/1", createRscRequestHeaders());
+    const createEntry = (mountedSlotsHeader: string | null) => ({
+      cacheForNavigation: false,
+      mountedSlotsHeader,
+      outcome: "cache-seeded" as const,
+      snapshot: {
+        buffer: new TextEncoder().encode("flight").buffer,
+        contentType: "text/x-component",
+        mountedSlotsHeader,
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: targetRscUrl,
+      },
+      timestamp: Date.now(),
+    });
+    const interceptedKey = `${targetRscUrl}\0/feed`;
+    // Mounted slots change only the cache-busting `_rsc` value.
+    const otherSlotsUrl = new URL(targetRscUrl, "http://localhost");
+    otherSlotsUrl.searchParams.set("_rsc", "slots");
+    const otherSlotsKey = `${otherSlotsUrl.pathname}${otherSlotsUrl.search}`;
+    expect(otherSlotsKey).not.toBe(targetRscUrl);
+
+    try {
+      getPrefetchCache().set(targetRscUrl, createEntry(null));
+      getPrefetchCache().set(interceptedKey, createEntry(null));
+      getPrefetchCache().set(otherSlotsKey, createEntry("modal"));
+
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+
+      expect(getPrefetchCache().get(targetRscUrl)?.cacheForNavigation).toBe(true);
+      expect(getPrefetchCache().get(interceptedKey)?.cacheForNavigation).toBe(false);
+      expect(getPrefetchCache().get(otherSlotsKey)?.cacheForNavigation).toBe(false);
     } finally {
       result.restoreNodeEnv();
     }
@@ -3271,9 +4176,9 @@ describe("Link prefetch scheduling", () => {
     const actualLoader = vi.fn(async () => ({ default: null }));
     const result = await renderIsolatedLink({
       appNavigation: false,
-      href: "/actual",
+      href: "/actual?source=1",
       nodeEnv: "production",
-      props: { as: "/masked" },
+      props: { as: "/masked?visible=1" },
       windowOverrides: {
         __NEXT_DATA__: {
           buildId: "build-id",
@@ -3282,7 +4187,7 @@ describe("Link prefetch scheduling", () => {
             pageModuleUrl: "/_next/static/chunks/pages/current.js",
           },
         },
-        __VINEXT_MIDDLEWARE_MATCHER__: ["/masked"],
+        __VINEXT_MIDDLEWARE_MATCHER__: compileClientMiddlewareMatchers(["/masked"]),
         __VINEXT_PAGE_LOADERS__: {
           "/actual": actualLoader,
         },
@@ -3306,7 +4211,7 @@ describe("Link prefetch scheduling", () => {
       expect(actualLoader).toHaveBeenCalled();
       expect(result.fetch).toHaveBeenCalledTimes(2);
       for (const call of result.fetch.mock.calls) {
-        expect(call[0]).toBe("/_next/data/build-id/masked.json");
+        expect(call[0]).toBe("/_next/data/build-id/masked.json?source=1");
         expect(call[1]?.headers).toMatchObject({
           Accept: "application/json",
           purpose: "prefetch",
@@ -3315,6 +4220,61 @@ describe("Link prefetch scheduling", () => {
         });
       }
       expect(result.pagePrefetchLinks).toEqual([]);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("does not prefetch a masked Pages link with a dangerous hidden route", async () => {
+    const observer = stubIntersectionObserver();
+    const rootLoader = vi.fn(async () => ({ default: null }));
+    const result = await renderIsolatedLink({
+      appNavigation: false,
+      href: "javascript:alert(1)",
+      nodeEnv: "production",
+      props: { as: "/safe" },
+      windowOverrides: {
+        __NEXT_DATA__: { buildId: "build-id" },
+        __VINEXT_PAGE_LOADERS__: { "/": rootLoader },
+        __VINEXT_PAGE_PATTERNS__: ["/"],
+        __VINEXT_PAGES_SSG_PATTERNS__: ["/"],
+        __VINEXT_PAGES_SSP_PATTERNS__: [],
+      },
+    });
+
+    try {
+      expect(observer.observe).not.toHaveBeenCalled();
+      observer.dispatchIntersectingEntry(result.anchor, true);
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+
+      expect(rootLoader).not.toHaveBeenCalled();
+      expect(result.fetch).not.toHaveBeenCalled();
+      expect(result.pagePrefetchLinks).toEqual([]);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches an App link by a safe as when its hidden href is dangerous", async () => {
+    vi.stubEnv("__VINEXT_HAS_PAGES_ROUTER", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "javascript:alert(1)",
+      nodeEnv: "production",
+      props: { as: "/viewport-prefetch-target" },
+    });
+
+    try {
+      expect(observer.observe).toHaveBeenCalledWith(result.anchor);
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      expectCanonicalRscFetchCall(
+        result.fetch.mock.calls[0],
+        "/viewport-prefetch-target",
+        expect.objectContaining({ priority: "low" }),
+      );
     } finally {
       result.restoreNodeEnv();
     }
@@ -3338,7 +4298,7 @@ describe("Link prefetch scheduling", () => {
             pageModuleUrl: "/_next/static/chunks/pages/current.js",
           },
         },
-        __VINEXT_MIDDLEWARE_MATCHER__: ["/:path*"],
+        __VINEXT_MIDDLEWARE_MATCHER__: compileClientMiddlewareMatchers(["/:path*"]),
         __VINEXT_PAGE_LOADERS__: {
           "/dynamic-no-cache/[id]": dynamicLoader,
         },
@@ -3393,7 +4353,7 @@ describe("Link prefetch scheduling", () => {
             pageModuleUrl: "/_next/static/chunks/pages/current.js",
           },
         },
-        __VINEXT_MIDDLEWARE_MATCHER__: ["/masked"],
+        __VINEXT_MIDDLEWARE_MATCHER__: compileClientMiddlewareMatchers(["/masked"]),
         __VINEXT_PAGE_LOADERS__: {
           "/actual": actualLoader,
         },

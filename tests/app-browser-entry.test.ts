@@ -4,14 +4,14 @@ import {
   createDevOnCaughtError,
   createOnUncaughtError,
   createProdOnCaughtError,
-  prodOnCaughtError,
-  prodOnRecoverableError,
+  createProdOnRecoverableError,
 } from "../packages/vinext/src/server/app-browser-error.js";
 import {
   clearAppNavigationFailureTarget,
   handleAppNavigationFailure,
   stageAppNavigationFailureTarget,
 } from "../packages/vinext/src/client/app-nav-failure-handler.js";
+import { BailoutToCSRError } from "../packages/vinext/src/shims/navigation-errors.js";
 import { applyServerActionResultDecision } from "../packages/vinext/src/server/app-browser-server-action-navigation.js";
 import {
   createDiscardedServerActionRefreshScheduler,
@@ -25,11 +25,12 @@ import {
   shouldSyncServerActionHttpFallbackHead,
   shouldScheduleRefreshForDiscardedServerAction,
 } from "../packages/vinext/src/server/app-browser-action-result.js";
+import { RSC_FORM_STATE_GLOBAL } from "../packages/vinext/src/client/browser-globals.js";
 import {
-  RSC_FORM_STATE_GLOBAL,
   consumeInitialFormState,
   createVinextHydrateRootOptions,
   hydrateRootInTransition,
+  resolveFetchedHydrationLocation,
 } from "../packages/vinext/src/server/app-browser-hydration.js";
 import { createAppBrowserNavigationController } from "../packages/vinext/src/server/app-browser-navigation-controller.js";
 import { shouldRecoverSamePathSearchCommitOnResponseCompletion } from "../packages/vinext/src/server/app-browser-navigation-response.js";
@@ -39,10 +40,14 @@ import {
   prepareConsumedPrefetchResponseForPublication,
   resolvePrefetchNavigationResponseUrl,
 } from "../packages/vinext/src/server/app-browser-prefetch-response.js";
-import { createVisitedResponseCacheEntry } from "../packages/vinext/src/server/app-visited-response-cache.js";
+import {
+  createVisitedResponseCacheEntry,
+  isVisitedResponseCacheEntryForPreviousNextUrl,
+} from "../packages/vinext/src/server/app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
   restoreSynchronousPopstateScrollPosition,
+  shouldCommitPopstateUrlWithoutNavigation,
 } from "../packages/vinext/src/server/app-browser-popstate.js";
 import {
   VINEXT_RSC_COMPATIBILITY_ID_HEADER,
@@ -64,6 +69,7 @@ import {
   formatViteOpenInEditorFile,
   installReactRefreshErrorRecovery,
   normalizeViteHmrError,
+  selectUnreportedInitialDevServerErrors,
 } from "../packages/vinext/src/client/dev-error-overlay.js";
 import {
   dismissOverlay,
@@ -75,9 +81,10 @@ import {
   APP_CACHE_ENTRY_REUSE_PROOF_KEY,
   APP_ARTIFACT_COMPATIBILITY_KEY,
   AppElementsWire,
-  APP_LAYOUT_FLAGS_KEY,
   APP_ROOT_LAYOUT_KEY,
+  APP_ROUTE_HEAD_ID_PREFIX,
   APP_ROUTE_KEY,
+  APP_STREAMING_METADATA_BODY_ID_PREFIX,
   APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_SKIPPED_LAYOUT_IDS_KEY,
   UNMATCHED_SLOT,
@@ -88,36 +95,53 @@ import {
   type AppElementsInterception,
   type AppElementsSlotBinding,
 } from "../packages/vinext/src/server/app-elements.js";
-import { createClientNavigationRenderSnapshot } from "../packages/vinext/src/shims/navigation.js";
+import { createMountedSlotToken } from "../packages/vinext/src/server/app-mounted-slots-header.js";
+import {
+  createClientNavigationRenderSnapshot,
+  type ClientNavigationRenderSnapshot,
+} from "../packages/vinext/src/shims/navigation.js";
 import {
   beginAppRouterScrollIntent,
   clearAppRouterScrollIntent,
+  getPendingAppRouterScrollIntent,
+  isLatestAppRouterScrollIntent,
 } from "../packages/vinext/src/shims/app-router-scroll-state.js";
+import * as appRouterNavigationShim from "../packages/vinext/src/shims/app-router-navigation.js";
 import * as navigationShim from "../packages/vinext/src/shims/navigation.js";
 import {
   createBfcacheSegmentIdentityMap,
+  createAppOwnedHistoryState,
+  createExternalHistoryStatePreservingMetadata,
   createHistoryStateWithNavigationMetadata,
   createHistoryStateWithPreviousNextUrl,
+  createHistoryStateWithTreeSnapshotId,
   createInitialBfcacheIdMap,
   createNextBfcacheIdMap,
+  COMMITTED_CACHE_APP_NAVIGATION_PAYLOAD_ORIGIN,
   FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
   VISITED_CACHE_APP_NAVIGATION_PAYLOAD_ORIGIN,
   createPendingNavigationCommit,
   isCompleteAppPayloadMetadata,
   isCacheRestorableAppPayloadMetadata,
   isHistoryStateBfcacheVersionCurrent,
+  isExternalHistoryState,
+  readHistoryStateActiveRoutePaths,
   readHistoryStateBfcacheIds,
   readHistoryStateBfcacheVersion,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
   resolveInterceptionContextFromPreviousNextUrl,
+  resolveNavigationInterceptionSource,
+  resolveActiveRoutePaths,
   resolveHistoryTraversalIntent,
   resolveServerActionRequestState,
   resolvePendingNavigationCommitDispositionDecision,
+  type AppNavigationPayloadOrigin,
   type AppRouterState,
   type OperationLane,
 } from "../packages/vinext/src/server/app-browser-state.js";
 import { createInitialBfcacheMaps } from "../packages/vinext/src/server/app-bfcache-identity.js";
+import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
 import { createArtifactCompatibilityEnvelope } from "../packages/vinext/src/server/artifact-compatibility.js";
 import {
   HistoryStateSnapshotCache,
@@ -140,7 +164,14 @@ import {
   NavigationTraceTransactionCodes,
   createNavigationTrace,
 } from "../packages/vinext/src/server/navigation-trace.js";
-import { navigationPlanner } from "../packages/vinext/src/server/navigation-planner.js";
+import {
+  navigationPlanner,
+  type InterceptionSourceIdentity,
+} from "../packages/vinext/src/server/navigation-planner.js";
+import {
+  resolveCommittedInterceptionSource,
+  resolveHeldRetainedElementIds,
+} from "../packages/vinext/src/server/app-retained-elements.js";
 import { createCacheEntryReuseProof } from "../packages/vinext/src/server/cache-proof.js";
 import {
   ACTION_REVALIDATED_HEADER,
@@ -235,7 +266,6 @@ function createState(overrides: Partial<AppRouterState> = {}): AppRouterState {
     elements: createResolvedElements("route:/initial", "/"),
     interception: null,
     layoutIds: [AppElementsWire.encodeLayoutId("/")],
-    layoutFlags: {},
     navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/initial", {}),
     renderId: 0,
     activeOperation: null,
@@ -481,9 +511,12 @@ function createRootChangeRouteManifest(
 
 type TestPendingDispositionOptions = {
   activeNavigationId: number;
+  currentActiveOperation?: AppRouterState["activeOperation"];
   currentRootLayoutTreePath: string | null;
   currentVisibleCommitVersion: number;
   nextRootLayoutTreePath: string | null;
+  // Omitted for an HMR-shaped operation, which carries no navigation id.
+  pendingNavigationId?: number | null;
   renderId?: number;
   startedNavigationId: number;
   startedVisibleCommitVersion: number;
@@ -497,6 +530,7 @@ async function resolveTestPendingNavigationCommitDispositionDecision(
     visibleCommitVersion: options.startedVisibleCommitVersion,
   });
   const currentState = createState({
+    activeOperation: options.currentActiveOperation ?? null,
     rootLayoutTreePath: options.currentRootLayoutTreePath,
     visibleCommitVersion: options.currentVisibleCommitVersion,
   });
@@ -506,6 +540,10 @@ async function resolveTestPendingNavigationCommitDispositionDecision(
     nextElements: Promise.resolve(
       createResolvedElements("route:/dashboard", options.nextRootLayoutTreePath),
     ),
+    navigationId:
+      options.pendingNavigationId === null
+        ? undefined
+        : (options.pendingNavigationId ?? options.startedNavigationId),
     navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dashboard", {}),
     operationLane: "navigation",
     renderId: options.renderId ?? options.startedNavigationId,
@@ -519,6 +557,36 @@ async function resolveTestPendingNavigationCommitDispositionDecision(
     routeManifest: createRouteManifestForPendingCommit(currentState, pending),
     startedNavigationId: options.startedNavigationId,
   });
+}
+
+function noopCommitEffect() {
+  return { writeHistory: () => {}, publish: () => {} };
+}
+
+function createCommitEffectMock() {
+  return { writeHistory: vi.fn(), publish: vi.fn() };
+}
+
+function expectCommitEffectNotRun(commitEffect: ReturnType<typeof createCommitEffectMock>) {
+  expect(commitEffect.writeHistory).not.toHaveBeenCalled();
+  expect(commitEffect.publish).not.toHaveBeenCalled();
+}
+
+function expectCommitEffectRunOnce(
+  commitEffect: ReturnType<typeof createCommitEffectMock>,
+  commit?: { keepCurrentUrl: boolean; releaseSnapshot: boolean },
+) {
+  if (commit) {
+    expect(commitEffect.writeHistory).toHaveBeenCalledExactlyOnceWith({
+      keepCurrentUrl: commit.keepCurrentUrl,
+    });
+    expect(commitEffect.publish).toHaveBeenCalledExactlyOnceWith({
+      releaseSnapshot: commit.releaseSnapshot,
+    });
+  } else {
+    expect(commitEffect.writeHistory).toHaveBeenCalledTimes(1);
+    expect(commitEffect.publish).toHaveBeenCalledTimes(1);
+  }
 }
 
 function createControllerHarness(
@@ -585,7 +653,7 @@ async function dispatchTestNavigationPayload(options: {
   const commitDispatched = options.waitForNextVisibleCommitDispatch();
   void options.controller.renderNavigationPayload({
     actionType: "navigate",
-    createNavigationCommitEffect: () => () => {},
+    createNavigationCommitEffect: noopCommitEffect,
     historyUpdateMode: "push",
     navigationCommitKind: options.navigationCommitKind,
     navigationInitiationState: options.navigationInitiationState,
@@ -609,7 +677,6 @@ type ApprovedTestCommitOptions = {
   interception?: AppElementsInterception | null;
   interceptionContext?: string | null;
   layoutIds?: readonly string[];
-  layoutFlags?: AppRouterState["layoutFlags"];
   navigationSnapshot?: AppRouterState["navigationSnapshot"];
   operationLane?: OperationLane;
   previousNextUrl?: string | null;
@@ -635,7 +702,6 @@ async function applyApprovedTestCommit(
         options.rootLayoutTreePath,
         options.interceptionContext ?? null,
         {
-          [APP_LAYOUT_FLAGS_KEY]: options.layoutFlags ?? {},
           ...options.extraEntries,
         },
         options.layoutIds,
@@ -974,6 +1040,20 @@ describe("app browser entry navigation scheduling", () => {
     ).toBe("/rewrite?_rsc=prefetch-digest");
   });
 
+  it("keeps same-origin prefetch response pathnames that start with // on the app origin", () => {
+    const responseUrl = resolvePrefetchNavigationResponseUrl({
+      additionalRscUrls: [],
+      origin: "https://example.com",
+      responseUrl: "https://example.com//a//attacker.example/z?_rsc=prefetch-digest",
+      visibleRscUrl: "/.//a//attacker.example/z",
+    });
+
+    expect(responseUrl).toBe("/.//a//attacker.example/z?_rsc=prefetch-digest");
+    expect(new URL(responseUrl, "https://example.com/current").href).toBe(
+      "https://example.com//a//attacker.example/z?_rsc=prefetch-digest",
+    );
+  });
+
   it("preserves cross-origin prefetch response URLs for navigation validation", () => {
     expect(
       resolvePrefetchNavigationResponseUrl({
@@ -994,7 +1074,7 @@ describe("app browser entry navigation scheduling", () => {
         currentHref: "/target?tab=1#details",
         origin: "https://example.com",
         responseCompatibilityId: null,
-        responseUrl: "https://example.com/target.rsc?tab=1&_rsc=stale",
+        responseUrl: "https://example.com/target?tab=1&_rsc=stale",
       }),
     ).toEqual({
       hardNavigationTarget: "/target?tab=1#details",
@@ -1007,10 +1087,25 @@ describe("app browser entry navigation scheduling", () => {
         currentHref: "/target/",
         origin: "https://example.com",
         responseCompatibilityId: "compat-b",
-        responseUrl: "https://example.com/target.rsc?_rsc=stale",
+        responseUrl: "https://example.com/target?_rsc=stale",
       }),
     ).toEqual({
       hardNavigationTarget: "/target/",
+      kind: "hard-navigate",
+    });
+
+    // A "//" pathname keeps its "/." prefix so the hard navigation stays on
+    // the app origin.
+    expect(
+      resolveRscCompatibilityNavigationDecision({
+        clientCompatibilityId: "compat-a",
+        currentHref: "/.//other.test/out",
+        origin: "https://example.com",
+        responseCompatibilityId: "compat-b",
+        responseUrl: "https://example.com//other.test/out?_rsc=stale",
+      }),
+    ).toEqual({
+      hardNavigationTarget: "/.//other.test/out",
       kind: "hard-navigate",
     });
   });
@@ -1024,7 +1119,7 @@ describe("app browser entry navigation scheduling", () => {
         currentHref: "/target",
         origin: "https://example.com",
         responseCompatibilityId: "compat-a",
-        responseUrl: "https://example.com/target.rsc?_rsc=fresh",
+        responseUrl: "https://example.com/target?_rsc=fresh",
       }),
     ).toEqual({ kind: "compatible" });
   });
@@ -1091,8 +1186,8 @@ describe("app browser entry navigation scheduling", () => {
   it("creates replayable cached RSC snapshots with compatibility IDs", async () => {
     stubWindow("https://example.com/current");
 
-    const responseUrl = "https://example.com/target.rsc?_rsc=fresh";
-    const snapshot = navigationShim.createCachedRscResponseSnapshot(
+    const responseUrl = "https://example.com/target?_rsc=fresh";
+    const snapshot = appRouterNavigationShim.createCachedRscResponseSnapshot(
       new Response("unused", {
         headers: {
           "content-type": "text/x-component",
@@ -1117,7 +1212,7 @@ describe("app browser entry navigation scheduling", () => {
       }),
     ).toEqual({ kind: "compatible" });
 
-    const replayed = navigationShim.restoreRscResponse(snapshot);
+    const replayed = appRouterNavigationShim.restoreRscResponse(snapshot);
     expect(replayed.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("compat-a");
     expect(replayed.headers.get(VINEXT_MOUNTED_SLOTS_HEADER)).toBe("children");
     expect(replayed.headers.get(VINEXT_PARAMS_HEADER)).toBe("%7B%22slug%22%3A%22target%22%7D");
@@ -1145,10 +1240,10 @@ describe("app browser entry navigation scheduling", () => {
     expect(resolveServerActionOperationLane("staticAndDynamic")).toBe("refresh");
   });
 
-  it("restores action HTTP fallback errors from response status", () => {
+  it("restores action HTTP fallback errors from response status", async () => {
     // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
-    const fallback = normalizeServerActionThrownValue(new Error("sanitized"), 404);
+    const fallback = await normalizeServerActionThrownValue(new Error("sanitized"), 404);
 
     expect(fallback).toBeInstanceOf(Error);
     if (fallback instanceof Error && "digest" in fallback) {
@@ -1175,10 +1270,17 @@ describe("app browser entry navigation scheduling", () => {
     ).toBe(false);
   });
 
-  it("preserves ordinary server action errors for 500 responses", () => {
+  it("preserves ordinary server action errors for 500 responses", async () => {
     const error = new Error("sanitized action failure");
 
-    expect(normalizeServerActionThrownValue(error, 500)).toBe(error);
+    await expect(normalizeServerActionThrownValue(error, 500)).resolves.toBe(error);
+  });
+
+  it("returns the rejection of a failed action result as the thrown value", async () => {
+    // Next.js sends a failed action's result as a rejected promise.
+    const error = Object.assign(new Error("sanitized action failure"), { digest: "123" });
+
+    await expect(normalizeServerActionThrownValue(Promise.reject(error), 500)).resolves.toBe(error);
   });
 
   it("uses text/plain action response bodies as boundary errors", async () => {
@@ -1512,7 +1614,7 @@ describe("app browser entry navigation scheduling", () => {
     function assertNoTransitionOverride(controller: Controller) {
       void renderCurrentStateNavigationPayload(controller, {
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/initial", {}),
         nextElements: Promise.resolve(createResolvedElements("route:/dashboard", "/")),
@@ -1800,6 +1902,230 @@ describe("app browser entry state helpers", () => {
     expect(pending.action.interception).toEqual(createInterceptionProof("/feed", "/photos/42"));
     expect(pending.action.interceptionContext).toBe("/feed");
     expect(pending.action.previousNextUrl).toBe("/feed");
+  });
+
+  // A payload of the whole intercepting route, for a source without the slot,
+  // carries no interception proof but still renders for that source, so a
+  // refresh or traversal of its entry sends the source again, as Next.js
+  // re-sends previousNextUrl.
+  it("keeps the source of a whole intercepting route for its entry", async () => {
+    const commit = async (
+      wholeInterceptionSource: string | undefined,
+      type: "navigate" | "traverse" = "navigate",
+      interceptionContext = "/club/static",
+    ) => {
+      const state = createState();
+      const pending = await createPendingNavigationCommit({
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        currentState: state,
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/club/static/pics/1", "/", interceptionContext, {
+            "page:/club/static/pics/1": React.createElement("main", null, "pic modal"),
+            ...(wholeInterceptionSource === undefined
+              ? {}
+              : { [AppElementsWire.keys.wholeInterceptionSource]: wholeInterceptionSource }),
+          }),
+        ),
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/club/static/pics/1",
+          {},
+        ),
+        operationLane: type === "traverse" ? "traverse" : "navigation",
+        previousNextUrl: "/club/static",
+        renderId: 1,
+        type,
+      });
+      return { pending, state };
+    };
+
+    for (const type of ["navigate", "traverse"] as const) {
+      const { pending, state } = await commit("/club/static", type);
+      expect(pending.interception).toBeNull();
+      expect(pending.previousNextUrl).toBe("/club/static");
+      expect(pending.action.previousNextUrl).toBe("/club/static");
+      // It commits as an ordinary navigation, under the target's own route.
+      const approval = approvePendingNavigationCommit({
+        activeNavigationId: 1,
+        currentState: state,
+        pending,
+        routeManifest: createRouteManifestForPendingCommit(state, pending),
+        startedNavigationId: 1,
+        targetHref: "https://example.com/club/static/pics/1",
+      });
+      if (approval.approvedCommit === null) throw new Error("Expected approved visible commit");
+      const nextState = applyApprovedVisibleCommit(state, approval.approvedCommit);
+      expect(nextState.routeId).toBe("route:/club/static/pics/1");
+      expect(nextState.interception).toBeNull();
+      expect(nextState.previousNextUrl).toBe("/club/static");
+    }
+    // Without the mark, or with one naming another source, the payload is the
+    // target's own render.
+    expect((await commit(undefined)).pending.previousNextUrl).toBeNull();
+    expect((await commit("/club/other")).pending.previousNextUrl).toBeNull();
+  });
+
+  // A refresh of an intercept opened from an unmatched URL's not-found page
+  // sends /_not-found again and commits the whole intercepting route softly,
+  // as Next.js does when the root layout has no other slot.
+  it("keeps /_not-found as the source when an intercept from a not-found page refreshes", async () => {
+    const createWholeRouteElements = () =>
+      createResolvedElements("route:/photos/1", "/", "/_not-found", {
+        "page:/photos/1": React.createElement("main", null, "photo modal"),
+        [AppElementsWire.keys.wholeInterceptionSource]: "/_not-found",
+      });
+    const navigationSnapshot = createClientNavigationRenderSnapshot(
+      "https://example.com/photos/1",
+      {},
+    );
+    const state = createState({
+      elements: createWholeRouteElements(),
+      interceptionContext: "/_not-found",
+      navigationSnapshot,
+      previousNextUrl: "/_not-found",
+      routeId: "route:/photos/1",
+    });
+    const pending = await createPendingNavigationCommit({
+      payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+      currentState: state,
+      nextElements: Promise.resolve(createWholeRouteElements()),
+      navigationSnapshot,
+      operationLane: "refresh",
+      previousNextUrl: "/_not-found",
+      renderId: 1,
+      type: "navigate",
+    });
+    expect(pending.previousNextUrl).toBe("/_not-found");
+
+    const approval = approvePendingNavigationCommit({
+      activeNavigationId: 1,
+      currentState: state,
+      pending,
+      routeManifest: createRouteManifestForPendingCommit(state, pending),
+      startedNavigationId: 1,
+      targetHref: "https://example.com/photos/1",
+    });
+    if (approval.approvedCommit === null) throw new Error("Expected approved visible commit");
+    const nextState = applyApprovedVisibleCommit(state, approval.approvedCommit);
+    expect(nextState.routeId).toBe("route:/photos/1");
+    expect(nextState.interception).toBeNull();
+    expect(nextState.previousNextUrl).toBe("/_not-found");
+  });
+
+  // A sibling intercept's payload carries no interception proof, but its page
+  // is the intercepting route's own, so its entry keeps the source it was
+  // opened from, /_not-found included, as Next.js re-sends `previousNextUrl`
+  // while its tree holds an interception route.
+  it("keeps the source of a sibling intercept for its entry", async () => {
+    const commit = async (sourcePage: string, interceptionContext: string | null) => {
+      const state = createState();
+      const pending = await createPendingNavigationCommit({
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        currentState: state,
+        nextElements: Promise.resolve(
+          createResolvedElements(
+            "route:/photos/1",
+            "/",
+            interceptionContext,
+            { "page:/photos/1": React.createElement("main", null, "photo") },
+            undefined,
+            [],
+            null,
+            sourcePage,
+          ),
+        ),
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/photos/1",
+          {},
+        ),
+        operationLane: "navigation",
+        previousNextUrl: interceptionContext,
+        renderId: 1,
+        type: "navigate",
+      });
+      return { pending, state };
+    };
+
+    for (const source of ["/_not-found", "/"]) {
+      const { pending, state } = await commit("/(.)photos/[id]/page", source);
+      expect(pending.interception).toBeNull();
+      expect(pending.previousNextUrl).toBe(source);
+      const approval = approvePendingNavigationCommit({
+        activeNavigationId: 1,
+        currentState: state,
+        pending,
+        routeManifest: createRouteManifestForPendingCommit(state, pending),
+        startedNavigationId: 1,
+        targetHref: "https://example.com/photos/1",
+      });
+      if (approval.approvedCommit === null) throw new Error("Expected approved visible commit");
+      const nextState = applyApprovedVisibleCommit(state, approval.approvedCommit);
+      expect(nextState.interception).toBeNull();
+      expect(nextState.previousNextUrl).toBe(source);
+    }
+    // The target's own page keeps no source.
+    expect((await commit("/photos/[id]/page", "/_not-found")).pending.previousNextUrl).toBeNull();
+  });
+
+  // Next.js navigates and prefetches with `nextUrl`, the path of the tree it
+  // rendered. A sibling intercept's or a whole intercepting route's tree stops
+  // at the interception marker, so that is the owner's path with the source's
+  // values. It decides which targets intercept; the entry still sends the
+  // source it keeps, a page the server can check.
+  it("intercepts from an intercepting route's own tree path", () => {
+    const source = (
+      sourcePage: string,
+      previousNextUrl: string,
+      options: { basePath?: string; whole?: boolean; interception?: boolean } = {},
+    ) => {
+      const context = resolveInterceptionContextFromPreviousNextUrl(
+        previousNextUrl,
+        options.basePath,
+      );
+      const resolved = resolveNavigationInterceptionSource(
+        {
+          elements: createResolvedElements(
+            "route:/photos/1",
+            "/",
+            context,
+            options.whole ? { [AppElementsWire.keys.wholeInterceptionSource]: context } : {},
+            undefined,
+            [],
+            options.interception ? createInterceptionProof(context!, "/photos/1") : null,
+            sourcePage,
+          ),
+          previousNextUrl,
+        },
+        options.basePath ?? "",
+      );
+      expect(resolved.previousNextUrl).toBe(previousNextUrl);
+      return resolved.pathname;
+    };
+
+    // Sibling intercepts.
+    expect(source("/(.)photos/[id]/page", "/feed")).toBe("/");
+    expect(source("/(.)photos/[id]/page", "/_not-found")).toBe("/");
+    expect(source("/(.)photos/[id]/page", "/docs/feed", { basePath: "/docs" })).toBe("/docs");
+    expect(source("/(g)/feed/(.)photos/[id]/page", "/feed?tab=1")).toBe("/feed");
+    expect(source("/[team]/(..)photos/[id]/page", "/acme/members")).toBe("/acme");
+    // Whole intercepting routes, through the slot's folders above the marker.
+    expect(
+      source(
+        "/nextjs-compat/intercept-source-group/(shared)/club/[slug]/[album]/(.)tracks/[id]/page",
+        "/nextjs-compat/intercept-source-group/club/static/one",
+        { whole: true },
+      ),
+    ).toBe("/nextjs-compat/intercept-source-group/club/static/one");
+    expect(source("/(g)/(.)photos/[id]/page", "/_not-found", { whole: true })).toBe("/");
+    expect(source("/[slug]/(.)photos/[id]/page", "/_not-found", { whole: true })).toBe(
+      "/_not-found",
+    );
+    // A source page without a marker stops at the owner.
+    expect(source("/(g)/page", "/_not-found", { whole: true })).toBe("/");
+    expect(source("/[slug]/page", "/_not-found", { whole: true })).toBe("/_not-found");
+    expect(source("/club/[slug]/page", "/club/static", { whole: true })).toBe("/club/static");
+    expect(source("/[...rest]/page", "/a/b", { whole: true })).toBe("/a/b");
+    // A slot intercept keeps its source page beneath the modal.
+    expect(source("/feed/page", "/feed", { interception: true })).toBe(null);
   });
 
   it("mints fresh bfcache ids instead of reusing current ids when requested", async () => {
@@ -2130,6 +2456,78 @@ describe("app browser entry state helpers", () => {
       currentVisibleCommitVersion: 1,
       currentRootLayoutTreePath: "/",
       nextRootLayoutTreePath: "/",
+      startedNavigationId: 2,
+      startedVisibleCommitVersion: 0,
+    });
+
+    expect(decision.disposition).toBe("skip");
+    expect(decision.trace.entries[0]?.code).toBe(NavigationTraceReasonCodes.staleOperation);
+  });
+
+  it("commits over a visible commit from a navigation it superseded", async () => {
+    // Rapid same-route clicks: the first navigation's render advances the
+    // version after the second one started. The latest navigation still wins.
+    const decision = await resolveTestPendingNavigationCommitDispositionDecision({
+      activeNavigationId: 2,
+      currentActiveOperation: {
+        id: 1,
+        lane: "navigation",
+        navigationId: 1,
+        startedVisibleCommitVersion: 0,
+        state: "committed",
+        visibleCommitVersion: 1,
+      },
+      currentVisibleCommitVersion: 1,
+      currentRootLayoutTreePath: "/",
+      nextRootLayoutTreePath: "/",
+      startedNavigationId: 2,
+      startedVisibleCommitVersion: 0,
+    });
+
+    expect(decision.disposition).toBe("dispatch");
+  });
+
+  it("commits over a refresh commit that started under an older navigation", async () => {
+    // A server action revalidates, then its caller runs router.back(). React
+    // renders the action's refresh-lane commit after the traversal started;
+    // the traversal still wins.
+    const decision = await resolveTestPendingNavigationCommitDispositionDecision({
+      activeNavigationId: 2,
+      currentActiveOperation: {
+        id: 1,
+        lane: "refresh",
+        navigationId: 1,
+        startedVisibleCommitVersion: 0,
+        state: "committed",
+        visibleCommitVersion: 1,
+      },
+      currentVisibleCommitVersion: 1,
+      currentRootLayoutTreePath: "/",
+      nextRootLayoutTreePath: "/",
+      startedNavigationId: 2,
+      startedVisibleCommitVersion: 0,
+    });
+
+    expect(decision.disposition).toBe("dispatch");
+  });
+
+  it("stays stale for an operation without a navigation id that compares a render id", async () => {
+    // HMR approval passes its render id as startedNavigationId, so an id
+    // ahead of a committed navigation's must not read as superseding it.
+    const decision = await resolveTestPendingNavigationCommitDispositionDecision({
+      activeNavigationId: 2,
+      currentActiveOperation: {
+        id: 1,
+        lane: "navigation",
+        navigationId: 1,
+        startedVisibleCommitVersion: 0,
+        state: "committed",
+        visibleCommitVersion: 1,
+      },
+      currentVisibleCommitVersion: 1,
+      currentRootLayoutTreePath: "/",
+      nextRootLayoutTreePath: "/",
+      pendingNavigationId: null,
       startedNavigationId: 2,
       startedVisibleCommitVersion: 0,
     });
@@ -2760,6 +3158,152 @@ describe("app browser entry state helpers", () => {
     expect(nextState.elements[rootLayoutId]).toBe(nextRootLayout);
   });
 
+  it("keeps the route head across an HMR replacement that carries none", async () => {
+    const rootLayoutId = AppElementsWire.encodeLayoutId("/");
+    const routeId = AppElementsWire.encodeRouteId("/hmr-head", null);
+    const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
+    const currentHead = React.createElement("title", null, "current head");
+    const nextHead = React.createElement("title", null, "next head");
+    const currentState = createState({
+      bfcacheIds: { [rootLayoutId]: "0" },
+      elements: createResolvedElements(
+        routeId,
+        "/",
+        null,
+        {
+          [rootLayoutId]: React.createElement("section", null, "layout"),
+          [routeId]: React.createElement("div", null, "route shell"),
+          [routeHeadId]: currentHead,
+          [AppElementsWire.encodeRouteFallbackId(routeId, 404, 0)]: "current not-found",
+          "page:/hmr-head": React.createElement("main", null, "page"),
+        },
+        [rootLayoutId],
+      ),
+      layoutIds: [rootLayoutId],
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/hmr-head", {}),
+      routeId,
+    });
+    const commitHmr = async (extra: Record<string, React.ReactNode>) => {
+      const pending = await createPendingNavigationCommit({
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        currentState,
+        nextElements: Promise.resolve(
+          createResolvedElements(
+            routeId,
+            "/",
+            null,
+            {
+              [rootLayoutId]: React.createElement("section", null, "layout error"),
+              [routeId]: React.createElement("div", null, "boundary route"),
+              ...extra,
+            },
+            [rootLayoutId],
+          ),
+        ),
+        navigationSnapshot: currentState.navigationSnapshot,
+        operationLane: "hmr",
+        renderId: 16,
+        type: "replace",
+      });
+      const { approvedCommit } = approveHmrVisibleCommit({
+        currentState,
+        pending,
+        routeManifest: createRouteManifestForPendingCommit(currentState, pending),
+        targetHref: "https://example.com/hmr-head",
+      });
+      if (!approvedCommit) throw new Error("Expected HMR visible commit approval");
+      return applyApprovedVisibleCommit(currentState, approvedCommit);
+    };
+
+    // A boundary error's payload carries its head inline in the route it
+    // renders, which HMR replaces with the route the client holds.
+    expect((await commitHmr({})).elements[routeHeadId]).toBe(currentHead);
+    expect((await commitHmr({ [routeHeadId]: nextHead })).elements[routeHeadId]).toBe(nextHead);
+    // So do the kept route's boundary fallbacks.
+    const fallbackId = AppElementsWire.encodeRouteFallbackId(routeId, 404, 0);
+    expect((await commitHmr({})).elements[fallbackId]).toBe("current not-found");
+    expect((await commitHmr({ [fallbackId]: "next not-found" })).elements[fallbackId]).toBe(
+      "next not-found",
+    );
+  });
+
+  // A refresh leaves a mounted slot that shows its default out of its payload,
+  // and the slot stays as Next.js keeps a default segment's content, unless
+  // its owner now renders for other params.
+  it("keeps a default slot a refresh leaves out while its owner keeps its identity", async () => {
+    const rootLayoutId = AppElementsWire.encodeLayoutId("/");
+    const asideSlotId = AppElementsWire.encodeSlotId("aside", "/");
+    const currentAside = React.createElement("aside", null, "aside default");
+    const nextRootLayout = React.createElement("section", null, "next root layout");
+    const bindings = [
+      {
+        ownerLayoutId: rootLayoutId,
+        slotId: asideSlotId,
+        slotName: "aside",
+        state: "default" as const,
+      },
+    ];
+    const currentState = createState({
+      bfcacheIds: { [rootLayoutId]: "0" },
+      elements: createResolvedElements(
+        "route:/settings",
+        "/",
+        null,
+        {
+          [asideSlotId]: currentAside,
+          [rootLayoutId]: React.createElement("section", null, "current root layout"),
+        },
+        [rootLayoutId],
+        bindings,
+      ),
+      layoutIds: [rootLayoutId],
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+      slotBindings: bindings,
+    });
+    const commitRefresh = async (extraEntries: Record<string, unknown> = {}) => {
+      const pending = await createPendingNavigationCommit({
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        currentState,
+        nextElements: Promise.resolve(
+          createResolvedElements(
+            "route:/settings",
+            "/",
+            null,
+            { [rootLayoutId]: nextRootLayout, ...extraEntries },
+            [rootLayoutId],
+            bindings,
+          ),
+        ),
+        navigationSnapshot: currentState.navigationSnapshot,
+        operationLane: "refresh",
+        renderId: 21,
+        type: "navigate",
+      });
+      const approval = approvePendingNavigationCommit({
+        activeNavigationId: 1,
+        currentState,
+        pending,
+        routeManifest: createRouteManifestForPendingCommit(currentState, pending),
+        startedNavigationId: 1,
+        targetHref: "https://example.com/settings",
+      });
+      if (approval.approvedCommit === null) throw new Error("Expected approved visible commit");
+      return applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+    };
+
+    const refreshed = await commitRefresh();
+    expect(refreshed.elements[rootLayoutId]).toBe(nextRootLayout);
+    expect(refreshed.elements[asideSlotId]).toBe(currentAside);
+    expect(refreshed.slotBindings).toEqual(bindings);
+
+    const otherParams = await commitRefresh({
+      [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: { [rootLayoutId]: "other params" },
+    });
+    expect(otherParams.elements[rootLayoutId]).toBe(nextRootLayout);
+    expect(Object.hasOwn(otherParams.elements, asideSlotId)).toBe(false);
+  });
+
   it("preserves planner-approved named slot state across HMR replacement", async () => {
     const rootLayoutId = AppElementsWire.encodeLayoutId("/");
     const authSlotId = AppElementsWire.encodeSlotId("auth", "/");
@@ -2841,6 +3385,34 @@ describe("app browser entry state helpers", () => {
     expect(nextState.slotBindings).toEqual(currentBindings);
   });
 
+  it("reloads instead of classifying an HMR replacement when the route manifest fails to load", async () => {
+    const { controller, detach, stateRef } = createControllerHarness(
+      createState({
+        rootLayoutTreePath: "/",
+        routeId: "route:/settings",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/settings",
+          {},
+        ),
+      }),
+      { basePath: "/base", loadRouteManifest: () => Promise.resolve(false) },
+    );
+    const { assign } = stubWindow("https://example.com/base/settings");
+
+    try {
+      // Snapshot paths have basePath stripped.
+      await controller.hmrReplaceTree(
+        Promise.resolve(createResolvedElements("route:/settings/account", "/")),
+        createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      );
+
+      expect(assign).toHaveBeenCalledWith("/base/settings");
+      expect(stateRef.current.routeId).toBe("route:/settings");
+    } finally {
+      detach();
+    }
+  });
+
   it("does not let a pending HMR replacement overwrite a navigation commit", async () => {
     const { controller, stateRef, setBrowserRouterState } = createControllerHarness();
     let resolveHmrPayload!: (elements: AppElements) => void;
@@ -2894,7 +3466,7 @@ describe("app browser entry state helpers", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/navigation",
@@ -2940,7 +3512,7 @@ describe("app browser entry state helpers", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/navigation",
@@ -3052,6 +3624,52 @@ describe("app browser entry state helpers", () => {
       await secondHmrPromise;
 
       expect(stateRef.current.routeId).toBe("route:/hmr-b");
+      expect(setBrowserRouterState).toHaveBeenCalledTimes(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it("does not commit an older decoding HMR payload while a newer update awaits its response headers", async () => {
+    const { controller, detach, stateRef, setBrowserRouterState } = createControllerHarness();
+    let resolveFirstHmrPayload!: (elements: AppElements) => void;
+    let resolveSecondHmrPayload!: (elements: AppElements) => void;
+    let resolveSecondSnapshot!: (snapshot: ClientNavigationRenderSnapshot) => void;
+    const firstHmrPayload = new Promise<AppElements>((resolve) => {
+      resolveFirstHmrPayload = resolve;
+    });
+    const secondHmrPayload = new Promise<AppElements>((resolve) => {
+      resolveSecondHmrPayload = resolve;
+    });
+    const secondSnapshot = new Promise<ClientNavigationRenderSnapshot>((resolve) => {
+      resolveSecondSnapshot = resolve;
+    });
+
+    try {
+      const firstHmrPromise = controller.hmrReplaceTree(
+        firstHmrPayload,
+        stateRef.current.navigationSnapshot,
+      );
+      // The newer update enters before its response (and so its snapshot) arrives.
+      const secondHmrPromise = controller.hmrReplaceTree(secondHmrPayload, secondSnapshot);
+
+      resolveFirstHmrPayload(createResolvedElements("route:/hmr-a", "/"));
+      await firstHmrPromise;
+
+      expect(stateRef.current.routeId).toBe("route:/initial");
+      expect(setBrowserRouterState).not.toHaveBeenCalled();
+
+      const renderedSnapshot = createClientNavigationRenderSnapshot(
+        "https://example.com/initial",
+        {},
+        "/initial?rewritten=1",
+      );
+      resolveSecondSnapshot(renderedSnapshot);
+      resolveSecondHmrPayload(createResolvedElements("route:/hmr-b", "/"));
+      await secondHmrPromise;
+
+      expect(stateRef.current.routeId).toBe("route:/hmr-b");
+      expect(stateRef.current.navigationSnapshot).toBe(renderedSnapshot);
       expect(setBrowserRouterState).toHaveBeenCalledTimes(1);
     } finally {
       detach();
@@ -3274,37 +3892,6 @@ describe("app browser entry state helpers", () => {
     expect(hardNavigateApproval.approvedCommit).toBeNull();
   });
 
-  it("preserves layoutFlags only for approved same-layout ancestors", async () => {
-    const state = createState({
-      bfcacheIds: { "layout:/": "0" },
-      layoutFlags: { "layout:/": "s", "layout:/old": "d" },
-    });
-    const nextState = await applyApprovedTestCommit(state, {
-      layoutFlags: { "layout:/blog": "d" },
-      layoutIds: ["layout:/", "layout:/blog"],
-      rootLayoutTreePath: "/",
-      routeId: "route:/next",
-    });
-
-    expect(nextState.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/blog": "d",
-    });
-  });
-
-  it("replaces layoutFlags on approved replace commits", async () => {
-    const state = createState({ layoutFlags: { "layout:/": "s", "layout:/old": "d" } });
-    const nextState = await applyApprovedTestCommit(state, {
-      layoutFlags: { "layout:/": "d" },
-      rootLayoutTreePath: "/",
-      routeId: "route:/next",
-      type: "replace",
-    });
-
-    // Replace: only new flags
-    expect(nextState.layoutFlags).toEqual({ "layout:/": "d" });
-  });
-
   it("stores previousNextUrl on approved navigate commits", async () => {
     const state = createState({
       layoutIds: [AppElementsWire.encodeLayoutId("/"), AppElementsWire.encodeLayoutId("/feed")],
@@ -3384,7 +3971,7 @@ describe("app browser navigation controller", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements,
@@ -3428,6 +4015,8 @@ describe("app browser navigation controller", () => {
 
     try {
       const pendingRouterState = controller.beginPendingBrowserRouterState();
+      const resolvedPendingState = vi.fn();
+      void pendingRouterState.promise.then(resolvedPendingState);
       const navId = controller.beginNavigation();
       let resolvePayload!: (elements: AppElements) => void;
       const nextElements = new Promise<AppElements>((resolve) => {
@@ -3437,7 +4026,7 @@ describe("app browser navigation controller", () => {
       const result = renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/marketing",
@@ -3467,8 +4056,10 @@ describe("app browser navigation controller", () => {
       resolvePayload(createResolvedElements("route:/marketing", "/", null, {}, ["layout:/stale"]));
 
       await expect(result).resolves.toBe("hard-navigate");
-      await expect(pendingRouterState.promise).resolves.toBe(stateRef.current);
-      expect(performHardNavigation).toHaveBeenCalledWith("https://example.com/marketing");
+      await Promise.resolve();
+      expect(pendingRouterState.settled).toBe(true);
+      expect(resolvedPendingState).not.toHaveBeenCalled();
+      expect(performHardNavigation).toHaveBeenCalledWith("https://example.com/marketing", "assign");
       expect(stateRef.current.routeId).toBe("route:/app");
     } finally {
       detach();
@@ -3500,7 +4091,7 @@ describe("app browser navigation controller", () => {
   it("queues pre-paint commit effects and resolves the pending browser-router state on dispatch", async () => {
     const { controller, detach, setBrowserRouterState, stateRef } = createControllerHarness();
     const pendingRouterState = controller.beginPendingBrowserRouterState();
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     const createNavigationCommitEffect = vi.fn(() => commitEffect);
     const nextElements = Promise.resolve(
       createResolvedElements("route:/dashboard", "/", null, {
@@ -3529,8 +4120,221 @@ describe("app browser navigation controller", () => {
         routeId: "route:/dashboard",
       });
       expect(createNavigationCommitEffect).toHaveBeenCalledTimes(1);
-      expect(commitEffect).not.toHaveBeenCalled();
+      expectCommitEffectNotRun(commitEffect);
       expect(setBrowserRouterState).toHaveBeenCalledTimes(1);
+    } finally {
+      detach();
+    }
+  });
+
+  describe("navigation commit phases", () => {
+    async function renderQueuedCommit() {
+      const harness = createControllerHarness();
+      const pendingRouterState = harness.controller.beginPendingBrowserRouterState();
+      const commitEffect = createCommitEffectMock();
+      void renderCurrentStateNavigationPayload(harness.controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: () => commitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: harness.stateRef.current.navigationSnapshot,
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/dashboard", "/", null, {
+            "page:/dashboard": React.createElement("main", null, "dashboard"),
+          }),
+        ),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState,
+        previousNextUrl: null,
+        targetHref: "https://example.com/dashboard",
+        navId: harness.controller.beginNavigation(),
+      });
+      const { renderId } = await pendingRouterState.promise;
+      return { ...harness, commitEffect, renderId };
+    }
+
+    it("writes history when the commit begins and publishes it in the layout phase", async () => {
+      const { commitEffect, controller, detach, renderId } = await renderQueuedCommit();
+
+      try {
+        controller.beginNavigationRenderCommit(renderId);
+        expect(commitEffect.writeHistory).toHaveBeenCalledExactlyOnceWith({
+          keepCurrentUrl: false,
+        });
+        expect(commitEffect.publish).not.toHaveBeenCalled();
+
+        controller.commitNavigationRender(renderId);
+        expectCommitEffectRunOnce(commitEffect, { keepCurrentUrl: false, releaseSnapshot: true });
+      } finally {
+        detach();
+      }
+    });
+
+    it("only publishes when a raw history write flushes the committing render", async () => {
+      const { commitEffect, controller, detach, renderId } = await renderQueuedCommit();
+
+      try {
+        controller.beginNavigationRenderCommit(renderId);
+        controller.flushCommittingNavigationUrl();
+        expectCommitEffectRunOnce(commitEffect, { keepCurrentUrl: false, releaseSnapshot: true });
+
+        controller.commitNavigationRender(renderId);
+        expectCommitEffectRunOnce(commitEffect, { keepCurrentUrl: false, releaseSnapshot: true });
+      } finally {
+        detach();
+      }
+    });
+
+    it("leaves a superseded render's commit effect unrun", async () => {
+      const commitClientNavigationState = vi.fn();
+      const { controller, detach, stateRef } = createControllerHarness(createState(), {
+        commitClientNavigationState,
+      });
+      const render = async (targetHref: string) => {
+        const pendingRouterState = controller.beginPendingBrowserRouterState();
+        const commitEffect = createCommitEffectMock();
+        void renderCurrentStateNavigationPayload(controller, {
+          payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+          actionType: "navigate",
+          createNavigationCommitEffect: () => commitEffect,
+          historyUpdateMode: "push",
+          navigationSnapshot: stateRef.current.navigationSnapshot,
+          nextElements: Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, targetHref),
+            }),
+          ),
+          operationLane: "navigation",
+          params: {},
+          pendingRouterState,
+          previousNextUrl: null,
+          targetHref,
+          navId: controller.beginNavigation(),
+        });
+        const { renderId } = await pendingRouterState.promise;
+        return { commitEffect, renderId };
+      };
+
+      try {
+        const superseded = await render("https://example.com/a");
+        const winner = await render("https://example.com/b");
+
+        controller.beginNavigationRenderCommit(winner.renderId);
+        controller.commitNavigationRender(winner.renderId);
+
+        expectCommitEffectNotRun(superseded.commitEffect);
+        expectCommitEffectRunOnce(winner.commitEffect, {
+          keepCurrentUrl: false,
+          releaseSnapshot: true,
+        });
+        // The superseded render still balances its render snapshot.
+        expect(commitClientNavigationState).toHaveBeenCalledExactlyOnceWith(undefined, {
+          releaseSnapshot: true,
+        });
+      } finally {
+        detach();
+      }
+    });
+
+    it("writes history before publishing when a render is drained without committing", async () => {
+      const { commitEffect, controller, detach, renderId } = await renderQueuedCommit();
+
+      try {
+        // The dev recovery boundary replaced the render before React began
+        // committing it.
+        controller.drainPrePaintEffects(renderId);
+        expectCommitEffectRunOnce(commitEffect, { keepCurrentUrl: false, releaseSnapshot: true });
+        expect(commitEffect.writeHistory.mock.invocationCallOrder[0]).toBeLessThan(
+          commitEffect.publish.mock.invocationCallOrder[0],
+        );
+      } finally {
+        detach();
+      }
+    });
+  });
+
+  it("writes history metadata from the approved merged visible state", async () => {
+    const sourceSlotId = "slot:children:/";
+    const rootLayout = React.createElement("div", null, "root layout");
+    const sourceBinding: AppElementsSlotBinding = {
+      activeRouteId: "route:/nested",
+      ownerLayoutId: "layout:/",
+      slotId: sourceSlotId,
+      state: "active",
+    };
+    const initialElements = createResolvedElements(
+      "route:/nested",
+      "/",
+      null,
+      {
+        "layout:/": rootLayout,
+        [sourceSlotId]: React.createElement("main", null, "source"),
+      },
+      ["layout:/"],
+      [sourceBinding],
+    );
+    const initialState = createState({
+      bfcacheIds: { "layout:/": "layout-bfcache", [sourceSlotId]: "source-bfcache" },
+      elements: initialElements,
+      routeId: "route:/nested",
+      slotBindings: [sourceBinding],
+    });
+    const routeManifest = createTestRouteManifest([
+      {
+        id: "route:/nested",
+        layoutIds: ["layout:/"],
+        pattern: "/nested",
+        rootBoundaryId: "root-boundary:/",
+        slotBindings: [sourceBinding],
+      },
+      {
+        id: "route:/nested/drawer",
+        layoutIds: ["layout:/"],
+        pattern: "/nested/drawer",
+        rootBoundaryId: "root-boundary:/",
+      },
+    ]);
+    const { controller, detach, stateRef } = createControllerHarness(initialState, {
+      getRouteManifest: () => routeManifest,
+    });
+    const pendingRouterState = controller.beginPendingBrowserRouterState();
+    const createNavigationCommitEffect = vi.fn(createCommitEffectMock);
+
+    try {
+      void renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: stateRef.current.navigationSnapshot,
+        nextElements: Promise.resolve(
+          createResolvedElements(
+            "route:/nested/drawer",
+            "/",
+            null,
+            {
+              "layout:/": rootLayout,
+              "page:/nested/drawer": React.createElement("aside", null, "drawer"),
+            },
+            ["layout:/"],
+          ),
+        ),
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState,
+        previousNextUrl: null,
+        targetHref: "https://example.com/nested/drawer",
+        navId: controller.beginNavigation(),
+      });
+
+      const committedState = await pendingRouterState.promise;
+      expect(createNavigationCommitEffect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          activeRoutePaths: resolveActiveRoutePaths(committedState.slotBindings),
+          bfcacheIds: committedState.bfcacheIds,
+        }),
+      );
     } finally {
       detach();
     }
@@ -3539,7 +4343,7 @@ describe("app browser navigation controller", () => {
   it("recovers an uncommitted navigation after its streamed response completes", async () => {
     const { controller, detach, setBrowserRouterState, stateRef } = createControllerHarness();
     const pendingRouterState = controller.beginPendingBrowserRouterState();
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     let resolveResponse!: () => void;
     const navigationResponseCompletion = new Promise<void>((resolve) => {
       resolveResponse = resolve;
@@ -3581,7 +4385,7 @@ describe("app browser navigation controller", () => {
 
       controller.commitNavigationRender(1);
       await expect(renderPromise).resolves.toBe("committed");
-      expect(commitEffect).toHaveBeenCalledTimes(1);
+      expectCommitEffectRunOnce(commitEffect);
       expect(setBrowserRouterState).toHaveBeenCalledTimes(2);
     } finally {
       detach();
@@ -3591,7 +4395,7 @@ describe("app browser navigation controller", () => {
   it("suppresses response-completion recovery after the render already committed", async () => {
     const { controller, detach, setBrowserRouterState } = createControllerHarness();
     const pendingRouterState = controller.beginPendingBrowserRouterState();
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     let resolveResponse!: () => void;
     const navigationResponseCompletion = new Promise<void>((resolve) => {
       resolveResponse = resolve;
@@ -3627,7 +4431,7 @@ describe("app browser navigation controller", () => {
       resolveResponse();
       await Promise.resolve();
 
-      expect(commitEffect).toHaveBeenCalledTimes(1);
+      expectCommitEffectRunOnce(commitEffect);
       expect(setBrowserRouterState).toHaveBeenCalledTimes(1);
     } finally {
       detach();
@@ -3646,7 +4450,7 @@ describe("app browser navigation controller", () => {
     try {
       void renderCurrentStateNavigationPayload(controller, {
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationResponseCompletion,
         navigationSnapshot: stateRef.current.navigationSnapshot,
@@ -3685,7 +4489,7 @@ describe("app browser navigation controller", () => {
 
     void renderCurrentStateNavigationPayload(controller, {
       actionType: "navigate",
-      createNavigationCommitEffect: () => () => {},
+      createNavigationCommitEffect: noopCommitEffect,
       historyUpdateMode: "push",
       navigationResponseCompletion,
       navigationSnapshot: stateRef.current.navigationSnapshot,
@@ -3713,7 +4517,7 @@ describe("app browser navigation controller", () => {
 
   it("hard-navigates cache-restored payloads missing cache-entry proof metadata", async () => {
     const performHardNavigation = vi.fn(() => true);
-    const createNavigationCommitEffect = vi.fn(() => vi.fn());
+    const createNavigationCommitEffect = vi.fn(createCommitEffectMock);
     const currentState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/dashboard/profile",
@@ -3764,7 +4568,10 @@ describe("app browser navigation controller", () => {
       });
 
       expect(result).toBe("hard-navigate");
-      expect(performHardNavigation).toHaveBeenCalledWith("https://example.com/dashboard/settings");
+      expect(performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/dashboard/settings",
+        "assign",
+      );
       expect(createNavigationCommitEffect).not.toHaveBeenCalled();
       expect(stateRef.current.routeId).toBe("route:/dashboard/profile");
     } finally {
@@ -3776,7 +4583,7 @@ describe("app browser navigation controller", () => {
     const { controller, detach } = createControllerHarness();
     const { assign } = stubWindow("https://example.com/initial");
     vi.stubEnv("__NEXT_APP_NAV_FAIL_HANDLING", "true");
-    const createNavigationCommitEffect = vi.fn(() => vi.fn());
+    const createNavigationCommitEffect = vi.fn(createCommitEffectMock);
     let resolveNextElements: ((value: AppElements) => void) | undefined;
     const nextElements = new Promise<AppElements>((resolve) => {
       resolveNextElements = resolve;
@@ -3821,7 +4628,7 @@ describe("app browser navigation controller", () => {
     }
   });
 
-  it("forces same-path search and hash state into a synchronous React commit", async () => {
+  it("republishes same-path search and hash state before the commit signal", async () => {
     const initialElements = createResolvedElements("route:/hash", "/", null, {
       "page:/hash": React.createElement("main", null, "hash page"),
     });
@@ -3835,7 +4642,7 @@ describe("app browser navigation controller", () => {
     });
     const { controller, detach, setBrowserRouterState, stateRef } =
       createControllerHarness(initialState);
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     const scrollIntent = beginAppRouterScrollIntent("#hash-160");
 
     stubWindow("https://example.com/hash#non-existent");
@@ -3873,9 +4680,9 @@ describe("app browser navigation controller", () => {
       expect(stateRef.current.renderId).toBeGreaterThan(0);
       expect(stateRef.current.navigationSnapshot.searchParams.get("with-query-param")).toBe("");
       expect(setBrowserRouterState).toHaveBeenLastCalledWith(stateRef.current);
-      // URL and scroll effects still wait for NavigationCommitSignal's layout
-      // effect; hash-rsc-requests.browser.spec.ts verifies that real commit.
-      expect(commitEffect).not.toHaveBeenCalled();
+      // URL and scroll effects still wait for the route tree's commit
+      // effects; hash-rsc-requests.browser.spec.ts verifies that real commit.
+      expectCommitEffectNotRun(commitEffect);
     } finally {
       clearAppRouterScrollIntent();
       detach();
@@ -3898,7 +4705,7 @@ describe("app browser navigation controller", () => {
       routeId: "route:/hash",
     });
     const { controller, detach } = createControllerHarness(initialState);
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     const scrollIntent = beginAppRouterScrollIntent("#new-content");
 
     stubWindow("https://example.com/hash?old=1#old-content");
@@ -3930,7 +4737,7 @@ describe("app browser navigation controller", () => {
           new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 25)),
         ]),
       ).resolves.toBe("timeout");
-      expect(commitEffect).not.toHaveBeenCalled();
+      expectCommitEffectNotRun(commitEffect);
     } finally {
       clearAppRouterScrollIntent();
       detach();
@@ -3947,7 +4754,7 @@ describe("app browser navigation controller", () => {
       routeId: "route:/hash",
     });
     const { controller, detach } = createControllerHarness(initialState);
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     const scrollIntent = beginAppRouterScrollIntent("#hash-160");
 
     stubWindow("https://example.com/hash");
@@ -3986,7 +4793,7 @@ describe("app browser navigation controller", () => {
           new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 25)),
         ]),
       ).resolves.toBe("timeout");
-      expect(commitEffect).not.toHaveBeenCalled();
+      expectCommitEffectNotRun(commitEffect);
     } finally {
       clearAppRouterScrollIntent();
       detach();
@@ -4006,7 +4813,7 @@ describe("app browser navigation controller", () => {
       const renderPromise = renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/initial", {}),
         nextElements: new Promise<AppElements>((resolve) => {
@@ -4041,7 +4848,7 @@ describe("app browser navigation controller", () => {
 
   it("renderNavigationPayload stays pending until NavigationCommitSignal settles the commit", async () => {
     const { controller, detach, stateRef } = createControllerHarness();
-    const commitEffect = vi.fn();
+    const commitEffect = createCommitEffectMock();
     const nextElements = Promise.resolve(
       createResolvedElements("route:/dashboard", "/", null, {
         "page:/dashboard": React.createElement("main", null, "dashboard"),
@@ -4071,9 +4878,10 @@ describe("app browser navigation controller", () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      // Pre-paint effect is queued but not yet run (drainPrePaintEffects
-      // only fires inside NavigationCommitSignal's useLayoutEffect).
-      expect(commitEffect).not.toHaveBeenCalled();
+      // The commit effect is queued but neither phase has run: its history
+      // write waits for NavigationHistoryCommit's insertion effect and its
+      // publish for NavigationCommitSignal's layout effect.
+      expectCommitEffectNotRun(commitEffect);
 
       // The promise must not resolve — NavigationCommitSignal has not
       // mounted, so resolveCommittedNavigations has no way to fire.
@@ -4085,6 +4893,258 @@ describe("app browser navigation controller", () => {
     } finally {
       detach();
     }
+  });
+
+  it("discardPendingNavigation drops an uncommitted render and restores the visible tree", async () => {
+    // Next.js: a raw history.pushState/replaceState dispatches ACTION_RESTORE,
+    // which marks the pending navigation discarded so it never commits.
+    const commitClientNavigationState = vi.fn();
+    const visibleState = createState();
+    const { controller, detach, setBrowserRouterState, stateRef } = createControllerHarness(
+      visibleState,
+      { commitClientNavigationState },
+    );
+    const commitEffect = createCommitEffectMock();
+
+    try {
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+
+      const scrollIntent = beginAppRouterScrollIntent("#section");
+      const navId = controller.beginNavigation();
+      const renderPromise = renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: () => commitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: stateRef.current.navigationSnapshot,
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/dashboard", "/", null, {
+            "page:/dashboard": React.createElement("main", null, "dashboard"),
+          }),
+        ),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState: null,
+        previousNextUrl: null,
+        scrollIntent,
+        targetHref: "https://example.com/dashboard#section",
+        navId,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(stateRef.current).not.toBe(visibleState);
+      expect(getPendingAppRouterScrollIntent()?.id).toBe(scrollIntent.id);
+
+      expect(controller.discardPendingNavigation(visibleState)).toBe(true);
+      await expect(renderPromise).resolves.toBe("no-commit");
+      expect(controller.isCurrentNavigation(navId)).toBe(false);
+      expect(setBrowserRouterState).toHaveBeenLastCalledWith(visibleState);
+      // The discarded render's snapshot is released without running its URL
+      // commit, and nothing is left to drain if a later render commits.
+      expectCommitEffectNotRun(commitEffect);
+      expect(commitClientNavigationState).toHaveBeenCalledExactlyOnceWith(undefined, {
+        releaseSnapshot: true,
+      });
+      controller.drainPrePaintEffects(Number.MAX_SAFE_INTEGER);
+      expect(commitClientNavigationState).toHaveBeenCalledOnce();
+      // navigateClientSide's post-navigation scroll fallback must not scroll
+      // to the discarded destination's hash or to the top of the page.
+      expect(getPendingAppRouterScrollIntent()).toBeNull();
+      expect(isLatestAppRouterScrollIntent(scrollIntent)).toBe(false);
+
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+    } finally {
+      clearAppRouterScrollIntent();
+      detach();
+    }
+  });
+
+  describe("history write after an optimistic shell commits", () => {
+    // Next.js treats the shell's commit as the navigation's: a raw
+    // history.pushState lands on top of it and the content still fills in
+    // under the shallow URL.
+    function createShellHarness() {
+      const commitClientNavigationState = vi.fn();
+      const initialState = createState();
+      const harness = createControllerHarness(initialState, { commitClientNavigationState });
+      const targetHref = "https://example.com/dashboard";
+      const render = (
+        navId: number,
+        navigationCommitKind: "authoritative" | "detached",
+        href = targetHref,
+        navigationInitiationState = initialState,
+      ) => {
+        const commitEffect = createCommitEffectMock();
+        const dispatched = harness.waitForNextVisibleCommitDispatch();
+        const outcome = harness.controller.renderNavigationPayload({
+          actionType: "navigate",
+          createNavigationCommitEffect: () => commitEffect,
+          historyUpdateMode: "push",
+          navigationCommitKind,
+          navigationInitiationState,
+          navigationSnapshot: createClientNavigationRenderSnapshot(href, {}),
+          navId,
+          nextElements: Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, navigationCommitKind),
+            }),
+          ),
+          operationLane: "navigation",
+          params: {},
+          payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+          pendingRouterState: null,
+          previousNextUrl: null,
+          targetHref: href,
+        });
+        return { commitEffect, dispatched, outcome };
+      };
+      const commit = (renderId: number) => {
+        harness.controller.beginNavigationRenderCommit(renderId);
+        harness.controller.commitNavigationRender(renderId);
+      };
+      const commitShell = async (navId: number) => {
+        const shell = render(navId, "detached");
+        await shell.dispatched;
+        commit(harness.stateRef.current.renderId);
+        await expect(shell.outcome).resolves.toBe("committed");
+        expectCommitEffectRunOnce(shell.commitEffect, {
+          keepCurrentUrl: false,
+          releaseSnapshot: true,
+        });
+      };
+      return { ...harness, commit, commitClientNavigationState, commitShell, render };
+    }
+
+    it("keeps the navigation and commits its content under the current URL", async () => {
+      const { controller, detach, commit, commitClientNavigationState, commitShell, render } =
+        createShellHarness();
+      const stateRef = () => controller.getBrowserRouterState();
+
+      try {
+        const navId = controller.beginNavigation();
+        await commitShell(navId);
+
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+        expect(controller.isCurrentNavigation(navId)).toBe(true);
+        expect(commitClientNavigationState).not.toHaveBeenCalled();
+
+        const authoritative = render(navId, "authoritative");
+        await authoritative.dispatched;
+        commit(stateRef().renderId);
+        await expect(authoritative.outcome).resolves.toBe("committed");
+        // The retired URL never became visible, so this render took no
+        // snapshot and keeps the URL the history write set.
+        expectCommitEffectRunOnce(authoritative.commitEffect, {
+          keepCurrentUrl: true,
+          releaseSnapshot: false,
+        });
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+      } finally {
+        detach();
+      }
+    });
+
+    it("releases the snapshot of an authoritative render that is already rendering", async () => {
+      const { controller, detach, commit, commitClientNavigationState, commitShell, render } =
+        createShellHarness();
+      const stateRef = () => controller.getBrowserRouterState();
+
+      try {
+        const navId = controller.beginNavigation();
+        await commitShell(navId);
+        const authoritative = render(navId, "authoritative");
+        await authoritative.dispatched;
+
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+        // Hooks read the URL the history write set while the content renders.
+        expect(commitClientNavigationState).toHaveBeenCalledExactlyOnceWith(undefined, {
+          releaseSnapshot: true,
+        });
+
+        commit(stateRef().renderId);
+        await expect(authoritative.outcome).resolves.toBe("committed");
+        expectCommitEffectRunOnce(authoritative.commitEffect, {
+          keepCurrentUrl: true,
+          releaseSnapshot: false,
+        });
+      } finally {
+        detach();
+      }
+    });
+
+    it("still writes the URL of a redirect the navigation follows", async () => {
+      const { controller, detach, commit, commitShell, render } = createShellHarness();
+      const stateRef = () => controller.getBrowserRouterState();
+
+      try {
+        const navId = controller.beginNavigation();
+        await commitShell(navId);
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+
+        const redirected = render(navId, "authoritative", "https://example.com/login");
+        await redirected.dispatched;
+        commit(stateRef().renderId);
+        await expect(redirected.outcome).resolves.toBe("committed");
+        expectCommitEffectRunOnce(redirected.commitEffect, {
+          keepCurrentUrl: false,
+          releaseSnapshot: true,
+        });
+      } finally {
+        detach();
+      }
+    });
+
+    it("still writes the URL of a redirect that only adds a hash", async () => {
+      const { controller, detach, commit, commitShell, render } = createShellHarness();
+      const stateRef = () => controller.getBrowserRouterState();
+
+      try {
+        const navId = controller.beginNavigation();
+        await commitShell(navId);
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+
+        const redirected = render(navId, "authoritative", "https://example.com/dashboard#done");
+        await redirected.dispatched;
+        commit(stateRef().renderId);
+        await expect(redirected.outcome).resolves.toBe("committed");
+        expectCommitEffectRunOnce(redirected.commitEffect, {
+          keepCurrentUrl: false,
+          releaseSnapshot: true,
+        });
+      } finally {
+        detach();
+      }
+    });
+
+    it("forgets the retired URL once the navigation finalizes", async () => {
+      const { controller, detach, commit, commitShell, render } = createShellHarness();
+      const stateRef = () => controller.getBrowserRouterState();
+
+      try {
+        const navId = controller.beginNavigation();
+        await commitShell(navId);
+        expect(controller.discardPendingNavigation(stateRef())).toBe(false);
+        const authoritative = render(navId, "authoritative");
+        await authoritative.dispatched;
+        commit(stateRef().renderId);
+        await expect(authoritative.outcome).resolves.toBe("committed");
+        controller.finalizeNavigation(navId, null);
+
+        // A server action redirect reuses the navigation id without
+        // beginNavigation(); landing back on the shell's URL still writes it.
+        const actionRedirect = render(navId, "authoritative", undefined, stateRef());
+        await actionRedirect.dispatched;
+        commit(stateRef().renderId);
+        await expect(actionRedirect.outcome).resolves.toBe("committed");
+        expectCommitEffectRunOnce(actionRedirect.commitEffect, {
+          keepCurrentUrl: false,
+          releaseSnapshot: true,
+        });
+      } finally {
+        detach();
+      }
+    });
   });
 
   it("does not clear a newer navigation failure target when an older render commits", async () => {
@@ -4104,7 +5164,7 @@ describe("app browser navigation controller", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: Promise.resolve(
@@ -4129,7 +5189,7 @@ describe("app browser navigation controller", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: new Promise<AppElements>((resolve) => {
@@ -4161,6 +5221,43 @@ describe("app browser navigation controller", () => {
       detach();
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("commits a failed same-URL server action's tree before its thrown value settles", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const { controller, detach, stateRef } = createControllerHarness(initialState);
+    stubWindow("https://example.com/settings");
+    const nextElements = Promise.resolve(
+      createResolvedElements("route:/settings/account", "/", null, {
+        "page:/settings/account": React.createElement("main", null, "account"),
+      }),
+    );
+    const thrown = new Error("action failed");
+    let settleThrownValue: (value: unknown) => void = () => {};
+    const thrownValue = new Promise<unknown>((resolve) => {
+      settleThrownValue = resolve;
+    });
+
+    try {
+      const result = controller.commitSameUrlNavigatePayload(
+        nextElements,
+        stateRef.current.navigationSnapshot,
+        { data: thrownValue, ok: false },
+      );
+      const rejection = expect(result).rejects.toBe(thrown);
+
+      await vi.waitFor(() => {
+        expect(stateRef.current.routeId).toBe("route:/settings/account");
+      });
+      settleThrownValue(thrown);
+      await rejection;
+    } finally {
+      detach();
     }
   });
 
@@ -4307,6 +5404,90 @@ describe("app browser navigation controller", () => {
         state: "committed",
         visibleCommitVersion: 1,
       });
+    } finally {
+      detach();
+    }
+  });
+
+  it("document-navigates a current payload render when the route manifest fails to load", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const { controller, detach, stateRef } = createControllerHarness(initialState, {
+      loadRouteManifest: () => Promise.resolve(false),
+    });
+    const { assign, replace } = stubWindow("https://example.com/settings");
+    const navId = controller.beginNavigation();
+    const renderPayload = (targetHref: string) =>
+      renderCurrentStateNavigationPayload(controller, {
+        actionType: "replace",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "replace",
+        navigationCommitKind: "authoritative",
+        navigationSnapshot: createClientNavigationRenderSnapshot(targetHref, {}),
+        navId,
+        nextElements: Promise.resolve(createResolvedElements("route:/login", "/", null)),
+        operationLane: "server-action",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref,
+      });
+
+    try {
+      await expect(renderPayload("https://example.com/login")).resolves.toBe("no-commit");
+      expect(replace).toHaveBeenCalledWith("https://example.com/login");
+      expect(assign).not.toHaveBeenCalled();
+
+      // A superseded render commits nothing and leaves the document alone.
+      controller.beginNavigation();
+      await expect(renderPayload("https://example.com/stale")).resolves.toBe("no-commit");
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(stateRef.current.routeId).toBe("route:/settings");
+    } finally {
+      detach();
+    }
+  });
+
+  it("only reloads for a same-URL server action that still owns the router when the route manifest fails to load", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const { controller, detach, stateRef } = createControllerHarness(initialState, {
+      loadRouteManifest: () => Promise.resolve(false),
+    });
+    const { assign } = stubWindow("https://example.com/settings");
+    const onDiscardedRevalidation = vi.fn();
+    const commitAction = (startedNavigationId: number) =>
+      controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/account", "/", null)),
+        stateRef.current.navigationSnapshot,
+        { data: "action-result", ok: true },
+        stateRef.current,
+        {
+          onDiscardedRevalidation,
+          revalidation: "staticAndDynamic",
+          startedNavigationId,
+          targetHref: "https://example.com/settings",
+        },
+      );
+
+    try {
+      const staleNavigationId = controller.beginNavigation();
+      controller.beginNavigation();
+      await expect(commitAction(staleNavigationId)).resolves.toBe("action-result");
+      expect(onDiscardedRevalidation).toHaveBeenCalledTimes(1);
+      expect(assign).not.toHaveBeenCalled();
+
+      // The reload does not swallow the action's result (#4836).
+      await expect(commitAction(controller.beginNavigation())).resolves.toBe("action-result");
+      expect(assign).toHaveBeenCalledWith("https://example.com/settings");
+      expect(stateRef.current.routeId).toBe("route:/settings");
     } finally {
       detach();
     }
@@ -4543,7 +5724,9 @@ describe("app browser navigation controller", () => {
     }
   });
 
-  it("does not hard-navigate same-URL server action payloads from snapshot root topology alone", async () => {
+  // Like Next.js, which compares the rendered router trees, a payload that
+  // renders another root layout loads a new document, also without a manifest.
+  it("hard-navigates same-URL server action payloads that render another root layout", async () => {
     const actionTargetHref = "https://example.com/marketing?from=action";
     const initialState = createState({
       rootLayoutTreePath: "/(marketing)",
@@ -4562,16 +5745,17 @@ describe("app browser navigation controller", () => {
       const result = await controller.commitSameUrlNavigatePayload(
         nextElements,
         stateRef.current.navigationSnapshot,
-        undefined,
+        { data: "action-result", ok: true },
         undefined,
         {
           targetHref: actionTargetHref,
         },
       );
 
-      expect(result).toBeUndefined();
-      expect(assign).not.toHaveBeenCalled();
-      expect(stateRef.current.routeId).toBe("route:/dashboard");
+      // Like Next.js, the action settles with its result (#4836).
+      expect(result).toBe("action-result");
+      expect(assign).toHaveBeenCalledWith(actionTargetHref);
+      expect(stateRef.current.routeId).toBe("route:/marketing");
     } finally {
       detach();
     }
@@ -4903,7 +6087,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/items?filter=active",
@@ -4933,7 +6117,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/items?filter=active",
@@ -4967,7 +6151,7 @@ describe("app browser navigation lifecycle settlement", () => {
       const lateDetachedOutcome = renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/items?filter=active",
@@ -5023,7 +6207,7 @@ describe("app browser navigation lifecycle settlement", () => {
         actionType: "navigate",
         createNavigationCommitEffect: () => {
           effectsRun.push("A");
-          return () => {};
+          return noopCommitEffect();
         },
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
@@ -5042,7 +6226,7 @@ describe("app browser navigation lifecycle settlement", () => {
         actionType: "navigate",
         createNavigationCommitEffect: () => {
           effectsRun.push("B");
-          return () => {};
+          return noopCommitEffect();
         },
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
@@ -5061,7 +6245,7 @@ describe("app browser navigation lifecycle settlement", () => {
         actionType: "navigate",
         createNavigationCommitEffect: () => {
           effectsRun.push("C");
-          return () => {};
+          return noopCommitEffect();
         },
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
@@ -5134,7 +6318,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: crossRootPayload,
@@ -5151,7 +6335,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: Promise.resolve(
@@ -5205,7 +6389,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: undefined,
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: refreshPayload,
@@ -5259,7 +6443,7 @@ describe("app browser navigation lifecycle settlement", () => {
       void renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "traverse",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: undefined,
         navigationSnapshot: stateRef.current.navigationSnapshot,
         nextElements: traversePayload,
@@ -5436,7 +6620,7 @@ describe("app browser navigation lifecycle settlement", () => {
       const renderPromise = renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/initial", {}),
         nextElements: Promise.reject(new Error("RSC fetch failed")),
@@ -5456,6 +6640,39 @@ describe("app browser navigation lifecycle settlement", () => {
     } finally {
       clearSpy.mockRestore();
       detach();
+    }
+  });
+});
+
+describe("app browser hard navigation document loads", () => {
+  it("hands an allowed hard navigation to navigateDocument with its history mode", () => {
+    const { assign, replace } = stubWindow("https://example.com/current");
+    const navigateDocument = vi.fn();
+    const controller = createAppBrowserNavigationController({ navigateDocument });
+
+    expect(controller.performHardNavigation("https://example.com/login")).toBe(true);
+    expect(controller.performHardNavigation("https://example.com/login", "replace")).toBe(true);
+
+    expect(navigateDocument.mock.calls).toEqual([
+      ["https://example.com/login", "assign"],
+      ["https://example.com/login", "replace"],
+    ]);
+    expect(assign).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("checks the reload-loop guard before navigateDocument", () => {
+    const { storage } = stubWindow("https://example.com/current");
+    const navigateDocument = vi.fn();
+    const controller = createAppBrowserNavigationController({ navigateDocument });
+    storage.set("__vinext_hard_navigation_target__", "https://example.com/current");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      expect(controller.performHardNavigation("https://example.com/current")).toBe(false);
+      expect(navigateDocument).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
     }
   });
 });
@@ -5502,23 +6719,107 @@ describe("app browser root-layout hard navigation", () => {
     }
   });
 
-  it("hard-navigate settles the pending router state before navigating away", async () => {
+  it("renderNavigationPayload replaces the entry when a replace changes root layout", async () => {
+    const { controller, detach } = createControllerHarness(
+      createState({ rootLayoutTreePath: "/(marketing)" }),
+      { getRouteManifest: () => createRootChangeRouteManifest() },
+    );
+    const { assign, replace } = stubWindow("https://example.com/marketing");
+
+    try {
+      const navId = controller.beginNavigation();
+      const renderPromise = renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "replace",
+        createNavigationCommitEffect: vi.fn(),
+        historyUpdateMode: "replace",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/dashboard",
+          {},
+        ),
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/dashboard", "/(dashboard)", null, {
+            "page:/dashboard": React.createElement("main", null, "dashboard"),
+          }),
+        ),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/dashboard",
+        navId,
+      });
+
+      await expect(renderPromise).resolves.toBe("hard-navigate");
+      expect(replace).toHaveBeenCalledWith("https://example.com/dashboard");
+      expect(assign).not.toHaveBeenCalled();
+    } finally {
+      detach();
+    }
+  });
+
+  it("hard-navigate leaves the pending router state unresolved until unload", async () => {
     const { controller, detach } = createControllerHarness(
       createState({ rootLayoutTreePath: "/(marketing)" }),
       { getRouteManifest: () => createRootChangeRouteManifest() },
     );
     const { assign } = stubWindow("https://example.com/marketing");
     const pendingRouterState = controller.beginPendingBrowserRouterState();
-    assign.mockImplementation(() => {
-      expect(pendingRouterState.settled).toBe(true);
-    });
+    const resolved = vi.fn();
+    void pendingRouterState.promise.then(resolved);
 
     try {
       const navId = controller.beginNavigation();
-      void renderCurrentStateNavigationPayload(controller, {
+      const outcome = await renderCurrentStateNavigationPayload(controller, {
         payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
         actionType: "navigate",
-        createNavigationCommitEffect: () => () => {},
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/dashboard",
+          {},
+        ),
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/dashboard", "/(dashboard)", null, {
+            "page:/dashboard": React.createElement("main", null, "dashboard"),
+          }),
+        ),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState,
+        previousNextUrl: null,
+        targetHref: "https://example.com/dashboard",
+        navId,
+      });
+      controller.finalizeNavigation(navId, pendingRouterState);
+      await Promise.resolve();
+
+      expect(outcome).toBe("hard-navigate");
+      expect(assign).toHaveBeenCalledTimes(1);
+      expect(pendingRouterState.settled).toBe(true);
+      expect(resolved).not.toHaveBeenCalled();
+    } finally {
+      detach();
+    }
+  });
+
+  it("settles the pending router state when the reload-loop guard blocks a hard navigation", async () => {
+    const { controller, detach } = createControllerHarness(
+      createState({ rootLayoutTreePath: "/(marketing)" }),
+      {
+        getRouteManifest: () => createRootChangeRouteManifest(),
+        performHardNavigation: () => false,
+      },
+    );
+    stubWindow("https://example.com/marketing");
+    const pendingRouterState = controller.beginPendingBrowserRouterState();
+
+    try {
+      const navId = controller.beginNavigation();
+      const outcome = await renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
         historyUpdateMode: "push",
         navigationSnapshot: createClientNavigationRenderSnapshot(
           "https://example.com/dashboard",
@@ -5537,12 +6838,7 @@ describe("app browser root-layout hard navigation", () => {
         navId,
       });
 
-      // Yield so the async function runs the settle+hard-navigate path.
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(assign).toHaveBeenCalledTimes(1);
+      expect(outcome).toBe("no-commit");
       await expect(pendingRouterState.promise).resolves.toBeDefined();
     } finally {
       detach();
@@ -5562,7 +6858,7 @@ describe("app browser root-layout hard navigation", () => {
         renderCurrentStateNavigationPayload(controller, {
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           actionType: "navigate",
-          createNavigationCommitEffect: () => () => {},
+          createNavigationCommitEffect: noopCommitEffect,
           historyUpdateMode: "push",
           navigationSnapshot: createClientNavigationRenderSnapshot(
             "https://example.com/dashboard",
@@ -5591,7 +6887,7 @@ describe("app browser root-layout hard navigation", () => {
         renderCurrentStateNavigationPayload(controller, {
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           actionType: "navigate",
-          createNavigationCommitEffect: () => () => {},
+          createNavigationCommitEffect: noopCommitEffect,
           historyUpdateMode: "push",
           navigationSnapshot: createClientNavigationRenderSnapshot(
             "https://example.com/dashboard",
@@ -5642,7 +6938,7 @@ describe("app browser root-layout hard navigation", () => {
         renderCurrentStateNavigationPayload(controller, {
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           actionType: "navigate",
-          createNavigationCommitEffect: () => () => {},
+          createNavigationCommitEffect: noopCommitEffect,
           historyUpdateMode: "push",
           navigationSnapshot: createClientNavigationRenderSnapshot(
             "https://example.com/dashboard",
@@ -5670,7 +6966,7 @@ describe("app browser root-layout hard navigation", () => {
         renderCurrentStateNavigationPayload(controller, {
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           actionType: "navigate",
-          createNavigationCommitEffect: () => () => {},
+          createNavigationCommitEffect: noopCommitEffect,
           historyUpdateMode: "push",
           navigationSnapshot: createClientNavigationRenderSnapshot(
             "https://example.com/dashboard",
@@ -5698,6 +6994,55 @@ describe("app browser root-layout hard navigation", () => {
 });
 
 describe("app browser entry previousNextUrl helpers", () => {
+  it("marks external history entries while preserving app-owned metadata", () => {
+    const state = createExternalHistoryStatePreservingMetadata(
+      { caller: "state" },
+      createHistoryStateWithNavigationMetadata(
+        { __vinext_treeSnapshotId: "doc:9" },
+        {
+          bfcacheIds: { "page:/feed": "_b_1_" },
+          bfcacheVersion: 2,
+          previousNextUrl: "/feed",
+          traversalIndex: 4,
+        },
+      ),
+    );
+
+    expect(state).toEqual({
+      __vinext_bfcacheIds: { "page:/feed": "_b_1_" },
+      __vinext_bfcacheVersion: 2,
+      __vinext_externalHistoryState: true,
+      __vinext_historyIndex: 4,
+      __vinext_previousNextUrl: "/feed",
+      __vinext_treeSnapshotClaimed: true,
+      __vinext_treeSnapshotId: "doc:9",
+      caller: "state",
+    });
+    expect(isExternalHistoryState(state)).toBe(true);
+  });
+
+  it("removes the external marker when an app-owned history entry commits", () => {
+    expect(
+      createAppOwnedHistoryState({
+        __vinext_externalHistoryState: true,
+        __vinext_historyIndex: 4,
+        caller: "state",
+      }),
+    ).toEqual({
+      __vinext_historyIndex: 4,
+      caller: "state",
+    });
+  });
+
+  it("clears stale claim metadata when assigning a different tree snapshot id", () => {
+    expect(
+      createHistoryStateWithTreeSnapshotId(
+        { __vinext_treeSnapshotClaimed: true, __vinext_treeSnapshotId: "doc:9" },
+        "doc:10",
+      ),
+    ).toEqual({ __vinext_treeSnapshotId: "doc:10" });
+  });
+
   it("stores previousNextUrl alongside existing history state", () => {
     expect(
       createHistoryStateWithPreviousNextUrl(
@@ -5762,6 +7107,90 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(readHistoryStateTraversalIndex(state)).toBe(4);
   });
 
+  it("stores canonical active route evidence for the history entry", () => {
+    const state = createHistoryStateWithNavigationMetadata(null, {
+      activeRoutePaths: ["/detail-page", "/detail-page", "/dashboard/settings"],
+      previousNextUrl: null,
+    });
+
+    expect(readHistoryStateActiveRoutePaths(state)).toEqual([
+      "/detail-page",
+      "/dashboard/settings",
+    ]);
+  });
+
+  it("rejects malformed active route evidence from history state", () => {
+    for (const activeRoutePaths of [
+      ["detail-page"],
+      ["//other-origin.example/detail-page"],
+      ["/detail-page?stale=1"],
+      ["/detail-page#stale"],
+      ["/detail-page\\stale"],
+      ["/detail-page\0stale"],
+      // A URL parser drops a tab, so this would name //other-origin.example.
+      ["/\t/other-origin.example/detail-page"],
+      ["/detail-page", 42],
+    ]) {
+      expect(
+        readHistoryStateActiveRoutePaths({ __vinext_activeRoutePaths: activeRoutePaths }),
+      ).toBeNull();
+    }
+  });
+
+  // Next.js refetches a reused segment at the URL of the route it came from:
+  // packages/next/src/client/components/router-reducer/ppr-navigations.ts
+  it("records the committed URL on the slots a navigation response rendered", async () => {
+    const nextElements = createResolvedElements(
+      "route:/v1/p/caf%C3%A9",
+      "/",
+      null,
+      { "slot:info:/": "info", "slot:aside:/": "kept" },
+      [AppElementsWire.encodeLayoutId("/")],
+      [
+        {
+          activeRouteId: "route:/v1/p/caf%C3%A9",
+          ownerLayoutId: "layout:/",
+          slotId: "slot:info:/",
+          state: "active",
+        },
+        {
+          activeRouteId: "route:/feed",
+          ownerLayoutId: "layout:/",
+          refreshPathname: "/feed",
+          slotId: "slot:aside:/",
+          state: "active",
+        },
+        { ownerLayoutId: "layout:/", slotId: "slot:modal:/", state: "default" },
+      ],
+    );
+    const pending = await createPendingNavigationCommit({
+      currentState: createState(),
+      navigationSnapshot: createClientNavigationRenderSnapshot(
+        "https://example.com/p/caf%C3%A9?tab=new",
+        {},
+      ),
+      nextElements: Promise.resolve(nextElements),
+      operationLane: "navigation",
+      payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+      renderId: 1,
+      type: "navigate",
+    });
+
+    const expected = [
+      expect.objectContaining({ slotId: "slot:aside:/", refreshPathname: "/feed" }),
+      expect.objectContaining({ slotId: "slot:info:/", refreshPathname: "/p/caf%C3%A9" }),
+      expect.not.objectContaining({ refreshPathname: expect.anything() }),
+    ];
+    expect(pending.action.slotBindings).toEqual(expected);
+    expect(AppElementsWire.readMetadata(pending.action.elements).slotBindings).toEqual(expected);
+    // The response may be a cached payload, so it keeps no URL of its own.
+    expect(
+      AppElementsWire.readMetadata(nextElements).slotBindings.find(
+        (binding) => binding.slotId === "slot:info:/",
+      ),
+    ).not.toHaveProperty("refreshPathname");
+  });
+
   it("resolves back, forward, and unknown traversal intent from history state", () => {
     expect(
       resolveHistoryTraversalIntent({
@@ -5797,7 +7226,7 @@ describe("app browser entry previousNextUrl helpers", () => {
     });
   });
 
-  it("classifies same-url payloads without treating snapshot root topology as authority", async () => {
+  it("classifies same-url payloads that render another root layout as hard navigations", async () => {
     const currentState = createState({
       rootLayoutTreePath: "/(marketing)",
     });
@@ -5815,11 +7244,11 @@ describe("app browser entry previousNextUrl helpers", () => {
       type: "navigate",
     });
 
-    expect(result.decision.disposition).toBe("commit");
+    expect(result.decision.disposition).toBe("hard-navigate");
     expect(result.pending.routeId).toBe("route:/dashboard");
     expect(result.pending.action.renderId).toBe(3);
-    expect(result.trace.entries[0]?.code).toBe(NavigationTraceTransactionCodes.visibleCommit);
-    expect(result.trace.entries[1]?.code).toBe(NavigationTraceReasonCodes.rootBoundaryUnknown);
+    expect(result.trace.entries[0]?.code).toBe(NavigationTraceTransactionCodes.hardNavigate);
+    expect(result.trace.entries[1]?.code).toBe(NavigationTraceReasonCodes.rootBoundaryChanged);
     expect(result.trace.entries[1]?.fields.targetHref).toBe(
       "https://example.com/dashboard?action=same-url",
     );
@@ -5861,11 +7290,6 @@ describe("app browser entry previousNextUrl helpers", () => {
         },
         ["layout:/", "layout:/dashboard"],
       ),
-      layoutFlags: {
-        "layout:/": "s",
-        "layout:/dashboard": "s",
-        "layout:/stale": "d",
-      },
       layoutIds: ["layout:/", "layout:/dashboard"],
     });
 
@@ -5874,7 +7298,6 @@ describe("app browser entry previousNextUrl helpers", () => {
         "page:/dashboard/settings": React.createElement("main", null, "settings"),
       },
       layoutIds: ["layout:/", "layout:/dashboard", "layout:/dashboard/settings"],
-      layoutFlags: { "layout:/dashboard/settings": "d" },
       rootLayoutTreePath: "/",
       routeId: "route:/dashboard/settings",
     });
@@ -5883,11 +7306,6 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(nextState.elements["layout:/dashboard"]).toBe(dashboardLayout);
     expect(Object.hasOwn(nextState.elements, "layout:/stale")).toBe(false);
     expect(Object.hasOwn(nextState.elements, "page:/stale")).toBe(false);
-    expect(nextState.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/dashboard": "s",
-      "layout:/dashboard/settings": "d",
-    });
     expect(nextState.layoutIds).toEqual([
       "layout:/",
       "layout:/dashboard",
@@ -5926,6 +7344,56 @@ describe("app browser entry previousNextUrl helpers", () => {
 
     expect(nextState.bfcacheIds[templateId]).not.toBe(state.bfcacheIds[templateId]);
     expect(nextState.elements[templateId]).toBe(previousTemplate);
+  });
+
+  // https://github.com/cloudflare/vinext/issues/4387
+  it("keeps a reused server template seed's key stable across the next refresh", async () => {
+    const templateId = "template:/template";
+    const xIdentity = '["template","template-graph","root","x"]';
+    const yIdentity = '["template","template-graph","root","y"]';
+    const seed = React.createElement("h1", null, "template seed x");
+    const state = createState({
+      bfcacheIds: { [templateId]: "_b_1_" },
+      elements: createResolvedElements("route:/template/x", "/", null, {
+        [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: { [templateId]: xIdentity },
+        [templateId]: seed,
+      }),
+      routeId: "route:/template/x",
+    });
+
+    const navigatedState = await applyApprovedTestCommit(state, {
+      extraEntries: {
+        [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: { [templateId]: yIdentity },
+        [templateId]: React.createElement("h1", null, "template seed y"),
+        "page:/template/y": React.createElement("main", null, "y"),
+      },
+      rootLayoutTreePath: "/",
+      routeId: "route:/template/y",
+    });
+
+    // The seed survives, but its key follows the destination child segment.
+    expect(navigatedState.elements[templateId]).toBe(seed);
+    expect(createBfcacheSegmentIdentityMap({ elements: navigatedState.elements })).toEqual({
+      [templateId]: yIdentity,
+    });
+
+    const refreshedTemplate = React.createElement("h1", null, "refreshed template");
+    const refreshedState = await applyApprovedTestCommit(navigatedState, {
+      extraEntries: {
+        [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: { [templateId]: yIdentity },
+        [templateId]: refreshedTemplate,
+        "page:/template/y": React.createElement("main", null, "y"),
+      },
+      operationLane: "refresh",
+      rootLayoutTreePath: "/",
+      routeId: "route:/template/y",
+    });
+
+    expect(refreshedState.elements[templateId]).toBe(refreshedTemplate);
+    expect(refreshedState.bfcacheIds[templateId]).toBe(navigatedState.bfcacheIds[templateId]);
+    expect(createBfcacheSegmentIdentityMap({ elements: refreshedState.elements })).toEqual({
+      [templateId]: yIdentity,
+    });
   });
 
   it("installs fresh server template output when its own dynamic param changes", async () => {
@@ -6159,7 +7627,6 @@ describe("app browser entry previousNextUrl helpers", () => {
 
   it("preserves explicitly skipped retained layouts on approved navigate commits", async () => {
     const rootLayout = React.createElement("div", null, "root layout");
-    const staleLayout = React.createElement("div", null, "stale layout");
     const currentState = createState({
       bfcacheIds: {
         "layout:/": "0",
@@ -6170,14 +7637,9 @@ describe("app browser entry previousNextUrl helpers", () => {
         null,
         {
           "layout:/": rootLayout,
-          "layout:/stale": staleLayout,
         },
         ["layout:/"],
       ),
-      layoutFlags: {
-        "layout:/": "s",
-        "layout:/stale": "s",
-      },
       layoutIds: ["layout:/"],
     });
     const pending = await createPendingNavigationCommit({
@@ -6189,8 +7651,7 @@ describe("app browser entry previousNextUrl helpers", () => {
           "/",
           null,
           {
-            [APP_LAYOUT_FLAGS_KEY]: {},
-            [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/", "layout:/stale"],
+            [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/"],
             "page:/settings": React.createElement("main", null, "settings"),
           },
           ["layout:/"],
@@ -6218,10 +7679,74 @@ describe("app browser entry previousNextUrl helpers", () => {
     const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
 
     expect(nextState.elements["layout:/"]).toBe(rootLayout);
-    expect(Object.hasOwn(nextState.elements, "layout:/stale")).toBe(false);
-    expect(nextState.layoutFlags).toEqual({
-      "layout:/": "s",
+  });
+
+  // The navigation refetches a whole payload when its state no longer holds a
+  // layout the payload left out, so one that still can't be restored loads as
+  // a document instead of committing a tree missing that layout.
+  it.each([
+    {
+      name: "the client doesn't hold",
+      skipped: ["layout:/", "layout:/stale"],
+      layoutIds: ["layout:/", "layout:/stale"],
+      identities: undefined,
+    },
+    {
+      name: "changed identity",
+      skipped: ["layout:/"],
+      layoutIds: ["layout:/"],
+      identities: { "layout:/": "other-identity" },
+    },
+  ])("hard-navigates for a skipped layout with $name", async (testCase) => {
+    const currentState = createState({
+      bfcacheIds: {
+        "layout:/": "0",
+      },
+      elements: createResolvedElements(
+        "route:/dashboard",
+        "/",
+        null,
+        {
+          "layout:/": React.createElement("div", null, "root layout"),
+        },
+        ["layout:/"],
+      ),
+      layoutIds: ["layout:/"],
     });
+    const pending = await createPendingNavigationCommit({
+      currentState,
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      nextElements: Promise.resolve(
+        createResolvedElements(
+          "route:/settings",
+          "/",
+          null,
+          {
+            ...(testCase.identities
+              ? { [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: testCase.identities }
+              : {}),
+            [APP_SKIPPED_LAYOUT_IDS_KEY]: testCase.skipped,
+            "page:/settings": React.createElement("main", null, "settings"),
+          },
+          testCase.layoutIds,
+        ),
+      ),
+      operationLane: "navigation",
+      payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+      renderId: 1,
+      type: "navigate",
+    });
+    const approval = approvePendingNavigationCommit({
+      activeNavigationId: 1,
+      currentState,
+      pending,
+      routeManifest: null,
+      startedNavigationId: 1,
+      targetHref: "https://example.com/settings",
+    });
+
+    expect(approval.approvedCommit).toBeNull();
+    expect(approval.decision.disposition).toBe("hard-navigate");
   });
 
   it("does not preserve skipped layouts when target bfcache ids mismatch", async () => {
@@ -6305,9 +7830,6 @@ describe("app browser entry previousNextUrl helpers", () => {
         },
         ["layout:/"],
       ),
-      layoutFlags: {
-        "layout:/": "s",
-      },
       layoutIds: ["layout:/"],
     });
     const pending = await createPendingNavigationCommit({
@@ -6319,7 +7841,6 @@ describe("app browser entry previousNextUrl helpers", () => {
           "/",
           null,
           {
-            [APP_LAYOUT_FLAGS_KEY]: {},
             [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/"],
             "page:/settings": React.createElement("main", null, "settings"),
           },
@@ -6349,7 +7870,6 @@ describe("app browser entry previousNextUrl helpers", () => {
 
     expect(Object.hasOwn(nextState.elements, "layout:/")).toBe(false);
     expect(nextState.elements["page:/settings"]).toBeDefined();
-    expect(nextState.layoutFlags).toEqual({});
     expect(nextState.bfcacheIds["layout:/"]).toMatch(/^_b_\d+_$/);
     expect(nextState.bfcacheIds["layout:/"]).not.toBe("_b_4_");
   });
@@ -6382,10 +7902,6 @@ describe("app browser entry previousNextUrl helpers", () => {
         ["layout:/", "layout:/dashboard"],
         [currentModalBinding],
       ),
-      layoutFlags: {
-        "layout:/": "s",
-        "layout:/dashboard": "s",
-      },
       layoutIds: ["layout:/", "layout:/dashboard"],
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dashboard", {}),
       routeId: "route:/dashboard",
@@ -6408,7 +7924,6 @@ describe("app browser entry previousNextUrl helpers", () => {
           "/",
           null,
           {
-            [APP_LAYOUT_FLAGS_KEY]: {},
             [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/dashboard"],
             "page:/dashboard/settings": React.createElement("main", null, "settings"),
           },
@@ -6740,6 +8255,55 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(Object.hasOwn(nextState.elements, "slot:modal:/feed")).toBe(true);
     expect(nextState.elements["slot:modal:/feed"]).toBe(mountedSlot);
     expect(nextState.slotBindings).toEqual([modalSlotBinding]);
+  });
+
+  it("preserves an active children branch omitted by a nested parallel route payload", async () => {
+    const childrenSlotId = AppElementsWire.encodeSlotId("children", "/");
+    const childrenSlot = React.createElement("main", null, "underlying page");
+    const childrenBinding = {
+      activeRouteId: "route:/nested",
+      ownerLayoutId: "layout:/",
+      slotId: childrenSlotId,
+      state: "active",
+    } satisfies AppElementsSlotBinding;
+    const state = createState({
+      bfcacheIds: {
+        "layout:/": "0",
+        [childrenSlotId]: "_b_5_",
+      },
+      elements: createResolvedElements(
+        "route:/nested",
+        "/",
+        null,
+        {
+          "layout:/": React.createElement("div", null, "root layout"),
+          [childrenSlotId]: childrenSlot,
+        },
+        ["layout:/"],
+        [childrenBinding],
+      ),
+      layoutIds: ["layout:/"],
+      routeId: "route:/nested",
+      slotBindings: [childrenBinding],
+    });
+
+    const nextState = await applyApprovedTestCommit(state, {
+      extraEntries: {
+        "page:/nested/modal": React.createElement("aside", null, "modal"),
+      },
+      layoutIds: ["layout:/"],
+      navigationSnapshot: createClientNavigationRenderSnapshot(
+        "https://example.com/nested/modal",
+        {},
+      ),
+      rootLayoutTreePath: "/",
+      routeId: "route:/nested/modal",
+      slotBindings: [],
+      targetHref: "https://example.com/nested/modal",
+    });
+
+    expect(nextState.elements[childrenSlotId]).toBe(childrenSlot);
+    expect(nextState.slotBindings).toEqual([childrenBinding]);
   });
 
   it("preserves bfcache ids for planner-approved default parallel slots", async () => {
@@ -7722,6 +9286,51 @@ describe("app browser entry bfcacheId helpers", () => {
 });
 
 describe("createPopstateRestoreHandler", () => {
+  it("commits copied external entries without navigation while they share the visible tree", () => {
+    expect(
+      shouldCommitPopstateUrlWithoutNavigation({
+        historyState: {
+          __vinext_externalHistoryState: true,
+          __vinext_historyIndex: 4,
+        },
+        isCurrentExternalHistoryTree: true,
+        isSameAppRouteTarget: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldCommitPopstateUrlWithoutNavigation({
+        historyState: {
+          __vinext_externalHistoryState: true,
+          __vinext_historyIndex: 4,
+        },
+        isCurrentExternalHistoryTree: false,
+        isSameAppRouteTarget: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldCommitPopstateUrlWithoutNavigation({
+        historyState: {
+          __vinext_externalHistoryState: true,
+          __vinext_historyIndex: 4,
+        },
+        isCurrentExternalHistoryTree: false,
+        isSameAppRouteTarget: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps same-route hash traversals on the no-navigation path", () => {
+    expect(
+      shouldCommitPopstateUrlWithoutNavigation({
+        historyState: { __vinext_historyIndex: 4 },
+        isCurrentExternalHistoryTree: false,
+        isSameAppRouteTarget: true,
+      }),
+    ).toBe(true);
+  });
+
   it("guards synchronous popstate scroll retry to the active navigation", () => {
     const scrollState = { __vinext_scrollY: 10 };
     let activeNavigationId = 3;
@@ -7916,7 +9525,7 @@ describe("app browser RSC redirect lifecycle", () => {
       origin: "https://example.com",
       redirectDepth: 0,
       requestPreviousNextUrl: "/feed",
-      responseUrl: "https://example.com/target.rsc?tab=1&_rsc=abc",
+      responseUrl: "https://example.com/target?tab=1&_rsc=abc",
     });
 
     expect(decision).toEqual({
@@ -7935,7 +9544,7 @@ describe("app browser RSC redirect lifecycle", () => {
       origin: "https://example.com",
       redirectDepth: 2,
       requestPreviousNextUrl: null,
-      responseUrl: "https://example.com/items.rsc?sort=new&_rsc=abc",
+      responseUrl: "https://example.com/items?sort=new&_rsc=abc",
     });
 
     expect(decision).toMatchObject({
@@ -7953,7 +9562,7 @@ describe("app browser RSC redirect lifecycle", () => {
       origin: "https://example.com",
       redirectDepth: 0,
       requestPreviousNextUrl: null,
-      responseUrl: "https://example.com/new.rsc?_rsc=abc",
+      responseUrl: "https://example.com/new?_rsc=abc",
     });
 
     expect(decision).toMatchObject({
@@ -7989,7 +9598,7 @@ describe("app browser RSC redirect lifecycle", () => {
       origin: "https://example.com",
       redirectDepth: 2,
       requestPreviousNextUrl: null,
-      responseUrl: "https://example.com/b.rsc?_rsc=abc",
+      responseUrl: "https://example.com/b?_rsc=abc",
     });
 
     expect(decision).toEqual({
@@ -8017,6 +9626,53 @@ describe("app browser RSC redirect lifecycle", () => {
       previousNextUrl: null,
       redirectDepth: 1,
     });
+  });
+
+  // A same-origin path whose pathname begins with "//" must not become a
+  // protocol-relative href naming another host.
+  it("keeps a streamed redirect to a path beginning with // on the app origin", () => {
+    const decision = resolveStreamedRscRedirectLifecycleHop({
+      currentHref: "/old",
+      historyUpdateMode: "replace",
+      maxRedirectDepth: 0,
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      streamedRedirectTarget: "/.//other.test/out",
+    });
+
+    expect(decision).toMatchObject({ href: "/.//other.test/out", reason: "maxRedirectsExceeded" });
+  });
+
+  it("keeps an RSC response URL whose path begins with // on the app origin", () => {
+    const decision = resolveRscRedirectLifecycleHop({
+      currentHref: "https://example.com/old",
+      historyUpdateMode: "replace",
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      responseUrl: "https://example.com//other.test/out?_rsc=abc",
+    });
+
+    expect(decision).toMatchObject({ href: "/.//other.test/out", kind: "follow" });
+  });
+
+  // The server sends a scheme-relative redirect() target as written, so the
+  // client resolves it against the page it fetched, as the Flight digest is.
+  it.each([
+    ["https://example.com", "/docs/foo"],
+    ["http://example.com", "https://foo/"],
+  ])("resolves a streamed https:foo target from %s against the fetched page", (origin, href) => {
+    const decision = resolveStreamedRscRedirectLifecycleHop({
+      currentHref: "/docs/page",
+      historyUpdateMode: "replace",
+      origin,
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      streamedRedirectTarget: "https:foo",
+    });
+
+    expect(decision).toMatchObject({ href });
   });
 
   it("lets explicit push redirects upgrade an initiating replace navigation", () => {
@@ -8099,11 +9755,11 @@ describe("app browser RSC redirect lifecycle", () => {
       origin: "https://example.com",
       redirectDepth: 1,
       requestPreviousNextUrl: null,
-      streamedRedirectTarget: "/target.rsc?visible=1&_rsc=abc#details",
+      streamedRedirectTarget: "/target?visible=1&_rsc=abc#details",
     });
 
     expect(decision).toEqual({
-      href: "/target.rsc?visible=1&_rsc=abc#details",
+      href: "/target?visible=1&_rsc=abc#details",
       historyUpdateMode: "replace",
       kind: "follow",
       previousNextUrl: null,
@@ -8221,6 +9877,39 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
 
     expect(onImplicitRootError).toHaveBeenCalledWith(error, errorInfo);
     expect(onCaughtError).not.toHaveBeenCalled();
+  });
+
+  it("notes a catch by the implicit root or a global-error boundary", () => {
+    const onRootErrorBoundaryCatch = vi.fn();
+    const handler = createDevOnCaughtError(vi.fn(), vi.fn(), onRootErrorBoundaryCatch);
+
+    handler(new Error("route error"), { errorBoundary: { props: {} } });
+    expect(onRootErrorBoundaryCatch).not.toHaveBeenCalled();
+
+    handler(new Error("global error"), {
+      errorBoundary: { props: { isGlobalErrorBoundary: true } },
+    });
+    handler(new Error("root error"), {
+      errorBoundary: { props: { isImplicitRootErrorBoundary: true } },
+    });
+    expect(onRootErrorBoundaryCatch).toHaveBeenCalledTimes(2);
+
+    // The root boundary around a global-error boundary only catches the
+    // global-error fallback's own throw.
+    handler(new Error("global-error threw"), {
+      errorBoundary: {
+        props: { isImplicitRootErrorBoundary: true, wrapsGlobalErrorBoundary: true },
+      },
+    });
+    expect(onRootErrorBoundaryCatch).toHaveBeenCalledTimes(2);
+
+    handler(
+      Object.assign(new Error("NEXT_NOT_FOUND"), { digest: "NEXT_HTTP_ERROR_FALLBACK;404" }),
+      {
+        errorBoundary: { props: { isGlobalErrorBoundary: true } },
+      },
+    );
+    expect(onRootErrorBoundaryCatch).toHaveBeenCalledTimes(2);
   });
 
   it("keeps explicit dev error boundaries on the caught-error path", () => {
@@ -8755,6 +10444,7 @@ describe("dev overlay store", () => {
 
       reportToOverlay({
         source: "caught",
+        name: undefined,
         message: "boom",
         stack: undefined,
         ignoredStackFrames: undefined,
@@ -8773,6 +10463,84 @@ describe("dev overlay store", () => {
       unsubscribe();
       dismissOverlay();
     }
+  });
+});
+
+describe("selectUnreportedInitialDevServerErrors", () => {
+  function reported(
+    source: "caught" | "window-error" | "server",
+    name: string | undefined,
+    message: string,
+  ) {
+    return {
+      id: 0,
+      source,
+      name,
+      message,
+      stack: undefined,
+      ignoredStackFrames: undefined,
+      projectRoot: undefined,
+      codeFrame: undefined,
+      componentStack: undefined,
+    };
+  }
+
+  it("skips an error the browser's render threw again, once for each report", () => {
+    const payload = { name: "Error", message: "boom" };
+
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [payload, payload],
+        [reported("caught", "Error", "boom")],
+      ),
+    ).toEqual([payload]);
+    // App Router reports an error its root boundary catches as a window error.
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [payload],
+        [reported("window-error", "Error", "boom")],
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps an error whose name or source differs from the browser's report", () => {
+    const typeError = { name: "TypeError", message: "load failed" };
+    const serverError = { name: "Error", message: "load failed" };
+
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [typeError, serverError],
+        [reported("caught", "Error", "other"), reported("server", "Error", "load failed")],
+      ),
+    ).toEqual([typeError, serverError]);
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [typeError],
+        [reported("caught", "Error", "load failed")],
+      ),
+    ).toEqual([typeError]);
+  });
+
+  it("replays nothing once a root-level boundary caught the browser's error", () => {
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [{ name: "TypeError", message: "(0 , __vite_ssr_import_0__.fn) is not a function" }],
+        [reported("window-error", "TypeError", "fn is not a function")],
+        true,
+      ),
+    ).toEqual([]);
+  });
+
+  it("matches a thrown non-Error value, reported raw or coerced to an Error", () => {
+    expect(
+      selectUnreportedInitialDevServerErrors(
+        [{ message: "plain string" }, { message: "plain string" }],
+        [
+          reported("caught", undefined, "plain string"),
+          reported("window-error", "Error", "plain string"),
+        ],
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -8824,6 +10592,31 @@ describe("createOnUncaughtError (hydrateRoot uncaught handler)", () => {
     } finally {
       consoleSpy.mockRestore();
     }
+  });
+
+  it("reports non-Error values as-is by default", () => {
+    withFakeWindow(({ reportErrorSpy }) => {
+      const handler = createOnUncaughtError();
+      handler(undefined, {});
+      expect(reportErrorSpy).toHaveBeenCalledWith(undefined);
+    });
+  });
+
+  it("coerces non-Error values to Errors when coerceToError is set", () => {
+    withFakeWindow(({ reportErrorSpy }) => {
+      const handler = createOnUncaughtError({ coerceToError: true });
+      const err = new Error("boom");
+      handler(err, {});
+      handler(undefined, {});
+      handler("boom", {});
+      expect(reportErrorSpy.mock.calls[0][0]).toBe(err);
+      expect(reportErrorSpy.mock.calls[1][0]).toBeInstanceOf(Error);
+      expect(reportErrorSpy.mock.calls[1][0].message).toBe("undefined");
+      expect(reportErrorSpy.mock.calls[2][0].message).toBe("boom");
+      const signal = { digest: "NEXT_NOT_FOUND" };
+      handler(signal, {});
+      expect(reportErrorSpy.mock.calls[3][0]).toBe(signal);
+    });
   });
 
   it("leaves navigation failure dispatch to the global error listener", () => {
@@ -8880,6 +10673,8 @@ describe("app navigation failure handling", () => {
 });
 
 describe("prodOnCaughtError (hydrateRoot prod handler)", () => {
+  const prodOnCaughtError = createProdOnCaughtError(() => {});
+
   it("ignores redirect sentinels handled by RedirectBoundary", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -9009,7 +10804,7 @@ describe("prodOnCaughtError (hydrateRoot prod handler)", () => {
   });
 });
 
-describe("prodOnRecoverableError (hydrateRoot prod handler)", () => {
+describe("createProdOnRecoverableError (hydrateRoot prod handler)", () => {
   function withFakeReportError<T>(fn: (reportErrorSpy: ReturnType<typeof vi.fn>) => T): T {
     const reportErrorSpy = vi.fn();
     const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "reportError");
@@ -9031,18 +10826,38 @@ describe("prodOnRecoverableError (hydrateRoot prod handler)", () => {
 
   it("reports recoverable hydration errors through reportError", () => {
     withFakeReportError((reportErrorSpy) => {
+      const onReportedError = vi.fn();
       const err = new Error("Minified React error #418");
-      prodOnRecoverableError(err);
+      createProdOnRecoverableError(onReportedError)(err);
       expect(reportErrorSpy).toHaveBeenCalledWith(err);
+      expect(onReportedError).toHaveBeenCalledTimes(1);
     });
   });
 
   it("reports the underlying cause when React provides one", () => {
     withFakeReportError((reportErrorSpy) => {
+      const onReportedError = vi.fn();
       const cause = new Error("server/client text mismatch");
       const err = new Error("recoverable", { cause });
-      prodOnRecoverableError(err);
+      createProdOnRecoverableError(onReportedError)(err);
       expect(reportErrorSpy).toHaveBeenCalledWith(cause);
+      expect(onReportedError).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("ignores a server bail-out to client rendering", () => {
+    withFakeReportError((reportErrorSpy) => {
+      const onReportedError = vi.fn();
+      const handler = createProdOnRecoverableError(onReportedError);
+      // React's production error for a Suspense boundary the server left to
+      // client-render carries the server's onError digest on the error itself.
+      const clientRenderedBoundary = Object.assign(new Error("Minified React error #419"), {
+        digest: "BAILOUT_TO_CLIENT_SIDE_RENDERING",
+      });
+      handler(clientRenderedBoundary);
+      handler(new Error("recoverable", { cause: new BailoutToCSRError("useSearchParams()") }));
+      expect(reportErrorSpy).not.toHaveBeenCalled();
+      expect(onReportedError).not.toHaveBeenCalled();
     });
   });
 });
@@ -9122,6 +10937,30 @@ describe("app browser form-state hydration", () => {
   });
 });
 
+describe("fetched initial Flight payload hydration", () => {
+  const location = {
+    origin: "https://example.com",
+    pathname: "/alias",
+    search: "?q=public",
+  };
+
+  it("keeps the public pathname under a rewrite's rendered query", () => {
+    // /alias rewrites to /page?q=rewritten. SSR rendered usePathname() as
+    // /alias, so hydration must too, while client pages read the rewrite's query.
+    expect(resolveFetchedHydrationLocation("/page?q=rewritten", location)).toEqual({
+      pathname: "/alias",
+      search: "?q=rewritten",
+    });
+  });
+
+  it("keeps the browser URL without a rendered path header", () => {
+    expect(resolveFetchedHydrationLocation(null, location)).toEqual({
+      pathname: "/alias",
+      search: "?q=public",
+    });
+  });
+});
+
 describe("mounted slot helpers", () => {
   it("collects only mounted slot ids", () => {
     const elements: AppElements = createResolvedElements("route:/dashboard", "/", null, {
@@ -9142,7 +10981,15 @@ describe("mounted slot helpers", () => {
       "slot:a:/": React.createElement("div", null, "a"),
     });
 
-    expect(getMountedSlotIdsHeader(elements)).toBe("slot:a:/ slot:z:/");
+    // Each id carries the hash of its slot shell's identity.
+    const identities = AppElementsWire.readMetadata(elements).bfcacheSegmentIdentities;
+    expect(getMountedSlotIdsHeader(elements)).toBe(
+      [
+        createMountedSlotToken("slot:a:/", identities["slot:a:/"]),
+        createMountedSlotToken("slot:z:/", identities["slot:z:/"]),
+      ].join(" "),
+    );
+    expect(identities["slot:a:/"]).toBeDefined();
   });
 
   it("returns null when there are no mounted slots", () => {
@@ -9259,5 +11106,699 @@ describe("resolveServerActionRequestState", () => {
 
     expect(headers.has("X-Vinext-Interception-Context")).toBe(false);
     expect(headers.has("X-Vinext-Mounted-Slots")).toBe(false);
+  });
+});
+
+describe("elements an intercepted payload leaves for the client to keep", () => {
+  // An intercepted soft navigation keeps the source page it shows beneath the
+  // intercepting slot, as Next.js reuses the active source segment
+  // (reuseActiveSegmentInDefaultSlot in client/components/router-reducer/ppr-navigations.ts).
+  const ROUTE_ID = "route:/members/7";
+  const PAGE_ID = "page:/members/7";
+  const HEAD_ID = `${APP_ROUTE_HEAD_ID_PREFIX}${ROUTE_ID}`;
+  const BODY_ID = `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${ROUTE_ID}`;
+  const MODAL_ID = "slot:modal:/members";
+  const SIDEBAR_ID = "slot:sidebar:/members";
+  const SIDEBAR_SEGMENT_ID = createNestedBfcacheSlotSegmentId(SIDEBAR_ID, 1);
+  const LAYOUT_IDS = ["layout:/", "layout:/members"];
+  const RETAINED_IDS = [PAGE_ID, SIDEBAR_ID, HEAD_ID];
+
+  const interception: AppElementsInterception = {
+    sourceMatchedUrl: "/members/7",
+    sourceRouteId: ROUTE_ID,
+    slotId: MODAL_ID,
+    targetMatchedUrl: "/photos/1",
+    targetRouteId: "route:/photos/1",
+  };
+
+  const sourceIdentities = {
+    "layout:/": "identity:layout:/",
+    "layout:/members": "identity:layout:/members",
+    [MODAL_ID]: "identity:modal shell",
+    [PAGE_ID]: "identity:member 7",
+    [SIDEBAR_ID]: "identity:sidebar shell",
+  };
+
+  function createElements(options: {
+    entries: Record<string, unknown>;
+    identities?: Record<string, string>;
+    interception?: AppElementsInterception | null;
+    routeId?: string;
+    slotBindings: readonly AppElementsSlotBinding[];
+  }): AppElements {
+    return normalizeAppElements({
+      ...AppElementsWire.createMetadataEntries({
+        bfcacheSegmentIdentities: options.identities ?? sourceIdentities,
+        interception: options.interception ?? null,
+        interceptionContext: options.interception ? "/members/7" : null,
+        layoutIds: LAYOUT_IDS,
+        rootLayoutTreePath: "/",
+        routeId: options.routeId ?? ROUTE_ID,
+        slotBindings: options.slotBindings,
+      }),
+      ...options.entries,
+    });
+  }
+
+  const page = React.createElement("main", null, "member 7");
+  const head = React.createElement("title", null, "member 7");
+  const sidebar = React.createElement("aside", null, "member sidebar");
+
+  function createSourceState(routeId: string = ROUTE_ID): AppRouterState {
+    return {
+      activeOperation: null,
+      bfcacheIds: {
+        "layout:/": "_b_1_",
+        "layout:/members": "_b_2_",
+        [MODAL_ID]: "_b_3_",
+        [PAGE_ID]: "_b_4_",
+        [SIDEBAR_ID]: "_b_5_",
+      },
+      elements: createElements({
+        entries: {
+          [HEAD_ID]: head,
+          "layout:/": "root layout",
+          "layout:/members": "members layout",
+          [MODAL_ID]: null,
+          [PAGE_ID]: page,
+          [routeId]: "source route",
+          [SIDEBAR_ID]: sidebar,
+        },
+        routeId,
+        slotBindings: [
+          { ownerLayoutId: "layout:/members", slotId: MODAL_ID, state: "default" },
+          {
+            activeRouteId: routeId,
+            ownerLayoutId: "layout:/members",
+            slotId: SIDEBAR_ID,
+            state: "active",
+          },
+        ],
+      }),
+      interception: null,
+      interceptionContext: null,
+      layoutIds: LAYOUT_IDS,
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/members/7", {}),
+      previousNextUrl: null,
+      renderId: 0,
+      rootLayoutTreePath: "/",
+      routeId,
+      slotBindings: [
+        { ownerLayoutId: "layout:/members", slotId: MODAL_ID, state: "default" },
+        {
+          activeRouteId: routeId,
+          ownerLayoutId: "layout:/members",
+          slotId: SIDEBAR_ID,
+          state: "active",
+        },
+      ],
+      visibleCommitVersion: 0,
+    };
+  }
+
+  function createInterceptedElements(
+    options: {
+      entries?: Record<string, unknown>;
+      identities?: Record<string, string>;
+      interception?: AppElementsInterception | null;
+    } = {},
+  ): AppElements {
+    return createElements({
+      entries: {
+        [AppElementsWire.keys.retainedElementIds]: RETAINED_IDS,
+        "layout:/": "fresh root layout",
+        "layout:/members": "fresh members layout",
+        [MODAL_ID]: "photo modal",
+        [ROUTE_ID]: "intercepted route",
+        ...options.entries,
+      },
+      identities: options.identities,
+      interception: options.interception === undefined ? interception : options.interception,
+      slotBindings: [
+        {
+          activeRouteId: "route:/photos/1",
+          interceptionId: "interception:modal",
+          interceptionSourceMatchedUrl: "/members/7",
+          ownerLayoutId: "layout:/members",
+          slotId: MODAL_ID,
+          state: "active",
+        },
+        { ownerLayoutId: "layout:/members", slotId: SIDEBAR_ID, state: "default" },
+      ],
+    });
+  }
+
+  async function approve(
+    currentState: AppRouterState,
+    nextElements: AppElements,
+    options: {
+      navigationCommitKind?: "authoritative" | "detached";
+      operationLane?: OperationLane;
+      payloadOrigin?: AppNavigationPayloadOrigin;
+      previousNextUrl?: string;
+      reuseCurrentBfcacheIds?: boolean;
+      suppliedInterceptionSource?: InterceptionSourceIdentity | null;
+      type?: "navigate" | "replace" | "traverse";
+    } = {},
+  ) {
+    const pending = await createPendingNavigationCommit({
+      currentState,
+      navigationCommitKind: options.navigationCommitKind,
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/photos/1", {}),
+      nextElements: Promise.resolve(nextElements),
+      operationLane: options.operationLane ?? "navigation",
+      payloadOrigin: options.payloadOrigin ?? FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+      previousNextUrl: options.previousNextUrl ?? "/members/7",
+      renderId: 1,
+      reuseCurrentBfcacheIds: options.reuseCurrentBfcacheIds,
+      suppliedInterceptionSource: options.suppliedInterceptionSource,
+      type: options.type ?? "navigate",
+    });
+    return approvePendingNavigationCommit({
+      activeNavigationId: 1,
+      currentState,
+      pending,
+      routeManifest: createRouteManifestForPendingCommit(currentState, pending),
+      startedNavigationId: 1,
+      targetHref: "https://example.com/photos/1",
+    });
+  }
+
+  it.each<{ name: string; operationLane: OperationLane; type: "navigate" | "replace" }>([
+    { name: "a navigation", operationLane: "navigation", type: "navigate" },
+    { name: "a refresh", operationLane: "refresh", type: "replace" },
+    { name: "a server action", operationLane: "server-action", type: "replace" },
+  ])("keeps the source page the state shows on $name", async (testCase) => {
+    const currentState = createSourceState();
+    const approval = await approve(currentState, createInterceptedElements(), testCase);
+
+    expect(approval.approvedCommit).not.toBeNull();
+    if (approval.approvedCommit === null) return;
+    const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+
+    expect(nextState.elements[PAGE_ID]).toBe(page);
+    expect(nextState.elements[HEAD_ID]).toBe(head);
+    expect(nextState.elements[SIDEBAR_ID]).toBe(sidebar);
+    expect(nextState.elements[MODAL_ID]).toBe("photo modal");
+    expect(nextState.elements[ROUTE_ID]).toBe("intercepted route");
+    expect(nextState.slotBindings).toContainEqual(
+      expect.objectContaining({ slotId: SIDEBAR_ID, state: "active" }),
+    );
+    expect(nextState.slotBindings).toContainEqual(
+      expect.objectContaining({ slotId: MODAL_ID, state: "active" }),
+    );
+    // The kept page keeps its BFCache id, so its client state survives.
+    expect(nextState.bfcacheIds[PAGE_ID]).toBe("_b_4_");
+    expect(nextState.bfcacheIds[SIDEBAR_ID]).toBe("_b_5_");
+    expect(nextState.interception).toEqual(interception);
+  });
+
+  it("commits a payload that already carries what it retains", async () => {
+    const currentState = createSourceState();
+    const supplied = createInterceptedElements({
+      entries: { [HEAD_ID]: "fresh head", [PAGE_ID]: "fresh page", [SIDEBAR_ID]: "fresh sidebar" },
+    });
+    expect(resolveHeldRetainedElementIds(currentState, supplied, "/members/7")).toEqual([]);
+
+    const approval = await approve(currentState, supplied);
+    expect(approval.approvedCommit).not.toBeNull();
+    if (approval.approvedCommit === null) return;
+    const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+
+    expect(nextState.elements[PAGE_ID]).toBe("fresh page");
+    expect(nextState.elements[HEAD_ID]).toBe("fresh head");
+  });
+
+  // The body holds the head's streamed tags only when the head's own render
+  // placed them there, as a request-time render can and a prerender doesn't.
+  it("keeps a head whose render streamed no body", async () => {
+    const currentState = createSourceState();
+    const nextElements = createInterceptedElements({
+      entries: { [AppElementsWire.keys.retainedElementIds]: [...RETAINED_IDS, BODY_ID] },
+    });
+    expect(resolveHeldRetainedElementIds(currentState, nextElements, "/members/7")).toEqual(
+      RETAINED_IDS,
+    );
+
+    const approval = await approve(currentState, nextElements);
+    expect(approval.approvedCommit).not.toBeNull();
+    if (approval.approvedCommit === null) return;
+    const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+
+    expect(nextState.elements[HEAD_ID]).toBe(head);
+    expect(Object.hasOwn(nextState.elements, BODY_ID)).toBe(false);
+  });
+
+  it("keeps the streamed body beside the head it belongs to", async () => {
+    const sourceState = createSourceState();
+    const body = React.createElement("title", null, "streamed member 7");
+    const currentState = {
+      ...sourceState,
+      elements: { ...sourceState.elements, [BODY_ID]: body },
+    };
+    const nextElements = createInterceptedElements({
+      entries: { [AppElementsWire.keys.retainedElementIds]: [...RETAINED_IDS, BODY_ID] },
+    });
+
+    const approval = await approve(currentState, nextElements);
+    expect(approval.approvedCommit).not.toBeNull();
+    if (approval.approvedCommit === null) return;
+    const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+
+    expect(nextState.elements[HEAD_ID]).toBe(head);
+    expect(nextState.elements[BODY_ID]).toBe(body);
+  });
+
+  it("keeps the source's boundary fallbacks beneath the slot owner", async () => {
+    const fallbackId = AppElementsWire.encodeRouteFallbackId(ROUTE_ID, 404, 2);
+    const fallback = React.createElement("p", null, "member not found");
+    const sourceState = createSourceState();
+    const currentState = {
+      ...sourceState,
+      elements: { ...sourceState.elements, [fallbackId]: fallback },
+    };
+    const nextElements = createInterceptedElements({
+      entries: { [AppElementsWire.keys.retainedElementIds]: [...RETAINED_IDS, fallbackId] },
+    });
+    expect(resolveHeldRetainedElementIds(currentState, nextElements, "/members/7")).toEqual([
+      ...RETAINED_IDS,
+      fallbackId,
+    ]);
+    // A state that holds none, as after a 404 document, fetches the source.
+    expect(resolveHeldRetainedElementIds(sourceState, nextElements, "/members/7")).toBeNull();
+
+    const approval = await approve(currentState, nextElements);
+    expect(approval.approvedCommit).not.toBeNull();
+    if (approval.approvedCommit === null) return;
+    const nextState = applyApprovedVisibleCommit(currentState, approval.approvedCommit);
+    expect(nextState.elements[fallbackId]).toBe(fallback);
+    // Only the source's own route keys its fallbacks.
+    const otherRouteFallbackId = AppElementsWire.encodeRouteFallbackId("route:/members/8", 404, 2);
+    expect(
+      resolveHeldRetainedElementIds(
+        {
+          ...currentState,
+          elements: { ...currentState.elements, [otherRouteFallbackId]: fallback },
+        },
+        createInterceptedElements({
+          entries: {
+            [AppElementsWire.keys.retainedElementIds]: [...RETAINED_IDS, otherRouteFallbackId],
+          },
+        }),
+        "/members/7",
+      ),
+    ).toBeNull();
+  });
+
+  async function commitIntercepted(nextElements: AppElements): Promise<AppRouterState> {
+    const sourceState = createSourceState();
+    const approval = await approve(sourceState, nextElements);
+    if (approval.approvedCommit === null) throw new Error("expected a commit");
+    return applyApprovedVisibleCommit(sourceState, approval.approvedCommit);
+  }
+
+  it("keeps the source's head an intercepted state kept", async () => {
+    const currentState = await commitIntercepted(createInterceptedElements());
+
+    expect(currentState.elements[HEAD_ID]).toBe(head);
+    expect(
+      resolveHeldRetainedElementIds(currentState, createInterceptedElements(), "/members/7"),
+    ).toEqual(RETAINED_IDS);
+  });
+
+  it("keeps no head an intercepted state's own payload carried", async () => {
+    const currentState = await commitIntercepted(
+      createInterceptedElements({
+        entries: {
+          [AppElementsWire.keys.retainedElementIds]: [PAGE_ID, SIDEBAR_ID],
+          [HEAD_ID]: "photo head",
+        },
+      }),
+    );
+
+    expect(currentState.elements[HEAD_ID]).toBe("photo head");
+    expect(
+      resolveHeldRetainedElementIds(currentState, createInterceptedElements(), "/members/7"),
+    ).toBeNull();
+  });
+
+  it("keeps no streamed body beside a head the payload carries", () => {
+    const sourceState = createSourceState("route:/members/8");
+    const currentState = {
+      ...sourceState,
+      elements: { ...sourceState.elements, [BODY_ID]: "another render's body" },
+    };
+    const supplied = createInterceptedElements({
+      entries: {
+        [AppElementsWire.keys.retainedElementIds]: [...RETAINED_IDS, BODY_ID],
+        [HEAD_ID]: "fresh head",
+        [PAGE_ID]: "fresh page",
+        [SIDEBAR_ID]: "fresh sidebar",
+      },
+    });
+
+    expect(resolveHeldRetainedElementIds(currentState, supplied, "/members/7")).toEqual([]);
+  });
+
+  it.each([
+    {
+      name: "shows another route",
+      state: () => createSourceState("route:/members/8"),
+      elements: () => createInterceptedElements(),
+    },
+    {
+      name: "holds a page with another identity",
+      state: () => createSourceState(),
+      elements: () =>
+        createInterceptedElements({
+          identities: { ...sourceIdentities, [PAGE_ID]: "identity:member 7 elsewhere" },
+        }),
+    },
+    {
+      name: "holds a branch inside a slot with another identity",
+      state: () => {
+        const state = createSourceState();
+        return {
+          ...state,
+          elements: {
+            ...state.elements,
+            [SIDEBAR_SEGMENT_ID]: null,
+            [AppElementsWire.keys.bfcacheSegmentIdentities]: {
+              ...sourceIdentities,
+              [SIDEBAR_SEGMENT_ID]: "identity:sidebar members",
+            },
+          },
+        };
+      },
+      elements: () =>
+        createInterceptedElements({
+          identities: { ...sourceIdentities, [SIDEBAR_SEGMENT_ID]: "identity:sidebar photos" },
+        }),
+    },
+    {
+      name: "doesn't hold the head",
+      state: () => {
+        const state = createSourceState();
+        const { [HEAD_ID]: _head, ...elements } = state.elements;
+        return { ...state, elements };
+      },
+      elements: () => createInterceptedElements(),
+    },
+    {
+      name: "holds a loading shell's empty page",
+      state: () => {
+        const state = createSourceState();
+        return { ...state, elements: { ...state.elements, [PAGE_ID]: null } };
+      },
+      elements: () => createInterceptedElements(),
+    },
+    {
+      name: "holds a loading shell's empty children slot page",
+      state: () => {
+        const state = createSourceState();
+        const identities = AppElementsWire.readMetadata(state.elements).bfcacheSegmentIdentities;
+        return {
+          ...state,
+          elements: {
+            ...state.elements,
+            [AppElementsWire.keys.bfcacheSegmentIdentities]: {
+              ...identities,
+              "slot:children:/members": "identity:member 7 children",
+            },
+            "slot:children:/members": null,
+          },
+        };
+      },
+      elements: () =>
+        createInterceptedElements({
+          entries: {
+            [AppElementsWire.keys.retainedElementIds]: [
+              "slot:children:/members",
+              SIDEBAR_ID,
+              HEAD_ID,
+            ],
+          },
+          identities: {
+            ...sourceIdentities,
+            "slot:children:/members": "identity:member 7 children",
+          },
+        }),
+    },
+    {
+      name: "receives a payload for no interception",
+      state: () => createSourceState(),
+      elements: () => createInterceptedElements({ interception: null }),
+    },
+    {
+      name: "shows the source page with another query",
+      state: () => ({
+        ...createSourceState(),
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/members/7?tab=b",
+          {},
+        ),
+      }),
+      elements: () => createInterceptedElements(),
+      previousNextUrl: "/members/7?tab=a",
+    },
+    {
+      name: "holds only another route's head",
+      state: () => {
+        const state = createSourceState();
+        return {
+          ...state,
+          elements: { ...state.elements, [`${APP_ROUTE_HEAD_ID_PREFIX}route:/members/8`]: head },
+        };
+      },
+      elements: () =>
+        createInterceptedElements({
+          entries: {
+            [AppElementsWire.keys.retainedElementIds]: [
+              PAGE_ID,
+              SIDEBAR_ID,
+              `${APP_ROUTE_HEAD_ID_PREFIX}route:/members/8`,
+            ],
+          },
+        }),
+    },
+  ])("loads the document when the state $name", async (testCase) => {
+    const currentState = testCase.state();
+    const nextElements = testCase.elements();
+    const previousNextUrl = testCase.previousNextUrl ?? "/members/7";
+    expect(resolveHeldRetainedElementIds(currentState, nextElements, previousNextUrl)).toBeNull();
+
+    const approval = await approve(currentState, nextElements, { previousNextUrl });
+    expect(approval.approvedCommit).toBeNull();
+    expect(approval.decision.disposition).toBe("hard-navigate");
+  });
+
+  it("leaves a detached commit it can't complete to its navigation's payload", async () => {
+    const state = createSourceState();
+    const { [HEAD_ID]: _head, ...elements } = state.elements;
+    const approval = await approve({ ...state, elements }, createInterceptedElements(), {
+      navigationCommitKind: "detached",
+    });
+
+    expect(approval.approvedCommit).toBeNull();
+    expect(approval.decision.disposition).toBe("no-commit");
+  });
+
+  it("leaves the scroll intent to the navigation's payload when its shell can't commit", async () => {
+    const state = createSourceState();
+    const { [HEAD_ID]: _head, ...elements } = state.elements;
+    const initialState = { ...state, elements };
+    const nextElements = createInterceptedElements();
+    const routeManifest = createRouteManifestForPendingCommit(
+      initialState,
+      await createPendingNavigationCommit({
+        currentState: initialState,
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/photos/1",
+          {},
+        ),
+        nextElements: Promise.resolve(nextElements),
+        operationLane: "navigation",
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        previousNextUrl: "/members/7",
+        renderId: 1,
+        type: "navigate",
+      }),
+    );
+    const performHardNavigation = vi.fn(() => true);
+    const { controller, detach } = createControllerHarness(initialState, {
+      getRouteManifest: () => routeManifest,
+      performHardNavigation,
+    });
+    const scrollIntent = beginAppRouterScrollIntent("#photo");
+
+    try {
+      const navId = controller.beginNavigation();
+      await expect(
+        controller.renderNavigationPayload({
+          actionType: "navigate",
+          createNavigationCommitEffect: () => createCommitEffectMock(),
+          historyUpdateMode: "push",
+          navigationCommitKind: "detached",
+          navigationInitiationState: initialState,
+          navigationSnapshot: createClientNavigationRenderSnapshot(
+            "https://example.com/photos/1",
+            {},
+          ),
+          navId,
+          nextElements: Promise.resolve(nextElements),
+          operationLane: "navigation",
+          params: {},
+          payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+          pendingRouterState: null,
+          previousNextUrl: "/members/7",
+          scrollIntent,
+          targetHref: "https://example.com/photos/1#photo",
+        }),
+      ).resolves.toBe("no-commit");
+      expect(performHardNavigation).not.toHaveBeenCalled();
+      expect(getPendingAppRouterScrollIntent()?.id).toBe(scrollIntent.id);
+    } finally {
+      clearAppRouterScrollIntent();
+      detach();
+    }
+  });
+
+  it("loads the document for a traversal that can't reuse the state's segments", async () => {
+    const approval = await approve(createSourceState(), createInterceptedElements(), {
+      operationLane: "traverse",
+      reuseCurrentBfcacheIds: false,
+      type: "traverse",
+    });
+
+    expect(approval.approvedCommit).toBeNull();
+    expect(approval.decision.disposition).toBe("hard-navigate");
+  });
+
+  // A traversal whose history entry no longer holds its tree can reuse the
+  // tree this client committed for the intercept, as the visited-response
+  // cache stores it. Next.js returns softly to the intercept over its source
+  // from any page, so the committed tree shows the source it was committed
+  // with, not the page the traversal starts from.
+  describe("a traversal back to a committed intercepted tree", () => {
+    async function commitIntercept(): Promise<AppElements> {
+      const sourceState = createSourceState();
+      const approval = await approve(sourceState, createInterceptedElements());
+      if (approval.approvedCommit === null) throw new Error("Expected approved visible commit");
+      const state = applyApprovedVisibleCommit(sourceState, approval.approvedCommit);
+      // The committed tree the visited-response cache stores for the entry.
+      return {
+        ...state.elements,
+        [AppElementsWire.keys.layoutIds]: state.layoutIds,
+        [AppElementsWire.keys.retainedElementIds]: [],
+        [AppElementsWire.keys.skippedLayoutIds]: [],
+        [AppElementsWire.keys.slotBindings]: state.slotBindings,
+      };
+    }
+
+    it("shows the intercept over the source it was committed with", async () => {
+      const committed = await commitIntercept();
+      const elsewhere = createState();
+
+      const approval = await approve(elsewhere, committed, {
+        operationLane: "traverse",
+        payloadOrigin: COMMITTED_CACHE_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        suppliedInterceptionSource: resolveCommittedInterceptionSource(committed),
+        type: "traverse",
+      });
+
+      expect(approval.approvedCommit).not.toBeNull();
+      if (approval.approvedCommit === null) return;
+      const nextState = applyApprovedVisibleCommit(elsewhere, approval.approvedCommit);
+      expect(nextState.elements[PAGE_ID]).toBe(page);
+      expect(nextState.elements[MODAL_ID]).toBe("photo modal");
+      expect(nextState.interception).toEqual(interception);
+
+      // Against the page it starts from, the proof names no visible source.
+      const unsupplied = await approve(elsewhere, committed, {
+        operationLane: "traverse",
+        payloadOrigin: COMMITTED_CACHE_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        type: "traverse",
+      });
+      expect(unsupplied.decision.disposition).toBe("hard-navigate");
+    });
+
+    it("names the proof's source only for a tree that holds the slot's layout", async () => {
+      const committed = await commitIntercept();
+      expect(resolveCommittedInterceptionSource(committed)).toEqual({
+        matchedUrl: "/members/7",
+        routeId: ROUTE_ID,
+      });
+
+      const { "layout:/members": _layout, ...withoutOwnerLayout } = committed;
+      expect(resolveCommittedInterceptionSource(withoutOwnerLayout)).toBeNull();
+      expect(resolveCommittedInterceptionSource(createInterceptedElements())).toBeNull();
+      expect(resolveCommittedInterceptionSource(createSourceState().elements)).toBeNull();
+
+      // Without the source the tree holds, the visible page is no source of
+      // the intercept and the traversal loads the document.
+      const approval = await approve(createState(), withoutOwnerLayout, {
+        operationLane: "traverse",
+        payloadOrigin: COMMITTED_CACHE_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        suppliedInterceptionSource: resolveCommittedInterceptionSource(withoutOwnerLayout),
+        type: "traverse",
+      });
+      expect(approval.approvedCommit).toBeNull();
+      expect(approval.decision.disposition).toBe("hard-navigate");
+    });
+
+    // The cache keys an intercepted tree by its source's pathname, so a later
+    // intercept from the same page with another search replaces it. Next.js
+    // restores each history entry's own tree, so a traversal to an entry that
+    // names another source URL renders afresh instead.
+    it("is reused only for the history entry's own source URL", async () => {
+      const committed = await commitIntercept();
+      const createEntry = (elements: AppElements | undefined, previousNextUrl: string | null) =>
+        createVisitedResponseCacheEntry({
+          elements,
+          now: 0,
+          params: {},
+          previousNextUrl,
+          response: {
+            buffer: new ArrayBuffer(0),
+            contentType: "text/x-component",
+            paramsHeader: null,
+            renderedPathAndSearch: null,
+            url: "/photos/1.rsc",
+          },
+        });
+      const entry = createEntry(committed, "/members/7?tab=b");
+
+      expect(isVisitedResponseCacheEntryForPreviousNextUrl(entry, "/members/7?tab=b")).toBe(true);
+      expect(isVisitedResponseCacheEntryForPreviousNextUrl(entry, "/members/7?tab=a")).toBe(false);
+      expect(isVisitedResponseCacheEntryForPreviousNextUrl(entry, "/members/7")).toBe(false);
+      expect(
+        isVisitedResponseCacheEntryForPreviousNextUrl(createEntry(committed, null), "/members/7"),
+      ).toBe(false);
+      // Trees and responses without an intercept are the target's own render.
+      expect(
+        isVisitedResponseCacheEntryForPreviousNextUrl(
+          createEntry(createSourceState().elements, null),
+          "/members/7?tab=a",
+        ),
+      ).toBe(true);
+      expect(
+        isVisitedResponseCacheEntryForPreviousNextUrl(createEntry(undefined, null), "/members/7"),
+      ).toBe(true);
+    });
+  });
+
+  it("never classifies a payload that retains elements as complete", () => {
+    expect(
+      isCompleteAppPayloadMetadata(AppElementsWire.readMetadata(createInterceptedElements())),
+    ).toBe(false);
+  });
+
+  it("rejects a retained id that names no element", () => {
+    expect(() =>
+      AppElementsWire.readMetadata({
+        ...createInterceptedElements(),
+        [AppElementsWire.keys.retainedElementIds]: ["__route"],
+      }),
+    ).toThrow(/__retainedElementIds/);
   });
 });

@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { VinextCacheConfig } from "vinext/internal/cache-adapters";
+import { fileURLToPath } from "node:url";
+import type { VinextCacheConfig } from "vinext/internal/config/prerender";
 import { findViteConfigPath } from "vinext/internal/utils/project";
 import {
-  DEFAULT_KV_DATA_CACHE_BINDING,
-  type KvDataAdapterOptions,
-} from "./cache/kv-data-adapter.js";
+  DEFAULT_CDN_VERSION_METADATA_BINDING,
+  type CdnAdapterOptions,
+} from "./cache/workers-cache-cdn-adapter.js";
 
 function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
@@ -19,8 +20,8 @@ function escapeRegExp(value: string): string {
  * Returns true when the config both imports the package and invokes
  * `cloudflare(...)` in the plugin list.
  */
-export function viteConfigHasCloudflarePlugin(root: string): boolean {
-  const configPath = findViteConfigPath(root);
+export function viteConfigHasCloudflarePlugin(root: string, configFile?: string): boolean {
+  const configPath = configFile ?? findViteConfigPath(root);
   if (!configPath) return false;
 
   try {
@@ -94,8 +95,8 @@ function cacheFieldAssigned(cacheBlock: string, field: "cdn" | "data"): boolean 
  * an unreadable or absent config is treated as configured so a deploy is never
  * blocked on a false negative.
  */
-export function viteConfigHasCacheAdapter(root: string): boolean {
-  const configPath = findViteConfigPath(root);
+export function viteConfigHasCacheAdapter(root: string, configFile?: string): boolean {
+  const configPath = configFile ?? findViteConfigPath(root);
   if (!configPath) return true;
 
   let content: string;
@@ -106,56 +107,50 @@ export function viteConfigHasCacheAdapter(root: string): boolean {
     return true;
   }
   const block = extractCacheBlock(content);
-  if (!block) return false; // no cache config at all
+  if (!block) {
+    const assigned = /\bcache\s*:\s*([^,}\n]+)/.exec(content)?.[1].trim();
+    return Boolean(assigned && assigned !== "undefined" && assigned !== "null");
+  }
   return cacheFieldAssigned(block, "cdn") || cacheFieldAssigned(block, "data");
 }
 
-export type ResolvedKvDataAdapterConfig = {
-  binding: string;
-  appPrefix?: string;
-  ttlSeconds?: number;
+export type ResolvedCdnAdapterConfig = {
+  versionMetadataBinding: string;
 };
 
-function isCloudflareKvDataAdapterPath(adapter: string): boolean {
+function isCloudflareCdnAdapterPath(adapter: string): boolean {
   const normalized = adapter.replace(/\\/g, "/");
-  return (
-    normalized === "@vinext/cloudflare/cache/kv-data-adapter.runtime" ||
-    normalized === "@vinext/cloudflare/cache/kv-data-adapter.runtime.js" ||
-    normalized.endsWith("/cache/kv-data-adapter.runtime.js")
-  );
+  return ["cdn-adapter.runtime", "response-store-cdn.runtime"].some((runtime) => {
+    const bundledRuntime = fileURLToPath(new URL(`./cache/${runtime}.js`, import.meta.url)).replace(
+      /\\/g,
+      "/",
+    );
+    return (
+      normalized === `@vinext/cloudflare/cache/${runtime}` ||
+      normalized === `@vinext/cloudflare/cache/${runtime}.js` ||
+      normalized === bundledRuntime
+    );
+  });
 }
 
-function readPositiveNumberOption(
-  options: KvDataAdapterOptions | undefined,
-  field: "ttlSeconds",
-): number | undefined {
-  const value = options?.[field];
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-export function resolveKvDataAdapterConfig(
+export function resolveCdnAdapterConfig(
   cache: VinextCacheConfig | null | undefined,
-): ResolvedKvDataAdapterConfig | null {
-  const data = cache?.data;
-  if (!data?.adapter || !isCloudflareKvDataAdapterPath(data.adapter)) return null;
+): ResolvedCdnAdapterConfig | null {
+  const cdn = cache?.cdn;
+  if (!cdn?.adapter || !isCloudflareCdnAdapterPath(cdn.adapter)) return null;
 
-  const options = data.options as KvDataAdapterOptions | undefined;
+  const options = cdn.options as CdnAdapterOptions | undefined;
   return {
-    binding:
-      typeof options?.binding === "string" && options.binding.length > 0
-        ? options.binding
-        : DEFAULT_KV_DATA_CACHE_BINDING,
-    ...(typeof options?.appPrefix === "string" && options.appPrefix.length > 0
-      ? { appPrefix: options.appPrefix }
-      : {}),
-    ...(readPositiveNumberOption(options, "ttlSeconds") !== undefined
-      ? { ttlSeconds: readPositiveNumberOption(options, "ttlSeconds") }
-      : {}),
+    versionMetadataBinding:
+      typeof options?.versionMetadataBinding === "string" &&
+      options.versionMetadataBinding.length > 0
+        ? options.versionMetadataBinding
+        : DEFAULT_CDN_VERSION_METADATA_BINDING,
   };
 }
 
-export function viteConfigHasImageAdapter(root: string): boolean {
-  const configPath = findViteConfigPath(root);
+export function viteConfigHasImageAdapter(root: string, configFile?: string): boolean {
+  const configPath = configFile ?? findViteConfigPath(root);
   if (!configPath) return true;
 
   try {
@@ -214,7 +209,10 @@ export function workerEntryHasCacheHandler(root: string): boolean {
  * persistent cache backend; vinext no longer scaffolds one into the Worker
  * entry, so it must be declared via `vinext({ cache })`.
  */
-export function formatMissingCacheAdapterError(options: { configFile?: string }): string {
+export function formatMissingCacheAdapterError(options: {
+  configFile?: string;
+  typedConfig?: boolean;
+}): string {
   const configRef = options.configFile ? options.configFile : "your Vite config";
   return (
     `[vinext] This app uses ISR / caching but no cache adapter is configured in ${configRef}.\n\n` +
@@ -231,13 +229,30 @@ export function formatMissingCacheAdapterError(options: { configFile?: string })
     `        cloudflare(),\n` +
     `      ],\n` +
     `    });\n\n` +
-    `  The VINEXT_KV_CACHE namespace binding is added to wrangler.jsonc for you.\n` +
-    `  Create the namespace with:\n\n` +
-    `    npx wrangler kv namespace create VINEXT_KV_CACHE`
+    (options.typedConfig
+      ? `  Configure the VINEXT_KV_CACHE namespace binding in cloudflare.config.ts.`
+      : `  The VINEXT_KV_CACHE namespace binding is added to wrangler.jsonc for you.\n` +
+        `  Create the namespace with:\n\n` +
+        `    npx wrangler kv namespace create VINEXT_KV_CACHE`)
   );
 }
 
-export function formatImageOptimizationHint(): string {
+export function formatImageOptimizationHint(typedConfig = false, configFile?: string): string {
+  // `vinext init` only updates the root vite.config.*.
+  if (configFile) {
+    return (
+      `  [vinext] next/image is served unoptimized. To enable edge image\n` +
+      `  optimization via Cloudflare Images, configure imagesOptimizer() in\n` +
+      `  ${configFile} and the IMAGES binding in ${typedConfig ? "cloudflare.config.ts" : "your Wrangler config"}.`
+    );
+  }
+  if (typedConfig) {
+    return (
+      `  [vinext] next/image is served unoptimized. To enable edge image\n` +
+      `  optimization via Cloudflare Images, configure imagesOptimizer() in your\n` +
+      `  Vite config and the IMAGES binding in cloudflare.config.ts.`
+    );
+  }
   return (
     `  [vinext] next/image is served unoptimized. To enable edge image\n` +
     `  optimization via Cloudflare Images, run:\n\n` +

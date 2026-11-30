@@ -54,12 +54,12 @@ describe("prerender server pool sizing", () => {
 
   it("starts and closes stub render workers", async () => {
     const { dir, entry } = writeWorkerEntry(`
-      process.send({ type: "ready", port: 30000 + (process.pid % 10000) });
+      process.send({ type: "vinext:prerender-server-ready", port: 30000 + (process.pid % 10000) });
       setInterval(() => {}, 1000);
     `);
 
     try {
-      const pool = await startPrerenderServerPool(dir, 2, entry);
+      const pool = await startPrerenderServerPool(dir, 2, { entry });
       try {
         expect(pool.ports).toHaveLength(2);
         expect(pool.ports.every((port) => typeof port === "number")).toBe(true);
@@ -72,24 +72,52 @@ describe("prerender server pool sizing", () => {
     }
   });
 
+  it("ignores IPC messages that application code sends before startup", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "ready", port: 1 });
+      process.send({ type: "error", error: "not vinext" });
+      process.send({ type: "vinext:prerender-server-ready", port: 4126 });
+      setInterval(() => {}, 1000);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      try {
+        expect(pool.ports).toEqual([4126]);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("starts render workers in the Next production-build phase", async () => {
     const { dir, entry } = writeWorkerEntry(`
       if (
         process.env.VINEXT_PRERENDER !== "1" ||
-        process.env.NEXT_PHASE !== "phase-production-build"
+        process.env.NEXT_PHASE !== "phase-production-build" ||
+        process.env.VINEXT_PRERENDER_RSC_ENTRY_PATH !== "application-entry.js" ||
+        process.env.VINEXT_PRERENDER_SERVER_DIR !== "server-artifacts"
       ) {
-        process.send({ type: "error", error: JSON.stringify({
+        process.send({ type: "vinext:prerender-server-error", error: JSON.stringify({
           VINEXT_PRERENDER: process.env.VINEXT_PRERENDER,
           NEXT_PHASE: process.env.NEXT_PHASE,
+          VINEXT_PRERENDER_RSC_ENTRY_PATH: process.env.VINEXT_PRERENDER_RSC_ENTRY_PATH,
+          VINEXT_PRERENDER_SERVER_DIR: process.env.VINEXT_PRERENDER_SERVER_DIR,
         }) });
       } else {
-        process.send({ type: "ready", port: 4125 });
+        process.send({ type: "vinext:prerender-server-ready", port: 4125 });
       }
       setInterval(() => {}, 1000);
     `);
 
     try {
-      const pool = await startPrerenderServerPool(dir, 1, entry);
+      const pool = await startPrerenderServerPool(dir, 1, {
+        entry,
+        rscEntryPath: "application-entry.js",
+        serverDir: "server-artifacts",
+      });
       await pool.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -98,12 +126,12 @@ describe("prerender server pool sizing", () => {
 
   it("fails assertHealthy immediately after a worker transport error", async () => {
     const { dir, entry } = writeWorkerEntry(`
-      process.send({ type: "ready", port: 4124 });
+      process.send({ type: "vinext:prerender-server-ready", port: 4124 });
       setInterval(() => {}, 1000);
     `);
 
     try {
-      const pool = await startPrerenderServerPool(dir, 1, entry);
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
       try {
         pool.recordRenderError(new Error("renderPage returned 500"));
         expect(() => pool.assertHealthy()).not.toThrow();
@@ -123,15 +151,57 @@ describe("prerender server pool sizing", () => {
 
   it("fails assertHealthy when a ready worker exits unexpectedly", async () => {
     const { dir, entry } = writeWorkerEntry(`
-      process.send({ type: "ready", port: 4123 });
+      process.send({ type: "vinext:prerender-server-ready", port: 4123 });
       setTimeout(() => process.exit(42), 25);
     `);
 
     try {
-      const pool = await startPrerenderServerPool(dir, 1, entry);
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
       try {
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 42/);
+        // It exited on its own, so it isn't an out-of-memory kill.
+        expect(() => pool.assertHealthy()).toThrow(/Any error it printed is above\.$/);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("explains a worker that exits on an uncaught Next.js API signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4125 });
+      setTimeout(() => process.exit(78), 25);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(() => pool.assertHealthy()).toThrow(
+          /code 78.*A Next\.js API that uses exceptions to signal framework behavior was uncaught/,
+        );
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("suggests an out-of-memory kill for a worker killed by a signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4126 });
+      setTimeout(() => process.kill(process.pid, "SIGKILL"), 25);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(() => pool.assertHealthy()).toThrow(/signal SIGKILL.*out-of-memory kill/);
       } finally {
         await pool.close();
       }
@@ -144,7 +214,7 @@ describe("prerender server pool sizing", () => {
     const { dir, entry } = writeWorkerEntry("process.exit(0);");
 
     try {
-      await expect(startPrerenderServerPool(dir, 1, entry)).rejects.toThrow(
+      await expect(startPrerenderServerPool(dir, 1, { entry })).rejects.toThrow(
         "exited during startup (code 0, signal null)",
       );
     } finally {

@@ -5,7 +5,15 @@ import {
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
 } from "../packages/vinext/src/server/isr-cache.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
-import { VINEXT_REVALIDATE_HOST_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_REVALIDATED_CACHE_TAG_HEADER,
+  VINEXT_REVALIDATE_HOST_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import { encodeCacheTag } from "../packages/vinext/src/utils/encode-cache-tag.js";
 
 function stubFetch() {
   const fetchMock = vi.fn(
@@ -57,6 +65,7 @@ function fetchHeadersAt(
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setCdnCacheAdapter(new DefaultCdnCacheAdapter());
 });
 
 describe("performOnDemandRevalidate", () => {
@@ -66,7 +75,7 @@ describe("performOnDemandRevalidate", () => {
     const fetchMock = stubFetch();
     const headers = new Headers({ host: "app.local:3000" });
 
-    await performOnDemandRevalidate(headers, "//127.0.0.1:9999/leak");
+    await performOnDemandRevalidate(headers, "//127.0.0.1:9999/leak", {}, "http://app.local:3000");
 
     expect(fetchMock).toHaveBeenCalledOnce();
     const url = firstFetchUrl(fetchMock);
@@ -82,7 +91,7 @@ describe("performOnDemandRevalidate", () => {
     const fetchMock = stubFetch();
     const headers = new Headers({ host: "app.local:3000" });
 
-    await performOnDemandRevalidate(headers, "/\\127.0.0.1:9999/leak");
+    await performOnDemandRevalidate(headers, "/\\127.0.0.1:9999/leak", {}, "http://app.local:3000");
 
     expect(fetchMock).toHaveBeenCalledOnce();
     const url = firstFetchUrl(fetchMock);
@@ -99,6 +108,44 @@ describe("performOnDemandRevalidate", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     const url = firstFetchUrl(fetchMock);
     expect(url.href).toBe("http://app.local:3000/fixed-page");
+  });
+
+  it("refuses to address the credential from Host without a dispatcher or trusted origin", async () => {
+    const fetchMock = stubFetch();
+    const headers = new Headers({ host: "127.0.0.1:9999" });
+
+    await expect(performOnDemandRevalidate(headers, "/fixed-page")).rejects.toThrow(
+      "no in-process dispatcher or server-owned origin",
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a rewritten source", "/alias?view=one", "_N_T_/source"],
+    ["a base-path-stripped source", "/docs/fixed-page", "_N_T_/fixed-page"],
+    ["a path ending in whitespace", "/fixed-page%20", "_N_T_/fixed-page "],
+  ])("purges the actual regenerated tag for %s", async (_name, requestedPath, regeneratedTag) => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(null, {
+          headers: { [VINEXT_REVALIDATED_CACHE_TAG_HEADER]: encodeURIComponent(regeneratedTag) },
+          status: 200,
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const adapter = new DefaultCdnCacheAdapter();
+    const revalidateTag = vi.spyOn(adapter, "revalidateTag");
+    setCdnCacheAdapter(adapter);
+
+    await performOnDemandRevalidate(
+      new Headers({ host: "app.local:3000" }),
+      requestedPath,
+      {},
+      "http://app.local:3000",
+    );
+
+    expect(revalidateTag).toHaveBeenCalledExactlyOnceWith(encodeCacheTag(regeneratedTag));
   });
 
   it("preserves unstable_onlyGenerated on the pinned request", async () => {
@@ -124,7 +171,9 @@ describe("performOnDemandRevalidate", () => {
       "x-revalidate-token": "allowed",
     });
 
-    await performOnDemandRevalidate(headers, "/fixed-page", {}, undefined, ["x-revalidate-token"]);
+    await performOnDemandRevalidate(headers, "/fixed-page", {}, "http://app.local:3000", [
+      "x-revalidate-token",
+    ]);
 
     expect(firstFetchHeaders(fetchMock)["x-revalidate-token"]).toBe("allowed");
     expect(firstFetchHeaders(fetchMock).cookie).toBeUndefined();
@@ -134,7 +183,7 @@ describe("performOnDemandRevalidate", () => {
     const fetchMock = stubFetch();
     const headers = new Headers({ host: "app.local:3000", cookie: "session=local" });
 
-    await performOnDemandRevalidate(headers, "/fixed-page", {}, undefined, [], true);
+    await performOnDemandRevalidate(headers, "/fixed-page", {}, "http://app.local:3000", [], true);
 
     expect(firstFetchHeaders(fetchMock).cookie).toBe("session=local");
   });
@@ -196,14 +245,18 @@ describe("performOnDemandRevalidate", () => {
       }),
     );
     vi.stubGlobal("fetch", fetchMock);
+    const adapter = new DefaultCdnCacheAdapter();
+    const revalidateTag = vi.spyOn(adapter, "revalidateTag");
+    setCdnCacheAdapter(adapter);
     const headers = new Headers({ host: "app.local:3000" });
 
-    await expect(performOnDemandRevalidate(headers, "/fixed-page")).rejects.toThrow(
-      "Failed to revalidate /fixed-page: 307",
-    );
+    await expect(
+      performOnDemandRevalidate(headers, "/fixed-page", {}, "http://app.local:3000"),
+    ).rejects.toThrow("Failed to revalidate /fixed-page: 307");
 
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchUrlAt(fetchMock, 0).href).toBe("http://app.local:3000/fixed-page");
+    expect(revalidateTag).not.toHaveBeenCalled();
   });
 
   it("accepts a terminal external GSP redirect marked REVALIDATED without following it", async () => {
@@ -220,7 +273,7 @@ describe("performOnDemandRevalidate", () => {
     vi.stubGlobal("fetch", fetchMock);
     const headers = new Headers({ host: "app.local:3000" });
 
-    await performOnDemandRevalidate(headers, "/fixed-page");
+    await performOnDemandRevalidate(headers, "/fixed-page", {}, "http://app.local:3000");
 
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchUrlAt(fetchMock, 0).href).toBe("http://app.local:3000/fixed-page");

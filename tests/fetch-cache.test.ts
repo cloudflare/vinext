@@ -45,7 +45,9 @@ const {
   runWithFetchCache,
   getCollectedFetchTags,
   setCurrentFetchCacheMode,
+  setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
+  setCurrentFetchDraftMode,
   setCurrentFetchSoftTags,
   setRefreshStaleFetchesInForeground,
   runWithFetchDedupe,
@@ -56,13 +58,41 @@ const {
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
-const { consumeDynamicUsage } = await import("../packages/vinext/src/shims/headers.js");
+const { consumeDynamicUsage, setHeadersContext } =
+  await import("../packages/vinext/src/shims/headers.js");
 const { runWithExecutionContext } = await import("../packages/vinext/src/shims/request-context.js");
-const { createRequestContext, runWithRequestContext } =
-  await import("../packages/vinext/src/shims/unified-request-context.js");
+const {
+  closeAfterResponse,
+  closeAfterResponseWithBody,
+  createRequestContext,
+  getRequestContext,
+  markFullyBufferedBody,
+  runWithRequestContext,
+} = await import("../packages/vinext/src/shims/unified-request-context.js");
+const { registerFrameworkTracingIntegration } =
+  await import("../packages/vinext/src/server/tracer.js");
+const { _peekRequestScopedCacheLife } =
+  await import("../packages/vinext/src/shims/cache-request-state.js");
 
 describe("fetch cache shim", () => {
   let cleanup: (() => void) | null = null;
+  let tracedFetchSpans: Array<{ attributes: Record<string, boolean | number | string> }> = [];
+
+  function startTracingRecorder(): void {
+    tracedFetchSpans = [];
+    registerFrameworkTracingIntegration({
+      id: "fetch-cache-outcomes-test",
+      enterSpan(descriptor, callback) {
+        const recorded = { attributes: { ...descriptor.attributes } };
+        tracedFetchSpans.push(recorded);
+        return callback({
+          setAttribute(key, value) {
+            recorded.attributes[key] = value;
+          },
+        });
+      },
+    });
+  }
 
   function startNewFetchCacheScope(): void {
     cleanup?.();
@@ -105,6 +135,27 @@ describe("fetch cache shim", () => {
     const data2 = await res2.json();
     expect(data2.count).toBe(1); // Same count = cached
     expect(fetchMock).toHaveBeenCalledTimes(1); // Only one real fetch
+  });
+
+  // Next.js's patch-fetch skips `incrementalCache.get` when
+  // `workStore.isOnDemandRevalidate`, but still fetches and stores the fresh
+  // response:
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/patch-fetch.ts
+  it("skips the cache read but stores the fresh response during an on-demand revalidation", async () => {
+    const request = (isOnDemandRevalidate: boolean) =>
+      runWithRequestContext(createRequestContext({ isOnDemandRevalidate }), async () => {
+        const response = await fetch("https://api.example.com/on-demand", {
+          next: { revalidate: 60 },
+        });
+        return (await response.json()).count;
+      });
+
+    await expect(request(false)).resolves.toBe(1);
+    await expect(request(false)).resolves.toBe(1);
+    await expect(request(true)).resolves.toBe(2);
+    // The on-demand revalidation stored its fresh response.
+    await expect(request(false)).resolves.toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("cache: 'force-cache' caches indefinitely", async () => {
@@ -779,6 +830,110 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("releases a request's dedupe entries once its response closes", async () => {
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = await fetch("https://api.example.com/release-on-close");
+        expect((await first.json()).count).toBe(1);
+        const deduped = await fetch("https://api.example.com/release-on-close");
+        expect((await deduped.json()).count).toBe(1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        // The render's dedupe map lives on the nested scope runWithFetchDedupe
+        // opened, not on the request context the response closes.
+        const entries = getRequestContext().currentFetchDedupeEntries;
+        expect(entries).not.toBe(ctx.currentFetchDedupeEntries);
+        const [retained] = [...entries.values()].flat();
+        const retainedBody = retained.response!.body!;
+        await closeAfterResponse(ctx);
+
+        // The unread branch kept for future callers is cancelled and dropped.
+        expect(retained.response).toBeNull();
+        expect(entries.size).toBe(0);
+        await expect(retainedBody.getReader().read()).resolves.toEqual({
+          done: true,
+          value: undefined,
+        });
+
+        // Work that outlives the response, like after(), is not memoized.
+        const afterClose = await fetch("https://api.example.com/release-on-close");
+        expect((await afterClose.json()).count).toBe(2);
+        expect(entries.size).toBe(0);
+      }),
+    );
+  });
+
+  it("keeps no dedupe entries after a fully buffered response is returned", async () => {
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = await fetch("https://api.example.com/release-buffered");
+        expect((await first.json()).count).toBe(1);
+        const entries = getRequestContext().currentFetchDedupeEntries;
+
+        // A fully buffered body with no after() work skips close tracking, so
+        // the response never reports closing.
+        const response = markFullyBufferedBody(new Response("done"));
+        expect(closeAfterResponseWithBody(response, ctx)).toBe(response);
+        expect(ctx.afterContext.responseClosed).toBe(false);
+        expect(entries.size).toBe(0);
+
+        // A continuation still in the request's context keeps nothing either.
+        const later = await fetch("https://api.example.com/release-buffered");
+        expect((await later.json()).count).toBe(2);
+        const again = await fetch("https://api.example.com/release-buffered");
+        expect((await again.json()).count).toBe(3);
+        expect(entries.size).toBe(0);
+        expect(ctx.afterContext.fetchDedupeMaps).toBeNull();
+      }),
+    );
+  });
+
+  it("shares a fetch pending at release with the callers that joined it", async () => {
+    let resolveFirst!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (resolveFirst = resolve)),
+    );
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = fetch("https://api.example.com/release-while-waiting");
+        const waiters = [
+          fetch("https://api.example.com/release-while-waiting"),
+          fetch("https://api.example.com/release-while-waiting"),
+        ];
+        // Let every call join the entry before the response closes.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const entries = getRequestContext().currentFetchDedupeEntries;
+        const [entry] = [...entries.values()].flat();
+        expect(entry.waiters).toBe(2);
+        await closeAfterResponse(ctx);
+        expect(entries.size).toBe(0);
+        resolveFirst(new Response("first"));
+
+        expect(await (await first).text()).toBe("first");
+        for (const waiter of waiters) expect(await (await waiter).text()).toBe("first");
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        // The last waiter took the kept branch: nothing outlives the callers.
+        expect(entry.waiters).toBe(0);
+        expect(entry.response).toBeNull();
+      }),
+    );
+  });
+
+  it("dedupes a Request input without calling its own clone()", async () => {
+    const request = new Request("https://api.example.com/request-clone-override");
+    request.clone = () => {
+      throw new Error("clone() called");
+    };
+    const [res1, res2] = await Promise.all([fetch(request), fetch(request)]);
+
+    expect((await res1.json()).count).toBe(1);
+    expect((await res2.json()).count).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("does not dedupe Request inputs that differ in non-trace headers", async () => {
     const [res1, res2] = await Promise.all([
       fetch(
@@ -799,6 +954,255 @@ describe("fetch cache shim", () => {
   });
 
   // ── Tag-based invalidation ──────────────────────────────────────────
+
+  it.each([
+    { label: "oversized tags only", tags: ["a".repeat(257)], cached: false },
+    { label: "non-string tags only", tags: [null, undefined], cached: false },
+    { label: "mixed valid and invalid tags", tags: ["posts", "a".repeat(257)], cached: true },
+  ])("uses valid tags to decide cacheability for $label", async ({ tags, cached }) => {
+    const init = { next: { tags: tags as unknown as string[] } };
+    const first = await fetch("https://api.example.com/validated-tags-only", init);
+    expect((await first.json()).count).toBe(1);
+    expect(getCollectedFetchTags()).toEqual(cached ? ["posts"] : []);
+
+    startNewFetchCacheScope();
+    const second = await fetch("https://api.example.com/validated-tags-only", init);
+    expect((await second.json()).count).toBe(cached ? 1 : 2);
+    expect(fetchMock).toHaveBeenCalledTimes(cached ? 1 : 2);
+  });
+
+  it("tags-only fetch inherits the active route revalidate", async () => {
+    setCurrentFetchRevalidate(60);
+
+    await fetch("https://api.example.com/route-revalidate", {
+      next: { tags: ["route-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const entries = [...store.values()];
+    expect(entries).toHaveLength(1);
+    expect(entries[0].value).toMatchObject({
+      kind: "FETCH",
+      revalidate: 60,
+      tags: ["route-revalidate"],
+    });
+  });
+
+  it("explicit fetch revalidate overrides the active route revalidate", async () => {
+    setCurrentFetchRevalidate(60);
+
+    await fetch("https://api.example.com/explicit-fetch-revalidate", {
+      next: { revalidate: 5, tags: ["explicit-fetch-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect([...store.values()][0].value.revalidate).toBe(5);
+  });
+
+  it("tags-only fetch inherits an earlier shorter explicit fetch revalidate", async () => {
+    setCurrentFetchRevalidate(60);
+
+    await fetch("https://api.example.com/shorter-explicit-revalidate", {
+      next: { revalidate: 5 },
+    });
+    await fetch("https://api.example.com/inherit-shorter-revalidate", {
+      next: { tags: ["inherit-shorter-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const revalidateByUrl = new Map(
+      [...store.values()].map((entry) => [entry.value.data.url, entry.value.revalidate]),
+    );
+    expect(revalidateByUrl).toEqual(
+      new Map([
+        ["https://api.example.com/shorter-explicit-revalidate", 5],
+        ["https://api.example.com/inherit-shorter-revalidate", 5],
+      ]),
+    );
+  });
+
+  it("tags-only fetch is uncached after an earlier zero revalidate fetch", async () => {
+    setCurrentFetchRevalidate(60);
+
+    await fetch("https://api.example.com/zero-explicit-revalidate", {
+      next: { revalidate: 0 },
+    });
+    await fetch("https://api.example.com/inherit-zero-revalidate", {
+      next: { tags: ["inherit-zero-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect(store).toHaveLength(0);
+    expect(consumeDynamicUsage()).toBe(true);
+  });
+
+  it("force-static preserves the route revalidate after a zero revalidate fetch", async () => {
+    setHeadersContext({
+      cookies: new Map(),
+      forceStatic: true,
+      headers: new Headers(),
+    });
+    try {
+      setCurrentFetchRevalidate(60);
+
+      await fetch("https://api.example.com/force-static-zero-revalidate", {
+        next: { revalidate: 0 },
+      });
+      await fetch("https://api.example.com/force-static-route-revalidate", {
+        next: { tags: ["force-static-route-revalidate"] },
+      });
+
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      expect([...store.values()][0].value.revalidate).toBe(60);
+      expect(consumeDynamicUsage()).toBe(false);
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it("explicit indefinite fetch caching overrides the active route revalidate", async () => {
+    setCurrentFetchRevalidate(60);
+
+    await fetch("https://api.example.com/revalidate-false", {
+      next: { revalidate: false, tags: ["revalidate-false"] },
+    });
+    await fetch("https://api.example.com/force-cache", {
+      cache: "force-cache",
+      next: { tags: ["force-cache"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect([...store.values()].map((entry) => entry.value.revalidate)).toEqual([
+      31_536_000, 31_536_000,
+    ]);
+  });
+
+  // Next.js only lowers the page's revalidate for a fetch whose own
+  // `next.revalidate` is a number below it (server/lib/patch-fetch.ts). A
+  // cached fetch without one is stored for a year but leaves a
+  // `revalidate = false` page indefinite.
+  it.each<{ name: string; init?: RequestInit; fetchCacheMode?: "default-cache" | "force-cache" }>([
+    { name: "force-cache", init: { cache: "force-cache" } },
+    { name: "revalidate: false", init: { next: { revalidate: false } } },
+    { name: "tags only", init: { next: { tags: ["tags-only"] } } },
+    { name: "fetchCache = force-cache", fetchCacheMode: "force-cache" },
+    { name: "fetchCache = default-cache", fetchCacheMode: "default-cache" },
+  ])(
+    "a cached fetch with $name leaves an indefinite page lifetime unset",
+    async ({ init, fetchCacheMode }) => {
+      await runWithRequestContext(createRequestContext(), async () => {
+        setCurrentFetchRevalidate(Infinity);
+        if (fetchCacheMode) setCurrentFetchCacheMode(fetchCacheMode);
+
+        await fetch("https://api.example.com/indefinite-page-lifetime", init);
+
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        expect([...store.values()].map((entry) => entry.value.revalidate)).toEqual([31_536_000]);
+        expect(_peekRequestScopedCacheLife()).toBeNull();
+      });
+    },
+  );
+
+  it("a tags-only fetch leaves the page lifetime to the route revalidate it inherits", async () => {
+    await runWithRequestContext(createRequestContext(), async () => {
+      setCurrentFetchRevalidate(60);
+
+      await fetch("https://api.example.com/tags-only-route-lifetime", {
+        next: { tags: ["tags-only-route-lifetime"] },
+      });
+
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      expect([...store.values()].map((entry) => entry.value.revalidate)).toEqual([60]);
+      expect(_peekRequestScopedCacheLife()).toBeNull();
+    });
+  });
+
+  it.each<{ name: string; init: RequestInit }>([
+    { name: "next.revalidate", init: { next: { revalidate: 60 } } },
+    {
+      name: "force-cache and next.revalidate",
+      init: { cache: "force-cache", next: { revalidate: 60 } },
+    },
+  ])("a cached fetch with $name sets the page lifetime", async ({ init }) => {
+    await runWithRequestContext(createRequestContext(), async () => {
+      setCurrentFetchRevalidate(Infinity);
+
+      await fetch("https://api.example.com/finite-page-lifetime", init);
+
+      expect(_peekRequestScopedCacheLife()).toEqual({ revalidate: 60 });
+    });
+  });
+
+  it("resets the active route revalidate between fetch-cache scopes", async () => {
+    setCurrentFetchRevalidate(60);
+    cleanup?.();
+    cleanup = withFetchCache();
+
+    await fetch("https://api.example.com/no-route-revalidate", {
+      next: { tags: ["no-route-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect([...store.values()][0].value.revalidate).toBe(31_536_000);
+  });
+
+  it("tags-only fetch is uncached when the active route revalidate is zero", async () => {
+    setCurrentFetchRevalidate(0);
+
+    await fetch("https://api.example.com/zero-route-revalidate", {
+      next: { tags: ["zero-route-revalidate"] },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect(store).toHaveLength(0);
+    expect(consumeDynamicUsage()).toBe(true);
+  });
+
+  it("isolates active route revalidate across concurrent fetch-cache scopes", async () => {
+    cleanup?.();
+    cleanup = null;
+
+    await Promise.all([
+      runWithFetchCache(async () => {
+        setCurrentFetchRevalidate(10);
+        await Promise.resolve();
+        await fetch("https://api.example.com/concurrent-route-a", {
+          next: { tags: ["concurrent-route-a"] },
+        });
+      }),
+      runWithFetchCache(async () => {
+        setCurrentFetchRevalidate(20);
+        await Promise.resolve();
+        await fetch("https://api.example.com/concurrent-route-b", {
+          next: { tags: ["concurrent-route-b"] },
+        });
+      }),
+    ]);
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const revalidateByUrl = new Map(
+      [...store.values()].map((entry) => [entry.value.data.url, entry.value.revalidate]),
+    );
+    expect(revalidateByUrl).toEqual(
+      new Map([
+        ["https://api.example.com/concurrent-route-a", 10],
+        ["https://api.example.com/concurrent-route-b", 20],
+      ]),
+    );
+
+    cleanup = withFetchCache();
+  });
 
   it("next.tags caches and revalidateTag invalidates", async () => {
     const res1 = await fetch("https://api.example.com/posts", {
@@ -937,6 +1341,8 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000; // Expired 1 second ago
     }
     startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
 
     // Should return stale data immediately
     const res2 = await fetch("https://api.example.com/stale-test", {
@@ -948,6 +1354,11 @@ describe("fetch cache shim", () => {
     // Wait for background refetch
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(fetchMock).toHaveBeenCalledTimes(2); // Original + background refetch
+    // The refresh tells the handler which stale entry it replaces.
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
   it("refreshes stale fetch entries when foreground fetch refresh is enabled", async () => {
@@ -962,6 +1373,8 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000;
     }
     startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
 
     await runWithRequestContext(createRequestContext(), async () => {
       setRefreshStaleFetchesInForeground(true);
@@ -972,6 +1385,55 @@ describe("fetch cache shim", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
+    await fetch("https://api.example.com/foreground-stale-retry", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
+    fetchMock.mockRejectedValueOnce(new Error("upstream reset"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      setRefreshStaleFetchesInForeground(true);
+      const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
+        next: { revalidate: 1 },
+      });
+      expect((await res2.json()).count).toBe(2);
+    });
+    consoleError.mockRestore();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("a miss passes the token its read was given to the write filling it", async () => {
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
+
+    await fetch("https://api.example.com/miss-fill", { next: { revalidate: 60 } });
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+    const cacheRead = get.mock.calls[0]?.[1]?.cacheRead;
+    expect(cacheRead).toBeTypeOf("object");
+    expect(set.mock.calls[0]?.[2]?.cacheRead).toBe(cacheRead);
   });
 
   it("foreground fetch refresh treats a shorter current revalidate as stale", async () => {
@@ -1053,11 +1515,11 @@ describe("fetch cache shim", () => {
 
   it("preserves Request bodies for stale background revalidation", async () => {
     const seenBodies: string[] = [];
-    fetchMock.mockImplementation(async (input: string | URL | Request, _init?: RequestInit) => {
+    fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       requestCount++;
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const body = input instanceof Request ? await input.clone().text() : "";
+      const body = input instanceof Request ? await new Request(input, init).text() : "";
       seenBodies.push(body);
       return new Response(JSON.stringify({ url, count: requestCount, body }), {
         status: 200,
@@ -1112,6 +1574,9 @@ describe("fetch cache shim", () => {
         entry.revalidateAt = Date.now() - 1000;
       }
       startNewFetchCacheScope();
+      // The populating miss registered its cache write.
+      expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+      waitUntilSpy.mockClear();
 
       // Trigger stale hit — should fire background refetch via waitUntil
       const res2 = await fetch("https://api.example.com/waituntil-test", {
@@ -1146,6 +1611,9 @@ describe("fetch cache shim", () => {
           entry.revalidateAt = Date.now() - 1000;
         }
         startNewFetchCacheScope();
+        // The populating miss registered its cache write.
+        expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+        waitUntilSpy.mockClear();
 
         const res2 = await fetch("https://api.example.com/unified-waituntil-test", {
           next: { revalidate: 1 },
@@ -1158,6 +1626,46 @@ describe("fetch cache shim", () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
       });
     });
+  });
+
+  // Next.js's patch-fetch queues each fetch cache write in
+  // workStore.pendingRevalidateWrites, which the route passes to ctx.waitUntil:
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-route.ts
+  it("keeps the request alive until a miss's cache write completes", async () => {
+    let finishWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    let stored = false;
+    class DeferredCacheHandler extends MemoryCacheHandler {
+      override async set(
+        ...args: Parameters<InstanceType<typeof MemoryCacheHandler>["set"]>
+      ): Promise<void> {
+        await writeGate;
+        await super.set(...args);
+        stored = true;
+      }
+    }
+    setCacheHandler(new DeferredCacheHandler());
+    const waitUntilSpy = vi.fn<(p: Promise<unknown>) => void>();
+
+    await runWithExecutionContext({ waitUntil: waitUntilSpy }, async () => {
+      await runWithRequestContext(
+        createRequestContext({ isOnDemandRevalidate: true }),
+        async () => {
+          const response = await fetch("https://api.example.com/deferred-write", {
+            next: { revalidate: 60 },
+          });
+          expect((await response.json()).count).toBe(1);
+        },
+      );
+    });
+
+    expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+    expect(stored).toBe(false);
+    finishWrite();
+    await waitUntilSpy.mock.calls[0]![0];
+    expect(stored).toBe(true);
   });
 
   it("deduplicates concurrent stale background refetches for the same cache key", async () => {
@@ -1550,7 +2058,7 @@ describe("fetch cache shim", () => {
     const init = call[1] as RequestInit;
     expect(init).toBeDefined();
     expect((init as any).next).toBeUndefined();
-    expect((init as any).headers).toEqual({ "X-Custom": "value" });
+    expect(new Headers(init.headers).get("x-custom")).toBe("value");
   });
 
   it("strips next property for no-store fetches too", async () => {
@@ -1562,6 +2070,69 @@ describe("fetch cache shim", () => {
     const call = fetchMock.mock.calls[0];
     const init = call[1] as RequestInit;
     expect((init as any).next).toBeUndefined();
+  });
+
+  // ── Draft mode bypass ───────────────────────────────────────────────
+  // Next.js: patch-fetch.ts calls the original fetch with `init` unchanged
+  // when workStore.isDraftMode is set.
+
+  describe("draft mode", () => {
+    // Seed a published entry, then fetch the same URL in a draft scope.
+    async function expectDraftBypass(
+      url: string,
+      runDraft: (fetchDraft: () => Promise<Response>) => Promise<void>,
+    ): Promise<void> {
+      const published = await fetch(url, { next: { revalidate: false } });
+      expect((await published.json()).count).toBe(1);
+      startNewFetchCacheScope();
+
+      await runDraft(async () => {
+        const draft = await fetch(url, { next: { revalidate: false, tags: ["draft"] } });
+        expect((await draft.json()).count).toBe(2);
+        expect(getCollectedFetchTags()).toEqual([]);
+        expect(consumeDynamicUsage()).toBe(false);
+        return draft;
+      });
+
+      startNewFetchCacheScope();
+      const after = await fetch(url, { next: { revalidate: false } });
+      expect((await after.json()).count).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }
+
+    it("skips the cache in App Router draft mode", async () => {
+      await expectDraftBypass("https://api.example.com/draft", async (fetchDraft) => {
+        setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+        try {
+          await fetchDraft();
+        } finally {
+          setHeadersContext(null);
+        }
+      });
+    });
+
+    it("skips the cache in a Pages Router preview render", async () => {
+      await expectDraftBypass("https://api.example.com/pages-preview", async (fetchDraft) => {
+        setCurrentFetchDraftMode(true);
+        await fetchDraft();
+      });
+    });
+
+    it("passes init to the real fetch unchanged", async () => {
+      setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+      try {
+        // Inherited RequestInit members must reach the real fetch.
+        const init = Object.assign(
+          Object.create({ method: "POST", headers: { "x-draft": "1" }, body: "payload" }),
+          { next: { revalidate: false } },
+        ) as RequestInit;
+        await fetch("https://api.example.com/draft-init", init);
+
+        expect(fetchMock.mock.calls[0][1]).toBe(init);
+      } finally {
+        setHeadersContext(null);
+      }
+    });
   });
 
   // ── Tag collection during rendering ─────────────────────────────────
@@ -2389,9 +2960,9 @@ describe("fetch cache shim", () => {
         next: { tags: ["user-data"] },
       });
 
-      // The fetch itself is bypassed (not cached), but the per-user response
-      // must still downgrade the page output to fresh render so auth-keyed
-      // data is never statically cached and served across users.
+      // The fetch itself is bypassed (not cached) and recorded as a dynamic
+      // fetch observation. Like Next.js's `autoNoCache`, it doesn't make the
+      // page dynamic, so a static page that makes it is still stored.
       expect(peekDynamicFetchObservations()).toEqual([
         "https://api.example.com/auth-bypass-page-output",
       ]);
@@ -2408,8 +2979,8 @@ describe("fetch cache shim", () => {
 
       // An explicit `no-store` is an explicit uncached-fetch decision, so it
       // hits the no-store branch (full markDynamicUsage) before the softer
-      // auth-safety bypass: the page is fully marked dynamic, not merely
-      // downgraded via a dynamic fetch observation.
+      // auth-safety bypass: the page is marked dynamic, not merely recorded
+      // as a dynamic fetch observation.
       expect(peekDynamicFetchObservations()).toEqual([
         "https://api.example.com/nostore-auth-dynamic",
       ]);
@@ -2979,6 +3550,210 @@ describe("fetch cache shim", () => {
       expect((await res2.json()).count).toBe(2);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
+
+    // Workers sends the bytes of these chunks, so they're keyed by those bytes.
+    it.each([
+      ["DataView", (bytes: Uint8Array) => new DataView(bytes.buffer, 2, 2)],
+      ["ArrayBuffer", (bytes: Uint8Array) => bytes.buffer.slice(2, 4)],
+      ["Uint16Array", (bytes: Uint8Array) => new Uint16Array(bytes.buffer, 2, 1)],
+    ])("keys a ReadableStream body with %s chunks by their bytes", async (_name, toChunk) => {
+      // Each chunk covers bytes 2 and 3 of the buffer.
+      const read = async (byte: number, outside = 0) => {
+        startNewFetchCacheScope();
+        const res = await fetch("https://api.example.com/body-stream-view-chunks", {
+          method: "POST",
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(toChunk(Uint8Array.of(outside, outside, 0, byte, outside)));
+              controller.close();
+            },
+          }),
+          next: { revalidate: 60 },
+        });
+        return (await res.json()).count;
+      };
+
+      expect(await read(0x61)).toBe(1);
+      expect(await read(0x62)).toBe(2);
+      // Bytes outside the chunk aren't sent, so they aren't keyed.
+      expect(await read(0x61, 0xff)).toBe(1);
+    });
+
+    // Runtimes send the bytes a view's internal slots cover, whatever its own
+    // buffer, byteOffset and byteLength properties say.
+    describe.each([
+      ["Uint8Array", (buffer: ArrayBuffer) => new Uint8Array(buffer, 2, 2)],
+      ["DataView", (buffer: ArrayBuffer) => new DataView(buffer, 2, 2)],
+      ["Uint16Array", (buffer: ArrayBuffer) => new Uint16Array(buffer, 2, 1)],
+    ])("a %s with shadowed byte range properties", (name, toView) => {
+      const shadowedView = (byte: number) => {
+        const view = toView(Uint8Array.of(0, 0, 0, byte).buffer);
+        const decoy = new Uint8Array(2);
+        Object.defineProperties(view, {
+          buffer: { value: decoy.buffer },
+          byteOffset: { value: 0 },
+          byteLength: { value: decoy.byteLength },
+        });
+        return view;
+      };
+
+      it.each([
+        ["body", (view: ArrayBufferView): BodyInit => view as BodyInit],
+        [
+          "ReadableStream chunk",
+          (view: ArrayBufferView): BodyInit =>
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(view);
+                controller.close();
+              },
+            }),
+        ],
+      ])("is keyed as a %s by the bytes it covers", async (source, toBody) => {
+        const read = async (byte: number) => {
+          startNewFetchCacheScope();
+          const res = await fetch(`https://api.example.com/body-shadowed-view/${name}/${source}`, {
+            method: "POST",
+            body: toBody(shadowedView(byte)),
+            next: { revalidate: 60 },
+          });
+          return (await res.json()).count;
+        };
+
+        expect(await read(0x61)).toBe(1);
+        expect(await read(0x62)).toBe(2);
+        expect(await read(0x61)).toBe(1);
+      });
+    });
+
+    it("sends every chunk of a ReadableStream body with mixed chunk types", async () => {
+      await fetch("https://api.example.com/body-stream-mixed-chunks", {
+        method: "POST",
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(Uint8Array.of(0x61));
+            controller.enqueue(new DataView(Uint8Array.of(0x62).buffer));
+            controller.enqueue(Uint8Array.of(0x63));
+            controller.close();
+          },
+        }),
+        next: { revalidate: 60 },
+      });
+
+      const body = (fetchMock.mock.calls[0][1] as RequestInit).body;
+      expect([...new Uint8Array(await new Response(body).arrayBuffer())]).toEqual([
+        0x61, 0x62, 0x63,
+      ]);
+    });
+
+    // Bodies such as async iterables are built into a Request as fetch would,
+    // and keyed by that Request's bytes.
+    describe("bodies built into a Request", () => {
+      const read = async (body: unknown, init: RequestInit = {}) => {
+        startNewFetchCacheScope();
+        const res = await fetch("https://api.example.com/body-built-request", {
+          method: "POST",
+          body: body as BodyInit,
+          duplex: "half",
+          next: { revalidate: 60 },
+          ...init,
+        } as RequestInit);
+        return (await res.json()).count as number;
+      };
+      // The request as fetch sends it, with any init body in place of its own.
+      const sent = (callIndex: number) => {
+        const [input, init] = fetchMock.mock.calls[callIndex];
+        return new Request(input, init);
+      };
+      async function* iterable(...chunks: string[]) {
+        for (const chunk of chunks) yield new TextEncoder().encode(chunk);
+      }
+
+      it("keys async iterable bodies by their bytes and sends each body", async () => {
+        expect(await read(iterable('{"user":', '"a"}'))).toBe(1);
+        expect(await read(iterable('{"user":', '"b"}'))).toBe(2);
+        expect(await read(iterable('{"user":"a"}'))).toBe(1);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(await sent(0).text()).toBe('{"user":"a"}');
+        expect(await sent(1).text()).toBe('{"user":"b"}');
+      });
+
+      it("keys bodies the runtime converts to strings by that string", async () => {
+        expect(await read({ toString: () => "a" })).toBe(1);
+        expect(await read({ toString: () => "b" })).toBe(2);
+        expect(await read({ toString: () => "a" })).toBe(1);
+        expect(sent(0).headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+        expect(await sent(1).text()).toBe("b");
+      });
+
+      it("sends objects shaped like FormData or a Blob as the runtime does", async () => {
+        // An array has keys() and a Response has arrayBuffer(), but neither is
+        // a FormData or Blob body.
+        expect(await read([1, 2])).toBe(1);
+        expect(await read([1, 3])).toBe(2);
+        expect(await read(new Response("payload"))).toBe(3);
+        expect(await sent(0).text()).toBe("1,2");
+        expect(await sent(2).text()).toBe("[object Response]");
+      });
+
+      it("keys a form body's bytes as sent", async () => {
+        const form = { headers: { "content-type": "application/x-www-form-urlencoded" } };
+        expect(await read({ toString: () => "a=%41" }, form)).toBe(1);
+        expect(await read({ toString: () => "a=A" }, form)).toBe(2);
+        expect(await read({ toString: () => "a=%41" }, form)).toBe(1);
+      });
+
+      it("rejects a body fetch would reject before reading it", async () => {
+        let pulls = 0;
+        async function* body() {
+          pulls++;
+          yield new TextEncoder().encode("a");
+        }
+        await expect(read(body(), { method: "GET" })).rejects.toThrow(TypeError);
+        expect(pulls).toBe(0);
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+
+      it("keys a Request body's ArrayBuffer chunks by their bytes", async () => {
+        const readRequest = async (byte: number) => {
+          startNewFetchCacheScope();
+          const request = new Request("https://api.example.com/body-request-buffer-chunks", {
+            method: "POST",
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(Uint8Array.of(byte).buffer);
+                controller.close();
+              },
+            }),
+            duplex: "half",
+          } as RequestInit);
+          const res = await fetch(request, { next: { revalidate: 60 } });
+          return (await res.json()).count;
+        };
+        expect(await readRequest(0x61)).toBe(1);
+        expect(await readRequest(0x62)).toBe(2);
+        expect(await readRequest(0x61)).toBe(1);
+      });
+
+      it("fetches a Request body with string chunks uncached", async () => {
+        const request = () =>
+          new Request("https://api.example.com/body-request-string-chunks", {
+            method: "POST",
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue("a");
+                controller.close();
+              },
+            }),
+            duplex: "half",
+          } as RequestInit);
+        startNewFetchCacheScope();
+        await fetch(request(), { next: { revalidate: 60 } });
+        startNewFetchCacheScope();
+        await fetch(request(), { next: { revalidate: 60 } });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+    });
   });
 
   // ── Cache key: header inclusion (all headers minus blocklist) ──────
@@ -3102,10 +3877,316 @@ describe("fetch cache shim", () => {
     });
   });
 
+  // ── Requests changed after fetch is called ──────────────────────────
+
+  // fetch copies its request when it is called. A cached fetch's key is built,
+  // and it is sent, only after awaits, so a request the caller changes in the
+  // meantime must be neither sent nor keyed with the change. Otherwise a key
+  // built for one request caches the response to another.
+  describe("a request changed after fetch is called", () => {
+    type WorkersInit = RequestInit & { cf?: Record<string, unknown> };
+    type ChangedRequest = { input: string | URL | Request; init?: WorkersInit; change(): void };
+
+    const url = "https://api.example.com/changed-request";
+    const encode = (value: string) => new TextEncoder().encode(value);
+    const stream = (chunk: Uint8Array) =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(chunk);
+          controller.close();
+        },
+      });
+
+    beforeEach(() => {
+      fetchMock.mockImplementation(async (input, init) => {
+        requestCount++;
+        const request = new Request(input, init);
+        const cf =
+          (init as WorkersInit | undefined)?.cf ?? (input as { cf?: Record<string, unknown> }).cf;
+        const sent = [
+          request.url,
+          ...request.headers.values(),
+          await request.text(),
+          JSON.stringify(cf),
+        ].join(" ");
+        return Response.json({ sent, count: requestCount });
+      });
+    });
+
+    it.each<[string, () => ChangedRequest]>([
+      [
+        "a URL",
+        () => {
+          const input = new URL(`${url}?user=alice`);
+          return { input, change: () => input.searchParams.set("user", "bobby") };
+        },
+      ],
+      [
+        "a Headers object",
+        () => {
+          const headers = new Headers({ "x-user": "alice" });
+          return { input: url, init: { headers }, change: () => headers.set("x-user", "bobby") };
+        },
+      ],
+      [
+        "a headers record",
+        () => {
+          const headers: Record<string, string> = { "x-user": "alice" };
+          return { input: url, init: { headers }, change: () => (headers["x-user"] = "bobby") };
+        },
+      ],
+      [
+        "a headers array",
+        () => {
+          const headers: [string, string][] = [["x-user", "alice"]];
+          return { input: url, init: { headers }, change: () => (headers[0][1] = "bobby") };
+        },
+      ],
+      [
+        "a Request's headers",
+        () => {
+          const input = new Request(url, { headers: { "x-user": "alice" } });
+          return { input, change: () => input.headers.set("x-user", "bobby") };
+        },
+      ],
+      [
+        "a RequestInit cf",
+        () => {
+          const cf = { resolveOverride: "alice.example.com" };
+          return { input: url, init: { cf }, change: () => (cf.resolveOverride = "bobby") };
+        },
+      ],
+      [
+        "a Request's cf",
+        () => {
+          const cf = { resolveOverride: "alice.example.com" };
+          // Node's Request drops `cf`; workerd's Request carries it.
+          const input = new Request(url);
+          Object.defineProperty(input, "cf", { value: cf, configurable: true });
+          return { input, change: () => (cf.resolveOverride = "bobby") };
+        },
+      ],
+      [
+        "a cf option's nested value",
+        () => {
+          const cf = { cacheTags: ["alice"] };
+          return { input: url, init: { cf }, change: () => (cf.cacheTags[0] = "bobby") };
+        },
+      ],
+      [
+        "a cf option's nested value beside one JSON can't hold",
+        () => {
+          const cf = { image: { format: "alice", ignored: () => {} } };
+          return { input: url, init: { cf }, change: () => (cf.image.format = "bobby") };
+        },
+      ],
+      [
+        "a Uint8Array body",
+        () => {
+          const body = encode("alice");
+          return {
+            input: url,
+            init: { method: "POST", body },
+            change: () => body.set(encode("bobby")),
+          };
+        },
+      ],
+      [
+        "a URLSearchParams body",
+        () => {
+          const body = new URLSearchParams({ user: "alice" });
+          return {
+            input: url,
+            init: { method: "POST", body },
+            change: () => body.set("user", "bobby"),
+          };
+        },
+      ],
+      [
+        "a FormData body",
+        () => {
+          const body = new FormData();
+          body.set("user", "alice");
+          return {
+            input: url,
+            init: { method: "POST", body },
+            change: () => body.set("user", "bobby"),
+          };
+        },
+      ],
+      [
+        "a FormData body's File name",
+        () => {
+          const file = new File(["data"], "alice.txt");
+          const body = new FormData();
+          body.set("file", file);
+          return {
+            input: url,
+            init: { method: "POST", body },
+            change: () => Object.defineProperty(file, "name", { value: "bobby.txt" }),
+          };
+        },
+      ],
+      [
+        "a ReadableStream body's chunk",
+        () => {
+          const chunk = encode("alice");
+          return {
+            input: url,
+            init: { method: "POST", body: stream(chunk), duplex: "half" } as WorkersInit,
+            change: () => chunk.set(encode("bobby")),
+          };
+        },
+      ],
+      [
+        "a Request body's chunk",
+        () => {
+          const chunk = encode("alice");
+          const input = new Request(url, {
+            method: "POST",
+            body: stream(chunk),
+            duplex: "half",
+          } as RequestInit);
+          return { input, change: () => chunk.set(encode("bobby")) };
+        },
+      ],
+    ])("%s isn't sent or keyed with the change", async (_, changedRequest) => {
+      const read = async ({ input, init }: ChangedRequest) =>
+        (await fetch(input, { ...init, next: { revalidate: 60 } })).json();
+
+      // Change the request while its cached response is read: after its key
+      // is built, and before it is sent.
+      const handler = getCacheHandler();
+      const get = handler.get.bind(handler);
+      const request = changedRequest();
+      vi.spyOn(handler, "get").mockImplementationOnce(async (...args) => {
+        request.change();
+        return get(...args);
+      });
+
+      const response = await read(request);
+      expect(response.sent).toContain("alice");
+      expect(response.sent).not.toContain("bobby");
+      // The same request, unchanged, reads that response from the cache.
+      expect(await read(changedRequest())).toEqual(response);
+    });
+  });
+
+  // ── Workers cf.resolveOverride ──────────────────────────────────────
+
+  describe("cf.resolveOverride in cache keys", () => {
+    type WorkersInit = RequestInit & { cf?: Record<string, unknown> };
+
+    // Node's Request drops `cf`; workerd's Request carries it.
+    function requestWithCf(url: string, cf: Record<string, unknown>): Request {
+      const request = new Request(url);
+      Object.defineProperty(request, "cf", { value: cf, configurable: true });
+      return request;
+    }
+
+    function readOrigin(input: string | URL | Request, init?: RequestInit): unknown {
+      const initCf = (init as WorkersInit | undefined)?.cf;
+      if (initCf !== undefined) return initCf.resolveOverride ?? null;
+      return (input as { cf?: { resolveOverride?: unknown } }).cf?.resolveOverride ?? null;
+    }
+
+    beforeEach(() => {
+      fetchMock.mockImplementation(async (input, init) => {
+        requestCount++;
+        return new Response(
+          JSON.stringify({ origin: readOrigin(input, init), count: requestCount }),
+        );
+      });
+    });
+
+    async function cachedFetch(cf: Record<string, unknown>) {
+      const init: WorkersInit = { cf, next: { revalidate: 60 } };
+      return (await fetch("https://api.example.com/tenant-data", init)).json();
+    }
+
+    it("keeps different origins in separate persistent entries", async () => {
+      expect(await cachedFetch({ resolveOverride: "origin-a.example.com" })).toEqual({
+        origin: "origin-a.example.com",
+        count: 1,
+      });
+
+      startNewFetchCacheScope();
+      expect(await cachedFetch({ resolveOverride: "origin-b.example.com" })).toEqual({
+        origin: "origin-b.example.com",
+        count: 2,
+      });
+
+      startNewFetchCacheScope();
+      expect(await cachedFetch({ resolveOverride: "origin-a.example.com" })).toEqual({
+        origin: "origin-a.example.com",
+        count: 1,
+      });
+      expect(await cachedFetch({ resolveOverride: "origin-b.example.com" })).toEqual({
+        origin: "origin-b.example.com",
+        count: 2,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores cf properties that do not select the origin", async () => {
+      await cachedFetch({ resolveOverride: "origin-a.example.com", cacheTtl: 5 });
+
+      startNewFetchCacheScope();
+      const cached = await cachedFetch({
+        resolveOverride: "origin-a.example.com",
+        cacheTtlByStatus: { "100-599": -1 },
+        cacheTags: ["tenant-a"],
+      });
+      expect(cached).toEqual({ origin: "origin-a.example.com", count: 1 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("keys a Request input's resolveOverride, replaced by a RequestInit cf", async () => {
+      const request = requestWithCf("https://api.example.com/request-cf", {
+        resolveOverride: "origin-a.example.com",
+      });
+
+      const inherited = await fetch(request, { next: { revalidate: 60 } });
+      expect(await inherited.json()).toEqual({ origin: "origin-a.example.com", count: 1 });
+
+      startNewFetchCacheScope();
+      const overrideInit: WorkersInit = {
+        cf: { resolveOverride: "origin-b.example.com" },
+        next: { revalidate: 60 },
+      };
+      const overridden = await fetch(request, overrideInit);
+      expect(await overridden.json()).toEqual({ origin: "origin-b.example.com", count: 2 });
+
+      startNewFetchCacheScope();
+      const plain = await fetch("https://api.example.com/request-cf", { next: { revalidate: 60 } });
+      expect(await plain.json()).toEqual({ origin: null, count: 3 });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("dedupes render fetches only within the same origin", async () => {
+      const fetchOrigin = (cf: Record<string, unknown>) => {
+        const init: WorkersInit = { cf, cache: "no-store" };
+        return fetch("https://api.example.com/tenant-dedupe", init).then((res) => res.json());
+      };
+
+      const [a1, b, a2] = await Promise.all([
+        fetchOrigin({ resolveOverride: "origin-a.example.com" }),
+        fetchOrigin({ resolveOverride: "origin-b.example.com" }),
+        fetchOrigin({ resolveOverride: "origin-a.example.com", cacheTtl: 5 }),
+      ]);
+
+      expect(a1).toEqual({ origin: "origin-a.example.com", count: 1 });
+      expect(b).toEqual({ origin: "origin-b.example.com", count: 2 });
+      expect(a2).toEqual(a1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
   // ── Body restoration after cache key generation ───────────────────
 
   describe("body restoration (_ogBody)", () => {
-    it("ReadableStream body is correctly passed to real fetch after cache key generation", async () => {
+    // Next.js sends a stream body as the bytes it was keyed by, too.
+    it("ReadableStream body is sent as the bytes its cache key was built from", async () => {
       const stream = new ReadableStream({
         start(controller) {
           controller.enqueue(new TextEncoder().encode("stream-body-content"));
@@ -3119,27 +4200,10 @@ describe("fetch cache shim", () => {
         next: { revalidate: 60 },
       });
 
-      // Verify the mock was called and the body was preserved as a stream
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      const call = fetchMock.mock.calls[0];
-      const init = call[1] as RequestInit;
-      expect(init.body).toBeInstanceOf(ReadableStream);
-      const reader = (init.body as ReadableStream<Uint8Array>).getReader();
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const length = chunks.reduce((acc, chunk) => acc + chunk.byteLength, 0);
-      const full = new Uint8Array(length);
-      let offset = 0;
-      for (const chunk of chunks) {
-        full.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      const decoded = new TextDecoder().decode(full);
-      expect(decoded).toBe("stream-body-content");
+      const init = fetchMock.mock.calls[0][1] as RequestInit;
+      expect(init.body).toBeInstanceOf(Uint8Array);
+      expect(new TextDecoder().decode(init.body as Uint8Array)).toBe("stream-body-content");
     });
 
     it("Blob body is correctly passed to real fetch after cache key generation", async () => {
@@ -3200,10 +4264,11 @@ describe("fetch cache shim", () => {
       await fetch(request, { next: { revalidate: 60 } });
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      const call = fetchMock.mock.calls[0];
-      const forwardedRequest = call[0] as Request;
-      expect(forwardedRequest).toBeInstanceOf(Request);
-      expect(await forwardedRequest.text()).toBe("request-body-content");
+      const [forwardedRequest, forwardedInit] = fetchMock.mock.calls[0];
+      expect(forwardedRequest).toBe(request);
+      expect(await new Request(forwardedRequest, forwardedInit).text()).toBe(
+        "request-body-content",
+      );
     });
 
     it("already-consumed Request bodies bypass cache key generation and defer to the underlying fetch", async () => {
@@ -3327,8 +4392,8 @@ describe("fetch cache shim", () => {
 
       // The developer opted into caching; failing to build a cache key is an
       // internal vinext limitation, not an explicit uncached-fetch decision.
-      // The observation downgrades the page output to fresh render, but the
-      // page is not marked dynamic.
+      // The fetch is recorded as a dynamic fetch observation, but the page is
+      // not marked dynamic.
       expect(consumeDynamicUsage()).toBe(false);
       expect(peekDynamicFetchObservations()).toContain(
         "https://api.example.com/large-body-page-output",
@@ -3576,6 +4641,65 @@ describe("fetch cache shim", () => {
       });
       expect(res2.headers.get("set-cookie")).toBeNull();
       expect(res2.headers.get("x-custom")).toBe("keep-me");
+    });
+  });
+
+  describe("fetch tracing outcomes", () => {
+    // Ported from Next.js: packages/next/src/server/lib/patch-fetch.test.ts
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.test.ts
+    it("records cache miss and hit outcomes", async () => {
+      startTracingRecorder();
+
+      await fetch("https://api.example.com/traced-cache", { next: { revalidate: 60 } });
+      await fetch("https://api.example.com/traced-cache", { next: { revalidate: 60 } });
+
+      expect(tracedFetchSpans.map(({ attributes }) => attributes)).toEqual([
+        expect.objectContaining({
+          "next.fetch.idx": 2,
+          "next.fetch.cache_status": "miss",
+          "next.fetch.cache_reason": "revalidate: 60",
+        }),
+        expect.objectContaining({
+          "next.fetch.idx": 3,
+          "next.fetch.cache_status": "hit",
+          "next.fetch.cache_reason": "revalidate: 60",
+        }),
+      ]);
+    });
+
+    it("records explicit no-store as a skipped fetch", async () => {
+      startTracingRecorder();
+
+      await fetch("https://api.example.com/traced-no-store", { cache: "no-store" });
+
+      expect(tracedFetchSpans[0]?.attributes).toMatchObject({
+        "next.fetch.idx": 2,
+        "next.fetch.cache_status": "skip",
+        "next.fetch.cache_reason": "cache: no-store",
+      });
+    });
+
+    it("does not record cache outcomes outside a request work context", async () => {
+      cleanup?.();
+      cleanup = null;
+      startTracingRecorder();
+
+      await fetch("https://api.example.com/outside-request", { cache: "no-store" });
+
+      expect(tracedFetchSpans[0]?.attributes).not.toHaveProperty("next.fetch.idx");
+      expect(tracedFetchSpans[0]?.attributes).not.toHaveProperty("next.fetch.cache_status");
+      expect(tracedFetchSpans[0]?.attributes).not.toHaveProperty("next.fetch.cache_reason");
+    });
+
+    it("keeps internal fetches out of public framework tracing and caching", async () => {
+      startTracingRecorder();
+      const init = { next: { internal: true } } as unknown as RequestInit;
+
+      await fetch("https://api.example.com/internal", init);
+
+      expect(tracedFetchSpans).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect((fetchMock.mock.calls[0]?.[1]?.next as { internal?: boolean })?.internal).toBe(true);
     });
   });
 });

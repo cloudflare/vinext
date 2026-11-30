@@ -70,13 +70,13 @@ All of these resolve automatically to vinext shims. Do not rewrite imports in ap
 
 ## Route Segment Config
 
-| Config            | Supported |
-| ----------------- | --------- |
-| `revalidate`      | Yes       |
-| `dynamic`         | Yes       |
-| `dynamicParams`   | Yes       |
-| `runtime`         | Ignored   |
-| `preferredRegion` | Ignored   |
+| Config            | Supported                                                                              |
+| ----------------- | -------------------------------------------------------------------------------------- |
+| `revalidate`      | Yes                                                                                    |
+| `dynamic`         | Yes                                                                                    |
+| `dynamicParams`   | Yes                                                                                    |
+| `runtime`         | Partly: edge App Router pages skip ISR outside `cacheComponents`; placement is ignored |
+| `preferredRegion` | Ignored                                                                                |
 
 ## next.config.js Options
 
@@ -112,4 +112,4 @@ These features are intentionally excluded:
 - `next/jest` (use Vitest)
 - `create-next-app` scaffolding
 - Bug-for-bug parity with undocumented Next.js behavior
-- Native Node modules in Workers (sharp, resvg, satori — auto-stubbed in production)
+- Native Node modules in Workers (sharp, @resvg/resvg-js, @napi-rs/canvas — Workers cannot load Node-API addons)

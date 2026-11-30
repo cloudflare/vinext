@@ -13,9 +13,12 @@
  */
 
 import type { ComponentType, ReactNode } from "react";
+import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
-import { extractLocaleFromUrl, resolvePagesI18nRequest } from "./pages-i18n.js";
+import { normalizePathnameForRouteMatch } from "../routing/utils.js";
+import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
+import { extractLocaleFromUrl, markLocaleRedirect, resolvePagesI18nRequest } from "./pages-i18n.js";
 import { createPagesReqRes } from "./pages-node-compat.js";
 import {
   appendPagesPreviewClearCookies,
@@ -23,18 +26,32 @@ import {
   PAGES_PREVIEW_CACHE_CONTROL,
   type PagesPreviewState,
 } from "./pages-preview.js";
-import { hasUserDocumentGetInitialProps } from "./document-initial-head.js";
-import { mergePagesNotFoundSourceHeaders, resolvePagesPageData } from "./pages-page-data.js";
+import {
+  markPagesPrerenderRenderError,
+  mergePagesNotFoundSourceHeaders,
+  resolvePagesPageData,
+  resolvePagesStatusPageRenderPath,
+  setPagesResponseHeader,
+} from "./pages-page-data.js";
 import type { PagesPageModule } from "./pages-page-data.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
-import { renderPagesPageResponse } from "./pages-page-response.js";
+import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import {
+  applyPagesPrerenderRevalidateHeader,
+  renderPagesPageResponse,
+} from "./pages-page-response.js";
+import { tracePagesDocumentStream, traceFindPageComponents } from "./pages-execution-tracing.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import type { PagesI18nRenderContext } from "./pages-page-response.js";
 import type { RenderPageEnhancers } from "./pages-document-initial-props.js";
 import {
   BROWSER_REVALIDATE_CACHE_CONTROL,
+  NEVER_CACHE_CONTROL,
+  STATIC_CACHE_CONTROL,
   applyCdnResponseHeaders,
   hasExplicitNonCacheableResponsePolicy,
+  hasCdnResponsePolicy,
+  isCdnResponsePolicyHeader,
   shouldUseNextDeployCacheControl,
 } from "./cache-control.js";
 import {
@@ -44,11 +61,12 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   isrGet,
   isrSet,
-  isrCacheKey,
-  coalesceOnDemandRevalidation,
+  pagesIsrCacheKey,
+  coalesceOnDemandResponse,
   triggerBackgroundRegeneration,
   PRERENDER_REVALIDATE_HEADER,
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
@@ -56,27 +74,72 @@ import {
 } from "./isr-cache.js";
 import { getScriptNonceFromHeaderSources } from "./csp.js";
 import { reportRequestError } from "./instrumentation.js";
+import { setFrameworkRequestRoute } from "./request-tracing.js";
 import {
   closeAfterResponse,
   closeAfterResponseWithBody,
   createRequestContext,
+  preserveFullyBufferedBodyMetadata,
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
-import { ensureFetchPatch } from "vinext/shims/fetch-cache";
+import { ensureFetchPatch, setCurrentFetchDraftMode } from "vinext/shims/fetch-cache";
+import {
+  beginRouteCacheability,
+  isRouteCacheabilityIdentityProbe,
+  isRouteCacheabilityProbe,
+  recordRouteCacheability,
+  markRouteCacheabilityExplicitResponsePolicy,
+  markRouteCacheabilityFinalResponseUncacheable,
+} from "vinext/shims/cacheability-classification";
 import { collectAssetTags, resolveClientModuleUrl } from "./pages-asset-tags.js";
 import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
-import { encodeCacheTag } from "../utils/encode-cache-tag.js";
+import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import {
   hasPagesGetInitialProps,
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
+import { logRequestError } from "./request-error-log.js";
+import type { FontOwners } from "vinext/shims/font-utils";
+
+export async function renderTracedPagesPageResponse(
+  options: Parameters<typeof renderPagesPageResponse>[0],
+): Promise<Response> {
+  let bodyStream: ReadableStream<Uint8Array> | undefined;
+  try {
+    return await renderPagesPageResponse({
+      ...options,
+      traceDocument: async (callback) => {
+        const result = await tracePagesDocumentStream(options.routePattern, callback);
+        bodyStream = result.bodyStream;
+        return result;
+      },
+    });
+  } catch (error) {
+    if (bodyStream && !bodyStream.locked) await bodyStream.cancel(error).catch(() => {});
+    throw error;
+  }
+}
+
+type PagesStreamedHtmlResponse = Response & {
+  __vinextStreamedHtmlResponse?: boolean;
+};
+
+function preservePagesBodyMetadata(source: Response, target: Response): Response {
+  const result = preserveFullyBufferedBodyMetadata(source, target) as PagesStreamedHtmlResponse;
+  if ((source as PagesStreamedHtmlResponse).__vinextStreamedHtmlResponse === true) {
+    result.__vinextStreamedHtmlResponse = true;
+  }
+  return result;
+}
 
 export function finalizePagesPreviewResponse(
   response: Response,
@@ -84,25 +147,39 @@ export function finalizePagesPreviewResponse(
 ): Response {
   if (preview.data === false && !preview.shouldClear) return response;
   const headers = new Headers(response.headers);
-  if (preview.data !== false) {
+  // Next.js expires stale preview cookies but only applies this policy while
+  // draft mode remains active. Keep the cleanup response private as a stricter
+  // edge-cache safeguard: otherwise a shared cache can replay Set-Cookie and
+  // the ordinary ISR body selected after the invalid cookie was rejected.
+  if (preview.data !== false || preview.shouldClear) {
     applyCdnResponseHeaders(headers, { cacheControl: PAGES_PREVIEW_CACHE_CONTROL });
   }
   if (preview.shouldClear) appendPagesPreviewClearCookies(headers);
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 function withPagesCacheState(
   response: Response,
   state: "MISS" | "HIT" | "STALE" | "REVALIDATED",
+  revalidatedPathname?: string,
 ): Response {
   const headers = new Headers(response.headers);
   if (state === "REVALIDATED") {
     headers.set(NEXTJS_CACHE_HEADER, state);
     headers.delete(VINEXT_CACHE_HEADER);
+    if (revalidatedPathname !== undefined) {
+      headers.set(
+        VINEXT_REVALIDATED_CACHE_TAG_HEADER,
+        encodeURIComponent(pagesPathCacheTag(revalidatedPathname)),
+      );
+    }
   } else {
     setCacheStateHeaders(headers, state);
   }
@@ -127,26 +204,52 @@ function stripPagesNotFoundFramingHeaders(response: Response): Response {
   });
 }
 
+type PagesNotFoundResHeaders = Record<string, string | number | boolean | string[]>;
+
+/**
+ * `notFoundResHeaders` is the getServerSideProps res as it stands after the
+ * 404 render: the middleware and next.config headers, the handler's writes,
+ * then any write from the 404 render's own user code.
+ */
 function applyPagesErrorCachePolicy(
   response: Response,
   revalidateSeconds: number | false | undefined,
   expireSeconds: number | undefined,
   cacheTagPathname: string,
+  notFoundResHeaders: PagesNotFoundResHeaders | undefined,
 ): Response {
   const headers = new Headers(response.headers);
+  recordRouteCacheability(
+    revalidateSeconds === undefined
+      ? { cacheable: false }
+      : {
+          cacheable: revalidateSeconds !== 0,
+          cacheControl: buildMissIsrCacheControl(revalidateSeconds, expireSeconds),
+        },
+  );
   if (hasExplicitNonCacheableResponsePolicy(headers)) return response;
   // The source route's notFound lifetime controls the outgoing response, not
   // the inner error page's lifetime. Preview and nonce-bearing responses are
   // excluded by the caller, and explicit no-store responses stay untouched.
-  // Reapply the source policy through the adapter so this replacement does not
-  // need to inspect adapter-owned header names.
-  if (revalidateSeconds === undefined) {
+  if (revalidateSeconds === undefined && notFoundResHeaders?.["cache-control"]) {
+    // Next.js pages-handler.ts only applies the getServerSideProps
+    // `revalidate: 0` default when `!res.getHeader('Cache-Control')` (the raw
+    // value, so `[]` counts as set), then renders the 404 on that same res and
+    // keeps a value already there. So the res policy is the one the visitor
+    // gets, not the inner 404 page's.
+    const policyHeaderNames = Array.from(headers.keys()).filter(isCdnResponsePolicyHeader);
+    for (const name of policyHeaderNames) headers.delete(name);
+    for (const [name, value] of Object.entries(notFoundResHeaders)) {
+      if (isCdnResponsePolicyHeader(name)) setPagesResponseHeader(headers, name, value);
+    }
+  } else if (revalidateSeconds === undefined) {
+    // Reapply the source policy through the adapter so this replacement does
+    // not need to inspect adapter-owned header names.
     applyCdnResponseHeaders(headers, { cacheControl: ISR_NEVER_CACHE_CONTROL });
   } else {
-    const stem = cacheTagPathname.endsWith("/") ? cacheTagPathname.slice(0, -1) : cacheTagPathname;
     applyCdnResponseHeaders(headers, {
       cacheControl: buildMissIsrCacheControl(revalidateSeconds, expireSeconds),
-      tags: [encodeCacheTag(`_N_T_${stem || "/"}`)],
+      tags: [pagesPathCacheTag(cacheTagPathname)],
     });
   }
   return new Response(response.body, {
@@ -196,6 +299,12 @@ type VinextConfigSubset = {
   disableOptimizedLoading: boolean;
   crossOrigin?: string;
 };
+
+function renderErrorResponse(body: string): Response {
+  const headers = new Headers();
+  markPagesPrerenderRenderError(headers);
+  return new Response(body, { headers, status: 500 });
+}
 
 export function shouldEmitPagesClientTraceMetadata(
   pageModule: PagesPageModule,
@@ -262,23 +371,19 @@ export type CreatePagesPageHandlerOptions = {
   setDocumentInitialHead: ((head: ReactNode[]) => void) | undefined;
   /** `flushPreloads` from `next/dynamic`. */
   flushPreloads: (() => Promise<void> | void) | undefined;
-  /** `getSSRFontLinks` from `next/font/google`. */
-  getFontLinks: () => string[];
-  /** Combined styles from `next/font/google` + `next/font/local`. */
-  getFontStyles: () => string[];
-  /** Combined font preloads. */
-  getFontPreloads: () => Array<{ href: string; type: string }>;
-  /** `renderToReadableStream` from `react-dom/server.edge`. */
-  renderToReadableStream: (element: ReactNode) => Promise<ReadableStream<Uint8Array>>;
   /**
-   * Render a second ISR pass to a string (wraps renderToReadableStream).
-   * `onHeadReady` runs inside the pass's head scope, after the render and
-   * before the scope unwinds, so callers can read the collected `<head>`.
+   * The modules whose fonts the document of the page at `routePattern`
+   * carries: its own and `_app`'s. null carries every font.
    */
-  renderIsrPassToStringAsync: (
-    element: ReactNode,
-    onHeadReady?: () => Promise<void>,
-  ) => Promise<string>;
+  getFontOwners?: (routePattern: string) => FontOwners | Promise<FontOwners>;
+  /** `getSSRFontLinks` from `next/font/google`, scoped to `owners`. */
+  getFontLinks: (owners?: FontOwners) => string[];
+  /** Combined styles from `next/font/google` + `next/font/local`, scoped to `owners`. */
+  getFontStyles: (owners?: FontOwners) => string[];
+  /** Combined font preloads, scoped to `owners`. */
+  getFontPreloads: (owners?: FontOwners) => Array<{ href: string; type: string }>;
+  /** `renderToReadableStream` from `react-dom/server`. */
+  renderToReadableStream: (element: ReactNode) => Promise<ReadableStream<Uint8Array>>;
   /** `safeJsonStringify` from `vinext/html`. */
   safeJsonStringify: (value: unknown) => string;
   /** `sanitizeDestination` from the config-matchers module. */
@@ -321,6 +426,12 @@ type RenderPageOptions = {
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
+  /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
+  noFallbackRoutes?: readonly string[];
+  /** Mark a `fallback: false` rejection so the request pipeline can resume routing. */
+  reportNoFallback?: boolean;
+  /** Pattern of a `fallback: false` route already known to reject this path. */
+  noFallbackRejected?: string;
   err?: unknown;
 };
 
@@ -352,6 +463,8 @@ function buildI18nRenderContext(
  * The returned function is self-recursive for 404/500 fallback renders and
  * accepts the same options shape the generated entry always passed inline.
  */
+const PAGES_STATUS_PAGE_PATTERNS: ReadonlySet<string> = new Set(["/404", "/500", "/_error"]);
+
 export function createPagesPageHandler(
   opts: CreatePagesPageHandlerOptions,
 ): (
@@ -360,6 +473,7 @@ export function createPagesPageHandler(
   manifest: Record<string, string[]> | null | undefined,
   middlewareHeaders: Headers | null | undefined,
   options: RenderPageOptions | null | undefined,
+  initialResponseHeaders?: Headers,
 ) => Promise<Response> {
   const {
     pageRoutes,
@@ -380,11 +494,11 @@ export function createPagesPageHandler(
     getSSRHeadHTML,
     setDocumentInitialHead,
     flushPreloads,
+    getFontOwners,
     getFontLinks,
     getFontStyles,
     getFontPreloads,
     renderToReadableStream,
-    renderIsrPassToStringAsync,
     safeJsonStringify,
     sanitizeDestination,
     createPageElement,
@@ -407,16 +521,12 @@ export function createPagesPageHandler(
   function isrCacheKeyForRequest(
     i18nCacheVariant: string | null,
   ): (router: string, pathname: string) => string {
-    if (!i18nCacheVariant) {
-      return (router, pathname) => isrCacheKey(router, pathname, buildId ?? undefined);
-    }
-    return (router, pathname) =>
-      isrCacheKey(
-        router,
-        pathname + "::i18n=" + encodeURIComponent(i18nCacheVariant),
-        buildId ?? undefined,
-      );
+    return (_router, pathname) =>
+      pagesIsrCacheKey(pathname, buildId ?? undefined, i18nCacheVariant);
   }
+
+  // The handler's own `fallback: false` rejections (see the returned wrapper).
+  const noFallbackRejections = new WeakSet<Response>();
 
   // The recursive render function — defined inside so it can self-call for
   // fallback/error renders without leaking the `opts` closure to callers.
@@ -426,6 +536,7 @@ export function createPagesPageHandler(
     manifest: Record<string, string[]> | null | undefined,
     middlewareHeaders: Headers | null | undefined,
     options: RenderPageOptions | null | undefined,
+    initialResponseHeaders?: Headers,
   ): Promise<Response> {
     let isDataReq = !!(options && options.isDataReq);
     const requestUrl = new URL(request.url);
@@ -437,10 +548,13 @@ export function createPagesPageHandler(
     const originalRequestPathAndSearch = originalRequestUrl.pathname + originalRequestUrl.search;
     let dataRequestPathname: string | null = null;
     let dataRequestSearch = "";
+    // Every caller passes the request without its basePath. Stripping it again
+    // would turn the page path "/docs/_next/data/..." (basePath "/docs") into a
+    // data request.
     const initialDataNorm = normalizePagesDataRequest(
       request,
       buildId,
-      vinextConfig.basePath,
+      "",
       hasMiddleware && vinextConfig.trailingSlash,
     );
 
@@ -504,30 +618,46 @@ export function createPagesPageHandler(
         };
 
     const locale = localeInfo.locale;
-    const routeUrl = localeInfo.url;
+    let routeUrl = localeInfo.url;
     const currentDefaultLocale = i18nConfig
       ? localeInfo.domainLocale
         ? localeInfo.domainLocale.defaultLocale
         : i18nConfig.defaultLocale
       : undefined;
     const domainLocales = i18nConfig ? i18nConfig.domains : undefined;
+    // A domain can serve prefixed locales as well as its default locale. Keep
+    // both dimensions, and leave old domain-only entries unreachable.
     const i18nCacheVariant = i18nConfig
       ? localeInfo.domainLocale
-        ? "domain:" + String(localeInfo.domainLocale.domain).toLowerCase()
+        ? JSON.stringify([String(localeInfo.domainLocale.domain).toLowerCase(), locale])
         : "locale:" + String(locale)
       : null;
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 
     if (localeInfo.redirectUrl) {
-      return new Response(null, { status: 307, headers: { Location: localeInfo.redirectUrl } });
+      return markLocaleRedirect(
+        new Response(null, { status: 307, headers: { Location: localeInfo.redirectUrl } }),
+      );
     }
+
+    const noFallbackRoutes = options?.noFallbackRoutes?.length
+      ? new Set(options.noFallbackRoutes)
+      : null;
+    const matchPageRoute = (pathname: string): PageRouteMatch | null =>
+      noFallbackRoutes
+        ? matchRouteWithTrieRawPathnameExcluding(pathname, pageRoutes, noFallbackRoutes)
+        : matchRoute(pathname, pageRoutes);
 
     // Internal error render path: caller has pinned a specific route to render.
     // Skip route matching so we don't accidentally double-route. Fixes #1458.
     let match =
       options && options.__forcedRoute
         ? { route: options.__forcedRoute, params: {} as Record<string, string | string[]> }
-        : matchRoute(routeUrl, pageRoutes);
+        : // The prerender step's request for the 404 page is a route miss, as
+          // in Next.js, even where a top-level dynamic route would match it.
+          isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(routeUrl.split("?")[0])
+          ? null
+          : matchPageRoute(routeUrl);
     let isRouteMissErrorRender = false;
 
     let renderStatusCodeOverride = statusCode;
@@ -551,43 +681,146 @@ export function createPagesPageHandler(
       }
     }
 
+    // Pages routes match the raw pathname, as in Next.js, so `/q/%6Eew` reaches
+    // `/q/[slug]`, but the ISR key decodes it to `/q/new`, which a literal
+    // request routes to the static `/q/new`. Outside draft mode, Next.js
+    // answers a `getStaticProps` page from the entry cached under that key:
+    // when `/q/new` is a `getStaticProps` page too, its prerender. Render that
+    // page for its literal pathname. Any other divergent render stays out of
+    // the shared caches so it never answers for, or replaces, that entry.
+    const routePathname = routeUrl.split("?")[0];
+    const cachePathname = normalizePathnameForRouteMatch(routePathname);
+    let cacheIdentityDiverges = false;
+    if (
+      !isRouteMissErrorRender &&
+      options?.__forcedRoute === undefined &&
+      cachePathname !== routePathname
+    ) {
+      const cachePathRoute = matchPageRoute(cachePathname)?.route;
+      if (cachePathRoute !== match.route) {
+        const cachePathModule = cachePathRoute?.module;
+        if (
+          match.route.isDynamic &&
+          typeof match.route.module.getStaticProps === "function" &&
+          cachePathRoute &&
+          !cachePathRoute.isDynamic &&
+          typeof cachePathModule?.getStaticProps === "function" &&
+          typeof cachePathModule.getServerSideProps !== "function" &&
+          getPagesPreviewState(request.headers.get("cookie"), {
+            isOnDemandRevalidate: isOnDemandRevalidateRequest(
+              request.headers.get(PRERENDER_REVALIDATE_HEADER),
+            ),
+          }).data === false
+        ) {
+          match = { route: cachePathRoute, params: {} };
+          routeUrl = cachePathname + routeUrl.slice(routePathname.length);
+        } else {
+          cacheIdentityDiverges = true;
+        }
+      }
+    }
+    // Pages ISR entries are keyed by pathname alone, but Next.js keys its
+    // response cache by the route that owns it (route-cache-key.ts). A render
+    // past a `fallback: false` page stays out of the ISR cache, so its entry
+    // never admits the path for the page that rejected it. A status page
+    // (a route miss's `/404`, or a rewrite to one) keeps its own identity.
+    if (noFallbackRoutes && !PAGES_STATUS_PAGE_PATTERNS.has(match.route.pattern)) {
+      cacheIdentityDiverges = true;
+    }
+
     const { route, params } = match;
-    const pageModule = route.module;
+    const pageModule = traceFindPageComponents(route.pattern, () => route.module);
     const isStaticPropsRoute = typeof pageModule.getStaticProps === "function";
+    const pagesReadiness = buildPagesReadinessNextData({
+      pageModule,
+      appComponent: AppComponent as { getInitialProps?: unknown; origGetInitialProps?: unknown },
+      hasRewrites,
+    });
+    const isCacheabilityProbe = isRouteCacheabilityProbe();
+    const isTopLevelPageRoute = !isRouteMissErrorRender && options?.__forcedRoute === undefined;
+    // A page or custom `_app` getInitialProps runs on every request with the
+    // live req/res, like getServerSideProps. Error renders keep their own
+    // policy from applyPagesErrorCachePolicy.
+    const isInitialPropsRender =
+      isTopLevelPageRoute &&
+      !isStaticPropsRoute &&
+      pagesReadiness.gssp !== true &&
+      (pagesReadiness.gip === true || pagesReadiness.appGip === true);
+    if (isTopLevelPageRoute) {
+      beginRouteCacheability("pages-page", route.pattern);
+      if (isRouteCacheabilityIdentityProbe()) {
+        return new Response(null, { status: 204 });
+      }
+      if (pagesReadiness.gssp !== true && !isInitialPropsRender && !isStaticPropsRoute) {
+        // Automatic Static Optimization is the Pages Router equivalent of a
+        // `getStaticProps` page with no revalidation window. It has no origin
+        // ISR entry to copy policy from, so carry Next.js's static policy into
+        // the probe/admission result explicitly.
+        recordRouteCacheability({ cacheable: true, cacheControl: STATIC_CACHE_CONTROL });
+      } else {
+        recordRouteCacheability({ cacheable: false });
+      }
+    }
+
+    const routeIsrGet = isCacheabilityProbe || cacheIdentityDiverges ? async () => null : isrGet;
+    const routeIsrSet = isCacheabilityProbe || cacheIdentityDiverges ? async () => {} : isrSet;
     const isStaticPropsRender =
       isStaticPropsRoute && typeof pageModule.getServerSideProps !== "function";
     const shouldCoalesceOnDemand =
       !options?.__skipOnDemandCoalesce &&
       !options?.__forcedRoute &&
+      !cacheIdentityDiverges &&
       isStaticPropsRoute &&
       isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER));
     if (shouldCoalesceOnDemand) {
       const cacheKey = pageIsrCacheKey("pages", routeUrl.split("?")[0]);
-      const snapshot = await coalesceOnDemandRevalidation(cacheKey, async () => {
-        const response = await renderPage(request, url, manifest, middlewareHeaders, {
-          ...options,
-          __skipOnDemandCoalesce: true,
-        });
-        return {
-          body:
-            request.method === "HEAD" || response.status === 204 || response.status === 304
-              ? null
-              : new Uint8Array(await response.arrayBuffer()),
-          headers: [...response.headers.entries()] as Array<[string, string]>,
-          status: response.status,
-          statusText: response.statusText,
-        };
-      });
-      return new Response(snapshot.body?.slice() ?? null, {
-        headers: snapshot.headers,
-        status: snapshot.status,
-        statusText: snapshot.statusText,
-      });
+      return coalesceOnDemandResponse(cacheKey, request.method, () =>
+        renderPage(
+          request,
+          url,
+          manifest,
+          middlewareHeaders,
+          {
+            ...options,
+            __skipOnDemandCoalesce: true,
+          },
+          initialResponseHeaders,
+        ),
+      );
     }
+    const routePattern = patternToNextFormat(route.pattern);
+    // A direct request for a status page answers with that status, as in
+    // Next.js base-server.ts.
+    const renderStatusCode =
+      renderStatusCodeOverride ??
+      (routePattern === "/404" ? 404 : routePattern === "/500" ? 500 : undefined);
+    // Error pages have their own ISR identity rather than the request URL's.
+    // Otherwise a cached notFound marker for the source page can short-circuit
+    // the recursive /404 render before the custom 404 module (and its
+    // getStaticProps) runs.
+    // The prerenderer stores _error's 404 document as /404; its 500
+    // representation must never reuse that snapshot.
+    const isStatusPageIdentity =
+      (isStaticPropsRender || pagesReadiness.autoExport) &&
+      (routePattern === "/404" || routePattern === "/500" || routePattern === "/_error");
+    const statusPagePathname =
+      routePattern === "/_error" && renderStatusCode === 404 ? "/404" : routePattern;
     // Pages getStaticProps renders are shared by pathname. Match Next.js by
     // removing request search state before exposing the render URL or router
     // context; otherwise a cold/stale request can persist its query in ISR.
-    const renderRouteUrl = isStaticPropsRender ? routeUrl.split("?")[0] : routeUrl;
+    // A getStaticProps status page is shared by every request that renders
+    // it, so the missing or failing request URL never reaches the stored
+    // document.
+    const renderRouteUrl =
+      isStaticPropsRender && isStatusPageIdentity
+        ? resolvePagesStatusPageRenderPath(
+            statusPagePathname,
+            vinextConfig.trailingSlash,
+            originalRequestUrl.pathname,
+          )
+        : isStaticPropsRender
+          ? routeUrl.split("?")[0]
+          : routeUrl;
     const routerAsPathSource = isStaticPropsRender
       ? renderRouteUrl
       : (renderAsPath ?? renderRouteUrl);
@@ -596,25 +829,56 @@ export function createPagesPageHandler(
       : routerAsPathSource;
     const uCtx = createRequestContext({
       executionContext: getRequestExecutionContext(),
+      // Like Next.js's per-request IncrementalCache, an authorized on-demand
+      // revalidation makes unstable_cache skip its read in getStaticProps.
+      isOnDemandRevalidate: isOnDemandRevalidateRequest(
+        request.headers.get(PRERENDER_REVALIDATE_HEADER),
+      ),
     });
 
-    const response = await runWithRequestContext(uCtx, async () => {
+    // The req/res `_app`, the page data and `_document` share for this render.
+    let pageReqRes: ReturnType<typeof createPagesReqRes> | null = null;
+    const pageResponseSent = (): boolean => pageReqRes?.res.headersSent === true;
+    // Next.js keeps rendering and storing a getStaticProps page whose `_app` or
+    // `_document` sent the response, but the sent response is already on its
+    // way. An on-demand revalidation waits for the entry instead.
+    const sendsEarly =
+      isStaticPropsRoute &&
+      !isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER));
+    let resolveSentResponse: (response: Response) => void = () => {};
+    const sentResponse = new Promise<Response>((resolve) => {
+      resolveSentResponse = resolve;
+    });
+    const reportSsrError = async (e: unknown) => {
+      logRequestError("[vinext] SSR error:", e);
+      await reportRequestError(
+        e,
+        {
+          path: url,
+          method: request.method,
+          headers: Object.fromEntries(request.headers.entries()),
+        },
+        {
+          routerKind: "Pages Router",
+          routePath: route.pattern,
+          routeType: "render",
+          revalidateReason: isOnDemandRevalidateRequest(
+            request.headers.get(PRERENDER_REVALIDATE_HEADER),
+          )
+            ? "on-demand"
+            : typeof pageModule.getStaticProps === "function"
+              ? "stale"
+              : undefined,
+        },
+      );
+    };
+    const rendering = runWithRequestContext(uCtx, async () => {
       ensureFetchPatch();
       try {
-        const routePattern = patternToNextFormat(route.pattern);
-        const renderStatusCode =
-          renderStatusCodeOverride ?? (routePattern === "/404" ? 404 : undefined);
-        // Error pages have their own ISR identity even though they render for
-        // the original request URL. Otherwise a cached notFound marker for the
-        // source page can short-circuit the recursive /404 render before the
-        // custom 404 module (and its getStaticProps) runs. Keep this separate
-        // from routeUrl so router, _document, and getInitialProps contexts
-        // continue to observe the original request-facing URL.
-        const isrCachePathname =
-          isStaticPropsRender &&
-          (routePattern === "/404" || routePattern === "/500" || routePattern === "/_error")
-            ? routePattern
-            : renderRouteUrl.split("?")[0];
+        setFrameworkRequestRoute(routePattern);
+        const isrCachePathname = isStatusPageIdentity
+          ? statusPagePathname
+          : renderRouteUrl.split("?")[0];
         const isNotFoundErrorRender =
           routePattern === "/404" || (routePattern === "/_error" && renderStatusCode === 404);
         const isStatusErrorRender =
@@ -647,12 +911,9 @@ export function createPagesPageHandler(
             })
           : ({ data: false, shouldClear: false } satisfies PagesPreviewState);
         const previewData = preview.data;
+        setCurrentFetchDraftMode(previewData !== false);
         const pagesNextData = {
-          ...buildPagesReadinessNextData({
-            pageModule,
-            appComponent: AppComponent as { getInitialProps?: unknown } | null,
-            hasRewrites,
-          }),
+          ...pagesReadiness,
           ...(previewData === false ? {} : { isPreview: true as const }),
         };
         // Match Next.js's ServerRouter: SSG renders are not ready on the
@@ -702,7 +963,7 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          return new Response("Page has no default export", { status: 500 });
+          return renderErrorResponse("Page has no default export");
         }
 
         // Reject non-GET/HEAD on static (no getServerSideProps) routes with
@@ -747,17 +1008,31 @@ export function createPagesPageHandler(
           },
         };
         const scriptNonce = getScriptNonceFromHeaderSources(request.headers, middlewareHeaders);
+        // A getServerSideProps notFound render takes its policy from the
+        // final res state in applyPagesErrorCachePolicy, which already holds
+        // the middleware and next.config headers, so it is not restamped.
+        const browserCacheControl =
+          isStaticPropsRoute && !scriptNonce && !options?.__notFoundSourceHeaders
+            ? (initialResponseHeaders ?? middlewareHeaders)?.get("Cache-Control")
+            : null;
+        const withBrowserPolicy = (response: Response): Response => {
+          if (browserCacheControl) response.headers.set("Cache-Control", browserCacheControl);
+          return response;
+        };
+
         const shouldApplyErrorResponsePolicy =
           previewData === false &&
           !scriptNonce &&
           isStatusErrorRender &&
           (isStaticPropsRoute || isRouteMissErrorRender || options?.__forcedRoute !== undefined);
 
+        // The page's own and _app's fonts, whatever the process served before.
+        const fontOwners = getFontOwners ? await getFontOwners(route.pattern) : null;
         // Build font Link header early — available for ISR cached responses too.
         let fontLinkHeader = "";
         let allFontPreloads: Array<{ href: string; type: string }> = [];
         try {
-          allFontPreloads = getFontPreloads();
+          allFontPreloads = getFontPreloads(fontOwners);
           if (allFontPreloads.length > 0) {
             // Font files are content-hashed immutable assets. The bare URL
             // must match both the HTML preload and the @font-face source.
@@ -776,6 +1051,7 @@ export function createPagesPageHandler(
         const createPageReqRes = () => {
           const reqRes = createPagesReqRes({
             body: undefined,
+            initialResponseHeaders,
             query,
             request,
             url: originalRequestPathAndSearch,
@@ -790,16 +1066,144 @@ export function createPagesPageHandler(
           }
           return reqRes;
         };
+        // This request's own req/res; a response user code sends on it is the
+        // one the visitor gets. Regeneration renders on a separate one.
+        const createForegroundReqRes = () => {
+          const reqRes = createPageReqRes();
+          pageReqRes = reqRes;
+          if (sendsEarly) void reqRes.responsePromise.then(resolveSentResponse);
+          return reqRes;
+        };
+
+        type PageRenderInput = Pick<
+          Parameters<typeof renderPagesPageResponse>[0],
+          "documentReqRes" | "expireSeconds" | "gsspRes" | "isFallback" | "isrRevalidateSeconds"
+        > & { pageProps: Record<string, unknown>; renderProps: Record<string, unknown> };
+        // Shared by the foreground render and stale ISR regeneration, so a
+        // regenerated entry runs the same document pipeline as a MISS — the
+        // way Next.js re-runs its full render — instead of patching the cached
+        // shell. Declared before the data step because regeneration starts
+        // inside it.
+        const buildPageResponseOptions = (
+          render: PageRenderInput,
+        ): Parameters<typeof renderPagesPageResponse>[0] => {
+          // Include both the global _app module and the matched page module.
+          // _app is wrapped around every page and any CSS/JS it imports must
+          // be linked from the rendered HTML (LHF-5 symptom). Match Next.js
+          // document ordering: shared _app files first, then page files.
+          const pageModuleIds: (string | null | undefined)[] = [];
+          if (appAssetPath) pageModuleIds.push(appAssetPath);
+          if (route.filePath) pageModuleIds.push(route.filePath);
+          const initialStylesheetHrefs = new Set<string>();
+          const assetTags = collectAssetTags({
+            manifest,
+            moduleIds: pageModuleIds,
+            scriptNonce,
+            disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
+            basePath: vinextConfig.basePath,
+            assetPrefix: vinextConfig.assetPrefix,
+            deploymentId: process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID,
+            crossOrigin: vinextConfig.crossOrigin,
+            initialStylesheetHrefs,
+          });
+
+          return {
+            assetTags,
+            buildId,
+            clearSsrContext() {
+              if (typeof setSSRContext === "function") setSSRContext(null);
+            },
+            createPageElement(currentProps) {
+              const el = createPageElement(PageComponent, AppComponent, currentProps);
+              return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            },
+            enhancePageElement(renderPageOpts) {
+              const el = enhancePageElement(
+                PageComponent,
+                AppComponent,
+                render.renderProps,
+                renderPageOpts,
+              );
+              return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            },
+            DocumentComponent,
+            err: err instanceof Error ? err : undefined,
+            flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
+            fontLinkHeader,
+            fontPreloads: allFontPreloads,
+            getFontLinks: () => getFontLinks(fontOwners),
+            getFontStyles: () => getFontStyles(fontOwners),
+            getSSRHeadHTML: typeof getSSRHeadHTML === "function" ? getSSRHeadHTML : undefined,
+            clientTraceMetadata: shouldEmitPagesClientTraceMetadata(pageModule, AppComponent)
+              ? vinextConfig.clientTraceMetadata
+              : undefined,
+            documentReqRes: render.documentReqRes,
+            gsspRes: render.gsspRes,
+            isInitialPropsRender,
+            isrCacheKey: pageIsrCacheKey,
+            isrCachePathname,
+            expireSeconds: render.expireSeconds,
+            isrRevalidateSeconds: render.isrRevalidateSeconds,
+            isStaticPropsRoute,
+            isrSet: routeIsrSet,
+            i18n: buildI18nRenderContext(i18nConfig, locale, currentDefaultLocale, domainLocales),
+            isFallback: render.isFallback,
+            pageProps: render.pageProps,
+            props: render.renderProps,
+            params,
+            query,
+            renderDocumentToString(element) {
+              return renderToStringAsync(element);
+            },
+            renderToReadableStream,
+            resetSSRHead: typeof resetSSRHead === "function" ? resetSSRHead : undefined,
+            setDocumentInitialHead:
+              typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
+            routePattern,
+            routeUrl: renderRouteUrl,
+            safeJsonStringify,
+            scriptNonce,
+            initialStylesheetHrefs,
+            crossOrigin: vinextConfig.crossOrigin,
+            disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
+            // The status-page default only seeds the page's res, so a status
+            // `_app` writes there wins, like Next.js. getStaticProps and
+            // auto-export renders have no res status to read and keep it.
+            statusCode:
+              renderStatusCodeOverride ??
+              (isStaticPropsRoute || !render.documentReqRes ? renderStatusCode : undefined),
+            nextData: serializedPagesNextData,
+          };
+        };
+        // `_error` renders receive the response status as a page prop.
+        const withErrorStatusCode = (
+          pageProps: Record<string, unknown>,
+          renderProps: Record<string, unknown>,
+        ) => {
+          if (
+            routePattern === "/_error" &&
+            typeof renderStatusCode === "number" &&
+            renderProps.pageProps !== undefined
+          ) {
+            const statusPageProps = { ...pageProps, statusCode: renderStatusCode };
+            return {
+              pageProps: statusPageProps,
+              renderProps: { ...renderProps, pageProps: statusPageProps },
+            };
+          }
+          return { pageProps, renderProps };
+        };
 
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
+          knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
           basePath: vinextConfig.basePath,
-          buildId,
           deploymentId: process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID,
           htmlLimitedBots: vinextConfig.htmlLimitedBots,
-          createGsspReqRes: createPageReqRes,
+          createGsspReqRes: createForegroundReqRes,
+          createRegenerationReqRes: createPageReqRes,
           createAppTree(appTreeProps) {
             const el = createPageElement(PageComponent, AppComponent, appTreeProps);
             return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
@@ -810,9 +1214,11 @@ export function createPagesPageHandler(
           },
           fontLinkHeader,
           i18n: buildI18nRenderContext(i18nConfig, locale, currentDefaultLocale, domainLocales),
+          staticPathsDefaultLocale: i18nConfig?.defaultLocale,
           isrCacheKey: pageIsrCacheKey,
-          isrGet,
-          isrSet,
+          isrGet: routeIsrGet,
+          hasPrerenderedPages: getCdnCacheAdapter().hasPrerenderedPages,
+          isrSet: routeIsrSet,
           expireSeconds: vinextConfig.expireTime,
           isBuildTimePrerendering:
             typeof process !== "undefined" && process.env && process.env.VINEXT_PRERENDER === "1",
@@ -829,6 +1235,7 @@ export function createPagesPageHandler(
           // arbitrary header value (cache-stampede/DoS vector).
           isOnDemandRevalidate,
           revalidateOnlyGenerated,
+          regeneratesStoredEntry: getRequestExecutionContext()?.isStoredEntryRegeneration === true,
           previewData,
           pageModule,
           AppComponent,
@@ -837,22 +1244,31 @@ export function createPagesPageHandler(
           query,
           asPath: routerAsPath,
           resolvedUrl: pagesResolvedUrl,
-          renderIsrPassToStringAsync,
-          // Regeneration re-renders the page but reuses the cached shell, so
-          // the refreshed `next/head` output has to be read out of the render
-          // pass explicitly.
-          //
-          // Skipped when `_document` overrides `getInitialProps`: those apps
-          // resolve their head through `runDocumentRenderPage`, which supplies
-          // a real `renderPage` plus the request context (`req`/`res`/
-          // pathname/query/asPath) that regeneration cannot reproduce without
-          // running the whole document pipeline again. Collecting a head
-          // without them would swap a complete cached head for a degraded one,
-          // so those entries keep serving the cached head as before.
-          collectIsrHeadHTML:
-            getSSRHeadHTML && !hasUserDocumentGetInitialProps(DocumentComponent)
-              ? getSSRHeadHTML
-              : undefined,
+          async renderIsrDocument(regeneration) {
+            // Next.js renders a regeneration with every Suspense boundary
+            // resolved rather than streaming fallbacks into the entry.
+            const renderAllReady = async (element: ReactNode) => {
+              const stream = await renderToReadableStream(element);
+              await (stream as ReadableStream<Uint8Array> & { allReady?: Promise<void> }).allReady;
+              return stream;
+            };
+            const response = await renderPagesPageResponse({
+              ...buildPageResponseOptions({
+                documentReqRes: regeneration.documentReqRes,
+                expireSeconds: regeneration.expireSeconds,
+                gsspRes: null,
+                isFallback: false,
+                isrRevalidateSeconds: regeneration.revalidateSeconds,
+                ...withErrorStatusCode(regeneration.pageProps, regeneration.props),
+              }),
+              isStaleRegeneration: true,
+              renderDocumentToString: (element) =>
+                renderAllReady(element).then((stream) => new Response(stream).text()),
+              renderToReadableStream: renderAllReady,
+            });
+            // The entry is written; nobody reads this response.
+            await response.body?.cancel();
+          },
           route: { isDynamic: route.isDynamic },
           routePattern,
           routeUrl: renderRouteUrl,
@@ -874,28 +1290,59 @@ export function createPagesPageHandler(
           sanitizeDestination,
           scriptNonce,
           statusCode: renderStatusCode,
+          notFoundSourceHeaders: options?.__notFoundSourceHeaders,
           triggerBackgroundRegeneration,
-          vinext: serializedPagesNextData.__vinext,
           nextData: serializedPagesNextData,
           userAgent: request.headers.get("user-agent") ?? undefined,
           ifNoneMatch: request.headers.get("if-none-match") ?? undefined,
+          ifModifiedSince: request.headers.get("if-modified-since") ?? undefined,
           requestCacheControl: request.headers.get("cache-control") ?? undefined,
         });
+
+        // Next.js throws `NoFallbackError` here, before rendering any error
+        // page, and routes the request on to the next matching route
+        // (pages-handler.ts, router-server.ts). Report the rejection alone; the
+        // pipeline asks for this page's 404 (`noFallbackRejected`) only when
+        // nothing else answers.
+        if (
+          options?.reportNoFallback &&
+          pageDataResult.kind !== "render" &&
+          pageDataResult.noFallback
+        ) {
+          const rejection = new Response(null, {
+            status: 404,
+            headers: {
+              [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(route.pattern),
+              // Internal transport: a cache in front of the response stage
+              // must not keep it (Cloudflare caches a bare 404 by default).
+              "cache-control": NEVER_CACHE_CONTROL,
+            },
+          });
+          noFallbackRejections.add(rejection);
+          return rejection;
+        }
 
         if (pageDataResult.kind === "notFound") {
           const notFoundRoute = findNotFoundRoute();
           let notFoundResponse: Response;
           if (notFoundRoute && routePattern !== "/404" && routePattern !== "/_error") {
-            notFoundResponse = await renderPage(request, url, manifest, middlewareHeaders, {
-              statusCode: 404,
-              asPath: routerAsPath,
-              renderErrorPageOnMiss: false,
-              __forcedRoute: notFoundRoute,
-              __notFoundRevalidateSeconds: pageDataResult.revalidateSeconds,
-              __notFoundExpireSeconds: pageDataResult.expireSeconds,
-              __notFoundCachePathname: isrCachePathname,
-              __notFoundSourceHeaders: pageDataResult.responseHeaders,
-            });
+            notFoundResponse = await renderPage(
+              request,
+              url,
+              manifest,
+              middlewareHeaders,
+              {
+                statusCode: 404,
+                asPath: routerAsPath,
+                renderErrorPageOnMiss: false,
+                __forcedRoute: notFoundRoute,
+                __notFoundRevalidateSeconds: pageDataResult.revalidateSeconds,
+                __notFoundExpireSeconds: pageDataResult.expireSeconds,
+                __notFoundCachePathname: isrCachePathname,
+                __notFoundSourceHeaders: pageDataResult.responseHeaders,
+              },
+              initialResponseHeaders,
+            );
           } else {
             notFoundResponse = mergePagesNotFoundSourceHeaders(
               buildDefaultPagesNotFoundResponse(),
@@ -905,16 +1352,29 @@ export function createPagesPageHandler(
           notFoundResponse = stripPagesNotFoundFramingHeaders(notFoundResponse);
 
           if (isOnDemandRevalidate) {
-            notFoundResponse = withPagesCacheState(notFoundResponse, "REVALIDATED");
+            notFoundResponse = withPagesCacheState(
+              notFoundResponse,
+              "REVALIDATED",
+              isrCachePathname,
+            );
           } else if (pageDataResult.cacheState) {
             notFoundResponse = withPagesCacheState(notFoundResponse, pageDataResult.cacheState);
           }
-          return finalizePagesPreviewResponse(notFoundResponse, preview);
+          // Whichever 404 rendered, the build records the source route's lifetime.
+          if (pageDataResult.revalidateSeconds !== undefined) {
+            applyPagesPrerenderRevalidateHeader(
+              notFoundResponse.headers,
+              pageDataResult.revalidateSeconds,
+            );
+          }
+          return finalizePagesPreviewResponse(withBrowserPolicy(notFoundResponse), preview);
         }
         if (pageDataResult.kind === "response") {
+          // The visitor already has the response user code sent; leave it as is.
+          if (sendsEarly && pageResponseSent()) return pageDataResult.response;
           let response =
             isOnDemandRevalidate && pageDataResult.onDemandRevalidateSuccess !== false
-              ? withPagesCacheState(pageDataResult.response, "REVALIDATED")
+              ? withPagesCacheState(pageDataResult.response, "REVALIDATED", isrCachePathname)
               : pageDataResult.response;
           if (shouldApplyErrorResponsePolicy) {
             response = applyPagesErrorCachePolicy(
@@ -922,31 +1382,40 @@ export function createPagesPageHandler(
               errorPageRevalidateSeconds,
               errorPageExpireSeconds,
               errorResponseCachePathname,
+              // A cached /404 runs no user code, so the source res is final.
+              options?.__notFoundSourceHeaders,
             );
           }
-          return finalizePagesPreviewResponse(response, preview);
+          return finalizePagesPreviewResponse(withBrowserPolicy(response), preview);
         }
 
-        let pageProps = pageDataResult.pageProps;
-        let renderProps = pageDataResult.props;
-        if (previewData !== false) renderProps = { ...renderProps, __N_PREVIEW: true };
-        if (
-          routePattern === "/_error" &&
-          typeof renderStatusCode === "number" &&
-          renderProps.pageProps !== undefined
-        ) {
-          pageProps = { ...pageProps, statusCode: renderStatusCode };
-          renderProps = { ...renderProps, pageProps };
-        }
+        const { pageProps, renderProps } = withErrorStatusCode(
+          pageDataResult.pageProps,
+          previewData !== false
+            ? { ...pageDataResult.props, __N_PREVIEW: true }
+            : pageDataResult.props,
+        );
         const gsspRes = pageDataResult.gsspRes;
         const documentReqRes =
           serializedPagesNextData.autoExport === true && !options?.__notFoundSourceHeaders
             ? null
-            : (pageDataResult.documentReqRes ?? createPageReqRes());
+            : (pageDataResult.documentReqRes ?? createForegroundReqRes());
         // The error page keeps its own ISR policy and cache identity. A source
         // getStaticProps `notFound` lifetime only controls the outgoing 404
         // response and must not shorten `/404`'s internal cache lifetime.
         const isrRevalidateSeconds = pageDataResult.isrRevalidateSeconds;
+        if (
+          isStaticPropsRoute &&
+          preview.data === false &&
+          !preview.shouldClear &&
+          isrRevalidateSeconds !== null
+        ) {
+          recordRouteCacheability({
+            cacheable: isrRevalidateSeconds !== 0,
+            cacheControl: buildMissIsrCacheControl(isrRevalidateSeconds, vinextConfig.expireTime),
+          });
+        }
+
         const isrExpireSeconds = pageDataResult.isrExpireSeconds;
         const isFallbackRender = pageDataResult.isFallback === true;
 
@@ -968,171 +1437,118 @@ export function createPagesPageHandler(
         // For client-side navigations Next.js fetches /_next/data/<buildId>/<page>.json
         // and expects the full props envelope (pageProps plus any app-level
         // props like __N_SSP, __N_SSG) as JSON instead of the full HTML page.
-        if (isDataReq) {
-          const init: ResponseInit & { headers: Record<string, string> } = { headers: {} };
+        // `/500` answers its HTML document instead, as in Next.js.
+        if (isDataReq && routePattern !== "/500") {
+          const headers = new Headers();
+          let resHasCacheControl = false;
           if (gsspRes && typeof gsspRes.getHeaders === "function") {
             const gsspHeaders = gsspRes.getHeaders();
             for (const k of Object.keys(gsspHeaders)) {
               const v = gsspHeaders[k];
               if (v === undefined || v === null) continue;
-              init.headers[k] = Array.isArray(v) ? v.join(", ") : String(v);
-            }
-          }
-          if (gsspRes) {
-            // Default Cache-Control for gSSP-driven _next/data responses —
-            // skip when gSSP already set one via res.setHeader. Fixes #1461.
-            let hasUserCacheControl = false;
-            for (const headerKey of Object.keys(init.headers)) {
-              if (headerKey.toLowerCase() === "cache-control") {
-                hasUserCacheControl = true;
-                break;
+              if (k.toLowerCase() === "set-cookie" && Array.isArray(v)) {
+                for (const cookie of v) headers.append(k, String(cookie));
+              } else {
+                headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
               }
             }
-            if (!hasUserCacheControl) {
-              init.headers["Cache-Control"] = ISR_NEVER_CACHE_CONTROL;
+            resHasCacheControl = headers.has("Cache-Control");
+          } else if (isInitialPropsRender && documentReqRes) {
+            // getInitialProps ran on the document res, which also starts from
+            // the middleware and next.config headers. Keep its cache policy so
+            // the default below only fills a missing one, as in Next.js.
+            const resHeaders = documentReqRes.res.getHeaders();
+            for (const [name, value] of Object.entries(resHeaders)) {
+              if (isCdnResponsePolicyHeader(name)) setPagesResponseHeader(headers, name, value);
             }
+            // Next.js checks the raw value (`!res.getHeader('Cache-Control')`),
+            // so `[]` counts as set while `""` does not.
+            resHasCacheControl = Boolean(resHeaders["cache-control"]);
+          }
+          if (hasCdnResponsePolicy(headers)) markRouteCacheabilityExplicitResponsePolicy();
+          if (gsspRes || isInitialPropsRender) {
+            // Default Cache-Control for gSSP- and getInitialProps-driven
+            // _next/data responses — skip when the res already has one.
+            // Fixes #1461.
+            if (!resHasCacheControl) headers.set("Cache-Control", ISR_NEVER_CACHE_CONTROL);
           } else if (isStaticPropsRoute) {
             if (isrRevalidateSeconds !== null) {
-              const headers = new Headers(init.headers);
               applyCdnResponseHeaders(headers, {
                 cacheControl: buildMissIsrCacheControl(
                   isrRevalidateSeconds,
                   vinextConfig.expireTime,
                 ),
+                tags: [pagesPathCacheTag(isrCachePathname)],
               });
-              for (const [key, value] of headers) {
-                init.headers[key] = value;
-              }
             } else if (shouldUseNextDeployCacheControl()) {
-              init.headers["Cache-Control"] = BROWSER_REVALIDATE_CACHE_CONTROL;
+              headers.set("Cache-Control", BROWSER_REVALIDATE_CACHE_CONTROL);
             }
           }
           // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
           // every _next/data response so the client router can detect a new
           // deployment and trigger a hard navigation (deployment-skew
-          // protection). Next.js skips the success path for /_error and /500
-          // (`!isErrorPage && !is500Page`). Fixes #1829.
-          if (routePattern !== "/_error" && routePattern !== "/500") {
+          // protection). Next.js skips the success path for /_error, and
+          // renders /500 as HTML (`!isErrorPage && !is500Page`). Fixes #1829.
+          if (routePattern !== "/_error") {
             const deploymentId =
               process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
             if (deploymentId) {
-              init.headers[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
+              headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
             }
           }
           return finalizePagesPreviewResponse(
-            buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, init),
+            withBrowserPolicy(
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+            ),
             preview,
           );
         }
 
-        // Include both the global _app module and the matched page module.
-        // _app is wrapped around every page and any CSS/JS it imports must
-        // be linked from the rendered HTML (LHF-5 symptom). Match Next.js
-        // document ordering: shared _app files first, then page files.
-        const pageModuleIds: (string | null | undefined)[] = [];
-        if (appAssetPath) pageModuleIds.push(appAssetPath);
-        if (route.filePath) pageModuleIds.push(route.filePath);
-        const assetTags = collectAssetTags({
-          manifest,
-          moduleIds: pageModuleIds,
-          scriptNonce,
-          disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
-          basePath: vinextConfig.basePath,
-          assetPrefix: vinextConfig.assetPrefix,
-          deploymentId: process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID,
-          crossOrigin: vinextConfig.crossOrigin,
-        });
-
-        let pageResponse = await renderPagesPageResponse({
-          assetTags,
-          buildId,
-          clearSsrContext() {
-            if (typeof setSSRContext === "function") setSSRContext(null);
-          },
-          createPageElement(currentProps) {
-            const el = createPageElement(PageComponent, AppComponent, currentProps);
-            return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
-          },
-          enhancePageElement(renderPageOpts) {
-            const el = enhancePageElement(PageComponent, AppComponent, renderProps, renderPageOpts);
-            return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
-          },
-          DocumentComponent,
-          err: err instanceof Error ? err : undefined,
-          flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
-          fontLinkHeader,
-          fontPreloads: allFontPreloads,
-          getFontLinks,
-          getFontStyles,
-          getSSRHeadHTML: typeof getSSRHeadHTML === "function" ? getSSRHeadHTML : undefined,
-          clientTraceMetadata: shouldEmitPagesClientTraceMetadata(pageModule, AppComponent)
-            ? vinextConfig.clientTraceMetadata
-            : undefined,
-          documentReqRes,
-          gsspRes,
-          isrCacheKey: pageIsrCacheKey,
-          isrCachePathname,
-          expireSeconds: isrExpireSeconds,
-          isrRevalidateSeconds,
+        const pageResponseOptions: Parameters<typeof renderPagesPageResponse>[0] = {
+          ...buildPageResponseOptions({
+            documentReqRes,
+            expireSeconds: isrExpireSeconds,
+            gsspRes,
+            isFallback: isFallbackRender,
+            isrRevalidateSeconds,
+            pageProps,
+            renderProps,
+          }),
           isOnDemandRevalidate,
-          isStaticPropsRoute,
-          isrSet,
-          i18n: buildI18nRenderContext(i18nConfig, locale, currentDefaultLocale, domainLocales),
-          isFallback: isFallbackRender,
-          pageProps,
-          props: renderProps,
-          params,
-          query,
-          renderDocumentToString(element) {
-            return renderToStringAsync(element);
-          },
-          renderToReadableStream,
-          resetSSRHead: typeof resetSSRHead === "function" ? resetSSRHead : undefined,
-          setDocumentInitialHead:
-            typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
-          routePattern,
-          routeUrl: renderRouteUrl,
-          safeJsonStringify,
-          scriptNonce,
-          crossOrigin: vinextConfig.crossOrigin,
-          disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
-          statusCode: renderStatusCode,
-          nextData: serializedPagesNextData,
           userAgent: request.headers.get("user-agent") ?? undefined,
           ifNoneMatch: request.headers.get("if-none-match") ?? undefined,
+          ifModifiedSince: request.headers.get("if-modified-since") ?? undefined,
           requestCacheControl: request.headers.get("cache-control") ?? undefined,
-        });
+        };
+        let pageResponse = await renderTracedPagesPageResponse(pageResponseOptions);
+        // The visitor already has the response user code sent; leave it as is.
+        if (sendsEarly && pageResponseSent()) return pageResponse;
         if (shouldApplyErrorResponsePolicy) {
           pageResponse = applyPagesErrorCachePolicy(
             pageResponse,
             errorPageRevalidateSeconds,
             errorPageExpireSeconds,
             errorResponseCachePathname,
+            // The 404 render ran `_app` and `_document` on this res, which
+            // started from the source res, so a later write there wins.
+            options?.__notFoundSourceHeaders
+              ? (documentReqRes?.res.getHeaders() ?? options.__notFoundSourceHeaders)
+              : undefined,
           );
         }
-        return finalizePagesPreviewResponse(pageResponse, preview);
+        return finalizePagesPreviewResponse(withBrowserPolicy(pageResponse), preview);
       } catch (e) {
-        console.error("[vinext] SSR error:", e);
-        reportRequestError(
-          e instanceof Error ? e : new Error(String(e)),
-          {
-            path: url,
-            method: request.method,
-            headers: Object.fromEntries(request.headers.entries()),
-          },
-          {
-            routerKind: "Pages Router",
-            routePath: route.pattern,
-            routeType: "render",
-          },
-        ).catch(() => {
-          /* ignore reporting errors */
-        });
+        await reportSsrError(e);
 
-        // Data requests can't render HTML; avoid recursion if already rendering
-        // the error page. Mirrors Next.js base-server.ts: render /500 or _error
-        // when SSR throws. Fixes #1458.
-        if (!isInternalErrorRender && !isDataReq) {
+        // Next.js keeps a response `_app` or `_document` already sent for a
+        // getStaticProps page and only reports the error.
+        if (sendsEarly && pageResponseSent()) return sentResponse;
+
+        // Data requests can't render HTML, except `/500`, which renders its
+        // HTML document; avoid recursion if already rendering the error page.
+        // Mirrors Next.js base-server.ts: render /500 or _error when SSR
+        // throws. Fixes #1458.
+        if (!isInternalErrorRender && (!isDataReq || routePattern === "/500")) {
           let errorRoute: PageRoute | null = null;
           for (let i = 0; i < pageRoutes.length; i++) {
             if (pageRoutes[i].pattern === "/500") {
@@ -1141,28 +1557,71 @@ export function createPagesPageHandler(
             }
           }
           if (!errorRoute && errorPageRoute) {
+            traceFindPageComponents("/500", () => undefined);
             errorRoute = errorPageRoute;
           }
           if (errorRoute) {
             try {
-              return await renderPage(request, url, manifest, middlewareHeaders, {
-                statusCode: 500,
-                asPath: url,
-                renderErrorPageOnMiss: false,
-                __isInternalErrorRender: true,
-                __forcedRoute: errorRoute,
-                err: e instanceof Error ? e : new Error(String(e)),
-              });
+              return await renderPage(
+                request,
+                url,
+                manifest,
+                middlewareHeaders,
+                {
+                  statusCode: 500,
+                  asPath: url,
+                  renderErrorPageOnMiss: false,
+                  __isInternalErrorRender: true,
+                  __forcedRoute: errorRoute,
+                  err: e instanceof Error ? e : new Error(String(e)),
+                },
+                initialResponseHeaders,
+              );
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
           }
         }
-        return new Response("Internal Server Error", { status: 500 });
+        return renderErrorResponse("Internal Server Error");
       }
     });
-    return closeAfterResponseWithBody(response, uCtx);
+    if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
+
+    const settled = await Promise.race([
+      rendering.then((response) => ({ response, rendered: true })),
+      sentResponse.then((response) => ({ response, rendered: false })),
+    ]);
+    if (pageResponseSent()) {
+      // The ISR entry is stored separately; the sent response itself is
+      // request-specific and must not become the shared page response.
+      markRouteCacheabilityFinalResponseUncacheable(
+        "_app or _document sent the response of a getStaticProps page",
+      );
+    }
+    if (!settled.rendered) {
+      // The render settles into this same sent response; let it finish
+      // storing the entry without holding the visitor's response.
+      getRequestExecutionContext()?.waitUntil(
+        rendering.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+    }
+    return closeAfterResponseWithBody(settled.response, uCtx);
   }
 
-  return renderPage;
+  // The request pipeline resumes routing on this marker, so only the
+  // handler's own rejection may carry it. A copy that user code set (through
+  // getServerSideProps or getInitialProps response headers) is dropped.
+  return async (...args: Parameters<typeof renderPage>): Promise<Response> => {
+    const response = await renderPage(...args);
+    if (
+      noFallbackRejections.has(response) ||
+      !response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+    ) {
+      return response;
+    }
+    return withoutPagesNoFallbackHeader(response);
+  };
 }

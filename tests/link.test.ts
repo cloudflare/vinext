@@ -149,6 +149,63 @@ describe("Link rendering", () => {
   });
 });
 
+describe("Pages Router Link URL resolution", () => {
+  function renderPagesLink(
+    props: React.ComponentProps<typeof Link>,
+    router = { pathname: "/dir/current", asPath: "/dir/current?old=1" },
+  ): string {
+    const previousWindow = (globalThis as any).window;
+    (globalThis as any).window = {
+      location: {
+        href: "http://example.com/dir/current?old=1",
+        origin: "http://example.com",
+        protocol: "http:",
+        hostname: "example.com",
+        port: "",
+      },
+    };
+    try {
+      return ReactDOMServer.renderToString(
+        React.createElement(
+          RouterContext.Provider,
+          { value: router as never },
+          React.createElement(Link, props),
+        ),
+      );
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  }
+
+  it.each([
+    ["sibling", "/dir/sibling"],
+    [{ protocol: "http:", pathname: "sibling" }, "/dir/sibling"],
+    [{ protocol: "HtTp:", hash: "#frag" }, "/dir/current#frag"],
+    [
+      { protocol: "HTTP:", hostname: "EXAMPLE.COM", pathname: "/target" },
+      "/dir/EXAMPLE.COM/target",
+    ],
+  ])("resolves object href %j against the current route", (href, expected) => {
+    const html = renderPagesLink({ href, children: "target" });
+    expect(html).toContain(`href="${expected}"`);
+  });
+
+  it("resolves an object as value against the current route", () => {
+    const html = renderPagesLink({
+      href: "/target",
+      as: { protocol: "http:", pathname: "mask" },
+      children: "target",
+    });
+    expect(html).toContain('href="/dir/mask"');
+  });
+
+  it("resolves a relative string as value against the current route", () => {
+    const html = renderPagesLink({ href: "/target", as: "mask", children: "target" });
+    expect(html).toContain('href="/dir/mask"');
+  });
+});
+
 // ─── Repeated-slash warning (parity with Next.js) ───────────────────────
 //
 // Ported from Next.js: test/e2e/repeated-forward-slashes-error/repeated-forward-slashes-error.test.ts
@@ -161,6 +218,19 @@ describe("Link rendering", () => {
 describe("Link repeated-slash warning", () => {
   let consoleSpy: ReturnType<typeof vi.spyOn>;
 
+  function renderPagesLink(
+    href: React.ComponentProps<typeof Link>["href"],
+    as?: React.ComponentProps<typeof Link>["as"],
+  ): string {
+    return ReactDOMServer.renderToString(
+      React.createElement(
+        RouterContext.Provider,
+        { value: {} as never },
+        React.createElement(Link, { href, as }, "Link"),
+      ),
+    );
+  }
+
   beforeEach(() => {
     consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   });
@@ -170,7 +240,7 @@ describe("Link repeated-slash warning", () => {
   });
 
   it("logs a console.error when href contains repeated forward slashes", () => {
-    ReactDOMServer.renderToString(React.createElement(Link, { href: "/hello//world" }, "Hello"));
+    renderPagesLink("/hello//world");
     expect(consoleSpy).toHaveBeenCalled();
     const message = consoleSpy.mock.calls[0]?.[0] as string;
     expect(message).toContain("Invalid href '/hello//world'");
@@ -180,28 +250,26 @@ describe("Link repeated-slash warning", () => {
   });
 
   it("logs a console.error when href contains a backslash", () => {
-    ReactDOMServer.renderToString(React.createElement(Link, { href: "/foo\\bar" }, "Bad"));
+    renderPagesLink("/foo\\bar");
     expect(consoleSpy).toHaveBeenCalled();
     const message = consoleSpy.mock.calls[0]?.[0] as string;
     expect(message).toContain("Invalid href '/foo\\bar'");
   });
 
   it("does not warn for absolute URLs whose only '//' is the protocol separator", () => {
-    ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "https://example.com/path" }, "Ext"),
-    );
+    renderPagesLink("https://example.com/path");
     expect(consoleSpy).not.toHaveBeenCalled();
   });
 
   it("does not warn for hrefs without repeated slashes", () => {
-    ReactDOMServer.renderToString(React.createElement(Link, { href: "/normal/path" }, "Normal"));
+    renderPagesLink("/normal/path");
     expect(consoleSpy).not.toHaveBeenCalled();
   });
 
   it("ignores repeated slashes inside the query string", () => {
     // Next.js only checks the path portion (everything before '?'), so a
     // query string containing '//' must not trigger the warning.
-    ReactDOMServer.renderToString(React.createElement(Link, { href: "/ok?next=//foo//bar" }, "Q"));
+    renderPagesLink("/ok?next=//foo//bar");
     expect(consoleSpy).not.toHaveBeenCalled();
   });
 
@@ -209,44 +277,88 @@ describe("Link repeated-slash warning", () => {
     // Next.js's resolve-href.ts does NOT dedupe these warnings — every call
     // emits a console.error. Confirm we do the same so repeated renders
     // surface every offending href.
-    const el = React.createElement(Link, { href: "/dup//slash" }, "Dup");
-    ReactDOMServer.renderToString(el);
-    ReactDOMServer.renderToString(el);
+    renderPagesLink("/dup//slash");
+    renderPagesLink("/dup//slash");
     expect(consoleSpy).toHaveBeenCalledTimes(2);
   });
 
   it("normalises repeated forward slashes in the rendered href", () => {
     // Next.js mirrors Vercel's gateway behaviour: after warning, the href is
     // collapsed so the browser navigates to the canonical path.
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "/hello//world" }, "Hello"),
-    );
+    const html = renderPagesLink("/hello//world");
     expect(html).toContain('href="/hello/world"');
     expect(html).not.toContain("//world");
   });
 
   it("normalises backslashes to forward slashes in the rendered href", () => {
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "/foo\\bar" }, "Bad"),
-    );
+    const html = renderPagesLink("/foo\\bar");
     expect(html).toContain('href="/foo/bar"');
     expect(html).not.toContain("\\");
   });
 
   it("preserves the query string when normalising repeated slashes", () => {
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "/a//b?x=1&y=2" }, "Q"),
-    );
+    const html = renderPagesLink("/a//b?x=1&y=2");
     expect(html).toContain('href="/a/b?x=1&amp;y=2"');
+  });
+
+  it("normalises and warns for the route href behind an explicit as", () => {
+    const html = renderPagesLink("/foo//bar", "/display");
+
+    expect(html).toContain('href="/display"');
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("Invalid href '/foo//bar'"));
+  });
+
+  it("preserves literal delimiters in a masked object pathname", () => {
+    const html = renderPagesLink({ pathname: "/foo//bar?literal#hash" }, "/display");
+
+    expect(html).toContain('href="/display"');
+    expect(consoleSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid href '/foo//bar%3Fliteral%23hash'"),
+    );
+  });
+
+  it("warns separately for identical explicit href and as values", () => {
+    renderPagesLink("/a//b", "/a//b");
+
+    expect(consoleSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("warns for href before an explicit as value", () => {
+    renderPagesLink("/route//path", "/display//path");
+
+    expect(consoleSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining("Invalid href '/route//path'"),
+    );
+    expect(consoleSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("Invalid href '/display//path'"),
+    );
+  });
+
+  it("normalises a dynamic href before resolving its explicit as value", () => {
+    const html = renderPagesLink("/posts//[id]", "/posts/1");
+
+    expect(html).toContain('href="/posts/1"');
+    expect(consoleSpy).toHaveBeenCalledTimes(1);
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("Invalid href '/posts//[id]'"));
   });
 
   it("preserves the protocol when normalising absolute URLs", () => {
     // The "//" between scheme and authority must survive normalisation, but
     // a duplicate slash in the *path* portion must still collapse.
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "https://example.com//foo//bar" }, "Ext"),
-    );
+    const html = renderPagesLink("https://example.com//foo//bar");
     expect(html).toContain('href="https://example.com/foo/bar"');
+  });
+
+  it.each([
+    [{ href: "/docs//intro" }, "/docs//intro"],
+    [{ href: "/docs", as: "/display//intro" }, "/display//intro"],
+  ])("leaves App Router Link separators unchanged in %j", (props, expectedHref) => {
+    const html = ReactDOMServer.renderToString(React.createElement(Link, props, "Link"));
+
+    expect(html).toContain(`href="${expectedHref}"`);
+    expect(consoleSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -254,13 +366,89 @@ describe("Link repeated-slash warning", () => {
 
 describe("useLinkStatus", () => {
   it("returns { pending: false } by default", () => {
-    let status: { pending: boolean } | undefined;
     function TestComponent() {
-      status = useLinkStatus();
+      expect(useLinkStatus()).toEqual({ pending: false });
       return null;
     }
     ReactDOMServer.renderToString(React.createElement(TestComponent));
-    expect(status).toEqual({ pending: false });
+  });
+
+  it("returns { pending: false } inside a server-rendered Link, from the Link's own provider", () => {
+    const outside: unknown[] = [];
+    const inside: unknown[] = [];
+    function Inside() {
+      inside.push(useLinkStatus());
+      return React.createElement("span", null, "status");
+    }
+    function Outside() {
+      outside.push(useLinkStatus());
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Link, { href: "/about" }, React.createElement(Inside)),
+        React.createElement(Link, { href: "/blog" }, React.createElement(Inside)),
+      );
+    }
+    const html = ReactDOMServer.renderToString(React.createElement(Outside));
+    expect(html).toBe(
+      '<a href="/about"><span>status</span></a><a href="/blog"><span>status</span></a>',
+    );
+    expect(inside).toEqual([{ pending: false }, { pending: false }]);
+    // As on the client, each Link provides its own value rather than the
+    // default or a value shared with other Links.
+    expect(inside[0]).not.toBe(outside[0]);
+    expect(inside[1]).not.toBe(outside[0]);
+    expect(inside[0]).not.toBe(inside[1]);
+  });
+});
+
+describe("Link server render", () => {
+  it("renders the anchor with its props and without handlers or refs", () => {
+    const ref = React.createRef<HTMLAnchorElement>();
+    const html = ReactDOMServer.renderToString(
+      React.createElement(
+        Link,
+        {
+          href: "/about?x=1#top",
+          className: "nav",
+          target: "_self",
+          "aria-label": "About",
+          onClick: () => {},
+          onMouseEnter: () => {},
+          prefetch: false,
+          replace: true,
+          scroll: false,
+          ref,
+        },
+        "About",
+      ),
+    );
+    expect(html).toBe(
+      '<a href="/about?x=1#top" class="nav" target="_self" aria-label="About">About</a>',
+    );
+    expect(ref.current).toBeNull();
+  });
+
+  it("renders legacyBehavior and dangerous hrefs through the full component", () => {
+    const legacy = ReactDOMServer.renderToString(
+      React.createElement(
+        Link,
+        { href: "/about", legacyBehavior: true },
+        React.createElement("a", { className: "legacy" }, "About"),
+      ),
+    );
+    expect(legacy).toBe('<a class="legacy" href="/about">About</a>');
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const dangerous = ReactDOMServer.renderToString(
+        // oxlint-disable-next-line no-script-url
+        React.createElement(Link, { href: "javascript:alert(1)", className: "x" }, "x"),
+      );
+      expect(dangerous).toBe('<a class="x">x</a>');
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -304,6 +492,210 @@ describe("Link App Router prefetch mode", () => {
       expect(canAutoPrefetchFullAppRoute("/teams/vercel/dashboard")).toBe(false);
       expect(canAutoPrefetchFullAppRoute("/settings")).toBe(false);
       expect(canAutoPrefetchFullAppRoute("/missing")).toBe(false);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+    }
+  });
+
+  it("never renders the page of a dynamically rendered route in an automatic prefetch", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: {
+        href: "http://localhost/blog",
+        origin: "http://localhost",
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["dashboard"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+        { canPrefetchLoadingShell: false, patternParts: ["about"], isDynamic: false },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["products", ":id"],
+          isDynamic: true,
+          rendersDynamically: true,
+        },
+        { canPrefetchLoadingShell: false, patternParts: ["posts", ":slug"], isDynamic: true },
+        {
+          canPrefetchLoadingShell: true,
+          patternParts: ["blog", ":slug"],
+          isDynamic: true,
+          rendersDynamically: true,
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["teams", ":team", "dashboard"],
+          isDynamic: true,
+          rendersDynamically: true,
+          requiresDynamicNavigationRequest: true,
+        },
+      ],
+    };
+
+    try {
+      // Like Next.js's automatic prefetch, a route whose segment config rules
+      // out static generation never has its page rendered: it prefetches a
+      // learning-only loading shell, fresh for the static period, whether or
+      // not it has a loading boundary.
+      for (const href of [
+        "/dashboard",
+        "/dashboard?tab=usage",
+        "/products/1",
+        "/products/1?tab=reviews",
+        "/blog/hello",
+        "/blog/hello?ref=home",
+        "/teams/vercel/dashboard?tab=members",
+      ]) {
+        expect(resolveAutoAppRoutePrefetch(href)).toMatchObject({
+          cacheForNavigation: false,
+          dynamicStaleTime: "ignore",
+          rendersDynamically: true,
+          shouldPrefetch: true,
+        });
+      }
+      // Routes that may be statically generated keep their full prefetch. If
+      // the page turns out dynamic while rendering, the prefetch is kept as
+      // learning-only for the static period.
+      for (const href of ["/about", "/posts/hello"]) {
+        const policy = resolveAutoAppRoutePrefetch(href);
+        expect(policy.cacheForNavigation).toBe(true);
+        expect(policy.dynamicStaleTime).toBe("learning-only");
+        expect(policy.rendersDynamically).toBeUndefined();
+      }
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+    }
+  });
+
+  it("classifies an intercepted prefetch by the intercepting page under its interception context", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: {
+        href: "http://localhost/feed",
+        origin: "http://localhost",
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["photos", ":id"],
+          isDynamic: true,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", ":id"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+        {
+          // A static route that the `/photos/:id` intercept also matches.
+          canPrefetchLoadingShell: false,
+          patternParts: ["photos", "featured"],
+          isDynamic: false,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", ":id"],
+              rendersDynamically: true,
+            },
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", "other"],
+            },
+          ],
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["videos", "featured"],
+          isDynamic: false,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["videos", "other"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["posts", ":id"],
+          isDynamic: true,
+          rendersDynamically: true,
+          intercepts: [{ sourcePatternParts: ["feed"], targetPatternParts: ["posts", ":id"] }],
+        },
+        { canPrefetchLoadingShell: false, patternParts: ["feed"], isDynamic: false },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["feed", "recent"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["tags", ":id"],
+          isDynamic: true,
+          intercepts: [
+            { sourcePatternParts: [], targetPatternParts: ["tags", ":id"] },
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["tags", ":id"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    try {
+      // `ƒ /feed/(..)photos/[id]`: under /feed the modal renders dynamically,
+      // so only the route is learned, whatever the target page is.
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/feed")).toMatchObject({
+        cacheForNavigation: false,
+        rendersDynamically: true,
+      });
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/feed/latest").cacheForNavigation).toBe(
+        false,
+      );
+      // Without a matching context the target page renders.
+      // The server matches the still-encoded source, so `/%66eed` isn't `/feed`.
+      for (const context of [null, "/feedback", "/elsewhere", "/%66eed"]) {
+        expect(resolveAutoAppRoutePrefetch("/photos/1", context).cacheForNavigation).toBe(true);
+      }
+      // The server matches the still-encoded target, so `/%70hotos/1` renders
+      // the target page, not the modal.
+      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(true);
+      // Only intercepts whose target matches the URL apply.
+      expect(resolveAutoAppRoutePrefetch("/photos/featured", "/feed").cacheForNavigation).toBe(
+        false,
+      );
+      expect(resolveAutoAppRoutePrefetch("/photos/featured").cacheForNavigation).toBe(true);
+      expect(resolveAutoAppRoutePrefetch("/videos/featured", "/feed").cacheForNavigation).toBe(
+        true,
+      );
+      // `● /feed/(..)posts/[id]`: the modal is static even though the target is not.
+      expect(resolveAutoAppRoutePrefetch("/posts/1", "/feed")).toMatchObject({
+        cacheForNavigation: true,
+        dynamicStaleTime: "learning-only",
+      });
+      expect(resolveAutoAppRoutePrefetch("/posts/1").cacheForNavigation).toBe(false);
+      // The intercepted response renders the dynamic route the context resolves to.
+      expect(resolveAutoAppRoutePrefetch("/posts/1", "/feed/recent").cacheForNavigation).toBe(
+        false,
+      );
+      // Of several matching intercepting pages, any dynamic one counts.
+      expect(resolveAutoAppRoutePrefetch("/tags/1", "/feed").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/tags/1", "/about").cacheForNavigation).toBe(true);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -404,13 +796,18 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+      // A middleware or proxy rewrite can still serve an href the manifest
+      // doesn't match, so it is prefetched as a learning-only shell. Next.js's
+      // createPrefetchURL() (client/components/app-router-utils.ts) only skips
+      // bots, development and external URLs.
       expect(resolveAutoAppRoutePrefetch("/missing")).toEqual({
         cacheForNavigation: false,
-        dynamicStaleTime: "verbatim",
+        dynamicStaleTime: "ignore",
         fallbackTtl: "static",
         prefetchShellFirst: false,
-        shouldPrefetch: false,
+        shouldPrefetch: true,
       });
+      expect(resolveAutoAppRoutePrefetch("https://example.com/about").shouldPrefetch).toBe(false);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -447,6 +844,39 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("uses reusable full-route prefetches for static exports", () => {
+    const originalWindow = globalThis.window;
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    (globalThis as any).window = {
+      location: {
+        href: "http://localhost/blog",
+        origin: "http://localhost",
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: true, patternParts: ["blog", ":slug"], isDynamic: true },
+      ],
+    };
+
+    try {
+      expect(resolveAutoAppRoutePrefetch("/blog/hello-world?from=export")).toEqual({
+        cacheForNavigation: true,
+        dynamicStaleTime: "full-prefetch",
+        fallbackTtl: "static",
+        prefetchShellFirst: true,
+        shouldPrefetch: true,
+      });
+      expect(resolveAutoAppRoutePrefetch("/missing").shouldPrefetch).toBe(false);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -550,6 +980,36 @@ describe("Link resolveHref", () => {
     expect(html).toContain('href="/posts/[id]?id=42"');
   });
 
+  it("warns for unknown object keys only in the Pages Router", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+    const invalidHref = { pathname: "/target", hrefTypo: true } as any;
+    const invalidAs = { pathname: "/display", asTypo: true } as any;
+
+    try {
+      ReactDOMServer.renderToString(
+        React.createElement(
+          RouterContext.Provider,
+          { value: {} as never },
+          React.createElement(Link, { href: invalidHref, as: invalidAs }, "Pages"),
+        ),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "Unknown key passed via urlObject into url.format: hrefTypo",
+      );
+      expect(warn).toHaveBeenCalledWith("Unknown key passed via urlObject into url.format: asTypo");
+
+      warn.mockClear();
+      ReactDOMServer.renderToString(
+        React.createElement(Link, { href: invalidHref, as: invalidAs }, "App"),
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("does not interpolate dynamic-looking external hrefs in the Pages Router", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(
@@ -621,7 +1081,7 @@ describe("Link resolveHref", () => {
     );
   });
 
-  it("object href preserves an existing query string in pathname", () => {
+  it("object href encodes a query delimiter inside pathname", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(
         Link,
@@ -629,10 +1089,10 @@ describe("Link resolveHref", () => {
         "x",
       ),
     );
-    expect(html).toMatch(/href="\/items\?lang=en&(?:amp;)?page=2&(?:amp;)?sort=name"/);
+    expect(html).toContain('href="/items%3Flang=en?page=2&amp;sort=name"');
   });
 
-  it("object href preserves hash fragments when pathname already has a query string", () => {
+  it("object href encodes query and hash delimiters inside pathname", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(
         Link,
@@ -640,7 +1100,7 @@ describe("Link resolveHref", () => {
         "x",
       ),
     );
-    expect(html).toContain('href="/items?lang=en&amp;page=2#results"');
+    expect(html).toContain('href="/items%3Flang=en%23results?page=2"');
   });
 
   it("object href with only pathname", () => {
@@ -882,6 +1342,50 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="/id"');
   });
 
+  it("renders App Router Links without reading the browser location when no locales are configured", () => {
+    const locationReads: string[] = [];
+    const location = {
+      get pathname() {
+        locationReads.push("pathname");
+        return "/current";
+      },
+      get hostname() {
+        locationReads.push("hostname");
+        return "example.com";
+      },
+    };
+    const cases = [
+      { href: "/", expected: "/" },
+      { href: "/user?id=1", expected: "/user?id=1" },
+      { href: "/a/b/#c", expected: "/a/b#c" },
+      { href: "https://example.com/x", expected: "https://example.com/x" },
+      { href: "//cdn.example.com/x", expected: "//cdn.example.com/x" },
+    ];
+    const render = (href: string) =>
+      ReactDOMServer.renderToString(React.createElement(Link, { href }, "x"));
+
+    for (const window of [
+      { location },
+      { location, __VINEXT_LOCALES__: [], __NEXT_DATA__: { domainLocales: [] } },
+    ]) {
+      (globalThis as any).window = window;
+      for (const { href, expected } of cases) {
+        expect(render(href), href).toContain(`href="${expected}"`);
+      }
+    }
+    expect(locationReads).toEqual([]);
+
+    // Configured locales and domain locales still resolve from the location.
+    (globalThis as any).window = {
+      location,
+      __VINEXT_LOCALES__: ["en", "id"],
+      __VINEXT_DEFAULT_LOCALE__: "en",
+      __NEXT_DATA__: { domainLocales: [{ domain: "example.com", defaultLocale: "id" }] },
+    };
+    expect(render("/about")).toContain('href="/id/about"');
+    expect(locationReads).toEqual(expect.arrayContaining(["pathname", "hostname"]));
+  });
+
   it("locale string prepends locale prefix", () => {
     // When locale is a non-default locale string, it prepends /{locale}
     // Note: default locale check uses __VINEXT_DEFAULT_LOCALE__ which is undefined in tests
@@ -922,12 +1426,34 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="https://example.com/about"');
   });
 
-  it("locale does not mangle protocol-relative URLs", () => {
-    // //example.com/about should not become /fr///example.com/about
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Link, { href: "//example.com/about", locale: "fr" } as any, "x"),
-    );
-    expect(html).toContain('href="//example.com/about"');
+  it("preserves protocol-relative URLs outside the Pages Router context", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const html = ReactDOMServer.renderToString(
+        React.createElement(Link, { href: "//example.com/about", locale: "fr" } as any, "x"),
+      );
+      expect(html).toContain('href="//example.com/about"');
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("normalizes protocol-relative URLs in the Pages Router before applying locale", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const html = ReactDOMServer.renderToString(
+        React.createElement(
+          RouterContext.Provider,
+          { value: {} as never },
+          React.createElement(Link, { href: "//example.com/about", locale: "fr" } as any, "x"),
+        ),
+      );
+      expect(html).toContain('href="/fr/example.com/about"');
+      expect(consoleError).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("locale does not mangle http:// URLs", () => {
@@ -971,6 +1497,35 @@ describe("Link locale handling", () => {
     );
 
     expect(html).toContain('href="http://example.fr/about"');
+  });
+
+  it("keeps relative hrefs on the configured locale domain", () => {
+    (globalThis as any).window = {
+      __VINEXT_DEFAULT_LOCALE__: "en",
+      __NEXT_DATA__: {
+        domainLocales: [
+          { domain: "example.com", defaultLocale: "en" },
+          { domain: "example.fr", defaultLocale: "fr", http: true },
+        ],
+        locale: "en",
+        defaultLocale: "en",
+      },
+      location: {
+        protocol: "https:",
+        hostname: "example.com",
+        host: "example.com",
+      },
+    };
+
+    for (const [href, expected] of [
+      ["@evil.com", "http://example.fr/@evil.com"],
+      [".evil.com/x", "http://example.fr/.evil.com/x"],
+    ]) {
+      const html = ReactDOMServer.renderToString(
+        React.createElement(Link, { href, locale: "fr" } as any, "x"),
+      );
+      expect(html).toContain(`href="${expected}"`);
+    }
   });
 
   it("uses configured locale domains during SSR output", () => {
@@ -1309,6 +1864,17 @@ describe("toSameOriginPath", () => {
     it("returns null for same host but different scheme (different origin)", () => {
       expect(toSameOriginPath("https://localhost:3000/about")).toBe(null);
     });
+
+    it("never returns a protocol-relative path for a same-origin // pathname", () => {
+      // The pathname "//evil.com/x" as a local path would point at evil.com.
+      expect(toSameOriginPath("http://localhost:3000//evil.com/x?q=1#h")).toBe("/evil.com/x?q=1#h");
+      expect(toSameOriginPath("http://localhost:3000///evil.com/x")).toBe("/evil.com/x");
+      expect(toSameOriginPath("http://localhost:3000/\\evil.com/x")).toBe("/evil.com/x");
+      expect(toSameOriginPath("http://localhost:3000/.//evil.com/x")).toBe("/evil.com/x");
+      expect(toSameOriginPath("//localhost:3000//evil.com/x")).toBe("/evil.com/x");
+      // Repeated slashes after the first segment are not a host reference.
+      expect(toSameOriginPath("http://localhost:3000/a//b")).toBe("/a//b");
+    });
   });
 });
 
@@ -1508,6 +2074,38 @@ describe("toSameOriginAppPath", () => {
     }
   });
 
+  it("never returns a protocol-relative app path", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: {
+        origin: "http://localhost:3000",
+        href: "http://localhost:3000/base/posts/1",
+      },
+    };
+
+    try {
+      expect(toSameOriginAppPath("http://localhost:3000//evil.com/x", "")).toBe("/evil.com/x");
+      // "/base//evil.com/x" has a single leading slash, but stripping the
+      // basePath leaves "//evil.com/x".
+      expect(toSameOriginAppPath("http://localhost:3000/base//evil.com/x?q=1", "/base")).toBe(
+        "/evil.com/x?q=1",
+      );
+      // Collapsing comes first, so "//base/x" is inside basePath, as it is
+      // after Next.js's repeated-slash 308.
+      expect(toSameOriginAppPath("http://localhost:3000//base/x", "/base")).toBe("/x");
+      // Encoded slashes are not path separators and stay encoded.
+      expect(toSameOriginAppPath("http://localhost:3000/base/%2F%2Fevil.com/x", "/base")).toBe(
+        "/%2F%2Fevil.com/x",
+      );
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+    }
+  });
+
   it("treats same-origin URLs outside the configured basePath as external", () => {
     const originalWindow = globalThis.window;
     (globalThis as any).window = {
@@ -1576,6 +2174,19 @@ describe("normalizePathTrailingSlash", () => {
       );
     });
 
+    // Only the last segment counts, ignoring one terminal slash, and its dot
+    // must be followed by another character.
+    it.each([
+      ["/a...", "/a..."],
+      ["/a.", "/a./"],
+      ["/a./", "/a./"],
+      ["/.x/", "/.x"],
+      ["/a.b//", "/a.b//"],
+      ["/a.b/c", "/a.b/c/"],
+    ])("treats %s as filename-looking or not", (path, expected) => {
+      expect(normalizePathTrailingSlash(path, true)).toBe(expected);
+    });
+
     it("returns absolute URLs unchanged", () => {
       // Only paths that start with `/` are touched; absolute URLs with a
       // scheme are skipped entirely (matches Next.js behaviour).
@@ -1611,6 +2222,44 @@ describe("normalizePathTrailingSlash", () => {
       expect(normalizePathTrailingSlash("https://nextjs.org/", false)).toBe("https://nextjs.org/");
       expect(normalizePathTrailingSlash("https://nextjs.org", false)).toBe("https://nextjs.org");
     });
+  });
+});
+
+// `skipTrailingSlashRedirect` defines __NEXT_MANUAL_TRAILING_SLASH in Next.js,
+// which makes `normalizePathTrailingSlash` return every path as written.
+// Ported from Next.js: test/e2e/skip-trailing-slash-redirect/index.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/skip-trailing-slash-redirect/index.test.ts
+describe("normalizePathTrailingSlash with skipTrailingSlashRedirect", () => {
+  beforeEach(() => {
+    vi.stubEnv("__VINEXT_MANUAL_TRAILING_SLASH", "true");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([true, false])("keeps paths as written with trailingSlash: %s", (trailingSlash) => {
+    for (const path of [
+      "/another",
+      "/another/",
+      "/another/?x=1#y",
+      "/another?x=1#y",
+      "/file.txt/",
+      "/",
+    ]) {
+      expect(normalizePathTrailingSlash(path, trailingSlash)).toBe(path);
+    }
+  });
+
+  it("renders Link hrefs with their original trailing slash", () => {
+    const withoutSlash = ReactDOMServer.renderToString(
+      React.createElement(Link, { href: "/another" }, "x"),
+    );
+    const withSlash = ReactDOMServer.renderToString(
+      React.createElement(Link, { href: "/another/" }, "x"),
+    );
+    expect(withoutSlash).toContain('href="/another"');
+    expect(withSlash).toContain('href="/another/"');
   });
 });
 

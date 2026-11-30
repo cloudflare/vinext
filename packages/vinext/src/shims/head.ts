@@ -6,8 +6,12 @@
  *   dev-server reads after render and injects into the HTML <head>.
  * - On the client: reduces all mounted <Head> instances into one deduped
  *   document.head projection and applies it with DOM manipulation.
+ *
+ * In the App Router, <Head> renders nothing and leaves the document head to
+ * the Metadata API, as in Next.js.
  */
 import React, { useEffect, useRef, Children, isValidElement } from "react";
+import { useIsAppRouterTree } from "./app-router-tree-context.js";
 
 type HeadProps = {
   children?: React.ReactNode;
@@ -103,14 +107,10 @@ export function getSSRHeadHTML(): string {
   // (not next/head), they don't appear in this collector — so emitting
   // `defaultHead + user + initialProps` here matches Next.js's serialised
   // output up to that boundary.
-  return reduceHeadChildren([
-    ...defaultHead(),
-    ..._getSSRHeadChildren(),
-    ..._getDocumentInitialHead(),
-  ])
+  return reduceHeadChildren([..._getSSRHeadChildren(), ..._getDocumentInitialHead()], defaultHead())
     .map((child) => headChildToHTML(child.type as string, child.props as Record<string, unknown>))
     .filter(Boolean)
-    .join("\n  ");
+    .join("");
 }
 
 /**
@@ -127,13 +127,15 @@ const SELF_CLOSING_HEAD_TAGS = new Set(["meta", "link", "base"]);
 /** Tags whose content is raw text — closing-tag sequences must be escaped during SSR. */
 const RAW_CONTENT_TAGS = new Set(["script", "style"]);
 
-// Pre-compiled regexes for escapeInlineContent — one per RAW_CONTENT_TAGS member.
-// The capture group preserves original casing in the replacement. `gi` flags,
-// no `lastIndex` hazard since they're only used via String.prototype.replace.
-const INLINE_CLOSE_TAG_RES: Record<string, RegExp> = {
-  script: /<\/(script)/gi,
-  style: /<\/(style)/gi,
-};
+// Pre-compiled regexes for escapeInlineContent. `gi` flags, no `lastIndex`
+// hazard since they're only used via String.prototype.replace.
+//
+// Script content matches React Fizz's `scriptRegex`: both `<script` and
+// `</script` are rewritten, because `<!--<script` moves the HTML tokenizer into
+// the double-escaped script state, where the element's real `</script>` no
+// longer closes it.
+const INLINE_SCRIPT_TAG_RE = /(<\/|<)(s)(cript)/gi;
+const INLINE_STYLE_CLOSE_TAG_RE = /<\/(style)/gi;
 
 type HeadDOMElement = Pick<HTMLElement, "innerHTML" | "setAttribute" | "textContent">;
 
@@ -249,7 +251,15 @@ function createUniqueHeadFilter(): (child: React.ReactElement) => boolean {
   };
 }
 
-export function reduceHeadChildren(headChildren: React.ReactNode[]): React.ReactElement[] {
+export function reduceHeadChildren(
+  headChildren: React.ReactNode[],
+  defaults: React.ReactElement[] = [],
+): React.ReactElement[] {
+  // Like Next.js's reduceComponents(), the defaults join after the children
+  // are flattened, so they keep their raw `charset` / `viewport` keys.
+  // Children.toArray would turn those into user keys (`.$viewport`), which
+  // skip the meta[name] dedupe and let the default sit next to an unkeyed
+  // user viewport.
   return headChildren
     .reduce<React.ReactNode[]>(
       (flattenedChildren, child) => flattenedChildren.concat(Children.toArray(child)),
@@ -257,6 +267,7 @@ export function reduceHeadChildren(headChildren: React.ReactNode[]): React.React
     )
     .reduce(collectHeadElements, [])
     .reverse()
+    .concat(defaults.slice().reverse())
     .filter(createUniqueHeadFilter())
     .reverse();
 }
@@ -271,8 +282,15 @@ const SAFE_ATTR_NAME_RE = /^[a-zA-Z][a-zA-Z0-9\-:.]*$/;
 
 export function isSafeAttrName(name: string): boolean {
   if (!SAFE_ATTR_NAME_RE.test(name)) return false;
-  // Block inline event handlers (onclick, onerror, etc.)
-  if (name.length > 2 && name[0] === "o" && name[1] === "n" && name[2] >= "A" && name[2] <= "z")
+  // Block inline event handlers (onclick, onerror, etc.). HTML attribute names
+  // are case-insensitive, so `ONERROR` or `Onload` become working handlers once
+  // parsed. Match React's server renderer, which drops every name longer than
+  // two characters that starts with "on" in any case.
+  if (
+    name.length > 2 &&
+    (name[0] === "o" || name[0] === "O") &&
+    (name[1] === "n" || name[1] === "N")
+  )
     return false;
   return true;
 }
@@ -367,18 +385,28 @@ export function escapeAttr(s: string): string {
 
 /**
  * Escape content that will be placed inside a raw <script> or <style> tag
- * during SSR. The HTML parser treats `</script>` (or `</style>`) as the end
- * of the block regardless of JavaScript string context, so any occurrence
- * of `</` followed by the tag name must be escaped.
+ * during SSR, so nothing in the content can move where the element ends.
  *
- * We replace `</script` and `</style` (case-insensitive) with `<\/script`
- * and `<\/style` respectively. The `<\/` form is harmless in JS/CSS string
- * context but prevents the HTML parser from seeing a closing tag.
+ * For scripts we mirror React Fizz's escaping of script children: `<script`
+ * and `</script` (case-insensitive) become `<\u0073cript` and `</\u0073cript`
+ * (`\u0053` for an uppercase `S`). The escape is equivalent in JS strings,
+ * regexes, template literals, comments and identifiers. Escaping only the
+ * closing tag is not enough: `<!--<script>` puts the tokenizer in the
+ * double-escaped script state, where the real `</script>` no longer closes it.
+ *
+ * For styles we replace `</style` with `<\/style`, which is harmless in CSS
+ * string context but prevents the HTML parser from seeing a closing tag.
  */
 export function escapeInlineContent(content: string, tag: string): string {
-  const pattern = INLINE_CLOSE_TAG_RES[tag];
-  if (!pattern) return content;
-  return content.replace(pattern, "<\\/$1");
+  if (tag === "script") {
+    return content.replace(
+      INLINE_SCRIPT_TAG_RE,
+      (_match, prefix: string, s: string, suffix: string) =>
+        `${prefix}${s === "s" ? "\\u0073" : "\\u0053"}${suffix}`,
+    );
+  }
+  if (tag === "style") return content.replace(INLINE_STYLE_CLOSE_TAG_RE, "<\\/$1");
+  return content;
 }
 
 function getDangerouslySetInnerHTML(value: unknown): string | undefined {
@@ -488,8 +516,8 @@ export function _removeClientHeadInstance(instanceId: symbol): void {
  * tags — matching the SSR path in getSSRHeadHTML() and Next.js's
  * reduceComponents(), which always concatenates defaultHead() on both server
  * and client. Without it the first <Head> mount after hydration would drop the
- * server-rendered defaults. Users can still override via key="charset" /
- * key="viewport" through the dedupe pipeline.
+ * server-rendered defaults. A user <meta charSet> or <meta name="viewport">
+ * still replaces the matching default through the dedupe pipeline.
  *
  * @internal — exported for unit tests; called from the Head client effect.
  */
@@ -503,7 +531,7 @@ export function _syncClientHead(): void {
   const charsetEl = headEl.querySelector("meta[charset]");
   if (charsetEl) oldTags.add(charsetEl);
 
-  const desiredHead = reduceHeadChildren([...defaultHead(), ..._clientHeadChildren.values()]);
+  const desiredHead = reduceHeadChildren([..._clientHeadChildren.values()], defaultHead());
   const title = desiredHead.find((child) => child.type === "title");
   const titleChildren = (title?.props as { children?: React.ReactNode } | undefined)?.children;
   const titleText =
@@ -577,7 +605,7 @@ export function _syncClientHead(): void {
 
 // --- Component ---
 
-function Head({ children }: HeadProps): React.ReactElement {
+function PagesRouterHead({ children }: HeadProps): React.ReactElement {
   const headInstanceIdRef = useRef<symbol | null>(null);
   if (headInstanceIdRef.current === null) {
     headInstanceIdRef.current = Symbol("vinext-head");
@@ -612,6 +640,18 @@ function Head({ children }: HeadProps): React.ReactElement {
   });
 
   return React.createElement(React.Fragment);
+}
+
+/**
+ * Next.js ignores next/head in the App Router. Server components import a
+ * no-op Head, and client components get a HeadManagerContext without
+ * `mountedInstances`, so their tags never reach the document. Skip both the
+ * SSR collection and the client head sync there, so a client component
+ * shared with the Pages Router cannot override the Metadata API's tags.
+ */
+function Head(props: HeadProps): React.ReactElement {
+  if (useIsAppRouterTree()) return React.createElement(React.Fragment);
+  return React.createElement(PagesRouterHead, props);
 }
 
 export default Head;

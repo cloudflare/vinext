@@ -19,8 +19,8 @@
 import type { Root } from "react-dom/client";
 import type { OnRequestErrorHandler } from "./server/instrumentation";
 import type { InitialDevServerErrorPayload } from "./server/dev-initial-server-error";
-import type { CachedRscResponse, PrefetchCacheEntry } from "vinext/shims/navigation";
-import type { NextRedirect } from "./config/next-config";
+import type { CachedRscResponse, PrefetchCacheEntry } from "vinext/shims/app-router-navigation";
+import type { ClientRedirect } from "./client/client-redirects";
 import type { ClientRewrites } from "./client/client-rewrites";
 
 // `window.next` is declared inline in `./client/window-next.ts` (mirroring
@@ -116,16 +116,16 @@ declare global {
     __VINEXT_PAGES_SSP_PATTERNS__: string[] | undefined;
 
     /** Resolved client-safe Pages Router redirects from next.config.js. */
-    __VINEXT_CLIENT_REDIRECTS__: NextRedirect[] | undefined;
+    __VINEXT_CLIENT_REDIRECTS__: ClientRedirect[] | undefined;
 
     /** Resolved client-safe rewrites from next.config.js. */
     __VINEXT_CLIENT_REWRITES__: ClientRewrites | undefined;
 
     /**
-     * Static `middleware/proxy` matcher config embedded for client-side Pages
-     * Router middleware-effect probes. `undefined` means "match all", matching
-     * Next.js's default when middleware has no matcher or the config was too
-     * dynamic to statically serialize.
+     * Precompiled `middleware/proxy` path matchers embedded for client-side
+     * Pages Router middleware-effect probes. `undefined` means "match all",
+     * matching Next.js's default when middleware has no matcher or the config
+     * was too dynamic to statically serialize.
      */
     __VINEXT_MIDDLEWARE_MATCHER__: unknown;
 
@@ -180,15 +180,15 @@ declare global {
      * A Promise that resolves when the current in-flight popstate RSC navigation
      * finishes rendering.
      * Set by the popstate handler in the browser RSC entry; read by
-     * `shims/navigation.ts` to defer scroll restoration until after new content
+     * `shims/app-router-navigation.ts` to defer scroll restoration until after new content
      * has painted.
      * `null` when no navigation is in flight.
      */
     __VINEXT_RSC_PENDING__: Promise<void> | null | undefined;
 
     /**
-     * In-memory cache of prefetched RSC responses, keyed by `.rsc` URL.
-     * Lazily initialised on `window` by `shims/navigation.ts` so the same Map
+     * In-memory cache of prefetched RSC responses, keyed by RSC request URL.
+     * Lazily initialised on `window` by `shims/app-router-navigation.ts` so the same Map
      * instance is shared between the navigation shim and the Link component.
      */
     __VINEXT_RSC_PREFETCH_CACHE__: Map<string, PrefetchCacheEntry> | undefined;
@@ -244,17 +244,6 @@ declare global {
    */
   // oxlint-disable-next-line no-var
   var __VINEXT_RSC_PARAMS__: Record<string, string | string[]> | undefined;
-
-  /**
-   * Navigation context embedded by `generateSsrEntry()` for hydration
-   * snapshot consistency. Contains the pathname and searchParams used
-   * during SSR so `useSyncExternalStore` `getServerSnapshot` matches the
-   * SSR-rendered HTML.
-   * `searchParams` is serialised as an array of `[key, value]` pairs to
-   * preserve duplicate keys (e.g. `?tag=a&tag=b`).
-   */
-  // oxlint-disable-next-line no-var
-  var __VINEXT_RSC_NAV__: { pathname: string; searchParams: [string, string][] } | undefined;
 
   /**
    * Maps emitted CSS asset hrefs to file contents when next.config enables
@@ -324,6 +313,14 @@ declare global {
    */
   // oxlint-disable-next-line no-var
   var __vite_rsc_client_require__: ((id: string) => Promise<unknown>) | undefined;
+
+  /**
+   * Vite RSC's RSC-side server-reference module loader. Set by
+   * `@vitejs/plugin-rsc`; vinext wraps it so server-reference modules are
+   * evaluated outside the request that first names them.
+   */
+  // oxlint-disable-next-line no-var
+  var __vite_rsc_server_require__: ((id: string) => unknown) | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -362,7 +359,7 @@ declare global {
       __VINEXT_BUILD_ID?: string;
 
       /**
-       * Build-only coordination variable set by the `vinext build` CLI so that
+       * Build-only coordination variable set by the top-level Vite build lifecycle so that
        * every vinext() plugin instance in a single build (App Router buildApp +
        * the separate hybrid Pages Router vite.build) resolves the same build ID.
        * Distinct from `__VINEXT_BUILD_ID` (the runtime value baked via `define`)
@@ -371,19 +368,29 @@ declare global {
       __VINEXT_SHARED_BUILD_ID?: string;
 
       /**
-       * Public App Router RSC compatibility identity injected via Vite
-       * `define`. Used by browser navigation code to reject RSC payloads from
-       * a different vinext build without exposing the raw build ID header.
+       * Public App Router RSC compatibility identity, a server-only Vite
+       * `define` (the browser bundle gets ""). The server sends it with each
+       * page and RSC response so browser navigation can reject RSC payloads
+       * from a different build without exposing the raw build ID.
        */
       __VINEXT_RSC_COMPATIBILITY_ID?: string;
 
       /**
-       * Build-only coordination variable set by the `vinext build` CLI so that
+       * Opaque identity minted for every production build and emitted on RSC
+       * responses so deploy tooling can prove which build handled a request.
+       */
+      __VINEXT_RSC_BUILD_IDENTITY?: string;
+
+      /**
+       * Build-only coordination variable set by the top-level Vite build lifecycle so that
        * every vinext() plugin instance in a single build resolves the same RSC
        * compatibility token (companion to `__VINEXT_SHARED_BUILD_ID`). Never read
        * by dev or standalone createRscCompatibilityId() resolution.
        */
       __VINEXT_SHARED_RSC_COMPATIBILITY_ID?: string;
+
+      /** Build-only coordination value for __VINEXT_RSC_BUILD_IDENTITY. */
+      __VINEXT_SHARED_RSC_BUILD_IDENTITY?: string;
 
       /**
        * Build-time secret that authenticates on-demand ISR revalidation
@@ -394,19 +401,26 @@ declare global {
        * per-process random secret would mismatch across isolates because
        * `res.revalidate()`'s loopback `fetch()` can land on a different isolate;
        * a build-baked constant is the same in all of them.
-       * `undefined` unless set during `vinext build` (so dev, and any non-CLI
+       * `undefined` unless set during the Vite build lifecycle (so dev, and any non-CLI
        * build, omit it — see `getRevalidateSecret`'s single-process fallback).
        */
       __VINEXT_REVALIDATE_SECRET?: string;
 
       /**
-       * Build-only coordination variable set by the `vinext build` CLI so that
+       * Build-only coordination variable set by the top-level Vite build lifecycle so that
        * every vinext() plugin instance in a single build (App Router buildApp +
        * the separate hybrid Pages Router vite.build) bakes the same revalidate
        * secret. Companion to `__VINEXT_SHARED_BUILD_ID`; never read by dev or
        * standalone code paths.
        */
       __VINEXT_SHARED_REVALIDATE_SECRET?: string;
+
+      /**
+       * Build-only coordination variable for the capability that authorizes
+       * remote prerender path discovery. Hybrid App + Pages builds must embed
+       * the same value in both Worker entries and vinext-server.json.
+       */
+      __VINEXT_SHARED_PRERENDER_SECRET?: string;
       __VINEXT_PREVIEW_MODE_ID?: string;
       __VINEXT_PREVIEW_MODE_SIGNING_KEY?: string;
       __VINEXT_PREVIEW_MODE_ENCRYPTION_KEY?: string;
@@ -422,6 +436,12 @@ declare global {
        * `experimental.prefetchInlining`.
        */
       __VINEXT_PREFETCH_INLINING?: string;
+
+      /**
+       * JSON-encoded `cacheLife` profiles: the built-ins merged with
+       * `next.config.js` → `cacheLife` (or legacy `experimental.cacheLife`).
+       */
+      __VINEXT_CACHE_LIFE_PROFILES?: string;
 
       /**
        * JSON-encoded array of `RemotePattern` objects from
@@ -446,6 +466,13 @@ declare global {
        * `next.config.js` → `images.sizes`.
        */
       __VINEXT_IMAGE_SIZES?: string;
+
+      /**
+       * JSON-encoded array of allowed image qualities from
+       * `next.config.js` → `images.qualities`, or `null` when unset (any
+       * quality allowed; see ImageConfig.qualities).
+       */
+      __VINEXT_IMAGE_QUALITIES?: string;
 
       /**
        * `"true"` or `"false"` — whether SVG sources are allowed through the
@@ -499,6 +526,12 @@ declare module "node:http" {
 // configured. See `cache/cache-adapters-virtual.ts` for the generator.
 
 declare module "virtual:vinext-cache-adapters" {
+  export function registerConfiguredCacheAdapters(env?: Record<string, unknown>): void;
+}
+
+declare module "virtual:vinext-cdn-cache-adapter" {
+  export const configuredCdnCacheAdapterOptions: Record<string, unknown> | undefined;
+  export const hasConfiguredDataCache: boolean;
   export function registerConfiguredCacheAdapters(env?: Record<string, unknown>): void;
 }
 

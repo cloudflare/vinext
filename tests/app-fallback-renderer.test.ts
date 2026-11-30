@@ -8,6 +8,7 @@ import {
   createRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
+import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 
 function createStreamFromMarkup(markup: string): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -69,11 +70,15 @@ function createRenderer(overrides?: {
           if (!preloads || preloads.length === 0) return "";
           return preloads.map((p) => `<${p.href}>; rel=preload`).join(", ");
         },
+        getFontOwners(route: { pattern?: string } | null, render?: "global-not-found") {
+          if (render) return [render];
+          return route?.pattern === undefined ? ["routeless"] : [`route:${route.pattern}`];
+        },
         getFontLinks() {
           return ["/styles.css"];
         },
-        getFontPreloads() {
-          return [{ href: "/font.woff2", type: "font/woff2" }];
+        getFontPreloads(owners?: readonly string[] | null) {
+          return [{ href: `/font.woff2?owners=${owners?.join(",") ?? "all"}`, type: "font/woff2" }];
         },
         getFontStyles() {
           return [".font { font-family: Test; }"];
@@ -179,6 +184,47 @@ describe("app fallback renderer factory", () => {
     expect(responseB?.status).toBe(404);
   });
 
+  // Issue #4810: a fallback render carries the fonts of the route it renders
+  // for, or of a render without a matched route.
+  it("scopes font preloads to the rendered route", async () => {
+    const { renderer } = createRenderer();
+    const routeResponse = await renderer.renderNotFound(
+      { notFound: notFoundModule, params: {}, pattern: "/posts/[slug]" },
+      false,
+      new Request("https://example.com/posts/missing"),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+    const routelessResponse = await renderer.renderNotFound(
+      null,
+      false,
+      new Request("https://example.com/missing"),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+    const errorResponse = await renderer.renderErrorBoundary(
+      { error: routeErrorModule, params: {}, pattern: "/broken" },
+      new Error("boom"),
+      false,
+      new Request("https://example.com/broken"),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+
+    expect(routeResponse?.headers.get("link")).toBe(
+      "</font.woff2?owners=route:/posts/[slug]>; rel=preload",
+    );
+    expect(routelessResponse?.headers.get("link")).toBe(
+      "</font.woff2?owners=routeless>; rel=preload",
+    );
+    expect(errorResponse?.headers.get("link")).toBe(
+      "</font.woff2?owners=route:/broken>; rel=preload",
+    );
+  });
+
   it("delegates renderNotFound to renderHttpAccessFallback with status 404", async () => {
     const { renderer, ssrLoader } = createRenderer();
     const request = new Request("https://example.com/posts/missing");
@@ -225,7 +271,7 @@ describe("app fallback renderer factory", () => {
       { headers: null, status: null },
     );
 
-    expect(response?.status).toBe(200);
+    expect(response?.status).toBe(500);
     expect(sanitizer).toHaveBeenCalledTimes(1);
     expect(ssrLoader).toHaveBeenCalledTimes(1);
 
@@ -265,7 +311,8 @@ describe("app fallback renderer factory", () => {
 
   it("passes request to createRscOnErrorHandler at call time", async () => {
     const createRscOnErrorHandler = vi.fn(
-      (_request: Request, _pathname: string, _routePath: string) => () => null,
+      (_request: Request, _pathname: string, _routePath: string, _overrides?: unknown) => () =>
+        null,
     );
     const { renderer } = createRenderer({ createRscOnErrorHandler });
     const request = new Request("https://example.com/posts/boom");
@@ -285,8 +332,21 @@ describe("app fallback renderer factory", () => {
       { headers: null, status: null },
     );
 
-    expect(createRscOnErrorHandler).toHaveBeenCalledTimes(1);
-    expect(createRscOnErrorHandler).toHaveBeenCalledWith(request, "/posts/boom", "/posts/[slug]");
+    expect(createRscOnErrorHandler).toHaveBeenCalledTimes(2);
+    expect(createRscOnErrorHandler).toHaveBeenNthCalledWith(
+      1,
+      request,
+      "/posts/boom",
+      "/posts/[slug]",
+      undefined,
+    );
+    expect(createRscOnErrorHandler).toHaveBeenNthCalledWith(
+      2,
+      request,
+      "/posts/boom",
+      "/posts/[slug]",
+      { renderSource: "server-rendering" },
+    );
   });
 
   it("uses empty middleware context when none is provided", async () => {
@@ -309,6 +369,41 @@ describe("app fallback renderer factory", () => {
 
     expect(response?.status).toBe(404);
   });
+
+  it.each([true, undefined])(
+    "renders a page's HTTP fallback with isCacheCandidate %s",
+    async (isCacheCandidate) => {
+      // A fallback stored as the page's entry must keep the request's query out
+      // of its SSR, like a cache candidate's render.
+      const { renderer, ssrLoader } = createRenderer();
+      let ssrOptions: { isCacheCandidate?: boolean } | undefined;
+      ssrLoader.mockImplementation(async () => ({
+        async handleSsr(
+          rscStream: ReadableStream<Uint8Array>,
+          _navigationContext?: unknown,
+          _fontData?: unknown,
+          options?: { isCacheCandidate?: boolean },
+        ) {
+          ssrOptions = options;
+          return rscStream;
+        },
+      }));
+
+      const response = await renderer.renderHttpAccessFallback(
+        { layouts: [], notFound: notFoundModule, params: {}, pattern: "/posts/[slug]" },
+        404,
+        false,
+        new Request("https://example.com/posts/missing?token=secret"),
+        { isCacheCandidate, matchedParams: {} },
+        undefined,
+        { headers: null, status: null },
+      );
+      await response?.text();
+
+      expect(response?.status).toBe(404);
+      expect(ssrOptions?.isCacheCandidate).toBe(isCacheCandidate);
+    },
+  );
 
   it("falls back matchedParams to route.params when not provided", async () => {
     const { renderer } = createRenderer();
@@ -519,6 +614,7 @@ describe("app fallback renderer default global error UI", () => {
       createRscOnErrorHandler: () => () => null,
       fontProviders: {
         buildFontLinkHeader: () => "",
+        getFontOwners: () => null,
         getFontLinks: () => [],
         getFontPreloads: () => [],
         getFontStyles: () => [],
@@ -663,6 +759,39 @@ describe("app fallback renderer with globalNotFoundModule", () => {
     expect(html).toContain("global-not-found");
     // Root layout was NOT applied — it would have rendered <html lang="en">.
     expect(html).not.toContain('lang="en"');
+    // Nor its fonts: the render reads global-not-found's own (issue #4810).
+    expect(response?.headers.get("link")).toBe(
+      "</font.woff2?owners=global-not-found>; rel=preload",
+    );
+  });
+
+  it("keeps the request that starts the global-not-found import alive until it settles", async () => {
+    // The import is shared by every later route miss in the worker, and
+    // workerd drops a canceled request's pending I/O.
+    let releaseImport: () => void = () => {};
+    const imported = new Promise<void>((resolve) => {
+      releaseImport = resolve;
+    });
+    const { renderer } = createRenderer({
+      globalNotFoundEnabled: true,
+      globalNotFoundLoader: async () => {
+        await imported;
+        return globalNotFoundModule;
+      },
+      rootLayoutModules: [rootLayoutModule],
+    });
+    const request = new Request("https://example.com/does-not-exist");
+    const creator = { waitUntil: vi.fn() };
+
+    const rendering = runWithExecutionContext(creator, () =>
+      renderer.renderNotFound(null, false, request, undefined, undefined, {
+        headers: null,
+        status: null,
+      }),
+    );
+    await vi.waitFor(() => expect(creator.waitUntil).toHaveBeenCalledOnce());
+    releaseImport();
+    expect((await rendering)?.status).toBe(404);
   });
 
   it("loads global-not-found outside the request context that triggered the 404", async () => {
@@ -764,6 +893,11 @@ describe("app fallback renderer with globalNotFoundModule", () => {
     expect(html).not.toContain('lang="en"');
     expect((html?.match(/<html/gi) ?? []).length).toBe(1);
     expect((html?.match(/<body/gi) ?? []).length).toBe(1);
+    // It renders without the root layout, so without its fonts either: it
+    // reads the global-not-found render's owners, not the routeless ones.
+    expect(response?.headers.get("link")).toBe(
+      "</font.woff2?owners=global-not-found>; rel=preload",
+    );
   });
 
   it("keeps root not-found for explicit notFound when global-not-found is absent", async () => {

@@ -11,14 +11,22 @@ import {
 import {
   type FetchCacheMode,
   setCurrentFetchCacheMode,
+  setCurrentFetchRevalidate,
   setCurrentFetchSoftTags,
   setCurrentForceDynamicFetchDefault,
 } from "vinext/shims/fetch-cache";
 import type { ReactFormState } from "react-dom/client";
-import { createRootParamsUsageController, runWithRootParamsUsage } from "vinext/shims/root-params";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
+import {
+  createRootParamsUsageController,
+  runWithRootParamsUsage,
+  setRootParams,
+} from "vinext/shims/root-params";
 import { isExternalUrl } from "../utils/external-url.js";
 import { splitPathSegments } from "../routing/utils.js";
 import { addBasePathToPathname, hasBasePath, stripBasePath } from "../utils/base-path.js";
+import { applyCdnResponseHeaders, SERVER_ACTION_CACHE_CONTROL } from "./cache-control.js";
 import {
   ACTION_FORWARDED_HEADER,
   ACTION_REDIRECT_HEADER,
@@ -27,7 +35,9 @@ import {
   ACTION_REVALIDATED_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
   RSC_HEADER,
+  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_MW_CTX_HEADER,
+  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
 import {
   VINEXT_RSC_CONTENT_TYPE,
@@ -37,8 +47,16 @@ import {
   stripRscCacheBustingSearchParam,
 } from "./app-rsc-cache-busting.js";
 import { applyEdgeRuntimeHeader } from "./app-page-response.js";
-import { resolveAppPageActionRerenderTarget } from "./app-page-request.js";
-import { resolveAppPageNavigationParams } from "./app-page-element-builder.js";
+import {
+  resolveAppPageActionRerenderTarget,
+  resolveAppPageInterceptionSourceRootParams,
+} from "./app-page-request.js";
+import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
+import {
+  resolveAppPageInterceptSegmentConfig,
+  type AppPageInterceptSegmentConfigOptions,
+  type AppPageInterceptSegmentConfigRoute,
+} from "./app-page-intercept-segment-config.js";
 import { deferUntilStreamConsumed } from "./app-page-stream.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
@@ -58,26 +76,41 @@ import { readStreamAsTextWithLimit } from "../utils/text-stream.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import {
-  createServerActionNotFoundResponse,
-  getServerActionNotFoundMessage,
   isServerActionNotFoundError,
+  respondServerActionNotFound,
 } from "./server-action-not-found.js";
 import { internalServerErrorResponse, payloadTooLargeResponse } from "./http-error-responses.js";
+import { hasDigest } from "./app-rsc-errors.js";
+import { shareIsolatePromise } from "./isolate-shared-promise.js";
 import { createStaticGenerationHeadersContext } from "./app-static-generation.js";
-import { markAppRscResponseConfigHeadersApplied } from "./app-rsc-response-finalizer.js";
+import {
+  markAppRscResponseConfigHeadersApplied,
+  markStreamedActionRedirectResponse,
+} from "./app-rsc-response-finalizer.js";
+import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
+import { logRequestError } from "./request-error-log.js";
 
 type AppPageParams = Record<string, string | string[]>;
 
 type AppServerActionErrorReporter = (
-  error: Error,
+  error: unknown,
   request: { path: string; method: string; headers: Record<string, string> },
-  route: { routerKind: "App Router"; routePath: string; routeType: "action" },
+  route: {
+    routerKind: "App Router";
+    routePath: string;
+    routeType: "action";
+    renderSource: "react-server-components-payload";
+    revalidateReason: undefined;
+  },
 ) => void;
 
-type AppServerActionDecoder = (body: FormData) => Promise<unknown>;
+/** React's `decodeAction()`; bound references resolve through `serverManifest`. */
+type AppServerActionDecoder = (body: FormData, serverManifest: object) => Promise<unknown>;
+/** React's `decodeFormState()`, which decodes the bound references again. */
 type AppServerActionFormStateDecoder = (
   actionResult: unknown,
   body: FormData,
+  serverManifest: object,
 ) => Promise<ReactFormState | undefined>;
 
 type ReadFormDataWithLimit = (request: Request, maxBytes: number) => Promise<FormData>;
@@ -189,6 +222,7 @@ type BuildServerActionPageElementOptions<TRoute extends AppServerActionRoute, TI
   searchParams: URLSearchParams;
   scriptNonce?: string;
   renderMode: AppRscRenderMode;
+  isForceStatic?: boolean;
   observeMetadataSearchParamsAccess?: boolean;
   observePageSearchParamsAccess?: boolean;
 };
@@ -212,6 +246,34 @@ type DecodeServerActionReplyOptions<TTemporaryReferences> = {
   temporaryReferences: TTemporaryReferences;
 };
 
+/**
+ * Run a server-reference load or decode outside every request scope.
+ *
+ * Server reference modules are imported on the first request that names them
+ * — `loadServerAction()` imports the action's module, and the decoders import
+ * any reference the body carries — and a dynamic `import()` carries
+ * AsyncLocalStorage into the module's top-level evaluation. Module-scope
+ * `cookies()`/`headers()` would then capture that first caller's request for
+ * every later caller in the isolate. Next.js evaluates action modules outside
+ * the request store, where those calls throw.
+ *
+ * The result is awaited inside the callback because `decodeReply()` returns a
+ * lazy thenable that only resolves (and imports) its references once awaited.
+ *
+ * The imports are shared with every later request that names the same modules,
+ * and the server-reference loader cannot see this request's execution context
+ * once it has been left, so the request is kept alive here until they settle.
+ * From here a request that starts a load cannot be told apart from one that
+ * joins it, so each keeps its own decode alive; it awaits that decode anyway.
+ */
+function loadOutsideRequestScopes<T>(load: () => T | PromiseLike<T>): Promise<T> {
+  const ctx = getRequestExecutionContext();
+  return shareIsolatePromise(
+    runOutsideRequestScopes(async () => await load()),
+    ctx,
+  );
+}
+
 export type HandleProgressiveServerActionRequestOptions = {
   actionId: string | null;
   allowedOrigins: string[];
@@ -220,26 +282,77 @@ export type HandleProgressiveServerActionRequestOptions = {
   cleanPathname: string;
   clearRequestContext: () => void;
   contentType: string;
+  /** plugin-rsc's server manifest, which resolves any export of a server-reference module. */
+  createServerManifest: () => object;
   decodeAction: AppServerActionDecoder;
   decodeFormState: AppServerActionFormStateDecoder;
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
+  forwardAction?: (actionId: string) => Promise<Response | null>;
+  /** Whether these Server Actions belong to the current route. */
+  validateActionReferences: (actionIds: readonly string[]) => boolean;
   /**
    * Whether the posted-to route resolves to an App Router *page* (as opposed to
    * a route handler or no match). Multipart form POSTs to a page are always
    * server-action attempts in Next.js, so a body that decodes to no action must
    * surface as 404 action-not-found rather than rendering the page. Route
-   * handlers (which run *after* this dispatch in vinext) legitimately receive
-   * raw multipart POSTs, so they must still fall through. See issue #1340.
+   * handlers and Pages routes never reach this dispatch (#3886); unmatched
+   * routes fall through. See issue #1340.
    */
   hasPageRoute: boolean;
+  /** The App Router route the form posted to, whose implicit tags the action runs with. */
+  currentRoute?: AppServerActionRoute | null;
   maxActionBodySize: number;
   middlewareHeaders: Headers | null;
   readFormDataWithLimit: ReadFormDataWithLimit;
   reportRequestError: AppServerActionErrorReporter;
   request: Request;
+  routePattern: string;
   setHeadersAccessPhase: (phase: HeadersAccessPhase) => HeadersAccessPhase;
 };
+
+/**
+ * Read the action a bound `$ACTION_REF_` submission names, which Next.js checks
+ * before decoding (`areAllActionIdsValid()`). The bound arguments are left to
+ * React, which resolves their references through the route-scoped manifest.
+ */
+function readBoundProgressiveActionId(body: FormData, referencePrefix: string): string | null {
+  const descriptors = body.getAll(`$ACTION_${referencePrefix}:0`);
+  if (descriptors.length !== 1 || typeof descriptors[0] !== "string") return null;
+  let descriptor: unknown;
+  try {
+    descriptor = JSON.parse(descriptors[0]);
+  } catch {
+    return null;
+  }
+  const actionId =
+    typeof descriptor === "object" && descriptor !== null
+      ? Reflect.get(descriptor, "id")
+      : undefined;
+  return typeof actionId === "string" ? actionId : null;
+}
+
+/**
+ * Scope the manifest React resolves server references through to the current
+ * route's Server Actions, as Next.js scopes its server module map to the
+ * current page. React then fails to resolve any other id wherever a payload
+ * carries it, so that module never loads. A denied lookup throws because React
+ * retries a missing `module#a#b` as module `module#a` with export `b`, which
+ * would reach a non-action export of an owned module.
+ */
+function createRouteServerManifest(
+  manifest: object,
+  validateActionReferences: (actionIds: readonly string[]) => boolean,
+): object {
+  return new Proxy(manifest, {
+    get(target, id, receiver) {
+      if (typeof id === "string" && !validateActionReferences([id])) {
+        throw new Error(`Server reference "${id}" is not a Server Action of this route.`);
+      }
+      return Reflect.get(target, id, receiver);
+    },
+  });
+}
 
 export type HandleServerActionRscRequestOptions<
   TElement,
@@ -268,10 +381,18 @@ export type HandleServerActionRscRequestOptions<
     request: Request,
     pathname: string,
     pattern: string,
+    overrides?: AppRenderErrorContextOverrides,
   ) => (error: unknown) => unknown;
   createTemporaryReferenceSet: () => TTemporaryReferences;
+  /** plugin-rsc's server manifest, which resolves any export of a server-reference module. */
+  createServerManifest: () => object;
+  /**
+   * React's `decodeReply()`. Every server reference in the arguments resolves
+   * through `serverManifest`, so the manifest bounds which functions can decode.
+   */
   decodeReply: (
     body: string | FormData,
+    serverManifest: object,
     options: DecodeServerActionReplyOptions<TTemporaryReferences>,
   ) => Promise<unknown[]> | unknown[];
   draftModeSecret: string;
@@ -279,8 +400,10 @@ export type HandleServerActionRscRequestOptions<
    * Hydrate a route's lazy page/route-handler modules before reading
    * `route.page` / `route.routeHandler` on action redirect targets and
    * re-render targets obtained via `matchRoute`/`getSourceRoute`. Idempotent.
+   * With the opts of a render of the whole intercepting route, only what it
+   * shows.
    */
-  ensureRouteLoaded?: (route: TRoute) => unknown;
+  ensureRouteLoaded?: (route: TRoute, interceptOpts?: unknown) => unknown;
   findIntercept: (pathname: string) => AppServerActionIntercept<TPage> | null;
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
@@ -289,6 +412,12 @@ export type HandleServerActionRscRequestOptions<
   isEdgeRuntime?: boolean;
   isRscRequest: boolean;
   loadServerAction: (actionId: string) => Promise<unknown>;
+  /**
+   * Whether these Server Actions belong to the current route. Next.js resolves
+   * argument references through the current page's server module map, so an
+   * action owned by another route must not decode into a callable function.
+   */
+  validateActionReferences: (actionIds: readonly string[]) => boolean;
   /**
    * Match an action redirect target. Must use *request* route identity — the
    * raw, undecoded pathname — because the target is rendered as if the client
@@ -322,6 +451,7 @@ export type HandleServerActionRscRequestOptions<
   ) => BodyInit | null | Promise<BodyInit | null>;
   reportRequestError: AppServerActionErrorReporter;
   resolveRouteFetchCacheMode?: (route: TRoute) => FetchCacheMode | null;
+  resolveRouteRevalidateSeconds?: (route: TRoute) => number | null;
   resolveRouteDynamicConfig?: (route: TRoute) => string | null | undefined;
   resolveRouteRuntime?: (route: TRoute) => AppServerActionRouteRuntime;
   request: Request;
@@ -581,6 +711,7 @@ async function createActionRedirectTargetRequest(options: {
   // not another action request or a patch against the action route's tree.
   headers.set(RSC_HEADER, "1");
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
+  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
   stripRscCacheBustingSearchParam(options.url);
   const requestPath = await createRscRequestUrl(
     `${options.url.pathname}${options.url.search}`,
@@ -774,8 +905,55 @@ function isAppServerActionFunction(action: unknown): action is AppServerActionFu
   return typeof action === "function";
 }
 
-function normalizeError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+function normalizeDevServerReferenceId(id: string): string {
+  const exportSeparator = id.indexOf("#");
+  if (exportSeparator === -1) return id;
+  const moduleId = id.slice(0, exportSeparator);
+  // plugin-rsc's dev createServerManifest() appends this HMR-busting tag to
+  // serialized module ids. loadServerAction() removes it before importing, so
+  // compare the registered and requested identities on that same basis.
+  const cacheTag = moduleId.indexOf("$$cache=");
+  return (cacheTag === -1 ? moduleId : moduleId.slice(0, cacheTag)) + id.slice(exportSeparator);
+}
+
+function requiresRegisteredServerReferenceMatch(actionId: string): boolean {
+  const exportSeparator = actionId.indexOf("#");
+  if (exportSeparator === -1) return true;
+  // Production requests are authorized by the generated action-owner manifest
+  // before execution. Dev has no manifest, so its path-based references need
+  // the runtime registration check to prevent arbitrary named-export loading.
+  return !/^[0-9a-f]{12}$/.test(actionId.slice(0, exportSeparator));
+}
+
+function matchesRegisteredServerReference(
+  action: AppServerActionFunction,
+  actionId: string,
+): boolean {
+  const registeredId = Reflect.get(action, "$$id");
+  if (typeof registeredId !== "string") return false;
+
+  const normalizedRegisteredId = normalizeDevServerReferenceId(registeredId);
+  const normalizedActionId = normalizeDevServerReferenceId(actionId);
+  if (normalizedRegisteredId === normalizedActionId) return true;
+
+  // React stores only the most recently registered ID on a function. When one
+  // ordinary Server Action is exported under multiple names, plugin-rsc
+  // registers every alias on the same function object, so `$$id` alone cannot
+  // tell which aliases are valid. Loading any same-module alias still proves
+  // that it resolves to that registered Server Action. Cache references are the
+  // exception: their opaque export deliberately must not authorize a source
+  // export name that happens to resolve to the same wrapper.
+  const registeredSeparator = normalizedRegisteredId.indexOf("#");
+  const actionSeparator = normalizedActionId.indexOf("#");
+  if (registeredSeparator === -1 || actionSeparator === -1) return false;
+  if (
+    normalizedRegisteredId.slice(0, registeredSeparator) !==
+    normalizedActionId.slice(0, actionSeparator)
+  ) {
+    return false;
+  }
+  const registeredExport = normalizedRegisteredId.slice(registeredSeparator + 1);
+  return !/^\$\$vinext_cache_[0-9a-f]{64}$/.test(registeredExport);
 }
 
 function getServerActionFailureMessage(error: unknown): string {
@@ -973,6 +1151,33 @@ function shouldUseForwardedActionRedirectStatus<TRoute extends AppServerActionRo
   return currentRuntime !== targetRuntime;
 }
 
+/**
+ * A failed fetch action's result, as Next.js sends it: a rejected promise.
+ * React's Flight error channel reports the rejection through the render's
+ * onError and gives the client error its digest, where an Error value would
+ * reach the client without one.
+ */
+function createRejectedActionResult(error: unknown): Promise<never> {
+  const result = Promise.reject(error);
+  // The Flight render reads the rejection later; mark it handled now.
+  result.catch(() => {});
+  return result;
+}
+
+/**
+ * In development the render's onError logs a rejected action result unless it
+ * already has a digest; log those here, so each failure is logged once. As in
+ * Next.js, a thrown string is not logged in development.
+ */
+function logRejectedActionResult(error: unknown): void {
+  if (process.env.NODE_ENV === "production" || hasDigest(error)) {
+    // The render reports the result unless it's a thrown string, which isn't
+    // reported, so VINEXT_QUIET doesn't silence it.
+    if (typeof error === "string") console.error("[vinext] Server action error:", error);
+    else logRequestError("[vinext] Server action error:", error);
+  }
+}
+
 function getActionHttpFallbackStatus(error: unknown): number | null {
   const digest = getNextErrorDigest(error);
   if (!digest) return null;
@@ -991,18 +1196,25 @@ function createServerActionErrorResponse(
     getAndClearPendingCookies: () => string[];
     reportRequestError: AppServerActionErrorReporter;
     request: Request;
+    routePattern: string;
   },
 ): Response {
   options.getAndClearPendingCookies();
-  console.error("[vinext] Server action error:", error);
+  logRequestError("[vinext] Server action error:", error);
   options.reportRequestError(
-    normalizeError(error),
+    error,
     {
       path: options.cleanPathname,
       method: options.request.method,
       headers: Object.fromEntries(options.request.headers.entries()),
     },
-    { routerKind: "App Router", routePath: options.cleanPathname, routeType: "action" },
+    {
+      routerKind: "App Router",
+      routePath: options.routePattern,
+      routeType: "action",
+      renderSource: "react-server-components-payload",
+      revalidateReason: undefined,
+    },
   );
   options.clearRequestContext();
   return internalServerErrorResponse(
@@ -1020,9 +1232,7 @@ function createActionNotFoundResponse(
   },
 ): Response {
   options.getAndClearPendingCookies();
-  console.warn(getServerActionNotFoundMessage(actionId));
-  options.clearRequestContext();
-  return createServerActionNotFoundResponse();
+  return respondServerActionNotFound(actionId, options.clearRequestContext);
 }
 
 export function isProgressiveServerActionRequest(
@@ -1084,14 +1294,46 @@ export async function handleProgressiveServerActionRequest(
       return payloadResponse;
     }
 
-    const action = await options.decodeAction(body);
+    let actionKey: string | null = null;
+    for (const key of body.keys()) {
+      if (key.startsWith("$ACTION_ID_") || key.startsWith("$ACTION_REF_")) actionKey = key;
+    }
+    let directActionId: string | null = null;
+    let invalidDirectActionReference = false;
+    if (actionKey?.startsWith("$ACTION_ID_")) {
+      directActionId = actionKey.slice("$ACTION_ID_".length);
+    } else if (actionKey?.startsWith("$ACTION_REF_")) {
+      directActionId = readBoundProgressiveActionId(body, actionKey.slice("$ACTION_REF_".length));
+      invalidDirectActionReference = directActionId === null;
+    }
+    if (invalidDirectActionReference) {
+      return createActionNotFoundResponse(null, {
+        clearRequestContext: options.clearRequestContext,
+        getAndClearPendingCookies: options.getAndClearPendingCookies,
+      });
+    }
+    if (directActionId !== null && options.forwardAction) {
+      const forwardResponse = await options.forwardAction(directActionId);
+      if (forwardResponse) return forwardResponse;
+    }
+    if (directActionId !== null && !options.validateActionReferences([directActionId])) {
+      return createActionNotFoundResponse(directActionId, {
+        clearRequestContext: options.clearRequestContext,
+        getAndClearPendingCookies: options.getAndClearPendingCookies,
+      });
+    }
+
+    const serverManifest = createRouteServerManifest(
+      options.createServerManifest(),
+      options.validateActionReferences,
+    );
+    const action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
     if (!isAppServerActionFunction(action)) {
       // A multipart POST to a *page* is always a server-action attempt; a body
       // that decodes to no action means the referenced action doesn't exist
       // (e.g. the build has no server actions). Mirror Next.js' 404 +
-      // action-not-found rather than rendering the page. Route handlers run
-      // after this dispatch and legitimately receive raw multipart POSTs, so
-      // fall through for them (and for unmatched routes). See issue #1340.
+      // action-not-found rather than rendering the page. Unmatched routes
+      // fall through. See issue #1340.
       if (options.hasPageRoute) {
         return createActionNotFoundResponse(null, {
           clearRequestContext: options.clearRequestContext,
@@ -1101,12 +1343,39 @@ export async function handleProgressiveServerActionRequest(
       return null;
     }
 
+    if (
+      directActionId &&
+      requiresRegisteredServerReferenceMatch(directActionId) &&
+      !matchesRegisteredServerReference(action, directActionId)
+    ) {
+      return createActionNotFoundResponse(directActionId, {
+        clearRequestContext: options.clearRequestContext,
+        getAndClearPendingCookies: options.getAndClearPendingCookies,
+      });
+    }
+
+    const decodedActionId = Reflect.get(action, "$$id");
+    if (
+      typeof decodedActionId === "string" &&
+      decodedActionId !== directActionId &&
+      options.forwardAction
+    ) {
+      const forwardResponse = await options.forwardAction(decodedActionId);
+      if (forwardResponse) return forwardResponse;
+    }
+
     let actionRedirect: AppServerActionRedirect | null = null;
     let actionError: unknown = undefined;
     let actionFailed = false;
+    let actionFailedWithError = false;
     let actionThrew = false;
     let actionResult: unknown;
     const rootParamsUsage = createRootParamsUsageController();
+    if (options.currentRoute) {
+      setCurrentFetchSoftTags(
+        buildServerActionPageTags(options.currentRoute, options.cleanPathname),
+      );
+    }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
       actionResult = await runWithRootParamsUsage(
@@ -1120,18 +1389,24 @@ export async function handleProgressiveServerActionRequest(
       if (!actionRedirect) {
         actionError = error;
         actionFailed = true;
-        const isControlFlow =
-          getActionHttpFallbackStatus(error) !== null || isServerActionNotFoundError(error, null);
-        if (!isControlFlow) {
-          console.error("[vinext] Server action error:", error);
+        actionFailedWithError =
+          getActionHttpFallbackStatus(error) === null && !isServerActionNotFoundError(error, null);
+        if (actionFailedWithError) {
+          logRequestError("[vinext] Server action error:", error);
           options.reportRequestError(
-            normalizeError(error),
+            error,
             {
               path: options.cleanPathname,
               method: options.request.method,
               headers: Object.fromEntries(options.request.headers.entries()),
             },
-            { routerKind: "App Router", routePath: options.cleanPathname, routeType: "action" },
+            {
+              routerKind: "App Router",
+              routePath: options.routePattern,
+              routeType: "action",
+              renderSource: "react-server-components-payload",
+              revalidateReason: undefined,
+            },
           );
         }
       }
@@ -1165,6 +1440,25 @@ export async function handleProgressiveServerActionRequest(
         actionPendingCookies.length > 0 || Boolean(actionDraftCookie),
       );
 
+      if (actionFailedWithError) {
+        // Next.js rethrows the error of an action submitted without
+        // JavaScript, so the server answers a plain 500 instead of rendering
+        // an error boundary. Middleware headers and the action's cookies still
+        // reach the response.
+        options.clearRequestContext();
+        const headers = new Headers();
+        mergeMiddlewareResponseHeaders(headers, options.middlewareHeaders);
+        headers.set("Cache-Control", SERVER_ACTION_CACHE_CONTROL);
+        for (const cookie of actionPendingCookies) headers.append("Set-Cookie", cookie);
+        if (actionDraftCookie) headers.append("Set-Cookie", actionDraftCookie);
+        return internalServerErrorResponse(
+          process.env.NODE_ENV === "production"
+            ? undefined
+            : "Server action failed: " + getServerActionFailureMessage(actionError),
+          { headers },
+        );
+      }
+
       if (actionFailed) {
         return {
           kind: "form-state",
@@ -1177,7 +1471,9 @@ export async function handleProgressiveServerActionRequest(
         };
       }
 
-      const formState = await options.decodeFormState(actionResult, body);
+      const formState = await loadOutsideRequestScopes(() =>
+        options.decodeFormState(actionResult, body, serverManifest),
+      );
       return {
         kind: "form-state",
         formState: formState ?? null,
@@ -1226,15 +1522,21 @@ export async function handleProgressiveServerActionRequest(
 
     getAndClearActionRevalidationKind();
     options.getAndClearPendingCookies();
-    console.error("[vinext] Server action payload parsing error:", error);
+    logRequestError("[vinext] Server action payload parsing error:", error);
     options.reportRequestError(
-      normalizeError(error),
+      error,
       {
         path: options.cleanPathname,
         method: options.request.method,
         headers: Object.fromEntries(options.request.headers.entries()),
       },
-      { routerKind: "App Router", routePath: options.cleanPathname, routeType: "action" },
+      {
+        routerKind: "App Router",
+        routePath: options.routePattern,
+        routeType: "action",
+        renderSource: "react-server-components-payload",
+        revalidateReason: undefined,
+      },
     );
     options.clearRequestContext();
     return internalServerErrorResponse(
@@ -1254,7 +1556,7 @@ export async function handleProgressiveServerActionRequest(
  * with status 500 carrying the rejected action result, so the nearest client
  * error boundary catches it (see action-handler.ts, the `isFetchAction` branch
  * of the generic error path). vinext mirrors that by rendering a Flight stream
- * with `returnValue: { ok: false }` and no page root (the action never ran, so
+ * with a rejected `returnValue: { ok: false }` and no page root (the action never ran, so
  * nothing was revalidated and the page render is skipped). A bare 413 plain
  * response would bypass the boundary and surface the wrong status/content-type.
  */
@@ -1274,29 +1576,21 @@ async function renderFetchActionBodyExceededResponse<
   >,
 ): Promise<Response> {
   const error = createBodyExceededError(options.maxActionBodySizeLabel);
-  console.error("[vinext] Server action error:", error);
-  options.reportRequestError(
-    normalizeError(error),
-    {
-      path: options.cleanPathname,
-      method: options.request.method,
-      headers: Object.fromEntries(options.request.headers.entries()),
-    },
-    { routerKind: "App Router", routePath: options.cleanPathname, routeType: "action" },
-  );
+  logRejectedActionResult(error);
   // Discard any side effects accumulated before the limit was hit.
   getAndClearActionRevalidationKind();
   options.getAndClearPendingCookies();
 
   const returnValue: AppServerActionReturnValue = {
     ok: false,
-    data: options.sanitizeErrorForClient(error),
+    data: createRejectedActionResult(options.sanitizeErrorForClient(error)),
   };
   const temporaryReferences = options.createTemporaryReferenceSet();
   const onRenderError = options.createRscOnErrorHandler(
     options.request,
     options.cleanPathname,
-    options.cleanPathname,
+    options.currentRouteMatch?.route.pattern ?? options.cleanPathname,
+    { renderSource: "react-server-components-payload", routeType: "action" },
   );
   const rscStream = await options.renderToReadableStream(
     { returnValue },
@@ -1336,6 +1630,8 @@ export async function handleServerActionRscRequest<
   if (options.request.method.toUpperCase() !== "POST" || !options.actionId) {
     return null;
   }
+  // Narrowed copy for the loader closures below.
+  const actionId = options.actionId;
 
   const csrfResponse = validateCsrfOrigin(options.request, options.allowedOrigins);
   if (csrfResponse) return csrfResponse;
@@ -1353,7 +1649,7 @@ export async function handleServerActionRscRequest<
     if (options.contentType.startsWith("multipart/form-data")) {
       let loadedAction: unknown;
       try {
-        loadedAction = await options.loadServerAction(options.actionId);
+        loadedAction = await loadOutsideRequestScopes(() => options.loadServerAction(actionId));
       } catch (error) {
         if (isServerActionNotFoundError(error, options.actionId)) {
           return createActionNotFoundResponse(options.actionId, {
@@ -1365,7 +1661,11 @@ export async function handleServerActionRscRequest<
         throw error;
       }
 
-      if (!isAppServerActionFunction(loadedAction)) {
+      if (
+        !isAppServerActionFunction(loadedAction) ||
+        (requiresRegisteredServerReferenceMatch(options.actionId) &&
+          !matchesRegisteredServerReference(loadedAction, options.actionId))
+      ) {
         return createActionNotFoundResponse(options.actionId, {
           clearRequestContext: options.clearRequestContext,
           getAndClearPendingCookies: options.getAndClearPendingCookies,
@@ -1396,7 +1696,7 @@ export async function handleServerActionRscRequest<
     if (action === undefined) {
       let loadedAction: unknown;
       try {
-        loadedAction = await options.loadServerAction(options.actionId);
+        loadedAction = await loadOutsideRequestScopes(() => options.loadServerAction(actionId));
       } catch (error) {
         if (isServerActionNotFoundError(error, options.actionId)) {
           return createActionNotFoundResponse(options.actionId, {
@@ -1408,7 +1708,11 @@ export async function handleServerActionRscRequest<
         throw error;
       }
 
-      if (!isAppServerActionFunction(loadedAction)) {
+      if (
+        !isAppServerActionFunction(loadedAction) ||
+        (requiresRegisteredServerReferenceMatch(options.actionId) &&
+          !matchesRegisteredServerReference(loadedAction, options.actionId))
+      ) {
         return createActionNotFoundResponse(options.actionId, {
           clearRequestContext: options.clearRequestContext,
           getAndClearPendingCookies: options.getAndClearPendingCookies,
@@ -1417,14 +1721,28 @@ export async function handleServerActionRscRequest<
       action = loadedAction;
     }
 
+    const serverManifest = createRouteServerManifest(
+      options.createServerManifest(),
+      options.validateActionReferences,
+    );
     const temporaryReferences = options.createTemporaryReferenceSet();
-    const args = await options.decodeReply(body, { temporaryReferences });
+    const args = await loadOutsideRequestScopes(() =>
+      options.decodeReply(body, serverManifest, { temporaryReferences }),
+    );
     let returnValue: AppServerActionReturnValue;
     let actionRedirect: AppServerActionRedirect | null = null;
     let actionStatus = 200;
     let actionThrew = false;
     const actionWasForwarded = Boolean(options.request.headers.get(ACTION_FORWARDED_HEADER));
     const rootParamsUsage = createRootParamsUsageController();
+    // Like Next.js, the action runs with its page's implicit tags, so cache
+    // reads inside it observe path invalidations, including its own
+    // revalidatePath().
+    if (options.currentRouteMatch) {
+      setCurrentFetchSoftTags(
+        buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
+      );
+    }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
       try {
@@ -1447,8 +1765,11 @@ export async function handleServerActionRscRequest<
             returnValue = { ok: false, data: error };
           } else {
             actionStatus = 500;
-            console.error("[vinext] Server action error:", error);
-            returnValue = { ok: false, data: options.sanitizeErrorForClient(error) };
+            logRejectedActionResult(error);
+            returnValue = {
+              ok: false,
+              data: createRejectedActionResult(options.sanitizeErrorForClient(error)),
+            };
           }
         }
       }
@@ -1474,6 +1795,9 @@ export async function handleServerActionRscRequest<
       applyEdgeRuntimeHeader(redirectHeaders, options.isEdgeRuntime);
       mergeActionRedirectSourceHeaders(redirectHeaders, options.sourceConfigHeaders ?? null);
       mergeActionRedirectSourceHeaders(redirectHeaders, options.middlewareHeaders);
+      // As in Next.js, the action's policy replaces the source path's, and
+      // only a streamed target's own policy replaces it in turn.
+      applyCdnResponseHeaders(redirectHeaders, { cacheControl: SERVER_ACTION_CACHE_CONTROL });
       applyRscCompatibilityIdHeader(redirectHeaders);
       // Prefix basePath onto the redirect target. The client-side handler in
       // app-browser-entry reads ACTION_REDIRECT_HEADER and calls
@@ -1560,11 +1884,13 @@ export async function handleServerActionRscRequest<
         ? 200
         : 303;
 
-      return markAppRscResponseConfigHeadersApplied(
-        createServerActionRscResponse(
-          targetResponse.body,
-          { status: redirectResponseStatus, headers: redirectHeaders },
-          options.clearRequestContext,
+      return markStreamedActionRedirectResponse(
+        markAppRscResponseConfigHeadersApplied(
+          createServerActionRscResponse(
+            targetResponse.body,
+            { status: redirectResponseStatus, headers: redirectHeaders },
+            options.clearRequestContext,
+          ),
         ),
       );
     }
@@ -1587,7 +1913,8 @@ export async function handleServerActionRscRequest<
       const onRenderError = options.createRscOnErrorHandler(
         options.request,
         options.cleanPathname,
-        options.cleanPathname,
+        options.currentRouteMatch?.route.pattern ?? options.cleanPathname,
+        { renderSource: "react-server-components-payload", routeType: "action" },
       );
       const rscStream = await options.renderToReadableStream(
         { returnValue },
@@ -1622,6 +1949,8 @@ export async function handleServerActionRscRequest<
     const match = options.currentRouteMatch;
     let element: TElement;
     let errorPattern = match ? match.route.pattern : options.cleanPathname;
+    let renderedPathAndSearch: string | null = null;
+    let actionRerenderIsEdgeRuntime = options.isEdgeRuntime;
     const actionRerenderIsRscRequest = true;
     if (match) {
       const { route: actionRoute, params: actionParams } = match;
@@ -1649,10 +1978,22 @@ export async function handleServerActionRscRequest<
         actionRerenderTarget.interceptOpts as Parameters<typeof resolveAppPageNavigationParams>[3],
       );
       // Hydrate the re-render target before reading its page module.
-      await options.ensureRouteLoaded?.(actionRerenderTarget.route);
-      const actionRerenderDynamicConfig = options.resolveRouteDynamicConfig?.(
+      await options.ensureRouteLoaded?.(
         actionRerenderTarget.route,
+        actionRerenderTarget.interceptOpts,
       );
+      // An intercepted re-render renders the interception, which takes its
+      // config from its own loader tree, as on an intercepted navigation.
+      const actionInterceptConfig = actionRerenderTarget.interceptOpts
+        ? resolveAppPageInterceptSegmentConfig(
+            actionRerenderTarget.route as AppPageInterceptSegmentConfigRoute,
+            actionRerenderTarget.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
+          )
+        : null;
+      if (actionInterceptConfig) actionRerenderIsEdgeRuntime = actionInterceptConfig.isEdgeRuntime;
+      const actionRerenderDynamicConfig = actionInterceptConfig
+        ? actionInterceptConfig.dynamicConfig
+        : options.resolveRouteDynamicConfig?.(actionRerenderTarget.route);
       const actionRerenderSearchParams = prepareActionPageRerenderContext({
         draftModeCookie: actionDraftCookie,
         draftModeSecret: options.draftModeSecret,
@@ -1666,8 +2007,25 @@ export async function handleServerActionRscRequest<
         searchParams: actionRerenderSearchParams,
         params: resolvedActionNavigationParams,
       });
+      const sourceRootParams = resolveAppPageInterceptionSourceRootParams(
+        actionRerenderTarget.route,
+        actionRerenderTarget.params,
+        actionRerenderTarget.interceptOpts,
+      );
+      if (sourceRootParams) setRootParams(sourceRootParams);
+      const renderedSearch = options.searchParams.toString();
+      renderedPathAndSearch = renderedSearch
+        ? `${options.cleanPathname}?${renderedSearch}`
+        : options.cleanPathname;
       setCurrentFetchCacheMode(
-        options.resolveRouteFetchCacheMode?.(actionRerenderTarget.route) ?? null,
+        actionInterceptConfig
+          ? actionInterceptConfig.fetchCacheMode
+          : (options.resolveRouteFetchCacheMode?.(actionRerenderTarget.route) ?? null),
+      );
+      setCurrentFetchRevalidate(
+        actionInterceptConfig
+          ? actionInterceptConfig.revalidateSeconds
+          : (options.resolveRouteRevalidateSeconds?.(actionRerenderTarget.route) ?? null),
       );
       setCurrentForceDynamicFetchDefault(actionRerenderDynamicConfig === "force-dynamic");
       setCurrentFetchSoftTags(
@@ -1684,6 +2042,7 @@ export async function handleServerActionRscRequest<
           route: actionRerenderTarget.route,
           searchParams: actionRerenderSearchParams,
           renderMode: APP_RSC_RENDER_MODE_NAVIGATION,
+          isForceStatic: actionRerenderDynamicConfig === "force-static",
           observeMetadataSearchParamsAccess: actionRerenderDynamicConfig !== "force-static",
           observePageSearchParamsAccess: actionRerenderDynamicConfig !== "force-static",
         });
@@ -1703,6 +2062,7 @@ export async function handleServerActionRscRequest<
       options.request,
       options.cleanPathname,
       errorPattern,
+      { renderSource: "react-server-components-payload", routeType: "action" },
     );
     const renderActionRerender = () =>
       options.renderToReadableStream(
@@ -1717,10 +2077,18 @@ export async function handleServerActionRscRequest<
       "Content-Type": VINEXT_RSC_CONTENT_TYPE,
       Vary: VINEXT_RSC_VARY_HEADER,
     });
-    applyEdgeRuntimeHeader(actionHeaders, options.isEdgeRuntime);
+    applyEdgeRuntimeHeader(actionHeaders, actionRerenderIsEdgeRuntime);
     mergeMiddlewareResponseHeaders(actionHeaders, options.middlewareHeaders);
     applyRscCompatibilityIdHeader(actionHeaders);
     setActionRevalidatedHeader(actionHeaders, actionRevalidationKind);
+    // A rewrite can give the re-render another query than the page had, and
+    // its client pages read this one, as after a navigation.
+    if (renderedPathAndSearch !== null) {
+      actionHeaders.set(
+        VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+        encodeURIComponent(renderedPathAndSearch),
+      );
+    }
     const actionResponse = createServerActionRscResponse(
       rscStream,
       {
@@ -1744,6 +2112,7 @@ export async function handleServerActionRscRequest<
       getAndClearPendingCookies: options.getAndClearPendingCookies,
       reportRequestError: options.reportRequestError,
       request: options.request,
+      routePattern: options.currentRouteMatch?.route.pattern ?? options.cleanPathname,
     });
   }
 }

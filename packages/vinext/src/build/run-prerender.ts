@@ -1,5 +1,5 @@
 /**
- * Shared prerender runner used by both `vinext build` (cli.ts) and
+ * Shared prerender runner used by both `vite build` (cli.ts) and
  * `vinext-cloudflare deploy --prerender-all` (deploy.ts).
  *
  * `runPrerender` handles route scanning, dynamic imports, progress reporting,
@@ -20,7 +20,6 @@
 
 import path from "pathslash";
 import fs from "node:fs";
-import type { Server as HttpServer } from "node:http";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
 import {
   prerenderApp,
@@ -34,9 +33,13 @@ import { appRouter } from "../routing/app-router.js";
 import { scanMetadataFiles } from "../server/metadata-routes.js";
 import { findDir } from "../utils/project.js";
 import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js";
-import { rememberCurrentServerEntryImportMtime, startProdServer } from "../server/prod-server.js";
+import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
+import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-server-pool.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
+import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
+import type { VinextRouteRootConfig } from "../config/prerender.js";
+import { registerPrerenderCloudflareLoader } from "./prerender-cloudflare-loader.js";
 
 // ─── Progress UI ──────────────────────────────────────────────────────────────
 
@@ -101,10 +104,13 @@ type RunPrerenderOptions = {
   pagesBundlePath?: string;
   /**
    * Override the path to the App Router RSC bundle.
-   * Defaults to `<root>/dist/server/index.js`.
+   * Defaults to the App handler recorded in the server build manifest, or
+   * `<root>/dist/server/index.js` for builds without a manifest.
    * Intended for tests that build to a custom outDir.
    */
   rscBundlePath?: string;
+  /** Build output roots captured from the vinext Vite plugin. */
+  routeRootConfig?: VinextRouteRootConfig | null;
   /**
    * Maximum number of routes rendered in parallel.
    * Defaults to prerenderApp/prerenderPages internal defaults when omitted.
@@ -121,16 +127,15 @@ type RunPrerenderOptions = {
  * to stderr/stdout. Returns the full PrerenderResult so callers can pass it to
  * printBuildReport.
  *
- * Works for both plain Node and Cloudflare Workers builds — the CF Workers
- * bundle outputs `dist/server/index.js` which is a standard Node server entry,
- * so no wrangler/miniflare is needed.
+ * Works for both plain Node and hosted builds by resolving the generated App
+ * handler independently of any deployment facade that owns `index.js`.
  *
  * Hybrid projects (both `app/` and `pages/` present) run both prerender
  * phases sharing a single prod server instance. The merged results are written
  * to a single `dist/server/vinext-prerender.json`.
  *
  * If a required production bundle does not exist, an error is thrown directing
- * the user to run `vinext build` first.
+ * the user to run `vite build` first.
  */
 /**
  * Throw if any route is a `fatal` error (a thrown generateStaticParams /
@@ -163,19 +168,42 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 
   if (!appDir && !pagesDir) return null;
 
-  // The manifest lands in dist/server/ alongside the server bundle so it's
-  // cleaned with the rest of vinext's build output on rebuild and co-located
-  // with server artifacts.
-  const manifestDir = path.join(root, "dist", "server");
-  const rscBundlePath = options.rscBundlePath ?? path.join(root, "dist", "server", "index.js");
-  const serverDir = path.dirname(rscBundlePath);
+  // The built Worker graph may import cloudflare:workers even when every page
+  // is static (for example the Cloudflare tracing integration). The Node-only
+  // prerender phase must not try to load its workerd-native module.
+  registerPrerenderCloudflareLoader();
+
+  // Framework manifests and prerendered routes have one canonical location,
+  // independent of where an adapter asks Vite to emit the executable RSC
+  // graph: <outDir>/server, where outDir is Vite's `build.outDir` ("dist" by
+  // default). Consumers such as cache prewarming read them from there.
+  const buildOutDir = path.resolve(root, options.routeRootConfig?.outDir ?? "dist");
+  const manifestDir = path.join(buildOutDir, "server");
+  const configuredRscServerDir = path.resolve(
+    root,
+    options.routeRootConfig?.rscOutDir ?? manifestDir,
+  );
+  const rscBundlePath = options.rscBundlePath ?? resolveBuiltRscEntryPath(configuredRscServerDir);
+  const pagesBundlePath =
+    options.pagesBundlePath ??
+    resolveBuiltPagesEntryPath(
+      path.resolve(root, options.routeRootConfig?.ssrOutDir ?? manifestDir),
+    );
+  // The emitted entry may live below its server root (for example
+  // entries/app.js). Keep adjacent build metadata rooted at the configured
+  // RSC output while resolving an explicit external entry from its own folder.
+  const relativeEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
+  const serverDir =
+    !relativeEntryPath.startsWith("../") && !path.isAbsolute(relativeEntryPath)
+      ? configuredRscServerDir
+      : path.dirname(rscBundlePath);
 
   const config = options.nextConfig
     ? { ...options.nextConfig }
     : {
         ...(await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root)),
       };
-  // Prerender must reuse the exact BUILD_ID that `vinext build` wrote to disk
+  // Prerender must reuse the exact BUILD_ID that `vite build` wrote to disk
   // rather than re-resolving a fresh one. `config.buildId` is consumed when
   // computing prerendered-output identity (prerender.ts), so re-resolving here
   // would produce artifacts keyed to a different buildId than the deployed
@@ -183,7 +211,9 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // output aligned with the bundle it was generated from. (Spreading
   // `loadedConfig` above is required so this assignment does not mutate the
   // shared loaded config.)
-  const builtBuildId = readBuiltBuildId(serverDir);
+  const builtBuildId =
+    readBuiltBuildId(manifestDir) ??
+    readBuiltBuildId(appDir ? serverDir : path.dirname(pagesBundlePath));
   if (builtBuildId) {
     config.buildId = builtBuildId;
   }
@@ -209,17 +239,20 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // routes from being served as stale static files forever (bypassing
   // revalidation) when KV pre-population is added in the future.
   //
-  // output: 'export' builds use dist/client/ (handled by static-export.ts which
-  // passes its own outDir — this path is only reached for non-export builds).
+  // output: 'export' builds write into the client output directory
+  // (dist/client/ unless clientOutDir moves it) alongside the client assets.
   const outDir =
     mode === "export"
-      ? path.join(root, "dist", "client")
-      : path.join(root, "dist", "server", "prerendered-routes");
+      ? path.resolve(
+          root,
+          options.routeRootConfig?.clientOutDir ?? path.join(buildOutDir, "client"),
+        )
+      : path.join(manifestDir, "prerendered-routes");
 
   // For hybrid builds (both app/ and pages/ present), start a single shared
   // prod server and pass it to both phases. This avoids spinning up two servers
   // and ensures both phases render against the same built bundle.
-  let sharedProdServer: { server: HttpServer; port: number } | null = null;
+  let sharedProdServer: PrerenderProdServer | null = null;
   let sharedPrerenderSecret: string | undefined;
   // Match Next's static-worker phase while user modules execute. This wider
   // scope also covers shared-server startup; the nested router helpers restore
@@ -231,12 +264,9 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       // Hybrid build: start a single shared prod server.
       // The App Router bundle (dist/server/index.js) handles both App Router and
       // Pages Router routes in a hybrid build, so we only need one server.
-      sharedProdServer = await startProdServer({
-        port: 0,
-        host: "127.0.0.1",
-        outDir: path.dirname(serverDir),
-        noCompression: true,
-        purpose: "prerender",
+      sharedProdServer = await startPrerenderProdServer(buildOutDir, {
+        rscEntryPath: rscBundlePath,
+        serverDir,
       });
 
       // Read the prerender secret from vinext-server.json so it can be passed
@@ -262,6 +292,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         config,
         concurrency: options.concurrency,
         rscBundlePath,
+        serverDir,
+        buildOutDir,
         // For hybrid builds pass the shared prod server via internal field.
         // prerenderApp will use it instead of starting its own.
         ...(sharedProdServer ? { _prodServer: sharedProdServer } : {}),
@@ -301,8 +333,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         ...(sharedProdServer
           ? { _prodServer: sharedProdServer, _prerenderSecret: sharedPrerenderSecret }
           : {
-              pagesBundlePath:
-                options.pagesBundlePath ?? path.join(root, "dist", "server", "entry.js"),
+              pagesBundlePath,
             }),
         onProgress: ({ total, route }) => {
           if (pagesTotal === 0) {
@@ -320,9 +351,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   } finally {
     try {
       // Close the shared prod server if we started one.
-      if (sharedProdServer) {
-        await new Promise<void>((resolve) => sharedProdServer!.server.close(() => resolve()));
-      }
+      if (sharedProdServer) await sharedProdServer.close();
     } finally {
       restorePrerenderPhase();
     }
@@ -373,7 +402,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     );
   }
 
-  injectPregeneratedConcretePaths(root);
+  injectPregeneratedConcretePaths(root, rscBundlePath, manifestDir, [configuredRscServerDir]);
   if (fs.existsSync(rscBundlePath)) {
     rememberCurrentServerEntryImportMtime(rscBundlePath);
   }

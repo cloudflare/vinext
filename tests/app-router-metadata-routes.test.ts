@@ -393,6 +393,20 @@ describe("metadata routes integration (App Router)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Next.js 16.2.7 selects a metadata route by the pathname as sent, like any
+  // App route, so an encoded static segment does not name it.
+  it("does not serve metadata routes through an encoded static segment", async () => {
+    for (const [literal, encoded] of [
+      ["/products/sitemap/0.xml", "/%70roducts/sitemap/0.xml"],
+      ["/metadata-static/icon.png", "/%6Detadata-static/icon.png"],
+    ]) {
+      expect((await fetch(`${baseUrl}${literal}`)).status, literal).toBe(200);
+      const res = await fetch(`${baseUrl}${encoded}`);
+      expect(res.status, encoded).toBe(404);
+      expect(res.headers.get("content-type") ?? "", encoded).not.toMatch(/xml|image/);
+    }
+  });
+
   it("does not serve /products/sitemap.xml when generateSitemaps exists", async () => {
     const res = await fetch(`${baseUrl}/products/sitemap.xml`);
     // The base URL should not match — either 404 or falls through to page routing
@@ -463,6 +477,115 @@ describe("metadata routes integration (App Router)", () => {
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text).toBe("og:my-post");
+  });
+
+  it("honors dynamicParams = false for dynamic metadata images", async () => {
+    const publicImage = await fetch(
+      `${baseUrl}/metadata-static-params/public-post/opengraph-image`,
+    );
+    expect(publicImage.status).toBe(200);
+    expect(await publicImage.text()).toBe("PUBLIC");
+
+    const encodedPublicImage = await fetch(
+      `${baseUrl}/metadata-static-params/public%20post/opengraph-image`,
+    );
+    expect(encodedPublicImage.status).toBe(200);
+    expect(await encodedPublicImage.text()).toBe("PUBLIC ENCODED");
+
+    const doubleEncodedImage = await fetch(
+      `${baseUrl}/metadata-static-params/public%2520post/opengraph-image`,
+    );
+    expect(doubleEncodedImage.status).toBe(200);
+    expect(await doubleEncodedImage.text()).toBe("PUBLIC ESCAPED");
+
+    const escapedSlashImage = await fetch(
+      `${baseUrl}/metadata-static-params/public%252Fpost/opengraph-image`,
+    );
+    expect(escapedSlashImage.status).toBe(200);
+    expect(await escapedSlashImage.text()).toBe("PUBLIC ESCAPED SLASH");
+
+    const unlistedEncodingImage = await fetch(
+      `${baseUrl}/metadata-static-params/public%252520post/opengraph-image`,
+    );
+    expect(unlistedEncodingImage.status).toBe(404);
+
+    const incompleteParamsImage = await fetch(
+      `${baseUrl}/metadata-static-params-multi/private/public/opengraph-image`,
+    );
+    expect(incompleteParamsImage.status).toBe(404);
+
+    const emptyOptionalImage = await fetch(
+      `${baseUrl}/metadata-static-params-optional/opengraph-image`,
+    );
+    expect(emptyOptionalImage.status).toBe(200);
+    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
+
+    const omittedOptionalImage = await fetch(
+      `${baseUrl}/metadata-static-params-optional-missing/opengraph-image`,
+    );
+    expect(omittedOptionalImage.status).toBe(404);
+
+    const page = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft`);
+    expect(page.status).toBe(404);
+
+    const image = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/opengraph-image`);
+    const imageBody = await image.text();
+    expect(imageBody).not.toContain("UNLISTED_METADATA");
+    expect(image.status).toBe(404);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/nsec-105-opengraph-image-dynamicparams/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/nsec-105-opengraph-image-dynamicparams/index.test.ts
+  it("honors dynamicParams = false for route handlers", async () => {
+    const listed = await fetch(`${baseUrl}/metadata-static-params/public-post/data`);
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("data:PUBLIC");
+
+    for (const [segment, body] of [
+      ["public%20post", "data:PUBLIC ENCODED"],
+      ["public%2520post", "data:PUBLIC ESCAPED"],
+      ["public%252Fpost", "data:PUBLIC ESCAPED SLASH"],
+    ]) {
+      const encoded = await fetch(`${baseUrl}/metadata-static-params/${segment}/data`);
+      expect(encoded.status).toBe(200);
+      expect(await encoded.text()).toBe(body);
+    }
+    const unlistedEncoding = await fetch(
+      `${baseUrl}/metadata-static-params/public%252520post/data`,
+    );
+    expect(unlistedEncoding.status).toBe(404);
+
+    const unlisted = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`);
+    const unlistedBody = await unlisted.text();
+    expect(unlisted.status).toBe(404);
+    expect(unlistedBody).not.toContain("DRAFT DATA");
+    // Next.js serves the same never-cached not-found page as an unmatched URL.
+    expect(unlistedBody).toContain("404 - Page Not Found");
+    expect(unlisted.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const unlistedOptions = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`, {
+      method: "OPTIONS",
+    });
+    expect(unlistedOptions.status).toBe(404);
+
+    // Dev applies the check even to force-dynamic handlers.
+    const unlistedDynamic = await fetch(
+      `${baseUrl}/metadata-static-params/unlisted-draft/dynamic-data`,
+    );
+    expect(unlistedDynamic.status).toBe(404);
+    expect(await unlistedDynamic.text()).not.toContain("DRAFT DYNAMIC DATA");
+
+    // Draft mode skips the check, as in Next.js.
+    const draftEnable = await fetch(`${baseUrl}/nextjs-compat/api/draft-enable`);
+    const draftCookie = draftEnable.headers.get("set-cookie")?.split(";")[0];
+    expect(draftCookie).toMatch(/^__prerender_bypass=/);
+    const draft = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`, {
+      headers: { cookie: draftCookie! },
+    });
+    expect(draft.status).toBe(200);
+    expect(await draft.text()).toBe("data:DRAFT DATA");
   });
 
   it("serves dynamic icon routes generated by generateImageMetadata", async () => {

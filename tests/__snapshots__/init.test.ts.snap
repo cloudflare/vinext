@@ -23,8 +23,8 @@ export default function Home() { return <div>hi</div> }
   },
   "type": "module",
   "scripts": {
-    "dev:vinext": "vinext dev --port 3001",
-    "build:vinext": "vinext build",
+    "dev:vinext": "vite dev --port 3001",
+    "build:vinext": "vite build",
     "start:vinext": "wrangler dev --config dist/server/wrangler.json",
     "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json"
   }
@@ -35,13 +35,13 @@ import { defineConfig } from "vite";
 import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { kvDataAdapter } from "@vinext/cloudflare/cache/kv-data-adapter";
-import { cdnAdapter } from "@vinext/cloudflare/cache/cdn-adapter";
+import { workersCacheCdnAdapter } from "@vinext/cloudflare/cache/workers-cache-cdn-adapter";
 import { imagesOptimizer } from "@vinext/cloudflare/images/images-optimizer";
 
 export default defineConfig({
   plugins: [
     vinext({
-      cache: { data: kvDataAdapter(), cdn: cdnAdapter() },
+      cache: { data: kvDataAdapter(), cdn: workersCacheCdnAdapter() },
       images: { optimizer: imagesOptimizer() },
     }),
     cloudflare({
@@ -57,26 +57,28 @@ export default defineConfig({
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "test-project",
-  "compatibility_date": "2026-06-23",
-  "compatibility_flags": [
-    "nodejs_compat"
-  ],
+  "compatibility_date": "2026-09-23",
   "main": "vinext/server/fetch-handler",
   "assets": {
     "directory": "dist/client",
+    "html_handling": "none",
     "not_found_handling": "none",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*",
+      "!/_next/static/*",
+      "!/*/_next/static/*"
+    ]
   },
-  "cache": {
-    "enabled": true
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
   },
   "images": {
     "binding": "IMAGES"
   },
   "kv_namespaces": [
     {
-      "binding": "VINEXT_KV_CACHE",
-      "id": "<your-kv-namespace-id>"
+      "binding": "VINEXT_KV_CACHE"
     }
   ]
 }"
@@ -98,8 +100,8 @@ exports[`init — generated project snapshots > snapshots a fresh Node Pages Rou
   },
   "type": "module",
   "scripts": {
-    "dev:vinext": "vinext dev --port 3001",
-    "build:vinext": "vinext build",
+    "dev:vinext": "vite dev --port 3001",
+    "build:vinext": "vite build",
     "start:vinext": "vinext start"
   }
 }
@@ -139,8 +141,8 @@ export default function Home() { return <div>hi</div> }
   },
   "type": "module",
   "scripts": {
-    "dev:vinext": "vinext dev --port 3001",
-    "build:vinext": "vinext build",
+    "dev:vinext": "vite dev --port 3001",
+    "build:vinext": "vite build",
     "start:vinext": "wrangler dev --config dist/server/wrangler.json",
     "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json"
   }
@@ -151,7 +153,7 @@ import { defineConfig } from "vite";
 import vinext from "vinext";
 import custom from "./custom.js";
 import { kvDataAdapter } from "@vinext/cloudflare/cache/kv-data-adapter";
-import { cdnAdapter } from "@vinext/cloudflare/cache/cdn-adapter";
+import { workersCacheCdnAdapter } from "@vinext/cloudflare/cache/workers-cache-cdn-adapter";
 import { imagesOptimizer } from "@vinext/cloudflare/images/images-optimizer";
 import { cloudflare } from "@cloudflare/vite-plugin";
 
@@ -159,7 +161,7 @@ export default defineConfig({
   plugins: [
     custom(),
     vinext({
-      cache: { data: kvDataAdapter(), cdn: cdnAdapter() },
+      cache: { data: kvDataAdapter(), cdn: workersCacheCdnAdapter() },
       images: { optimizer: imagesOptimizer() },
     }),
     cloudflare({
@@ -176,26 +178,28 @@ export default defineConfig({
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "test-project",
-  "compatibility_date": "2026-06-23",
-  "compatibility_flags": [
-    "nodejs_compat"
-  ],
+  "compatibility_date": "2026-09-23",
   "main": "vinext/server/fetch-handler",
   "assets": {
     "directory": "dist/client",
+    "html_handling": "none",
     "not_found_handling": "none",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*",
+      "!/_next/static/*",
+      "!/*/_next/static/*"
+    ]
   },
-  "cache": {
-    "enabled": true
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
   },
   "images": {
     "binding": "IMAGES"
   },
   "kv_namespaces": [
     {
-      "binding": "VINEXT_KV_CACHE",
-      "id": "<your-kv-namespace-id>"
+      "binding": "VINEXT_KV_CACHE"
     }
   ]
 }"

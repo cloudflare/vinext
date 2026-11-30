@@ -1,14 +1,13 @@
 import fs from "node:fs";
 import path from "pathslash";
-import { parseAst, type Plugin } from "vite";
+import type { ESTree, Plugin } from "vite";
 import {
-  isAstRecord,
   mayContainDynamicImport,
+  parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
   staticStringValue,
   walkAst,
-  type AstRecord,
 } from "./ast-utils.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
@@ -18,7 +17,10 @@ type PagesNodeExternalsOptions = {
   getRoot: () => string;
   getPagesDir: () => string | null;
   getAliases: () => Readonly<Record<string, string>>;
+  // Trailing `/*` tsconfig patterns, keyed by prefix.
   getTsconfigAliases: () => Readonly<Record<string, string>>;
+  // tsconfig keys without `*`, which match only the exact specifier.
+  getTsconfigExactAliases: () => Readonly<Record<string, string>>;
   getBundledPackages: () => ReadonlySet<string>;
   isEnabled: () => boolean;
 };
@@ -70,42 +72,37 @@ function matchesAlias(id: string, aliases: Readonly<Record<string, string>>): bo
 }
 
 function moduleDependencySpecifiers(code: string, id: string): string[] {
-  let ast: ReturnType<typeof parseAst>;
+  let ast: ESTree.Program;
   try {
-    ast = parseAst(code, { lang: scriptParserLanguage(id) ?? "jsx" });
+    ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
   } catch {
     return [];
   }
 
   const specifiers: string[] = [];
   const seen = new Set<string>();
-  const sourceSpecifier = (source: unknown): string | null => {
-    if (!isAstRecord(source)) return null;
-    return staticStringValue(source);
-  };
-  const addStaticSource = (source: unknown): void => {
-    const specifier = sourceSpecifier(source);
+  const addStaticSource = (source: ESTree.Node | null): void => {
+    const specifier = staticStringValue(source);
     if (specifier === null || seen.has(specifier)) return;
     seen.add(specifier);
     specifiers.push(specifier);
   };
 
   for (const statement of ast.body) {
-    if (!isAstRecord(statement)) continue;
     if (
       statement.type === "ImportDeclaration" ||
       statement.type === "ExportNamedDeclaration" ||
       statement.type === "ExportAllDeclaration"
     ) {
-      if (statement.importKind !== "type" && statement.exportKind !== "type") {
-        addStaticSource(statement.source);
-      }
+      if (statement.type === "ImportDeclaration" && statement.importKind === "type") continue;
+      if (statement.type !== "ImportDeclaration" && statement.exportKind === "type") continue;
+      addStaticSource(statement.source);
     }
   }
 
   if (!mayContainDynamicImport(code)) return specifiers;
 
-  const visitDynamicImports = (node: AstRecord): void => {
+  const visitDynamicImports = (node: ESTree.Node): void => {
     if (node.type === "ImportExpression") {
       // Only statically known requests participate in the build graph. Never
       // guess at variable or interpolated dynamic imports.
@@ -246,7 +243,8 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
 
         if (
           matchesAlias(id, options.getAliases()) ||
-          matchesAlias(id, options.getTsconfigAliases())
+          matchesAlias(id, options.getTsconfigAliases()) ||
+          Object.hasOwn(options.getTsconfigExactAliases(), id)
         ) {
           const aliased = await this.resolve(id, importer, { skipSelf: true });
           if (aliased && !aliased.external) {

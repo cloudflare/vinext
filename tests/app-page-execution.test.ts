@@ -1,19 +1,30 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  APP_PAGE_NOT_FOUND_BOUNDARY_ID,
   buildAppPageFontLinkHeader,
   buildAppPageSpecialErrorResponse,
   bufferAppPageBinaryStream,
-  probeAppPageComponent,
-  probeAppPageLayouts,
+  resolveAppPageCaughtAccessBoundaries,
+  resolveAppPageShellSpecialError,
   resolveAppPageSpecialError,
+  tagAppPageLayoutError,
+  tagAppPageMetadataError,
+  tagAppPagePageError,
+  tagAppPageSlotError,
   teeAppPageRscStreamForCapture,
 } from "../packages/vinext/src/server/app-page-execution.js";
 import { parseNextRedirectDigest } from "../packages/vinext/src/server/next-error-digest.js";
+import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
 import { readStreamAsText } from "../packages/vinext/src/utils/text-stream.js";
 import {
   hasFrameworkLinkHeaders,
   markFrameworkLinkHeaders,
 } from "../packages/vinext/src/server/app-response-header-provenance.js";
+import {
+  VINEXT_RSC_BUILD_ID_HEADER,
+  VINEXT_RSC_COMPATIBILITY_ID_HEADER,
+} from "../packages/vinext/src/server/app-rsc-cache-busting.js";
+import { withEnvVar } from "./env-test-helpers.js";
 
 function createStream(chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -39,6 +50,586 @@ function createMiddlewareContext() {
 }
 
 describe("app page execution helpers", () => {
+  it("resolves a shell's special error as generateMetadata()'s only when the render threw it there alone", () => {
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const fromMetadata = Object.assign(new Error(digest), {
+      digest,
+      [Symbol.for("vinext.appPage.metadataError")]: true,
+    });
+    const fromPage = tagAppPagePageError(Object.assign(new Error(digest), { digest }));
+
+    expect(resolveAppPageShellSpecialError(decoded, [fromMetadata])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      fromMetadata: true,
+    });
+    expect(resolveAppPageShellSpecialError(decoded, [fromMetadata, fromPage])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+    expect(resolveAppPageShellSpecialError(decoded, [])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+  });
+
+  it("resolves a shell's access fallback a route layout threw to the outermost such layout", () => {
+    // A layout's boundaries wrap only its `children`, so its own notFound() is
+    // caught above it, outside the boundary of any slot it renders.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const thrown = () => Object.assign(new Error(digest), { digest });
+
+    expect(resolveAppPageShellSpecialError(decoded, [tagAppPageLayoutError(thrown(), 2)])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      layoutIndex: 2,
+    });
+    expect(
+      resolveAppPageShellSpecialError(decoded, [
+        tagAppPagePageError(thrown()),
+        tagAppPageLayoutError(thrown(), 2),
+        tagAppPageLayoutError(thrown(), 1),
+      ]),
+    ).toEqual({ kind: "http-access-fallback", statusCode: 404, layoutIndex: 1 });
+    // The layout renders its slot, so the layout's signal wins over the slot's.
+    expect(
+      resolveAppPageShellSpecialError(decoded, [
+        tagAppPageSlotError(thrown(), 1),
+        tagAppPageLayoutError(thrown(), 1),
+      ]),
+    ).toEqual({ kind: "http-access-fallback", statusCode: 404, layoutIndex: 1 });
+    // A slot an outer layout renders is caught above that outer layout.
+    expect(
+      resolveAppPageShellSpecialError(decoded, [
+        tagAppPageSlotError(thrown(), 0),
+        tagAppPageLayoutError(thrown(), 1),
+      ]),
+    ).toEqual({ kind: "http-access-fallback", statusCode: 404, slotLayoutIndex: 0 });
+    // A copy a component the layout renders threw carries no tag.
+    expect(
+      resolveAppPageShellSpecialError(decoded, [tagAppPageLayoutError(thrown(), 2), thrown()]),
+    ).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      layoutIndex: 2,
+      unattributed: true,
+    });
+    // Only an access fallback is attributed; a redirect is the same anywhere.
+    const redirectDigest = "NEXT_REDIRECT;replace;/login;307;";
+    const redirect = Object.assign(new Error(redirectDigest), { digest: redirectDigest });
+    expect(
+      resolveAppPageShellSpecialError(redirect, [tagAppPageLayoutError(redirect, 0)]),
+    ).toMatchObject({ kind: "redirect" });
+    expect(
+      resolveAppPageShellSpecialError(redirect, [tagAppPageLayoutError(redirect, 0)]),
+    ).not.toHaveProperty("layoutIndex");
+  });
+
+  it("resolves a special error a client component threw during SSR as the page's", () => {
+    // generateMetadata() threw the same digest in the RSC render, but runs
+    // only there, so an error SSR threw itself is never generateMetadata()'s.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const fromMetadata = Object.assign(new Error(digest), {
+      digest,
+      [Symbol.for("vinext.appPage.metadataError")]: true,
+    });
+    let thrownDuringSsr: unknown;
+    try {
+      notFound();
+    } catch (error) {
+      thrownDuringSsr = error;
+    }
+
+    expect(resolveAppPageShellSpecialError(thrownDuringSsr, [fromMetadata])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+  });
+
+  it("resolves a shell's access fallback a parallel slot threw to the outermost slot's layout", () => {
+    // Next.js attaches HTTP access fallback boundaries only to each segment's
+    // `children`, so a slot's notFound() is caught above its layout, which is
+    // never below the boundary that catches the page's.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const fromInnerSlot = tagAppPageSlotError(Object.assign(new Error(digest), { digest }), 2);
+    const fromOuterSlot = tagAppPageSlotError(Object.assign(new Error(digest), { digest }), 1);
+    const fromPage = tagAppPagePageError(Object.assign(new Error(digest), { digest }));
+
+    expect(resolveAppPageShellSpecialError(decoded, [fromInnerSlot])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      slotLayoutIndex: 2,
+    });
+    expect(
+      resolveAppPageShellSpecialError(decoded, [fromPage, fromInnerSlot, fromOuterSlot]),
+    ).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      slotLayoutIndex: 1,
+    });
+    expect(resolveAppPageShellSpecialError(decoded, [fromPage])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+    // Slots, renders and requests can share one thrown error, such as a
+    // module-scoped rejected promise, so each throw tags its own copy.
+    const shared = Object.freeze(Object.assign(new Error(digest), { digest }));
+    const fromRootSlot = tagAppPageSlotError(shared, 0);
+    expect(fromRootSlot).not.toBe(shared);
+    expect(fromRootSlot).toBeInstanceOf(Error);
+    expect(fromRootSlot).toMatchObject({ digest, message: digest, stack: shared.stack });
+    // A copy nothing tagged may be from a component a layout renders.
+    expect(resolveAppPageShellSpecialError(decoded, [shared])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+      unattributed: true,
+    });
+    expect(
+      resolveAppPageShellSpecialError(decoded, [tagAppPageSlotError(shared, 2)]),
+    ).toMatchObject({ slotLayoutIndex: 2 });
+    expect(
+      resolveAppPageShellSpecialError(decoded, [
+        tagAppPageSlotError(shared, 3),
+        tagAppPageSlotError(shared, 1),
+      ]),
+    ).toMatchObject({ slotLayoutIndex: 1 });
+    expect(
+      resolveAppPageShellSpecialError(decoded, [tagAppPageSlotError(fromRootSlot, 2)]),
+    ).toMatchObject({ slotLayoutIndex: 2 });
+
+    const redirectDigest = "NEXT_REDIRECT;replace;%2Ftarget;307";
+    const redirect = Object.assign(new Error(redirectDigest), { digest: redirectDigest });
+    expect(
+      resolveAppPageShellSpecialError(redirect, [tagAppPageSlotError(redirect, 1)]),
+    ).not.toHaveProperty("slotLayoutIndex");
+  });
+
+  it("leaves a slot's notFound() its own not-found catches out of the slot's layout", () => {
+    // Next.js catches that copy inside the slot, so the layout rendering the
+    // slot stays, and the page's own notFound() goes to the page's boundary.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const thrown = () => Object.assign(new Error(digest), { digest });
+    const fromPage = () => tagAppPagePageError(thrown());
+    const caughtInSlot = tagAppPageSlotError(thrown(), 1, "slot:members:/team:0");
+
+    expect(resolveAppPageShellSpecialError(decoded, [fromPage(), caughtInSlot])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+    expect(resolveAppPageShellSpecialError(decoded, [caughtInSlot])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+    // Another slot without its own not-found is still caught above its layout.
+    expect(
+      resolveAppPageShellSpecialError(decoded, [
+        fromPage(),
+        caughtInSlot,
+        tagAppPageSlotError(thrown(), 2),
+      ]),
+    ).toMatchObject({ slotLayoutIndex: 2 });
+    // A layout's or a template's notFound(), which no page or slot tag marks,
+    // is caught above the layout rendering the slot, so the slot's copy keeps
+    // that fallback.
+    expect(resolveAppPageShellSpecialError(decoded, [thrown(), caughtInSlot])).toMatchObject({
+      slotLayoutIndex: 1,
+    });
+    // Slots have only not-found boundaries, so a slot's forbidden() is still
+    // caught above its layout.
+    const forbiddenDigest = "NEXT_HTTP_ERROR_FALLBACK;403";
+    const forbidden = Object.assign(new Error(forbiddenDigest), { digest: forbiddenDigest });
+    expect(
+      resolveAppPageShellSpecialError(forbidden, [
+        tagAppPageSlotError(forbidden, 1, "slot:members:/team:0"),
+      ]),
+    ).toMatchObject({ slotLayoutIndex: 1 });
+  });
+
+  it("resolves the slot not-found boundaries that catch a shell's notFound()", () => {
+    // On the client, a slot's own not-found boundary catches its notFound()
+    // while the rest of the route renders, so the document renders those
+    // boundaries caught when every copy the RSC render threw has one.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const thrown = () => Object.assign(new Error(digest), { digest });
+    const teamSlot = tagAppPageSlotError(thrown(), 1, "slot:team:/:0");
+    const modalSlot = tagAppPageSlotError(thrown(), 0, "slot:modal:/:1");
+
+    expect(resolveAppPageCaughtAccessBoundaries(decoded, [teamSlot])).toEqual(["slot:team:/:0"]);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(decoded, [
+        teamSlot,
+        modalSlot,
+        tagAppPageSlotError(thrown(), 1, "slot:team:/:0"),
+      ]),
+    ).toEqual(["slot:team:/:0", "slot:modal:/:1"]);
+    // A copy from a slot without its own not-found leaves the fallback above
+    // the layout.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(decoded, [teamSlot, tagAppPageSlotError(thrown(), 1)]),
+    ).toBeNull();
+    expect(resolveAppPageCaughtAccessBoundaries(decoded, [])).toBeNull();
+    // A tagged copy of a tagged error keeps only its own boundary.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(decoded, [tagAppPageSlotError(teamSlot, 1)]),
+    ).toBeNull();
+    // Slots have only not-found boundaries, and a client component's signal
+    // never reached the RSC render.
+    const forbiddenDigest = "NEXT_HTTP_ERROR_FALLBACK;403";
+    const forbidden = Object.assign(new Error(forbiddenDigest), { digest: forbiddenDigest });
+    expect(
+      resolveAppPageCaughtAccessBoundaries(forbidden, [
+        tagAppPageSlotError(forbidden, 1, "slot:team:/:0"),
+      ]),
+    ).toBeNull();
+    let clientNotFound: unknown;
+    try {
+      notFound();
+    } catch (error) {
+      clientNotFound = error;
+    }
+    expect(resolveAppPageCaughtAccessBoundaries(clientNotFound, [teamSlot])).toBeNull();
+  });
+
+  it("renders the page's not-found boundary caught beside the slot boundaries", () => {
+    // Next.js catches the page's notFound() with the page's boundary while a
+    // slot's own not-found catches the slot's, and the client shows both.
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const decoded = Object.assign(new Error(digest), { digest });
+    const thrown = () => Object.assign(new Error(digest), { digest });
+    const fromPage = () => tagAppPagePageError(thrown());
+    const teamSlot = tagAppPageSlotError(thrown(), 1, "slot:team:/:0");
+
+    expect(resolveAppPageCaughtAccessBoundaries(decoded, [fromPage(), teamSlot])).toEqual([
+      APP_PAGE_NOT_FOUND_BOUNDARY_ID,
+      "slot:team:/:0",
+    ]);
+    // Without a slot's, the page's own fallback renders, unless the route's
+    // own boundaries catch it in the tree (see the test below).
+    expect(resolveAppPageCaughtAccessBoundaries(decoded, [fromPage()])).toBeNull();
+    // A slot that no boundary of its own catches still leaves the fallback.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(decoded, [
+        fromPage(),
+        teamSlot,
+        tagAppPageSlotError(thrown(), 1),
+      ]),
+    ).toBeNull();
+    // A copy no tag marks may come from a component the page renders, which
+    // the page's boundary catches. A layout's or a template's renders outside
+    // the caught boundaries, so the document's render throws it again and
+    // takes the fallback, which keeps it above the slot's layout.
+    expect(resolveAppPageCaughtAccessBoundaries(decoded, [thrown(), teamSlot])).toEqual([
+      APP_PAGE_NOT_FOUND_BOUNDARY_ID,
+      "slot:team:/:0",
+    ]);
+    expect(resolveAppPageShellSpecialError(decoded, [thrown(), teamSlot])).toMatchObject({
+      slotLayoutIndex: 1,
+    });
+    expect(resolveAppPageShellSpecialError(decoded, [fromPage(), teamSlot])).toEqual({
+      kind: "http-access-fallback",
+      statusCode: 404,
+    });
+    // A page tag is a copy, as a slot's is.
+    const shared = Object.freeze(thrown());
+    expect(tagAppPagePageError(shared)).not.toBe(shared);
+    expect(tagAppPagePageError(shared)).toMatchObject({ digest, message: digest });
+  });
+
+  it("catches only the page's own signal in the route's tree beside its parallel slots", () => {
+    // Next.js wraps only each segment's children in its access boundaries, so
+    // a route's named slots keep rendering beside the boundary that catches
+    // the page's notFound(), forbidden() or unauthorized().
+    const signal = (status: 401 | 403 | 404) => {
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${status}`;
+      return Object.assign(new Error(digest), { digest });
+    };
+    const catchesRouteSignals = { catchesRouteSignals: true };
+
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(404))],
+        catchesRouteSignals,
+      ),
+    ).toEqual([APP_PAGE_NOT_FOUND_BOUNDARY_ID]);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(403),
+        [tagAppPagePageError(signal(403))],
+        catchesRouteSignals,
+      ),
+    ).toEqual(["page:403"]);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(401),
+        [tagAppPagePageError(signal(401))],
+        catchesRouteSignals,
+      ),
+    ).toEqual(["page:401"]);
+    // A copy no tag marks may come from a template, or a component a layout
+    // renders, whose children the flat payload still renders, so it takes the
+    // fallback without a render of the document that would throw again.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(403), [signal(403)], catchesRouteSignals),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(404)), signal(404)],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    // Without the option, the page's fallback renders.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(403), [tagAppPagePageError(signal(403))]),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(404), [tagAppPagePageError(signal(404))]),
+    ).toBeNull();
+
+    // A layout's signal keeps the fallback: Next.js never renders what is
+    // below a layout that threw, which the flat payload still renders.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPageLayoutError(signal(404), 1)],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(403),
+        [tagAppPagePageError(signal(403)), tagAppPageLayoutError(signal(403), 1)],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+
+    // Slots have only not-found boundaries, so a slot's forbidden() still
+    // takes the fallback, and so does a layout's signal beside a slot's.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(403),
+        [tagAppPagePageError(signal(403)), tagAppPageSlotError(signal(403), 1, "slot:team:/:0")],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [
+          tagAppPageLayoutError(signal(404), 1),
+          tagAppPageSlotError(signal(404), 1, "slot:team:/:0"),
+        ],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    // A slot's own not-found still catches beside the page's.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(404)), tagAppPageSlotError(signal(404), 1, "slot:team:/:0")],
+        catchesRouteSignals,
+      ),
+    ).toEqual([APP_PAGE_NOT_FOUND_BOUNDARY_ID, "slot:team:/:0"]);
+    // generateMetadata()'s signal and a client component's take the fallback.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPageMetadataError(signal(404))],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    let clientNotFound: unknown;
+    try {
+      notFound();
+    } catch (error) {
+      clientNotFound = error;
+    }
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        clientNotFound,
+        [tagAppPagePageError(signal(404))],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+  });
+
+  it("catches a signal from a component in the page's subtree that only the page's entry renders", () => {
+    // Next.js wraps the whole children subtree in the page's boundary, so a
+    // child Server Component's notFound(), forbidden() or unauthorized() is
+    // caught there too. Nothing tags its copy: the document counts the copies
+    // only the page's entry renders, and every copy must be one of them.
+    const signal = (status: 401 | 403 | 404) => {
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${status}`;
+      return Object.assign(new Error(digest), { digest });
+    };
+    const inPage = (count: number) => ({
+      catchesRouteSignals: true,
+      countPageRejections: () => count,
+    });
+
+    expect(resolveAppPageCaughtAccessBoundaries(signal(404), [signal(404)], inPage(1))).toEqual([
+      APP_PAGE_NOT_FOUND_BOUNDARY_ID,
+    ]);
+    expect(resolveAppPageCaughtAccessBoundaries(signal(403), [signal(403)], inPage(1))).toEqual([
+      "page:403",
+    ]);
+    expect(resolveAppPageCaughtAccessBoundaries(signal(401), [signal(401)], inPage(1))).toEqual([
+      "page:401",
+    ]);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(403),
+        [tagAppPagePageError(signal(403)), signal(403)],
+        inPage(2),
+      ),
+    ).toEqual(["page:403"]);
+    // A copy the page's entry doesn't render alone, from a layout's child
+    // component, a sibling slot's subtree, a template, or an element a
+    // layout shares with the page, takes the fallback, even beside one from
+    // the page's subtree, and even inside a Suspense boundary that leaves
+    // the document's shell to render.
+    for (const status of [401, 403, 404] as const) {
+      expect(
+        resolveAppPageCaughtAccessBoundaries(signal(status), [signal(status)], inPage(0)),
+      ).toBeNull();
+      expect(
+        resolveAppPageCaughtAccessBoundaries(
+          signal(status),
+          [signal(status), signal(status)],
+          inPage(1),
+        ),
+      ).toBeNull();
+      expect(
+        resolveAppPageCaughtAccessBoundaries(
+          signal(status),
+          [tagAppPagePageError(signal(status)), signal(status)],
+          inPage(1),
+        ),
+      ).toBeNull();
+    }
+    // The page's own copies need no count.
+    const countPageRejections = vi.fn(() => 0);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(403), [tagAppPagePageError(signal(403))], {
+        catchesRouteSignals: true,
+        countPageRejections,
+      }),
+    ).toEqual(["page:403"]);
+    expect(countPageRejections).not.toHaveBeenCalled();
+    // A layout's own signal, a slot's forbidden() and generateMetadata()'s
+    // keep the fallback whatever the page's entry renders.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [signal(404), tagAppPageLayoutError(signal(404), 1)],
+        inPage(2),
+      ),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(403),
+        [signal(403), tagAppPageSlotError(signal(403), 1, "slot:team:/:0")],
+        inPage(2),
+      ),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [signal(404), tagAppPageMetadataError(signal(404))],
+        inPage(2),
+      ),
+    ).toBeNull();
+    // Without parallel slots, the page's fallback renders.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(403), [signal(403)], {
+        countPageRejections: () => 1,
+      }),
+    ).toBeNull();
+  });
+
+  it("catches the page's forbidden() or unauthorized() beside a slot's notFound()", () => {
+    // Each signal is caught by its own boundary, so the document enables the
+    // page's catcher for its status and the slot's not-found, whichever of
+    // them rejected the shell.
+    const signal = (status: 401 | 403 | 404) => {
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${status}`;
+      return Object.assign(new Error(digest), { digest });
+    };
+    const catchesRouteSignals = { catchesRouteSignals: true };
+    const teamSlot = () => tagAppPageSlotError(signal(404), 1, "slot:team:/:0");
+
+    for (const status of [401, 403] as const) {
+      const rendered = [tagAppPagePageError(signal(status)), teamSlot()];
+      for (const shellError of [signal(status), signal(404)]) {
+        expect(
+          resolveAppPageCaughtAccessBoundaries(shellError, rendered, catchesRouteSignals),
+        ).toEqual([`page:${status}`, "slot:team:/:0"]);
+      }
+    }
+    // A copy from the page's subtree is counted by its own digest.
+    const countPageRejections = vi.fn((rendered: unknown) =>
+      (rendered as { digest: string }).digest.endsWith(";403") ? 1 : 0,
+    );
+    const inPage = { catchesRouteSignals: true, countPageRejections };
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(403), [signal(403), teamSlot()], inPage),
+    ).toEqual(["page:403", "slot:team:/:0"]);
+    expect(countPageRejections).toHaveBeenCalledWith(
+      expect.objectContaining({ digest: "NEXT_HTTP_ERROR_FALLBACK;403" }),
+    );
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(401), [signal(401), teamSlot()], inPage),
+    ).toBeNull();
+    // Beside the slot's notFound() that rejected the shell, a page signal of
+    // another status counts only from the page's own component, as one from
+    // a component it renders may sit in a subtree the document never renders.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(404), [signal(403), teamSlot()], inPage),
+    ).toBeNull();
+    // The page's subtree throws once, so beside copies of the shell's status
+    // its copies of another are left out, and two other statuses fall back.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(404)), signal(403), teamSlot()],
+        inPage,
+      ),
+    ).toEqual([APP_PAGE_NOT_FOUND_BOUNDARY_ID, "slot:team:/:0"]);
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(403)), tagAppPagePageError(signal(401)), teamSlot()],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    // A copy no boundary catches still keeps the fallback for both. The
+    // tracker passes only access signals, and anything else is refused too.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [tagAppPagePageError(signal(403)), teamSlot(), tagAppPageLayoutError(signal(401), 1)],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    expect(
+      resolveAppPageCaughtAccessBoundaries(
+        signal(404),
+        [teamSlot(), { digest: "NEXT_REDIRECT;replace;/target;307;" }],
+        catchesRouteSignals,
+      ),
+    ).toBeNull();
+    // Without parallel slots, the page's forbidden() takes its fallback.
+    expect(
+      resolveAppPageCaughtAccessBoundaries(signal(404), [tagAppPagePageError(signal(403))]),
+    ).toBeNull();
+  });
+
   it("parses redirect and access-fallback digests", () => {
     expect(
       resolveAppPageSpecialError({
@@ -418,7 +1009,7 @@ describe("app page execution helpers", () => {
       buildRscRedirectFlightStream,
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: {
         kind: "redirect",
         location: "/redirected",
@@ -439,6 +1030,112 @@ describe("app page execution helpers", () => {
     await expect(response.text()).resolves.toBe("E:NEXT_REDIRECT;replace;/redirected;307;");
   });
 
+  // Next.js's digest keeps the target redirect() received, so one shared
+  // cache entry sends every host to the same place.
+  it("keeps a same-origin absolute redirect target in the RSC flight on every host", async () => {
+    const payloads = [];
+    for (const origin of ["https://www.example.com", "https://example.com"]) {
+      const response = await buildAppPageSpecialErrorResponse({
+        buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
+        clearRequestContext: vi.fn(),
+        isRscRequest: true,
+        request: new Request(`${origin}/start.rsc`),
+        specialError: {
+          kind: "redirect",
+          location: "https://www.example.com/target",
+          statusCode: 307,
+          type: "replace",
+        },
+      });
+      payloads.push({
+        body: await response.text(),
+        header: response.headers.get("x-vinext-rsc-redirect"),
+      });
+    }
+
+    expect(payloads[0]).toEqual({
+      body: "NEXT_REDIRECT;replace;https://www.example.com/target;307;",
+      header: "https://www.example.com/target",
+    });
+    expect(payloads[1]).toEqual(payloads[0]);
+  });
+
+  it.each([
+    ["./subpage", "/docs/subpage"],
+    ["?tab=1", "/docs/page?tab=1"],
+    ["#section", "/docs/page#section"],
+    // A same-origin path whose resolved pathname begins with "//" must not be
+    // sent as a protocol-relative URL naming another host.
+    ["/.//other.test/out", "/.//other.test/out"],
+    ["/x/..//other.test/out?a=1#f", "/.//other.test/out?a=1#f"],
+  ])(
+    "resolves a relative RSC redirect target %s against the request path",
+    async (location, url) => {
+      const response = await buildAppPageSpecialErrorResponse({
+        buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
+        clearRequestContext: vi.fn(),
+        isRscRequest: true,
+        request: new Request("https://example.com/docs/page"),
+        specialError: { kind: "redirect", location, statusCode: 307, type: "replace" },
+      });
+
+      expect(response.headers.get("x-vinext-rsc-redirect")).toBe(url);
+      await expect(response.text()).resolves.toBe(`NEXT_REDIRECT;replace;${url};307;`);
+    },
+  );
+
+  // One shared entry answers HTTP and HTTPS hosts, so a target that inherits
+  // the scheme keeps its reference form and each client resolves it.
+  it.each(["//other.test/out", "//other.test:443/out", "https:foo", "http:foo"])(
+    "keeps the RSC redirect target %s in the same form on every scheme",
+    async (location) => {
+      const payloads = [];
+      for (const origin of ["http://tenant-a.example", "https://tenant-b.example"]) {
+        const response = await buildAppPageSpecialErrorResponse({
+          buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
+          clearRequestContext: vi.fn(),
+          isRscRequest: true,
+          request: new Request(`${origin}/start.rsc`),
+          specialError: { kind: "redirect", location, statusCode: 307, type: "replace" },
+        });
+        payloads.push({
+          body: await response.text(),
+          header: response.headers.get("x-vinext-rsc-redirect"),
+        });
+      }
+
+      expect(payloads[0]).toEqual({
+        body: `NEXT_REDIRECT;replace;${location};307;`,
+        header: location,
+      });
+      expect(payloads[1]).toEqual(payloads[0]);
+    },
+  );
+
+  it.each([
+    [" https://other.test/out", "https://other.test/out"],
+    ["https://other.test/😀", "https://other.test/%F0%9F%98%80"],
+    ["https://other.tést/a b", "https://other.t%C3%A9st/a%20b"],
+    ["//other.test/😀", "//other.test/%F0%9F%98%80"],
+    ["https://a.redirect-base.vinext.invalid/out", "https://a.redirect-base.vinext.invalid/out"],
+    ["//a.redirect-base.vinext.invalid/out", "//a.redirect-base.vinext.invalid/out"],
+    ["http://b.redirect-base.vinext.invalid/out", "http://b.redirect-base.vinext.invalid/out"],
+  ])(
+    "keeps the absolute RSC redirect target %s in the digest and parses it for the header",
+    async (location, header) => {
+      const response = await buildAppPageSpecialErrorResponse({
+        buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
+        clearRequestContext: vi.fn(),
+        isRscRequest: true,
+        request: new Request("https://example.com/docs/page"),
+        specialError: { kind: "redirect", location, statusCode: 307, type: "replace" },
+      });
+
+      expect(response.headers.get("x-vinext-rsc-redirect")).toBe(header);
+      await expect(response.text()).resolves.toBe(`NEXT_REDIRECT;replace;${location};307;`);
+    },
+  );
+
   it("preserves explicit push semantics in RSC redirect flights", async () => {
     const buildRscRedirectFlightStream = vi.fn(
       ({ digest }: { digest: string }) =>
@@ -454,7 +1151,7 @@ describe("app page execution helpers", () => {
       buildRscRedirectFlightStream,
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: {
         kind: "redirect",
         location: "/redirected",
@@ -471,23 +1168,31 @@ describe("app page execution helpers", () => {
 
   it("keeps framework redirect side-channel headers authoritative over middleware", async () => {
     const middlewareHeaders = new Headers({
+      [VINEXT_RSC_BUILD_ID_HEADER]: "middleware-build",
+      [VINEXT_RSC_COMPATIBILITY_ID_HEADER]: "middleware-compat",
       "X-Vinext-Rsc-Redirect": "/middleware-target",
       "X-Vinext-Rsc-Redirect-Type": "push",
     });
-    const response = await buildAppPageSpecialErrorResponse({
-      buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
-      clearRequestContext: vi.fn(),
-      isRscRequest: true,
-      middlewareContext: { headers: middlewareHeaders },
-      request: new Request("https://example.com/start.rsc"),
-      specialError: {
-        kind: "redirect",
-        location: "/actual-target",
-        statusCode: 307,
-        type: "replace",
-      },
-    });
+    const response = await withEnvVar("__VINEXT_RSC_COMPATIBILITY_ID", "framework-compat", () =>
+      withEnvVar("__VINEXT_RSC_BUILD_IDENTITY", "framework-build", () =>
+        buildAppPageSpecialErrorResponse({
+          buildRscRedirectFlightStream: ({ digest }) => createStream([digest]),
+          clearRequestContext: vi.fn(),
+          isRscRequest: true,
+          middlewareContext: { headers: middlewareHeaders },
+          request: new Request("https://example.com/start"),
+          specialError: {
+            kind: "redirect",
+            location: "/actual-target",
+            statusCode: 307,
+            type: "replace",
+          },
+        }),
+      ),
+    );
 
+    expect(response.headers.get(VINEXT_RSC_BUILD_ID_HEADER)).toBe("framework-build");
+    expect(response.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("framework-compat");
     expect(response.headers.get("x-vinext-rsc-redirect")).toBe("/actual-target");
     expect(response.headers.get("x-vinext-rsc-redirect-type")).toBe("replace");
   });
@@ -516,7 +1221,7 @@ describe("app page execution helpers", () => {
       buildRscRedirectFlightStream,
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: specialError!,
     });
     const emittedDigest = await response.text();
@@ -551,7 +1256,7 @@ describe("app page execution helpers", () => {
       buildRscRedirectFlightStream,
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: {
         kind: "redirect",
         location: "/redirected",
@@ -661,7 +1366,7 @@ describe("app page execution helpers", () => {
       buildRscRedirectFlightStream,
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: {
         kind: "redirect",
         location: "/permanent-target",
@@ -680,7 +1385,7 @@ describe("app page execution helpers", () => {
     const response = await buildAppPageSpecialErrorResponse({
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: {
         kind: "redirect",
         location: "/redirected",
@@ -697,7 +1402,7 @@ describe("app page execution helpers", () => {
     const response = await buildAppPageSpecialErrorResponse({
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc", {
+      request: new Request("https://example.com/start", {
         headers: {
           Accept: "text/x-component",
           RSC: "1",
@@ -877,50 +1582,6 @@ describe("app page execution helpers", () => {
     expect(response.status).toBe(404);
   });
 
-  it("probes layouts from inner to outer and stops on a handled special response", async () => {
-    const probedLayouts: number[] = [];
-
-    const result = await probeAppPageLayouts({
-      layoutCount: 3,
-      async onLayoutError(error, layoutIndex) {
-        expect(error).toBeInstanceOf(Error);
-        return layoutIndex === 1 ? new Response("layout-fallback", { status: 404 }) : null;
-      },
-      probeLayoutAt(layoutIndex) {
-        probedLayouts.push(layoutIndex);
-        if (layoutIndex === 1) {
-          throw new Error("layout failed");
-        }
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-    });
-
-    expect(probedLayouts).toEqual([2, 1]);
-    expect(result.response?.status).toBe(404);
-    await expect(result.response?.text()).resolves.toBe("layout-fallback");
-  });
-
-  it("does not await async page probes when a loading boundary is present", async () => {
-    const onError = vi.fn();
-
-    const response = await probeAppPageComponent({
-      awaitAsyncResult: false,
-      onError,
-      probePage() {
-        return new Promise<void>(() => {});
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-    });
-
-    expect(response).toBeNull();
-    expect(onError).not.toHaveBeenCalled();
-  });
-
   it("produces fused ssrStream + sideStream when capturing (#981)", async () => {
     const capture = teeAppPageRscStreamForCapture(createStream(["flight-", "chunk"]), true);
 
@@ -943,486 +1604,6 @@ describe("app page execution helpers", () => {
     // When not capturing, no tee — the original stream is returned as ssrStream
     expect(capture.ssrStream).toBe(stream);
     expect(capture.sideStream).toBeUndefined();
-  });
-
-  it("tracks per-layout dynamic usage when classification options are provided", async () => {
-    const result = await probeAppPageLayouts({
-      layoutCount: 3,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [2, "dynamic"],
-        ]),
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/blog", "layout:/blog/post"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          return { result: await fn(), dynamicDetected: false };
-        },
-      },
-    });
-
-    expect(result.response).toBeNull();
-    // Layout 0 is build-time static, layout 2 is build-time dynamic
-    // Layout 1 has no build-time classification, probed with no dynamic detected
-    expect(result.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/blog": "s",
-      "layout:/blog/post": "d",
-    });
-  });
-
-  it("detects dynamic usage per-layout through isolated scope", async () => {
-    let probeCallCount = 0;
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          probeCallCount++;
-          const result = await fn();
-          // Simulate: second probe call (layout 0, since we iterate inner-to-outer)
-          // detects dynamic usage
-          return {
-            result,
-            dynamicDetected: probeCallCount === 2,
-          };
-        },
-      },
-    });
-
-    expect(result.response).toBeNull();
-    expect(result.layoutFlags).toEqual({
-      "layout:/": "d",
-      "layout:/dashboard": "s",
-    });
-  });
-
-  it("returns empty layoutFlags when classification options are absent (backward compat)", async () => {
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-    });
-
-    expect(result.response).toBeNull();
-    expect(result.layoutFlags).toEqual({});
-  });
-
-  it("defaults to dynamic flag when probe throws a non-special error", async () => {
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        // Non-special error — return null (don't short-circuit)
-        return Promise.resolve(null);
-      },
-      probeLayoutAt(layoutIndex) {
-        if (layoutIndex === 1) throw new Error("use() outside render");
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        runWithIsolatedDynamicScope(fn) {
-          // Re-throw so the catch path in probeAppPageLayouts fires
-          return Promise.resolve(fn()).then((result) => ({ result, dynamicDetected: false }));
-        },
-      },
-    });
-
-    expect(result.response).toBeNull();
-    // Layout 1 threw → conservatively flagged as dynamic
-    expect(result.layoutFlags["layout:/dashboard"]).toBe("d");
-    // Layout 0 probed successfully
-    expect(result.layoutFlags["layout:/"]).toBe("s");
-  });
-
-  it("isolates dynamic usage across throwing layout probes", async () => {
-    let dynamicUsageDetected = false;
-
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt(layoutIndex) {
-        if (layoutIndex === 1) {
-          dynamicUsageDetected = true;
-          throw new Error("layout failed after headers()");
-        }
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          const priorDynamic = dynamicUsageDetected;
-          dynamicUsageDetected = false;
-          try {
-            const result = await fn();
-            const detectedInScope = dynamicUsageDetected;
-            dynamicUsageDetected = false;
-            return { result, dynamicDetected: detectedInScope };
-          } finally {
-            dynamicUsageDetected = false;
-            if (priorDynamic) dynamicUsageDetected = true;
-          }
-        },
-      },
-    });
-
-    expect(result.response).toBeNull();
-    expect(result.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/dashboard": "d",
-    });
-  });
-
-  it("skips probe for build-time classified layouts", async () => {
-    let probeCalls = 0;
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "dynamic"],
-        ]),
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/admin"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          probeCalls++;
-          return { result: await fn(), dynamicDetected: false };
-        },
-      },
-    });
-
-    expect(probeCalls).toBe(0);
-    expect(result.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/admin": "d",
-    });
-  });
-
-  it("returns special error response when build-time classified layout throws during error probe", async () => {
-    const layoutError = new Error("layout failed");
-    const specialResponse = new Response("layout-fallback", { status: 404 });
-
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError(error) {
-        return Promise.resolve(error === layoutError ? specialResponse : null);
-      },
-      probeLayoutAt(layoutIndex) {
-        if (layoutIndex === 1) throw layoutError;
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "static"],
-        ]),
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/admin"][layoutIndex];
-        },
-        runWithIsolatedDynamicScope() {
-          throw new Error("isolated scope must not run for build-time classified layouts");
-        },
-      },
-    });
-
-    // The special-error response from the throwing layout short-circuits the
-    // loop. The flag for layout 1 is still recorded (set before the error
-    // probe runs), and layout 0 is never reached.
-    expect(result.response).toBe(specialResponse);
-    expect(result.layoutFlags).toEqual({ "layout:/admin": "s" });
-  });
-
-  it("does not read build-time reasons when debugClassification is absent", async () => {
-    const throwingReasons = {
-      get() {
-        throw new Error("build-time reasons should stay dormant when debug is disabled");
-      },
-    } as unknown as ReadonlyMap<number, { layer: "segment-config"; key: "dynamic"; value: string }>;
-
-    await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "dynamic"],
-        ]),
-        buildTimeReasons: throwingReasons,
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/admin"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          return { result: await fn(), dynamicDetected: false };
-        },
-      },
-    });
-  });
-
-  it("emits a debug reason per layout when debugClassification is provided with build-time reasons", async () => {
-    const calls: Array<{ layoutId: string; reason: unknown }> = [];
-
-    await probeAppPageLayouts({
-      layoutCount: 3,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "dynamic"],
-          [2, "static"],
-        ]),
-        buildTimeReasons: new Map([
-          [0, { layer: "segment-config", key: "dynamic", value: "force-static" }],
-          [1, { layer: "segment-config", key: "dynamic", value: "force-dynamic" }],
-          [2, { layer: "module-graph", result: "static" }],
-        ]),
-        debugClassification(layoutId, reason) {
-          calls.push({ layoutId, reason });
-        },
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/admin", "layout:/admin/posts"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          return { result: await fn(), dynamicDetected: false };
-        },
-      },
-    });
-
-    expect(calls).toHaveLength(3);
-    const byId = Object.fromEntries(calls.map((c) => [c.layoutId, c.reason]));
-    expect(byId["layout:/"]).toEqual({
-      layer: "segment-config",
-      key: "dynamic",
-      value: "force-static",
-    });
-    expect(byId["layout:/admin"]).toEqual({
-      layer: "segment-config",
-      key: "dynamic",
-      value: "force-dynamic",
-    });
-    expect(byId["layout:/admin/posts"]).toEqual({
-      layer: "module-graph",
-      result: "static",
-    });
-  });
-
-  it("emits runtime-probe reason for layouts resolved by the Layer 3 probe", async () => {
-    const calls: Array<{ layoutId: string; reason: unknown }> = [];
-    let probeCalls = 0;
-
-    await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        // No buildTimeClassifications → every layout takes the runtime path.
-        debugClassification(layoutId, reason) {
-          calls.push({ layoutId, reason });
-        },
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        async runWithIsolatedDynamicScope(fn) {
-          probeCalls++;
-          // probeAppPageLayouts iterates inner-to-outer:
-          // first call → layout 1 (dashboard) → dynamic
-          // second call → layout 0 (root) → static
-          return { result: await fn(), dynamicDetected: probeCalls === 1 };
-        },
-      },
-    });
-
-    expect(calls).toHaveLength(2);
-    const byId = Object.fromEntries(calls.map((c) => [c.layoutId, c.reason]));
-    expect(byId["layout:/dashboard"]).toEqual({
-      layer: "runtime-probe",
-      outcome: "dynamic",
-    });
-    expect(byId["layout:/"]).toEqual({
-      layer: "runtime-probe",
-      outcome: "static",
-    });
-  });
-
-  it("flips a build-time static layout to dynamic when a runtime observation is unsafe for static reuse", async () => {
-    // Parity guard for the observation override: a layout the build classified
-    // `static` is downgraded to `"d"` at request time when
-    // `isLayoutObservationDynamic` reports the observed render is unsafe for
-    // static reuse (finite revalidate, cache tags, request APIs, param scope,
-    // etc.). The emitted debug reason switches from the stale build-time reason
-    // to `runtime-probe`/`dynamic` so the flag and reason stay in agreement.
-    const calls: Array<{ layoutId: string; reason: unknown }> = [];
-
-    const result = await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt() {
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "static"],
-        ]),
-        buildTimeReasons: new Map([
-          [0, { layer: "segment-config", key: "dynamic", value: "force-static" }],
-          [1, { layer: "segment-config", key: "dynamic", value: "force-static" }],
-        ]),
-        debugClassification(layoutId, reason) {
-          calls.push({ layoutId, reason });
-        },
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        // Only the dashboard layout's observation is unsafe for static reuse.
-        isLayoutObservationDynamic(layoutId) {
-          return layoutId === "layout:/dashboard";
-        },
-        runWithIsolatedDynamicScope() {
-          throw new Error("isolated scope must not run for build-time classified layouts");
-        },
-      },
-    });
-
-    expect(result.response).toBeNull();
-    // dashboard: build-time static, but the observation flips it to dynamic.
-    // root: build-time static with a safe observation stays static.
-    expect(result.layoutFlags).toEqual({
-      "layout:/": "s",
-      "layout:/dashboard": "d",
-    });
-
-    const byId = Object.fromEntries(calls.map((c) => [c.layoutId, c.reason]));
-    expect(byId["layout:/dashboard"]).toEqual({
-      layer: "runtime-probe",
-      outcome: "dynamic",
-    });
-    // The unflipped layout keeps reporting its build-time reason.
-    expect(byId["layout:/"]).toEqual({
-      layer: "segment-config",
-      key: "dynamic",
-      value: "force-static",
-    });
-  });
-
-  it("emits runtime-probe reason with the error message when the probe throws", async () => {
-    const calls: Array<{ layoutId: string; reason: unknown }> = [];
-
-    await probeAppPageLayouts({
-      layoutCount: 2,
-      onLayoutError() {
-        return Promise.resolve(null);
-      },
-      probeLayoutAt(layoutIndex) {
-        if (layoutIndex === 1) throw new Error("headers() outside render");
-        return null;
-      },
-      runWithSuppressedHookWarning(probe) {
-        return probe();
-      },
-      classification: {
-        debugClassification(layoutId, reason) {
-          calls.push({ layoutId, reason });
-        },
-        getLayoutId(layoutIndex) {
-          return ["layout:/", "layout:/dashboard"][layoutIndex];
-        },
-        runWithIsolatedDynamicScope(fn) {
-          return Promise.resolve(fn()).then((result) => ({ result, dynamicDetected: false }));
-        },
-      },
-    });
-
-    const byId = Object.fromEntries(calls.map((c) => [c.layoutId, c.reason]));
-    expect(byId["layout:/dashboard"]).toEqual({
-      layer: "runtime-probe",
-      outcome: "dynamic",
-      error: "headers() outside render",
-    });
-    expect(byId["layout:/"]).toEqual({
-      layer: "runtime-probe",
-      outcome: "static",
-    });
   });
 
   it("builds Link headers for preloaded app-page fonts", () => {
@@ -1448,7 +1629,7 @@ describe("app page execution helpers", () => {
       clearRequestContext: vi.fn(),
       isEdgeRuntime: true,
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: { kind: "redirect", location: "/redirected", statusCode: 307 },
     });
 
@@ -1467,7 +1648,7 @@ describe("app page execution helpers", () => {
         }),
       clearRequestContext: vi.fn(),
       isRscRequest: true,
-      request: new Request("https://example.com/start.rsc"),
+      request: new Request("https://example.com/start"),
       specialError: { kind: "redirect", location: "/redirected", statusCode: 307 },
     });
 

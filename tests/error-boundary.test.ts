@@ -291,7 +291,7 @@ describe("ErrorBoundary digest classification (actual class)", () => {
     });
   });
 
-  it("keeps caught errors when the semantic reset key is unchanged", () => {
+  it("resets caught errors when the pathname changes under an unchanged reset key", () => {
     expect(ErrorBoundaryInner).not.toBeNull();
     if (!ErrorBoundaryInner) {
       throw new Error("Expected ErrorBoundaryInner export");
@@ -318,7 +318,7 @@ describe("ErrorBoundary digest classification (actual class)", () => {
     );
 
     expect(state).toEqual({
-      error: { thrownValue: error },
+      error: null,
       previousPathname: "/products/next",
       previousResetKey: "product-a",
     });
@@ -474,6 +474,76 @@ describe("RedirectBoundary digest classification", () => {
   });
 });
 
+describe("isRedirectToCurrentUrl", () => {
+  // A page whose redirect() targets its own URL would refetch forever, so the
+  // page and slot boundaries don't follow it.
+  it("matches only a redirect to the URL the browser is at", async () => {
+    const { isRedirectToCurrentUrl } =
+      await import("../packages/vinext/src/shims/error-boundary-navigation.js");
+    vi.stubGlobal("window", { location: { href: "https://example.test/self?x=1" } });
+    try {
+      expect(isRedirectToCurrentUrl("/self?x=1")).toBe(true);
+      expect(isRedirectToCurrentUrl("https://example.test/self?x=1")).toBe(true);
+      expect(isRedirectToCurrentUrl("?x=1")).toBe(true);
+      expect(isRedirectToCurrentUrl("/self")).toBe(false);
+      expect(isRedirectToCurrentUrl("/self?x=1#top")).toBe(false);
+      expect(isRedirectToCurrentUrl("https://other.test/self?x=1")).toBe(false);
+      expect(isRedirectToCurrentUrl("javascript:alert(1)")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // Only the exact URL, hash included, refetches the page; a hash change scrolls.
+  it("compares the hash exactly", async () => {
+    const { isRedirectToCurrentUrl } =
+      await import("../packages/vinext/src/shims/error-boundary-navigation.js");
+    vi.stubGlobal("window", { location: { href: "https://example.test/self#section" } });
+    try {
+      expect(isRedirectToCurrentUrl("/self#section")).toBe(true);
+      expect(isRedirectToCurrentUrl("https://example.test/self#section")).toBe(true);
+      expect(isRedirectToCurrentUrl("/self")).toBe(false);
+      expect(isRedirectToCurrentUrl("/self#other")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("RedirectBoundary reset", () => {
+  type RedirectState = {
+    redirect: string | null;
+    redirectType: "push" | "replace" | null;
+    previousResetKey: string | null;
+  };
+  let getDerivedStateFromProps:
+    | ((props: { resetKey?: string | null }, state: RedirectState) => RedirectState | null)
+    | null = null;
+
+  beforeAll(async () => {
+    const mod = await import("../packages/vinext/src/shims/error-boundary.js");
+    getDerivedStateFromProps = (props, state) =>
+      mod.RedirectErrorBoundary.getDerivedStateFromProps(props, state);
+  });
+
+  // A javascript: redirect is refused by the router, so HandleRedirect never
+  // resets the boundary; navigating to another route must clear it.
+  it("drops a pending redirect when the route reset key changes", () => {
+    const state: RedirectState = {
+      redirect: "javascript:alert(1)",
+      redirectType: "replace",
+      previousResetKey: "/redirecting",
+    };
+
+    expect(getDerivedStateFromProps?.({ resetKey: "/redirecting" }, state)).toBeNull();
+    expect(getDerivedStateFromProps?.({ resetKey: "/trigger" }, state)).toEqual({
+      redirect: null,
+      redirectType: null,
+      previousResetKey: "/trigger",
+    });
+  });
+});
+
 // Test the actual ForbiddenBoundary.getDerivedStateFromError classification.
 // Catches NEXT_HTTP_ERROR_FALLBACK;403 and re-throws everything else.
 describe("ForbiddenBoundary digest classification", () => {
@@ -565,5 +635,354 @@ describe("UnauthorizedBoundary digest classification", () => {
     const e = new Error("oops");
     expect(UnauthorizedBoundaryInnerClass).not.toBeNull();
     expect(() => UnauthorizedBoundaryInnerClass?.getDerivedStateFromError(e)).toThrow(e);
+  });
+});
+
+// Next.js's HTTPAccessFallbackErrorBoundary clears on any visible pathname
+// change, and its LayoutRouter remounts it when the segment below it changes.
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/http-access-fallback/error-boundary.tsx
+describe("HTTP access boundary reset", () => {
+  type AccessBoundaryInner = {
+    getDerivedStateFromProps(
+      props: { children: null; fallback: null; pathname: string; resetKey?: string | null },
+      state: Record<string, unknown>,
+    ): Record<string, unknown> | null;
+  };
+  const boundaries: [string, string][] = [
+    ["NotFoundBoundaryInner", "notFound"],
+    ["ForbiddenBoundaryInner", "forbidden"],
+    ["UnauthorizedBoundaryInner", "unauthorized"],
+  ];
+  let mod: Record<string, unknown>;
+
+  beforeAll(async () => {
+    mod = await import("../packages/vinext/src/shims/error-boundary.js");
+  });
+
+  function readBoundary(name: string): AccessBoundaryInner {
+    const boundary = Reflect.get(mod, name) as AccessBoundaryInner | undefined;
+    if (!boundary) throw new Error(`Expected ${name} export`);
+    return boundary;
+  }
+
+  it("clears on a pathname change when the reset key stays the same", () => {
+    // An intercepted navigation keeps the source route's reset key while the
+    // visible pathname moves from /feed/photo/999 to /feed/photo/1.
+    for (const [name, flag] of boundaries) {
+      const state = readBoundary(name).getDerivedStateFromProps(
+        { children: null, fallback: null, pathname: "/feed/photo/1", resetKey: '["feed"]' },
+        { [flag]: true, previousPathname: "/feed/photo/999", previousResetKey: '["feed"]' },
+      );
+      expect(state).toEqual({
+        [flag]: false,
+        previousPathname: "/feed/photo/1",
+        previousResetKey: '["feed"]',
+      });
+    }
+  });
+
+  it("clears on a reset key change when the pathname stays the same", () => {
+    // A search-only change that rewrites to a sibling page changes the segment
+    // below the boundary, which Next.js remounts.
+    for (const [name, flag] of boundaries) {
+      const state = readBoundary(name).getDerivedStateFromProps(
+        { children: null, fallback: null, pathname: "/alias", resetKey: '["docs","present"]' },
+        { [flag]: true, previousPathname: "/alias", previousResetKey: '["docs","missing"]' },
+      );
+      expect(state).toEqual({
+        [flag]: false,
+        previousPathname: "/alias",
+        previousResetKey: '["docs","present"]',
+      });
+    }
+  });
+
+  it("stays caught when neither the pathname nor the reset key changes", () => {
+    for (const [name, flag] of boundaries) {
+      const state = readBoundary(name).getDerivedStateFromProps(
+        { children: null, fallback: null, pathname: "/alias", resetKey: '["docs"]' },
+        { [flag]: true, previousPathname: "/alias", previousResetKey: '["docs"]' },
+      );
+      expect(state).toEqual({
+        [flag]: true,
+        previousPathname: "/alias",
+        previousResetKey: '["docs"]',
+      });
+    }
+  });
+});
+
+// Fizz has no error boundaries, so the document renders the parallel slot
+// boundaries that catch a slot's notFound() caught, from the same payload.
+describe("NotFoundBoundary caught in the document", () => {
+  it("renders its fallback when its id is caught, and its children otherwise", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { NotFoundBoundary } = await import("../packages/vinext/src/shims/error-boundary.js");
+    const { withCaughtNotFoundBoundaries } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const Boundary = NotFoundBoundary as React.ComponentType<{
+      caughtId?: string;
+      children?: React.ReactNode;
+      fallback: React.ReactNode;
+    }>;
+    const boundary = (caughtId?: string) =>
+      React.createElement(
+        Boundary,
+        { caughtId, fallback: React.createElement("p", null, "slot not found") },
+        React.createElement("p", null, "slot page"),
+      );
+    const caught = {
+      ids: new Set(["slot:team:/:0", "slot:team:/:1"]),
+      rendered: new Set<string>(),
+    };
+    const render = (element: React.ReactElement) =>
+      renderToString(withCaughtNotFoundBoundaries(caught, element));
+
+    expect(render(boundary("slot:team:/:0"))).toContain("slot not found");
+    expect(render(boundary("slot:team:/:0"))).not.toContain("slot page");
+    expect(render(boundary("slot:team:/:2"))).toContain("slot page");
+    expect(render(boundary())).toContain("slot page");
+    expect(renderToString(boundary("slot:team:/:0"))).toContain("slot page");
+    expect([...caught.rendered]).toEqual(["slot:team:/:0"]);
+
+    // A caught boundary inside another never renders, so its id isn't sent.
+    caught.rendered.clear();
+    const outer = React.createElement(
+      Boundary,
+      { caughtId: "slot:team:/:0", fallback: React.createElement("p", null, "outer not found") },
+      boundary("slot:team:/:1"),
+    );
+    expect(render(outer)).toContain("outer not found");
+    expect([...caught.rendered]).toEqual(["slot:team:/:0"]);
+  });
+
+  it("renders the page's forbidden or unauthorized boundary caught by its id", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { ForbiddenBoundary, UnauthorizedBoundary } =
+      await import("../packages/vinext/src/shims/error-boundary.js");
+    const { withCaughtNotFoundBoundaries } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const caught = { ids: new Set(["page:403", "page:401"]), rendered: new Set<string>() };
+    type BoundaryComponent = React.ComponentType<{
+      caughtId?: string;
+      children?: React.ReactNode;
+      fallback: React.ReactNode;
+    }>;
+    const render = (boundary: unknown, caughtId?: string) =>
+      renderToString(
+        withCaughtNotFoundBoundaries(
+          caught,
+          React.createElement(
+            boundary as BoundaryComponent,
+            { caughtId, fallback: React.createElement("p", null, "caught") },
+            React.createElement("p", null, "children"),
+          ),
+        ),
+      );
+
+    expect(render(ForbiddenBoundary, "page:403")).toContain("caught");
+    expect(render(UnauthorizedBoundary, "page:401")).toContain("caught");
+    expect(render(ForbiddenBoundary, "page")).toContain("children");
+    expect(render(UnauthorizedBoundary)).toContain("children");
+    expect([...caught.rendered]).toEqual(["page:403", "page:401"]);
+  });
+});
+
+describe("the page entry the document renders", () => {
+  it("counts the shell error's copies only the page's subtree renders", async () => {
+    // Next.js wraps the whole children subtree in the page's boundary, so a
+    // Server Component the page renders throws to it as the page does. The
+    // RSC render can't tell that copy from a layout's child's or a slot's,
+    // so the document counts the copies only the page's entry renders, and
+    // the page's boundary catches only when every copy is one of them.
+    const React = await import("react");
+    const { renderToReadableStream } = await import("react-dom/server.edge");
+    const { loadCacheFlightCodec } = await import("./helpers/cache-flight-codec.js");
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const { countPageEntryRejections, withRenderedPageEntry } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const { resolveAppPageCaughtAccessBoundaries } =
+      await import("../packages/vinext/src/server/app-page-execution.js");
+    const codec = loadCacheFlightCodec();
+    const h = React.createElement;
+    const signal = (status: number) => {
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${status}`;
+      throw Object.assign(new Error(digest), { digest });
+    };
+    const Thrower = ({ status }: { status: number }) => signal(status);
+    const AsyncThrower = async ({ status }: { status: number }) => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return signal(status);
+    };
+    const content = (id: string, child: React.ReactNode) =>
+      h("section", { id }, h("p", null, id), child);
+
+    const renderDocument = async (
+      status: number,
+      record: { page: React.ReactNode; layout: React.ReactNode; sidebar: React.ReactNode },
+    ) => {
+      const copies: unknown[] = [];
+      const elements = (await codec.createFromReadableStream(
+        codec.renderToReadableStream(record, {
+          onError: (error: unknown) => {
+            copies.push(error);
+            return (error as { digest?: string }).digest;
+          },
+        }),
+      )) as Record<string, unknown>;
+      const pageEntry: { id?: string; elements?: Record<string, unknown> } = {};
+      const document = withRenderedPageEntry(
+        pageEntry,
+        h(
+          ElementsContext.Provider,
+          { value: elements as never },
+          h(Slot, { id: "page", page: true }),
+          h(Slot, { id: "layout" }),
+          h(Slot, { id: "sidebar" }),
+        ),
+      );
+      const shellError = await renderToReadableStream(document, { onError() {} }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(shellError).toMatchObject({ digest: `NEXT_HTTP_ERROR_FALLBACK;${status}` });
+      expect(pageEntry).toEqual({ id: "page", elements });
+      const count = countPageEntryRejections(pageEntry, shellError);
+      return {
+        count,
+        copies: copies.length,
+        caught: resolveAppPageCaughtAccessBoundaries(shellError, copies, {
+          catchesRouteSignals: true,
+          countPageRejections: () => count,
+        }),
+      };
+    };
+    const renderThrower = (thrower: "page" | "page-async" | "layout" | "sidebar") => {
+      const status = { page: 404, "page-async": 403, layout: 401, sidebar: 404 }[thrower];
+      const child = (at: string) =>
+        thrower === at
+          ? h(Thrower, { status })
+          : thrower === `${at}-async`
+            ? h(AsyncThrower, { status })
+            : null;
+      const Page = async () => content("page", child("page"));
+      return renderDocument(status, {
+        page: h(Page),
+        layout: content("layout", child("layout")),
+        sidebar: content("sidebar", child("sidebar")),
+      });
+    };
+
+    expect(await renderThrower("page")).toEqual({ count: 1, copies: 1, caught: ["page"] });
+    expect(await renderThrower("page-async")).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page:403"],
+    });
+    // A layout's child component and a sibling slot's subtree render
+    // outside the page's entry.
+    expect(await renderThrower("layout")).toEqual({ count: 0, copies: 1, caught: null });
+    expect(await renderThrower("sidebar")).toEqual({ count: 0, copies: 1, caught: null });
+
+    // A layout's child inside a Suspense boundary leaves the shell to the
+    // page's copy, but it is a copy the page's entry doesn't render.
+    const Page = () => content("page", h(Thrower, { status: 404 }));
+    expect(
+      await renderDocument(404, {
+        page: h(Page),
+        layout: content(
+          "layout",
+          h(React.Suspense, { fallback: null }, h(Thrower, { status: 404 })),
+        ),
+        sidebar: null,
+      }),
+    ).toEqual({ count: 1, copies: 2, caught: null });
+
+    // Flight keeps a Set or a Map of children in the page's subtree.
+    const SetPage = () => content("page", new Set([h(Thrower, { status: 404 })]));
+    const MapPage = () => content("page", new Map([["child", h(AsyncThrower, { status: 403 })]]));
+    expect(await renderDocument(404, { page: h(SetPage), layout: null, sidebar: null })).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page"],
+    });
+    expect(await renderDocument(403, { page: h(MapPage), layout: null, sidebar: null })).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page:403"],
+    });
+
+    // An element the layout and the page share renders one copy in both.
+    const shared = h(Thrower, { status: 404 });
+    const SharingPage = () => content("page", shared);
+    const sharing = await renderDocument(404, {
+      page: h(SharingPage),
+      layout: content("layout", shared),
+      sidebar: null,
+    });
+    expect(sharing).toEqual({ count: 0, copies: 1, caught: null });
+  });
+
+  it("counts nothing it can't read, and walks a deep or cyclic payload", async () => {
+    const { countPageEntryRejections } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const error = Object.assign(new Error(digest), { digest });
+    // A settled chunk, as the Flight client marks a rejected one.
+    const rejected = Object.assign(Promise.reject(error), { status: "rejected", reason: error });
+    rejected.catch(() => {});
+    let deep: unknown = rejected;
+    for (let depth = 0; depth < 100_000; depth++) deep = [{ children: deep }];
+    const cyclic: Record<string, unknown> = { rejected };
+    cyclic.self = cyclic;
+    const unreadable = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("unreadable");
+        },
+      },
+    );
+
+    expect(countPageEntryRejections({ id: "page", elements: { page: deep } }, error)).toBe(1);
+    expect(countPageEntryRejections({ id: "page", elements: { page: cyclic } }, error)).toBe(1);
+    expect(
+      countPageEntryRejections({ id: "page", elements: { page: cyclic, layout: rejected } }, error),
+    ).toBe(0);
+    expect(
+      countPageEntryRejections({ id: "page", elements: { page: [unreadable, rejected] } }, error),
+    ).toBe(0);
+    expect(countPageEntryRejections({}, error)).toBe(0);
+  });
+
+  it("records only the Slot that renders the route's page", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const { withRenderedPageEntry } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const h = React.createElement;
+    const elements = { layout: h("p", null, "layout"), page: h("p", null, "page") };
+    const pageEntry: { id?: string; elements?: Record<string, unknown> } = {};
+    renderToString(
+      withRenderedPageEntry(
+        pageEntry,
+        h(ElementsContext.Provider, { value: elements as never }, h(Slot, { id: "layout" })),
+      ),
+    );
+    expect(pageEntry).toEqual({});
+    renderToString(
+      withRenderedPageEntry(
+        pageEntry,
+        h(
+          ElementsContext.Provider,
+          { value: elements as never },
+          h(Slot, { id: "page", page: true }),
+        ),
+      ),
+    );
+    expect(pageEntry).toEqual({ id: "page", elements });
   });
 });

@@ -13,6 +13,7 @@ import React, {
   useContext,
   createContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type AnchorHTMLAttributes,
@@ -22,8 +23,11 @@ import React, {
 import type { UrlObject } from "node:url";
 import {
   getNavigationRuntime,
-  hasAppNavigationRuntime,
+  isNavigationRuntimeFunctions,
+  loadNavigationRuntimeRouteManifest,
+  NAVIGATION_RUNTIME_KEY,
   registerNavigationRuntimeFunctions,
+  type NavigationRuntime,
 } from "../client/navigation-runtime.js";
 import { isDangerousScheme, reportBlockedDangerousNavigation } from "./url-safety.js";
 import {
@@ -35,11 +39,10 @@ import {
 import {
   isAbsoluteOrProtocolRelativeUrl,
   normalizePathTrailingSlash,
-  toBrowserNavigationHref,
+  toCanonicalBrowserNavigationHref,
   toSameOriginAppPath,
   withBasePath,
 } from "./url-utils.js";
-import { appendSearchParamsToUrl, type UrlQuery, urlQueryToSearchParams } from "../utils/query.js";
 import { addLocalePrefix, getDomainLocaleUrl, type DomainLocale } from "../utils/domain-locale.js";
 import { getI18nContext } from "./i18n-context.js";
 import type { VinextLinkPrefetchRoute, VinextNextData } from "../client/vinext-next-data.js";
@@ -69,7 +72,14 @@ import {
   type PendingLinkSetter,
 } from "./internal/link-status-registry.js";
 import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-warning.js";
-import { scheduleAppPrefetchFetch } from "./internal/app-prefetch-fetch-queue.js";
+import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
+import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
+import {
+  cancelQueuedAppPrefetchFetch,
+  getAppPrefetchFetchClaimSequence,
+  isAppPrefetchFetchClaimed,
+  scheduleAppPrefetchFetch,
+} from "./internal/app-prefetch-fetch-queue.js";
 
 type NavigateEvent = {
   url: URL;
@@ -80,9 +90,11 @@ type NavigateEvent = {
 };
 
 const HAS_PAGES_ROUTER = process.env.__VINEXT_HAS_PAGES_ROUTER !== "false";
+const isServer = typeof window === "undefined";
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
 
-type NavigationModule = typeof import("./navigation.js");
+type NavigationModule = typeof import("./app-router-navigation.js");
+type PrefetchCacheEntry = import("./app-router-navigation.js").PrefetchCacheEntry;
 type HybridClientRouteOwnerModule = typeof import("./internal/hybrid-client-route-owner.js");
 
 let loadedNavigationModule: NavigationModule | null = null;
@@ -91,7 +103,7 @@ let loadedHybridClientRouteOwnerModule: HybridClientRouteOwnerModule | null = nu
 let hybridClientRouteOwnerModulePromise: Promise<HybridClientRouteOwnerModule> | null = null;
 
 function loadNavigationModule(): Promise<NavigationModule> {
-  return (navigationModulePromise ??= import("./navigation.js").then((module) => {
+  return (navigationModulePromise ??= import("./app-router-navigation.js").then((module) => {
     loadedNavigationModule = module;
     return module;
   }));
@@ -103,6 +115,41 @@ function loadHybridClientRouteOwnerModule(): Promise<HybridClientRouteOwnerModul
       loadedHybridClientRouteOwnerModule = module;
       return module;
     }));
+}
+
+type AppElementsModule = typeof import("../server/app-elements.js");
+type AppRscCacheBustingModule = typeof import("../server/app-rsc-cache-busting.js");
+type AppPrefetchModules = [
+  AppElementsModule,
+  AppRscCacheBustingModule,
+  typeof import("./internal/app-prefetch-rsc-request.js"),
+  typeof import("../server/app-rsc-render-mode.js"),
+  typeof import("../server/headers.js"),
+];
+
+let appElementsModulePromise: Promise<AppElementsModule> | null = null;
+let appRscCacheBustingModulePromise: Promise<AppRscCacheBustingModule> | null = null;
+let appPrefetchModulesPromise: Promise<AppPrefetchModules> | null = null;
+
+// Production builds wrap each dynamic import() in Vite's preload helper, which
+// queries the document for a CSP nonce on every call. Cache the promises so
+// each Link prefetch reuses them instead of paying that DOM scan again.
+function loadAppElementsModule(): Promise<AppElementsModule> {
+  return (appElementsModulePromise ??= import("../server/app-elements.js"));
+}
+
+function loadAppRscCacheBustingModule(): Promise<AppRscCacheBustingModule> {
+  return (appRscCacheBustingModulePromise ??= import("../server/app-rsc-cache-busting.js"));
+}
+
+function loadAppPrefetchModules(): Promise<AppPrefetchModules> {
+  return (appPrefetchModulesPromise ??= Promise.all([
+    loadAppElementsModule(),
+    loadAppRscCacheBustingModule(),
+    import("./internal/app-prefetch-rsc-request.js"),
+    import("../server/app-rsc-render-mode.js"),
+    import("../server/headers.js"),
+  ]));
 }
 
 export type LinkProps<_RouteInferType = unknown> = {
@@ -200,24 +247,26 @@ const __basePath: string = process.env.__NEXT_ROUTER_BASEPATH ?? "";
 const __trailingSlash: boolean = process.env.__VINEXT_TRAILING_SLASH === "true";
 const __prefetchInlining: boolean = process.env.__VINEXT_PREFETCH_INLINING === "true";
 
-function resolveHref(href: LinkProps["href"]): string {
+function resolveHref(href: LinkProps["href"], validate = false): string {
   if (typeof href === "string") return href;
-  // When `pathname` is omitted, leave the base empty so the result is a
-  // query-only href (e.g. `?params=foo`) rather than `/?params=foo`. Mirrors
-  // Next.js's `formatUrl()` (`pathname = urlObj.pathname || ''`) so that a
-  // `<Link href={{ query: {...} }} />` resolves against the *current* path at
-  // navigation time instead of collapsing onto the site root. Defaulting to
-  // "/" here recorded the wrong history entry for shallow links, breaking
-  // back/forward traversal (issue #1540).
-  let url = href.pathname ?? "";
-  if (href.query) {
-    const params = urlQueryToSearchParams(href.query as UrlQuery);
-    url = appendSearchParamsToUrl(url, params);
+  return validate ? formatUrlObjectWithValidation(href) : formatUrlObject(href);
+}
+
+function resolvePagesLinkValue(
+  value: LinkProps["href"],
+  pagesRouter: React.ContextType<typeof RouterContext>,
+): string {
+  const formatted = resolveHref(value, pagesRouter !== null);
+  if (pagesRouter === null) return formatted;
+  if (
+    typeof pagesRouter.pathname === "string" &&
+    typeof pagesRouter.asPath === "string" &&
+    !formatted.startsWith("?") &&
+    !formatted.startsWith("#")
+  ) {
+    return resolvePagesRouterHref(formatted, pagesRouter, __basePath);
   }
-  if (href.hash) {
-    url += href.hash.startsWith("#") ? href.hash : `#${href.hash}`;
-  }
-  return url;
+  return normalizeRouterHref(formatted, getCurrentRoutePathnameForWarning());
 }
 
 function resolvePagesQueryOnlyHref(href: string): string {
@@ -258,73 +307,6 @@ function applyPagesNavigationFallback(href: string, replace: boolean): void {
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
-/**
- * Collapse repeated forward-slashes (and convert backslashes to forward-slashes)
- * in the path portion of a URL, preserving any query string.
- *
- * Ported from Next.js: packages/next/src/shared/lib/utils/normalize-repeated-slashes.ts
- * https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/utils/normalize-repeated-slashes.ts
- */
-function normalizeRepeatedSlashes(url: string): string {
-  const urlParts = url.split("?");
-  const urlNoQueryString = urlParts.shift() ?? "";
-  const queryString = urlParts.join("?");
-  return (
-    urlNoQueryString.replace(/\\/g, "/").replace(/\/\/+/g, "/") +
-    (queryString ? `?${queryString}` : "")
-  );
-}
-
-/**
- * Emit Next.js's "Invalid href" `console.error` when `href` contains repeated
- * forward slashes or backslashes in its path portion, and return the
- * normalized URL (with `\\` converted to `/` and runs of `/` collapsed). If
- * the href is already well-formed, the original string is returned unchanged.
- *
- * Ported from Next.js: packages/next/src/client/resolve-href.ts
- * https://github.com/vercel/next.js/blob/canary/packages/next/src/client/resolve-href.ts
- *
- * Matches the message asserted by:
- * test/e2e/repeated-forward-slashes-error/repeated-forward-slashes-error.test.ts
- *
- * Note: Next.js fires this warning unconditionally on every call to
- * `resolveHref`. We mirror that behaviour (no dedup) for exact parity.
- *
- * Note: Next.js uses `router.pathname` (the route pattern, e.g.
- * `/posts/[id]`) for the "in page" segment of the message. The Next.js
- * compat test asserts this exact text (`in page: '/my/path/[name]'`), so we
- * source it from the current render's route pattern via
- * `getCurrentRoutePathnameForWarning()`: the Pages Router SSR context's route
- * pattern on the server, `window.location.pathname` on the client, falling
- * back to `"/"`.
- */
-function warnAndNormalizeRepeatedSlashesInHref(urlAsString: string): string {
-  // Protocol-relative URLs (e.g. "//example.com/path") are treated by vinext
-  // as external — see `isAbsoluteOrProtocolRelativeUrl` in url-utils. We
-  // intentionally skip the repeated-slash warning and normalization for them
-  // so that locale prefixing and same-origin detection elsewhere in this
-  // shim continue to receive the original href. (Next.js itself does flag
-  // these, but our external-URL handling supersedes that behaviour.)
-  if (urlAsString.startsWith("//")) return urlAsString;
-
-  // Strip any protocol prefix (e.g. "https://") so we do not flag the
-  // legitimate `//` that separates the scheme from the authority.
-  const urlProtoMatch = urlAsString.match(/^[a-z][a-z0-9+.-]*:\/\//i);
-  const urlAsStringNoProto = urlProtoMatch
-    ? urlAsString.slice(urlProtoMatch[0].length)
-    : urlAsString;
-  const urlParts = urlAsStringNoProto.split("?", 1);
-  if (!(urlParts[0] || "").match(/(\/\/|\\)/)) return urlAsString;
-
-  const pathname = getCurrentRoutePathnameForWarning();
-  console.error(
-    `Invalid href '${urlAsString}' passed to next/router in page: '${pathname}'. Repeated forward-slashes (//) or backslashes \\ are not valid in the href.`,
-  );
-
-  const normalizedNoProto = normalizeRepeatedSlashes(urlAsStringNoProto);
-  return (urlProtoMatch ? urlProtoMatch[0] : "") + normalizedNoProto;
-}
-
 export function resolveLinkPrefetchMode(
   prefetchProp: LinkProps["prefetch"],
   isDangerous: boolean,
@@ -338,8 +320,42 @@ export function resolveLinkPrefetchMode(
 // policy helpers moved to internal/app-route-prefetch-policy.ts.
 export { canAutoPrefetchFullAppRoute, resolveAutoAppRoutePrefetch };
 
+let validatedNavigationRuntime: NavigationRuntime | null = null;
+let validatedNavigationRuntimeBootstrap: unknown = null;
+let validatedNavigationRuntimeFunctions: unknown = null;
+
+/**
+ * `hasAppNavigationRuntime()` for Link, which asks on every render and every
+ * prefetch. Full validation walks the whole navigation runtime, including every
+ * inline RSC chunk still held by the bootstrap, so skip it while window still
+ * holds the runtime that last passed it with the same bootstrap and function
+ * table objects. Registering either replaces that object, and a replaced
+ * runtime, bootstrap or table falls through to full validation. A table edited
+ * in place keeps its identity, so the function table is still checked on every
+ * call (it is cheap); chunks streamed into the held bootstrap are not
+ * revalidated.
+ */
+function hasLinkAppNavigationRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  const runtime = validatedNavigationRuntime;
+  if (
+    runtime !== null &&
+    Reflect.get(window, NAVIGATION_RUNTIME_KEY) === runtime &&
+    runtime.bootstrap === validatedNavigationRuntimeBootstrap &&
+    runtime.functions === validatedNavigationRuntimeFunctions
+  ) {
+    const functions: unknown = runtime.functions;
+    return isNavigationRuntimeFunctions(functions) && typeof functions.navigate === "function";
+  }
+  const validated = getNavigationRuntime();
+  validatedNavigationRuntime = validated;
+  validatedNavigationRuntimeBootstrap = validated?.bootstrap ?? null;
+  validatedNavigationRuntimeFunctions = validated?.functions ?? null;
+  return typeof validated?.functions.navigate === "function";
+}
+
 function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
-  return hasAppNavigationRuntime() ? "app" : "pages";
+  return hasLinkAppNavigationRuntime() ? "app" : "pages";
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +365,7 @@ function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
 /**
  * Prefetch a URL for faster navigation.
  *
- * For App Router (RSC): fetches the .rsc payload in the background and
+ * For App Router (RSC): fetches the RSC payload in the background and
  * stores it in an in-memory cache for instant use during navigation.
  * For Pages Router: warms the page chunk, prefetches data only for SSG pages,
  * and falls back to a document prefetch hint when no page loader matches.
@@ -357,6 +373,9 @@ function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
  * App Router and high-priority prefetches start immediately. Low-priority
  * Pages Router fallback prefetches use `requestIdleCallback` (or `setTimeout`
  * fallback) to avoid blocking the main thread during initial page load.
+ *
+ * `owner` is the visible Link behind a viewport prefetch; see
+ * `OwnedLinkPrefetch`.
  */
 function prefetchUrl(
   href: string,
@@ -364,6 +383,7 @@ function prefetchUrl(
   priority: "low" | "high" = "low",
   pagesRouteHref?: string,
   locale?: string | false,
+  owner?: LinkPrefetchInstance,
 ): void {
   if (typeof window === "undefined") return;
   const navigationEpoch = linkPrefetchNavigationEpoch;
@@ -375,7 +395,12 @@ function prefetchUrl(
   });
   if (prefetchHref == null) return;
 
-  const fullHref = toBrowserNavigationHref(prefetchHref, window.location.href, __basePath);
+  const fullHref = toCanonicalBrowserNavigationHref(
+    prefetchHref,
+    window.location.href,
+    __basePath,
+    __trailingSlash,
+  );
   const routePrefetchHref =
     pagesRouteHref === undefined
       ? prefetchHref
@@ -384,10 +409,11 @@ function prefetchUrl(
           basePath: __basePath,
           currentOrigin: window.location.origin,
         }) ?? prefetchHref);
-  const fullRouteHref = toBrowserNavigationHref(
+  const fullRouteHref = toCanonicalBrowserNavigationHref(
     routePrefetchHref,
     window.location.href,
     __basePath,
+    __trailingSlash,
   );
   const target = new URL(fullHref, window.location.href);
   if (
@@ -413,27 +439,32 @@ function prefetchUrl(
 
   const runPrefetch = () => {
     void (async () => {
-      if (hasAppNavigationRuntime()) {
+      if (hasLinkAppNavigationRuntime()) {
         if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
 
         const [
           navigation,
-          { AppElementsWire },
-          rscCacheBusting,
-          {
-            APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
-            APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
-          },
-          headersModule,
+          [
+            { AppElementsWire },
+            rscCacheBusting,
+            { resolveAppPrefetchRscRequest },
+            {
+              APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+              APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+            },
+            headersModule,
+          ],
           hybridRouteOwner,
+          routeManifestLoaded,
         ] = await Promise.all([
           loadNavigationModule(),
-          import("../server/app-elements.js"),
-          import("../server/app-rsc-cache-busting.js"),
-          import("../server/app-rsc-render-mode.js"),
-          import("../server/headers.js"),
+          loadAppPrefetchModules(),
           HAS_PAGES_ROUTER || HAS_CLIENT_REWRITES ? loadHybridClientRouteOwnerModule() : null,
+          // getPrefetchInterceptionContext below reads the RouteManifest.
+          // Without it the prefetch would miss its interception context.
+          loadNavigationRuntimeRouteManifest(),
         ]);
+        if (routeManifestLoaded === false) return;
         // A pointer-intent prefetch and its click navigation can start in the
         // same event turn. If navigation won the module-loading race, do not
         // begin a second request after it consumes an equivalent cached route.
@@ -451,6 +482,9 @@ function prefetchUrl(
           hasPrefetchCacheEntryForNavigation,
           prefetchRscResponse,
           prepareNavigationPrefetchSnapshot,
+          promotePrefetchCacheEntryForNavigation,
+          seedFullPrefetchFromVisitedResponse,
+          hasNavigationFreshVisitedResponse,
           DYNAMIC_NAVIGATION_CACHE_TTL,
           PREFETCH_CACHE_TTL,
         } = navigation;
@@ -477,21 +511,30 @@ function prefetchUrl(
           ? hybridRouteOwner!.resolveHybridClientRewriteHref(fullHref, __basePath)
           : null;
         const prefetchPolicyHref = rewrittenPrefetchHref ?? prefetchHref;
+        const interceptionContext = getPrefetchInterceptionContext(fullHref);
+        const mountedSlotsHeader = getMountedSlotsHeader();
         const autoPrefetch =
           mode === "auto"
-            ? resolveAutoAppRoutePrefetch(prefetchPolicyHref)
+            ? resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
             : resolveFullAppRoutePrefetch();
         if (!autoPrefetch.shouldPrefetch) return;
 
-        const interceptionContext = getPrefetchInterceptionContext(fullHref);
-        const mountedSlotsHeader = getMountedSlotsHeader();
         const isOptimisticRouteShellPrefetch = !autoPrefetch.cacheForNavigation;
         const hasSearchParams = new URL(fullHref, window.location.href).search !== "";
         const isAutomaticSearchParamShell =
           mode === "auto" && isOptimisticRouteShellPrefetch && hasSearchParams;
-        const hasSearchAgnosticShell =
+        // Only the Cache Components dynamic shell renders the page, with empty
+        // search params. Without Cache Components, Next.js's automatic
+        // prefetch never renders a page that may read searchParams
+        // (walkTreeWithFlightRouterState()), and no prefetch renders the page
+        // of a route that renders dynamically. Those hrefs, and one whose
+        // route a search-agnostic shell already covers, fetch the loading
+        // shell.
+        const fetchesDynamicShell =
           isAutomaticSearchParamShell &&
-          hasSearchAgnosticPrefetchShellForRoute(
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          autoPrefetch.rendersDynamically !== true &&
+          !hasSearchAgnosticPrefetchShellForRoute(
             await createRscRequestUrl(fullHref, new Headers()),
             interceptionContext,
             mountedSlotsHeader,
@@ -499,13 +542,13 @@ function prefetchUrl(
         const headers = createAppPrefetchRequestHeaders({
           interceptionContext,
           fetchPriority: priority,
-          prefetchKind: mode === "full" ? "full" : "auto",
+          // The hover upgrade's payload request is a full prefetch too; only
+          // its first, loading-shell request is not.
+          prefetchKind: mode === "full" || mode === "full-after-shell" ? "full" : "auto",
           renderMode: isOptimisticRouteShellPrefetch
-            ? hasSearchAgnosticShell
-              ? APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
-              : isAutomaticSearchParamShell
-                ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
-                : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+            ? fetchesDynamicShell
+              ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
+              : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
             : undefined,
         });
         if (mountedSlotsHeader) {
@@ -524,35 +567,32 @@ function prefetchUrl(
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
           headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
         }
-        // Distinguish the same visible URL when it is prefetched from different
-        // request contexts such as /feed vs /gallery or different mounted slots.
-        const rscUrl = await createRscRequestUrl(fullHref, headers);
-        const additionalRscUrls =
-          rewrittenPrefetchHref && rewrittenPrefetchHref !== fullHref
-            ? [await createRscRequestUrl(rewrittenPrefetchHref, headers)]
-            : [];
+        const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
+          fullHref,
+          headers,
+          rewrittenPrefetchHref,
+        });
+        if (navigationEpoch !== linkPrefetchNavigationEpoch) return;
         const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
         const prefetched = getPrefetchedUrls();
-        if (autoPrefetch.cacheForNavigation) {
-          discardLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext);
-        }
+        // The exact request is still fresh as a learning-only prefetch,
+        // including a full prefetch kept that way because its page rendered
+        // dynamically. A full prefetch replaces that one below.
         if (
-          !autoPrefetch.cacheForNavigation &&
+          autoPrefetch.dynamicStaleTime !== "full-prefetch" &&
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
+          joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
           return;
         }
+        if (autoPrefetch.cacheForNavigation) {
+          discardLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext, mountedSlotsHeader);
+        }
+        const owned = createOwnedLinkPrefetch(owner);
         const fetchFullRscPayload = () =>
-          scheduleAppPrefetchFetch(
-            (signal) =>
-              fetch(rscUrl, {
-                headers,
-                credentials: "include",
-                priority,
-                signal,
-                // @ts-expect-error — purpose is a valid fetch option in some browsers
-                purpose: "prefetch",
-              }),
+          scheduleOwnedLinkPrefetch(
+            owned,
+            (signal) => fetchAppPrefetch(rscUrl, { headers, priority, signal }),
             priority,
           );
         const fetchLoadingShellForReuse = async (): Promise<void> => {
@@ -566,26 +606,26 @@ function prefetchUrl(
           if (mountedSlotsHeader) {
             shellHeaders.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
           }
+          const ownerLeaveCount = owner?.leaveCount;
           const shellRscUrl = await createRscRequestUrl(fullHref, shellHeaders);
+          // The Link left meanwhile, so this prefetch was dropped.
+          if (owner && owner.leaveCount !== ownerLeaveCount) return;
           const shellCacheKey = AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext);
           const shellCache = getPrefetchCache();
           let shellEntry = shellCache.get(shellCacheKey);
           if (shellEntry === undefined) {
             getPrefetchedUrls().add(shellCacheKey);
+            const shellOwned = createOwnedLinkPrefetch(owner);
+            const shellFetchPromise = scheduleOwnedLinkPrefetch(
+              shellOwned,
+              (signal) =>
+                fetchAppPrefetch(shellRscUrl, { headers: shellHeaders, priority, signal }),
+              priority,
+            );
+            trackOwnedLinkPrefetch(shellOwned, shellFetchPromise);
             prefetchRscResponse(
               shellRscUrl,
-              scheduleAppPrefetchFetch(
-                (signal) =>
-                  fetch(shellRscUrl, {
-                    headers: shellHeaders,
-                    credentials: "include",
-                    priority,
-                    signal,
-                    // @ts-expect-error — purpose is a valid fetch option in some browsers
-                    purpose: "prefetch",
-                  }),
-                priority,
-              ),
+              shellFetchPromise,
               interceptionContext,
               mountedSlotsHeader,
               undefined,
@@ -596,6 +636,8 @@ function prefetchUrl(
               },
             );
             shellEntry = shellCache.get(shellCacheKey);
+          } else {
+            joinOwnedLinkPrefetch(shellEntry.fetchPromise, owner);
           }
           await shellEntry?.pending?.catch(() => {});
         };
@@ -610,24 +652,38 @@ function prefetchUrl(
           if (mountedSlotsHeader) {
             probeHeaders.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
           }
+          const ownerLeaveCount = owner?.leaveCount;
           const probeRscUrl = await createRscRequestUrl(fullHref, probeHeaders);
-          return fetch(probeRscUrl, {
+          // The Link left meanwhile. The probe is best effort, so drop it.
+          if (owner && owner.leaveCount !== ownerLeaveCount) {
+            throw new DOMException("Prefetch is no longer wanted", "AbortError");
+          }
+          return fetchAppPrefetch(probeRscUrl, {
             method: "HEAD",
             headers: probeHeaders,
-            credentials: "include",
             priority,
-            // @ts-expect-error — purpose is a valid fetch option in some browsers
-            purpose: "prefetch",
           });
+        };
+        // A visible Link that reuses a pending request becomes one of its owners.
+        // A full prefetch that joins a pending automatic one must not be left
+        // with a learning-only result if that page renders dynamically.
+        const onReuse = (entry: PrefetchCacheEntry, matchedCacheKey: string) => {
+          joinOwnedLinkPrefetch(entry.fetchPromise, owner);
+          if (autoPrefetch.dynamicStaleTime === "full-prefetch") {
+            promotePrefetchCacheEntryForNavigation(matchedCacheKey, entry);
+          }
         };
         const hasExactNavigationCacheEntry =
           autoPrefetch.cacheForNavigation &&
-          hasPrefetchCacheEntryForNavigation(rscUrl, interceptionContext, mountedSlotsHeader);
+          hasPrefetchCacheEntryForNavigation(rscUrl, interceptionContext, mountedSlotsHeader, {
+            onReuse,
+          });
         const hasNavigationCacheEntry =
           hasExactNavigationCacheEntry ||
           (autoPrefetch.cacheForNavigation &&
             hasPrefetchCacheEntryForNavigation(rscUrl, interceptionContext, mountedSlotsHeader, {
               additionalRscUrls,
+              onReuse,
             }));
         // A single freshness-aware gate covers both an exact prior prefetch and
         // an equivalent `_rsc` variant; the helper also deletes any stale exact
@@ -645,6 +701,30 @@ function prefetchUrl(
               .then((response) => response.arrayBuffer())
               .catch(() => {});
           }
+          return;
+        }
+        if (
+          autoPrefetch.dynamicStaleTime === "full-prefetch" &&
+          seedFullPrefetchFromVisitedResponse(
+            rscUrl,
+            interceptionContext,
+            mountedSlotsHeader,
+            additionalRscUrls,
+          )
+        ) {
+          return;
+        }
+        // A navigation to the URL would reuse its visited response. A full
+        // prefetch reads it above instead.
+        if (
+          autoPrefetch.dynamicStaleTime !== "full-prefetch" &&
+          hasNavigationFreshVisitedResponse(
+            rscUrl,
+            interceptionContext,
+            mountedSlotsHeader,
+            additionalRscUrls,
+          )
+        ) {
           return;
         }
         prefetched.add(cacheKey);
@@ -675,15 +755,13 @@ function prefetchUrl(
                 return fetchRouteTreeGatedPrefetch({
                   fetchFullRscPayload,
                   fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
-                    scheduleAppPrefetchFetch(
+                    scheduleOwnedLinkPrefetch(
+                      owned,
                       (signal) =>
-                        fetch(routeTreeRscUrl, {
+                        fetchAppPrefetch(routeTreeRscUrl, {
                           headers: routeTreeHeaders,
-                          credentials: "include",
                           priority,
                           signal,
-                          // @ts-expect-error — purpose is a valid fetch option in some browsers
-                          purpose: "prefetch",
                         }),
                       priority,
                     ),
@@ -694,6 +772,7 @@ function prefetchUrl(
                 });
               })()
             : fetchFullRscPayload();
+        trackOwnedLinkPrefetch(owned, fetchPromise);
         if (
           !__prefetchInlining &&
           mode === "full" &&
@@ -722,7 +801,7 @@ function prefetchUrl(
             prepareSnapshot: autoPrefetch.cacheForNavigation
               ? prepareNavigationPrefetchSnapshot
               : undefined,
-            searchAgnosticShell: isAutomaticSearchParamShell && !hasSearchAgnosticShell,
+            searchAgnosticShell: fetchesDynamicShell,
           },
         );
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
@@ -741,7 +820,8 @@ function prefetchUrl(
           const middlewareDataHref =
             fullRouteHref === fullHref
               ? dataTarget.middlewareDataHref
-              : (getPagesMiddlewareDataHref(fullHref, __basePath, { locale }) ?? undefined);
+              : (getPagesMiddlewareDataHref(fullHref, __basePath, { locale }, fullRouteHref) ??
+                undefined);
           prefetchPagesData({ ...dataTarget, middlewareDataHref });
         } else {
           // The target is not a Pages Router route — mark it on the Pages
@@ -767,7 +847,7 @@ function prefetchUrl(
     });
   };
 
-  if (priority === "high" || hasAppNavigationRuntime()) {
+  if (priority === "high" || hasLinkAppNavigationRuntime()) {
     runPrefetch();
     return;
   }
@@ -778,34 +858,55 @@ function prefetchUrl(
 
 async function promotePrefetchEntriesForNavigation(href: string): Promise<void> {
   if (typeof window === "undefined") return;
-  if (!hasAppNavigationRuntime()) return;
-  const [{ getPrefetchCache }, { stripRscCacheBustingSearchParam, stripRscSuffix }] =
-    await Promise.all([loadNavigationModule(), import("../server/app-rsc-cache-busting.js")]);
+  if (!hasLinkAppNavigationRuntime()) return;
+  const [
+    {
+      getMountedSlotsHeader,
+      getPrefetchCache,
+      getPrefetchInterceptionContext,
+      promotePrefetchCacheEntryForNavigation,
+    },
+    { parseRscRequestPath, stripRscCacheBustingSearchParam },
+    { AppElementsWire },
+  ] = await Promise.all([
+    loadNavigationModule(),
+    loadAppRscCacheBustingModule(),
+    loadAppElementsModule(),
+  ]);
 
   let target: URL;
+  const fullHref = toCanonicalBrowserNavigationHref(
+    href,
+    window.location.href,
+    __basePath,
+    __trailingSlash,
+  );
   try {
-    target = new URL(
-      toBrowserNavigationHref(href, window.location.href, __basePath),
-      window.location.href,
-    );
+    target = new URL(fullHref, window.location.href);
   } catch {
     return;
   }
+  // Only the variants this Link's navigation would consume.
+  const interceptionContext = getPrefetchInterceptionContext(fullHref);
+  const mountedSlotsHeader = getMountedSlotsHeader();
 
   for (const [cacheKey, entry] of getPrefetchCache()) {
     if (entry.optimisticRouteShell === true) continue;
     if (entry.prefetchKind === "route-tree") continue;
+    if ((entry.mountedSlotsHeader ?? null) !== mountedSlotsHeader) continue;
 
-    const [rscUrl] = cacheKey.split("\0", 1);
+    const { interceptionContext: cacheKeyInterceptionContext, rscUrl } =
+      AppElementsWire.decodeCacheKey(cacheKey);
+    if (cacheKeyInterceptionContext !== interceptionContext) continue;
     let cached: URL;
     try {
-      cached = new URL(rscUrl, window.location.href);
+      cached = parseRscRequestPath(rscUrl);
     } catch {
       continue;
     }
     stripRscCacheBustingSearchParam(cached);
-    if (stripRscSuffix(cached.pathname) === target.pathname && cached.search === target.search) {
-      entry.cacheForNavigation = true;
+    if (cached.pathname === target.pathname && cached.search === target.search) {
+      promotePrefetchCacheEntryForNavigation(cacheKey, entry);
     }
   }
 }
@@ -820,6 +921,10 @@ type LinkPrefetchInstance = {
   isVisible: boolean;
   locale?: string | false;
   mode: LinkPrefetchMode;
+  /** Prefetches this Link created or reused while visible. */
+  ownedPrefetches: Set<OwnedLinkPrefetch>;
+  /** How many times this Link has left the viewport or unmounted. */
+  leaveCount: number;
   pagesRouteHref?: string;
   queuedViewportPrefetch: boolean;
   routerMode: LinkPrefetchRouterMode;
@@ -831,6 +936,142 @@ const visibleLinkPrefetches = new Set<LinkPrefetchInstance>();
 const visibleAppPrefetchQueue: LinkPrefetchInstance[] = [];
 let visibleAppPrefetchDrainScheduled = false;
 
+/**
+ * Next.js cancels a Link's prefetch task when the Link leaves the viewport or
+ * unmounts (`cancelPrefetchTask` in `client/components/links.ts`): requests it
+ * has not started are never sent, while requests already in flight finish.
+ * Otherwise a prefetch queued by the previous page could still reach
+ * middleware after the user navigated away (for example resetting a locale
+ * cookie the destination page just set).
+ *
+ * Vinext queues requests rather than tasks, and Links whose hrefs resolve to
+ * the same request share it. So each viewport prefetch records the visible
+ * Links that created or reused it. When the last of them leaves, the prefetch
+ * is dropped: its queued requests are cancelled and its later stages are never
+ * sent, unless a navigation that claimed it before then is still current. A
+ * Link that comes back prefetches again with the current page's inputs.
+ */
+type OwnedLinkPrefetch = {
+  owners: Set<LinkPrefetchInstance>;
+  /** Every queued request made for this prefetch, one per stage. */
+  requests: Array<Promise<Response>>;
+  /** The cached promise a navigation claims. */
+  claimable?: Promise<Response>;
+  /** The claim sequence when the last owner left; later claims are ignored. */
+  droppedAt?: number;
+};
+
+const ownedLinkPrefetches = new WeakMap<Promise<Response>, OwnedLinkPrefetch>();
+
+/** Send an App Router prefetch request with the credentials and hints all stages share. */
+function fetchAppPrefetch(
+  url: string,
+  init: { headers: Headers; method?: "HEAD"; priority: "low" | "high"; signal?: AbortSignal },
+): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    credentials: "include",
+    // @ts-expect-error — purpose is a valid fetch option in some browsers
+    purpose: "prefetch",
+  });
+}
+
+function createOwnedLinkPrefetch(
+  owner: LinkPrefetchInstance | undefined,
+): OwnedLinkPrefetch | undefined {
+  if (owner === undefined) return undefined;
+  return { owners: new Set([owner]), requests: [] };
+}
+
+function hasVisibleOwner(owned: OwnedLinkPrefetch): boolean {
+  for (const owner of owned.owners) {
+    if (owner.isVisible) return true;
+  }
+  return false;
+}
+
+function isOwnedLinkPrefetchWanted(owned: OwnedLinkPrefetch): boolean {
+  if (owned.droppedAt !== undefined) {
+    return isAppPrefetchFetchClaimed(owned.claimable, owned.droppedAt);
+  }
+  return isAppPrefetchFetchClaimed(owned.claimable) || hasVisibleOwner(owned);
+}
+
+function scheduleOwnedLinkPrefetch(
+  owned: OwnedLinkPrefetch | undefined,
+  fetcher: (signal: AbortSignal) => Promise<Response>,
+  priority: "low" | "high",
+): Promise<Response> {
+  // A later stage of a dropped prefetch fails right away, which also removes
+  // its cache entry.
+  if (owned && !isOwnedLinkPrefetchWanted(owned)) {
+    return Promise.reject(new DOMException("Prefetch is no longer wanted", "AbortError"));
+  }
+  const request = scheduleAppPrefetchFetch(
+    fetcher,
+    priority,
+    owned && (() => isOwnedLinkPrefetchWanted(owned)),
+  );
+  owned?.requests.push(request);
+  return request;
+}
+
+/**
+ * Registers the promise cached for `owned`, which reusing Links join. Owners
+ * are registered here, not in `createOwnedLinkPrefetch`, since a cache hit
+ * returns before sending anything.
+ */
+function trackOwnedLinkPrefetch(
+  owned: OwnedLinkPrefetch | undefined,
+  fetchPromise: Promise<Response>,
+): void {
+  if (owned === undefined) return;
+  for (const owner of owned.owners) owner.ownedPrefetches.add(owned);
+  owned.claimable = fetchPromise;
+  ownedLinkPrefetches.set(fetchPromise, owned);
+  const settle = (failed: boolean) => {
+    // Only work that can still be cancelled is joined.
+    ownedLinkPrefetches.delete(fetchPromise);
+    for (const owner of owned.owners) {
+      owner.ownedPrefetches.delete(owned);
+      // A Link that came back while the dropped prefetch was still settling
+      // joined it instead of starting a fresh one.
+      if (failed && owned.droppedAt !== undefined && owner.isVisible) {
+        scheduleVisibleAppPrefetch(owner);
+      }
+    }
+    owned.owners.clear();
+  };
+  fetchPromise.then(
+    () => settle(false),
+    () => settle(true),
+  );
+}
+
+function joinOwnedLinkPrefetch(
+  fetchPromise: Promise<Response> | undefined,
+  owner: LinkPrefetchInstance | undefined,
+): void {
+  const owned = fetchPromise && ownedLinkPrefetches.get(fetchPromise);
+  if (!owned || owner === undefined) return;
+  owned.owners.add(owner);
+  owner.ownedPrefetches.add(owned);
+}
+
+/** Called when a Link leaves the viewport or unmounts. */
+function releaseOwnedLinkPrefetches(instance: LinkPrefetchInstance): void {
+  instance.leaveCount += 1;
+  for (const owned of instance.ownedPrefetches) {
+    owned.owners.delete(instance);
+    if (owned.droppedAt !== undefined || hasVisibleOwner(owned)) continue;
+    // Dropped even while claimed, so only claims made before now keep it alive.
+    owned.droppedAt = getAppPrefetchFetchClaimSequence();
+    if (isAppPrefetchFetchClaimed(owned.claimable)) continue;
+    for (const request of owned.requests) cancelQueuedAppPrefetchFetch(request);
+  }
+  instance.ownedPrefetches.clear();
+}
+
 function drainVisibleAppPrefetchQueue(): void {
   visibleAppPrefetchDrainScheduled = false;
   while (true) {
@@ -838,7 +1079,7 @@ function drainVisibleAppPrefetchQueue(): void {
     if (!instance) return;
     instance.queuedViewportPrefetch = false;
     if (!instance.isVisible || instance.routerMode !== "app") continue;
-    prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref);
+    prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref, undefined, instance);
   }
 }
 
@@ -864,12 +1105,32 @@ function setVisibleLinkPrefetch(instance: LinkPrefetchInstance, isVisible: boole
     instance.viewportPrefetched = true;
   } else {
     visibleLinkPrefetches.delete(instance);
+    releaseOwnedLinkPrefetches(instance);
   }
 }
 
+let visibleLinkPingRuntime: NavigationRuntime | null = null;
+
 function registerVisibleLinkPing(): void {
   if (typeof window === "undefined") return;
-  registerNavigationRuntimeFunctions({ pingVisibleLinks: pingVisibleLinkPrefetches });
+  // Registering validates the whole navigation runtime and copies its function
+  // table, so skip it while the runtime that already holds this ping is still
+  // the one installed on window, instead of repeating it for every Link mount.
+  // A malformed table still goes through registration, which replaces the
+  // runtime with a valid one.
+  const functions: unknown = visibleLinkPingRuntime?.functions;
+  if (
+    visibleLinkPingRuntime !== null &&
+    Reflect.get(window, NAVIGATION_RUNTIME_KEY) === visibleLinkPingRuntime &&
+    typeof functions === "object" &&
+    functions !== null &&
+    Reflect.get(functions, "pingVisibleLinks") === pingVisibleLinkPrefetches
+  ) {
+    return;
+  }
+  visibleLinkPingRuntime = registerNavigationRuntimeFunctions({
+    pingVisibleLinks: pingVisibleLinkPrefetches,
+  });
 }
 
 function pingVisibleLinkPrefetches(): void {
@@ -911,10 +1172,13 @@ function getDefaultLocale(): string | undefined {
 
 function getCurrentLocale(): string | undefined {
   if (typeof window !== "undefined") {
+    const domainLocales = getDomainLocales();
     return getCurrentBrowserLocale({
       basePath: __basePath,
-      domainLocales: getDomainLocales(),
-      hostname: getCurrentHostname(),
+      domainLocales,
+      // Only matched against configured domain locales; skip the location read
+      // when there are none.
+      hostname: domainLocales?.length ? getCurrentHostname() : undefined,
     });
   }
   return getI18nContext()?.locale;
@@ -998,31 +1262,22 @@ function applyLocaleToHref(href: string, locale: string | false | undefined): st
   return addLocalePrefix(href, resolvedLocale, defaultLocale);
 }
 
-/**
- * For the `<Link href="/blog/[slug]" as="/blog/test-post">` case, project the
- * bracket-pattern href + the resolved `as` back into a concrete route URL the
- * Pages Router can fetch (`/blog/test-post`). Returns null when:
- *   - `href` has no bracket params (already concrete; the existing forwarding
- *     path works as-is)
- *   - interpolation fails because a required param could not be resolved
- *     (caller falls back to `as`, matching pre-PR behavior)
- *
- * The query for interpolation is the href's own query — `as` is the matcher
- * input rather than the source of param values. For string hrefs the search
- * portion is parsed into the query record; for object hrefs we take
- * `href.query` directly.
- */
-function resolveConcreteRouteHref(href: LinkProps["href"], as: string | undefined): string | null {
+/** Resolve a dynamic route pattern to the concrete URL used for prefetching. */
+function resolveConcreteRouteHref(href: string, as: string | undefined): string | null {
   if (typeof as !== "string") return null;
-  const hrefStr = typeof href === "string" ? href : resolveHref(href);
-  const projection = interpolateDynamicRouteHref(
-    hrefStr,
-    as,
-    typeof href === "string" || !href.query || typeof href.query === "string"
-      ? undefined
-      : (href.query as UrlQuery),
-  );
+  const projection = interpolateDynamicRouteHref(href, as);
   return projection?.href || null;
+}
+
+/** Point Link's internal anchor ref and the user's ref at the same node. */
+function setAnchorRefs(
+  internalRef: React.RefObject<HTMLAnchorElement | null>,
+  ref: React.Ref<HTMLAnchorElement> | undefined,
+  node: HTMLAnchorElement | null,
+): void {
+  internalRef.current = node;
+  if (typeof ref === "function") ref(node);
+  else if (ref) ref.current = node;
 }
 
 const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
@@ -1042,15 +1297,14 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     legacyBehavior = false,
     passHref = false,
     transitionTypes: _transitionTypes,
-    ...rest
+    locale,
+    ...anchorProps
   },
   forwardedRef,
 ) {
   const pagesRouter = useContext(RouterContext);
-  const asHref = as === undefined ? undefined : resolveHref(as);
-  const hrefStr = resolveHref(href);
-  // Extract locale from rest props
-  const { locale, ...restWithoutLocale } = rest;
+  const hrefStr = resolvePagesLinkValue(href, pagesRouter);
+  const asHref = as === undefined ? undefined : resolvePagesLinkValue(as, pagesRouter);
 
   // Next.js parity: in legacyBehavior, a string or number child is wrapped in
   // a plain <a> so the cloneElement path below has an element to clone. The
@@ -1062,32 +1316,8 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     children = React.createElement("a", null, childrenProp);
   }
 
-  // If `as` is provided, use it as the actual URL (legacy Next.js pattern
-  // where href is a route pattern like "/user/[id]" and as is "/user/1").
-  // Pages Router object hrefs with dynamic segments implicitly derive the
-  // same pair: the bracket-pattern href is retained for the router while the
-  // interpolated URL is rendered and displayed. This is gated on the mounted
-  // Pages Router context because App Router intentionally rejects dynamic
-  // href patterns instead of interpolating them.
-  // The rendered anchor / prefetch / locale / trailingSlash / basePath math
-  // all run on the display value below; a concrete route-pattern href is
-  // retained as `routeHrefRaw` so the Pages Router click branch can forward
-  // the (href, as) pair to `router.push/replace` and preserve upstream
-  // semantics (popstate fetches by href; same-asPath clicks coerce to
-  // replaceState). When `as` is absent, routeHrefRaw === rawResolvedHref.
-  //
-  // Dynamic-route case: when `href` is a bracket pattern like "/blog/[slug]"
-  // and `as` is the resolved display URL, the raw `href` itself is NOT
-  // server-routable — the Pages Router data endpoint and HTML fetch would
-  // both target `/_next/data/<id>/blog/[slug].json` and `/blog/[slug]`. Run
-  // it through the Next.js `interpolateAs` helper (extracts params from `as`
-  // when href and as differ, otherwise falls back to the href's own query)
-  // to get a concrete URL the router can fetch. If interpolation fails (a
-  // required param could not be resolved), fall back to `as` so behavior
-  // matches the pre-PR documented use of `as` as the navigation target.
-  // Mirrors Next.js' Router.change(): `getRouteRegex` + `interpolateAs`
-  // computes `resolvedAs` for the dynamic-route branch (packages/next/src/
-  // shared/lib/router/router.ts around L987).
+  // Keep Next.js's route/display split: Router receives the normalized route
+  // pattern plus `as`, while prefetching uses an interpolated concrete URL.
   const hrefForImplicitInterpolation = isAbsoluteOrProtocolRelativeUrl(hrefStr)
     ? hrefStr.startsWith("//")
       ? null
@@ -1100,41 +1330,22 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     hrefForImplicitInterpolation !== null
       ? resolveDynamicRouteHref(hrefForImplicitInterpolation)
       : null;
-  const dynamicRouteHref = implicitDynamicRouteHref
-    ? { ...implicitDynamicRouteHref, href: hrefStr }
-    : null;
-  const pagesAsHref = asHref ?? dynamicRouteHref?.as;
+  const pagesAsHref = asHref ?? implicitDynamicRouteHref?.as;
   const unresolvedHref = pagesAsHref ?? hrefStr;
-  const rawResolvedHref =
-    typeof unresolvedHref === "string" &&
-    unresolvedHref.startsWith("#") &&
-    !getNavigationRuntime()?.functions.navigate
+  const resolvedHref =
+    unresolvedHref.startsWith("#") && !hasLinkAppNavigationRuntime()
       ? resolvePagesQueryOnlyHref(unresolvedHref)
       : unresolvedHref;
   const concreteRouteHref = HAS_PAGES_ROUTER
-    ? resolveConcreteRouteHref(
-        dynamicRouteHref ? (hrefForImplicitInterpolation ?? href) : href,
-        pagesAsHref,
-      )
+    ? resolveConcreteRouteHref(hrefForImplicitInterpolation ?? hrefStr, pagesAsHref)
     : null;
-  const routeHrefRaw = dynamicRouteHref?.href ?? concreteRouteHref ?? hrefStr;
+  const routeHrefRaw = hrefStr;
   const prefetchRouteHrefRaw = concreteRouteHref ?? routeHrefRaw;
   const hasPagesHrefAsPair =
-    HAS_PAGES_ROUTER &&
-    typeof pagesAsHref === "string" &&
-    typeof routeHrefRaw === "string" &&
-    pagesAsHref !== routeHrefRaw;
-
-  // Mirror Next.js: emit a console.error when the href contains repeated
-  // forward-slashes (e.g. "/foo//bar") or backslashes, and then normalize the
-  // href so navigation targets the collapsed path rather than the raw one.
-  // See packages/next/src/client/resolve-href.ts.
-  const resolvedHref =
-    typeof rawResolvedHref === "string"
-      ? warnAndNormalizeRepeatedSlashesInHref(rawResolvedHref)
-      : rawResolvedHref;
-
-  const isDangerous = typeof resolvedHref === "string" && isDangerousScheme(resolvedHref);
+    HAS_PAGES_ROUTER && pagesAsHref !== undefined && pagesAsHref !== routeHrefRaw;
+  const isDangerous = isDangerousScheme(resolvedHref);
+  const isRouteDangerous = isDangerousScheme(prefetchRouteHrefRaw);
+  const isPrefetchDangerous = isDangerous || (pagesRouter !== null && isRouteDangerous);
 
   // Apply locale prefix if specified (safe even for dangerous hrefs since we
   // won't use the result when isDangerous is true)
@@ -1147,7 +1358,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   const normalizedHref = normalizePathTrailingSlash(localizedHref, __trailingSlash);
   const normalizedRouteHref = hasPagesHrefAsPair
     ? normalizePathTrailingSlash(
-        applyLocaleToHref(isDangerous ? "/" : prefetchRouteHrefRaw, locale),
+        applyLocaleToHref(isRouteDangerous ? "/" : prefetchRouteHrefRaw, locale),
         __trailingSlash,
       )
     : normalizedHref;
@@ -1160,27 +1371,45 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     __trailingSlash,
   );
 
+  // On the server, everything below only allocates: effects never run, event
+  // handlers and refs are not rendered, and no navigation can be pending. Pages
+  // render many links, so skip straight to the markup. The client never takes
+  // this branch, so its renders always call every hook, and a server render
+  // never renders the same Link again with different props. legacyBehavior
+  // passes the handlers to the child, which a custom child component can
+  // observe, and a dangerous href warns in development, so both keep the full
+  // path.
+  /* oxlint-disable eslint-plugin-react-hooks/rules-of-hooks -- the early return below never happens on the client. */
+  if (isServer && !legacyBehavior && !isDangerous) {
+    return (
+      // Like the client's per-link value: never pending, and its own object.
+      <LinkStatusContext.Provider value={{ pending: false }}>
+        <a href={fullHref} {...anchorProps}>
+          {children}
+        </a>
+      </LinkStatusContext.Provider>
+    );
+  }
+
   // Track pending state for useLinkStatus()
+  // Pending writes are never gated on the effect being mounted: a <Link> whose
+  // navigation hides it in a BFCache Activity runs its effect cleanup but keeps
+  // its state, and must still settle to idle before it is shown again. Next.js
+  // gets this from useOptimistic reverting when the transition ends; React drops
+  // updates to a truly unmounted component.
   const [pending, setPending] = useState(false);
-  const mountedRef = useRef(true);
   const pendingPagesIntentPrefetchRef = useRef<(() => void) | null>(null);
   // Stable setter so the global navigation registry can reset this link's
   // pending state from another navigation without depending on render identity.
-  const setPendingRef = useRef<PendingLinkSetter | null>(null);
-  if (setPendingRef.current === null) {
-    setPendingRef.current = (next: boolean) => {
-      if (mountedRef.current) setPending(next);
-    };
-  }
+  const setPendingRef = useRef<PendingLinkSetter>(setPending);
   useEffect(() => {
-    mountedRef.current = true;
     const setter = setPendingRef.current;
     return () => {
-      mountedRef.current = false;
       pendingPagesIntentPrefetchRef.current?.();
       pendingPagesIntentPrefetchRef.current = null;
-      // Drop our setter from the global registry on unmount so a later
-      // navigation never calls into an unmounted component.
+      // Drop our setter from the global registry on unmount or BFCache hide,
+      // like Next.js's unmountLinkForCurrentNavigation. A navigation this link
+      // started still settles it through its own completion handler.
       if (setter) clearLinkForCurrentNavigation(setter);
     };
   }, []);
@@ -1196,33 +1425,35 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   const prefetchRouterMode = getLinkPrefetchRouterMode();
   const isShallowPagesLink = prefetchRouterMode === "pages" && shallow;
   const effectivePrefetchProp = isShallowPagesLink ? false : prefetchProp;
-  const prefetchMode = resolveLinkPrefetchMode(effectivePrefetchProp, isDangerous);
+  const prefetchMode = resolveLinkPrefetchMode(effectivePrefetchProp, isPrefetchDangerous);
   const shouldViewportPrefetch = canLinkPrefetch({
     nodeEnv: process.env.NODE_ENV,
     prefetch: effectivePrefetchProp,
-    isDangerous,
+    isDangerous: isPrefetchDangerous,
   });
 
   const setRefs = useCallback(
-    (node: HTMLAnchorElement | null) => {
-      internalRef.current = node;
-      if (typeof forwardedRef === "function") forwardedRef(node);
-      else if (forwardedRef)
-        (forwardedRef as React.MutableRefObject<HTMLAnchorElement | null>).current = node;
-    },
+    (node: HTMLAnchorElement | null) => setAnchorRefs(internalRef, forwardedRef, node),
     [forwardedRef],
   );
 
-  useEffect(() => {
+  // A layout effect, so unmounting releases the Link's queued prefetches in the
+  // commit that detaches it (Next.js unmounts from its ref callback), not in a
+  // later passive effect that a free prefetch slot could beat.
+  useLayoutEffect(() => {
     if (!shouldViewportPrefetch || typeof window === "undefined") return;
     const node = internalRef.current;
     if (!node) return;
 
-    const hrefToPrefetch = getLinkPrefetchHref({
-      href: normalizedHref,
-      basePath: __basePath,
-      currentOrigin: window.location.origin,
-    });
+    // getLinkPrefetchHref() returns relative hrefs unchanged, so only read the
+    // window origin for absolute ones.
+    const hrefToPrefetch = isAbsoluteOrProtocolRelativeUrl(normalizedHref)
+      ? getLinkPrefetchHref({
+          href: normalizedHref,
+          basePath: __basePath,
+          currentOrigin: window.location.origin,
+        })
+      : normalizedHref;
     if (hrefToPrefetch == null) return;
 
     const observer = getSharedObserver();
@@ -1234,6 +1465,8 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       isVisible: false,
       locale,
       mode: prefetchMode,
+      ownedPrefetches: new Set(),
+      leaveCount: 0,
       pagesRouteHref:
         normalizedRouteHref === normalizedHref
           ? undefined
@@ -1254,6 +1487,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       observedLinkPrefetches.delete(node);
       visibleLinkPrefetches.delete(instance);
       instance.isVisible = false;
+      releaseOwnedLinkPrefetches(instance);
     };
   }, [
     shouldViewportPrefetch,
@@ -1270,7 +1504,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       !canLinkIntentPrefetch({
         nodeEnv: process.env.NODE_ENV,
         prefetch: effectivePrefetchProp,
-        isDangerous,
+        isDangerous: isPrefetchDangerous,
         routerMode: prefetchRouterMode,
       })
     ) {
@@ -1293,7 +1527,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     );
   }, [
     effectivePrefetchProp,
-    isDangerous,
+    isPrefetchDangerous,
     isShallowPagesLink,
     prefetchMode,
     prefetchRouterMode,
@@ -1384,7 +1618,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
 
     e.preventDefault();
 
-    const hasAppNavigationRuntime = Boolean(getNavigationRuntime()?.functions.navigate);
+    const hasAppNavigationRuntime = hasLinkAppNavigationRuntime();
     const pagesNavigateHref =
       HAS_PAGES_ROUTER && resolvedHref.startsWith("?")
         ? resolvePagesLinkNavigationHref(resolvedHref, locale)
@@ -1400,10 +1634,11 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // Resolve relative hrefs (#hash, ?query) for onNavigate and the navigation fallback.
     // Pages query-only links must use the rewrite-aware target resolved above,
     // so callbacks and router-error fallback agree with the actual navigation.
-    const absoluteFullHref = toBrowserNavigationHref(
+    const absoluteFullHref = toCanonicalBrowserNavigationHref(
       hasAppNavigationRuntime ? navigateHref : pagesNavigateHref,
       window.location.href,
       __basePath,
+      __trailingSlash,
     );
 
     // Call onNavigate callback if provided (Next.js 16 View Transitions support)
@@ -1414,6 +1649,8 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         const navEvent: NavigateEvent = {
           url: navUrl,
           preventDefault() {
+            // False positive: https://github.com/oxc-project/oxc/issues/28401
+            // oxlint-disable-next-line react/immutability -- This flag is local to each click.
             prevented = true;
           },
           get defaultPrevented() {
@@ -1474,7 +1711,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       React.startTransition(() => {
         void navigateClientSide(navigateHref, replace ? "replace" : "push", scroll, false).finally(
           () => {
-            if (mountedRef.current) setPending(false);
+            setPending(false);
             if (setter) clearLinkForCurrentNavigation(setter);
           },
         );
@@ -1508,8 +1745,6 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     }
   };
 
-  const anchorProps = restWithoutLocale;
-
   const linkStatusValue = React.useMemo(() => ({ pending }), [pending]);
 
   // Block dangerous URI schemes (javascript:, data:, vbscript:).
@@ -1541,23 +1776,20 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       }>;
       const childOnClick = child.props.onClick;
       const childRef = child.props.ref;
-      const setDangerousRefs = (node: HTMLAnchorElement | null): void => {
-        internalRef.current = node;
-        if (typeof childRef === "function") {
-          childRef(node);
-        } else if (childRef) {
-          (childRef as React.MutableRefObject<HTMLAnchorElement | null>).current = node;
-        }
-      };
+      const setDangerousRefs = (node: HTMLAnchorElement | null): void =>
+        setAnchorRefs(internalRef, childRef, node);
+      // Next.js also clones the legacy child and merges its ref during render.
+      // oxlint-disable-next-line react/refs -- preserve the Next.js legacy Link contract
+      const dangerousChild = React.cloneElement(child, {
+        ref: setDangerousRefs,
+        onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+          if (childOnClick) childOnClick(event);
+          reportBlockedDangerousNavigation();
+        },
+      });
       return (
         <LinkStatusContext.Provider value={linkStatusValue}>
-          {React.cloneElement(child, {
-            ref: setDangerousRefs,
-            onClick: (event: MouseEvent<HTMLAnchorElement>) => {
-              if (childOnClick) childOnClick(event);
-              reportBlockedDangerousNavigation();
-            },
-          })}
+          {dangerousChild}
         </LinkStatusContext.Provider>
       );
     }
@@ -1619,14 +1851,8 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // `ref` is a regular prop on the element. Merge with our intersection
     // observer ref via `setRefs` so prefetching still works.
     const childRef = childPropsExisting.ref;
-    const setLegacyRefs = (node: HTMLAnchorElement | null): void => {
-      internalRef.current = node;
-      if (typeof childRef === "function") {
-        childRef(node);
-      } else if (childRef) {
-        (childRef as React.MutableRefObject<HTMLAnchorElement | null>).current = node;
-      }
-    };
+    const setLegacyRefs = (node: HTMLAnchorElement | null): void =>
+      setAnchorRefs(internalRef, childRef, node);
     const clonedProps: Record<string, unknown> = {
       ref: setLegacyRefs,
       onClick: (event: MouseEvent<HTMLAnchorElement>) => {
@@ -1649,10 +1875,11 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     if (shouldForwardHref) {
       clonedProps.href = fullHref;
     }
+    // Next.js also clones the legacy child and merges its ref during render.
+    // oxlint-disable-next-line react/refs -- preserve the Next.js legacy Link contract
+    const clonedChild = React.cloneElement(child, clonedProps);
     return (
-      <LinkStatusContext.Provider value={linkStatusValue}>
-        {React.cloneElement(child, clonedProps)}
-      </LinkStatusContext.Provider>
+      <LinkStatusContext.Provider value={linkStatusValue}>{clonedChild}</LinkStatusContext.Provider>
     );
   }
 
@@ -1670,6 +1897,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       </a>
     </LinkStatusContext.Provider>
   );
+  /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
 });
 
 export default Link;

@@ -1,10 +1,17 @@
 import type { NextI18nConfig } from "../config/next-config.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { applyMiddlewareRequestHeaders, setHeadersContext } from "vinext/shims/headers";
-import { setNavigationContext } from "vinext/shims/navigation";
+import { setNavigationContext } from "vinext/shims/navigation-context-accessors";
 import { FLIGHT_HEADERS, VINEXT_MW_CTX_HEADER } from "./headers.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
-import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import {
+  MIDDLEWARE_OVERRIDE_HEADERS,
+  MIDDLEWARE_REQUEST_HEADER_PREFIX,
+} from "../utils/protocol-headers.js";
+import {
+  mergeMiddlewareResponseHeaders,
+  withExternalRewriteResponseHeaders,
+} from "./middleware-response-headers.js";
 import {
   executeMiddleware,
   type MiddlewareModule,
@@ -37,7 +44,14 @@ export type ApplyAppMiddlewareOptions = {
   /** An App Router-created body branch dedicated to middleware. */
   middlewareRequest?: Request;
   module: MiddlewareModule;
+  /**
+   * False reports an external rewrite as `externalRewrite` without proxying
+   * it, for a caller that discards any response middleware gives.
+   */
+  proxyExternalRewrite?: boolean;
   request: Request;
+  /** Forwarded to `executeMiddleware`. */
+  restoreLocaleRootTrailingSlash?: boolean;
   validateExternalRewriteRequest?: () => Promise<Response | null>;
   /**
    * Forwarded to `executeMiddleware` so the NextRequest exposes a NextURL with
@@ -46,21 +60,46 @@ export type ApplyAppMiddlewareOptions = {
    * `trailingSlash`.
    */
   trailingSlash?: boolean;
+  /** next.config `skipTrailingSlashRedirect`, forwarded to `executeMiddleware`. */
+  skipTrailingSlashRedirect?: boolean;
 };
 
 export type ApplyAppMiddlewareResult =
   | {
       kind: "continue";
       cleanPathname: string;
+      /** Present on real middleware results; optional for older generated callers. */
+      matched?: boolean;
+      /** True when this pathname can match middleware for some request context. */
+      pathnameEligible?: boolean;
       rewritten: boolean;
+      /** False when a same-origin rewrite target was outside the basePath. */
+      rewriteHadBasePath?: boolean;
       search: string | null;
     }
   | {
       kind: "response";
+      /**
+       * True when `response` proxies a middleware external rewrite. It carries
+       * middleware's headers, and the caller still stages next.config headers
+       * beneath them.
+       */
+      externalRewrite?: boolean;
+      /** Present on real middleware results; optional for older generated callers. */
+      matched?: boolean;
+      /** True when this pathname can match middleware for some request context. */
+      pathnameEligible?: boolean;
       response: Response;
+    }
+  | {
+      /** An external rewrite left unproxied, as `proxyExternalRewrite: false` asks. */
+      kind: "externalRewrite";
+      matched?: boolean;
+      pathnameEligible?: boolean;
     };
 
 type ForwardedMiddlewareContext = {
+  b?: unknown;
   h?: unknown;
   q?: unknown;
   r?: unknown;
@@ -144,6 +183,8 @@ function requestWithMiddlewareRequestHeaders(
     method: request.method,
     headers: nextHeaders,
     body: request.body,
+    // Keep observing client disconnects after the header override.
+    signal: request.signal,
   };
   if (request.body) {
     Object.defineProperty(init, "duplex", { value: "half", enumerable: true });
@@ -172,15 +213,54 @@ function restoreFlightHeaders(request: Request, source: Request): Request {
   return changed ? cloneRequestWithHeaders(request, headers) : request;
 }
 
+/**
+ * Middleware never sees the request's flight headers, so its request-header
+ * override can't list them. Like Next.js (`server/web/adapter.ts`: "Flight
+ * headers are not overridable / removable so they are applied at the end"),
+ * add the request's flight headers to a non-empty override.
+ */
+function keepFlightHeadersInOverride(middlewareHeaders: Headers, request: Request): void {
+  const overrideHeaders = middlewareHeaders.get(MIDDLEWARE_OVERRIDE_HEADERS);
+  if (!overrideHeaders) return;
+
+  const overwrittenHeaders: string[] = [];
+  for (const name of FLIGHT_HEADERS) {
+    const value = request.headers.get(name);
+    if (value !== null) {
+      middlewareHeaders.set(`${MIDDLEWARE_REQUEST_HEADER_PREFIX}${name}`, value);
+      overwrittenHeaders.push(name);
+    }
+  }
+  if (overwrittenHeaders.length > 0) {
+    middlewareHeaders.set(
+      MIDDLEWARE_OVERRIDE_HEADERS,
+      `${overrideHeaders},${overwrittenHeaders.join(",")}`,
+    );
+  }
+}
+
+/**
+ * The request an external rewrite forwards after middleware ran: the complete
+ * middleware request-header override, so deleted credentials stay deleted.
+ * Flight headers come from the original request, matching Next.js, which
+ * treats them as non-overridable.
+ */
+export function requestWithMiddlewareContextHeaders(
+  request: Request,
+  context: AppMiddlewareContext,
+): Request {
+  return restoreFlightHeaders(
+    requestWithMiddlewareRequestHeaders(request, context.requestHeaders ?? context.headers),
+    request,
+  );
+}
+
 export async function proxyExternalMiddlewareRewrite(
   request: Request,
   rewriteUrl: string,
   context: AppMiddlewareContext,
 ): Promise<Response> {
-  const proxyRequest = restoreFlightHeaders(
-    requestWithMiddlewareRequestHeaders(request, context.requestHeaders ?? context.headers),
-    request,
-  );
+  const proxyRequest = requestWithMiddlewareContextHeaders(request, context);
   setHeadersContext(null);
   setNavigationContext(null);
 
@@ -189,22 +269,20 @@ export async function proxyExternalMiddlewareRewrite(
   const headers = new Headers(proxyResponse.headers);
   processMiddlewareHeaders(headers);
 
-  if (!context.headers) {
-    return new Response(proxyResponse.body, {
+  // Like Next.js, the upstream's headers replace middleware's.
+  const stagedHeaders = new Headers();
+  const middlewareHeaders = new Headers(context.headers ?? undefined);
+  processMiddlewareHeaders(middlewareHeaders);
+  mergeMiddlewareResponseHeaders(stagedHeaders, middlewareHeaders);
+  return withExternalRewriteResponseHeaders(
+    new Response(proxyResponse.body, {
       status: proxyResponse.status,
       statusText: proxyResponse.statusText,
       headers,
-    });
-  }
-
-  const middlewareHeaders = new Headers(context.headers);
-  processMiddlewareHeaders(middlewareHeaders);
-  mergeMiddlewareResponseHeaders(headers, middlewareHeaders);
-  return new Response(proxyResponse.body, {
-    status: proxyResponse.status,
-    statusText: proxyResponse.statusText,
-    headers,
-  });
+    }),
+    stagedHeaders,
+    middlewareHeaders.getSetCookie(),
+  );
 }
 
 function validationResponseWithMiddlewareHeaders(
@@ -229,7 +307,7 @@ function validationResponseWithMiddlewareHeaders(
 function applyForwardedMiddlewareContext(
   request: Request,
   context: AppMiddlewareContext,
-): { applied: boolean; rewriteUrl?: string } {
+): { applied: boolean; rewriteHadBasePath?: boolean; rewriteUrl?: string } {
   if (process.env.NODE_ENV === "production") {
     return { applied: false };
   }
@@ -257,7 +335,11 @@ function applyForwardedMiddlewareContext(
       context.status = data.s;
     }
     if (typeof data.r === "string" && data.r.length > 0) {
-      return { applied: true, rewriteUrl: data.r };
+      return {
+        applied: true,
+        rewriteHadBasePath: typeof data.b === "boolean" ? data.b : undefined,
+        rewriteUrl: data.r,
+      };
     }
     return { applied: true };
   } catch (e) {
@@ -270,18 +352,27 @@ export async function applyAppMiddleware(
   options: ApplyAppMiddlewareOptions,
 ): Promise<ApplyAppMiddlewareResult> {
   const forwarded = applyForwardedMiddlewareContext(options.request, options.context);
+  let matched = forwarded.applied;
+  let pathnameEligible = forwarded.applied;
   let cleanPathname = options.cleanPathname;
   let rewritten = false;
+  let rewriteHadBasePath: boolean | undefined;
   let search: string | null = null;
 
   if (forwarded.rewriteUrl) {
     try {
       if (isExternalMiddlewareRewrite(forwarded.rewriteUrl, options.request)) {
+        if (options.proxyExternalRewrite === false) {
+          if (options.middlewareRequest) cancelRequestBody(options.middlewareRequest);
+          return { kind: "externalRewrite", matched, pathnameEligible };
+        }
         const validationResponse = await options.validateExternalRewriteRequest?.();
         if (validationResponse) {
           if (options.middlewareRequest) cancelRequestBody(options.middlewareRequest);
           return {
             kind: "response",
+            matched,
+            pathnameEligible,
             response: validationResponseWithMiddlewareHeaders(validationResponse, options.context),
           };
         }
@@ -289,6 +380,9 @@ export async function applyAppMiddleware(
         const externalRequest = options.externalRewriteRequest ?? options.request;
         return {
           kind: "response",
+          externalRewrite: true,
+          matched,
+          pathnameEligible,
           response: await proxyExternalMiddlewareRewrite(
             externalRequest,
             forwarded.rewriteUrl,
@@ -299,6 +393,7 @@ export async function applyAppMiddleware(
       const rewriteParsed = new URL(forwarded.rewriteUrl, options.request.url);
       cleanPathname = rewriteParsed.pathname;
       rewritten = true;
+      rewriteHadBasePath = forwarded.rewriteHadBasePath;
       search = rewriteParsed.search;
     } catch (e) {
       console.error("[vinext] Failed to apply forwarded middleware rewrite:", e);
@@ -325,8 +420,16 @@ export async function applyAppMiddleware(
         isProxy: options.isProxy,
         module: options.module,
         normalizedPathname: cleanPathname,
+        onMatch() {
+          matched = true;
+        },
+        onPathMatch() {
+          pathnameEligible = true;
+        },
         requestBodyAlreadyIsolated: true,
         request: middlewareRequest,
+        restoreLocaleRootTrailingSlash: options.restoreLocaleRootTrailingSlash,
+        skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
         trailingSlash: options.trailingSlash,
       });
     } finally {
@@ -339,12 +442,22 @@ export async function applyAppMiddleware(
     if (!result.continue) {
       cancelRequestBody(options.request);
       if (result.redirectUrl) {
-        return { kind: "response", response: responseFromMiddlewareRedirect(result) };
+        return {
+          kind: "response",
+          matched,
+          pathnameEligible,
+          response: responseFromMiddlewareRedirect(result),
+        };
       }
       if (result.response) {
-        return { kind: "response", response: result.response };
+        return { kind: "response", matched, pathnameEligible, response: result.response };
       }
-      return { kind: "response", response: internalServerErrorResponse() };
+      return {
+        kind: "response",
+        matched,
+        pathnameEligible,
+        response: internalServerErrorResponse(),
+      };
     }
 
     if (result.responseHeaders) {
@@ -360,16 +473,24 @@ export async function applyAppMiddleware(
         options.context.status = result.rewriteStatus;
       }
       if (isExternalUrl(result.rewriteUrl)) {
+        if (options.proxyExternalRewrite === false) {
+          return { kind: "externalRewrite", matched, pathnameEligible };
+        }
         const validationResponse = await options.validateExternalRewriteRequest?.();
         if (validationResponse) {
           return {
             kind: "response",
+            matched,
+            pathnameEligible,
             response: validationResponseWithMiddlewareHeaders(validationResponse, options.context),
           };
         }
         const externalRequest = options.externalRewriteRequest ?? options.request;
         return {
           kind: "response",
+          externalRewrite: true,
+          matched,
+          pathnameEligible,
           response: await proxyExternalMiddlewareRewrite(
             externalRequest,
             result.rewriteUrl,
@@ -380,6 +501,7 @@ export async function applyAppMiddleware(
       const rewriteParsed = new URL(result.rewriteUrl, middlewareRequest.url);
       cleanPathname = rewriteParsed.pathname;
       rewritten = true;
+      rewriteHadBasePath = result.rewriteHadBasePath;
       search = rewriteParsed.search;
     }
   }
@@ -390,11 +512,20 @@ export async function applyAppMiddleware(
 
   if (options.context.headers || options.context.requestHeaders) {
     options.context.requestHeaders ??= new Headers(options.context.headers!);
+    keepFlightHeadersInOverride(options.context.requestHeaders, options.request);
     applyMiddlewareRequestHeaders(options.context.requestHeaders);
   }
   if (options.context.headers) {
     processMiddlewareHeaders(options.context.headers);
   }
 
-  return { kind: "continue", cleanPathname, rewritten, search };
+  return {
+    kind: "continue",
+    cleanPathname,
+    matched,
+    pathnameEligible,
+    rewritten,
+    rewriteHadBasePath,
+    search,
+  };
 }

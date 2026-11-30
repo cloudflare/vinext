@@ -1,7 +1,9 @@
 import type { RenderObservation } from "../server/cache-proof.js";
+import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import {
   readCacheControlNumberField,
   readCacheControlRevalidateField,
+  readCacheTimestamp,
 } from "../utils/cache-control-metadata.js";
 
 export type CacheHandlerValue = {
@@ -49,6 +51,13 @@ export type CachedAppPageValue = {
   rscData: ArrayBuffer | undefined;
   headers: Record<string, string | string[]> | undefined;
   postponed: string | undefined;
+  /**
+   * Set by a read-only adapter whose entries are build-time prerenders. A
+   * prerender that reads the query is skipped as dynamic, so such an entry
+   * serves every query without a render observation, as Next.js serves its
+   * static output.
+   */
+  prerendered?: true;
   renderObservation?: RenderObservation;
   status: number | undefined;
 };
@@ -124,7 +133,6 @@ type MemoryEntry = {
 };
 
 const DEFAULT_MEMORY_CACHE_MAX_SIZE = 50 * 1024 * 1024;
-const MAX_REVALIDATED_TAG_ENTRIES = 10_000;
 
 type MemoryCacheHandlerOptions = Pick<CacheHandlerContext, "maxMemoryCacheSize"> & {
   cacheMaxMemorySize?: number;
@@ -195,9 +203,18 @@ function readPositiveNumberField(
   return typeof value === "number" && value > 0 ? value : undefined;
 }
 
+/**
+ * When a revalidated tag's entries turn stale and when they expire, like
+ * Next.js's tags manifest (server/lib/incremental-cache/tags-manifest.external.ts).
+ */
+type TagManifestEntry = {
+  stale?: number;
+  expired?: number;
+};
+
 export class MemoryCacheHandler implements CacheHandler {
   private store = new Map<string, MemoryEntry>();
-  private tagRevalidatedAt = new Map<string, number>();
+  private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
 
@@ -237,24 +254,23 @@ export class MemoryCacheHandler implements CacheHandler {
     const entry = this.store.get(key);
     if (!entry) return null;
 
+    const now = Date.now();
+    let hasStaleTag = false;
     for (const tag of entry.tags) {
-      const revalidatedAt = this.tagRevalidatedAt.get(tag);
-      if (revalidatedAt && revalidatedAt >= entry.lastModified) {
+      if (this.isTagExpired(tag, entry.lastModified, now)) {
         this.deleteEntry(key);
         return null;
       }
+      hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
     for (const tag of readStringArrayField(ctx, "softTags")) {
-      const revalidatedAt = this.tagRevalidatedAt.get(tag);
-      if (revalidatedAt && revalidatedAt >= entry.lastModified) {
-        return null;
-      }
+      if (this.isTagExpired(tag, entry.lastModified, now)) return null;
+      hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
     this.touchEntry(key, entry);
 
-    const now = Date.now();
     if (entry.expireAt !== null && now > entry.expireAt) {
       return {
         lastModified: entry.lastModified,
@@ -268,6 +284,7 @@ export class MemoryCacheHandler implements CacheHandler {
     const requestedRevalidateAt =
       requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
     const isStale =
+      hasStaleTag ||
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
       (requestedRevalidateAt !== null && now > requestedRevalidateAt);
 
@@ -313,7 +330,7 @@ export class MemoryCacheHandler implements CacheHandler {
     }
     if (effectiveRevalidate === 0) return;
 
-    const now = Date.now();
+    const now = readCacheTimestamp(ctx, Date.now());
     const revalidateAt =
       typeof effectiveRevalidate === "number" && effectiveRevalidate > 0
         ? now + effectiveRevalidate * 1000
@@ -356,24 +373,92 @@ export class MemoryCacheHandler implements CacheHandler {
     this.evictLeastRecentlyUsed();
   }
 
-  async revalidateTag(tags: string | string[]): Promise<void> {
+  async revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void> {
     const tagList = Array.isArray(tags) ? tags : [tags];
     const now = Date.now();
+    // Invalidation is lazy, so a marker is the only thing keeping older
+    // entries from being served. Like Next.js's tags manifest, markers are
+    // never evicted: dropping one would revive every older entry it covers.
     for (const tag of tagList) {
-      this.tagRevalidatedAt.set(tag, now);
-      while (this.tagRevalidatedAt.size > MAX_REVALIDATED_TAG_ENTRIES) {
-        const oldest = this.tagRevalidatedAt.keys().next().value;
-        if (oldest === undefined) break;
-        this.tagRevalidatedAt.delete(oldest);
+      const existing = this.tagsManifest.get(tag) ?? {};
+      if (durations) {
+        // A cacheLife profile serves older entries stale while they
+        // revalidate, until its expire time passes.
+        this.tagsManifest.set(tag, {
+          ...existing,
+          stale: now,
+          ...(durations.expire === undefined ? {} : { expired: now + durations.expire * 1000 }),
+        });
+      } else {
+        this.tagsManifest.set(tag, { ...existing, expired: now });
       }
     }
+  }
+
+  private isTagExpired(tag: string, lastModified: number, now: number): boolean {
+    const expired = this.tagsManifest.get(tag)?.expired;
+    return expired !== undefined && expired <= now && expired >= lastModified;
+  }
+
+  private isTagStale(tag: string, lastModified: number): boolean {
+    const stale = this.tagsManifest.get(tag)?.stale;
+    return stale !== undefined && stale > lastModified;
   }
 
   resetRequestCache(): void {}
 }
 
 const HANDLER_KEY = Symbol.for("vinext.cacheHandler");
+const CONFIGURED_HANDLER_KEY = Symbol.for("vinext.configuredCacheHandler");
+const EXPLICIT_HANDLER_KEY = Symbol.for("vinext.explicitCacheHandler");
+const LAZY_HANDLER_KEY = Symbol.for("vinext.lazyCacheHandler");
 const globalHandlers = globalThis as unknown as Record<PropertyKey, CacheHandler>;
+
+class LazyDataCacheHandler implements CacheHandler {
+  private resolved: Promise<CacheHandler> | undefined;
+  private loadedHandler: CacheHandler | undefined;
+
+  constructor(private readonly load: () => Promise<void>) {}
+
+  private resolve(): Promise<CacheHandler> {
+    return (this.resolved ??= shareIsolatePromise(
+      this.load().then(() => {
+        const registered = globalHandlers[HANDLER_KEY];
+        if (registered && registered !== this) {
+          this.loadedHandler = registered;
+          return registered;
+        }
+
+        const fallback = new MemoryCacheHandler();
+        globalHandlers[HANDLER_KEY] = fallback;
+        globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
+        delete globalHandlers[LAZY_HANDLER_KEY];
+        this.loadedHandler = fallback;
+        return fallback;
+      }),
+    ));
+  }
+
+  async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
+    return (await this.resolve()).get(key, ctx);
+  }
+
+  async set(
+    key: string,
+    data: IncrementalCacheValue | null,
+    ctx?: Record<string, unknown>,
+  ): Promise<void> {
+    await (await this.resolve()).set(key, data, ctx);
+  }
+
+  async revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void> {
+    await (await this.resolve()).revalidateTag(tags, durations);
+  }
+
+  resetRequestCache(): void {
+    this.loadedHandler?.resetRequestCache?.();
+  }
+}
 
 function getActiveHandler(): CacheHandler {
   return globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = new MemoryCacheHandler());
@@ -387,6 +472,45 @@ export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions)
 
 export function setDataCacheHandler(handler: CacheHandler): void {
   globalHandlers[HANDLER_KEY] = handler;
+  globalHandlers[EXPLICIT_HANDLER_KEY] = handler;
+  delete globalHandlers[LAZY_HANDLER_KEY];
+}
+
+/**
+ * Lazily keep the first declaratively configured handler shared across
+ * duplicated stage modules. Imperative setters remain able to replace it.
+ */
+export function registerDataCacheHandler(factory: () => CacheHandler): void {
+  if (
+    globalHandlers[EXPLICIT_HANDLER_KEY] !== undefined ||
+    globalHandlers[CONFIGURED_HANDLER_KEY] !== undefined
+  ) {
+    return;
+  }
+  const handler = factory();
+  if (
+    globalHandlers[EXPLICIT_HANDLER_KEY] !== undefined ||
+    globalHandlers[CONFIGURED_HANDLER_KEY] !== undefined
+  ) {
+    return;
+  }
+  globalHandlers[HANDLER_KEY] = handler;
+  globalHandlers[CONFIGURED_HANDLER_KEY] = handler;
+  delete globalHandlers[LAZY_HANDLER_KEY];
+}
+
+/** Register a lightweight proxy that imports the configured handler on first use. */
+export function registerLazyDataCacheHandler(load: () => Promise<void>): void {
+  if (
+    globalHandlers[EXPLICIT_HANDLER_KEY] !== undefined ||
+    globalHandlers[CONFIGURED_HANDLER_KEY] !== undefined ||
+    globalHandlers[LAZY_HANDLER_KEY] !== undefined
+  ) {
+    return;
+  }
+  const handler = new LazyDataCacheHandler(load);
+  globalHandlers[HANDLER_KEY] = handler;
+  globalHandlers[LAZY_HANDLER_KEY] = handler;
 }
 
 export function getDataCacheHandler(): CacheHandler {

@@ -4,86 +4,107 @@ import type { NavigationContext } from "vinext/shims/navigation";
 import type { AppPageCacheSetter } from "./isr-cache.js";
 import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { AppElementsWire, isAppElementsRecord, type AppOutgoingElements } from "./app-elements.js";
+import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
+import { internalServerErrorResponse } from "./http-error-responses.js";
+import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import { isBailoutToCSRError } from "vinext/shims/navigation-errors";
 import {
+  finalizeAppPageCacheabilityEvaluationResponse,
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
 } from "./app-page-cache-finalizer.js";
 import {
   buildAppPageFontLinkHeader,
   readAppPageBinaryStream,
+  resolveAppPageCaughtAccessBoundaries,
+  resolveAppPageShellSpecialError,
   resolveAppPageSpecialError,
+  resolveAppPageSpecialErrorStoredHeaders,
   teeAppPageRscStreamForCapture,
   type AppPageFontPreload,
   type AppPageSpecialError,
-  type LayoutClassificationOptions,
 } from "./app-page-execution.js";
-import { probeAppPageBeforeRender } from "./app-page-probe.js";
+import { createAppPageRscRenderStatusResolver } from "./app-page-rsc-render-status.js";
 import {
+  applyAppPageShellSpecialErrorStatus,
+  createAppPageStaticGenerationStatusCapture,
+  type AppPageStaticGenerationStatus,
+} from "./app-page-static-generation-status.js";
+import {
+  applyClientStaleTimeHeader,
+  applyEdgeRuntimeHeader,
   buildAppPageHtmlResponse,
   buildAppPageRscResponse,
   resolveAppPageHtmlResponsePolicy,
   resolveAppPageRscResponsePolicy,
+  resolveUncacheableCacheControl,
   type AppPageMiddlewareContext,
   type AppPageResponseTiming,
 } from "./app-page-response.js";
 import {
+  buildAppPageHtmlDocumentResponse,
   buildAppPageLinkHeader,
   createAppPageFontData,
   createAppPageRscErrorTracker,
-  deferUntilStreamConsumed,
+  createAppPageSsrErrorHandler,
+  deferAppPageRequestContextCleanup,
   renderAppPageHtmlStream,
   renderAppPageHtmlStreamWithRecovery,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
-import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
+import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import {
   createArtifactCompatibilityEnvelope,
   createArtifactCompatibilityGraphVersion,
   type ArtifactCompatibilityEnvelope,
 } from "./artifact-compatibility.js";
 import {
-  buildCacheVariantWithRouteBudget,
-  buildRenderObservation,
-  buildRenderRequestApiObservations,
-  createStaticLayoutArtifactReuseDecision,
-  DEFAULT_CACHE_VARIANT_BUDGET,
-  type StaticLayoutCacheProofOutputScope,
-} from "./cache-proof.js";
-import type {
-  ClientReuseManifestEntry,
-  ClientReuseManifestParseResult,
-  ClientReuseManifestSkipDisposition,
-  ClientReuseManifestTraceFields,
-} from "./client-reuse-manifest.js";
-import {
   applyCdnResponseHeaders,
+  isCdnResponsePolicyHeader,
   NEVER_CACHE_CONTROL,
   NO_STORE_CACHE_CONTROL,
 } from "./cache-control.js";
-import {
-  createClientReuseSkipTransportPlan,
-  createStaticLayoutClientReuseArtifactCompatibility,
-  createStaticLayoutClientReusePayloadHash,
-  createStaticLayoutClientReuseRouteId,
-  crossCheckClientReuseManifestEntryWithCache,
-} from "./skip-cache-proof.js";
 import {
   createAppPageHtmlOutputScope,
   createAppPageRenderObservation,
   createAppPageRscOutputScope,
   type AppPageRenderObservationState,
 } from "./app-page-render-observation.js";
-import type {
-  AppLayoutParamAccessTracker,
-  StaticLayoutObservationSkipRejection,
-} from "./app-layout-param-observation.js";
-import { getStaticLayoutObservationSkipRejection } from "./app-layout-param-observation.js";
-import { peekDynamicUsage } from "vinext/shims/headers";
-import { VINEXT_RSC_COMPLETION_METADATA_HEADER } from "./headers.js";
+import { isRenderDynamicLatched, peekDynamicUsage } from "vinext/shims/headers";
+import {
+  bindRequestContext,
+  preserveFullyBufferedBodyMetadata,
+} from "vinext/shims/unified-request-context";
+import { setCacheStateHeaders } from "./cache-headers.js";
+import {
+  VINEXT_DYNAMIC_STALE_TIME_HEADER,
+  VINEXT_RSC_COMPLETION_METADATA_HEADER,
+  VINEXT_RSC_REDIRECT_HEADER,
+} from "./headers.js";
+import {
+  applyPrerenderCacheLifeHeader,
+  applyPrerenderCacheTagsHeader,
+} from "./prerender-cache-life-header.js";
 import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
+import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
+import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
+import type { FrameworkSpan } from "./framework-tracer.js";
+import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
+import {
+  copyLinkHeaderProvenance,
+  getFrameworkLinkHeader,
+} from "./app-response-header-provenance.js";
+import {
+  getRouteCacheabilityCaptureOptions,
+  isRouteCacheabilityEvaluation,
+  recordRouteCacheabilityClientTraceMetadataMarker,
+} from "vinext/shims/cacheability-classification";
 
 type AppPageBoundaryOnError = (
   error: unknown,
@@ -98,8 +119,28 @@ type AppPageRequestCacheLife = {
   stale?: number;
 };
 
-type RenderAppPageLifecycleOptions = {
+type AppPageRenderableElement = ReactNode | Readonly<Record<string, ReactNode>>;
+
+type AppPageSpecialErrorRenderOptions = {
+  /**
+   * The document may be stored in place of the page's, so like a cache
+   * candidate's render it must not carry the request's query.
+   */
+  isCacheCandidate?: boolean;
+  /**
+   * The page's own document, in which parallel slot boundaries caught the
+   * error, to send in place of a fallback page.
+   */
+  caughtDocument?: Response;
+};
+
+type PreparedAppPageElement =
+  | { element: AppPageRenderableElement; response?: never }
+  | { element?: never; response: Response };
+
+type RenderAppPageLifecycleOptionsBase = {
   basePath?: string;
+  bypassInterceptionContextCache?: boolean;
   /**
    * Allow-list of OpenTelemetry propagation keys to emit as `<meta>` tags in
    * the SSR head. From `experimental.clientTraceMetadata` in `next.config`.
@@ -119,7 +160,17 @@ type RenderAppPageLifecycleOptions = {
   consumeRenderObservationState?: () => AppPageRenderObservationState;
   /** Read and clear any invalid dynamic usage error recorded during render (dev-only). */
   consumeInvalidDynamicUsageError?: () => unknown;
-  createRscOnErrorHandler: (pathname: string, routePath: string) => AppPageBoundaryOnError;
+  createRscOnErrorHandler: (
+    pathname: string,
+    routePath: string,
+    overrides?: AppRenderErrorContextOverrides,
+  ) => AppPageBoundaryOnError;
+  /**
+   * Whether the route's own boundaries catch its page's HTTP access fallback
+   * in the document, as for a route with parallel slots, which keep rendering
+   * beside them (see `resolveAppPageCaughtAccessBoundaries`).
+   */
+  catchesRouteSignals?: boolean;
   getFontLinks: () => string[];
   getFontPreloads: () => AppPageFontPreload[];
   getFontStyles: () => string[];
@@ -129,21 +180,35 @@ type RenderAppPageLifecycleOptions = {
   peekRequestCacheLife?: () => AppPageRequestCacheLife | null;
   getDraftModeCookieHeader: () => string | null | undefined;
   handlerStart: number;
-  hasCustomGlobalError?: boolean;
-  hasLoadingBoundary: boolean;
   dynamicStaleTimeSeconds?: number;
   isDynamicError: boolean;
   isDraftMode: boolean;
   isEdgeRuntime?: boolean;
   isForceDynamic: boolean;
   isForceStatic: boolean;
+  /**
+   * Whether Next.js would classify the route as static or SSG from its config
+   * (`isAppPageStaticEligible`). Other routes are never full-page cached.
+   */
+  isStaticEligible: boolean;
+  /**
+   * Production render that may be stored under a query-free key: SSR
+   * `useSearchParams()` waits until the render is known to be dynamic, and
+   * bails out to client rendering otherwise.
+   */
+  isCacheCandidate?: boolean;
   isProgressiveActionRender?: boolean;
   isPrerender?: boolean;
+  /** PPR routes send every RSC response as a 200. */
+  isRoutePPREnabled?: boolean;
   isSpeculativePrerender?: boolean;
+  /** Wait for the whole document before its first byte, as a prerender does. */
+  renderWholeDocument?: boolean;
   isProduction: boolean;
-  probePageBeforeRender?: boolean;
   omitPendingDynamicCacheState?: boolean;
   isRscRequest: boolean;
+  traceOperation?: "prerender" | "render";
+  onRenderComplete?: (completion: Promise<void>) => void;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey: (pathname: string) => string;
   isrRscKey: (
@@ -151,10 +216,11 @@ type RenderAppPageLifecycleOptions = {
     mountedSlotsHeader?: string | null,
     renderMode?: AppRscRenderMode,
     interceptionContext?: string | null,
+    interceptionId?: string | null,
   ) => string;
   isrSet: AppPageCacheSetter;
   interceptionContext?: string | null;
-  layoutCount: number;
+  interceptionId?: string | null;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   middlewareContext: AppPageMiddlewareContext;
   navigationParams: Record<string, unknown>;
@@ -164,8 +230,6 @@ type RenderAppPageLifecycleOptions = {
   abortPprFallbackShell?: () => void;
   rootParams?: RootParams;
   peekRenderObservationState?: () => AppPageRenderObservationState;
-  probeLayoutAt: (layoutIndex: number) => unknown;
-  probePage: () => unknown;
   expireSeconds?: number;
   formState?: ReactFormState | null;
   revalidateSeconds: number | null;
@@ -173,11 +237,10 @@ type RenderAppPageLifecycleOptions = {
     error: unknown,
     errorOrigin: "rsc" | "ssr",
   ) => Promise<Response | null>;
-  renderLayoutSpecialError: (
+  renderPageSpecialError: (
     specialError: AppPageSpecialError,
-    layoutIndex: number,
+    renderOptions?: AppPageSpecialErrorRenderOptions,
   ) => Promise<Response>;
-  renderPageSpecialError: (specialError: AppPageSpecialError) => Promise<Response>;
   renderToReadableStream: (
     element: ReactNode | AppOutgoingElements,
     options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
@@ -187,19 +250,21 @@ type RenderAppPageLifecycleOptions = {
     options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
   ) => Promise<{ prelude: ReadableStream<Uint8Array> }>;
   routePattern: string;
-  runWithSuppressedHookWarning<T>(probe: () => Promise<T>): Promise<T>;
   scriptNonce?: string;
-  clientReuseManifest?: ClientReuseManifestParseResult;
-  skipDisposition?: ClientReuseManifestSkipDisposition;
   mountedSlotsHeader?: string | null;
   renderedPathAndSearch?: string | null;
   renderMode?: AppRscRenderMode;
   waitUntil?: (promise: Promise<void>) => void;
-  // Per-layout observation tracker. Constructed in dispatch, consumed by the
-  // skip transport planner to reject layouts that are unsafe for static reuse.
-  layoutParamAccess?: AppLayoutParamAccessTracker;
-  element: ReactNode | Readonly<Record<string, ReactNode>>;
-  classification?: LayoutClassificationOptions | null;
+};
+
+type RenderAppPageLifecycleOptions = RenderAppPageLifecycleOptionsBase &
+  (
+    | { element: AppPageRenderableElement; prepareElement?: never }
+    | { element?: never; prepareElement: () => Promise<PreparedAppPageElement> }
+  );
+
+type ResolvedRenderAppPageLifecycleOptions = RenderAppPageLifecycleOptionsBase & {
+  element: AppPageRenderableElement;
 };
 
 function buildResponseTiming(
@@ -282,11 +347,143 @@ function applyRequestCacheLife(options: {
   return { expireSeconds, revalidateSeconds };
 }
 
+/**
+ * A render that is known dynamic is never cacheable: a route Next.js can't make
+ * static, draft mode, `force-dynamic`, `revalidate = 0`, or a dynamic API read
+ * before the response left the render. Responses that leave the render before
+ * its response policy, such as error boundaries and special errors, get the
+ * same header as the normal render. One not yet known dynamic is never stored
+ * either, and its body can still reach a dynamic API after its headers leave,
+ * so it is sent like a dynamic render (see resolveUnstoredEarlyResponseCacheControl
+ * for the responses that aren't).
+ */
+export function applyIneligibleRouteCachePolicy(
+  response: Response,
+  options: Pick<
+    RenderAppPageLifecycleOptions,
+    | "dynamicStaleTimeSeconds"
+    | "isDraftMode"
+    | "isDynamicError"
+    | "isForceDynamic"
+    | "isForceStatic"
+    | "isPrerender"
+    | "isProduction"
+    | "isProgressiveActionRender"
+    | "isRscRequest"
+    | "isStaticEligible"
+    | "middlewareContext"
+    | "peekDynamicUsage"
+    | "revalidateSeconds"
+    | "scriptNonce"
+  >,
+  requestCacheLife: AppPageRequestCacheLife | null = null,
+): Response {
+  const isRscRedirect = options.isRscRequest && response.headers.has(VINEXT_RSC_REDIRECT_HEADER);
+  const cacheControl =
+    resolveEarlyResponseCacheControl(options) ??
+    (isRscRedirect ? null : resolveUnstoredEarlyResponseCacheControl(response, options));
+  if (!cacheControl) {
+    // A layout's redirect answers once the layouts above it rendered, so a
+    // static RSC redirect carries their cacheLife stale bound like a
+    // prerender. As in Next.js, a known-dynamic redirect carries only
+    // `staleTimes.dynamic`.
+    const staleTimeSeconds = isRscRedirect
+      ? resolveClientStaleTimeSeconds(requestCacheLife)
+      : undefined;
+    if (staleTimeSeconds === undefined) return response;
+    const stamped = cloneForStamping(response);
+    applyClientStaleTimeHeader(stamped.headers, staleTimeSeconds);
+    return stamped;
+  }
+  // A streamed RSC redirect from a known-dynamic render carries the
+  // `staleTimes.dynamic` bound, so a prefetched redirect is not replayed past it.
+  const dynamicStaleTimeSeconds = isRscRedirect
+    ? (options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds())
+    : undefined;
+  // Middleware's own cache policy wins, as in the normal response builders.
+  // Only keep what this response already carries from it.
+  const middlewarePolicy = [...(options.middlewareContext.headers ?? [])].filter(
+    ([name, value]) => isCdnResponsePolicyHeader(name) && response.headers.get(name) === value,
+  );
+  const keepsMiddlewareCacheControl = middlewarePolicy.some(([name]) => name === "cache-control");
+  if (keepsMiddlewareCacheControl && dynamicStaleTimeSeconds === undefined) return response;
+  const stamped = cloneForStamping(response);
+  if (!keepsMiddlewareCacheControl) {
+    applyCdnResponseHeaders(stamped.headers, { cacheControl });
+    for (const [name, value] of middlewarePolicy) stamped.headers.set(name, value);
+  }
+  if (dynamicStaleTimeSeconds !== undefined) {
+    stamped.headers.set(VINEXT_DYNAMIC_STALE_TIME_HEADER, String(dynamicStaleTimeSeconds));
+  }
+  return stamped;
+}
+
+/** Some early responses have immutable headers, so stamp a copy. */
+function cloneForStamping(response: Response): Response {
+  const stamped = preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, response as ResponseInit),
+  );
+  copyLinkHeaderProvenance(response.headers, stamped.headers);
+  return stamped;
+}
+
+/** The known-dynamic branches of the RSC and HTML response policies, in their order. */
+function resolveEarlyResponseCacheControl(
+  options: Parameters<typeof applyIneligibleRouteCachePolicy>[1],
+): string | null {
+  const uncacheable = resolveUncacheableCacheControl(options.isProduction);
+  if (!options.isStaticEligible || options.isDraftMode || options.isForceDynamic) {
+    return uncacheable;
+  }
+  // The HTML policy checks nonce-bearing and progressive action renders next,
+  // and keeps them no-store whatever else they do.
+  if (!options.isRscRequest && (options.scriptNonce || options.isProgressiveActionRender)) {
+    return NO_STORE_CACHE_CONTROL;
+  }
+  // As in the HTML response policy, only force-static and dynamic = "error"
+  // without a revalidate period stay static after a dynamic API read.
+  const ignoresDynamicUsage =
+    (options.isForceStatic || options.isDynamicError) &&
+    (options.revalidateSeconds === null || options.revalidateSeconds === Infinity);
+  const isKnownDynamic =
+    options.revalidateSeconds === 0 ||
+    (!ignoresDynamicUsage && (options.peekDynamicUsage?.() ?? peekDynamicUsage()));
+  return isKnownDynamic ? uncacheable : null;
+}
+
+/**
+ * The normal render can still become a cache entry, so it sends its pending
+ * policy until the stream proves it static. An early response never does, and
+ * nothing checks it again, so one with a body takes the never-cache header
+ * unless it already carries a policy, such as middleware's. A force-static or
+ * dynamic = "error" render can't read the request, and dev and the build's
+ * prerender, which reads `no-store` as a dynamic render, keep no policy.
+ */
+function resolveUnstoredEarlyResponseCacheControl(
+  response: Response,
+  options: Parameters<typeof applyIneligibleRouteCachePolicy>[1],
+): string | null {
+  return options.isProduction &&
+    options.isPrerender !== true &&
+    !options.isForceStatic &&
+    !options.isDynamicError &&
+    response.body !== null &&
+    !response.headers.has("cache-control")
+    ? NEVER_CACHE_CONTROL
+    : null;
+}
+
 function resolveAppPageCacheWriteRevalidateSeconds(options: {
   isDynamicError: boolean;
   isForceStatic: boolean;
+  isStaticEligible: boolean;
   revalidateSeconds: number | null;
 }): number | null {
+  if (!options.isStaticEligible) {
+    return null;
+  }
+
   if (options.revalidateSeconds === null && (options.isForceStatic || options.isDynamicError)) {
     return Infinity;
   }
@@ -316,241 +513,6 @@ function createAppPageArtifactCompatibility(
     deploymentVersion: process.env.__VINEXT_BUILD_ID ?? null,
     rootBoundaryId,
   });
-}
-
-function readStringMetadata(
-  element: Readonly<Record<string, unknown>>,
-  key: string,
-): string | null {
-  const value = element[key];
-  return typeof value === "string" ? value : null;
-}
-
-function createStaticLayoutOutputScope(input: {
-  artifactCompatibility: ArtifactCompatibilityEnvelope;
-  element: Readonly<Record<string, unknown>>;
-  layoutId: string;
-}): StaticLayoutCacheProofOutputScope | null {
-  const routeId = readStringMetadata(input.element, AppElementsWire.keys.route);
-  if (routeId === null) return null;
-
-  return {
-    kind: "layout",
-    layoutId: input.layoutId,
-    rootBoundaryId: input.artifactCompatibility.rootBoundaryId,
-    routeId,
-  };
-}
-
-function createRenderAndSendSkipDisposition(): ClientReuseManifestSkipDisposition {
-  return {
-    code: "SKIP_MODEL_DISABLED",
-    enabled: false,
-    mode: "renderAndSend",
-  };
-}
-
-function rejectStaticLayoutObservation(
-  entry: ClientReuseManifestEntry,
-  code: StaticLayoutObservationSkipRejection["code"],
-  fields: ClientReuseManifestTraceFields = {},
-): ReturnType<typeof crossCheckClientReuseManifestEntryWithCache> {
-  return {
-    kind: "rejected",
-    rejection: {
-      code,
-      entryId: entry.id,
-      fields,
-    },
-    skipDisposition: createRenderAndSendSkipDisposition(),
-  };
-}
-
-function rejectUnsafeStaticLayoutObservation(
-  entry: ClientReuseManifestEntry,
-  layoutParamAccess: AppLayoutParamAccessTracker | undefined,
-): ReturnType<typeof crossCheckClientReuseManifestEntryWithCache> | null {
-  // getLayoutObservation always returns an observation (defaults to
-  // completeness:"unknown" for missing/unknown layouts), so the optional-chain
-  // is the only path that produces a falsy value — this guards the missing-
-  // tracker case, not a missing observation.
-  const observation = layoutParamAccess?.getLayoutObservation(entry.id);
-  if (!observation) {
-    return rejectStaticLayoutObservation(entry, "SKIP_LAYOUT_PARAMS_OBSERVATION_INCOMPLETE");
-  }
-
-  const observationRejection = getStaticLayoutObservationSkipRejection(observation);
-  if (observationRejection) {
-    return rejectStaticLayoutObservation(
-      entry,
-      observationRejection.code,
-      observationRejection.fields,
-    );
-  }
-
-  return null;
-}
-
-function createRenderLifecycleSkipDisposition(input: {
-  artifactCompatibility: ArtifactCompatibilityEnvelope | undefined;
-  cleanPathname: string;
-  clientReuseManifest: ClientReuseManifestParseResult | undefined;
-  element: ReactNode | Readonly<Record<string, ReactNode>>;
-  isRscRequest: boolean;
-  layoutFlags: Readonly<Record<string, "s" | "d">>;
-  layoutParamAccess: AppLayoutParamAccessTracker | undefined;
-}): ClientReuseManifestSkipDisposition | undefined {
-  if (!input.isRscRequest || input.clientReuseManifest === undefined) {
-    return undefined;
-  }
-  const clientReuseManifest = input.clientReuseManifest;
-  if (clientReuseManifest.kind !== "parsed" || clientReuseManifest.manifest.entries.length === 0) {
-    return undefined;
-  }
-  if (!isAppElementsRecord(input.element) || input.artifactCompatibility === undefined) {
-    return {
-      code: "SKIP_MODEL_DISABLED",
-      enabled: false,
-      mode: "renderAndSend",
-    };
-  }
-  const element = input.element;
-  const artifactCompatibility = input.artifactCompatibility;
-
-  const staticLayoutIds = new Set(
-    Object.entries(input.layoutFlags)
-      .filter(([, flag]) => flag === "s")
-      .map(([layoutId]) => layoutId),
-  );
-  const plan = createClientReuseSkipTransportPlan({
-    manifest: clientReuseManifest,
-    verifyEntry(entry) {
-      if (
-        entry.kind !== "layout" ||
-        !staticLayoutIds.has(entry.id) ||
-        AppElementsWire.parseElementKey(entry.id)?.kind !== "layout"
-      ) {
-        return crossCheckClientReuseManifestEntryWithCache({
-          artifact: {
-            compatibility: artifactCompatibility,
-            invalidation: { kind: "unknown" },
-            payloadHash: null,
-          },
-          cacheDecision: null,
-          entry,
-        });
-      }
-
-      const currentOutput = createStaticLayoutOutputScope({
-        artifactCompatibility,
-        element,
-        layoutId: entry.id,
-      });
-      if (currentOutput === null) {
-        return crossCheckClientReuseManifestEntryWithCache({
-          artifact: {
-            compatibility: artifactCompatibility,
-            invalidation: { kind: "unknown" },
-            payloadHash: null,
-          },
-          cacheDecision: null,
-          entry,
-        });
-      }
-      const observationRejection = rejectUnsafeStaticLayoutObservation(
-        entry,
-        input.layoutParamAccess,
-      );
-      if (observationRejection) {
-        return observationRejection;
-      }
-      const candidateRouteId = createStaticLayoutClientReuseRouteId(entry.id);
-      const candidateOutput: StaticLayoutCacheProofOutputScope = {
-        ...currentOutput,
-        routeId: candidateRouteId,
-      };
-
-      const candidateVariant = buildCacheVariantWithRouteBudget({
-        budget: DEFAULT_CACHE_VARIANT_BUDGET,
-        dimensions: [],
-        output: candidateOutput,
-        routeBudget: {
-          routeId: candidateRouteId,
-          variantCacheKeys: [],
-        },
-      });
-      const skipArtifactCompatibility =
-        candidateVariant.kind === "variant"
-          ? createStaticLayoutClientReuseArtifactCompatibility({
-              artifactCompatibility,
-              layoutId: entry.id,
-              rootBoundaryId: candidateOutput.rootBoundaryId,
-              routeId: candidateOutput.routeId,
-              variantCacheKey: candidateVariant.variant.cacheKey,
-            })
-          : artifactCompatibility;
-      const cacheDecision = createStaticLayoutArtifactReuseDecision({
-        candidateArtifactCompatibility: skipArtifactCompatibility,
-        // Static layout classification plus the per-layout observation gate
-        // above are the authority for this synthetic cache proof. Before a
-        // layout reaches this point, skip has already rejected param-scoped
-        // layouts, finite-revalidate segment configs, dynamic usage, request API
-        // reads, cacheLife(), unstable_cache(), cache-tagged/cacheable fetches,
-        // and dynamic fetches.
-        candidateObservation: buildRenderObservation({
-          boundaryOutcome: { kind: "success" },
-          cacheability: "public",
-          cacheTags: [],
-          completeness: "complete",
-          dynamicFetches: [],
-          output: candidateOutput,
-          pathTags: [input.cleanPathname],
-          // Invariant: reaching this point requires staticLayoutIds.has(entry.id),
-          // and a layout that observed any request API is flagged "d" by
-          // isLayoutObservationDynamic (isAppLayoutObservationUnsafeForStaticReuse
-          // rejects requestApis.length > 0) and excluded from staticLayoutIds. So
-          // the observed request-API set is necessarily empty here. Hardcoded
-          // rather than read back from the per-layout observation so that a future
-          // reordering of the classification gate cannot feed stale request-API
-          // reads into this synthetic cache proof.
-          requestApis: buildRenderRequestApiObservations({
-            completeness: "complete",
-            observed: [],
-          }),
-        }),
-        candidateVariant,
-        currentArtifactCompatibility: skipArtifactCompatibility,
-        currentOutput,
-      });
-
-      return crossCheckClientReuseManifestEntryWithCache({
-        artifact: {
-          compatibility: skipArtifactCompatibility,
-          invalidation: { kind: "valid" },
-          payloadHash:
-            candidateVariant.kind === "variant"
-              ? createStaticLayoutClientReusePayloadHash({
-                  artifactCompatibility: skipArtifactCompatibility,
-                  layoutId: entry.id,
-                  rootBoundaryId: candidateOutput.rootBoundaryId,
-                  routeId: candidateOutput.routeId,
-                  variantCacheKey: candidateVariant.variant.cacheKey,
-                })
-              : null,
-        },
-        cacheDecision,
-        entry,
-      });
-    },
-  });
-
-  return plan.skipDisposition;
-}
-
-function isSkipTransportEnabled(
-  skipDisposition: ClientReuseManifestSkipDisposition | undefined,
-): boolean {
-  return skipDisposition?.enabled === true;
 }
 
 /**
@@ -628,59 +590,108 @@ function wrapRscResponseForDevErrorReporting(
 export async function renderAppPageLifecycle(
   options: RenderAppPageLifecycleOptions,
 ): Promise<Response> {
+  if (options.isRscRequest) {
+    const prepared = await prepareAppPageElement(options);
+    return prepared instanceof Response
+      ? applyIneligibleRouteCachePolicy(prepared, options)
+      : renderAppPageLifecycleImpl(prepared);
+  }
+
+  const operation = options.traceOperation ?? (options.isPrerender ? "prerender" : "render");
+  let resolveResponse!: (response: Response) => void;
+  let rejectResponse!: (error: unknown) => void;
+  let renderCompletion = Promise.resolve();
+  const responsePromise = new Promise<Response>((resolve, reject) => {
+    resolveResponse = resolve;
+    rejectResponse = reject;
+  });
+  const tracedRender = traceAppPageRender(options.routePattern, operation, async (renderSpan) => {
+    try {
+      const prepared = await prepareAppPageElement(options);
+      if (prepared instanceof Response) {
+        const traced = traceResponseStartWithCompletion(
+          applyIneligibleRouteCachePolicy(prepared, options),
+        );
+        resolveResponse(traced.response);
+        await traced.started;
+        return;
+      }
+      const traced = traceResponseStartWithCompletion(
+        await renderAppPageLifecycleImpl(
+          {
+            ...prepared,
+            onRenderComplete(completion) {
+              renderCompletion = completion;
+              void completion.catch(() => {});
+              options.onRenderComplete?.(completion);
+            },
+          },
+          renderSpan,
+        ),
+      );
+      resolveResponse(traced.response);
+      await Promise.all([renderCompletion, traced.started]);
+    } catch (error) {
+      rejectResponse(error);
+      throw error;
+    }
+  });
+  void tracedRender.catch(() => {});
+  return responsePromise;
+}
+
+async function prepareAppPageElement(
+  options: RenderAppPageLifecycleOptions,
+): Promise<Response | ResolvedRenderAppPageLifecycleOptions> {
+  if (!options.prepareElement) return options;
+  const prepared = await options.prepareElement();
+  return prepared.response ?? { ...options, element: prepared.element };
+}
+
+async function renderAppPageLifecycleImpl(
+  options: ResolvedRenderAppPageLifecycleOptions,
+  renderSpan?: FrameworkSpan,
+): Promise<Response> {
   // Request dynamic state is consumptive, but both cache finalization and the
   // streamed client completion marker need the final answer. Keep the first
   // positive observation for this render so whichever branch drains first
-  // cannot hide it from the other.
+  // cannot hide it from the other. A negative answer is never kept: the
+  // client's branch can end before the render does, as when the client
+  // disconnects, and the capture's render may still turn dynamic after that.
   let dynamicUsageObserved = false;
-  let dynamicUsageFinalized = false;
+  const isCacheCandidateHtmlRender =
+    options.isCacheCandidate === true && options.isPrerender !== true && !options.isRscRequest;
+  // HTML renders that decide whether the page is static also read the
+  // request's dynamic latch: a candidate's store decision, the Worker's probe
+  // and admission, and the build prerender. The latch sees usage in child
+  // scopes that never reach this render's flag, such as SSR, where a client
+  // page reads its searchParams. A candidate's SSR useSearchParams()
+  // gate also opens with the real query once the render latches dynamic.
+  // PPR fallback shells discard their warmup render's usage and keep their
+  // client page query untracked, so they don't read it.
+  const readsRenderDynamicLatch =
+    isCacheCandidateHtmlRender ||
+    (!options.isRscRequest &&
+      options.pprFallbackShellSignal === undefined &&
+      (options.isPrerender === true || isRouteCacheabilityEvaluation()));
+  // Some readers, such as the streamed completion marker, run in the response
+  // stream's pull context rather than this render's request scope.
+  const readDynamicUsage = bindRequestContext(
+    (): boolean =>
+      options.consumeDynamicUsage() || (readsRenderDynamicLatch && isRenderDynamicLatched()),
+  );
+  // Deferred finalization can also consume the render's observations from
+  // outside its request scope, such as a disconnecting client's cancel.
+  const consumeRenderObservationState =
+    options.consumeRenderObservationState &&
+    bindRequestContext(options.consumeRenderObservationState);
+  const peekRenderDynamicUsage = (): boolean =>
+    (options.peekDynamicUsage?.() ?? peekDynamicUsage()) ||
+    (readsRenderDynamicLatch && isRenderDynamicLatched());
   const consumeRenderDynamicUsage = (): boolean => {
-    if (!dynamicUsageObserved) dynamicUsageObserved = options.consumeDynamicUsage();
+    if (!dynamicUsageObserved) dynamicUsageObserved = readDynamicUsage();
     return dynamicUsageObserved;
   };
-  const finalizeRenderDynamicUsage = (): boolean => {
-    if (!dynamicUsageFinalized) {
-      consumeRenderDynamicUsage();
-      dynamicUsageFinalized = true;
-    }
-    return dynamicUsageObserved;
-  };
-  const configuredProbePageBeforeRender = options.probePageBeforeRender ?? options.isRscRequest;
-  const probePageBeforeRender =
-    options.isRscRequest ||
-    (configuredProbePageBeforeRender && !(options.peekDynamicUsage?.() ?? false));
-  const preRenderResult = await probeAppPageBeforeRender({
-    hasLoadingBoundary: options.hasLoadingBoundary,
-    probePageBeforeRender,
-    skipProbes: options.pprFallbackShellSignal !== undefined,
-    layoutCount: options.layoutCount,
-    probeLayoutAt(layoutIndex) {
-      return options.probeLayoutAt(layoutIndex);
-    },
-    probePage() {
-      return options.probePage();
-    },
-    renderLayoutSpecialError(specialError, layoutIndex) {
-      return options.renderLayoutSpecialError(specialError, layoutIndex);
-    },
-    renderPageSpecialError(specialError) {
-      return options.renderPageSpecialError(specialError);
-    },
-    resolveSpecialError: resolveAppPageSpecialError,
-    runWithSuppressedHookWarning(probe) {
-      return options.runWithSuppressedHookWarning(probe);
-    },
-    classification: options.classification,
-  });
-  if (preRenderResult.response) {
-    return preRenderResult.response;
-  }
-
-  const layoutFlags = preRenderResult.layoutFlags;
-
-  // Render the CANONICAL element. The outgoing payload carries per-layout
-  // static/dynamic flags under `__layoutFlags` so the client can later tell
-  // which layouts are safe to skip on subsequent navigations.
   const artifactCompatibility = createAppPageArtifactCompatibility(
     options.element,
     options.routePattern,
@@ -700,36 +711,49 @@ export async function renderAppPageLifecycle(
     rootBoundaryId,
     routePattern: options.routePattern,
   });
-  const skipDisposition =
-    options.skipDisposition ??
-    createRenderLifecycleSkipDisposition({
-      artifactCompatibility,
-      cleanPathname: options.cleanPathname,
-      clientReuseManifest: options.clientReuseManifest,
-      element: options.element,
-      isRscRequest: options.isRscRequest,
-      layoutFlags,
-      layoutParamAccess: options.layoutParamAccess,
-    });
-  const shouldBypassRscCacheForSkipTransport =
-    options.isRscRequest && isSkipTransportEnabled(skipDisposition);
+  // A payload that leaves out the layouts its client holds is that client's
+  // alone, so it's never stored or sent with shared cache headers.
+  const isPartialPayload =
+    options.isRscRequest &&
+    isAppElementsRecord(options.element) &&
+    Object.hasOwn(options.element, AppElementsWire.keys.skippedLayoutIds);
+  const shouldBypassRscCache = options.bypassInterceptionContextCache === true || isPartialPayload;
   const dynamicStaleTimeSeconds =
     options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
   const outgoingElement = AppElementsWire.encodeOutgoingPayload({
     element: options.element,
-    layoutFlags,
     ...(dynamicStaleTimeSeconds !== undefined &&
     options.isPrerender !== true &&
     !options.isForceStatic
       ? { dynamicStaleTimeSeconds }
       : {}),
     ...(artifactCompatibility ? { artifactCompatibility } : {}),
-    skipDisposition: options.isRscRequest ? skipDisposition : undefined,
   });
 
   const compileEnd = options.isProduction ? undefined : performance.now();
-  const baseOnError = options.createRscOnErrorHandler(options.cleanPathname, options.routePattern);
-  const rscErrorTracker = createAppPageRscErrorTracker(baseOnError);
+  const errorContextOverrides: AppRenderErrorContextOverrides = {
+    ...(options.isProgressiveActionRender
+      ? { renderSource: "react-server-components-payload", routeType: "action" }
+      : {}),
+    ...(options.isPrerender ? { revalidateReason: "stale" } : {}),
+  };
+  const baseOnError = options.createRscOnErrorHandler(
+    options.cleanPathname,
+    options.routePattern,
+    errorContextOverrides,
+  );
+  // A client navigation's response waits for the layouts above the first
+  // loading boundary, as their redirect() answers it through a header.
+  const layoutGate =
+    options.isRscRequest &&
+    options.isPrerender !== true &&
+    options.pprFallbackShellSignal === undefined
+      ? getAppPageLayoutGate(options.element)
+      : null;
+  const rscErrorTracker = createAppPageRscErrorTracker((error, requestInfo, errorContext) => {
+    if (renderSpan) recordAppPageRenderError(renderSpan, error);
+    return baseOnError(error, requestInfo, errorContext);
+  });
   // Defensive wrap for standalone callers. In the normal dispatch path this is
   // a no-op since dispatchAppPage already activated dedupe. Note that
   // renderToReadableStream returns synchronously — the actual fetch calls
@@ -760,19 +784,60 @@ export async function renderAppPageLifecycle(
     pprFallbackShellRsc = new Uint8Array(await readAppPageBinaryStream(rscStream));
   }
 
+  if (layoutGate) {
+    // A branch read only while waiting tells the gate when the render ends,
+    // completed or failed, before every held layout renders.
+    const [heldStream, watchedStream] = rscStream.tee();
+    rscStream = heldStream;
+    const watchedReader = watchedStream.getReader();
+    const renderEnded = (async () => {
+      while (!(await watchedReader.read()).done);
+    })();
+    const layoutFailure = await layoutGate.wait(
+      (layoutId) =>
+        isAppElementsRecord(outgoingElement) && Object.hasOwn(outgoingElement, layoutId),
+      renderEnded,
+    );
+    void watchedReader.cancel().catch(() => {});
+    const layoutSpecialError = layoutFailure
+      ? resolveAppPageSpecialError(layoutFailure.error)
+      : null;
+    if (layoutFailure && layoutSpecialError) {
+      // This response replaces the render, which classifies it.
+      void rscStream.cancel().catch(() => {});
+      const response = await options.renderPageSpecialError(
+        layoutSpecialError.kind === "http-access-fallback"
+          ? { ...layoutSpecialError, layoutIndex: layoutFailure.layoutIndex }
+          : layoutSpecialError,
+      );
+      return applyIneligibleRouteCachePolicy(
+        response,
+        options,
+        options.peekRequestCacheLife?.() ?? options.getRequestCacheLife(),
+      );
+    }
+  }
+
   let revalidateSeconds = options.revalidateSeconds;
   let expireSeconds = options.expireSeconds;
   const shouldWaitForAllReady =
-    options.isPrerender === true && options.isSpeculativePrerender !== true;
+    (options.isPrerender === true && options.isSpeculativePrerender !== true) ||
+    options.renderWholeDocument === true;
   const shouldReadRequestCacheLifeForPrerender = options.isPrerender === true;
+  // A cache candidate's cacheLife can still lower its lifetime after headers,
+  // including under the default `revalidate = false`.
   const mayResolveCacheLifeAfterHeaders =
     options.isProgressiveActionRender !== true &&
-    (revalidateSeconds === null || (revalidateSeconds > 0 && revalidateSeconds !== Infinity)) &&
+    (revalidateSeconds === null || revalidateSeconds > 0) &&
     !options.isDraftMode &&
     !options.isForceDynamic &&
-    !shouldBypassRscCacheForSkipTransport;
+    !shouldBypassRscCache;
+  // Only cache candidates capture the RSC payload. A dynamic route's payload is
+  // never stored, even when a cacheLife resolves during its render.
   const shouldCaptureRscForCacheMetadata =
-    (options.isProduction || options.isPrerender === true) && mayResolveCacheLifeAfterHeaders;
+    (options.isProduction || options.isPrerender === true) &&
+    mayResolveCacheLifeAfterHeaders &&
+    options.isStaticEligible;
   const createBufferedRscStream = (close: boolean): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -802,7 +867,119 @@ export async function renderAppPageLifecycle(
     capturedRscDataRef.value = readAppPageBinaryStream(rscCapture.sideStream);
   }
 
+  // The navigation cache metadata of a document's done script. It runs after
+  // the RSC embed drains, so its peeks observe the completed render's minimum.
+  // Peek, not consume — the cache-write closure owns the consuming read.
+  const resolveInitialNavigationCacheMetadata = (
+    dynamicUsed: boolean,
+    requestCacheLife: AppPageRequestCacheLife | null | undefined,
+  ): InitialNavigationCacheMetadata => {
+    let kind: "dynamic" | "static";
+    if (options.isForceStatic) {
+      kind = "static";
+    } else if (options.isForceDynamic || dynamicUsed) {
+      kind = "dynamic";
+    } else {
+      const observation = options.peekRenderObservationState?.();
+      kind =
+        observation && (observation.dynamicFetches.length > 0 || observation.requestApis.length > 0)
+          ? "dynamic"
+          : "static";
+    }
+    const staleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife);
+    return {
+      kind,
+      // Unlike the RSC header, the done script never emits the pending
+      // marker, so there is no 30s floor to fall back on: a render that
+      // turned dynamic must carry the config bound even when the
+      // speculative capture was still armed, or the cacheLife claim
+      // becomes the only bound on reusing dynamic output.
+      ...(kind === "dynamic" &&
+      dynamicStaleTimeSeconds !== undefined &&
+      options.isPrerender !== true
+        ? { dynamicStaleTimeSeconds }
+        : {}),
+      ...(staleTimeSeconds === undefined ? {} : { staleTimeSeconds: Math.floor(staleTimeSeconds) }),
+    };
+  };
+
   if (options.isRscRequest) {
+    // A stored RSC render takes the status of its document's shell, as in
+    // Next.js, which renders HTML beside RSC for a cache entry.
+    const capturedRscData = capturedRscDataRef.value;
+    const resolvesRscRenderStatus =
+      options.isProduction &&
+      shouldCaptureRscForCacheMetadata &&
+      capturedRscData !== null &&
+      options.isPrerender !== true &&
+      options.isRoutePPREnabled !== true;
+    // Next.js keeps a page's document and RSC payload in one entry, so an RSC
+    // miss for a page's own payload renders the page's document from it, as an
+    // HTML request whose render may be stored renders it. A variant's payload
+    // (a prefetch shell, an interception) isn't the one an HTML request
+    // stores, and a document with a nonce is never stored.
+    const isPageDocumentRender =
+      options.isCacheCandidate === true &&
+      !options.scriptNonce &&
+      !options.mountedSlotsHeader &&
+      !options.interceptionContext &&
+      !options.interceptionId &&
+      (options.renderMode === undefined || options.renderMode === APP_RSC_RENDER_MODE_NAVIGATION);
+    // An edge adapter keeps no origin page entries, so only one that stores
+    // the document beside the completed response gets it.
+    const cdnCacheAdapter = getCdnCacheAdapter();
+    const captureAdmittedDocument =
+      resolvesRscRenderStatus && isPageDocumentRender && !cdnCacheAdapter.ownsBackgroundRevalidation
+        ? cdnCacheAdapter.captureAppPageDocument?.()
+        : undefined;
+    const rendersDocument =
+      isPageDocumentRender &&
+      (cdnCacheAdapter.ownsBackgroundRevalidation || captureAdmittedDocument !== undefined);
+    const resolveRscRenderStatus = resolvesRscRenderStatus
+      ? createAppPageRscRenderStatusResolver({
+          basePath: options.basePath,
+          capturedRscData,
+          ...(rendersDocument
+            ? {
+                document: {
+                  clientTraceMetadata: options.clientTraceMetadata,
+                  // Admission waits for the document, so it gives it up at its
+                  // own deadline.
+                  ...(captureAdmittedDocument
+                    ? { deadlineAt: getRouteCacheabilityCaptureOptions()?.captureDeadlineAt }
+                    : {}),
+                  getFontData: () =>
+                    createAppPageFontData({
+                      getLinks: options.getFontLinks,
+                      getPreloads: options.getFontPreloads,
+                      getStyles: options.getFontStyles,
+                    }),
+                  getInitialNavigationCacheMetadata: () =>
+                    resolveInitialNavigationCacheMetadata(
+                      peekDynamicUsage(),
+                      options.peekRequestCacheLife?.(),
+                    ),
+                  mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
+                  onSsrError: createAppPageSsrErrorHandler(
+                    options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
+                      ...errorContextOverrides,
+                      renderSource: "server-rendering",
+                    }),
+                    rscErrorTracker.isCapturedError,
+                  ),
+                  reactMaxHeadersLength: options.reactMaxHeadersLength,
+                },
+              }
+            : {}),
+          getCapturedSpecialError: rscErrorTracker.getCapturedSpecialError,
+          getCapturedSpecialErrors: rscErrorTracker.getCapturedSpecialErrors,
+          isForceStatic: options.isForceStatic,
+          loadSsrHandler: options.loadSsrHandler,
+          navigationContext: options.getNavigationContext(),
+          rootParams: options.rootParams,
+          routePattern: options.routePattern,
+        })
+      : undefined;
     let requestCacheLifeForPrerender: AppPageRequestCacheLife | null = null;
     if (shouldWaitForAllReady) {
       await settleCapturedRscRenderForCacheMetadata(capturedRscDataRef.value);
@@ -817,23 +994,33 @@ export async function renderAppPageLifecycle(
     }
 
     const dynamicUsedDuringBuild = consumeRenderDynamicUsage();
-    // When skip transport is enabled, omit cacheState because the response is a
-    // per-client payload, not a shared-cache MISS/HIT artifact. The absence also
-    // keeps finalizeAppPageRscCacheResponse from overwriting no-store.
-    const rscResponsePolicy = shouldBypassRscCacheForSkipTransport
-      ? { cacheControl: NO_STORE_CACHE_CONTROL }
-      : resolveAppPageRscResponsePolicy({
-          dynamicUsedDuringBuild,
-          isDraftMode: options.isDraftMode,
-          isDynamicError: options.isDynamicError,
-          isForceDynamic: options.isForceDynamic,
-          isForceStatic: options.isForceStatic,
-          isProduction: options.isProduction,
-          expireSeconds,
-          revalidateSeconds,
-        });
-    if (shouldBypassRscCacheForSkipTransport) {
-      options.isrDebug?.("RSC cache write skipped (skip transport payload)", options.cleanPathname);
+    // An unverified interception context or a partial payload omits
+    // cacheState, as the response is not a shared-cache MISS/HIT artifact. The
+    // absence also keeps finalizeAppPageRscCacheResponse from overwriting
+    // no-store. A partial payload only comes from a render that's never
+    // stored, so it keeps that render's uncacheable header.
+    const rscResponsePolicy = isPartialPayload
+      ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
+      : shouldBypassRscCache
+        ? { cacheControl: NO_STORE_CACHE_CONTROL }
+        : resolveAppPageRscResponsePolicy({
+            dynamicUsedDuringBuild,
+            isDraftMode: options.isDraftMode,
+            isDynamicError: options.isDynamicError,
+            isForceDynamic: options.isForceDynamic,
+            isForceStatic: options.isForceStatic,
+            isProduction: options.isProduction,
+            isStaticEligible: options.isStaticEligible,
+            expireSeconds,
+            revalidateSeconds,
+          });
+    if (shouldBypassRscCache) {
+      options.isrDebug?.(
+        isPartialPayload
+          ? "RSC cache write skipped (partial payload)"
+          : "RSC cache write skipped (unverified interception context)",
+        options.cleanPathname,
+      );
     }
     const shouldEmitDynamicStaleTime =
       dynamicStaleTimeSeconds !== undefined &&
@@ -892,7 +1079,7 @@ export async function renderAppPageLifecycle(
       rscResponse.body
         ? new Response(
             appendRscCompletionMetadata(rscResponse.body, () => {
-              if (!finalizeRenderDynamicUsage()) return undefined;
+              if (!consumeRenderDynamicUsage()) return undefined;
               const completedServerStaleTimeSeconds = resolveClientStaleTimeSeconds(
                 options.peekRequestCacheLife?.(),
               );
@@ -929,9 +1116,23 @@ export async function renderAppPageLifecycle(
     return finalizeAppPageRscCacheResponse(devRscResponse, {
       capturedRscDataPromise:
         options.isProduction && shouldCaptureRscForCacheMetadata ? capturedRscDataRef.value : null,
+      bypassInterceptionContextCache: options.bypassInterceptionContextCache,
+      captureAdmittedDocument,
       cleanPathname: options.cleanPathname,
-      consumeDynamicUsage: finalizeRenderDynamicUsage,
-      consumeRenderObservationState: options.consumeRenderObservationState,
+      consumeDynamicUsage: consumeRenderDynamicUsage,
+      consumeRenderObservationState,
+      createHtmlRenderObservation(input) {
+        return createAppPageRenderObservation({
+          boundaryOutcome: { kind: "success" },
+          cacheability: "public",
+          cacheTags: input.cacheTags,
+          cleanPathname: options.cleanPathname,
+          completeness: "complete",
+          output: htmlOutputScope,
+          params: options.navigationParams,
+          state: input.state,
+        });
+      },
       createRscRenderObservation(input) {
         return createAppPageRenderObservation({
           boundaryOutcome: { kind: "success" },
@@ -952,17 +1153,22 @@ export async function renderAppPageLifecycle(
         return readRequestCacheLifeForCachePolicy(options);
       },
       isrDebug: options.isrDebug,
+      isrHtmlKey: options.isrHtmlKey,
       isrRscKey: options.isrRscKey,
       isrSet: options.isrSet,
       interceptionContext: options.interceptionContext,
+      interceptionId: options.interceptionId,
       mountedSlotsHeader: options.mountedSlotsHeader,
       omitPendingDynamicCacheState: options.omitPendingDynamicCacheState,
       renderMode: options.renderMode,
+      resolveRscRenderStatus,
       preserveClientResponseHeaders: rscResponsePolicy.cacheState !== "MISS",
       expireSeconds,
+      isStaticEligible: options.isStaticEligible,
       revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
         isDynamicError: options.isDynamicError,
         isForceStatic: options.isForceStatic,
+        isStaticEligible: options.isStaticEligible,
         revalidateSeconds,
       }),
       waitUntil(promise) {
@@ -977,262 +1183,80 @@ export async function renderAppPageLifecycle(
     getStyles: options.getFontStyles,
   });
   const fontLinkHeader = buildAppPageFontLinkHeader(fontData.preloads);
+  const clientTraceMetadataMarker =
+    options.isProduction &&
+    options.isPrerender !== true &&
+    options.clientTraceMetadata &&
+    options.clientTraceMetadata.length > 0
+      ? crypto.randomUUID()
+      : undefined;
+  if (clientTraceMetadataMarker) {
+    recordRouteCacheabilityClientTraceMetadataMarker(clientTraceMetadataMarker);
+  }
   let requestCacheLifeForPrerender: AppPageRequestCacheLife | null = null;
   let dynamicUsedDuringHtmlRender = false;
   let renderEnd: number | undefined;
+  // Both are assigned in renderSpecialErrorResponse(), so they're declared
+  // wide rather than narrowed to null. The second is the special error whose
+  // status a static render whose shell rejected takes.
+  let shellSpecialError = null as AppPageSpecialError | null;
+  let shellStatusSpecialError = null as AppPageSpecialError | null;
+  // The HTTP errors the document's render reports, which set the status of a
+  // static render, as Next.js's static generation does. A PPR fallback shell's
+  // aborted render is not one.
+  const staticGenerationStatus = createAppPageStaticGenerationStatusCapture(options.basePath);
+  const resolveStaticGenerationStatus = () =>
+    options.pprFallbackShellSignal === undefined ? staticGenerationStatus.get() : null;
 
-  const htmlRender = await renderAppPageHtmlStreamWithRecovery({
-    onShellRendered() {
-      if (!options.isProduction) {
-        renderEnd = performance.now();
-      }
-    },
-    renderErrorBoundaryResponse(error) {
-      const capturedRscError = rscErrorTracker.getCapturedError();
-      return options.renderErrorBoundaryResponse(
-        capturedRscError ?? error,
-        capturedRscError === null ? "ssr" : "rsc",
-      );
-    },
-    async renderHtmlStream() {
-      const ssrHandler = await options.loadSsrHandler();
-      return renderAppPageHtmlStream({
-        capturedRscDataRef,
-        getInitialNavigationCacheMetadata: () => {
-          let kind: "dynamic" | "static";
-          if (options.isForceStatic) {
-            kind = "static";
-          } else if (options.isForceDynamic || dynamicUsedDuringHtmlRender || peekDynamicUsage()) {
-            kind = "dynamic";
-          } else {
-            const observation = options.peekRenderObservationState?.();
-            kind =
-              observation &&
-              (observation.dynamicFetches.length > 0 || observation.requestApis.length > 0)
-                ? "dynamic"
-                : "static";
-          }
-          // Runs after the RSC embed drains, so this peek observes the
-          // completed render's minimum. Peek, not consume — the cache-write
-          // closure owns the consuming read.
-          // Prerendering drains the captured RSC stream and consumes the
-          // completed request cache life before the HTML stream reaches this
-          // done-script callback. Reuse that captured value here; peeking the
-          // now-cleared request state would omit the client stale claim from
-          // the prerendered HTML even though the seeded cache entry retains it.
-          // Runtime renders have not consumed the state yet and still use the
-          // non-destructive peek so the cache-write closure remains its owner.
-          const requestCacheLife =
-            options.isPrerender === true
-              ? requestCacheLifeForPrerender
-              : options.peekRequestCacheLife?.();
-          const staleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife);
-          return {
-            kind,
-            // Unlike the RSC header, the done script never emits the pending
-            // marker, so there is no 30s floor to fall back on: a render that
-            // turned dynamic must carry the config bound even when the
-            // speculative capture was still armed, or the cacheLife claim
-            // becomes the only bound on reusing dynamic output.
-            ...(kind === "dynamic" &&
-            dynamicStaleTimeSeconds !== undefined &&
-            options.isPrerender !== true
-              ? { dynamicStaleTimeSeconds }
-              : {}),
-            ...(staleTimeSeconds === undefined
-              ? {}
-              : { staleTimeSeconds: Math.floor(staleTimeSeconds) }),
-          };
-        },
-        fontData,
-        hasCustomGlobalError: options.hasCustomGlobalError,
-        navigationContext: options.getNavigationContext(),
-        basePath: options.basePath,
-        clientTraceMetadata: options.clientTraceMetadata,
-        reactMaxHeadersLength: options.reactMaxHeadersLength,
-        rootParams: options.rootParams,
-        pprFallbackShellSignal: options.pprFallbackShellSignal,
-        formState: options.formState ?? null,
-        rscStream: rscForResponse,
-        scriptNonce: options.scriptNonce,
-        sideStream: rscCapture.sideStream,
-        ssrHandler,
-        fallbackToErrorDocumentOnShellError:
-          options.isPrerender === true && options.isSpeculativePrerender === true
-            ? false
-            : undefined,
-        waitForAllReady: shouldWaitForAllReady,
-        isStaticGeneration: options.isPrerender === true,
-        isForceStatic: options.isForceStatic,
-      });
-    },
-    renderSpecialErrorResponse(specialError) {
-      return options.renderPageSpecialError(specialError);
-    },
-    resolveSpecialError: resolveAppPageSpecialError,
-  });
-  if (htmlRender.response) {
-    return htmlRender.response;
-  }
-  let htmlStream = htmlRender.htmlStream;
-  if (!htmlStream) {
-    throw new Error("[vinext] Expected an HTML stream when no fallback response was returned");
-  }
-
-  // Combine React's preload `Link` header (captured via onHeaders during SSR)
-  // with the font preload `Link` header, capped to `reactMaxHeadersLength`.
-  const linkHeader = buildAppPageLinkHeader(
-    htmlRender.linkHeader,
-    fontLinkHeader,
-    options.reactMaxHeadersLength,
-  );
-
-  if (options.isPrerender === true) {
-    await htmlRender.metadataReady;
-  }
-
-  // Routes that skip the page probe render the page once, inside the RSC
-  // stream. Mirror Next.js's `app-render.tsx:4293` catch shape: by the time
-  // the SSR shell promise has resolved, any redirect()/notFound() throw whose
-  // async work settles in microtasks during shell rendering has already fired
-  // through React's onError and been captured by the tracker. Convert that to
-  // a 307/404 before any bytes are flushed.
-  //
-  // Late rejections — ones that settle after macrotask boundaries (real
-  // I/O, setTimeout, etc.) — fall through to the streamed body, exactly
-  // as Next.js does. The digest survives in the Flight payload for the
-  // client router to consume.
-  if (options.hasLoadingBoundary || !probePageBeforeRender) {
-    const captured = rscErrorTracker.getCapturedSpecialError();
-    if (captured) {
-      const specialError = resolveAppPageSpecialError(captured);
-      if (specialError) {
-        void htmlStream.cancel().catch(() => {});
-        return options.renderPageSpecialError(specialError);
-      }
-    }
-  }
-
-  // Eagerly read values that must be captured before the stream is consumed.
-  let dynamicUsedDuringRender = consumeRenderDynamicUsage();
-  dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
-  const stopSpeculativeMetadataWaitOnDynamicUsage =
-    options.isSpeculativePrerender === true && shouldReadRequestCacheLifeForPrerender
-      ? () => {
-          if (dynamicUsedDuringRender || (options.peekDynamicUsage?.() ?? peekDynamicUsage())) {
-            dynamicUsedDuringRender = true;
-            dynamicUsedDuringHtmlRender = true;
-            return true;
-          }
-          return false;
-        }
-      : undefined;
-  if (shouldWaitForAllReady || shouldReadRequestCacheLifeForPrerender) {
-    await settleCapturedRscRenderForCacheMetadata(
-      htmlRender.capturedRscData,
-      stopSpeculativeMetadataWaitOnDynamicUsage,
-    );
-  }
-  if (shouldReadRequestCacheLifeForPrerender) {
-    requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
-    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+  const resolveHtmlCacheWrite = (dynamicUsedDuringRender: boolean) => {
+    const htmlResponsePolicy = resolveAppPageHtmlResponsePolicy({
+      dynamicUsedDuringRender,
+      isProgressiveActionRender: options.isProgressiveActionRender === true,
+      hasScriptNonce: Boolean(options.scriptNonce),
+      isDraftMode: options.isDraftMode,
+      isDynamicError: options.isDynamicError,
+      isForceDynamic: options.isForceDynamic,
+      isForceStatic: options.isForceStatic,
+      isProduction: options.isProduction,
+      isStaticEligible: options.isStaticEligible,
       expireSeconds,
-      requestCacheLife: requestCacheLifeForPrerender,
       revalidateSeconds,
-    }));
-  }
-  dynamicUsedDuringRender = dynamicUsedDuringRender || consumeRenderDynamicUsage();
-  dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
-
-  const draftCookie = options.getDraftModeCookieHeader();
-  let dynamicUsedBeforeContextCleanup = dynamicUsedDuringRender;
-
-  // Defer clearRequestContext() until the HTML stream is fully consumed by the
-  // HTTP layer. The RSC/SSR pipeline is lazy — Server Components execute while
-  // the response body is being pulled, not when the stream handle is returned.
-  // Clearing the context synchronously here would race those executions, causing
-  // headers()/cookies() to see a null context on warm (module-cached) requests.
-  // See: https://github.com/cloudflare/vinext/issues/660
-  const safeHtmlStream = deferUntilStreamConsumed(htmlStream, () => {
-    dynamicUsedBeforeContextCleanup =
-      dynamicUsedBeforeContextCleanup || consumeRenderDynamicUsage();
-    dynamicUsedDuringHtmlRender = dynamicUsedBeforeContextCleanup;
-    options.clearRequestContext();
-  });
-
-  const htmlResponsePolicy = resolveAppPageHtmlResponsePolicy({
-    dynamicUsedDuringRender,
-    isProgressiveActionRender: options.isProgressiveActionRender === true,
-    hasScriptNonce: Boolean(options.scriptNonce),
-    isDraftMode: options.isDraftMode,
-    isDynamicError: options.isDynamicError,
-    isForceDynamic: options.isForceDynamic,
-    isForceStatic: options.isForceStatic,
-    isProduction: options.isProduction,
-    expireSeconds,
-    revalidateSeconds,
-  });
-  const htmlResponseTiming = buildResponseTiming({
-    compileEnd,
-    handlerStart: options.handlerStart,
-    isProduction: options.isProduction,
-    renderEnd,
-    responseKind: "html",
-  });
-
-  if (htmlRender.shellErrorRecovered) {
-    const response = buildAppPageHtmlResponse(safeHtmlStream, {
-      cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
-      draftCookie,
-      linkHeader,
-      isEdgeRuntime: options.isEdgeRuntime,
-      middlewareContext: {
-        headers: options.middlewareContext.headers,
-        status: 500,
-      },
-      policy: { cacheControl: NEVER_CACHE_CONTROL },
-      requestCacheLife: requestCacheLifeForPrerender,
-      timing: htmlResponseTiming,
     });
-    applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
-    return response;
-  }
+    const shouldSpeculativelyWriteCache =
+      options.isProduction &&
+      shouldCaptureRscForCacheMetadata &&
+      !options.isEdgeRuntime &&
+      revalidateSeconds === null &&
+      !options.isDynamicError &&
+      !options.isForceStatic &&
+      !options.scriptNonce &&
+      options.isProgressiveActionRender !== true &&
+      !dynamicUsedDuringRender;
+    return {
+      htmlResponsePolicy,
+      shouldWriteHtmlCache: htmlResponsePolicy.shouldWriteToCache || shouldSpeculativelyWriteCache,
+    };
+  };
 
-  const shouldSpeculativelyWriteCache =
-    options.isProduction &&
-    shouldCaptureRscForCacheMetadata &&
-    !options.isEdgeRuntime &&
-    revalidateSeconds === null &&
-    !options.isDynamicError &&
-    !options.isForceStatic &&
-    !options.scriptNonce &&
-    options.isProgressiveActionRender !== true &&
-    !dynamicUsedDuringRender;
-
-  if (htmlResponsePolicy.shouldWriteToCache || shouldSpeculativelyWriteCache) {
-    const isrResponse = buildAppPageHtmlResponse(safeHtmlStream, {
-      cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
-      draftCookie,
-      linkHeader,
-      isEdgeRuntime: options.isEdgeRuntime,
-      middlewareContext: options.middlewareContext,
-      policy: htmlResponsePolicy,
-      requestCacheLife: requestCacheLifeForPrerender,
-      timing: htmlResponseTiming,
-    });
-
-    if (options.isPrerender === true) {
-      return isrResponse;
-    }
-
-    return finalizeAppPageHtmlCacheResponse(isrResponse, {
-      capturedDynamicUsageBeforeContextCleanup() {
-        return dynamicUsedBeforeContextCleanup;
-      },
+  const finalizeHtmlCacheWrite = (
+    response: Response,
+    write: {
+      capturedDynamicUsageBeforeContextCleanup: () => boolean;
+      headers?: Record<string, string>;
+      htmlResponsePolicy: ReturnType<typeof resolveAppPageHtmlResponsePolicy>;
+      linkHeader: string | null;
+      resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
+      status?: number;
+    },
+  ): Response =>
+    finalizeAppPageHtmlCacheResponse(response, {
+      bypassInterceptionContextCache: options.bypassInterceptionContextCache,
+      capturedDynamicUsageBeforeContextCleanup: write.capturedDynamicUsageBeforeContextCleanup,
       capturedRscDataPromise: capturedRscDataRef.value,
       cleanPathname: options.cleanPathname,
+      clientTraceMetadataMarker,
       consumeDynamicUsage: consumeRenderDynamicUsage,
-      consumeRenderObservationState: options.consumeRenderObservationState,
+      consumeRenderObservationState,
       createHtmlRenderObservation(input) {
         return createAppPageRenderObservation({
           boundaryOutcome: { kind: "success" },
@@ -1263,35 +1287,573 @@ export async function renderAppPageLifecycle(
       getRequestCacheLife() {
         return readRequestCacheLifeForCachePolicy(options);
       },
+      headers: write.headers,
       isrDebug: options.isrDebug,
       isrHtmlKey: options.isrHtmlKey,
       isrRscKey: options.isrRscKey,
       isrSet: options.isrSet,
       interceptionContext: options.interceptionContext,
+      interceptionId: options.interceptionId,
       omitPendingDynamicCacheState: options.omitPendingDynamicCacheState,
-      preserveClientResponseHeaders: !htmlResponsePolicy.shouldWriteToCache,
+      preserveClientResponseHeaders: !write.htmlResponsePolicy.shouldWriteToCache,
       expireSeconds,
+      isStaticEligible: options.isStaticEligible,
       revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
         isDynamicError: options.isDynamicError,
         isForceStatic: options.isForceStatic,
+        isStaticEligible: options.isStaticEligible,
         revalidateSeconds,
       }),
-      linkHeader: linkHeader ?? null,
+      linkHeader: write.linkHeader,
+      resolveStoredStatus: write.resolveStoredStatus,
+      status: write.status,
       waitUntil(cachePromise) {
         options.waitUntil?.(cachePromise);
       },
     });
+
+  // Whether a special error that escaped the shell may be stored, before its
+  // response renders.
+  const mayStoreShellSpecialError = (): boolean =>
+    options.isProduction &&
+    shouldCaptureRscForCacheMetadata &&
+    options.isPrerender !== true &&
+    capturedRscDataRef.value !== null &&
+    resolveEarlyResponseCacheControl(options) === null;
+
+  // Whether a prerender writes a special error that escaped the shell, as
+  // Next.js's build does. A speculative or fallback-shell prerender doesn't.
+  const mayPrerenderShellSpecialError = (): boolean =>
+    options.isPrerender === true &&
+    options.isSpeculativePrerender !== true &&
+    options.pprFallbackShellSignal === undefined &&
+    shouldCaptureRscForCacheMetadata &&
+    capturedRscDataRef.value !== null &&
+    resolveEarlyResponseCacheControl(options) === null;
+  type PrerenderCacheMetadata = {
+    cacheTags: string[];
+    requestCacheLife: AppPageRequestCacheLife | null;
+  };
+  const readPrerenderCacheMetadata = (): PrerenderCacheMetadata => ({
+    cacheTags: options.getPageTags(),
+    requestCacheLife: readRequestCacheLifeForPrerender(options),
+  });
+  // A redirect's metadata is read while the request context is alive, since
+  // its response clears it. A boundary's is read once it has rendered.
+  let prerenderedSpecialError: {
+    dynamicUsed: boolean;
+    redirectMetadata: PrerenderCacheMetadata | null;
+  } | null = null;
+
+  // The special-error response replaces the page's document. prerender.ts
+  // writes it with its status and `location` when the header marks it, and
+  // the page's RSC payload from an RSC request.
+  const finalizePrerenderedShellSpecialErrorResponse = async (
+    response: Response,
+    specialError: AppPageSpecialError,
+    prerendered: NonNullable<typeof prerenderedSpecialError>,
+  ): Promise<Response> => {
+    if (response.status !== specialError.statusCode) {
+      return applyIneligibleRouteCachePolicy(response, options);
+    }
+    // The boundary renders as its document streams, so its tagged fetches,
+    // cacheLife() and dynamic API use are known once the document is read.
+    const body = await response.arrayBuffer();
+    const { cacheTags, requestCacheLife } =
+      prerendered.redirectMetadata ?? readPrerenderCacheMetadata();
+    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+      expireSeconds,
+      requestCacheLife,
+      revalidateSeconds,
+    }));
+    const { htmlResponsePolicy } = resolveHtmlCacheWrite(
+      prerendered.dynamicUsed || consumeRenderDynamicUsage(),
+    );
+    const headers = new Headers(response.headers);
+    // Middleware's merged policy wins, as on a normal response.
+    if (htmlResponsePolicy.cacheControl && !headers.has("cache-control")) {
+      headers.set("Cache-Control", htmlResponsePolicy.cacheControl);
+    }
+    applyPrerenderCacheLifeHeader(headers, requestCacheLife);
+    applyPrerenderCacheTagsHeader(headers, cacheTags);
+    // Recorded outside the response, which middleware can also produce, with
+    // the redirect's own location. The prerender server marks the response.
+    getRequestExecutionContext()?.recordPrerenderSpecialError?.({
+      headers: resolveAppPageSpecialErrorStoredHeaders(specialError, options.basePath) ?? {},
+      status: response.status,
+    });
+    const prerenderResponse = new Response(body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    });
+    copyLinkHeaderProvenance(response.headers, prerenderResponse.headers);
+    return prerenderResponse;
+  };
+
+  // A page that reads cookies() before its redirect() or notFound(), such as an
+  // auth guard, is dynamic in Next.js: the dynamic API read interrupts static
+  // generation before the special error is thrown. Marked as the page's own,
+  // its no-store response is skipped by the build as dynamic, not failed.
+  // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/dynamic-rendering.ts
+  const markPrerenderedDynamicShellSpecialError = (
+    response: Response,
+    specialError: AppPageSpecialError,
+  ): void => {
+    if (
+      options.isPrerender === true &&
+      response.status === specialError.statusCode &&
+      resolveEarlyResponseCacheControl(options) !== null &&
+      response.headers.get("cache-control")?.includes("no-store")
+    ) {
+      getRequestExecutionContext()?.recordPrerenderSpecialError?.({
+        headers: resolveAppPageSpecialErrorStoredHeaders(specialError, options.basePath) ?? {},
+        status: response.status,
+      });
+    }
+  };
+
+  // The special-error response replaces the page's document, and is stored as
+  // a normal render would be, with its status and redirect `location`. The
+  // RSC entry is the page's own payload, captured from the same render.
+  const finalizeShellSpecialErrorResponse = (
+    response: Response,
+    specialError: AppPageSpecialError,
+  ): Response => {
+    // A response the boundary replaced, such as a 500 from a failing
+    // not-found boundary, is not the special error's document. As in Next.js,
+    // generateMetadata()'s special error, which rejects the shell only for a
+    // request that blocks on metadata, is stored like the page's.
+    if (response.status !== specialError.statusCode) {
+      return applyIneligibleRouteCachePolicy(response, options);
+    }
+    const dynamicUsedDuringRender = consumeRenderDynamicUsage();
+    const { htmlResponsePolicy, shouldWriteHtmlCache } =
+      resolveHtmlCacheWrite(dynamicUsedDuringRender);
+
+    const headers = new Headers(response.headers);
+    // Middleware's merged policy wins, as on a normal response.
+    if (htmlResponsePolicy.cacheControl && !headers.has("cache-control")) {
+      headers.set("Cache-Control", htmlResponsePolicy.cacheControl);
+    }
+    if (htmlResponsePolicy.cacheState) {
+      setCacheStateHeaders(headers, htmlResponsePolicy.cacheState);
+    }
+    const policyResponse = new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    });
+    copyLinkHeaderProvenance(response.headers, policyResponse.headers);
+    if (!shouldWriteHtmlCache) return policyResponse;
+
+    const clientResponse = finalizeHtmlCacheWrite(policyResponse, {
+      capturedDynamicUsageBeforeContextCleanup: () => dynamicUsedDuringRender,
+      // The response's headers carry this request's middleware headers, which
+      // replay merges again, so only the page's own are stored.
+      headers: resolveAppPageSpecialErrorStoredHeaders(specialError, options.basePath),
+      htmlResponsePolicy,
+      linkHeader: getFrameworkLinkHeader(response.headers),
+      status: response.status,
+    });
+    copyLinkHeaderProvenance(response.headers, clientResponse.headers);
+    return clientResponse;
+  };
+
+  const htmlRender = await renderAppPageHtmlStreamWithRecovery({
+    onShellRendered() {
+      if (!options.isProduction) {
+        renderEnd = performance.now();
+      }
+    },
+    renderErrorBoundaryResponse(error) {
+      if (isCacheCandidateHtmlRender && isBailoutToCSRError(error)) {
+        // A gated useSearchParams() outside Suspense. Next.js rethrows the
+        // bail-out instead of rendering an error boundary, so the request
+        // fails with a 500 and nothing is stored.
+        console.error(
+          `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout`,
+        );
+        options.clearRequestContext();
+        const headers = new Headers();
+        mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
+        headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+        applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
+        const response = internalServerErrorResponse(undefined, { headers });
+        applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+        return Promise.resolve(response);
+      }
+      const capturedRscError = rscErrorTracker.getCapturedError();
+      return options.renderErrorBoundaryResponse(
+        capturedRscError ?? error,
+        capturedRscError === null ? "ssr" : "rsc",
+      );
+    },
+    async renderHtmlStream() {
+      const ssrHandler = await options.loadSsrHandler();
+      const baseOnSsrError = options.createRscOnErrorHandler(
+        options.cleanPathname,
+        options.routePattern,
+        {
+          ...errorContextOverrides,
+          renderSource: "server-rendering",
+        },
+      );
+      const onSsrError: AppPageBoundaryOnError = (error, requestInfo, errorContext) => {
+        if (renderSpan) recordAppPageRenderError(renderSpan, error);
+        staticGenerationStatus.capture(error);
+        return baseOnSsrError(error, requestInfo, errorContext);
+      };
+      return renderAppPageHtmlStream({
+        capturedRscDataRef,
+        getInitialNavigationCacheMetadata: () =>
+          resolveInitialNavigationCacheMetadata(
+            dynamicUsedDuringHtmlRender || peekDynamicUsage(),
+            // During prerendering the done-script callback can run immediately
+            // after the RSC capture drains, before the outer lifecycle performs
+            // its consuming cacheLife read. Use the live non-destructive peek in
+            // that window, then reuse the captured value after the outer read;
+            // peeking only after consumption would omit the client stale claim
+            // even though the seeded cache entry retains it.
+            // Runtime renders have not consumed the state yet and still use the
+            // non-destructive peek so the cache-write closure remains its owner.
+            options.isPrerender === true
+              ? (requestCacheLifeForPrerender ?? options.peekRequestCacheLife?.())
+              : options.peekRequestCacheLife?.(),
+          ),
+        fontData,
+        navigationContext: options.getNavigationContext(),
+        basePath: options.basePath,
+        clientTraceMetadata: options.clientTraceMetadata,
+        clientTraceMetadataMarker,
+        reactMaxHeadersLength: options.reactMaxHeadersLength,
+        rootParams: options.rootParams,
+        pprFallbackShellSignal: options.pprFallbackShellSignal,
+        preloadRoutePattern: options.routePattern,
+        formState: options.formState ?? null,
+        rscStream: rscForResponse,
+        scriptNonce: options.scriptNonce,
+        sideStream: rscCapture.sideStream,
+        ssrHandler,
+        fallbackToErrorDocumentOnShellError: !(
+          options.isPrerender === true && options.isSpeculativePrerender === true
+        ),
+        isServerComponentError: rscErrorTracker.isCapturedError,
+        isStaticGenerationError: rscErrorTracker.isStaticGenerationError,
+        waitForAllReady: shouldWaitForAllReady,
+        isStaticGeneration: options.isPrerender === true,
+        isForceStatic: options.isForceStatic,
+        isCacheCandidate: isCacheCandidateHtmlRender,
+        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        // A document that streams a special error a boundary caught carries
+        // Next.js's `self.__next_f` Flight transport, as the boundary's own
+        // document does.
+        mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
+        resolveCaughtNotFoundBoundaries: (error, countPageRejections) =>
+          resolveAppPageCaughtAccessBoundaries(
+            error,
+            rscErrorTracker.getCapturedAccessFallbackErrors(),
+            { catchesRouteSignals: options.catchesRouteSignals, countPageRejections },
+          ),
+      });
+    },
+    async renderSpecialErrorResponse(specialError, caughtDocument) {
+      shellSpecialError = specialError;
+      const mayPrerender = mayPrerenderShellSpecialError();
+      if (mayStoreShellSpecialError() || mayPrerender) {
+        // The page's Flight render goes on after its shell rejected, such as
+        // a layout's Suspense boundary reading cookies(). Let it finish while
+        // the request context is alive, before the special-error response
+        // clears it, so that its dynamic API use, fetch tags and cacheLife all
+        // decide the store. A render that turns dynamic isn't stored, and
+        // stops the wait.
+        await settleCapturedRscRenderForCacheMetadata(
+          capturedRscDataRef.value,
+          peekRenderDynamicUsage,
+        );
+        // As in Next.js's static generation, an HTTP error the document
+        // reported before the shell's can set the status instead. A render
+        // that turned dynamic isn't a static one.
+        if (options.pprFallbackShellSignal === undefined && !peekRenderDynamicUsage()) {
+          shellStatusSpecialError = staticGenerationStatus.resolveShellSpecialError(specialError);
+        }
+      }
+      if (mayPrerender) {
+        prerenderedSpecialError = {
+          dynamicUsed: consumeRenderDynamicUsage(),
+          redirectMetadata: specialError.kind === "redirect" ? readPrerenderCacheMetadata() : null,
+        };
+      }
+      return options.renderPageSpecialError(specialError, {
+        isCacheCandidate: isCacheCandidateHtmlRender,
+        ...(caughtDocument
+          ? {
+              caughtDocument: buildAppPageHtmlDocumentResponse(caughtDocument.htmlStream, {
+                clearRequestContext: options.clearRequestContext,
+                fontLinkHeader,
+                isEdgeRuntime: options.isEdgeRuntime,
+                // buildAppPageSpecialErrorResponse() merges the middleware
+                // headers into the fallback page it returns.
+                middlewareHeaders: null,
+                reactLinkHeader: caughtDocument.linkHeader,
+                reactMaxHeadersLength: options.reactMaxHeadersLength,
+                status: specialError.statusCode,
+              }),
+            }
+          : {}),
+      });
+    },
+    resolveSpecialError(error: unknown) {
+      return resolveAppPageShellSpecialError(
+        error,
+        rscErrorTracker.getCapturedSpecialErrors(error),
+      );
+    },
+  });
+  options.onRenderComplete?.(htmlRender.renderComplete);
+  if (htmlRender.response) {
+    let shellResponse = htmlRender.response;
+    // The shell error's own document takes the winning error's status, and
+    // is stored with it.
+    if (
+      shellSpecialError &&
+      shellStatusSpecialError &&
+      shellResponse.status === shellSpecialError.statusCode
+    ) {
+      shellResponse = applyAppPageShellSpecialErrorStatus(
+        shellResponse,
+        shellSpecialError,
+        shellStatusSpecialError,
+        options.basePath,
+        options.middlewareContext.headers,
+      );
+      shellSpecialError = shellStatusSpecialError;
+    }
+    // A special error that escaped the shell sets the status of the render,
+    // which Next.js stores like any other: 404/403/401, or 307/308 with its
+    // `location`, beside the page's RSC payload carrying the digest.
+    if (
+      shellSpecialError &&
+      options.isProduction &&
+      options.isPrerender !== true &&
+      resolveEarlyResponseCacheControl(options) === null
+    ) {
+      return finalizeShellSpecialErrorResponse(shellResponse, shellSpecialError);
+    }
+    if (shellSpecialError && prerenderedSpecialError) {
+      return finalizePrerenderedShellSpecialErrorResponse(
+        shellResponse,
+        shellSpecialError,
+        prerenderedSpecialError,
+      );
+    }
+    const response = applyIneligibleRouteCachePolicy(shellResponse, options);
+    if (shellSpecialError) markPrerenderedDynamicShellSpecialError(response, shellSpecialError);
+    return response;
+  }
+  let htmlStream = htmlRender.htmlStream;
+  if (!htmlStream) {
+    throw new Error("[vinext] Expected an HTML stream when no fallback response was returned");
   }
 
-  return buildAppPageHtmlResponse(safeHtmlStream, {
-    cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
-    draftCookie,
-    linkHeader,
-    isEdgeRuntime: options.isEdgeRuntime,
-    middlewareContext: options.middlewareContext,
-    policy: htmlResponsePolicy,
-    requestCacheLife: requestCacheLifeForPrerender,
-    timing: htmlResponseTiming,
+  // Combine React's preload `Link` header (captured via onHeaders during SSR)
+  // with the font preload `Link` header, capped to `reactMaxHeadersLength`.
+  const linkHeader = buildAppPageLinkHeader(
+    htmlRender.linkHeader,
+    fontLinkHeader,
+    options.reactMaxHeadersLength,
+  );
+
+  if (options.isPrerender === true) {
+    await htmlRender.metadataReady;
+  }
+
+  // A special error that a Suspense boundary, such as a loading.tsx, caught
+  // didn't reject the shell. The document streams with the digest, which the
+  // client's boundary renders. A dev or dynamic render stays a 200, but a
+  // static one takes the error's status, as in Next.js (see below).
+  // Eagerly read values that must be captured before the stream is consumed.
+  let dynamicUsedDuringRender = consumeRenderDynamicUsage();
+  dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
+  const stopSpeculativeMetadataWaitOnDynamicUsage =
+    options.isSpeculativePrerender === true && shouldReadRequestCacheLifeForPrerender
+      ? () => {
+          if (dynamicUsedDuringRender || peekRenderDynamicUsage()) {
+            dynamicUsedDuringRender = true;
+            dynamicUsedDuringHtmlRender = true;
+            return true;
+          }
+          return false;
+        }
+      : undefined;
+  if (shouldWaitForAllReady || shouldReadRequestCacheLifeForPrerender) {
+    await settleCapturedRscRenderForCacheMetadata(
+      htmlRender.capturedRscData,
+      stopSpeculativeMetadataWaitOnDynamicUsage,
+    );
+  }
+  if (stopSpeculativeMetadataWaitOnDynamicUsage) {
+    // A speculative prerender returns SSR's stream at the shell, but client
+    // code rendered after it, such as a client page reading its searchParams
+    // inside Suspense, can still make the page dynamic, and the headers must
+    // say so. Wait for SSR to finish unless the render is already dynamic.
+    // This adds no time to a static render, whose body only closes once SSR
+    // finishes anyway. A render that turns dynamic stops the wait, and
+    // prerender skips it without reading the rest of its body.
+    await waitUnlessDynamic(htmlRender.renderComplete, stopSpeculativeMetadataWaitOnDynamicUsage);
+  }
+  if (shouldReadRequestCacheLifeForPrerender) {
+    requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
+    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+      expireSeconds,
+      requestCacheLife: requestCacheLifeForPrerender,
+      revalidateSeconds,
+    }));
+  }
+  dynamicUsedDuringRender = dynamicUsedDuringRender || consumeRenderDynamicUsage();
+  dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
+
+  // A static render that rendered its document whole before answering, a
+  // prerender or an adapter's regeneration or warm-up, answers with the status
+  // of the HTTP errors its Suspense boundaries caught, beside the layout and
+  // fallback it rendered, as Next.js's static generation does. A request that
+  // streams its document has sent its 200, but stores the status (see
+  // `finalizeHtmlCacheWrite`).
+  const completedStaticStatus =
+    (shouldWaitForAllReady || stopSpeculativeMetadataWaitOnDynamicUsage !== undefined) &&
+    !dynamicUsedDuringRender &&
+    !htmlRender.shellErrorRecovered &&
+    resolveEarlyResponseCacheControl(options) === null
+      ? resolveStaticGenerationStatus()
+      : null;
+  const htmlMiddlewareContext: AppPageMiddlewareContext = completedStaticStatus
+    ? { headers: options.middlewareContext.headers, status: completedStaticStatus.status }
+    : options.middlewareContext;
+  // As on a redirect that rejects the shell, the error owns the status, but
+  // middleware's own `Location` stays on the response. The entries store the
+  // redirect's.
+  const applyCompletedStaticStatusHeaders = (response: Response): Response => {
+    for (const [name, value] of Object.entries(completedStaticStatus?.headers ?? {})) {
+      if (options.middlewareContext.headers?.has(name)) continue;
+      response.headers.set(name, value);
+    }
+    return response;
+  };
+  if (completedStaticStatus && options.isPrerender === true) {
+    // prerender.ts writes the page with its status and `location`.
+    getRequestExecutionContext()?.recordPrerenderSpecialError?.({
+      headers: completedStaticStatus.headers ?? {},
+      status: completedStaticStatus.status,
+    });
+  }
+
+  const draftCookie = options.getDraftModeCookieHeader();
+  let dynamicUsedBeforeContextCleanup = dynamicUsedDuringRender;
+
+  // Defer clearRequestContext() until the HTML stream is fully consumed by the
+  // HTTP layer. The RSC/SSR pipeline is lazy — Server Components execute while
+  // the response body is being pulled, not when the stream handle is returned.
+  // Clearing the context synchronously here would race those executions, causing
+  // headers()/cookies() to see a null context on warm (module-cached) requests.
+  // See: https://github.com/cloudflare/vinext/issues/660
+  const safeHtmlStream = deferAppPageRequestContextCleanup(
+    htmlStream,
+    () => options.clearRequestContext(),
+    () => {
+      dynamicUsedBeforeContextCleanup =
+        dynamicUsedBeforeContextCleanup || consumeRenderDynamicUsage();
+      dynamicUsedDuringHtmlRender = dynamicUsedBeforeContextCleanup;
+    },
+  );
+
+  const { htmlResponsePolicy, shouldWriteHtmlCache } =
+    resolveHtmlCacheWrite(dynamicUsedDuringRender);
+  const htmlResponseTiming = buildResponseTiming({
+    compileEnd,
+    handlerStart: options.handlerStart,
+    isProduction: options.isProduction,
+    renderEnd,
+    responseKind: "html",
+  });
+
+  if (htmlRender.shellErrorRecovered) {
+    const response = buildAppPageHtmlResponse(safeHtmlStream, {
+      cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
+      draftCookie,
+      linkHeader,
+      isEdgeRuntime: options.isEdgeRuntime,
+      middlewareContext: {
+        headers: options.middlewareContext.headers,
+        status: 500,
+      },
+      policy: { cacheControl: NEVER_CACHE_CONTROL },
+      requestCacheLife: requestCacheLifeForPrerender,
+      timing: htmlResponseTiming,
+    });
+    applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return response;
+  }
+
+  if (shouldWriteHtmlCache) {
+    const isrResponse = applyCompletedStaticStatusHeaders(
+      buildAppPageHtmlResponse(safeHtmlStream, {
+        cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
+        draftCookie,
+        linkHeader,
+        isEdgeRuntime: options.isEdgeRuntime,
+        middlewareContext: htmlMiddlewareContext,
+        policy: htmlResponsePolicy,
+        requestCacheLife: requestCacheLifeForPrerender,
+        timing: htmlResponseTiming,
+      }),
+    );
+
+    if (options.isPrerender === true) {
+      return isrResponse;
+    }
+
+    return finalizeHtmlCacheWrite(isrResponse, {
+      capturedDynamicUsageBeforeContextCleanup: () => dynamicUsedBeforeContextCleanup,
+      htmlResponsePolicy,
+      linkHeader: linkHeader ?? null,
+      resolveStoredStatus: resolveStaticGenerationStatus,
+    });
+  }
+
+  const response = applyCompletedStaticStatusHeaders(
+    buildAppPageHtmlResponse(safeHtmlStream, {
+      cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
+      draftCookie,
+      linkHeader,
+      isEdgeRuntime: options.isEdgeRuntime,
+      middlewareContext: htmlMiddlewareContext,
+      policy: htmlResponsePolicy,
+      requestCacheLife: requestCacheLifeForPrerender,
+      timing: htmlResponseTiming,
+    }),
+  );
+  return finalizeAppPageCacheabilityEvaluationResponse(response, {
+    capturedDynamicUsageBeforeContextCleanup() {
+      return dynamicUsedBeforeContextCleanup;
+    },
+    consumeDynamicUsage: consumeRenderDynamicUsage,
+    consumeRenderObservationState,
+    getPageTags() {
+      return options.getPageTags();
+    },
+    getRequestCacheLife() {
+      return readRequestCacheLifeForCachePolicy(options);
+    },
+    expireSeconds,
+    isStaticEligible: options.isStaticEligible,
+    resolveStoredStatus: resolveStaticGenerationStatus,
+    revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
+      isDynamicError: options.isDynamicError,
+      isForceStatic: options.isForceStatic,
+      isStaticEligible: options.isStaticEligible,
+      revalidateSeconds,
+    }),
   });
 }
 
@@ -1314,13 +1876,21 @@ async function settleCapturedRscRenderForCacheMetadata(
     return;
   }
 
+  await waitUnlessDynamic(capturedRscDataPromise, shouldStopWaiting);
+}
+
+/**
+ * Wait for `promise` to settle, or until `shouldStopWaiting` reports that the
+ * render turned dynamic. Rejections are ignored: the response stream and the
+ * cache-write path own render error propagation.
+ */
+async function waitUnlessDynamic(
+  promise: Promise<unknown>,
+  shouldStopWaiting: () => boolean,
+): Promise<void> {
   let settled = false;
-  const settledPromise = capturedRscDataPromise
-    .catch(() => {
-      // The response stream and cache-write path own render error propagation.
-      // This pre-read only makes "use cache" metadata available before headers
-      // and ISR seed metadata are finalized.
-    })
+  const settledPromise = promise
+    .catch(() => {})
     .then(() => {
       settled = true;
     });

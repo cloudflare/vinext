@@ -1,14 +1,12 @@
 import path from "pathslash";
-import { parseAst } from "vite";
+import { parseSync, type ESTree } from "vite";
 import MagicString from "magic-string";
 import {
   booleanLiteralValue,
   collectBindingNames,
+  DYNAMIC_IMPORT_PRESCAN,
   forEachAstChild,
-  hasRange,
-  isAstRecord,
   isIdentifierNamed,
-  nodeArray,
   stringLiteralValue,
 } from "./ast-utils.js";
 import {
@@ -37,13 +35,35 @@ export const consumerEnvironmentConditionFilter = new RegExp(
   String.raw`\btypeof\s+window\b|${identifierEscapePattern.source}|\bprocess\b[\s)]*(?:(?:\?\.|\.)\s*(?:browser\b|\/[/*])|(?:\?\.\s*)?\[[\s(]*(?:["']browser["']|["'][^"'\\\n\r]*\\|\/[/*])|\/[/*])`,
 );
 
+// An import-scan build reduces every module to its import specifiers, and
+// static import declarations cannot sit inside a foldable branch. Folding can
+// therefore only change the scanned graph by pruning a dynamic `import()`, a
+// phase import (`import.source()` / `import.defer()`), or an `import.meta`
+// expression such as `import.meta.glob(...)`. Only those follow `import.`, so
+// the dot alone admits them, including when a comment precedes the property.
+const SCANNED_IMPORT_FOLD_PRESCAN = new RegExp(
+  String.raw`${DYNAMIC_IMPORT_PRESCAN.source}|\bimport\s*\.`,
+);
+// `import.meta.url` and `import.meta.env` reads never name another module.
+const NON_IMPORTING_IMPORT_META_RE = /\s*\.\s*(?:url|env)\b/y;
+
 export type ConsumerEnvironmentReplacements = {
   typeofWindow?: WindowType;
   processBrowser?: boolean;
+  /**
+   * Compile-time `process.env.NEXT_RUNTIME` value (`""` for client bundles,
+   * `"nodejs"` for server bundles). Folding its comparisons before
+   * vite-plugin-commonjs hoists `require()` calls keeps requires in dead
+   * runtime branches out of the module graph, as webpack's DefinePlugin does.
+   */
+  nextRuntime?: string;
   pruneUnreachableImports?: boolean;
+  /**
+   * Return null without walking the AST when folding cannot change the module's
+   * scanned imports. Only valid for import-scan builds.
+   */
+  onlyIfScannedImportsChange?: boolean;
 };
-
-type AstNode = Parameters<typeof forEachAstChild>[0];
 
 type EnvironmentLike = {
   config: {
@@ -51,7 +71,7 @@ type EnvironmentLike = {
   };
 };
 
-function createChildScope(node: AstNode, parent: AstScope): AstScope | null {
+function createChildScope(node: ESTree.Node, parent: AstScope): AstScope | null {
   if (
     node.type !== "Program" &&
     node.type !== "BlockStatement" &&
@@ -92,15 +112,14 @@ export function getTypeofWindowReplacement(environment: EnvironmentLike): Window
 }
 
 function evaluateTypeofWindowComparison(
-  node: unknown,
+  node: ESTree.Node,
   replacement: WindowType,
   scope: AstScope,
 ): boolean | null {
-  if (!isAstRecord(node) || node.type !== "BinaryExpression") return null;
+  if (node.type !== "BinaryExpression") return null;
   if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
 
-  const left = isAstRecord(node.left) ? node.left : null;
-  const right = isAstRecord(node.right) ? node.right : null;
+  const { left, right } = node;
   const leftIsTypeofWindow =
     left?.type === "UnaryExpression" &&
     left.operator === "typeof" &&
@@ -123,12 +142,9 @@ function evaluateTypeofWindowComparison(
   return node.operator === "==" || node.operator === "===" ? equal : !equal;
 }
 
-function isProcessBrowserMember(node: unknown, scope: AstScope): boolean {
-  const candidate =
-    isAstRecord(node) && node.type === "ChainExpression" && isAstRecord(node.expression)
-      ? node.expression
-      : node;
-  if (!isAstRecord(candidate) || candidate.type !== "MemberExpression") {
+function isProcessBrowserMember(node: ESTree.Node, scope: AstScope): boolean {
+  const candidate = node.type === "ChainExpression" ? node.expression : node;
+  if (candidate.type !== "MemberExpression") {
     return false;
   }
   return (
@@ -141,16 +157,16 @@ function isProcessBrowserMember(node: unknown, scope: AstScope): boolean {
 }
 
 function evaluateProcessBrowserCondition(
-  node: unknown,
+  node: ESTree.Node,
   replacement: boolean,
   scope: AstScope,
 ): boolean | null {
   if (isProcessBrowserMember(node, scope)) return replacement;
-  if (isAstRecord(node) && node.type === "UnaryExpression" && node.operator === "!") {
+  if (node.type === "UnaryExpression" && node.operator === "!") {
     const value = evaluateProcessBrowserCondition(node.argument, replacement, scope);
     return value === null ? null : !value;
   }
-  if (!isAstRecord(node) || node.type !== "BinaryExpression") return null;
+  if (node.type !== "BinaryExpression") return null;
   if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
 
   const leftIsProcessBrowser = isProcessBrowserMember(node.left, scope);
@@ -166,60 +182,181 @@ function evaluateProcessBrowserCondition(
   return node.operator === "==" || node.operator === "===" ? equal : !equal;
 }
 
+function isNextRuntimeMember(node: ESTree.Node, scope: AstScope): boolean {
+  const candidate = node.type === "ChainExpression" ? node.expression : node;
+  if (candidate.type !== "MemberExpression") return false;
+  const env =
+    candidate.object.type === "ChainExpression" ? candidate.object.expression : candidate.object;
+  if (env.type !== "MemberExpression") return false;
+  return (
+    (candidate.computed
+      ? stringLiteralValue(candidate.property) === "NEXT_RUNTIME"
+      : isIdentifierNamed(candidate.property, "NEXT_RUNTIME")) &&
+    (env.computed
+      ? stringLiteralValue(env.property) === "env"
+      : isIdentifierNamed(env.property, "env")) &&
+    isIdentifierNamed(env.object, "process") &&
+    !hasAstBinding(scope, "process")
+  );
+}
+
+function evaluateNextRuntimeComparison(
+  node: ESTree.Node,
+  replacement: string,
+  scope: AstScope,
+  isTest: boolean,
+): boolean | null {
+  // A bare read is truthy unless the inlined value is "" (the client). Only
+  // a test observes just its truthiness; elsewhere it yields the string.
+  if (isNextRuntimeMember(node, scope)) return isTest ? replacement !== "" : null;
+  if (node.type === "UnaryExpression" && node.operator === "!") {
+    const value = evaluateNextRuntimeComparison(node.argument, replacement, scope, true);
+    return value === null ? null : !value;
+  }
+  if (node.type !== "BinaryExpression") return null;
+  if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
+
+  const comparedValue = isNextRuntimeMember(node.left, scope)
+    ? stringLiteralValue(node.right)
+    : isNextRuntimeMember(node.right, scope)
+      ? stringLiteralValue(node.left)
+      : null;
+  if (comparedValue === null) return null;
+
+  const equal = replacement === comparedValue;
+  return node.operator === "==" || node.operator === "===" ? equal : !equal;
+}
+
 type EvaluatedCondition = {
   value: boolean;
-  effects: AstNode[];
+  effects: ESTree.Node[];
+  /** Whether an environment condition decided the value, not only literals. */
+  environment: boolean;
 };
 
+function combineConditions(
+  left: EvaluatedCondition,
+  right: EvaluatedCondition,
+): EvaluatedCondition {
+  return {
+    value: right.value,
+    effects: [...left.effects, ...right.effects],
+    environment: left.environment || right.environment,
+  };
+}
+
+/**
+ * Evaluates `node` when the consumer environment decides it. `isTest` is true
+ * where only the result's truthiness is observed (an `if` or ternary test,
+ * and the `&&`/`||` operands within one).
+ */
 function evaluateConsumerCondition(
-  node: unknown,
+  node: ESTree.Node,
   replacements: ConsumerEnvironmentReplacements,
   scope: AstScope,
+  isTest: boolean,
 ): EvaluatedCondition | null {
-  if (isAstRecord(node) && node.type === "LogicalExpression") {
-    const left = evaluateConsumerCondition(node.left, replacements, scope);
+  if (node.type === "LogicalExpression") {
+    const left = evaluateConsumerCondition(node.left, replacements, scope, isTest);
     if (node.operator === "&&") {
       if (left?.value === false) return left;
       if (left?.value === true) {
-        const right = evaluateConsumerCondition(node.right, replacements, scope);
-        return right ? { value: right.value, effects: [...left.effects, ...right.effects] } : null;
+        const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
+        return right ? combineConditions(left, right) : null;
       }
-      const right = evaluateConsumerCondition(node.right, replacements, scope);
+      const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
         replacements.pruneUnreachableImports &&
         right?.value === false &&
-        right.effects.length === 0 &&
-        isAstRecord(node.left)
+        right.environment &&
+        right.effects.length === 0
       ) {
-        return { value: false, effects: [node.left] };
+        return { value: false, effects: [node.left], environment: true };
       }
     } else if (node.operator === "||") {
       if (left?.value === true) return left;
       if (left?.value === false) {
-        const right = evaluateConsumerCondition(node.right, replacements, scope);
-        return right ? { value: right.value, effects: [...left.effects, ...right.effects] } : null;
+        const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
+        return right ? combineConditions(left, right) : null;
       }
-      const right = evaluateConsumerCondition(node.right, replacements, scope);
+      const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
         replacements.pruneUnreachableImports &&
         right?.value === true &&
-        right.effects.length === 0 &&
-        isAstRecord(node.left)
+        right.environment &&
+        right.effects.length === 0
       ) {
-        return { value: true, effects: [node.left] };
+        return { value: true, effects: [node.left], environment: true };
       }
     } else if (node.operator === "??" && left !== null) {
       return left;
     }
     return null;
   }
+  if (node.type === "Literal" && typeof node.value === "boolean") {
+    return { value: node.value, effects: [], environment: false };
+  }
   if (replacements.typeofWindow !== undefined) {
     const result = evaluateTypeofWindowComparison(node, replacements.typeofWindow, scope);
-    if (result !== null) return { value: result, effects: [] };
+    if (result !== null) return { value: result, effects: [], environment: true };
+  }
+  if (replacements.nextRuntime !== undefined) {
+    const result = evaluateNextRuntimeComparison(node, replacements.nextRuntime, scope, isTest);
+    if (result !== null) return { value: result, effects: [], environment: true };
   }
   if (replacements.processBrowser === undefined) return null;
   const result = evaluateProcessBrowserCondition(node, replacements.processBrowser, scope);
-  return result === null ? null : { value: result, effects: [] };
+  return result === null ? null : { value: result, effects: [], environment: true };
+}
+
+/** A `var` declaration of the bindings a discarded branch hoists, or "". */
+function hoistedVarDeclaration(discarded: ESTree.Node | null | undefined): string {
+  if (!discarded) return "";
+  const scope = createAstScope(null);
+  collectVarScopeBindings(discarded, scope, false);
+  return scope.bindings.size === 0 ? "" : `var ${[...scope.bindings].join(", ")}; `;
+}
+
+/** Like {@link evaluateConsumerCondition}, but only results the environment decided. */
+function evaluateEnvironmentCondition(
+  node: ESTree.Node,
+  replacements: ConsumerEnvironmentReplacements,
+  scope: AstScope,
+  isTest: boolean,
+): EvaluatedCondition | null {
+  const result = evaluateConsumerCondition(node, replacements, scope, isTest);
+  return result?.environment ? result : null;
+}
+
+/**
+ * Cheap pre-parse gate for import-scan builds. Over-inclusive by design; the
+ * parser's module record in {@link moduleRecordHasScannedFoldTargets} is exact.
+ */
+export function mayFoldChangeScannedImports(code: string): boolean {
+  return SCANNED_IMPORT_FOLD_PRESCAN.test(code);
+}
+
+/**
+ * Whether folding may change a scanned import: any dynamic or phase import, or
+ * an `import.meta` expression other than a `.url`/`.env` read. Reads the parser's native module record, so no
+ * ESTree is materialized.
+ */
+function moduleRecordHasScannedFoldTargets(
+  code: string,
+  module: ReturnType<typeof parseSync>["module"],
+  lang: "js" | "jsx" | "ts" | "tsx",
+): boolean {
+  // The module record omits TypeScript `import("x")` types, which the scan's
+  // lexer still sees when no earlier plugin stripped them.
+  if ((lang === "ts" || lang === "tsx") && DYNAMIC_IMPORT_PRESCAN.test(code)) return true;
+  // Any dynamic or phase import counts: besides static specifiers, folding can
+  // turn a request such as `import(typeof window)` into a literal.
+  if (module.dynamicImports.length > 0) return true;
+  for (const importMeta of module.importMetas) {
+    NON_IMPORTING_IMPORT_META_RE.lastIndex = importMeta.end;
+    if (!NON_IMPORTING_IMPORT_META_RE.test(code)) return true;
+  }
+  return false;
 }
 
 export function replaceTypeofWindow(code: string, replacement: WindowType, id = "file.js") {
@@ -236,7 +373,9 @@ export function replaceConsumerEnvironmentConditions(
   const mayContainProcessBrowser =
     replacements.processBrowser !== undefined &&
     ((/\bprocess\b/.test(code) && /\bbrowser\b/.test(code)) || sourceEscapePattern.test(code));
-  if (!mayContainTypeofWindow && !mayContainProcessBrowser) return null;
+  const mayContainNextRuntime =
+    replacements.nextRuntime !== undefined && /\bNEXT_RUNTIME\b/.test(code);
+  if (!mayContainTypeofWindow && !mayContainProcessBrowser && !mayContainNextRuntime) return null;
 
   const extension = path.extname(stripViteModuleQuery(id));
   const lang =
@@ -247,16 +386,18 @@ export function replaceConsumerEnvironmentConditions(
         : extension === ".jsx"
           ? "jsx"
           : "js";
-  let ast: ReturnType<typeof parseAst>;
-  try {
-    ast = parseAst(code, { lang });
-  } catch {
+  const parsed = parseSync(id, code, { lang, preserveParens: false });
+  if (parsed.errors.length > 0) return null;
+  if (
+    replacements.onlyIfScannedImportsChange &&
+    !moduleRecordHasScannedFoldTargets(code, parsed.module, lang)
+  ) {
     return null;
   }
+  const ast = parsed.program;
 
   const output = new MagicString(code);
   let changed = false;
-  if (!isAstRecord(ast)) return null;
 
   function overwriteGap(start: number, end: number, content: string): void {
     if (start === end) {
@@ -270,77 +411,84 @@ export function replaceConsumerEnvironmentConditions(
   collectDirectScopeBindings(ast, rootScope);
   collectVarScopeBindings(ast, rootScope);
 
-  function visit(node: AstNode, parentScope: AstScope): void {
+  function visit(node: ESTree.Node, parentScope: AstScope): void {
     if (isFunctionNode(node)) {
       const parameterScope = createAstScope(parentScope);
       collectBindingNames(node.id, parameterScope.bindings);
-      for (const parameter of nodeArray(node.params)) {
+      for (const parameter of node.params) {
         collectBindingNames(parameter, parameterScope.bindings);
-        if (isAstRecord(parameter)) visit(parameter, parameterScope);
+        visit(parameter, parameterScope);
       }
 
-      if (isAstRecord(node.body)) {
-        if (node.body.type === "BlockStatement") {
-          const bodyScope = createAstScope(parameterScope);
-          collectDirectScopeBindings(node.body, bodyScope);
-          collectVarScopeBindings(node.body, bodyScope);
-          visit(node.body, bodyScope);
-        } else {
-          visit(node.body, parameterScope);
-        }
+      if (!node.body) return;
+      if (node.body.type === "BlockStatement") {
+        const bodyScope = createAstScope(parameterScope);
+        collectDirectScopeBindings(node.body, bodyScope);
+        collectVarScopeBindings(node.body, bodyScope);
+        visit(node.body, bodyScope);
+      } else {
+        visit(node.body, parameterScope);
       }
       return;
     }
 
     if (node.type === "SwitchStatement") {
-      if (isAstRecord(node.discriminant)) visit(node.discriminant, parentScope);
+      visit(node.discriminant, parentScope);
       const switchScope = createAstScope(parentScope);
       collectSwitchScopeBindings(node, switchScope);
-      for (const switchCase of nodeArray(node.cases)) {
-        if (isAstRecord(switchCase)) visit(switchCase, switchScope);
-      }
+      for (const switchCase of node.cases) visit(switchCase, switchScope);
       return;
     }
 
     const scope = createChildScope(node, parentScope) ?? parentScope;
 
-    if (node.type === "IfStatement" && hasRange(node)) {
-      const result = evaluateConsumerCondition(node.test, replacements, scope);
+    if (node.type === "IfStatement") {
+      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
       if (result !== null) {
         const selected = result.value ? node.consequent : node.alternate;
+        // A discarded branch's `var` bindings are hoisted out of it, so they
+        // stay declared.
+        const hoisted = hoistedVarDeclaration(result.value ? node.alternate : node.consequent);
         if (result.effects.length > 0) {
-          const effects = result.effects.filter(hasRange);
+          const effects = result.effects;
           for (const effect of effects) visit(effect, scope);
-          if (isAstRecord(selected) && hasRange(selected)) visit(selected, scope);
-          overwriteGap(node.start, effects[0].start, "{ (");
+          if (selected) visit(selected, scope);
+          overwriteGap(node.start, effects[0].start, `{ ${hoisted}(`);
           for (let index = 1; index < effects.length; index++) {
             overwriteGap(effects[index - 1].end, effects[index].start, "); (");
           }
           const lastEffect = effects.at(-1)!;
-          if (isAstRecord(selected) && hasRange(selected)) {
+          if (selected) {
             overwriteGap(lastEffect.end, selected.start, "); ");
             overwriteGap(selected.end, node.end, " }");
           } else {
             overwriteGap(lastEffect.end, node.end, "); }");
           }
-        } else if (isAstRecord(selected) && hasRange(selected)) {
+        } else if (selected?.type === "BlockStatement" && hoisted === "") {
           output.remove(node.start, selected.start);
           output.remove(selected.end, node.end);
           visit(selected, scope);
+        } else if (selected) {
+          // A block keeps a selected statement such as a string expression
+          // out of its parent's directive prologue. The selected branch is
+          // folded first, so the closing brace outlasts its own edits.
+          visit(selected, scope);
+          overwriteGap(node.start, selected.start, `{ ${hoisted}`);
+          overwriteGap(selected.end, node.end, " }");
         } else {
-          output.overwrite(node.start, node.end, ";");
+          output.overwrite(node.start, node.end, hoisted === "" ? ";" : hoisted.trimEnd());
         }
         changed = true;
         return;
       }
     }
 
-    if (node.type === "ConditionalExpression" && hasRange(node)) {
-      const result = evaluateConsumerCondition(node.test, replacements, scope);
+    if (node.type === "ConditionalExpression") {
+      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
       const selected = result?.value ? node.consequent : node.alternate;
-      if (result !== null && isAstRecord(selected) && hasRange(selected)) {
+      if (result !== null) {
         if (result.effects.length > 0) {
-          const effects = result.effects.filter(hasRange);
+          const effects = result.effects;
           for (const effect of effects) visit(effect, scope);
           visit(selected, scope);
           overwriteGap(node.start, effects[0].start, "((");
@@ -363,10 +511,10 @@ export function replaceConsumerEnvironmentConditions(
       }
     }
 
-    if (node.type === "LogicalExpression" && hasRange(node)) {
-      const result = evaluateConsumerCondition(node, replacements, scope);
+    if (node.type === "LogicalExpression") {
+      const result = evaluateEnvironmentCondition(node, replacements, scope, false);
       if (result !== null) {
-        const effects = result.effects.filter(hasRange);
+        const effects = result.effects;
         if (effects.length > 0) {
           for (const effect of effects) visit(effect, scope);
           overwriteGap(node.start, effects[0].start, "((");
@@ -387,19 +535,14 @@ export function replaceConsumerEnvironmentConditions(
       node.operator === "typeof" &&
       isIdentifierNamed(node.argument, "window") &&
       replacements.typeofWindow !== undefined &&
-      !hasAstBinding(scope, "window") &&
-      hasRange(node)
+      !hasAstBinding(scope, "window")
     ) {
       output.overwrite(node.start, node.end, JSON.stringify(replacements.typeofWindow));
       changed = true;
       return;
     }
 
-    if (
-      replacements.processBrowser !== undefined &&
-      isProcessBrowserMember(node, scope) &&
-      hasRange(node)
-    ) {
+    if (replacements.processBrowser !== undefined && isProcessBrowserMember(node, scope)) {
       output.overwrite(node.start, node.end, String(replacements.processBrowser));
       changed = true;
       return;
@@ -408,9 +551,7 @@ export function replaceConsumerEnvironmentConditions(
     forEachAstChild(node, (child) => visit(child, scope));
   }
 
-  for (const node of ast.body) {
-    if (isAstRecord(node)) visit(node, rootScope);
-  }
+  for (const node of ast.body) visit(node, rootScope);
   if (!changed) return null;
 
   return magicStringTransformResult(output);

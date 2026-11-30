@@ -1,24 +1,21 @@
-import path, { toSlash } from "pathslash";
+import path from "pathslash";
 import { fileURLToPath } from "node:url";
 import MagicString from "magic-string";
-import { parseAst, type Plugin } from "vite";
+import type { ESTree, Plugin } from "vite";
 import {
   collectBindingNames,
   DYNAMIC_IMPORT_PRESCAN,
   forEachAstChild,
-  hasRange,
-  isAstRecord,
   isIdentifierNamed,
   mayContainDynamicImport,
-  nodeArray,
+  parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
   stringLiteralValue,
   unwrapExpression,
-  type AstRecord,
 } from "./ast-utils.js";
 import { createTransformCache } from "./transform-cache.js";
-import { magicStringTransformResult } from "./transform-result.js";
+import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
 import {
   collectDirectScopeBindings,
   collectLoopScopeBindings,
@@ -28,6 +25,7 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
+import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 const DYNAMIC_REQUEST_ERROR = "Cannot find module as expression is too dynamic";
@@ -38,6 +36,28 @@ const DYNAMIC_REQUEST_PRESCAN = new RegExp(
   "i",
 );
 const MAX_CONSTANT_BINDING_DEPTH = 1_500;
+const REQUIRE_OR_IMPORT_OCCURRENCE = new RegExp(
+  String.raw`${REQUIRE_PRESCAN.source}|\bimport\b`,
+  "gi",
+);
+const IDENTIFIER_CHAR = /[\w$]/;
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+const WHITESPACE_CHAR = /\s/;
+// A single-line string literal argument other than "/". The transform keeps
+// these requests unchanged, so they never need the AST pass.
+const UNCHANGED_STRING_ARGUMENT = String.raw`\s*\(\s*(?:"(?!\/")[^"\\\r\n]*"|'(?!\/')[^'\\\r\n]*')\s*`;
+const UNCHANGED_REQUIRE_CALL = new RegExp(String.raw`${UNCHANGED_STRING_ARGUMENT}\)`, "y");
+const UNCHANGED_IMPORT_CALL = new RegExp(String.raw`${UNCHANGED_STRING_ARGUMENT}[,)]`, "y");
+// A call, comment (including HTML-like `<!--` and `-->`), optional call, or
+// TypeScript wrapper after `require`.
+// Both follower checks conservatively include HTML's `--!>` spelling too;
+// the AST parser, not this prescan, decides whether the JavaScript is valid.
+const POSSIBLE_REQUIRE_CALLEE_FOLLOWER = /\s*(?:[(/<]|--!?>|\?\.|!(?!=)|as\b|satisfies\b)/y;
+const CLOSING_PAREN_FOLLOWER = /\s*\)/y;
+// `import(...)`, `import /* comment */ (...)` (HTML-like comments included),
+// and phase imports such as `import.source(...)`. `import.meta` is the only
+// other `import.` form.
+const POSSIBLE_IMPORT_EXPRESSION_FOLLOWER = /\s*(?:[(/<]|--!?>|\.(?!\s*meta\b))/y;
 const VINEXT_SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_RSC_PATH =
   /[\\/]node_modules[\\/](?:\.pnpm[\\/][^/\\]+[\\/]node_modules[\\/])?@vitejs[\\/]plugin-rsc[\\/]/;
@@ -48,7 +68,7 @@ type Scope = {
 };
 
 type ConstantBinding = {
-  initializer: AstRecord;
+  initializer: ESTree.Node;
   scope: Scope;
 };
 
@@ -63,11 +83,7 @@ type EnvironmentLike = {
   };
 };
 
-function astNode(value: unknown): AstRecord | null {
-  return isAstRecord(value) ? value : null;
-}
-
-function stringFromCharCodeValue(value: unknown, scope: Scope): string | null {
+function stringFromCharCodeValue(value: ESTree.Node, scope: Scope): string | null {
   const node = unwrapExpression(value);
   if (node?.type !== "CallExpression") return null;
   const callee = unwrapExpression(node.callee);
@@ -84,7 +100,7 @@ function stringFromCharCodeValue(value: unknown, scope: Scope): string | null {
   }
 
   let resolved = "";
-  for (const argument of nodeArray(node.arguments)) {
+  for (const argument of node.arguments) {
     const argumentNode = unwrapExpression(argument);
     if (
       argumentNode?.type !== "Literal" ||
@@ -100,17 +116,16 @@ function stringFromCharCodeValue(value: unknown, scope: Scope): string | null {
   return resolved;
 }
 
-function isUnboundNumericGlobal(node: AstRecord, scope: Scope): boolean {
+function isUnboundNumericGlobal(node: ESTree.Node, scope: Scope): boolean {
   return (
     node.type === "Identifier" &&
-    typeof node.name === "string" &&
     !hasAstBinding(scope, node.name) &&
     (isIdentifierNamed(node, "NaN") || isIdentifierNamed(node, "Infinity"))
   );
 }
 
 function evaluateStaticString(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution: ConstantResolution,
 ): string | null {
@@ -118,15 +133,8 @@ function evaluateStaticString(
   if (!node) return null;
   const valueString = stringLiteralValue(node);
   if (valueString !== null) return valueString;
-  if (node.type === "TemplateLiteral" && nodeArray(node.expressions).length === 0) {
-    const quasi = astNode(nodeArray(node.quasis)[0]);
-    const quasiValue = quasi?.value;
-    const cooked =
-      typeof quasiValue === "object" && quasiValue !== null
-        ? Reflect.get(quasiValue, "cooked")
-        : null;
-    const raw =
-      typeof quasiValue === "object" && quasiValue !== null ? Reflect.get(quasiValue, "raw") : null;
+  if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
+    const { cooked, raw } = node.quasis[0]?.value ?? {};
     return typeof cooked === "string" ? cooked : typeof raw === "string" ? raw : null;
   }
   if (node.type === "BinaryExpression" && node.operator === "+") {
@@ -144,9 +152,9 @@ function evaluateStaticString(
     return consequent !== null && consequent === alternate ? consequent : null;
   }
   if (node.type === "SequenceExpression") {
-    return evaluateStaticString(nodeArray(node.expressions).at(-1), scope, resolution);
+    return evaluateStaticString(node.expressions.at(-1), scope, resolution);
   }
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, null, evaluateStaticString);
   }
   return null;
@@ -157,14 +165,14 @@ function hasSignificantPathPart(value: string): boolean {
   return normalized !== "" && normalized !== "/";
 }
 
-function templateElementValue(quasi: AstRecord | undefined, raw: boolean): string {
+function templateElementValue(quasi: ESTree.TemplateElement | undefined, raw: boolean): string {
   const value = quasi?.value;
   if (typeof value !== "object" || value === null) return "";
   const elementValue = Reflect.get(value, raw ? "raw" : "cooked");
   return typeof elementValue === "string" ? elementValue : "";
 }
 
-function isUnboundStringRawTag(value: unknown, scope: Scope): boolean {
+function isUnboundStringRawTag(value: ESTree.Node, scope: Scope): boolean {
   const tag = unwrapExpression(value);
   const object = tag?.type === "MemberExpression" ? unwrapExpression(tag.object) : null;
   const property = tag?.type === "MemberExpression" ? unwrapExpression(tag.property) : null;
@@ -179,18 +187,16 @@ function isUnboundStringRawTag(value: unknown, scope: Scope): boolean {
 
 function hasDynamicRequestIgnoreDirective(
   code: string,
-  requestNode: AstRecord,
-  argumentNode: AstRecord,
+  requestNode: ESTree.CallExpression | ESTree.ImportExpression,
+  argumentNode: ESTree.Node,
 ): boolean {
-  if (!hasRange(requestNode) || !hasRange(argumentNode)) return false;
   const comments: string[] = [];
-  const callee = astNode(requestNode.callee);
-  let index =
-    callee && hasRange(callee)
-      ? callee.end
-      : requestNode.type === "ImportExpression"
-        ? requestNode.start + "import".length
-        : requestNode.start;
+  const callee = requestNode.type === "CallExpression" ? requestNode.callee : null;
+  let index = callee
+    ? callee.end
+    : requestNode.type === "ImportExpression"
+      ? requestNode.start + "import".length
+      : requestNode.start;
 
   while (index < argumentNode.start) {
     if (/\s/.test(code[index])) {
@@ -253,20 +259,20 @@ function hasDynamicRequestIgnoreDirective(
 }
 
 function templateHasStaticPart(
-  node: AstRecord,
+  node: ESTree.TemplateLiteral,
   scope: Scope,
   resolution: ConstantResolution,
   useRaw = false,
 ): boolean {
-  const quasis = nodeArray(node.quasis).filter(isAstRecord);
-  if (nodeArray(node.expressions).length === 0) {
+  const quasis = node.quasis;
+  if (node.expressions.length === 0) {
     return templateElementValue(quasis[0], useRaw).replaceAll("\\", "/") !== "/";
   }
   if (quasis.some((quasi) => hasSignificantPathPart(templateElementValue(quasi, useRaw)))) {
     return true;
   }
 
-  return nodeArray(node.expressions).some((expression) => {
+  return node.expressions.some((expression) => {
     const expressionNode = unwrapExpression(expression);
     if (!expressionNode) return false;
     return requestHasStaticPart(expressionNode, scope, resolution);
@@ -274,24 +280,21 @@ function templateHasStaticPart(
 }
 
 function stringRawTemplateHasStaticPart(
-  node: AstRecord,
+  node: ESTree.TaggedTemplateExpression,
   scope: Scope,
   resolution: ConstantResolution,
 ): boolean | null {
   if (node.type !== "TaggedTemplateExpression") return null;
   if (!isUnboundStringRawTag(node.tag, scope)) return null;
-  const quasi = astNode(node.quasi);
-  return quasi?.type === "TemplateLiteral"
-    ? templateHasStaticPart(quasi, scope, resolution, true)
-    : null;
+  return templateHasStaticPart(node.quasi, scope, resolution, true);
 }
 
-function isLiteralExpression(value: unknown): boolean {
+function isLiteralExpression(value: ESTree.Node | null | undefined): boolean {
   const node = unwrapExpression(value);
-  return node?.type === "Literal" || node?.type === "StringLiteral";
+  return node?.type === "Literal";
 }
 
-function isNegativeNumericLiteral(value: unknown): boolean {
+function isNegativeNumericLiteral(value: ESTree.Node | null | undefined): boolean {
   const node = unwrapExpression(value);
   if (node?.type !== "UnaryExpression" || node.operator !== "-") return false;
   const argument = unwrapExpression(node.argument);
@@ -299,16 +302,16 @@ function isNegativeNumericLiteral(value: unknown): boolean {
 }
 
 function templateTruthiness(
-  node: AstRecord,
+  node: ESTree.TemplateLiteral,
   scope: Scope,
   resolution: ConstantResolution,
   useRaw = false,
 ): boolean | null {
-  const quasis = nodeArray(node.quasis).filter(isAstRecord);
+  const quasis = node.quasis;
   if (quasis.some((quasi) => templateElementValue(quasi, useRaw) !== "")) return true;
 
   let hasUnknownExpression = false;
-  for (const expression of nodeArray(node.expressions)) {
+  for (const expression of node.expressions) {
     const string = evaluateStaticString(expression, scope, resolution);
     if (string !== null) {
       if (string !== "") return true;
@@ -327,29 +330,26 @@ function templateTruthiness(
 }
 
 function staticTruthiness(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution = createConstantResolution(),
 ): boolean | null {
   const node = unwrapExpression(value);
   if (!node) return null;
-  if (node.type === "Literal" || node.type === "StringLiteral") return Boolean(node.value);
+  if (node.type === "Literal") return Boolean(node.value);
   if (isUnboundNumericGlobal(node, scope)) return true;
   if (node.type === "TemplateLiteral") {
     return templateTruthiness(node, scope, resolution);
   }
   if (node.type === "TaggedTemplateExpression" && isUnboundStringRawTag(node.tag, scope)) {
-    const quasi = astNode(node.quasi);
-    return quasi?.type === "TemplateLiteral"
-      ? templateTruthiness(quasi, scope, resolution, true)
-      : null;
+    return templateTruthiness(node.quasi, scope, resolution, true);
   }
   if (node.type === "BinaryExpression" && node.operator === "+") {
     const string = evaluateStaticString(node, scope, resolution);
     return string === null ? null : Boolean(string);
   }
   if (isIdentifierNamed(node, "undefined") && !hasAstBinding(scope, "undefined")) return false;
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, null, staticTruthiness);
   }
   if (node.type === "UnaryExpression") {
@@ -374,16 +374,16 @@ function staticTruthiness(
 }
 
 function staticNullishness(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution = createConstantResolution(),
 ): boolean | null {
   const node = unwrapExpression(value);
   if (!node) return null;
-  if (node.type === "Literal" || node.type === "StringLiteral") return node.value === null;
+  if (node.type === "Literal") return node.value === null;
   if (isUnboundNumericGlobal(node, scope)) return false;
   if (isIdentifierNamed(node, "undefined") && !hasAstBinding(scope, "undefined")) return true;
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, null, staticNullishness);
   }
   if (node.type === "UnaryExpression") {
@@ -419,7 +419,7 @@ function resolveConstantBinding<T>(
   name: string,
   resolution: ConstantResolution,
   fallback: T,
-  evaluate: (value: unknown, scope: Scope, resolution: ConstantResolution) => T,
+  evaluate: (value: ESTree.Node, scope: Scope, resolution: ConstantResolution) => T,
 ): T {
   const binding = findConstantBinding(scope, name);
   if (
@@ -439,7 +439,7 @@ function resolveConstantBinding<T>(
 }
 
 function stringConcatHasStaticPart(
-  node: AstRecord,
+  node: ESTree.Node,
   scope: Scope,
   resolution: ConstantResolution,
 ): boolean | null {
@@ -459,21 +459,21 @@ function stringConcatHasStaticPart(
   if (!receiver || !isStaticStringExpression(receiver, scope, resolution)) return null;
   if (requestHasStaticPart(receiver, scope, resolution)) return true;
 
-  return nodeArray(node.arguments).some((argument) => {
+  return node.arguments.some((argument) => {
     const argumentNode = unwrapExpression(argument);
     return argumentNode ? requestHasStaticPart(argumentNode, scope, resolution) : false;
   });
 }
 
 function isStaticStringExpression(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution: ConstantResolution,
 ): boolean {
   const node = unwrapExpression(value);
   if (!node) return false;
   if (stringLiteralValue(node) !== null || node.type === "TemplateLiteral") return true;
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, false, isStaticStringExpression);
   }
   if (node.type === "BinaryExpression" && node.operator === "+") {
@@ -486,7 +486,7 @@ function isStaticStringExpression(
     );
   }
   if (node.type === "SequenceExpression") {
-    return isStaticStringExpression(nodeArray(node.expressions).at(-1), scope, resolution);
+    return isStaticStringExpression(node.expressions.at(-1), scope, resolution);
   }
   if (node.type === "CallExpression") {
     return stringConcatHasStaticPart(node, scope, resolution) !== null;
@@ -495,14 +495,14 @@ function isStaticStringExpression(
 }
 
 function additionContainsString(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution: ConstantResolution,
 ): boolean {
   const node = unwrapExpression(value);
   if (!node) return false;
   if (stringLiteralValue(node) !== null || node.type === "TemplateLiteral") return true;
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, false, additionContainsString);
   }
   if (node.type === "BinaryExpression" && node.operator === "+") {
@@ -518,13 +518,13 @@ function additionContainsString(
     );
   }
   if (node.type === "SequenceExpression") {
-    return additionContainsString(nodeArray(node.expressions).at(-1), scope, resolution);
+    return additionContainsString(node.expressions.at(-1), scope, resolution);
   }
   return stringConcatHasStaticPart(node, scope, resolution) !== null;
 }
 
 function requestHasStaticPart(
-  value: unknown,
+  value: ESTree.Node | null | undefined,
   scope: Scope,
   resolution = createConstantResolution(),
 ): boolean {
@@ -538,12 +538,15 @@ function requestHasStaticPart(
   if (node.type === "TemplateLiteral") {
     return templateHasStaticPart(node, scope, resolution);
   }
-  const stringRawHasStaticPart = stringRawTemplateHasStaticPart(node, scope, resolution);
+  const stringRawHasStaticPart =
+    node.type === "TaggedTemplateExpression"
+      ? stringRawTemplateHasStaticPart(node, scope, resolution)
+      : null;
   if (stringRawHasStaticPart !== null) return stringRawHasStaticPart;
   const concatHasStaticPart = stringConcatHasStaticPart(node, scope, resolution);
   if (concatHasStaticPart !== null) return concatHasStaticPart;
   if (isIdentifierNamed(node, "undefined") && !hasAstBinding(scope, "undefined")) return true;
-  if (node.type === "Identifier" && typeof node.name === "string") {
+  if (node.type === "Identifier") {
     return resolveConstantBinding(scope, node.name, resolution, false, requestHasStaticPart);
   }
   if (node.type === "UnaryExpression") {
@@ -595,7 +598,7 @@ function requestHasStaticPart(
     );
   }
   if (node.type === "SequenceExpression") {
-    const expressions = nodeArray(node.expressions);
+    const expressions = node.expressions;
     if (expressions.length === 0) return false;
     return (
       expressions
@@ -608,12 +611,14 @@ function requestHasStaticPart(
   return false;
 }
 
-function expressionMayHaveSideEffects(value: unknown, scope: Scope): boolean {
+function expressionMayHaveSideEffects(
+  value: ESTree.Node | null | undefined,
+  scope: Scope,
+): boolean {
   const node = unwrapExpression(value);
   if (!node) return false;
   if (
     node.type === "Literal" ||
-    node.type === "StringLiteral" ||
     node.type === "Identifier" ||
     node.type === "FunctionExpression" ||
     node.type === "ArrowFunctionExpression"
@@ -621,9 +626,7 @@ function expressionMayHaveSideEffects(value: unknown, scope: Scope): boolean {
     return false;
   }
   if (node.type === "TemplateLiteral") {
-    return nodeArray(node.expressions).some((expression) =>
-      expressionMayHaveSideEffects(expression, scope),
-    );
+    return node.expressions.some((expression) => expressionMayHaveSideEffects(expression, scope));
   }
   if (node.type === "UnaryExpression") {
     return node.operator === "delete" || expressionMayHaveSideEffects(node.argument, scope);
@@ -645,34 +648,25 @@ function expressionMayHaveSideEffects(value: unknown, scope: Scope): boolean {
     );
   }
   if (node.type === "SequenceExpression") {
-    return nodeArray(node.expressions).some((expression) =>
-      expressionMayHaveSideEffects(expression, scope),
-    );
+    return node.expressions.some((expression) => expressionMayHaveSideEffects(expression, scope));
   }
   if (node.type === "ArrayExpression") {
-    return nodeArray(node.elements).some((element) => {
-      const elementNode = astNode(element);
-      return (
-        elementNode?.type === "SpreadElement" || expressionMayHaveSideEffects(elementNode, scope)
-      );
-    });
+    return node.elements.some(
+      (element) =>
+        element?.type === "SpreadElement" || expressionMayHaveSideEffects(element, scope),
+    );
   }
   if (node.type === "ObjectExpression") {
-    return nodeArray(node.properties).some((property) => {
-      const propertyNode = astNode(property);
-      if (propertyNode?.type === "SpreadElement") {
-        return expressionMayHaveSideEffects(propertyNode.argument, scope);
+    return node.properties.some((property) => {
+      if (property.type === "SpreadElement") {
+        return expressionMayHaveSideEffects(property.argument, scope);
       }
-      if (
-        propertyNode?.type !== "Property" ||
-        propertyNode.kind !== "init" ||
-        propertyNode.method === true
-      ) {
+      if (property.type !== "Property" || property.kind !== "init" || property.method === true) {
         return true;
       }
       return (
-        expressionMayHaveSideEffects(propertyNode.computed ? propertyNode.key : null, scope) ||
-        expressionMayHaveSideEffects(propertyNode.value, scope)
+        expressionMayHaveSideEffects(property.computed ? property.key : null, scope) ||
+        expressionMayHaveSideEffects(property.value, scope)
       );
     });
   }
@@ -684,12 +678,8 @@ function expressionMayHaveSideEffects(value: unknown, scope: Scope): boolean {
   }
   if (node.type === "TaggedTemplateExpression") {
     if (isUnboundStringRawTag(node.tag, scope)) {
-      const quasi = astNode(node.quasi);
-      return (
-        quasi?.type !== "TemplateLiteral" ||
-        nodeArray(quasi.expressions).some((expression) =>
-          expressionMayHaveSideEffects(expression, scope),
-        )
+      return node.quasi.expressions.some((expression) =>
+        expressionMayHaveSideEffects(expression, scope),
       );
     }
     return true;
@@ -698,20 +688,19 @@ function expressionMayHaveSideEffects(value: unknown, scope: Scope): boolean {
   return true;
 }
 
-function collectConstantBinding(declaration: AstRecord, declarator: AstRecord, scope: Scope): void {
-  const identifier = astNode(declarator.id);
-  const initializer = astNode(declarator.init);
-  if (
-    declaration.kind === "const" &&
-    identifier?.type === "Identifier" &&
-    typeof identifier.name === "string" &&
-    initializer
-  ) {
+function collectConstantBinding(
+  declaration: ESTree.VariableDeclaration,
+  declarator: ESTree.VariableDeclarator,
+  scope: Scope,
+): void {
+  const identifier = declarator.id;
+  const initializer = declarator.init;
+  if (declaration.kind === "const" && identifier?.type === "Identifier" && initializer) {
     scope.constants.set(identifier.name, { initializer, scope });
   }
 }
 
-function collectDirectBindings(node: AstRecord, scope: Scope): void {
+function collectDirectBindings(node: ESTree.Node, scope: Scope): void {
   collectDirectScopeBindings(node, scope, (declaration, declarator) =>
     collectConstantBinding(declaration, declarator, scope),
   );
@@ -731,6 +720,60 @@ function dynamicImportReplacement(): string {
   return `Promise.resolve().then(() => { const error = new Error(${JSON.stringify(DYNAMIC_REQUEST_ERROR)}); error.code = "MODULE_NOT_FOUND"; throw error; })`;
 }
 
+function matchesAt(pattern: RegExp, code: string, index: number): boolean {
+  pattern.lastIndex = index;
+  return pattern.test(code);
+}
+
+// `require` followed by `)` can still be a callee when wrapped in parentheses
+// or a TypeScript `<T>` assertion: `(require)(x)`, `(/* c */ require)(x)`.
+function mayBeWrappedCallee(code: string, start: number): boolean {
+  let index = start - 1;
+  while (index >= 0 && WHITESPACE_CHAR.test(code[index])) {
+    // A preceding line comment can end in any character.
+    if (LINE_TERMINATOR.test(code[index])) return true;
+    index--;
+  }
+  return index < 0 || code[index] === "(" || code[index] === ">" || code[index] === "/";
+}
+
+/**
+ * Cheap, conservative check run before parsing: whether any `require` or
+ * `import` occurrence could be a request this transform rewrites. Occurrences
+ * that are part of a longer identifier, member properties, static imports,
+ * non-callee positions (`typeof require`, `require,`), and calls with a
+ * single-line string literal argument other than "/" are left unchanged, so a
+ * module containing only those is skipped. Anything else, including escaped
+ * identifiers, falls through to the AST pass.
+ */
+function mayContainVeryDynamicRequest(code: string): boolean {
+  REQUIRE_OR_IMPORT_OCCURRENCE.lastIndex = 0;
+  for (let match; (match = REQUIRE_OR_IMPORT_OCCURRENCE.exec(code));) {
+    const text = match[0];
+    const start = match.index;
+    const end = start + text.length;
+    if (text.includes("\\")) return true;
+    if (text !== "require" && text !== "import") continue;
+    if (IDENTIFIER_CHAR.test(code[start - 1] ?? "") || IDENTIFIER_CHAR.test(code[end] ?? "")) {
+      continue;
+    }
+    if (code[start - 1] === "." && code[start - 2] !== ".") continue;
+    if (text === "import") {
+      if (
+        matchesAt(POSSIBLE_IMPORT_EXPRESSION_FOLLOWER, code, end) &&
+        !matchesAt(UNCHANGED_IMPORT_CALL, code, end)
+      ) {
+        return true;
+      }
+    } else if (matchesAt(POSSIBLE_REQUIRE_CALLEE_FOLLOWER, code, end)) {
+      if (!matchesAt(UNCHANGED_REQUIRE_CALL, code, end)) return true;
+    } else if (matchesAt(CLOSING_PAREN_FOLLOWER, code, end) && mayBeWrappedCallee(code, start)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function transformVeryDynamicRequests(code: string, id: string) {
   // Pre-parse gate. `require` stays a broad substring check (it also covers
   // aliasing and comment-separated `require/* … */(`), but the `import` side is
@@ -738,24 +781,26 @@ function transformVeryDynamicRequests(code: string, id: string) {
   // bare `import` (static ESM) otherwise matched ~every module, so this plugin
   // parsed the whole graph. See DYNAMIC_IMPORT_PRESCAN for the rationale.
   if (!REQUIRE_PRESCAN.test(code) && !mayContainDynamicImport(code)) return null;
+  // Most modules that pass that gate only contain `require("literal")`,
+  // `__require`, or static imports, which this transform never changes.
+  if (!mayContainVeryDynamicRequest(code)) return null;
 
   const lang = scriptParserLanguage(id) ?? "js";
-  let ast: ReturnType<typeof parseAst>;
+  let ast: ESTree.Program;
   try {
-    ast = parseAst(code, { lang });
+    ast = parseProgram(code, { lang });
   } catch {
     return null;
   }
 
   const output = new MagicString(code);
   let changed = false;
-  const root = astNode(ast);
-  if (!root) return null;
+  const root = ast;
   const rootScope: Scope = { parent: null, bindings: new Set(), constants: new Map() };
   collectDirectBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);
 
-  function visit(node: AstRecord, parentScope: Scope): void {
+  function visit(node: ESTree.Node, parentScope: Scope): void {
     let scope = parentScope;
     if (isFunctionNode(node)) {
       const parameterScope: Scope = {
@@ -764,15 +809,11 @@ function transformVeryDynamicRequests(code: string, id: string) {
         constants: new Map(),
       };
       collectBindingNames(node.id, parameterScope.bindings);
-      for (const parameter of nodeArray(node.params))
-        collectBindingNames(parameter, parameterScope.bindings);
+      for (const parameter of node.params) collectBindingNames(parameter, parameterScope.bindings);
 
-      for (const parameter of nodeArray(node.params)) {
-        const parameterNode = astNode(parameter);
-        if (parameterNode) visit(parameterNode, parameterScope);
-      }
+      for (const parameter of node.params) visit(parameter, parameterScope);
 
-      const body = astNode(node.body);
+      const body = node.body;
       if (body) {
         const bodyScope: Scope = {
           parent: parameterScope,
@@ -782,31 +823,24 @@ function transformVeryDynamicRequests(code: string, id: string) {
         collectDirectBindings(body, bodyScope);
         collectVarScopeBindings(body, bodyScope);
         if (body.type === "BlockStatement") {
-          for (const statement of nodeArray(body.body)) {
-            const statementNode = astNode(statement);
-            if (statementNode) visit(statementNode, bodyScope);
-          }
+          for (const statement of body.body) visit(statement, bodyScope);
         } else {
           visit(body, bodyScope);
         }
       }
       return;
     } else if (node.type === "SwitchStatement") {
-      const discriminant = astNode(node.discriminant);
-      if (discriminant) visit(discriminant, parentScope);
+      visit(node.discriminant, parentScope);
       const switchScope: Scope = {
         parent: parentScope,
         bindings: new Set(),
         constants: new Map(),
       };
       collectDirectBindings(node, switchScope);
-      for (const switchCase of nodeArray(node.cases)) {
-        const switchCaseNode = astNode(switchCase);
-        if (switchCaseNode) visit(switchCaseNode, switchScope);
-      }
+      for (const switchCase of node.cases) visit(switchCase, switchScope);
       return;
     } else if (
-      (node.type === "BlockStatement" && node !== root) ||
+      node.type === "BlockStatement" ||
       node.type === "StaticBlock" ||
       node.type === "TSModuleBlock"
     ) {
@@ -832,29 +866,25 @@ function transformVeryDynamicRequests(code: string, id: string) {
       collectBindingNames(node.id, scope.bindings);
     }
 
-    if (node.type === "CallExpression" && hasRange(node)) {
+    if (node.type === "CallExpression") {
       const callee = unwrapExpression(node.callee);
-      const argumentsList = nodeArray(node.arguments);
+      const argumentsList = node.arguments;
+      const argument = argumentsList[0];
       if (
         isIdentifierNamed(callee, "require") &&
         !hasAstBinding(scope, "require") &&
         argumentsList.length === 1 &&
-        astNode(argumentsList[0])?.type !== "SpreadElement" &&
-        !hasDynamicRequestIgnoreDirective(code, node, argumentsList[0] as AstRecord)
+        argument &&
+        argument.type !== "SpreadElement" &&
+        !hasDynamicRequestIgnoreDirective(code, node, argument)
       ) {
-        const resolvedRequest = stringFromCharCodeValue(argumentsList[0], scope);
-        const argument = astNode(argumentsList[0]);
-        if (
-          resolvedRequest !== null &&
-          resolvedRequest.replaceAll("\\", "/") !== "/" &&
-          argument &&
-          hasRange(argument)
-        ) {
+        const resolvedRequest = stringFromCharCodeValue(argument, scope);
+        if (resolvedRequest !== null && resolvedRequest.replaceAll("\\", "/") !== "/") {
           output.overwrite(argument.start, argument.end, JSON.stringify(resolvedRequest));
           changed = true;
           return;
         }
-        if (!requestHasStaticPart(argumentsList[0], scope)) {
+        if (!requestHasStaticPart(argument, scope)) {
           output.overwrite(node.start, node.end, dynamicRequireReplacement());
           changed = true;
           return;
@@ -864,8 +894,7 @@ function transformVeryDynamicRequests(code: string, id: string) {
 
     if (
       node.type === "ImportExpression" &&
-      hasRange(node) &&
-      !hasDynamicRequestIgnoreDirective(code, node, node.source as AstRecord) &&
+      !hasDynamicRequestIgnoreDirective(code, node, node.source) &&
       !requestHasStaticPart(node.source, scope)
     ) {
       output.overwrite(node.start, node.end, dynamicImportReplacement());
@@ -876,9 +905,7 @@ function transformVeryDynamicRequests(code: string, id: string) {
     forEachAstChild(node, (child) => visit(child, scope));
   }
 
-  for (const statement of nodeArray(root.body)) {
-    if (isAstRecord(statement)) visit(statement, rootScope);
-  }
+  for (const statement of root.body) visit(statement, rootScope);
 
   if (!changed) return null;
   return magicStringTransformResult(output, { hires: "boundary", source: id });
@@ -919,7 +946,10 @@ export function createIgnoreDynamicRequestsPlugin(
         ) {
           return null;
         }
-        return cached(id, code, undefined, () => transformVeryDynamicRequests(code, id));
+        return omitUnusedBuildSourcemap(
+          this.environment,
+          cached(id, code, undefined, () => transformVeryDynamicRequests(code, id)),
+        );
       },
     },
   };
@@ -931,11 +961,8 @@ function shouldTransformVeryDynamicRequests(
   transpiledPackages: readonly string[],
 ): boolean {
   if (environment.config.consumer === "server") return true;
-  const normalizedId = toSlash(id);
-  if (!normalizedId.includes("/node_modules/")) return false;
-  return !transpiledPackages.some((packageName) =>
-    normalizedId.includes(`/node_modules/${packageName}/`),
-  );
+  return isForeignNodeModule(id, transpiledPackages);
 }
 
 export const _transformVeryDynamicRequests = transformVeryDynamicRequests;
+export const _mayContainVeryDynamicRequest = mayContainVeryDynamicRequest;

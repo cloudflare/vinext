@@ -1,6 +1,16 @@
-import { getCdnCacheAdapter, type CdnCacheableHeaderInput } from "vinext/shims/cdn-cache";
+import {
+  getCdnCacheAdapter,
+  isNonCacheableCacheControl,
+  type CdnCacheableHeaderInput,
+} from "vinext/shims/cdn-cache";
+import { recordRouteCacheabilityCdnTags } from "vinext/shims/cacheability-classification";
+
+export { isNonCacheableCacheControl } from "vinext/shims/cdn-cache";
 
 export const NEVER_CACHE_CONTROL = "private, no-cache, no-store, max-age=0, must-revalidate";
+
+/** The policy Next.js sends on every Server Action response. */
+export const SERVER_ACTION_CACHE_CONTROL = "no-cache, no-store, max-age=0, must-revalidate";
 
 export const BROWSER_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
 
@@ -11,8 +21,6 @@ const STALE_REVALIDATE_CACHE_CONTROL = "s-maxage=0, stale-while-revalidate";
 export const NO_STORE_CACHE_CONTROL = "no-store, must-revalidate";
 
 const SHARED_CACHE_DIRECTIVE_RE = /(?:^|,)\s*s-maxage\s*=/i;
-const NON_CACHEABLE_DIRECTIVE_RE = /(?:private|no-store|no-cache)/i;
-
 export function shouldUseNextDeployCacheControl(): boolean {
   return process.env.VINEXT_NEXT_DEPLOY_CACHE_CONTROL === "1";
 }
@@ -26,13 +34,78 @@ function isSharedCacheControl(cacheControl: string): boolean {
  * inspect the provider-specific policy headers they own; the generic fallback
  * only understands the framework-owned `Cache-Control` header.
  */
-export function hasExplicitNonCacheableResponsePolicy(headers: Headers): boolean {
-  const adapter = getCdnCacheAdapter();
-  if (adapter.hasExplicitNonCacheableResponsePolicy) {
-    return adapter.hasExplicitNonCacheableResponsePolicy(headers);
+export function hasExplicitNonCacheableResponsePolicy(
+  headers: Headers,
+  baseline?: Headers,
+): boolean {
+  const policy = getCdnCacheAdapter().responsePolicy;
+  if (policy) {
+    return policy.hasExplicitNonCacheablePolicy(headers, baseline);
   }
   const cacheControl = headers.get("Cache-Control");
-  return Boolean(cacheControl && NON_CACHEABLE_DIRECTIVE_RE.test(cacheControl));
+  return Boolean(
+    cacheControl &&
+    cacheControl !== baseline?.get("Cache-Control") &&
+    isNonCacheableCacheControl(cacheControl),
+  );
+}
+
+/** Whether a response header controls core or the active CDN adapter. */
+export function isCdnResponsePolicyHeader(name: string): boolean {
+  return (
+    name.toLowerCase() === "cache-control" ||
+    getCdnCacheAdapter().responsePolicy?.isHeader(name) === true
+  );
+}
+
+/** Whether a response declares any core- or adapter-owned cache policy. */
+export function hasCdnResponsePolicy(headers: Headers): boolean {
+  return [...headers.keys()].some(isCdnResponsePolicyHeader);
+}
+
+/** Read the effective shared-cache policy without interpreting provider headers in core. */
+export function readCdnResponseCacheControl(headers: Headers | undefined): string | null {
+  if (!headers) return null;
+  const policy = getCdnCacheAdapter().responsePolicy;
+  return policy ? policy.readCacheControl(headers) : headers.get("Cache-Control");
+}
+
+/** Name the lowercased policy header whose value `readCdnResponseCacheControl` read. */
+export function readCdnResponsePolicyHeaderName(headers: Headers): string | null {
+  const policy = getCdnCacheAdapter().responsePolicy;
+  if (!policy) return headers.has("Cache-Control") ? "cache-control" : null;
+  // Only the adapter knows which header its precedence picked; an adapter
+  // that does not say leaves the policy unattributed.
+  return policy.readCacheControlHeaderName?.(headers)?.toLowerCase() ?? null;
+}
+
+/** Ask the active adapter whether one policy header explicitly disables storage. */
+export function isNonCacheableCdnResponsePolicy(name: string, value: string): boolean {
+  if (name.toLowerCase() === "cache-control") return isNonCacheableCacheControl(value);
+  return hasExplicitNonCacheableResponsePolicy(new Headers({ [name]: value }));
+}
+
+/** Capture only cache-policy provenance from an outer composition stage. */
+export function captureCdnResponsePolicyHeaders(headers: Headers): Headers {
+  const policy = new Headers();
+  for (const [name, value] of headers) {
+    if (isCdnResponsePolicyHeader(name)) policy.set(name, value);
+  }
+  return policy;
+}
+
+/** Capture policy values that were added above an already-transported baseline. */
+export function captureCdnResponsePolicyOverrides(headers: Headers, baseline: Headers): Headers {
+  const overrides = captureCdnResponsePolicyHeaders(headers);
+  for (const [name, value] of overrides) {
+    if (baseline.get(name) === value) overrides.delete(name);
+  }
+  return overrides;
+}
+
+/** Delegate provider-specific request routing validation to the CDN adapter. */
+export async function validateCdnRequest(request: Request): Promise<Response | null> {
+  return (await getCdnCacheAdapter().validateRequest?.(request)) ?? null;
 }
 
 /**
@@ -46,6 +119,7 @@ export function hasExplicitNonCacheableResponsePolicy(headers: Headers): boolean
  * owns before applying that map.
  */
 export function applyCdnResponseHeaders(headers: Headers, input: CdnCacheableHeaderInput): void {
+  recordRouteCacheabilityCdnTags(input.tags);
   headers.delete("Cache-Control");
   const useNextDeployPolicy =
     shouldUseNextDeployCacheControl() && isSharedCacheControl(input.cacheControl);
@@ -67,7 +141,78 @@ export function applyCdnResponseHeaders(headers: Headers, input: CdnCacheableHea
     headers.set(name, value);
   }
   if (useNextDeployPolicy) {
-    headers.set("Cache-Control", BROWSER_REVALIDATE_CACHE_CONTROL);
+    headers.set("Cache-Control", input.browserCacheControl ?? BROWSER_REVALIDATE_CACHE_CONTROL);
+  }
+}
+
+/**
+ * Reconcile request-stage policy composed above a reusable response artifact.
+ * A newly applied private policy must clear any cacheable provider headers that
+ * belonged to the inner artifact before the final response leaves the gateway.
+ * `outerPolicyHeaders` contains only policy set by the uncached request stage,
+ * so an identical inner value cannot hide explicit outer provenance.
+ */
+export function reconcileCdnResponseHeadersAfterOuterPolicy(
+  headers: Headers,
+  outerPolicyHeaders: Headers,
+): void {
+  // Set-Cookie is additive and therefore is not part of the policy-only
+  // provenance snapshot. It can still be introduced by the uncached request
+  // stage after a shared artifact returns, and the completed response must not
+  // retain that artifact's shared-cache policy.
+  if (headers.has("set-cookie")) {
+    applyCdnResponseHeaders(headers, { cacheControl: NO_STORE_CACHE_CONTROL });
+    return;
+  }
+  const cacheControl = outerPolicyHeaders.get("cache-control");
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  for (const [name, value] of outerPolicyHeaders) {
+    if (
+      name !== "cache-control" &&
+      isCdnResponsePolicyHeader(name) &&
+      isNonCacheableCdnResponsePolicy(name, value)
+    ) {
+      applyCdnResponseHeaders(headers, { cacheControl: NO_STORE_CACHE_CONTROL });
+      return;
+    }
+  }
+}
+
+/** Apply adapter-owned build identity to an HTML or RSC page response. */
+export function applyCdnResponseIdentityHeaders(response: Response, request: Request): Response {
+  const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
+  const isPagesDataRequest = /(?:^|\/)_next\/data\/[^/]+\/.+\.json$/.test(
+    new URL(request.url).pathname,
+  );
+  if (request.headers.get("RSC") !== "1" && !accept.includes("text/html") && !isPagesDataRequest) {
+    return response;
+  }
+  return applyCdnResponseBuildIdentityHeaders(response);
+}
+
+/** Apply adapter-owned build identity to an already-classified response. */
+export function applyCdnResponseBuildIdentityHeaders(response: Response): Response {
+  const map = getCdnCacheAdapter().buildResponseIdentityHeaders?.();
+  if (!map || Object.keys(map).length === 0) return response;
+
+  try {
+    applyResponseHeaderMap(response.headers, map);
+    return response;
+  } catch {
+    // Response.redirect() and fetch() responses have immutable headers.
+    // Recreate only those responses that need adapter identity so the outer
+    // runtime boundary can stamp them. Using the response as the init keeps
+    // workerd's webSocket, which a 101 upgrade cannot be constructed without.
+    const rebuilt = new Response(response.body, response as ResponseInit);
+    applyResponseHeaderMap(rebuilt.headers, map);
+    return rebuilt;
+  }
+}
+
+function applyResponseHeaderMap(headers: Headers, map: Record<string, string | null>): void {
+  for (const [name, value] of Object.entries(map)) {
+    if (value === null) headers.delete(name);
+    else headers.set(name, value);
   }
 }
 

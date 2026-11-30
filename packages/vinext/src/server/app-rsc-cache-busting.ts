@@ -5,6 +5,8 @@ import {
 } from "./app-rsc-state-fingerprint.js";
 import {
   APP_RSC_RENDER_MODE_NAVIGATION,
+  APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   parseAppRscRenderMode,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -14,8 +16,9 @@ import {
   NEXT_ROUTER_STATE_TREE_HEADER,
   NEXT_URL_HEADER,
   RSC_HEADER,
-  VINEXT_CLIENT_REUSE_MANIFEST_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
+  VINEXT_INTERCEPTION_ID_HEADER,
+  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_MOUNTED_SLOTS_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_RSC_RENDER_MODE_HEADER,
@@ -30,31 +33,21 @@ import { applyDeploymentIdHeader, getDeploymentId } from "../utils/deployment-id
  * repeated canonicalization redirects.
  */
 export const VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM = "_rsc";
+export const VINEXT_RSC_BUILD_ID_HEADER = "X-Vinext-RSC-Build-Id";
 export const VINEXT_RSC_COMPATIBILITY_ID_HEADER = "X-Vinext-RSC-Compatibility-Id";
 export const VINEXT_RSC_CONTENT_TYPE = "text/x-component";
 
 // Re-export so existing consumers that import from this module keep working.
-export { VINEXT_RSC_RENDER_MODE_HEADER } from "./headers.js";
-
-export const VINEXT_RSC_VARY_HEADER = [
-  RSC_HEADER,
-  NEXT_ROUTER_STATE_TREE_HEADER,
-  NEXT_ROUTER_PREFETCH_HEADER,
-  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
-  NEXT_URL_HEADER,
-  VINEXT_INTERCEPTION_CONTEXT_HEADER,
-  VINEXT_MOUNTED_SLOTS_HEADER,
-  VINEXT_RSC_RENDER_MODE_HEADER,
-  VINEXT_RSC_STATE_FINGERPRINT_HEADER,
-].join(", ");
+export { VINEXT_RSC_RENDER_MODE_HEADER, VINEXT_RSC_VARY_HEADER } from "./headers.js";
 
 const CACHE_BUSTING_DIGEST_BYTES = 12;
 const textEncoder = new TextEncoder();
 
 type CreateRscRequestHeadersOptions = {
-  clientReuseManifestHeader?: string | null;
   interceptionContext?: string | null;
+  interceptionId?: string | null;
   mountedSlotsHeader?: string | null;
+  mountedLayoutsHeader?: string | null;
   includePrefetchHeader?: boolean;
   renderMode?: AppRscRenderMode;
   fetchPriority?: "auto" | "high" | "low";
@@ -64,6 +57,7 @@ type CreateRscRequestHeadersOptions = {
     routeId: string;
   } | null;
   routerState?: AppRscStateFingerprintInput | null;
+  deploymentId?: string | null;
 };
 
 type ResolveInvalidRscCacheBustingRequestOptions = {
@@ -80,8 +74,13 @@ function encodeBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-function normalizeHeaderValue(value: string | null): string {
-  return value ?? "0";
+// Escaping the separator keeps the values apart, and escaping a literal "0"
+// keeps it apart from an absent header, so the hash input names exactly one
+// set of header values.
+function serializeHeaderValue(value: string | null): string {
+  if (value === null) return "0";
+  if (value === "0") return "\\0";
+  return value.replaceAll("\\", "\\\\").replaceAll(",", "\\,");
 }
 
 function normalizeCompatibilityId(value: string | null | undefined): string | null {
@@ -92,15 +91,27 @@ export function getVinextRscCompatibilityId(): string | null {
   return normalizeCompatibilityId(process.env.__VINEXT_RSC_COMPATIBILITY_ID);
 }
 
+function getVinextRscBuildId(): string | null {
+  return normalizeCompatibilityId(process.env.__VINEXT_RSC_BUILD_IDENTITY);
+}
+
 export function applyRscCompatibilityIdHeader(
   headers: Headers,
   compatibilityId: string | null | undefined = getVinextRscCompatibilityId(),
+  buildId: string | null | undefined = getVinextRscBuildId(),
 ): void {
   const normalized = normalizeCompatibilityId(compatibilityId);
   if (normalized) {
     headers.set(VINEXT_RSC_COMPATIBILITY_ID_HEADER, normalized);
   } else {
     headers.delete(VINEXT_RSC_COMPATIBILITY_ID_HEADER);
+  }
+
+  const normalizedBuildId = normalizeCompatibilityId(buildId);
+  if (normalizedBuildId) {
+    headers.set(VINEXT_RSC_BUILD_ID_HEADER, normalizedBuildId);
+  } else {
+    headers.delete(VINEXT_RSC_BUILD_ID_HEADER);
   }
 }
 
@@ -142,12 +153,12 @@ export function resolveHardNavigationTargetFromRscResponse(
   const parsed = new URL(responseUrl, origin);
   stripRscCacheBustingSearchParam(parsed);
   const origUrl = new URL(currentHref, origin);
-  let pathname = stripRscSuffix(parsed.pathname);
+  let pathname = parsed.pathname;
   if (origUrl.pathname.length > 1 && origUrl.pathname.endsWith("/") && !pathname.endsWith("/")) {
     pathname += "/";
   }
 
-  let hardNavigationTarget = pathname + parsed.search;
+  let hardNavigationTarget = toPathAbsolutePathname(pathname) + parsed.search;
   if (origUrl.hash) hardNavigationTarget += origUrl.hash;
   return hardNavigationTarget;
 }
@@ -180,30 +191,23 @@ function normalizeRenderModeHeaderValue(value: string | null): string | null {
   return renderMode === APP_RSC_RENDER_MODE_NAVIGATION ? null : renderMode;
 }
 
-type CreateCacheBustingInputOptions = {
-  includeRenderModeHeader?: boolean;
-  includeStateFingerprintHeader?: boolean;
-};
-
-function createCacheBustingInput(
-  headers: Headers,
-  options: CreateCacheBustingInputOptions = {},
-): string | null {
-  // The order of these values determines the hash. Changing it is a breaking
-  // cache-key change and requires accepting the previous hash during rollout.
+function createCacheBustingInput(headers: Headers): string | null {
+  // The order of these values determines the hash. The server accepts only
+  // this one layout, as Next.js does: an alternative layout would let a
+  // request place the same values in other headers and select another payload
+  // under the same URL.
   const values = [
     headers.get(NEXT_ROUTER_PREFETCH_HEADER),
     headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
     headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
     headers.get(NEXT_URL_HEADER),
     headers.get(VINEXT_INTERCEPTION_CONTEXT_HEADER),
+    headers.get(VINEXT_INTERCEPTION_ID_HEADER),
     headers.get(VINEXT_MOUNTED_SLOTS_HEADER),
-    ...(options.includeRenderModeHeader === false
-      ? []
-      : [normalizeRenderModeHeaderValue(headers.get(VINEXT_RSC_RENDER_MODE_HEADER))]),
+    normalizeRenderModeHeaderValue(headers.get(VINEXT_RSC_RENDER_MODE_HEADER)),
   ];
   const stateFingerprint = headers.get(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
-  if (options.includeStateFingerprintHeader !== false && stateFingerprint !== null) {
+  if (stateFingerprint !== null) {
     values.push(stateFingerprint);
   }
 
@@ -211,7 +215,7 @@ function createCacheBustingInput(
     return null;
   }
 
-  return values.map(normalizeHeaderValue).join(",");
+  return values.map(serializeHeaderValue).join(",");
 }
 
 async function sha256CacheBustingHash(input: string): Promise<string> {
@@ -287,19 +291,41 @@ export function stripRscCacheBustingSearchParam(url: URL): void {
 }
 
 /**
- * Remove a trailing `.rsc` suffix from a pathname. Returns the pathname
- * unchanged when the suffix is absent.
+ * Reduce a URL's query to the one `_rsc` value that selects its representation.
+ * For RSC requests that is the value `resolveInvalidRscCacheBustingRequest`
+ * validated (the first pair), re-serialized; ignored duplicates and encodings
+ * are dropped. Other requests keep no `_rsc`, because it selects nothing there.
  */
-export function stripRscSuffix(pathname: string): string {
-  return pathname.endsWith(".rsc") ? pathname.slice(0, -4) : pathname;
+export function keepOnlyValidatedRscCacheBustingSearchParam(url: URL, isRscRequest: boolean): void {
+  const hash = isRscRequest ? url.searchParams.get(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM) : null;
+  url.search = "";
+  if (hash !== null) setRscCacheBustingSearchParam(url, hash);
 }
 
-export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions = {}): Headers {
+export function createCanonicalRscRequestHeaders(
+  deploymentId: string | null | undefined = getDeploymentId(),
+): Headers {
   const headers = new Headers({
     Accept: VINEXT_RSC_CONTENT_TYPE,
     [RSC_HEADER]: "1",
   });
-  applyDeploymentIdHeader(headers);
+  applyDeploymentIdHeader(headers, deploymentId ?? undefined);
+  return headers;
+}
+
+/** Headers for the deterministic loading-boundary prefetch representation. */
+export function createCanonicalLoadingShellRscRequestHeaders(
+  deploymentId: string | null | undefined = getDeploymentId(),
+): Headers {
+  const headers = createCanonicalRscRequestHeaders(deploymentId);
+  headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+  headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
+  headers.set(VINEXT_RSC_RENDER_MODE_HEADER, APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
+  return headers;
+}
+
+export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions = {}): Headers {
+  const headers = createCanonicalRscRequestHeaders(options.deploymentId);
 
   if (options.prefetchRouterState) {
     if (options.includePrefetchHeader !== false) {
@@ -327,16 +353,17 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
   if (options.interceptionContext !== undefined && options.interceptionContext !== null) {
     headers.set(VINEXT_INTERCEPTION_CONTEXT_HEADER, options.interceptionContext);
   }
+  if (options.interceptionId !== undefined && options.interceptionId !== null) {
+    headers.set(VINEXT_INTERCEPTION_ID_HEADER, options.interceptionId);
+  }
 
   if (options.mountedSlotsHeader !== undefined && options.mountedSlotsHeader !== null) {
     headers.set(VINEXT_MOUNTED_SLOTS_HEADER, options.mountedSlotsHeader);
   }
-
-  if (
-    options.clientReuseManifestHeader !== undefined &&
-    options.clientReuseManifestHeader !== null
-  ) {
-    headers.set(VINEXT_CLIENT_REUSE_MANIFEST_HEADER, options.clientReuseManifestHeader);
+  // Not part of the cache-busting hash: only a render that's never stored
+  // reads it (see app-mounted-layouts.ts).
+  if (options.mountedLayoutsHeader !== undefined && options.mountedLayoutsHeader !== null) {
+    headers.set(VINEXT_MOUNTED_LAYOUTS_HEADER, options.mountedLayoutsHeader);
   }
 
   const renderMode = options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION;
@@ -347,24 +374,152 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
   return headers;
 }
 
-function toRscRequestPath(href: string): string {
+/**
+ * Convert a full, non-contextual navigation request to the definitive ISR RSC
+ * variant. Partial/intercepted/mounted-slot payloads remain contextual because
+ * their bytes can legitimately differ from the destination's full route.
+ *
+ * The mounted layouts stay: they're in no cache key or Vary, and only a render
+ * that's never stored reads them (see app-mounted-layouts.ts). A shared
+ * dispatch that a next.config provider policy can store drops them before
+ * this runs (app-rsc-handler.ts).
+ */
+export function canonicalizePrewarmableRscRequestHeaders(headers: Headers): boolean {
+  if (
+    headers.has(VINEXT_RSC_RENDER_MODE_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER)
+  ) {
+    return false;
+  }
+
+  headers.delete(NEXT_ROUTER_PREFETCH_HEADER);
+  headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
+  headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
+  headers.delete(NEXT_URL_HEADER);
+  headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
+  return true;
+}
+
+/**
+ * Convert a search-param shell prefetch to the canonical navigation of its
+ * page. The shell renders the page with an empty query (app-page-dispatch.ts),
+ * which is what the query-free navigation renders, as Next.js's static
+ * prefetch of a page segment never varies on search params. The caller drops
+ * the query from the URL.
+ */
+export function canonicalizeDynamicShellRscRequestHeaders(headers: Headers): boolean {
+  if (
+    headers.get(VINEXT_RSC_RENDER_MODE_HEADER) !== APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL ||
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER)
+  ) {
+    return false;
+  }
+  headers.delete(VINEXT_RSC_RENDER_MODE_HEADER);
+  // A prefetch seeds the client's prefetch cache, so it stays whole.
+  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  return canonicalizePrewarmableRscRequestHeaders(headers);
+}
+
+/**
+ * Convert an ordinary loading-boundary prefetch to the shared loading-shell
+ * variant. The payload is selected by the three retained mode headers; visible
+ * router state is transport context and must not fragment the shared response.
+ */
+export function canonicalizeLoadingShellRscRequestHeaders(headers: Headers): boolean {
+  if (
+    headers.get(VINEXT_RSC_RENDER_MODE_HEADER) !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL ||
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER)
+  ) {
+    return false;
+  }
+
+  headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+  headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
+  headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
+  headers.delete(NEXT_URL_HEADER);
+  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
+  return true;
+}
+
+const RSC_REQUEST_URL_BASE = "http://vinext.local";
+
+/**
+ * Callers pass a path (usually a parsed URL's pathname + search) or an
+ * absolute URL. A pathname can begin with "//", and resolving that as a
+ * relative reference would read its first segment as a host, so a path is
+ * appended to the base instead of resolved against it.
+ */
+export function parseRscRequestPath(href: string): URL {
   const hashIndex = href.indexOf("#");
   const beforeHash = hashIndex === -1 ? href : href.slice(0, hashIndex);
-  return beforeHash;
+  if (beforeHash.startsWith("/") || beforeHash.startsWith("\\")) {
+    return new URL(`${RSC_REQUEST_URL_BASE}${beforeHash}`);
+  }
+  return new URL(beforeHash, RSC_REQUEST_URL_BASE);
+}
+
+/**
+ * A pathname as the start of a path-absolute reference. One that begins with
+ * "//" would serialize as a protocol-relative URL naming another host, so it
+ * keeps a "/." prefix, as the WHATWG URL serializer does. URL resolution drops
+ * the dot segment, so the reference still targets the same pathname on the
+ * origin it is resolved against.
+ */
+export function toPathAbsolutePathname(pathname: string): string {
+  return pathname.startsWith("//") ? `/.${pathname}` : pathname;
+}
+
+/**
+ * Serialize the path-absolute reference callers fetch against the app origin.
+ * A "//" pathname keeps its "/." prefix so the request still targets the same
+ * pathname on the app origin, as Next.js's full-URL fetch does.
+ */
+export function formatRscRequestPath(url: URL): string {
+  return `${toPathAbsolutePathname(url.pathname)}${url.search}`;
 }
 
 export async function createRscRequestUrl(href: string, headers: Headers): Promise<string> {
-  const url = new URL(toRscRequestPath(href), "http://vinext.local");
+  const url = parseRscRequestPath(href);
+  if (
+    typeof window !== "undefined" &&
+    process.env.NODE_ENV === "production" &&
+    process.env.__NEXT_CONFIG_OUTPUT === "export"
+  ) {
+    // Ported from Next.js:
+    // packages/next/src/client/components/router-reducer/fetch-server-response.ts
+    // Static hosts cannot select Flight with request headers, so exported App
+    // Router navigations address the prebuilt payload directly. The bytes are
+    // still RSC; `.txt` supplies a portable MIME type across asset hosts.
+    const basePath = process.env.__NEXT_ROUTER_BASEPATH ?? "";
+    const isBasePathRoot = basePath !== "" && url.pathname === basePath;
+    if (url.pathname.endsWith("/")) {
+      url.pathname += "index.txt";
+    } else {
+      url.pathname += isBasePathRoot ? "/index.txt" : ".txt";
+    }
+    return formatRscRequestPath(url);
+  }
   const hash = await computeRscCacheBustingSearchParam(headers);
   setRscCacheBustingSearchParam(url, hash);
-  return `${url.pathname}${url.search}`;
+  return formatRscRequestPath(url);
+}
+
+/** Build the definitive full-route RSC URL shared by prefetch and navigation. */
+export function createCanonicalRscRequestUrl(href: string): string {
+  const url = parseRscRequestPath(href);
+  setRscCacheBustingSearchParam(url, "");
+  return formatRscRequestPath(url);
 }
 
 export function createServerActionRequestUrl(href: string): string {
-  const hashIndex = href.indexOf("#");
-  const beforeHash = hashIndex === -1 ? href : href.slice(0, hashIndex);
-  const url = new URL(beforeHash, "http://vinext.local");
-  return `${url.pathname}${url.search}`;
+  return formatRscRequestPath(parseRscRequestPath(href));
 }
 
 export async function createRscRedirectLocation(
@@ -399,42 +554,11 @@ export async function resolveInvalidRscCacheBustingRequest(
   const actualHash = url.searchParams.get(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
   const expectedHash = await computeRscCacheBustingSearchParam(options.request.headers);
 
-  if (actualHash === null && expectedHash === "" && url.pathname.endsWith(".rsc")) {
-    return null;
-  }
-
-  const acceptedHashes = new Set<string>([expectedHash]);
-  if (actualHash !== null && actualHash !== expectedHash) {
-    acceptedHashes.add(computeLegacyRscCacheBustingSearchParam(options.request.headers));
-    const compatibilityInputs: CreateCacheBustingInputOptions[] = [];
-    const hasStateFingerprint = options.request.headers.has(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
-    const hasNormalRenderMode =
-      normalizeRenderModeHeaderValue(options.request.headers.get(VINEXT_RSC_RENDER_MODE_HEADER)) ===
-      null;
-    if (hasStateFingerprint) {
-      compatibilityInputs.push({ includeStateFingerprintHeader: false });
-    }
-    if (hasNormalRenderMode) {
-      compatibilityInputs.push({ includeRenderModeHeader: false });
-    }
-    if (hasStateFingerprint && hasNormalRenderMode) {
-      compatibilityInputs.push({
-        includeRenderModeHeader: false,
-        includeStateFingerprintHeader: false,
-      });
-    }
-    for (const compatibilityOptions of compatibilityInputs) {
-      const input = createCacheBustingInput(options.request.headers, compatibilityOptions);
-      if (input === null) {
-        acceptedHashes.add("");
-      } else {
-        acceptedHashes.add(await sha256CacheBustingHash(input));
-        acceptedHashes.add(fnv1a64(input));
-      }
-    }
-  }
-
-  if (actualHash !== null && acceptedHashes.has(actualHash)) {
+  if (
+    actualHash !== null &&
+    (actualHash === expectedHash ||
+      actualHash === computeLegacyRscCacheBustingSearchParam(options.request.headers))
+  ) {
     return null;
   }
 
@@ -442,7 +566,7 @@ export async function resolveInvalidRscCacheBustingRequest(
   return new Response(null, {
     status: 307,
     headers: {
-      Location: `${url.pathname}${url.search}`,
+      Location: formatRscRequestPath(url),
     },
   });
 }
