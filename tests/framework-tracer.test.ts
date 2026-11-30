@@ -205,6 +205,32 @@ describe("framework tracer", () => {
     expect(spans[0]?.attributes).not.toHaveProperty("error.type");
   });
 
+  it("starts a root-only span only in integrations where it is a root", () => {
+    const workers: RecordedSpan[] = [];
+    const otel: RecordedSpan[] = [];
+    const tracer = createFrameworkTracer([
+      // Workers tracing: no context API, so it never has a root-only span.
+      recordingIntegration(workers),
+      { ...recordingIntegration(otel), hasActiveSpanContext: () => false, isEnabled: () => true },
+    ]);
+
+    tracer.trace({ type: "BaseServer.handleRequest" }, () =>
+      tracer.trace({ rootOnly: true, type: "Next.request" }, () =>
+        tracer.trace({ type: "Middleware.execute" }, () => {}),
+      ),
+    );
+
+    expect(workers.map(({ name, parent }) => [name, parent])).toEqual([
+      ["BaseServer.handleRequest", undefined],
+      ["Middleware.execute", "BaseServer.handleRequest"],
+    ]);
+    expect(otel.map(({ name }) => name)).toEqual([
+      "BaseServer.handleRequest",
+      "Next.request",
+      "Middleware.execute",
+    ]);
+  });
+
   it("runs normally without integrations", async () => {
     const tracer = createFrameworkTracer([]);
     expect(tracer.trace({ type: "sync" }, () => "ok")).toBe("ok");

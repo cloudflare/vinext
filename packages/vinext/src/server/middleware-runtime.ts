@@ -625,7 +625,7 @@ async function executeMiddlewareModule(
       request: options.request,
       target: nextRequest.nextUrl.pathname,
     });
-    response = forwardMiddlewareTraceContext(result ?? undefined, trace);
+    response = forwardMiddlewareTraceContext(result, trace);
   } catch (e) {
     const isDevelopmentNavigationSignal =
       process.env.NODE_ENV !== "production" && isValidNavigationSignalError(e);

@@ -23,8 +23,8 @@ export type MiddlewareTraceContext = {
   traceContext: TraceContextHeaders;
 };
 
-type MiddlewareTraceOptions<T> = {
-  execute: () => T | Promise<T>;
+type MiddlewareTraceOptions = {
+  execute: () => unknown;
   method: string;
   /** The request the middleware receives. */
   request: Request;
@@ -38,10 +38,12 @@ type MiddlewareTraceOptions<T> = {
  * it, under an active host span or the request's incoming `traceparent`.
  * Without either, a `Next.request` root span is inserted, so the middleware
  * and the render are siblings in one trace instead of two root spans.
+ * Like the adapter, it throws if the middleware returns anything other than
+ * a `Response` (or nothing).
  */
-export async function traceMiddlewareExecution<T>(
-  options: MiddlewareTraceOptions<T>,
-): Promise<{ result: Awaited<T>; trace: MiddlewareTraceContext | undefined }> {
+export async function traceMiddlewareExecution(
+  options: MiddlewareTraceOptions,
+): Promise<{ result: Response | undefined; trace: MiddlewareTraceContext | undefined }> {
   const { method, request, target } = options;
   let trace: MiddlewareTraceContext | undefined;
   const run = (insertedRoot: boolean) => {
@@ -74,6 +76,9 @@ export async function traceMiddlewareExecution<T>(
             attributes: { "http.method": method, "http.target": target },
             kind: "server",
             name: method,
+            // Not beneath a span of an integration that has one, e.g. Workers
+            // tracing's request span.
+            rootOnly: true,
             startTime: getFrameworkRequestStartTime(),
             type: "Next.request",
           },
@@ -83,7 +88,12 @@ export async function traceMiddlewareExecution<T>(
       return run(false);
     });
   try {
-    return { result: await traced(), trace };
+    const result = await traced();
+    if (!result) return { result: undefined, trace };
+    if (!(result instanceof Response)) {
+      throw new TypeError("Expected an instance of Response to be returned");
+    }
+    return { result, trace };
   } catch (error) {
     // The request span still answers a failed middleware (with an error
     // response): keep it under the middleware's parent, like a direct response.

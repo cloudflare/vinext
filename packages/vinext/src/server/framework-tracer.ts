@@ -14,6 +14,11 @@ type FrameworkSpanDescriptor = {
   kind?: "client" | "internal" | "server";
   name?: string;
   recordErrors?: boolean;
+  /**
+   * Start the span only in integrations where it is a root: those that record
+   * spans and have no active span context. Others run the callback without it.
+   */
+  rootOnly?: boolean;
   /** Backdated start time (epoch milliseconds), for work that already happened. */
   startTime?: number;
   type: string;
@@ -213,6 +218,13 @@ export function createFrameworkTracer(
 
       const enter = (index: number): T => {
         const integration = integrations[index];
+        if (
+          integration &&
+          descriptor.rootOnly &&
+          !(integration.isEnabled?.() === true && integration.hasActiveSpanContext?.() === false)
+        ) {
+          return enter(index + 1);
+        }
         if (integration) {
           return integration.enterSpan(resolved, (span) => {
             backendSpans.push(span);

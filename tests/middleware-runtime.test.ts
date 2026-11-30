@@ -542,6 +542,27 @@ describe("middleware redirect protocol", () => {
 
   // Ported from Next.js: packages/next/src/build/templates/middleware.ts
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/middleware.ts
+  // Ported from Next.js: test/e2e/edge-runtime-response-error/edge-runtime-response-error.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/edge-runtime-response-error/edge-runtime-response-error.test.ts
+  it("fails a middleware that returns something other than a Response", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await executeMiddleware({
+        isProxy: false,
+        module: { default: () => "Boom" },
+        request: new Request("https://example.com/"),
+      });
+
+      expect(result.continue).toBe(false);
+      expect(result.response?.status).toBe(500);
+      expect(String(errors.mock.calls.flat())).toContain(
+        "Expected an instance of Response to be returned",
+      );
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it("reports proxy failures with the current Next.js error context", async () => {
     const onRequestError = vi.fn();
     const thrown = { reason: "proxy failed" };
