@@ -72,7 +72,11 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
       ? Math.min(routeRevalidate, renderedCacheControl.revalidate ?? routeRevalidate)
       : (renderedCacheControl.revalidate ?? false);
   const cacheControl = isrCacheControl(revalidate, {
-    expireSeconds: typeof revalidate === "number" ? renderedCacheControl.expire : undefined,
+    // An indefinite lifetime keeps an explicit cacheLife expire, as a page's
+    // own entry does.
+    expireSeconds:
+      requestCacheLife?.expire ??
+      (typeof revalidate === "number" ? renderedCacheControl.expire : undefined),
     staleSeconds: resolveClientStaleTimeSeconds(requestCacheLife),
   });
   const tags = buildAppPageCacheTags(
