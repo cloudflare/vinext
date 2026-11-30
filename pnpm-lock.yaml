@@ -2206,8 +2206,6 @@ importers:
 
   tests/fixtures/hybrid-dynamic-root-404: {}
 
-  tests/fixtures/hybrid-fallback-false-next-route: {}
-
   tests/fixtures/hybrid-i18n-api-handoff: {}
 
   tests/fixtures/init-css-modules:
