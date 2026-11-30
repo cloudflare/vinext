@@ -816,6 +816,15 @@ export async function checkAppPageDynamicParams(
 }
 
 /**
+ * A route's params, which a generated path matches each of: an optional
+ * catch-all the request leaves out matches only an empty generated value.
+ */
+export type AppPageRouteParamNames = {
+  optionalCatchAllParamNames: readonly string[];
+  paramNames: readonly string[];
+};
+
+/**
  * Whether generateStaticParams produces the request's params, and the params it
  * generated on the way, with the same rules as `dynamicParams = false`. Null
  * when the route has no generateStaticParams.
@@ -824,7 +833,9 @@ export async function resolveAppPageGeneratedStaticParams(
   options: Pick<
     ValidateAppPageDynamicParamsOptions,
     "generateStaticParams" | "initialFetchCache" | "params" | "rootParamNames"
-  >,
+  > & {
+    routeParamNames?: AppPageRouteParamNames;
+  },
 ): Promise<{
   isGenerated: boolean;
   staticParams: Record<string, unknown>[];
@@ -840,15 +851,20 @@ export async function resolveAppPageGeneratedStaticParams(
     staticParamSets,
   );
   // A param missing from the generated rows is a fallback param in Next.js, so
-  // the request is generated only when its params all come from rows that agree
-  // with it.
-  const paramNames = Object.keys(options.params).filter(
-    (name) => options.params[name] !== undefined,
-  );
+  // the request is generated only when its params, an omitted optional
+  // catch-all included, all come from rows that agree with it.
+  const paramNames =
+    options.routeParamNames?.paramNames ??
+    Object.keys(options.params).filter((name) => options.params[name] !== undefined);
   return {
     isGenerated:
       check.response === null &&
-      hasGeneratedStaticParamSetsFor(options.params, staticParamSets, paramNames),
+      hasGeneratedStaticParamSetsFor(
+        options.params,
+        staticParamSets,
+        paramNames,
+        options.routeParamNames?.optionalCatchAllParamNames,
+      ),
     staticParams: staticParamSets.flat(),
     staticParamSets,
   };
@@ -864,6 +880,7 @@ export function hasGeneratedStaticParamSetsFor(
   params: AppPageParams,
   staticParamSets: readonly (readonly Record<string, unknown>[])[],
   paramNames: readonly string[],
+  optionalCatchAllParamNames: readonly string[] = [],
 ): boolean {
   // The params each chain's agreeing rows can give, one entry per distinct set.
   const choices = staticParamSets
@@ -872,7 +889,10 @@ export function hasGeneratedStaticParamSetsFor(
       for (const row of rows) {
         if (!row || typeof row !== "object" || Array.isArray(row)) continue;
         const names = paramNames.filter((name) => Object.hasOwn(row, name));
-        if (names.length > 0 && areStaticParamsAllowed(params, [row], false, names)) {
+        if (
+          names.length > 0 &&
+          areStaticParamsAllowed(params, [row], false, names, optionalCatchAllParamNames)
+        ) {
           given.set(names.join("\0"), names);
         }
       }
