@@ -51,6 +51,43 @@ function isJsonRequest(id: string): boolean {
   return id.replace(QUERY_OR_HASH_RE, "").endsWith(".json");
 }
 
+// The entry names directly in baseUrl, lowercased so a case-insensitive file
+// system can only add lookups, never skip one.
+type BaseUrlEntries = { dir: string; mtimeMs: number; names: Set<string> };
+
+// Reread only when the directory's mtime changes, which adding, removing or
+// renaming an entry in it does. The stat comes first, so an entry added while
+// the listing is read changes the mtime again and is picked up next time.
+function readBaseUrlEntries(dir: string, previous: BaseUrlEntries | null): BaseUrlEntries {
+  const mtimeMs = fs.statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+  if (previous?.dir === dir && previous.mtimeMs === mtimeMs) return previous;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {}
+  return { dir, mtimeMs, names: new Set(names.map((name) => name.toLowerCase())) };
+}
+
+// Whether `id` can name a file or directory under baseUrl: its first segment
+// is an entry there or, for a single-segment id, a file with a resolve
+// extension is (also with the id's own extension swapped, as Vite resolves
+// `constants.js` to `constants.ts`). This is far cheaper than a resolve
+// through every plugin for each bare import that isn't under baseUrl
+// (`react`, `next/link`, ...).
+function mayResolveUnderBaseUrl(
+  names: ReadonlySet<string>,
+  id: string,
+  extensions: readonly string[],
+): boolean {
+  const request = id.replace(QUERY_OR_HASH_RE, "").toLowerCase();
+  const slash = request.indexOf("/");
+  if (names.has(slash === -1 ? request : request.slice(0, slash))) return true;
+  if (slash !== -1) return false;
+  const dot = request.lastIndexOf(".");
+  const stems = dot > 0 ? [request, request.slice(0, dot)] : [request];
+  return stems.some((stem) => extensions.some((ext) => names.has(stem + ext.toLowerCase())));
+}
+
 function sameBaseUrlConfig(
   a: TsconfigBaseUrlConfig | null,
   b: TsconfigBaseUrlConfig | null,
@@ -74,6 +111,7 @@ export function createTsconfigBaseUrlPlugin(options: TsconfigBaseUrlPluginOption
   // already reads the config that sets it (or none does).
   let baseUrl: string | null = null;
   let loaded: TsconfigBaseUrlLoad | null = null;
+  let baseUrlEntries: BaseUrlEntries | null = null;
   return {
     name: "vinext:tsconfig-base-url",
     enforce: "pre",
@@ -90,6 +128,11 @@ export function createTsconfigBaseUrlPlugin(options: TsconfigBaseUrlPluginOption
         config.resolve.tsconfigPaths === true && baseUrlConfig?.configPath === nativeConfigPath;
       baseUrl = baseUrlConfig && !nativeReadsBaseUrlConfig ? baseUrlConfig.baseUrl : null;
     },
+    // Vite decides this after configResolved. Without a baseUrl to apply, the
+    // resolver stays out of every environment, so builds don't pay a hook call
+    // per bare import. configureServer is a server hook, so dev still watches
+    // the configs for a baseUrl being added.
+    applyToEnvironment: () => baseUrl !== null,
     // vinext derives `baseUrl` and the `paths` aliases (which resolve against
     // it) at startup, and Vite only refreshes its own cache for
     // `tsconfig.json`. When an edit to a candidate config or one it extends
@@ -132,6 +175,9 @@ export function createTsconfigBaseUrlPlugin(options: TsconfigBaseUrlPluginOption
         // get baseUrl: not dependencies or virtual modules (vinext's generated
         // entries import `react` and the like).
         if (!isSourceFileImporter(importer)) return null;
+        baseUrlEntries = readBaseUrlEntries(baseUrl, baseUrlEntries);
+        const { extensions } = this.environment.config.resolve;
+        if (!mayResolveUnderBaseUrl(baseUrlEntries.names, id, extensions)) return null;
         const options = { ...resolveOptions, skipSelf: true };
         const resolved = await this.resolve(path.join(baseUrl, id), importer, options);
         // No file under baseUrl: standard resolution proceeds untouched.

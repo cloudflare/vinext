@@ -41,6 +41,12 @@ function createResolvedBaseUrlPlugin() {
   };
 }
 
+// A resolveId context whose environment has Vite's default resolve extensions.
+function resolveContext(resolve: (id: string) => Promise<unknown>) {
+  const extensions = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
+  return { resolve, environment: { config: { resolve: { extensions } } } };
+}
+
 afterAll(() => {
   for (const dir of buildDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -212,7 +218,9 @@ describe("jsconfig.json baseUrl", () => {
         : { id: `\0virtual:${id}` },
     );
     const importer = path.join(FIXTURE, "pages/hello.js");
-    expect(await resolveId.handler.call({ resolve }, "components/world", importer, {})).toEqual({
+    expect(
+      await resolveId.handler.call(resolveContext(resolve), "components/world", importer, {}),
+    ).toEqual({
       id: "\0virtual:components/world",
     });
   });
@@ -226,22 +234,99 @@ describe("jsconfig.json baseUrl", () => {
     });
     const importer = path.join(FIXTURE, "pages/hello.js");
     await expect(
-      resolveId.handler.call({ resolve }, "components/world", importer, {}),
+      resolveId.handler.call(resolveContext(resolve), "components/world", importer, {}),
     ).rejects.toThrow("Unsupported import");
   });
 
   // Like Turbopack, baseUrl still takes precedence over an installed package
-  // (`react` is installed for this repo, as a symlink under pnpm), without
-  // running package resolution, which could throw for an unexported subpath.
+  // (`msw` is installed for this repo, as a symlink under pnpm, and the fixture
+  // has an `msw.js`), without running package resolution, which could throw for
+  // an unexported subpath.
   it("prefers baseUrl over an installed package with the same name", async () => {
     const resolveId = createResolvedBaseUrlPlugin();
-    const fromBaseUrl = { id: path.join(FIXTURE, "react/index.js") };
+    const fromBaseUrl = { id: path.join(FIXTURE, "msw.js") };
     const resolve = vi.fn(async (id: string) =>
       path.isAbsolute(id) ? fromBaseUrl : { id: `\0virtual:${id}` },
     );
     const importer = path.join(FIXTURE, "pages/hello.js");
-    expect(await resolveId.handler.call({ resolve }, "react", importer, {})).toBe(fromBaseUrl);
+    expect(await resolveId.handler.call(resolveContext(resolve), "msw", importer, {})).toBe(
+      fromBaseUrl,
+    );
     expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  // Vite resolves a written extension to another one (`constants.js` to
+  // `constants.ts`), so a single-segment id is also looked up without its own.
+  it("looks up a single-segment id whose file under baseUrl has another extension", async () => {
+    const resolveId = createResolvedBaseUrlPlugin();
+    const fromBaseUrl = { id: path.join(FIXTURE, "msw.js") };
+    const resolve = vi.fn(async (id: string) => (path.isAbsolute(id) ? fromBaseUrl : null));
+    const importer = path.join(FIXTURE, "pages/hello.js");
+    expect(await resolveId.handler.call(resolveContext(resolve), "msw.mjs", importer, {})).toBe(
+      fromBaseUrl,
+    );
+    expect(resolve).toHaveBeenCalledWith(toSlash(path.join(FIXTURE, "msw.mjs")), importer, {
+      skipSelf: true,
+    });
+  });
+
+  // Bare imports such as `react` far outnumber the ones under baseUrl, so the
+  // baseUrl lookup (a resolve through every other plugin) only runs when the
+  // id's first segment, or a single-segment id with a resolve extension,
+  // exists there.
+  it("skips the baseUrl lookup for bare ids that name nothing under baseUrl", async () => {
+    const resolveId = createResolvedBaseUrlPlugin();
+    const resolve = vi.fn(async (id: string) => ({ id }));
+    const importer = path.join(FIXTURE, "pages/hello.js");
+    for (const id of ["react", "react/jsx-runtime", "@scope/pkg/sub?raw", "world"]) {
+      expect(await resolveId.handler.call(resolveContext(resolve), id, importer, {})).toBeNull();
+    }
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  // Even a hook that returns right away costs a call per bare import in a
+  // build, so the resolver only joins environments when it has a baseUrl.
+  it("applies to environments only when it has a baseUrl to apply", () => {
+    const cases = [
+      {
+        config: { configPath: toSlash(path.join(FIXTURE, "jsconfig.json")), baseUrl: FIXTURE },
+        applies: true,
+      },
+      {
+        config: { configPath: toSlash(path.join(FIXTURE, "tsconfig.json")), baseUrl: FIXTURE },
+        applies: false,
+      },
+      { config: null, applies: false },
+    ];
+    for (const { config, applies } of cases) {
+      const plugin = createTsconfigBaseUrlPlugin({
+        load: () => ({ config, watchFiles: [] }),
+        pathAliasesChanged: () => false,
+      });
+      (plugin.configResolved as (config: object) => void)({
+        root: FIXTURE,
+        resolve: { tsconfigPaths: true },
+      });
+      expect((plugin.applyToEnvironment as () => boolean)()).toBe(applies);
+    }
+  });
+
+  // The baseUrl listing behind that check is reread when the directory changes,
+  // so a file created during dev resolves without a restart.
+  it("finds a file created under baseUrl after an earlier lookup", async () => {
+    const resolveId = createResolvedBaseUrlPlugin();
+    const resolve = vi.fn(async (id: string) => (path.isAbsolute(id) ? { id } : null));
+    const importer = path.join(FIXTURE, "pages/hello.js");
+    const file = path.join(FIXTURE, "created-later.js");
+    const call = () =>
+      resolveId.handler.call(resolveContext(resolve), "created-later", importer, {});
+    expect(await call()).toBeNull();
+    fs.writeFileSync(file, "export default 1;\n");
+    try {
+      expect(await call()).toEqual({ id: toSlash(path.join(FIXTURE, "created-later")) });
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
   });
 
   // Like Vite's native resolve.tsconfigPaths, virtual modules (such as
