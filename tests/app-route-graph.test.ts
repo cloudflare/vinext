@@ -749,6 +749,19 @@ describe("App Router route graph builder", () => {
       );
     });
 
+    it("compares route groups through the ordinary folders below them", async () => {
+      // Next.js 16.4.6 Turbopack renders (b)/shared/@s/foo/page for
+      // /shared/foo: (b) sorts before (zz) at the folder both share.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = graph.routes.filter((route) => route.pattern === "/group-slot-order/shared/foo");
+      expect(foo).toHaveLength(1);
+      expect(foo[0].pagePath).toBeNull();
+      expect(foo[0].parallelSlots.find((slot) => slot.name === "s")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(b)/shared/@s/foo/page.tsx"),
+      );
+    });
+
     it("keeps an explicit @children page before a route group's slot page", async () => {
       // Next.js 16.4.6 Turbopack: the @children folder always overwrites the
       // children branch, though (a) sorts before it.
