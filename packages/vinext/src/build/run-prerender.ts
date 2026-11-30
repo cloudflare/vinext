@@ -348,6 +348,13 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
     }
+
+    // Close the shared server before checking it, so a render worker that
+    // exited on its own after the last response still fails the build.
+    if (sharedProdServer) {
+      await sharedProdServer.close();
+      sharedProdServer.assertHealthy();
+    }
   } finally {
     try {
       // Close the shared prod server if we started one.

@@ -1856,7 +1856,14 @@ export async function discoverPrerenderPathManifest(
         fallbackRoutePatterns.push(...pagesPathResult.fallbackRoutePatterns);
         pagesNoFallbackListings = pagesPathResult.noFallbackListings;
       }
-      prodServer?.assertHealthy();
+      // Close the server before checking it, so one that exited on its own
+      // after the last response still fails the build.
+      if (prodServer) {
+        const server = prodServer;
+        prodServer = null;
+        await server.close();
+        server.assertHealthy();
+      }
     } finally {
       if (prodServer) await prodServer.close();
     }
