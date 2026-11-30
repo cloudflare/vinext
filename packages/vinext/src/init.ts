@@ -1166,6 +1166,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
   }
   for (const [oldName, newName] of renamedConfigs) {
     console.log(`    ${terminalStyle.green("\u2713")} Renamed ${oldName} \u2192 ${newName}`);
+    if (newName === "next.config.cjs") {
+      console.log(
+        `    ${terminalStyle.green("\u2713")} Generated next.config.mjs, which loads next.config.cjs for Next.js and vinext`,
+      );
+    }
   }
   for (const script of addedScripts) {
     console.log(`    ${terminalStyle.green("\u2713")} Configured ${script} script`);
