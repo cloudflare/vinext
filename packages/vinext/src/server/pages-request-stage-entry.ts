@@ -673,6 +673,12 @@ async function handleRequestImpl(
           ctx,
         );
         const responsePromise = dispatched.then((response) => {
+          // A dispatcher that answered without reading the copied body (a
+          // cache hit, say) would leave it holding the whole upload. Best
+          // effort: a tee branch's cancel settles only with the other one.
+          if (stageRequest !== req && !stageRequest.bodyUsed) {
+            void stageRequest.body?.cancel().catch(() => {});
+          }
           // The rejection carries the rejecting page's policy, which must not
           // shape whatever answers once routing resumes.
           if (isPagesNoFallbackRejection(props, response)) {

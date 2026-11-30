@@ -1131,6 +1131,40 @@ describe("Pages Worker request stage", () => {
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
 
+  it("releases a copied body the rejecting dispatch leaves unread", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const unread: Request[] = [];
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      if (props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes) {
+        // Answers without reading the body, as a cache hit does.
+        unread.push(request);
+        return new Response(null, {
+          status: 404,
+          headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+        });
+      }
+      return new Response(`catch-all: ${await request.text()}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(unread).toHaveLength(1);
+    await expect(unread[0]!.body?.getReader().read()).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+  });
+
   it("releases the retained request body once a page that may reject answers", async () => {
     mocks.matchPageRoute.mockImplementation(() => ({
       route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" },
