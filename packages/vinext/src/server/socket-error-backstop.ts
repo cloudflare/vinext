@@ -310,7 +310,38 @@ export function installSocketErrorBackstop(
     return true;
   };
 
-  process.on("uncaughtException", (err: Error) => {
+  const onUnhandledRejection = (reason: unknown): void => {
+    if (absorbBenignAssetImport(reason, "unhandledRejection")) return;
+    if (proc.env.VINEXT_PRERENDER === "1") {
+      if (!proc[PRERENDER_WORKER_FLAG]) throw reason;
+      if (isFrameworkSignalError(reason)) return;
+      if (isDynamicRequestError(reason)) {
+        console.error("[vinext] unhandledRejection:", reason);
+        return;
+      }
+      console.error("[vinext] unhandledRejection during prerender:", reason);
+      proc.exit(1);
+    }
+    const code = peerDisconnectCode(reason);
+    if (code) {
+      if (debug) console.warn(`[vinext] absorbed unhandledRejection ${code}`);
+      return;
+    }
+    if (proc[RUNNING_SERVER_FLAG]) {
+      console.error("[vinext] unhandledRejection:", reason);
+      return;
+    }
+    throw reason;
+  };
+
+  process.on("uncaughtException", (err: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
+    // With --unhandled-rejections=strict Node raises an unhandled rejection
+    // here instead of emitting unhandledRejection; classify it as the
+    // rejection it is.
+    if (origin === "unhandledRejection") {
+      onUnhandledRejection(err);
+      return;
+    }
     if (absorbBenignAssetImport(err, "uncaughtException")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw err;
@@ -353,27 +384,5 @@ export function installSocketErrorBackstop(
   // PromiseRejectionHandledWarning is suppressed, as Next.js's router server
   // and export worker suppress it.
   process.on("rejectionHandled", () => {});
-  process.on("unhandledRejection", (reason: unknown) => {
-    if (absorbBenignAssetImport(reason, "unhandledRejection")) return;
-    if (proc.env.VINEXT_PRERENDER === "1") {
-      if (!proc[PRERENDER_WORKER_FLAG]) throw reason;
-      if (isFrameworkSignalError(reason)) return;
-      if (isDynamicRequestError(reason)) {
-        console.error("[vinext] unhandledRejection:", reason);
-        return;
-      }
-      console.error("[vinext] unhandledRejection during prerender:", reason);
-      proc.exit(1);
-    }
-    const code = peerDisconnectCode(reason);
-    if (code) {
-      if (debug) console.warn(`[vinext] absorbed unhandledRejection ${code}`);
-      return;
-    }
-    if (proc[RUNNING_SERVER_FLAG]) {
-      console.error("[vinext] unhandledRejection:", reason);
-      return;
-    }
-    throw reason;
-  });
+  process.on("unhandledRejection", onUnhandledRejection);
 }

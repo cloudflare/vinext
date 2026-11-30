@@ -185,7 +185,11 @@ describe("installSocketErrorBackstop listeners", () => {
 
   // Node strips the types but doesn't map the source's `.js` specifiers to
   // their `.ts` files, so a resolve hook does.
-  function spawnWithBackstop(body: string, env: Record<string, string> = {}) {
+  function spawnWithBackstop(
+    body: string,
+    env: Record<string, string> = {},
+    nodeArgs: string[] = [],
+  ) {
     const script = `
       import { existsSync } from "node:fs";
       import { registerHooks } from "node:module";
@@ -202,7 +206,7 @@ describe("installSocketErrorBackstop listeners", () => {
       const { installSocketErrorBackstop } = await import(${JSON.stringify(backstopUrl)});
       ${body}
     `;
-    return spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    return spawnSync(process.execPath, [...nodeArgs, "--input-type=module", "-e", script], {
       encoding: "utf8",
       env: { ...process.env, VITEST: "", NODE_ENV: "production", ...env },
       timeout: 10_000,
@@ -298,6 +302,43 @@ describe("installSocketErrorBackstop listeners", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("still running");
     expect(result.stderr).toContain(`[vinext] unhandledRejection: Error: ${DYNAMIC_REQUEST_ERROR}`);
+  });
+
+  // Node raises an unhandled rejection as an uncaught exception first in
+  // strict mode; it's still classified as a rejection.
+  it("classifies rejections the same with --unhandled-rejections=strict", () => {
+    const compiled = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      void Promise.resolve().then(() => {
+        const error = new Error(${JSON.stringify(DYNAMIC_REQUEST_ERROR)});
+        error.code = "MODULE_NOT_FOUND";
+        throw error;
+      });
+      setTimeout(() => console.log("still running"), 50);
+    `,
+      { VINEXT_PRERENDER: "1" },
+      ["--unhandled-rejections=strict"],
+    );
+    expect(compiled.status).toBe(0);
+    expect(compiled.stdout).toContain("still running");
+    expect(compiled.stderr).toContain(
+      `[vinext] unhandledRejection: Error: ${DYNAMIC_REQUEST_ERROR}`,
+    );
+
+    const other = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      void Promise.reject(new Error("floating rejection"));
+      setTimeout(() => console.log("still running"), 50);
+    `,
+      { VINEXT_PRERENDER: "1" },
+      ["--unhandled-rejections=strict"],
+    );
+    expect(other.status).toBe(1);
+    expect(other.stderr).toContain(
+      "[vinext] unhandledRejection during prerender: Error: floating rejection",
+    );
   });
 
   it("reports any other MODULE_NOT_FOUND rejection and exits in a prerender worker", () => {
