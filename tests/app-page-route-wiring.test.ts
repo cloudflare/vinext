@@ -2314,6 +2314,37 @@ describe("app page route wiring helpers", () => {
     const html = await renderRouteEntry(elements, "route:/foo/photo");
     expect(html).toContain("root sidebar");
     expect(html).not.toContain("foo sidebar");
+
+    // An override that only gives the slot its own params doesn't fill it.
+    const withParamsOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: { "sidebar@foo/@sidebar": { params: { name: "photo" } } },
+    });
+    const paramsOverrideHtml = await renderRouteEntry(withParamsOverride, "route:/foo/photo");
+    expect(paramsOverrideHtml).toContain("root sidebar");
+    expect(paramsOverrideHtml).not.toContain("foo sidebar");
   });
 
   // With PPR, Next.js renders layouts for every production prefetch

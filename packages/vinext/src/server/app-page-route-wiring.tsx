@@ -1042,16 +1042,22 @@ function withoutLayoutlessSegmentSlots<
   TErrorModule extends AppPageErrorModule,
 >(
   route: AppPageRouteWiringRoute<TModule, TErrorModule>,
-  slotOverrides: Readonly<Record<string, unknown>> | null | undefined,
+  slotOverrides: Readonly<Record<string, AppPageSlotOverride<TModule>>> | null | undefined,
 ): AppPageRouteWiringRoute<TModule, TErrorModule> {
   if (!route.slots) return route;
   const layoutTreePositions = route.layoutTreePositions ?? [];
   const lastLayoutIndex = (route.layouts ?? []).length - 1;
   const slots = Object.entries(route.slots).filter(([slotKey, slot]) => {
     if (slot.name === "children" || slot.ownerTreePosition == null) return true;
-    // An intercepting route fills its slot through an override, which keeps
-    // rendering beside the closest layout.
-    if (slotOverrides?.[slotKey] || slotOverrides?.[slot.name]) return true;
+    // An intercepting route fills its slot with an override of the slot's
+    // tree, which keeps rendering beside the closest layout. An override that
+    // only renames params doesn't.
+    if (
+      getAppPageSlotTreeOverride(slotOverrides?.[slotKey]) ||
+      getAppPageSlotTreeOverride(slotOverrides?.[slot.name])
+    ) {
+      return true;
+    }
     const layoutIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : lastLayoutIndex;
     const layoutTreePosition = layoutTreePositions[layoutIndex];
     return layoutTreePosition === undefined || layoutTreePosition === slot.ownerTreePosition;
