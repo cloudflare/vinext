@@ -23,6 +23,11 @@ import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { buildPregeneratedConcretePathTable } from "../server/prerender-manifest.js";
+import {
+  paramsToJson,
+  staticParamsFromJson,
+  staticPathsFromJson,
+} from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
 import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
 import {
@@ -34,8 +39,9 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import { createValidFileMatcher, findFileWithExtensions } from "../routing/file-matcher.js";
+import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
 import {
+  interceptionMarkerPatternParam,
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
   type StaticPathsEntry,
@@ -493,6 +499,8 @@ export function buildUrlFromParams(
   const result: string[] = [];
 
   for (const part of parts) {
+    // A marker-prefixed segment, `(.):id`, keeps its marker before the value.
+    const markerParam = interceptionMarkerPatternParam(part);
     if (part.endsWith("+") || part.endsWith("*")) {
       const paramName = part.slice(1, -1);
       const value = params[paramName];
@@ -501,8 +509,8 @@ export function buildUrlFromParams(
       } else if (value) {
         result.push(encodeURIComponent(String(value)));
       }
-    } else if (part.startsWith(":")) {
-      const paramName = part.slice(1);
+    } else if (markerParam || part.startsWith(":")) {
+      const paramName = markerParam?.name ?? part.slice(1);
       const value = params[paramName];
       if (value === undefined || value === null) {
         throw new Error(
@@ -510,7 +518,7 @@ export function buildUrlFromParams(
             `Check that generateStaticParams (or getStaticPaths) returns an object with a "${paramName}" key.`,
         );
       }
-      result.push(encodeURIComponent(String(value)));
+      result.push(`${markerParam?.marker ?? ""}${encodeURIComponent(String(value))}`);
     } else {
       result.push(part);
     }
@@ -673,6 +681,10 @@ type DynamicPatternParam = { name: string; optional: boolean; repeat: boolean };
 function getDynamicPatternParams(pattern: string): DynamicPatternParam[] {
   return pattern
     .split("/")
+    .map((segment) => {
+      const markerParam = interceptionMarkerPatternParam(segment);
+      return markerParam ? `:${markerParam.name}` : segment;
+    })
     .filter((segment) => segment.startsWith(":"))
     .map((segment) => ({
       name: segment.slice(1, segment.endsWith("+") || segment.endsWith("*") ? -1 : undefined),
@@ -681,10 +693,26 @@ function getDynamicPatternParams(pattern: string): DynamicPatternParam[] {
     }));
 }
 
+/** The Next.js page path for a route pattern: `/blog/:slug*` → `/blog/[[...slug]]`. */
+function patternToNextPage(pattern: string): string {
+  return pattern
+    .split("/")
+    .map((segment) => {
+      const markerParam = interceptionMarkerPatternParam(segment);
+      if (markerParam) return `${markerParam.marker}[${markerParam.name}]`;
+      if (!segment.startsWith(":")) return segment;
+      if (segment.endsWith("*")) return `[[...${segment.slice(1, -1)}]]`;
+      if (segment.endsWith("+")) return `[...${segment.slice(1, -1)}]`;
+      return `[${segment.slice(1)}]`;
+    })
+    .join("/");
+}
+
 export function validateDiscoveredParams(
   value: unknown,
   pattern: string,
   source: "generateStaticParams" | "getStaticPaths",
+  options: { partialPrerender?: boolean } = {},
 ): Record<string, string | string[]> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new InvalidStaticParamsError(`${source} must return parameter objects for ${pattern}.`);
@@ -702,12 +730,18 @@ export function validateDiscoveredParams(
       paramValue = [];
       params[name] = paramValue;
     }
-    const valid = repeat
-      ? Array.isArray(paramValue) && paramValue.every((entry) => typeof entry === "string")
-      : typeof paramValue === "string";
-    if (!valid) {
+    // Under partial prerendering the params after a missing one are left to
+    // a fallback shell, so Next.js checks only those before it.
+    if (!paramValue && options.partialPrerender) break;
+    if (repeat ? !Array.isArray(paramValue) : typeof paramValue !== "string") {
+      // Next.js's message (build/static-paths/app.ts and pages.ts validateParams).
       throw new InvalidStaticParamsError(
-        `Parameter ${name} from ${source} for ${pattern} must be ${repeat ? "an array of strings" : "a string"}.`,
+        `A required parameter (${name}) was not provided as ${repeat ? "an array" : "a string"} received ${typeof paramValue} in ${source} for ${patternToNextPage(pattern)}`,
+      );
+    }
+    if (Array.isArray(paramValue) && !paramValue.every((entry) => typeof entry === "string")) {
+      throw new InvalidStaticParamsError(
+        `Parameter ${name} from ${source} for ${pattern} must be an array of strings.`,
       );
     }
     const values = Array.isArray(paramValue) ? paramValue : [paramValue];
@@ -734,7 +768,7 @@ export function validateDiscoveredParams(
 export function routeStaticParamSets(
   route: Pick<AppRoute, "pattern">,
   paramSets: readonly unknown[],
-  options: { staticExport?: boolean } = {},
+  options: { partialPrerender?: boolean; staticExport?: boolean } = {},
 ): Record<string, string | string[]>[] {
   const patternParams = getDynamicPatternParams(route.pattern);
   const objects = paramSets.map((value) => {
@@ -754,13 +788,26 @@ export function routeStaticParamSets(
         `Page "${route.pattern}" returned incomplete params from "generateStaticParams()". With "output: export", every params object must include all dynamic route parameters. Missing: ${missingParamNames.map((name) => `"${name}"`).join(", ")}. See more info here: https://nextjs.org/docs/messages/generate-static-params`,
       );
     }
+    // Under partial prerendering Next.js still validates each set up to its
+    // first missing param (build/static-paths/app.ts buildAppStaticPaths).
+    if (options.partialPrerender) {
+      for (const value of objects) {
+        validateDiscoveredParams(value, route.pattern, "generateStaticParams", {
+          partialPrerender: true,
+        });
+      }
+    }
     return [];
   }
 
   const materializable: Record<string, string | string[]>[] = [];
   for (const value of objects) {
-    const params = validateDiscoveredParams(value, route.pattern, "generateStaticParams");
-    if (patternParams.some(({ name, repeat }) => !repeat && params[name] === "")) continue;
+    const params = validateDiscoveredParams(value, route.pattern, "generateStaticParams", {
+      partialPrerender: options.partialPrerender,
+    });
+    // A set with an empty value (an empty string, or under partial
+    // prerendering any falsy one) names no concrete path.
+    if (patternParams.some(({ name }) => !params[name])) continue;
     materializable.push(params);
   }
   return materializable;
@@ -984,7 +1031,7 @@ export async function prerenderPages({
                 return { paths: [], fallback: false };
               }
               if (res.status === 204 || text === "null") return { paths: [], fallback: false };
-              return JSON.parse(text) as {
+              return staticPathsFromJson(JSON.parse(text)) as {
                 paths: Array<StaticPathsEntry>;
                 fallback: unknown;
               };
@@ -1341,8 +1388,8 @@ export async function prerenderPages({
     assertRenderServersHealthy();
 
     // ── Render 404 page ───────────────────────────────────────────────────
-    const hasCustom404 = findFileWithExtensions(path.join(pagesDir, "404"), fileMatcher);
-    const hasErrorPage = findFileWithExtensions(path.join(pagesDir, "_error"), fileMatcher);
+    const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
+    const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
       try {
@@ -1569,12 +1616,14 @@ export async function prerenderApp({
     staticParamsMap = new Proxy({} as typeof staticParamsMap, {
       get(_target, pattern: string) {
         return async ({ params }: { params: Record<string, string | string[]> }) => {
-          const cacheKey = `${pattern}\0${JSON.stringify(params)}`;
+          // Keeps a parent's own undefined param, which Next.js passes through.
+          const parentParamsJson = JSON.stringify(paramsToJson(params));
+          const cacheKey = `${pattern}\0${parentParamsJson}`;
           if (staticParamsCache.has(cacheKey)) return settled(cacheKey);
           const request = (async () => {
             const search = new URLSearchParams({ pattern });
             if (Object.keys(params).length > 0) {
-              search.set("parentParams", JSON.stringify(params));
+              search.set("parentParams", parentParamsJson);
             }
             // Next.js fails an export on any empty generateStaticParams result,
             // so a composed resolver must not pass parents through one.
@@ -1602,7 +1651,7 @@ export async function prerenderApp({
               return null;
             }
             if (res.status === 204 || text === "null") return null;
-            return JSON.parse(text) as Record<string, string | string[]>[];
+            return staticParamsFromJson(JSON.parse(text)) as Record<string, string | string[]>[];
           })();
           // Only cache on success — a rejected or error promise must not poison
           // subsequent lookups for the same route/params combo.
@@ -1838,6 +1887,7 @@ export async function prerenderApp({
             // against the route before building its URL.
             if (paramSets !== null) {
               paramSets = routeStaticParamSets(route, paramSets, {
+                partialPrerender: config.cacheComponents === true,
                 staticExport: mode === "export",
               });
             }
@@ -1852,6 +1902,7 @@ export async function prerenderApp({
               results === null
                 ? null
                 : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
+                    partialPrerender: config.cacheComponents === true,
                     staticExport: mode === "export",
                   });
           }
