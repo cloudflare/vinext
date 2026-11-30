@@ -834,16 +834,23 @@ export async function resolveAppPageGeneratedStaticParams(
     options,
     staticParams,
   );
-  // A generated row without every param leaves the rest to a fallback shell, as
-  // Next.js treats a missing param as a fallback param, so only a row with all
-  // of the request's params generates it.
+  // A param missing from the generated rows is a fallback param in Next.js, so
+  // the request is generated only when each of its params comes from a row that
+  // agrees with it. Rows of separate slot chains may give different params, as
+  // Next.js runs every slot's generators in one chain.
   const paramNames = Object.keys(options.params).filter(
     (name) => options.params[name] !== undefined,
   );
   return {
     isGenerated:
       check.response === null &&
-      areStaticParamsAllowed(options.params, staticParams, false, paramNames),
+      paramNames.every((name) =>
+        staticParams.some(
+          (row) =>
+            Object.hasOwn(row, name) &&
+            areStaticParamsAllowed(options.params, [row], true, paramNames),
+        ),
+      ),
     staticParams,
   };
 }
