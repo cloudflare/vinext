@@ -25,7 +25,9 @@ export type FontOwnerManifest = {
    * intercepting route it renders for a soft navigation, by interception ID
    * (the `interceptionId` the request matched). Client
    * components load their fonts in the browser themselves, so they are left
-   * out. A route that is missing has none.
+   * out. So are the owners of the route's shared files (its root layout's):
+   * a client navigation never leaves the root layout of the document, which
+   * already carries them. A route that is missing has none.
    */
   navigation: Record<string, FontNavigationOwners>;
   /**
@@ -162,10 +164,17 @@ export function buildFontOwnerManifest(options: {
   /**
    * The canonical root files of each route's documents, and of each
    * intercepting route it renders (by interception ID), by route pattern.
+   * `sharedFiles` are those of its files every document a client navigation
+   * to it can start from shows too: its root layout's and the always-rendered
+   * ones. Their fonts stay out of its navigation owners.
    */
   routes: ReadonlyMap<
     string,
-    { files: readonly string[]; interceptFiles: ReadonlyMap<string, readonly string[]> }
+    {
+      files: readonly string[];
+      interceptFiles: ReadonlyMap<string, readonly string[]>;
+      sharedFiles?: readonly string[];
+    }
   >;
   routelessFiles: readonly string[];
   globalNotFoundFiles: readonly string[];
@@ -246,14 +255,17 @@ export function buildFontOwnerManifest(options: {
     navigation: {},
   };
   // Most routes load no font of their own; leave them out.
-  for (const [pattern, { files, interceptFiles }] of options.routes) {
+  for (const [pattern, { files, interceptFiles, sharedFiles = [] }] of options.routes) {
     const owners = ownersOf(files);
     if (owners.length > 0) manifest.routes[pattern] = owners;
     const navigation: FontNavigationOwners = {};
-    const routeOwners = serverOwnersOf(files);
+    const shared = new Set(serverOwnersOf(sharedFiles));
+    const navigationOwnersOf = (navigationFiles: readonly string[]) =>
+      serverOwnersOf(navigationFiles).filter((owner) => !shared.has(owner));
+    const routeOwners = navigationOwnersOf(files);
     if (routeOwners.length > 0) navigation.route = routeOwners;
     for (const [id, filesOfIntercept] of interceptFiles) {
-      const interceptOwners = serverOwnersOf(filesOfIntercept);
+      const interceptOwners = navigationOwnersOf(filesOfIntercept);
       if (interceptOwners.length > 0) (navigation.intercepts ??= {})[id] = interceptOwners;
     }
     if (navigation.route || navigation.intercepts) manifest.navigation[pattern] = navigation;

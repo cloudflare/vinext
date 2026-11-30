@@ -8,6 +8,8 @@ import { preload } from "react-dom";
  * components. The document carries them in its `<style data-vinext-fonts>`
  * block. The RSC payload carries them too, so a client navigation can add the
  * ones the document lacks: those server components never run in the browser.
+ * It leaves out the root layout's, which every document a client navigation
+ * starts from already has (see `buildFontOwnerManifest`).
  */
 export type AppRouteFonts = {
   styles: readonly string[];

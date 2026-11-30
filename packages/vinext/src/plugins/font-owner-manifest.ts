@@ -35,8 +35,17 @@ const FONT_OWNER_MANIFEST_EXTERNALS: ReadonlyMap<string, string> = new Map([
 ]);
 const ROUTELESS = "\0routeless";
 const GLOBAL_NOT_FOUND = "\0global-not-found";
-/** A render's files, and each intercepting route's it renders, by interception ID. */
-type RenderFiles = { files: string[]; interceptFiles: Map<string, string[]> };
+/**
+ * A render's files, and each intercepting route's it renders, by interception
+ * ID. `sharedFiles` are those of a route's files that every document a client
+ * navigation to it starts from shows: its root layout and the always-rendered
+ * files (see `buildFontOwnerManifest`).
+ */
+type RenderFiles = {
+  files: string[];
+  interceptFiles: Map<string, string[]>;
+  sharedFiles?: string[];
+};
 
 type RscBuildGraph = {
   graph: ModuleGraphSnapshot;
@@ -111,9 +120,13 @@ export function createFontOwnerManifestPlugin(options: {
     const globalNotFound = options.getGlobalNotFoundFiles();
     const files = new Map<string, RenderFiles>();
     for (const route of options.getRoutes() ?? []) {
+      // A navigation to another root layout loads a new document, so the
+      // document a client navigation starts from has the same root layout.
+      const rootLayout = route.layouts[0];
       files.set(route.pattern, {
         files: [...fontRouteFiles(route), ...always],
         interceptFiles: fontInterceptFiles(route),
+        sharedFiles: [...(rootLayout ? [rootLayout] : []), ...always],
       });
     }
     files.set(ROUTELESS, {
@@ -215,13 +228,16 @@ export function createFontOwnerManifestPlugin(options: {
         return { server: [...serverOwners].sort(), client: [...clientOwners] };
       };
       const own = await ownersOf(files.files);
+      // The document a navigation starts from already carries these.
+      const shared = new Set((await ownersOf(files.sharedFiles ?? [])).server);
+      const notShared = (owners: readonly string[]) => owners.filter((owner) => !shared.has(owner));
       const intercepts: Record<string, string[]> = {};
       for (const [interceptionId, interceptFiles] of files.interceptFiles) {
-        intercepts[interceptionId] = (await ownersOf(interceptFiles)).server;
+        intercepts[interceptionId] = notShared((await ownersOf(interceptFiles)).server);
       }
       const owners: DevFontOwners = {
         document: [...new Set([...own.server, ...own.client])].sort(),
-        route: own.server,
+        route: notShared(own.server),
         intercepts,
       };
       return `export default ${JSON.stringify(owners)};`;
@@ -250,10 +266,11 @@ export function createFontOwnerManifestPlugin(options: {
           if (reference) clientReferenceImportIds.set(id, reference.importId);
         }
         const routes = new Map(
-          [...renderFiles()].map(([render, { files, interceptFiles }]) => [
+          [...renderFiles()].map(([render, { files, interceptFiles, sharedFiles }]) => [
             render,
             {
               files: files.map(canonicalizeModuleId),
+              sharedFiles: sharedFiles?.map(canonicalizeModuleId),
               interceptFiles: new Map(
                 [...interceptFiles].map(([interceptionId, files]) => [
                   interceptionId,

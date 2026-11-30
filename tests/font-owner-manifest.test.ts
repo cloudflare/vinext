@@ -136,6 +136,44 @@ describe("buildFontOwnerManifest", () => {
     });
   });
 
+  it("leaves the shared files' fonts out of the navigation owners only", () => {
+    const manifest = build({
+      rsc: new Map([
+        ["/app/layout.tsx", ["/app/fonts.ts"]],
+        // A page importing the root layout's font module too.
+        ["/app/a/page.tsx", ["/app/fonts.ts", "/app/a/fonts.ts"]],
+        ["/app/@modal/(.)photo/page.tsx", ["/app/fonts.ts"]],
+        ["/app/fonts.ts", []],
+        ["/app/a/fonts.ts", []],
+      ]),
+      ssr: new Map(),
+      clientReferences: new Map(),
+      routes: new Map([
+        [
+          "/a",
+          {
+            files: ["/app/a/page.tsx", "/app/layout.tsx"],
+            interceptFiles: new Map([["photo", ["/app/@modal/(.)photo/page.tsx"]]]),
+            sharedFiles: ["/app/layout.tsx"],
+          },
+        ],
+        ["/", { ...files("/app/layout.tsx"), sharedFiles: ["/app/layout.tsx"] }],
+      ]),
+    });
+    // The documents still carry the root layout's fonts.
+    expect(manifest.routes).toEqual({
+      "/a": ["app/a/fonts.ts", "app/fonts.ts"],
+      "/": ["app/fonts.ts"],
+    });
+    // A client navigation starts from a document that already has them.
+    expect(manifest.navigation).toEqual({
+      "/a": {
+        route: ["app/a/fonts.ts"],
+        intercepts: { photo: ["app/@modal/(.)photo/page.tsx"] },
+      },
+    });
+  });
+
   it("gives the standalone global-not-found render only its own fonts", () => {
     const manifest = build({
       rsc: new Map([

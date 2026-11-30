@@ -54,7 +54,9 @@ async function fontsInOrder(baseUrl: string) {
 
 // The RSC payload of a client navigation carries the font rules of the
 // route's server components, which never run in the browser. A client
-// component loads its own fonts there, so `/d`'s payload has none.
+// component loads its own fonts there, so `/d`'s payload has none. The root
+// layout's rules are left out: a client navigation never leaves the root
+// layout of the document, which already holds them.
 async function payloadFontsInOrder(baseUrl: string) {
   const observed = [];
   for (const pathname of ["/", "/b", "/c", "/d", "/"]) {
@@ -84,19 +86,44 @@ async function interceptPayloadFonts(baseUrl: string) {
 }
 
 const EXPECTED_INTERCEPT_PAYLOADS = [
-  { pathname: "/b/x", fonts: ["font-root", "font-b", "font-x"] },
-  { pathname: "/b/y", fonts: ["font-root", "font-b", "font-y"] },
+  { pathname: "/b/x", fonts: ["font-b", "font-x"] },
+  { pathname: "/b/y", fonts: ["font-b", "font-y"] },
 ];
 
-// Every page renders in the root layout, which loads a font of its own.
+// Every page renders in the root layout, which loads a font of its own that
+// the document already has.
 const EXPECTED_PAYLOADS = [
-  { pathname: "/", fonts: ["font-root", "font-a"] },
-  { pathname: "/b", fonts: ["font-root", "font-b"] },
-  { pathname: "/c", fonts: ["font-root", "font-c"] },
-  // /d's font is a client component's, so its payload carries only the root's.
-  { pathname: "/d", fonts: ["font-root"] },
-  { pathname: "/", fonts: ["font-root", "font-a"] },
+  { pathname: "/", fonts: ["font-a"] },
+  { pathname: "/b", fonts: ["font-b"] },
+  { pathname: "/c", fonts: ["font-c"] },
+  // /d's font is a client component's, so its payload carries none.
+  { pathname: "/d", fonts: [] },
+  { pathname: "/", fonts: ["font-a"] },
 ];
+
+// The document's <style data-vinext-fonts> holds the root layout's rules. The
+// inline flight data, the same payload, must not hold them a second time.
+async function rootFontRuleCopies(baseUrl: string) {
+  const observed = [];
+  for (const pathname of ["/", "/b", "/d"]) {
+    const html = await (await fetch(`${baseUrl}${pathname}`)).text();
+    const style = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/);
+    const rootRule = /@font-face[^}]*font-root\./;
+    const outside = html.replace(style?.[0] ?? "", "");
+    observed.push({
+      pathname,
+      inStyle: rootRule.test(style?.[1] ?? ""),
+      elsewhere: rootRule.test(outside),
+    });
+  }
+  return observed;
+}
+
+const EXPECTED_ROOT_FONT_RULE_COPIES = ["/", "/b", "/d"].map((pathname) => ({
+  pathname,
+  inStyle: true,
+  elsewhere: false,
+}));
 
 const own = (pathname: string, font: string) => ({
   pathname,
@@ -158,6 +185,10 @@ describe("App Router next/font is scoped to the requested route (production)", (
   it("sends only the rendered intercepting route's fonts with its payload", async () => {
     expect(await interceptPayloadFonts(baseUrl)).toEqual(EXPECTED_INTERCEPT_PAYLOADS);
   });
+
+  it("puts the root layout's font rules in the document once", async () => {
+    expect(await rootFontRuleCopies(baseUrl)).toEqual(EXPECTED_ROOT_FONT_RULE_COPIES);
+  });
 });
 
 describe("App Router next/font is scoped to the requested route (dev)", () => {
@@ -182,6 +213,10 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   it("sends only the rendered intercepting route's fonts with its payload", async () => {
     expect(await interceptPayloadFonts(baseUrl)).toEqual(EXPECTED_INTERCEPT_PAYLOADS);
+  });
+
+  it("puts the root layout's font rules in the document once", async () => {
+    expect(await rootFontRuleCopies(baseUrl)).toEqual(EXPECTED_ROOT_FONT_RULE_COPIES);
   });
 });
 
