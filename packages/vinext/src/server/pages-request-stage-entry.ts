@@ -579,7 +579,13 @@ async function handleRequestImpl(
             }
           : null,
       renderPage: (req, resolvedUrl, options, stagedHeaders) => {
-        if (options?.renderErrorPageOnMiss === false && req.body !== null && !req.bodyUsed) {
+        // A page that may reject the path is speculative too: the route that
+        // answers once routing resumes still needs the request body.
+        if (
+          (options?.renderErrorPageOnMiss === false || options?.reportNoFallback === true) &&
+          req.body !== null &&
+          !req.bodyUsed
+        ) {
           speculativeRenderRequest = req;
         }
         const stageRequest =

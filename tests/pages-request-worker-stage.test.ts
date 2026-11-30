@@ -1101,6 +1101,36 @@ describe("Pages Worker request stage", () => {
     expect(second.stagedHeaders).not.toBeNull();
   });
 
+  it("hands the request body to the page that answers past a rejecting page", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      // A remote transport reads the body while sending each render.
+      const body = await request.text();
+      const rejected = props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes;
+      return rejected
+        ? new Response(null, {
+            status: 404,
+            headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+          })
+        : new Response(`catch-all: ${body}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it("classifies a probe that resumes past a rejecting page to an external rewrite", async () => {
     // The rejection is internal transport, so routing that then ends in this
     // stage still answers the probe with its envelope.

@@ -235,8 +235,8 @@ export async function renderPagesFallback(
   const matchRequest = pagesRequestHeaders
     ? new Request(request.url, { headers: pagesRequestHeaders, method: request.method })
     : request;
-  const claimPagesRequest = () =>
-    pagesRequestHeaders ? cloneRequestWithHeaders(request, pagesRequestHeaders) : request;
+  const claimPagesRequest = (source: Request = request) =>
+    pagesRequestHeaders ? cloneRequestWithHeaders(source, pagesRequestHeaders) : source;
 
   const queryIndex = pathname.indexOf("?");
   const pagesPathname = queryIndex === -1 ? pathname : pathname.slice(0, queryIndex);
@@ -342,7 +342,12 @@ export async function renderPagesFallback(
         markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts");
       }
     }
-    const pagesRequest = claimPagesRequest();
+    const reportsNoFallback = noFallbackRoutes !== undefined && pageMatch !== null;
+    // A page that may reject the path renders on a copy, so the route that
+    // answers once routing resumes still receives the request body.
+    const pagesRequest = claimPagesRequest(
+      reportsNoFallback && request.body !== null && !request.bodyUsed ? request.clone() : request,
+    );
     const renderRequestUrl = new URL(pagesDataRequest?.url ?? pagesRequest.url);
     if (!pagesDataRequest) {
       renderRequestUrl.pathname = stripBasePath(renderRequestUrl.pathname, requestBasePath);
@@ -358,7 +363,6 @@ export async function renderPagesFallback(
       getRequestExecutionContext() ?? undefined,
       middlewareContext.requestHeaders,
     ] as const;
-    const reportsNoFallback = noFallbackRoutes !== undefined && pageMatch !== null;
     const renderOptions: PagesFallbackRenderOptions | undefined =
       isDataRequest || reportsNoFallback
         ? {
@@ -388,6 +392,7 @@ export async function renderPagesFallback(
       // route of either router, then the remaining rewrites, then the App
       // not-found page. The rejecting page no longer owns the request.
       await pagesRes.body?.cancel();
+      if (!renderRequest.bodyUsed) await renderRequest.body?.cancel();
       noFallbackRoutes.add(pageMatch.route.pattern);
       lastRejectedPattern = pageMatch.route.pattern;
       resetRouteCacheability();
