@@ -1051,9 +1051,10 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
-  hasAppPageGenerateStaticParamsAtLastDynamicSegment as __hasAppPageGenerateStaticParamsAtLastDynamicSegment,
+  collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
+  lastDynamicSegmentHasGenerateStaticParams as __lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageFetchCacheMode as __resolveAppPageFetchCacheMode,
   resolveAppPageSegmentConfig as __resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime as __resolveAppPageStaticGenerationRuntime,
@@ -1262,15 +1263,16 @@ function __resolveRouteGenerateStaticParams(route) {
 // The parts of a route's static generation classification that come from its
 // module tree rather than its effective segment config.
 function __resolveRouteStaticGeneration(route, segmentConfigBranches) {
+  const walkSegments = __collectAppPageStaticParamsWalkSegments({
+    childrenSlot: route.childrenSlot,
+    layouts: route.layouts,
+    layoutTreePositions: route.layoutTreePositions,
+    page: route.page,
+    parallelBranches: segmentConfigBranches,
+    routeSegments: route.routeSegments,
+  });
   return {
-    hasGenerateStaticParams: __hasAppPageGenerateStaticParamsAtLastDynamicSegment({
-      childrenSlot: route.childrenSlot,
-      layouts: route.layouts,
-      layoutTreePositions: route.layoutTreePositions,
-      page: route.page,
-      parallelBranches: segmentConfigBranches,
-      routeSegments: route.routeSegments,
-    }),
+    hasGenerateStaticParams: __lastDynamicSegmentHasGenerateStaticParams(walkSegments),
     isStaticGenerationEdgeRuntime: __isEdgeRuntime(
       __resolveAppPageStaticGenerationRuntime(
         __collectAppPageStaticGenerationRuntimes({
@@ -1560,19 +1562,24 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ensureRouteLoaded: __ensureRouteLoaded,
   async isDynamicParamsMiss(route, params, pathname) {
     if (!route.isDynamic) return false;
-    const __segmentConfig = __resolveRouteSegmentConfig(route, __resolveRouteSegmentConfigBranches(route));
+    const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
+    const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
     if (!__isAppPageStaticParamsOnly(__segmentConfig.dynamicParamsConfig, process.env.NODE_ENV === "production")) {
       return false;
     }
     return (await __validateAppPageRouteDynamicParams({
+      ...__resolveRouteStaticGeneration(route, __segmentConfigBranches),
       dynamicConfig: __segmentConfig.dynamicConfig,
       dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
       fetchCache: __segmentConfig.fetchCache ?? null,
       generateStaticParams: __resolveRouteGenerateStaticParams(route),
       isDynamicRoute: route.isDynamic,
       isProduction: process.env.NODE_ENV === "production",
+      isRoutePPREnabled: ${cacheComponents},
       params,
       pathname,
+      revalidateSeconds: __segmentConfig.revalidateSeconds,
+      rootParamNames: route.rootParamNames ?? [],
       routePattern: route.pattern,
       routeSegments: route.routeSegments,
     })) !== null;
