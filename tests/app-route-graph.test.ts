@@ -736,7 +736,7 @@ describe("App Router route graph builder", () => {
       expect(later.pagePath).toBe(canonical(appDir, "group-slot-order/(a)/later/page.tsx"));
     });
 
-    it("fills a sibling slot of a synthetic route with its pattern-compatible page", async () => {
+    it("fills a sibling slot of a synthetic route with its catch-all page", async () => {
       // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
       // ("keeps a named-only matcher when every declared slot matches"):
       // /named-catchall/foo renders @specific/foo and @catchall/[...slug].
@@ -753,6 +753,9 @@ describe("App Router route graph builder", () => {
       expect(slot("catchall")?.routeSegments).toEqual(["[...slug]"]);
       expect(slot("catchall")?.slotPatternParts).toEqual(["named-sibling", ":slug+"]);
       expect(slot("catchall")?.slotParamNames).toEqual(["slug"]);
+      // Only a catch-all covers another slot's URL: Next.js reports /foo as
+      // missing a page or default in @dynamic rather than rendering [id].
+      expect(slot("dynamic")?.pagePath).toBeNull();
     });
 
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
