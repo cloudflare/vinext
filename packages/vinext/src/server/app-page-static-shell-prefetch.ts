@@ -186,7 +186,11 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
   );
   const revalidate = renderedCacheControl.revalidate ?? false;
   const cacheControl = isrCacheControl(revalidate, {
-    expireSeconds: typeof revalidate === "number" ? renderedCacheControl.expire : undefined,
+    // An indefinite lifetime keeps an explicit cacheLife expire, as a page's
+    // own entry does.
+    expireSeconds:
+      requestCacheLife?.expire ??
+      (typeof revalidate === "number" ? renderedCacheControl.expire : undefined),
     staleSeconds,
   });
   const tags = buildAppPageCacheTags(
