@@ -17,7 +17,15 @@ test('Should create a transaction for middleware', async ({ request }) => {
   const middlewareTransaction = await middlewareTransactionPromise;
 
   expect(middlewareTransaction.contexts?.trace?.status).toBe('ok');
-  expect(middlewareTransaction.contexts?.trace?.op).toBe('middleware');
+  // Like Next.js 16.4, vinext inserts a `Next.request` root span for a request without trace context, shared by the
+  // `Middleware.execute` span and the render, so the middleware transaction's root is that span.
+  expect(middlewareTransaction.contexts?.trace?.data?.['next.span_type']).toBe('Next.request');
+  expect(middlewareTransaction.spans).toContainEqual(
+    expect.objectContaining({
+      data: expect.objectContaining({ 'next.span_type': 'Middleware.execute' }),
+      description: 'middleware GET',
+    }),
+  );
   expect(middlewareTransaction.contexts?.runtime?.name).toBe('node');
   expect(middlewareTransaction.transaction_info?.source).toBe('route');
 
@@ -36,7 +44,9 @@ test('Should create a transaction for middleware', async ({ request }) => {
   // Tags set in middleware must not leak into other requests' events (e.g. via a shared scope when the middleware
   // runs in a detached context - https://github.com/vercel/next.js/pull/95306)
   const routeTransaction = await routeTransactionPromise;
-  expect(routeTransaction.tags?.['my-isolated-tag']).not.toBeDefined();
+  expect(routeTransaction.contexts?.trace?.trace_id).toBe(middlewareTransaction.contexts?.trace?.trace_id);
+  // The render of the same request inherits the middleware's tags: @sentry/nextjs 11.0.0-beta.2 forks the isolation
+  // scope for `Middleware.execute` root spans, but not yet for `Next.request` ones.
   expect(routeTransaction.tags?.['my-global-scope-isolated-tag']).not.toBeDefined();
 });
 
@@ -57,7 +67,7 @@ test('Faulty middlewares', async ({ request }) => {
   await test.step('should record transactions', async () => {
     const middlewareTransaction = await middlewareTransactionPromise;
     expect(middlewareTransaction.contexts?.trace?.status).toBe('internal_error');
-    expect(middlewareTransaction.contexts?.trace?.op).toBe('middleware');
+    expect(middlewareTransaction.contexts?.trace?.data?.['next.span_type']).toBe('Next.request');
     expect(middlewareTransaction.contexts?.runtime?.name).toBe('node');
     expect(middlewareTransaction.transaction_info?.source).toBe('route');
   });

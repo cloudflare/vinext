@@ -10,12 +10,19 @@ import {
   VINEXT_TRACE_ERROR_HEADER,
   VINEXT_TRACE_ROUTE_HEADER,
 } from "./headers.js";
+import type { FrameworkSpan } from "./framework-tracer.js";
 import { frameworkTracer } from "./tracer.js";
 import { getResponseStartCompletion } from "./response-start-tracing.js";
 
 type ActiveRequestTrace = {
+  /** Give the request span another parent, if it hasn't started yet. */
+  continueTraceContext?(carrier: Headers): void;
   recordError(error: Error): void;
+  /** Run `callback` in the context the request span started in (its parent's). */
+  runInParentContext?: <T>(callback: () => T) => T;
   setRoute(route: string | undefined, isRsc?: boolean, replace?: boolean): void;
+  /** When the request was received (epoch milliseconds). */
+  startTime?: number;
 };
 
 type RequestTraceInput<T> = {
@@ -30,6 +37,34 @@ type RequestTraceInput<T> = {
 };
 
 const activeRequestTrace = getOrCreateAls<ActiveRequestTrace>("vinext.requestTracing.als");
+
+/**
+ * Run middleware beside the request span rather than inside it, in the context
+ * the request span started in, as Next.js runs middleware separately from the
+ * render. Outside a traced request, middleware continues the trace context its
+ * request carries.
+ */
+export function runInFrameworkRequestParentContext<T>(headers: Headers, callback: () => T): T {
+  const runInParentContext = activeRequestTrace.getStore()?.runInParentContext;
+  if (runInParentContext) return runInParentContext(callback);
+  return frameworkTracer.runWithDetachedContext(() =>
+    frameworkTracer.withPropagatedContext(headers, callback),
+  );
+}
+
+/** When the active traced request was received (epoch milliseconds). */
+export function getFrameworkRequestStartTime(): number | undefined {
+  return activeRequestTrace.getStore()?.startTime;
+}
+
+/**
+ * Make the active request span continue the trace context in `carrier`, like
+ * a render whose request carries the trace context middleware forwarded to it.
+ * Has no effect once the request span has started.
+ */
+export function continueFrameworkRequestTrace(carrier: Headers): void {
+  activeRequestTrace.getStore()?.continueTraceContext?.(carrier);
+}
 
 export function setFrameworkRequestRoute(route: string | undefined, isRsc?: boolean): void {
   activeRequestTrace.getStore()?.setRoute(route, isRsc);
@@ -160,6 +195,9 @@ type RequestTraceState = {
   carriedError: Error | undefined;
   route: string | undefined;
   isRsc: boolean;
+  runInParentContext: <T>(callback: () => T) => T;
+  span: FrameworkSpan;
+  startTime: number;
 };
 
 /**
@@ -173,6 +211,11 @@ type RequestTraceState = {
  */
 function createActiveRequestTrace(state: RequestTraceState): ActiveRequestTrace {
   return {
+    continueTraceContext(carrier) {
+      state.span.continueTraceContext(carrier);
+    },
+    runInParentContext: state.runInParentContext,
+    startTime: state.startTime,
     recordError(error) {
       state.carriedError = error;
     },
@@ -191,7 +234,9 @@ export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T
   const method = input.method.toUpperCase();
   const trace = () =>
     frameworkTracer.withPropagatedContext(input.headers, () => {
+      const startTime = performance.timeOrigin + performance.now();
       const parentSpan = frameworkTracer.getActiveScopeSpan();
+      const runInParentContext = frameworkTracer.captureActiveContext();
       let resolveResult!: (result: T) => void;
       let rejectResult!: (error: unknown) => void;
       const resultPromise = new Promise<T>((resolve, reject) => {
@@ -204,8 +249,11 @@ export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T
             "http.method": method,
             "http.target": input.target,
           },
+          // Middleware may still forward another trace context to the render.
+          deferStart: true,
           kind: "server",
           name: method,
+          startTime,
           type: "BaseServer.handleRequest",
         },
         async (span) => {
@@ -213,6 +261,9 @@ export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T
             carriedError: undefined,
             route: undefined,
             isRsc: input.isRsc ?? false,
+            runInParentContext,
+            span,
+            startTime,
           };
           let result: T | undefined;
           let spanFinalized = false;

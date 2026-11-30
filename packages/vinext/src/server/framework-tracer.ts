@@ -4,6 +4,11 @@ type FrameworkSpanAttributeValue = string | number | boolean;
 
 type FrameworkSpanDescriptor = {
   attributes?: Readonly<Record<string, FrameworkSpanAttributeValue | undefined>>;
+  /**
+   * Start the span only when it is first used, so `continueTraceContext` can
+   * still give it another parent.
+   */
+  deferStart?: boolean;
   /** Backdated end time (epoch milliseconds), for work that already happened. */
   endTime?: number;
   kind?: "client" | "internal" | "server";
@@ -16,6 +21,7 @@ type FrameworkSpanDescriptor = {
 
 export type ResolvedFrameworkSpanDescriptor = {
   attributes: Readonly<Record<string, FrameworkSpanAttributeValue>>;
+  deferStart?: boolean;
   endTime?: number;
   kind: "client" | "internal" | "server";
   name: string;
@@ -23,7 +29,18 @@ export type ResolvedFrameworkSpanDescriptor = {
   type: string;
 };
 
+/** W3C trace context headers, as a propagator injects them. */
+export type TraceContextHeaders = {
+  traceparent: string;
+  tracestate: string | undefined;
+};
+
 export type FrameworkTracingBackendSpan = {
+  /**
+   * Continue the trace context in `carrier` (its `traceparent` and
+   * `tracestate`) instead, if a deferred span hasn't started yet.
+   */
+  continueTraceContext?(carrier: Headers): void;
   recordException?(error: unknown): void;
   setAttribute(key: string, value: FrameworkSpanAttributeValue): void;
   setErrorStatus?(message?: string): void;
@@ -33,7 +50,13 @@ export type FrameworkTracingBackendSpan = {
 export type FrameworkTracingIntegration = {
   captureActiveContext?(): <T>(callback: () => T) => T;
   getActiveSpan?(): FrameworkTracingBackendSpan | undefined;
+  /** The active context's trace context headers, if it has a span context. */
+  getTraceContextHeaders?(): TraceContextHeaders | undefined;
+  /** Whether the active context has a valid span context (local or remote). */
+  hasActiveSpanContext?(): boolean;
   id: string;
+  /** Whether the integration records spans (e.g. a tracer provider is registered). */
+  isEnabled?(): boolean;
   enterSpan<T>(
     descriptor: ResolvedFrameworkSpanDescriptor,
     callback: (span: FrameworkTracingBackendSpan) => T,
@@ -43,6 +66,7 @@ export type FrameworkTracingIntegration = {
 };
 
 export type FrameworkSpan = {
+  continueTraceContext(carrier: Headers): void;
   recordException(error: unknown): void;
   setAttribute(key: string, value: FrameworkSpanAttributeValue | undefined): void;
   setAttributes(
@@ -55,6 +79,9 @@ export type FrameworkSpan = {
 export type FrameworkTracer = {
   captureActiveContext(): <T>(callback: () => T) => T;
   getActiveScopeSpan(): FrameworkSpan | undefined;
+  getTraceContextHeaders(): TraceContextHeaders | undefined;
+  hasActiveSpanContext(): boolean;
+  isEnabled(): boolean;
   runWithDetachedContext<T>(callback: () => T): T;
   trace<T>(descriptor: FrameworkSpanDescriptor, callback: (span: FrameworkSpan) => T): T;
   withPropagatedContext<T>(carrier: Headers, callback: () => T): T;
@@ -76,6 +103,7 @@ function resolveDescriptor(descriptor: FrameworkSpanDescriptor): ResolvedFramewo
     name,
     type: descriptor.type,
   };
+  if (descriptor.deferStart) resolved.deferStart = true;
   if (descriptor.startTime !== undefined) resolved.startTime = descriptor.startTime;
   if (descriptor.endTime !== undefined) resolved.endTime = descriptor.endTime;
   return resolved;
@@ -92,6 +120,9 @@ function errorType(error: unknown): string {
 
 function createCompositeSpan(spans: readonly FrameworkTracingBackendSpan[]): FrameworkSpan {
   return {
+    continueTraceContext(carrier) {
+      for (const span of spans) span.continueTraceContext?.(carrier);
+    },
     recordException(error) {
       for (const span of spans) span.recordException?.(error);
     },
@@ -147,6 +178,22 @@ export function createFrameworkTracer(
         return span ? [span] : [];
       });
       return spans.length ? createCompositeSpan(spans) : undefined;
+    },
+
+    getTraceContextHeaders() {
+      for (const integration of integrations) {
+        const headers = integration.getTraceContextHeaders?.();
+        if (headers) return headers;
+      }
+      return undefined;
+    },
+
+    hasActiveSpanContext() {
+      return integrations.some((integration) => integration.hasActiveSpanContext?.() === true);
+    },
+
+    isEnabled() {
+      return integrations.some((integration) => integration.isEnabled?.() === true);
     },
 
     runWithDetachedContext<T>(callback: () => T): T {
