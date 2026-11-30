@@ -1018,6 +1018,31 @@ describe("renderPagesFallback", () => {
       );
       expect(renderPage).toHaveBeenCalledOnce();
     });
+
+    // A cacheability probe then classifies the last rejecting page, as it
+    // does the rejecting page's own 404 in a Pages app.
+    it("hands the request back to the last rejecting page when no Pages route is left", async () => {
+      const context = { waitUntil() {}, [CACHEABILITY_REQUEST_STATE]: { mode: "probe" as const } };
+      const renderPage = vi.fn(rejection);
+
+      const response = await runWithExecutionContext(context, async () => {
+        const result = await renderPagesFallback(
+          { ...baseOptions, noFallbackRoutes: new Set() },
+          {
+            ...defaultDeps,
+            loadPagesEntry: (): PagesEntry => ({
+              matchPageRoute: (_url, _request, excluded) =>
+                excluded?.has(closed.route.pattern) ? null : closed,
+              renderPage,
+            }),
+          },
+        );
+        return { result, route: readRouteCacheabilityState()?.route };
+      });
+
+      expect(response.result).toBeNull();
+      expect(response.route).toEqual({ kind: "pages-page", pattern: "/closed/:id" });
+    });
   });
 
   it("filters static and dynamic Pages API matches by ownership phase", async () => {

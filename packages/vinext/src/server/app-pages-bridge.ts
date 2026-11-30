@@ -292,21 +292,32 @@ export async function renderPagesFallback(
   if (typeof pagesEntry.renderPage !== "function") return null;
   const renderPage = pagesEntry.renderPage;
   const hasPageMatcher = typeof pagesEntry.matchPageRoute === "function";
+  let lastRejectedPattern: string | undefined;
+  // With no Pages route left to answer, the last page that rejected the path
+  // owns the request again, as the rejecting page's own 404 does in a Pages
+  // app, until an App route that renders claims it.
+  const passOn = (): null => {
+    if (lastRejectedPattern !== undefined) {
+      beginRouteCacheability("pages-page", lastRejectedPattern);
+    }
+    return null;
+  };
   for (;;) {
     const pageMatch = hasPageMatcher
       ? ((noFallbackRoutes?.size
           ? pagesEntry.matchPageRoute?.(pagesUrl, matchRequest, noFallbackRoutes)
           : pagesEntry.matchPageRoute?.(pagesUrl, matchRequest)) ?? null)
       : null;
-    if (hasPageMatcher && pageMatch === null) return null;
-    if (pageMatch !== null && matchKind === "static" && pageMatch.route.isDynamic) return null;
-    if (pageMatch !== null && matchKind === "dynamic" && !pageMatch.route.isDynamic) return null;
+    if (hasPageMatcher && pageMatch === null) return passOn();
+    if (pageMatch !== null && matchKind === "static" && pageMatch.route.isDynamic) return passOn();
+    if (pageMatch !== null && matchKind === "dynamic" && !pageMatch.route.isDynamic)
+      return passOn();
     if (
       appRouteMatch !== null &&
       (pageMatch === null ||
         !pagesRouteHasPriorityOverAppRoute(pageMatch.route, appRouteMatch.route))
     ) {
-      return null;
+      return passOn();
     }
     if (pageMatch !== null) {
       // The bridge runs in the App request environment, while the Pages renderer
@@ -362,7 +373,7 @@ export async function renderPagesFallback(
       : renderOptions
         ? renderPage(...renderArgs, renderOptions)
         : renderPage(...renderArgs));
-    if (pagesRes.status === 404 && pageMatch === null) return null;
+    if (pagesRes.status === 404 && pageMatch === null) return passOn();
     if (
       reportsNoFallback &&
       pagesRes.status === 404 &&
@@ -375,6 +386,7 @@ export async function renderPagesFallback(
       // not-found page. The rejecting page no longer owns the request.
       await pagesRes.body?.cancel();
       noFallbackRoutes.add(pageMatch.route.pattern);
+      lastRejectedPattern = pageMatch.route.pattern;
       resetRouteCacheability();
       resetFrameworkRequestRoute();
       continue;
