@@ -736,6 +736,41 @@ describe("App Router route graph builder", () => {
       expect(later.pagePath).toBe(canonical(appDir, "group-slot-order/(a)/later/page.tsx"));
     });
 
+    it("gives a URL to the first route group's slot page, before a later group's", async () => {
+      // Next.js 16.4.6 Turbopack renders (m)/@m/third/page for /third, not
+      // (y)/@y/third/page or third/page, whichever group vinext reads first.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const third = graph.routes.filter((route) => route.pattern === "/group-slot-order/third");
+      expect(third).toHaveLength(1);
+      expect(third[0].layouts).toContain(canonical(appDir, "group-slot-order/(m)/layout.tsx"));
+      expect(third[0].parallelSlots.find((slot) => slot.name === "m")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(m)/@m/third/page.tsx"),
+      );
+    });
+
+    it("keeps an explicit @children page before a route group's slot page", async () => {
+      // Next.js 16.4.6 Turbopack: the @children folder always overwrites the
+      // children branch, though (a) sorts before it.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const only = findRoute(graph.routes, "/group-slot-order/kids/only");
+      expect(only.pagePath).toBe(
+        canonical(appDir, "group-slot-order/kids/@children/only/page.tsx"),
+      );
+    });
+
+    it("sorts a route group's slot page before a sibling folder named ..dots", async () => {
+      // Next.js 16.4.6 Turbopack renders (new)/@baz/..dots/page for /..dots.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const dots = findRoute(graph.routes, "/group-slot-order/..dots");
+      expect(dots.pagePath).toBeNull();
+      expect(dots.parallelSlots.find((slot) => slot.name === "baz")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(new)/@baz/..dots/page.tsx"),
+      );
+    });
+
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
       // The layout-only owner has no page, so the slot page comes from the
       // pattern-compatible mirror @team/[id]/@children/page.tsx.

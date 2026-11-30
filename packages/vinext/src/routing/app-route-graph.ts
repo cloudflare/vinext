@@ -1223,6 +1223,9 @@ function discoverSlotSubRoutes(
   // O(1) lookup for existing routes by pattern — avoids O(n) routes.find() per sub-path per parent.
   // Updated as new synthetic routes are pushed so that later parents can see earlier synthetic entries.
   const routesByPattern = new Map<string, AppRoute>(routes.map((r) => [r.pattern, r]));
+  // The folder of the slot owner each synthetic route came from, which decides
+  // between competing route groups the way a page's own folder does.
+  const syntheticRouteGroupDirs = new Map<AppRoute, string>();
 
   const applySlotSubPages = (route: AppRoute, slotPages: Map<string, SlotSubPage>): void => {
     route.parallelSlots = route.parallelSlots.map((slot) => {
@@ -1407,10 +1410,14 @@ function discoverSlotSubRoutes(
       const pattern = joinRoutePattern(parentRoute.pattern, subUrlPath);
 
       const existingRoute = routesByPattern.get(pattern);
-      // A route group's slot page can take the URL from a page in a sibling
-      // folder that sorts after the group.
+      // A route group's slot page can take the URL from a page, or another
+      // group's slot page, in a sibling folder that sorts after the group.
+      const existingDir = existingRoute
+        ? (syntheticRouteGroupDirs.get(existingRoute) ??
+          (existingRoute.pagePath ? path.dirname(existingRoute.pagePath) : null))
+        : null;
       const replacedRoute =
-        existingRoute?.pagePath && slotGroupPrecedesPage(parentPageDir, existingRoute.pagePath)
+        existingRoute && existingDir !== null && slotGroupPrecedesDir(parentPageDir, existingDir)
           ? existingRoute
           : null;
       if (existingRoute && !replacedRoute) {
@@ -1542,6 +1549,7 @@ function discoverSlotSubRoutes(
       }
       syntheticRoutes.push(newRoute);
       routesByPattern.set(pattern, newRoute);
+      syntheticRouteGroupDirs.set(newRoute, parentPageDir);
     }
   }
 
@@ -1550,26 +1558,25 @@ function discoverSlotSubRoutes(
 
 /**
  * Whether a slot page under the route-group folder `groupDir` fills a URL
- * before `pagePath`, a page at the same URL in a sibling folder. Next.js
+ * before the page at the same URL in `pageDir`, a sibling folder. Next.js
  * 16.4.6 Turbopack reads a folder's subfolders in name order and the first one
  * with a page for the URL becomes `children`; a later sibling never replaces
- * it, and the folder's own page comes first (app_structure.rs). webpack keeps
- * the page; vinext follows Turbopack.
+ * it, the folder's own page comes first, and an `@children` folder always
+ * overwrites `children` (app_structure.rs). webpack keeps the page; vinext
+ * follows Turbopack.
  */
-function slotGroupPrecedesPage(groupDir: string, pagePath: string): boolean {
-  const pageDir = path.dirname(pagePath);
+function slotGroupPrecedesDir(groupDir: string, pageDir: string): boolean {
   let dir = groupDir;
   while (isRouteGroupName(path.basename(dir))) {
     const parent = path.dirname(dir);
     if (parent === dir) return false;
     const relative = path.relative(parent, pageDir);
-    if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
+    if (!relative) return false;
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
       const pageBranch = relative.split(path.sep)[0];
       if (pageBranch !== path.basename(dir)) {
-        return compareFolderNames(path.basename(dir), pageBranch) < 0;
+        return pageBranch !== "@children" && compareFolderNames(path.basename(dir), pageBranch) < 0;
       }
-    } else if (!relative) {
-      return false;
     }
     dir = parent;
   }
