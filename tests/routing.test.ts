@@ -1225,6 +1225,38 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // A folder without a layout renders only its children (Next.js:
+  // create-component-tree.tsx), so its slots shape the URLs that exist but no
+  // layout renders them. Ported from test/e2e/app-dir/parallel-routes-and-interception
+  // ("should load CSS for a default page that exports another page"), where
+  // default-css/@slot sat beside the root layout's own @slot.
+  it("keeps a layout-less folder's slots out of the routes' rendered slots", async () => {
+    await withTempDir("vinext-app-unrendered-slot-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      for (const dir of [
+        path.join(appDir, "@slot"),
+        path.join(appDir, "default-css", "@slot", "more"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "@slot", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "@slot", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "@slot", "more", "page.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const slotKeys = (pattern: string) =>
+        routes.find((route) => route.pattern === pattern)!.parallelSlots.map((slot) => slot.key);
+      // The slot's sub-page still makes /default-css/more a route.
+      expect(slotKeys("/default-css/more")).toEqual(["slot@@slot"]);
+      expect(slotKeys("/default-css")).toEqual(["slot@@slot"]);
+    });
+  });
+
   it("allows (..) intercepting routes in route groups with one visible parent segment", async () => {
     // Next.js validates the normalized intercepting route: /(group) is root,
     // but /shop/(group) has one visible segment and can climb to /.

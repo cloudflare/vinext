@@ -1229,6 +1229,8 @@ export async function buildAppRouteGraph(
     }
   }
 
+  dropUnrenderedParallelSlots(routes, scanMatcher);
+
   // Discover sibling-style interception markers (markers not inside an @slot directory).
   discoverSiblingInterceptingRoutes(routes, appDir, scanMatcher);
 
@@ -1250,6 +1252,31 @@ export async function buildAppRouteGraph(
   sortRoutes(routes);
 
   return { routes, routeManifest: createRouteManifest(routes) };
+}
+
+/**
+ * Drop the parallel slots no layout renders. A slot is a prop of the layout in
+ * its own folder; a folder without one renders only its `children`, so its
+ * other slots shape which URLs exist (their sub-pages are routes, discovered
+ * above) but never render. Next.js:
+ * packages/next/src/server/app-render/create-component-tree.tsx ("When the
+ * segment does not have a layout or page"). Without this, the slot fell to the
+ * nearest layout above, beside any slot of the same name that layout owns.
+ * Ref: test/e2e/app-dir/parallel-routes-and-interception ("should load CSS for
+ * a default page that exports another page"). Layout-less apps keep their slots.
+ */
+function dropUnrenderedParallelSlots(
+  routes: AppRouteGraphRoute[],
+  matcher: ValidFileMatcher,
+): void {
+  for (const route of routes) {
+    if (route.layouts.length === 0) continue;
+    route.parallelSlots = route.parallelSlots.filter(
+      (slot) =>
+        slot.name === "children" ||
+        findFile(path.dirname(slot.ownerDir), "layout", matcher) !== null,
+    );
+  }
 }
 
 function hasParallelSlotDirectory(dir: string): boolean {
