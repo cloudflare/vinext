@@ -1082,6 +1082,33 @@ describe("renderPagesFallback", () => {
       await expect(response?.text()).resolves.toBe("rest: payload");
     });
 
+    it("releases both body branches when the answering page leaves its copy unread", async () => {
+      const seen: Request[] = [];
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>((pagesRequest) => {
+        seen.push(pagesRequest);
+        return new Response("closed");
+      });
+      const postRequest = new Request("http://localhost/closed/listed", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          url: new URL(postRequest.url),
+        },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("closed");
+      const done = { done: true, value: undefined };
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual(done);
+      await expect(seen[0]!.body?.getReader().read()).resolves.toEqual(done);
+    });
+
     it("releases the request body when it returns the rejection to the request stage", async () => {
       const postRequest = new Request("http://localhost/closed/unlisted", {
         body: "payload",

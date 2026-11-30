@@ -404,8 +404,12 @@ export async function renderPagesFallback(
       resetFrameworkRequestRoute();
       continue;
     }
-    // The page answered on a copy, so nothing reads the original body.
-    if (rendersOnCopy) void request.body?.cancel().catch(() => {});
+    // The page answered on a copy, so nothing reads the original body, nor
+    // the copy if the page left it unread.
+    if (rendersOnCopy) {
+      void request.body?.cancel().catch(() => {});
+      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
+    }
     const response = applyDraftModeCookie(
       applyPagesMiddlewareContext(pagesRes, middlewareContext),
       getDraftModeCookieHeader(),
