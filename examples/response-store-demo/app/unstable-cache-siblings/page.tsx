@@ -1,8 +1,7 @@
 import { unstable_cache } from "next/cache";
 import { connection } from "next/server";
 
-// Two sibling entries on one page. Regenerating either one replays this page,
-// which reads the other.
+// Two sibling entries on one page, each refreshed by the call that reads it stale.
 const readFirst = unstable_cache(
   async () => `first:${crypto.randomUUID()}`,
   ["response-store-sibling-first"],

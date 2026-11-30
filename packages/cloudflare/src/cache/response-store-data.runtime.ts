@@ -27,15 +27,14 @@ type StoredCacheEntry = {
 
 type RegenerationScope = {
   captured?: Response;
-  /** The entry it recomputed, which later reads of its target return. */
-  capturedEntry?: CacheHandlerValue;
   /**
    * Writes the regeneration makes, its own entry's included, and the work it hands
    * to waitUntil: callers like cached fetch, "use cache" and unstable_cache return
    * before they finish, and a delegating cache handler may reach this one later.
    */
   sideWrites: Promise<void>[];
-  targetKey: string;
+  /** The data entry the regeneration returns; a page's regeneration has none. */
+  targetKey?: string;
   /** The target is a part of a path's own shell. */
   targetsOwnShell?: boolean;
 };
@@ -279,6 +278,23 @@ export function trackResponseStoreRegenerationWork(work: Promise<unknown>): void
   );
 }
 
+async function runRegenerationScope<T>(
+  scope: RegenerationScope,
+  callback: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await regenerationStorage.run(scope, callback);
+  } finally {
+    // Unawaited work can be cancelled once the Store's regeneration returns, even a failed one.
+    while (scope.sideWrites.length) await Promise.allSettled(scope.sideWrites.splice(0));
+  }
+}
+
+/** Re-render a page and keep the work its render hands to waitUntil inside the regeneration. */
+export function runResponseStorePageRegeneration<T>(callback: () => Promise<T>): Promise<T> {
+  return runRegenerationScope({ sideWrites: [] }, callback);
+}
+
 /** Re-render an invocation and return the exact rewritten data-cache entry. */
 export async function captureResponseStoreDataRegeneration(
   key: string,
@@ -290,12 +306,7 @@ export async function captureResponseStoreDataRegeneration(
     targetKey: key,
     ...(targetsOwnShell ? { targetsOwnShell } : {}),
   };
-  try {
-    await regenerationStorage.run(scope, callback);
-  } finally {
-    // Unawaited work can be cancelled once the Store's regeneration returns, even a failed one.
-    while (scope.sideWrites.length) await Promise.allSettled(scope.sideWrites.splice(0));
-  }
+  await runRegenerationScope(scope, callback);
   if (!scope.captured) {
     throw new Error(`vinext response-store regeneration did not rewrite data key ${key}`);
   }
@@ -326,19 +337,17 @@ async function cacheRequest(key: string, path = DATA_ENTRY_PATH): Promise<Reques
 }
 
 /**
- * What a data revalidator replays beside the render: its page's keys, whether
- * its entry is a shell, and whether it is a part of a path's own shell.
+ * What a data revalidator replays beside the render: its page's keys, and
+ * whether its entry is a part of a path's own shell.
  */
 function serializePageParts(
   parts: ResponseStoreInvocationCapture["pageParts"],
-  shell: boolean,
   ownShell: boolean,
 ): string {
   return JSON.stringify({
     document: parts?.document?.url,
     rsc: parts?.rsc?.url,
     staticShell: parts?.["static-shell"]?.url,
-    ...(shell ? { shell } : {}),
     ...(ownShell ? { ownShell } : {}),
   });
 }
@@ -483,9 +492,7 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
 
   async get(key: string, context?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const regeneration = regenerationStorage.getStore();
-    // A regeneration recomputes its target once: a read in another scope of
-    // its render, e.g. its generateStaticParams', gets what it recomputed.
-    if (regeneration?.targetKey === key) return regeneration.capturedEntry ?? null;
+    if (regeneration?.targetKey === key) return null;
 
     const pageRequest = pagePartRequest(context);
     const request = pageRequest ?? (await cacheRequest(key));
@@ -706,8 +713,6 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
     const invocation = invocationStorage.getStore();
     const pageRequest = pagePartRequest(context);
     const shellPart = readShellPart(context);
-    // The data cache holds App pages only as shells.
-    const isShell = value?.kind === "APP_PAGE";
     const pageParts = invocation?.capture?.pageParts;
     const cacheFunctionInvocation = context?.cacheFunctionInvocation;
     const revalidator =
@@ -719,19 +724,20 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
             id: CACHE_FUNCTION_REVALIDATOR_ID,
             args: [key, JSON.stringify(cacheFunctionInvocation as VinextCacheFunctionInvocation)],
           }
-        : invocation?.replayable
+        : // Cached fetch, unstable_cache and a "use cache" call it can't invoke on its own
+          // refresh their stale entries in the background themselves, as in Next.js and on
+          // the other cache backends: a page replay would rerun the whole page for one entry.
+          invocation?.replayable && value?.kind !== "FETCH"
           ? {
               id: DATA_REVALIDATOR_ID,
               // A replay of a render that stored a path's own shell under its
-              // page's keys stores it there too, and a replay of a shell
-              // renders as one.
+              // page's keys stores it there too.
               args:
-                pageParts || shellPart || isShell
+                pageParts || shellPart
                   ? [
                       key,
                       serializePageParts(
                         pageParts,
-                        isShell,
                         shellPart === "document" || shellPart === "rsc",
                       ),
                       invocation.serialized,
@@ -764,20 +770,12 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
     );
 
     // A regeneration returns its own entry to the Store; any other entry it recomputes is
-    // stored as usual, as Next.js stores every entry a revalidation recomputes. A cache
-    // function call has no page to replay, so an entry it recomputes without its own
-    // revalidator would replace one the Store can regenerate with one it can't: skip it.
+    // stored as usual, as Next.js stores every entry a revalidation recomputes.
     const regeneration = regenerationStorage.getStore();
     if (regeneration?.targetKey === key) {
       regeneration.captured = response;
-      regeneration.capturedEntry = {
-        lastModified,
-        value,
-        ...(cacheControl ? { cacheControl } : {}),
-      };
       return;
     }
-    if (regeneration && !revalidator) return;
 
     // Concurrent requests that read the entry stale, or missed it, each refresh or fill it.
     // A refresh passes the stale entry as `staleEntry`, whose revision `staleRevisions` holds;

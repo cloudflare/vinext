@@ -54,6 +54,7 @@ import {
   DATA_REVALIDATOR_ID,
   isResponseStorePageShell,
   PAGE_SHELL_HEADER,
+  runResponseStorePageRegeneration,
   runWithResponseStoreInvocation,
   setResponseStore,
   trackResponseStoreRegenerationWork,
@@ -217,7 +218,7 @@ async function invokeResponseStage(
   ctx: WorkerExecutionContext,
   stageOptions: Pick<
     VinextResponseStageDispatchOptions,
-    "cache" | "regeneratesDataEntry" | "regeneratesStoredEntry" | "renderWholeDocument"
+    "cache" | "regeneratesStoredEntry" | "renderWholeDocument"
   >,
   capture?: ResponseStoreInvocationCapture,
   invocation?: SerializedInvocation,
@@ -272,37 +273,41 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           input.args.length > 1 && input.args[0] === PAGE_PARTS_REVALIDATOR_ARG
             ? otherPagePart(request, invocation.props)
             : undefined;
-        const capture = otherPagePartCapture(otherPart);
-        // No client waits on a regeneration, so it renders the document
-        // whole, as Next.js renders a static page. Only the store invokes
-        // this callback, and only for an entry it holds, so the render may
-        // skip request-time admission such as getStaticPaths().
-        const response = await invokeResponseStage(
-          request,
-          invocation.props,
-          env,
-          ctx,
-          { cache: "shared", regeneratesStoredEntry: true, renderWholeDocument: true },
-          capture,
-        );
-        if (!isCacheable(response, request)) {
-          await response.body?.cancel().catch(() => {});
-          void capture.rscData?.catch(() => {});
-          throw new Error("Vinext response-stage regeneration was not cacheable");
-        }
-        const stored = withoutRequestScopedHeaders(response, invocation.props);
-        // The Store can cancel unawaited work once the regeneration returns.
-        try {
-          await putOtherPagePart(otherPart, capture, stored);
-        } catch (error) {
-          console.error(
-            JSON.stringify({
-              message: "Vinext response-store regeneration failed to store the page's other part",
-              error: error instanceof Error ? error.message : String(error),
-            }),
+        // The render's waitUntil work, such as a stale cached fetch refreshing itself,
+        // finishes inside the regeneration: the Store can cancel it once this returns.
+        return runResponseStorePageRegeneration(async () => {
+          const capture = otherPagePartCapture(otherPart);
+          // No client waits on a regeneration, so it renders the document
+          // whole, as Next.js renders a static page. Only the store invokes
+          // this callback, and only for an entry it holds, so the render may
+          // skip request-time admission such as getStaticPaths().
+          const response = await invokeResponseStage(
+            request,
+            invocation.props,
+            env,
+            ctx,
+            { cache: "shared", regeneratesStoredEntry: true, renderWholeDocument: true },
+            capture,
           );
-        }
-        return stored;
+          if (!isCacheable(response, request)) {
+            await response.body?.cancel().catch(() => {});
+            void capture.rscData?.catch(() => {});
+            throw new Error("Vinext response-stage regeneration was not cacheable");
+          }
+          const stored = withoutRequestScopedHeaders(response, invocation.props);
+          // The Store can cancel unawaited work once the regeneration returns.
+          try {
+            await putOtherPagePart(otherPart, capture, stored);
+          } catch (error) {
+            console.error(
+              JSON.stringify({
+                message: "Vinext response-store regeneration failed to store the page's other part",
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          }
+          return stored;
+        });
       }
       if (
         input.id === CACHE_FUNCTION_REVALIDATOR_ID &&
@@ -349,10 +354,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
               invocation.props,
               env,
               ctx,
-              // A shell regenerates as a render that misses it stores it. Any
-              // other entry may be read in the part of the page a stored shell
-              // holds, which only a whole render runs.
-              replay?.shell ? { cache: "bypass" } : { cache: "bypass", regeneratesDataEntry: true },
+              { cache: "bypass" },
               pageParts ? { pageParts } : undefined,
             );
             await response.body?.pipeTo(new WritableStream());
@@ -397,20 +399,18 @@ function storeKeyRequest(url: string): Request {
 }
 
 /**
- * What a data revalidator replays beside the render: its page's keys, whether
- * its entry is a shell, and whether it is a part of a path's own shell.
+ * What a data revalidator replays beside the render: its page's keys, and
+ * whether its entry is a part of a path's own shell.
  */
 function parsePageReplay(value: unknown): {
   ownShell: boolean;
   pageParts: ResponseStoreInvocationCapture["pageParts"];
-  shell: boolean;
 } {
-  if (typeof value !== "string") return { ownShell: false, pageParts: undefined, shell: false };
+  if (typeof value !== "string") return { ownShell: false, pageParts: undefined };
   const replay = JSON.parse(value) as {
     document?: unknown;
     ownShell?: unknown;
     rsc?: unknown;
-    shell?: unknown;
     staticShell?: unknown;
   };
   const pageParts = {
@@ -423,7 +423,6 @@ function parsePageReplay(value: unknown): {
   return {
     ownShell: replay.ownShell === true,
     pageParts: Object.keys(pageParts).length ? pageParts : undefined,
-    shell: replay.shell === true,
   };
 }
 
