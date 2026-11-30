@@ -145,6 +145,11 @@ export type AppPageRouteWiringSlot<
   default?: TModule | null;
   configLayouts?: readonly (TModule | null | undefined)[] | null;
   configLayoutTreePositions?: readonly number[] | null;
+  /** For each of `configLayouts`, the prop the slot page's branch goes in. */
+  configLayoutPageSlots?: readonly string[] | null;
+  /** The slots `configLayouts` hold, and their modules flattened. */
+  configLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+  configLayoutSlotModules?: readonly unknown[] | null;
   error?: TErrorModule | null;
   errors?: readonly (TErrorModule | null | undefined)[] | null;
   errorTreePositions?: readonly number[] | null;
@@ -2004,14 +2009,16 @@ export function buildAppPageElements<
       // page's redirect() keeps the route's layouts mounted.
       slotElement = <RedirectBoundary resetKey={slotResetKey}>{slotElement}</RedirectBoundary>;
     }
-    const branchLayouts = new Map<
-      number,
-      { component: AppPageComponent; overrideLayoutIndex?: number; params: AppPageParams }[]
-    >();
-    const addBranchLayout = (
-      treePosition: number,
-      entry: { component: AppPageComponent; overrideLayoutIndex?: number; params: AppPageParams },
-    ) => {
+    type BranchLayoutEntry = {
+      component: AppPageComponent;
+      /** Index into the slot's `configLayouts`, whose slots it takes. */
+      configLayoutIndex?: number;
+      /** Index into the override's `layoutModules`, whose slots it takes. */
+      overrideLayoutIndex?: number;
+      params: AppPageParams;
+    };
+    const branchLayouts = new Map<number, BranchLayoutEntry[]>();
+    const addBranchLayout = (treePosition: number, entry: BranchLayoutEntry) => {
       const entries = branchLayouts.get(treePosition) ?? [];
       entries.push(entry);
       branchLayouts.set(treePosition, entries);
@@ -2044,6 +2051,7 @@ export function buildAppPageElements<
         if (!component) continue;
         addBranchLayout(treePosition, {
           component,
+          configLayoutIndex: layoutIndex,
           params: {
             ...slotOwnerParams,
             ...resolveSlotLayoutParams(slotRouteSegments, treePosition, slotParams),
@@ -2176,21 +2184,36 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
-        // An intercepting route's layout takes its page's branch in the slot
-        // it renders in, and its other slots beside it (see
+        // A layout in the slot's branch, an intercepting route's or the
+        // slot's own sub-route's, takes the page's branch in the slot it
+        // renders in and its other slots beside it (see
         // createInterceptLayoutSlotProps).
-        const overrideLayoutIndex = layoutEntry.overrideLayoutIndex;
+        const { configLayoutIndex, overrideLayoutIndex } = layoutEntry;
+        const layoutSlotSource =
+          overrideLayoutIndex !== undefined
+            ? {
+                layoutIndex: overrideLayoutIndex,
+                layoutPageSlots: slotOverride?.layoutPageSlots,
+                layoutSlotModules: slotOverride?.layoutSlotModules,
+                layoutSlots: slotOverride?.layoutSlots,
+              }
+            : configLayoutIndex !== undefined
+              ? {
+                  layoutIndex: configLayoutIndex,
+                  layoutPageSlots: slot.configLayoutPageSlots,
+                  layoutSlotModules: slot.configLayoutSlotModules,
+                  layoutSlots: slot.configLayoutSlots,
+                }
+              : null;
         const branchProp =
-          overrideLayoutIndex === undefined
-            ? "children"
-            : (slotOverride?.layoutPageSlots?.[overrideLayoutIndex] ?? "children");
+          layoutSlotSource?.layoutPageSlots?.[layoutSlotSource.layoutIndex] ?? "children";
         slotElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
             params: options.makeThenableParams(layoutEntry.params),
-            ...(overrideLayoutIndex === undefined
+            ...(layoutSlotSource === null
               ? {}
-              : createInterceptLayoutSlotProps(slotOverride, overrideLayoutIndex, {
+              : createInterceptLayoutSlotProps(layoutSlotSource, layoutSlotSource.layoutIndex, {
                   params: options.makeThenableParams(layoutEntry.params),
                   searchParams: options.searchParams,
                 })),

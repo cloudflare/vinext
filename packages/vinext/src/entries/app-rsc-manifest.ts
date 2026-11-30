@@ -269,6 +269,11 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       for (const layoutPath of slot.configLayoutPaths ?? []) {
         imports.getLazyLoaderVar(layoutPath);
       }
+      for (const modulePath of interceptLayoutSlotModulePaths({
+        layoutSlots: slot.configLayoutSlots,
+      })) {
+        imports.getLazyLoaderVar(modulePath);
+      }
       if (slot.loadingPath) imports.getLazyLoaderVar(slot.loadingPath);
       for (const loadingPath of slot.loadingPaths ?? []) {
         imports.getLazyLoaderVar(loadingPath);
@@ -360,11 +365,37 @@ function interceptLayoutSlotFields(
   ir: Pick<AppRoute["siblingIntercepts"][number], "layoutPageSlots" | "layoutSlots">,
   imports: ImportAllocator,
 ): string {
+  return layoutSlotFields("interceptLayout", "InterceptLayout", ir, imports);
+}
+
+/**
+ * The slots the layouts of a parallel slot's active branch hold, emitted as
+ * interceptLayoutSlotFields emits an intercepting route's (see
+ * resolveSlotConfigLayouts).
+ */
+function configLayoutSlotFields(
+  slot: Pick<AppRoute["parallelSlots"][number], "configLayoutPageSlots" | "configLayoutSlots">,
+  imports: ImportAllocator,
+): string {
+  return layoutSlotFields(
+    "configLayout",
+    "ConfigLayout",
+    { layoutPageSlots: slot.configLayoutPageSlots, layoutSlots: slot.configLayoutSlots },
+    imports,
+  );
+}
+
+function layoutSlotFields(
+  prefix: string,
+  loaderPrefix: string,
+  ir: Pick<AppRoute["siblingIntercepts"][number], "layoutPageSlots" | "layoutSlots">,
+  imports: ImportAllocator,
+): string {
   const slots = ir.layoutSlots ?? [];
   const modulePaths = interceptLayoutSlotModuleList(ir);
   return [
-    `interceptLayoutPageSlots: ${JSON.stringify(ir.layoutPageSlots ?? [])}`,
-    `interceptLayoutSlots: ${JSON.stringify(
+    `${prefix}PageSlots: ${JSON.stringify(ir.layoutPageSlots ?? [])}`,
+    `${prefix}Slots: ${JSON.stringify(
       slots.map((slot) => ({
         isDefault: slot.isDefault,
         layoutIndex: slot.layoutIndex,
@@ -372,8 +403,8 @@ function interceptLayoutSlotFields(
         segmentCount: slot.segments.length,
       })),
     )}`,
-    `interceptLayoutSlotModules: ${moduleArray(modulePaths.length)}`,
-    `__loadInterceptLayoutSlotModules: ${lazyLoaderArray(modulePaths, imports)}`,
+    `${prefix}SlotModules: ${moduleArray(modulePaths.length)}`,
+    `__load${loaderPrefix}SlotModules: ${lazyLoaderArray(modulePaths, imports)}`,
   ].join(", ");
 }
 
@@ -487,6 +518,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         configLayouts: ${moduleArray(slot.configLayoutPaths?.length ?? 0)},
         __loadConfigLayouts: ${lazyLoaderArray(slot.configLayoutPaths ?? [], imports)},
         configLayoutTreePositions: ${JSON.stringify(slot.configLayoutTreePositions ?? [])},
+        ${configLayoutSlotFields(slot, imports)},
         pageTreePosition: ${findSlotPageTreePosition(slot) ?? "null"},
         loading: null,
         __loadLoading: ${slot.loadingPath ? imports.getLazyLoaderVar(slot.loadingPath) : "null"},

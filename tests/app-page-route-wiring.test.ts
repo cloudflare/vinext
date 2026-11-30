@@ -1466,6 +1466,82 @@ describe("app page route wiring helpers", () => {
     expect(html.indexOf('data-slot-layout="nested"')).toBeLessThan(html.indexOf("data-slot-page"));
   });
 
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-and-interception
+  // ("should match parallel routes"). A layout in a slot's sub-route takes its
+  // own slots beside the slot's page.
+  it("renders the slots of a layout in a slot's sub-route", async () => {
+    function NestedSlotsLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        { "data-slot-layout": "nested" },
+        createElement("section", { "data-nested-slot": "a" }, readChildren(props.a)),
+        createElement("section", { "data-nested-slot": "b" }, readChildren(props.b)),
+        readChildren(props.children),
+      );
+    }
+    const NestedA = () => createElement("p", null, "nested @a page");
+    const NestedB = () => createElement("p", null, "nested @b default");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            configLayoutPageSlots: ["children"],
+            configLayoutSlotModules: [
+              null,
+              null,
+              null,
+              null,
+              null,
+              { default: NestedA },
+              null,
+              null,
+              null,
+              null,
+              null,
+              { default: NestedB },
+            ],
+            configLayoutSlots: [
+              { isDefault: false, layoutIndex: 0, name: "a", segmentCount: 1 },
+              { isDefault: true, layoutIndex: 0, name: "b", segmentCount: 1 },
+            ],
+            configLayoutTreePositions: [1],
+            configLayouts: [{ default: NestedSlotsLayout }],
+            default: null,
+            error: null,
+            layout: { default: SlotLayout },
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["members"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/dashboard");
+    expect(html).toContain('<section data-nested-slot="a"><p>nested @a page</p></section>');
+    expect(html).toContain('<section data-nested-slot="b"><p>nested @b default</p></section>');
+    expect(html.indexOf('data-slot-layout="nested"')).toBeLessThan(html.indexOf("data-slot-page"));
+  });
+
   // Issue #4810: the RSC payload carries the route's server-component font
   // rules, for the browser to add after a client navigation. The element
   // renders nothing on the server, so the document is unchanged.

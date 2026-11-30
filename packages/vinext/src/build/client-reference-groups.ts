@@ -68,6 +68,7 @@ function renderedRouteFiles(route: ClientReferenceGroupRoute): string[] {
     ...route.parallelSlots.flatMap((slot) => [
       ...(slot.pagePath ? [slot.pagePath, slot.layoutPath] : [slot.defaultPath]),
       ...(slot.configLayoutPaths ?? []),
+      ...interceptLayoutSlotModulePaths({ layoutSlots: slot.configLayoutSlots }),
     ]),
   ].filter((value): value is string => typeof value === "string");
 }

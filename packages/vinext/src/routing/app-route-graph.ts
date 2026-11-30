@@ -196,6 +196,14 @@ type ParallelSlot = {
   configLayoutPaths?: string[];
   /** Tree positions of configLayoutPaths relative to the slot root. */
   configLayoutTreePositions?: number[];
+  /** For each of configLayoutPaths, the prop the slot page's branch goes in. */
+  configLayoutPageSlots?: string[];
+  /**
+   * The parallel slots of configLayoutPaths, as an intercepting route's
+   * layouts hold theirs (see resolveInterceptLayoutSlots): a slot's
+   * `nested/layout` with `@a` and `@b` gets both beside its page.
+   */
+  configLayoutSlots?: InterceptLayoutSlot[];
   /** Absolute path to the slot's loading component */
   loadingPath: string | null;
   /** Per-segment loading components from the slot root to its active page. */
@@ -1330,16 +1338,11 @@ function discoverSlotSubRoutes(
     route.parallelSlots = route.parallelSlots.map((slot) => {
       const subPage = slotPages.get(slot.key);
       if (subPage !== undefined) {
-        const configLayoutPaths = findSlotConfigLayoutPaths(slot.ownerDir, subPage, matcher);
         return withSlotLoadingEntries(
           {
             ...slot,
             pagePath: subPage,
-            configLayoutPaths,
-            configLayoutTreePositions: findSlotConfigLayoutTreePositions(
-              slot.ownerDir,
-              configLayoutPaths,
-            ),
+            ...resolveSlotConfigLayouts(slot.ownerDir, subPage, matcher),
             routeSegments: rawSegments,
           },
           subPage,
@@ -1538,20 +1541,11 @@ function discoverSlotSubRoutes(
       // non-matching slots get null pagePath (rendering falls back to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
         const subPage = slotPages.get(slot.key);
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          subPage ?? null,
-          matcher,
-        );
         return withSlotLoadingEntries(
           {
             ...slot,
             pagePath: subPage || null,
-            configLayoutPaths,
-            configLayoutTreePositions: findSlotConfigLayoutTreePositions(
-              slot.ownerDir,
-              configLayoutPaths,
-            ),
+            ...resolveSlotConfigLayouts(slot.ownerDir, subPage || null, matcher),
             routeSegments: subPage ? rawSegments : null,
           },
           subPage ?? null,
@@ -1747,6 +1741,33 @@ function findSlotConfigLayoutTreePositions(
     const relativeDir = path.relative(slotDir, path.dirname(layoutPath));
     return relativeDir ? relativeDir.split(path.sep).filter(Boolean).length : 0;
   });
+}
+
+/**
+ * The layouts of a slot's active branch below the slot root, with their tree
+ * positions and the parallel slots each holds. Next.js renders a slot's
+ * sub-route like any route tree, so `@foo/nested/layout` gets its own `@a` and
+ * `@b` beside `@foo/nested/page`. Ref: test/e2e/app-dir/parallel-routes-and-interception
+ * ("should match parallel routes").
+ */
+function resolveSlotConfigLayouts(
+  slotDir: string,
+  pagePath: string | null,
+  matcher: ValidFileMatcher,
+): Pick<
+  ParallelSlot,
+  "configLayoutPageSlots" | "configLayoutPaths" | "configLayoutSlots" | "configLayoutTreePositions"
+> {
+  const configLayoutPaths = findSlotConfigLayoutPaths(slotDir, pagePath, matcher);
+  const { layoutPageSlots, layoutSlots } = pagePath
+    ? resolveInterceptLayoutSlots(configLayoutPaths, pagePath, matcher)
+    : { layoutPageSlots: [], layoutSlots: [] };
+  return {
+    configLayoutPageSlots: layoutPageSlots,
+    configLayoutPaths,
+    configLayoutSlots: layoutSlots,
+    configLayoutTreePositions: findSlotConfigLayoutTreePositions(slotDir, configLayoutPaths),
+  };
 }
 
 /**
@@ -2448,20 +2469,11 @@ function discoverInheritedParallelSlots(
           slotPatternParts = [...(ownerUrl?.urlSegments ?? []), ...mirror.slotUrlSegments];
           slotParamNames = [...(ownerUrl?.params ?? []), ...mirror.slotParamNames];
         }
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          mirror?.pagePath ?? null,
-          matcher,
-        );
         const inheritedSlot = withSlotLoadingEntries(
           {
             ...slot,
             pagePath: mirror?.pagePath ?? null,
-            configLayoutPaths,
-            configLayoutTreePositions: findSlotConfigLayoutTreePositions(
-              slot.ownerDir,
-              configLayoutPaths,
-            ),
+            ...resolveSlotConfigLayouts(slot.ownerDir, mirror?.pagePath ?? null, matcher),
             layoutIndex: slotLayoutIdx,
             routeSegments: mirror?.segments ?? null,
             slotPatternParts,
@@ -2711,7 +2723,6 @@ function discoverParallelSlots(
       .filter((segment) => segment.length > 0);
     const ownerTreePath = createAppRouteGraphTreePath(ownerSegments, ownerSegments.length);
 
-    const configLayoutPaths = findSlotConfigLayoutPaths(slotDir, pagePath, matcher);
     const loadingEntries = findSlotLoadingEntries(slotDir, pagePath, matcher);
     slots.push({
       id: createAppRouteGraphSlotId(slotName, ownerTreePath),
@@ -2724,8 +2735,7 @@ function discoverParallelSlots(
       pagePath,
       defaultPath,
       layoutPath: findFile(slotDir, "layout", matcher),
-      configLayoutPaths,
-      configLayoutTreePositions: findSlotConfigLayoutTreePositions(slotDir, configLayoutPaths),
+      ...resolveSlotConfigLayouts(slotDir, pagePath, matcher),
       loadingPath: findFile(slotDir, "loading", matcher),
       loadingPaths: loadingEntries.map((loading) => loading.path),
       loadingTreePositions: loadingEntries.map((loading) => loading.treePosition),

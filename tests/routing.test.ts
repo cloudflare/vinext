@@ -1158,6 +1158,73 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // Next.js renders a slot's sub-route like any route tree, so a layout in it
+  // gets its own slots beside the slot's page. Ported from
+  // test/e2e/app-dir/parallel-routes-and-interception ("should match parallel
+  // routes"), where @foo/nested/layout renders @a and @b at /parallel/nested.
+  it("records the slots the layouts of a parallel slot's sub-route hold", async () => {
+    await withTempDir("vinext-app-slot-config-layout-slots-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const nested = path.join(appDir, "parallel", "@foo", "nested");
+      for (const dir of [
+        path.join(nested, "@a"),
+        path.join(nested, "@b"),
+        path.join(appDir, "parallel", "nested"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@b", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const relative = (file: string) => path.relative(appDir, file);
+      const foo = routes
+        .find((route) => route.pattern === "/parallel/nested")!
+        .parallelSlots.find((slot) => slot.name === "foo")!;
+      expect(foo.configLayoutPaths?.map(relative)).toEqual(["parallel/@foo/nested/layout.tsx"]);
+      // The slot's page goes in the layout's children, beside @a's page at
+      // the same path and @b's default.
+      expect(foo.configLayoutPageSlots).toEqual(["children"]);
+      expect(
+        foo.configLayoutSlots?.map((slot) => ({
+          isDefault: slot.isDefault,
+          layoutIndex: slot.layoutIndex,
+          modulePath: relative(slot.modulePath),
+          name: slot.name,
+        })),
+      ).toEqual([
+        {
+          isDefault: false,
+          layoutIndex: 0,
+          modulePath: "parallel/@foo/nested/@a/page.tsx",
+          name: "a",
+        },
+        {
+          isDefault: true,
+          layoutIndex: 0,
+          modulePath: "parallel/@foo/nested/@b/default.tsx",
+          name: "b",
+        },
+      ]);
+
+      // At /parallel the slot renders its root page, under no nested layout.
+      const fooAtRoot = routes
+        .find((route) => route.pattern === "/parallel")!
+        .parallelSlots.find((slot) => slot.name === "foo")!;
+      expect(fooAtRoot.configLayoutSlots).toEqual([]);
+    });
+  });
+
   it("allows (..) intercepting routes in route groups with one visible parent segment", async () => {
     // Next.js validates the normalized intercepting route: /(group) is root,
     // but /shop/(group) has one visible segment and can climb to /.

@@ -81,6 +81,7 @@ type LazyLoadableSlot = {
   default?: unknown;
   layout?: unknown;
   configLayouts?: readonly unknown[];
+  configLayoutSlotModules?: readonly unknown[] | null;
   loading?: unknown;
   loadings?: readonly unknown[];
   error?: unknown;
@@ -94,6 +95,7 @@ type LazyLoadableSlot = {
   __loadDefault?: LazyModuleThunk | null;
   __loadLayout?: LazyModuleThunk | null;
   __loadConfigLayouts?: LazyModuleLoaderArray | null;
+  __loadConfigLayoutSlotModules?: LazyModuleLoaderArray | null;
   __loadLoading?: LazyModuleThunk | null;
   __loadLoadings?: LazyModuleLoaderArray | null;
   __loadError?: LazyModuleThunk | null;
@@ -336,6 +338,7 @@ export function ensureAppRouteModulesLoaded<TRoute extends LazyLoadableRoute>(
     pushFieldLoad(loads, slot as Record<string, unknown>, "default", slot.__loadDefault);
     pushFieldLoad(loads, slot as Record<string, unknown>, "layout", slot.__loadLayout);
     pushArrayLoads(loads, slot.configLayouts, slot.__loadConfigLayouts);
+    pushArrayLoads(loads, slot.configLayoutSlotModules, slot.__loadConfigLayoutSlotModules);
     pushFieldLoad(loads, slot as Record<string, unknown>, "loading", slot.__loadLoading);
     pushArrayLoads(loads, slot.loadings, slot.__loadLoadings);
     pushFieldLoad(loads, slot as Record<string, unknown>, "error", slot.__loadError);

@@ -66,6 +66,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       slot.defaultPath,
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
+      ...interceptLayoutSlotModulePaths({ layoutSlots: slot.configLayoutSlots }),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,
