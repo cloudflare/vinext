@@ -225,6 +225,56 @@ describe("app page head resolution", () => {
     expect(pageParentImages).toEqual(["/root-og.png", "/nested-og.png"]);
   });
 
+  it("resolves each segment's metadata URLs against its own metadataBase", async () => {
+    // Next.js's mergeMetadata resolves alternates, openGraph.url, pagination
+    // and itunes per segment, so `parent` gets the layout's absolute URLs and a
+    // later metadataBase leaves them alone.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolve-metadata.ts
+    const layout = {
+      metadata: {
+        metadataBase: new URL("https://parent.example"),
+        alternates: { canonical: "./", languages: { de: "/de" } },
+        openGraph: { url: "/og-items" },
+        pagination: { previous: "/items?page=1" },
+        itunes: { appId: "1", appArgument: "./app" },
+      },
+    };
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [layout],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://child.example") };
+        },
+      },
+      params: {},
+      pathname: "/items",
+      routePath: "/items",
+      routeSegments: ["items"],
+      trailingSlash: true,
+    });
+
+    const resolvedUrls = {
+      alternates: {
+        canonical: { url: "https://parent.example/items/" },
+        languages: { de: [{ url: "https://parent.example/de/" }] },
+        media: null,
+        types: null,
+      },
+      openGraph: expect.objectContaining({ url: "https://parent.example/og-items/" }),
+      pagination: { previous: "https://parent.example/items?page=1", next: null },
+      itunes: { appId: "1", appArgument: "https://parent.example/items/app/" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject({
+      ...resolvedUrls,
+      metadataBase: new URL("https://child.example"),
+    });
+  });
+
   it("resolves viewport descriptors with parent chaining", async () => {
     // Matches Next.js's sequential parent resolution in accumulateViewport:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts

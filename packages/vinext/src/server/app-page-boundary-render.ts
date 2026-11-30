@@ -91,13 +91,11 @@ async function AppPageBoundaryStreamedMetadata(props: {
   metadata: Promise<Metadata | null>;
   pathname: string;
   scriptNonce?: string;
-  trailingSlash?: boolean;
 }): Promise<ReactNode> {
   return createAppPageRouteBodyMetadata(
     await props.metadata,
     props.pathname,
     "body",
-    props.trailingSlash,
     props.scriptNonce,
   );
 }
@@ -239,7 +237,7 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
   serveStreamingMetadata?: boolean;
   /** Configured next.config `basePath`, threaded into file-based metadata href emission. */
   basePath?: string;
-  /** Configured next.config `trailingSlash`, threaded into canonical URL rendering. */
+  /** Configured next.config `trailingSlash`, threaded into metadata URL resolution. */
   trailingSlash?: boolean;
   renderToReadableStream: (
     element: ReactNode | AppElements,
@@ -695,6 +693,10 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
   const layoutModules = options.layoutModules ?? options.route?.layouts ?? options.rootLayouts;
   const pathname = new URL(options.requestUrl).pathname;
   const routePathname = options.routePathname ?? stripBasePath(pathname, options.basePath ?? "");
+  // As for the route's own render: relative canonical and alternate URLs
+  // resolve against the normalized route pathname, never the pre-rewrite
+  // request path.
+  const metadataUrlOptions = { pathname: routePathname, trailingSlash: options.trailingSlash };
   const headBoundaryModule = options.headBoundaryModule ?? boundaryModule;
   const headLayoutModules = options.headLayoutModules ?? layoutModules;
   const routeSegments = resolveHttpAccessFallbackHeadRouteSegments(
@@ -881,6 +883,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             basePath: options.basePath ?? "",
             ...fallbackHeadOptions,
             ...headFileMetadata,
+            ...metadataUrlOptions,
             routePath: options.route?.pattern ?? pathname,
           }),
         );
@@ -991,6 +994,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               ...routeParallelBranches.map((branch) => branch.head),
             ],
             params: effectiveParams,
+            ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,
             routeSegments: route.routeSegments ?? null,
             // The query the route's own head resolution read: a cache
@@ -1015,6 +1019,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 rootNotFoundModule: options.rootNotFoundModule,
                 route: wholeRouteHead?.notFoundRoute ?? { ...route, layouts: routeLayoutModules },
               }),
+            ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,
           });
           return {
@@ -1113,6 +1118,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         metadataRoutes: options.metadataRoutes,
         pageModule: headBoundaryModule,
         params: options.matchedParams,
+        ...metadataUrlOptions,
         routePath: options.route?.pattern ?? pathname,
         routeSegments,
       });
@@ -1131,17 +1137,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
     createElement("meta", { key: "robots", name: "robots", content: "noindex" }),
   ];
   if (metadata) {
-    headElements.push(
-      createElement(MetadataHead, {
-        key: "metadata",
-        metadata,
-        // As for the route's own render: relative canonical and alternate URLs
-        // resolve against the normalized route pathname, never the pre-rewrite
-        // request path.
-        pathname: routePathname,
-        trailingSlash: options.trailingSlash,
-      }),
-    );
+    headElements.push(createElement(MetadataHead, { key: "metadata", metadata }));
   }
   if (viewport) headElements.push(createElement(ViewportHead, { key: "viewport", viewport }));
   const bodyElements: ReactNode[] = [];
@@ -1159,7 +1155,6 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             metadata: streamedRouteMetadata,
             pathname: routePathname,
             scriptNonce: options.scriptNonce,
-            trailingSlash: options.trailingSlash,
           }),
         ),
       ),
@@ -1251,18 +1246,13 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
         layoutTreePositions: options.route?.layoutTreePositions,
         metadataRoutes: options.metadataRoutes,
         params: matchedParams,
+        pathname,
         routePath: options.route?.pattern ?? pathname,
         routeSegments: options.route?.routeSegments,
+        trailingSlash: options.trailingSlash,
       });
       if (metadata) {
-        headElements.push(
-          createElement(MetadataHead, {
-            key: "metadata",
-            metadata,
-            pathname,
-            trailingSlash: options.trailingSlash,
-          }),
-        );
+        headElements.push(createElement(MetadataHead, { key: "metadata", metadata }));
       }
       headElements.push(createElement(ViewportHead, { key: "viewport", viewport }));
     } catch (error) {

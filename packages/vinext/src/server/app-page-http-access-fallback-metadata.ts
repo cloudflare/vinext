@@ -44,7 +44,11 @@ type ResolveHttpAccessFallbackMetadataOptions<
   fileMetadataParams?: AppPageParams;
   fileMetadataRouteSegments?: readonly string[] | null;
   metadataRoutes: readonly MetadataFileRoute[];
+  /** The route's pathname, which `./` metadata URLs and URL-object alternates resolve against. */
+  pathname?: string;
   routePath: string;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
 
 function isPresent<T>(value: T | null | undefined): value is T {
@@ -206,9 +210,11 @@ export function resolveHttpAccessFallbackMetadata<TModule extends AppPageHeadMod
     fileMetadataRouteSegments: options.fileMetadataRouteSegments,
     metadataRoutes: options.metadataRoutes,
     params: options.params,
+    pathname: options.pathname,
     routePath: options.routePath,
     routeSegments: options.routeSegments,
     sources: createHttpAccessFallbackMetadataPlan(options),
+    trailingSlash: options.trailingSlash,
   });
 }
 

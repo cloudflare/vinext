@@ -27,6 +27,7 @@ import {
 import { withEnvVar } from "./env-test-helpers.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { toSlash } from "pathslash";
+import type { Metadata } from "../packages/vinext/src/shims/metadata.js";
 
 const FIXTURE_DIR = PAGES_FIXTURE_DIR;
 
@@ -2654,7 +2655,10 @@ describe("metadata segment merge", () => {
       { alternates: { media: { print: "/print" } } },
     ]);
     expect(result.alternates).toEqual({
-      media: { print: "/print" },
+      canonical: null,
+      languages: null,
+      media: { print: [{ url: "/print" }] },
+      types: null,
     });
   });
 
@@ -2869,6 +2873,7 @@ describe("metadata OG/Twitter inheritance", () => {
 describe("MetadataHead rendering", () => {
   let MetadataHead: typeof import("../packages/vinext/src/shims/metadata.js").MetadataHead;
   let renderMetadataToHtml: typeof import("../packages/vinext/src/shims/metadata.js").renderMetadataToHtml;
+  let mergeMetadataEntries: typeof import("../packages/vinext/src/shims/metadata.js").mergeMetadataEntries;
   let React: typeof import("react");
   let renderToStaticMarkup: typeof import("react-dom/server").renderToStaticMarkup;
 
@@ -2876,9 +2881,24 @@ describe("MetadataHead rendering", () => {
     const mod = await import("../packages/vinext/src/shims/metadata.js");
     MetadataHead = mod.MetadataHead;
     renderMetadataToHtml = mod.renderMetadataToHtml;
+    mergeMetadataEntries = mod.mergeMetadataEntries;
     React = await import("react");
     renderToStaticMarkup = (await import("react-dom/server")).renderToStaticMarkup;
   });
+
+  // Like Next.js, metadata URLs resolve as segments merge, and MetadataHead
+  // renders the merged values as they are.
+  function resolveMetadata(metadata: Metadata, pathname = "/", trailingSlash?: boolean): Metadata {
+    return mergeMetadataEntries([{ metadata }], { pathname, trailingSlash });
+  }
+
+  function renderResolvedMetadata(
+    metadata: Metadata,
+    pathname?: string,
+    options?: { trailingSlash?: boolean },
+  ): string {
+    return renderMetadataToHtml(resolveMetadata(metadata, pathname, options?.trailingSlash));
+  }
 
   function metadataRouteImage(url: string): { url: string } {
     const image = { url };
@@ -3035,7 +3055,7 @@ describe("MetadataHead rendering", () => {
   });
 
   it("serializes rich metadata for the streaming body outlet", () => {
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("https://example.com"),
         title: "Generated <Title>",
@@ -3094,7 +3114,6 @@ describe("MetadataHead rendering", () => {
           } as never,
         },
       },
-      "/products",
       { streamedIconKey: "metadata-icons" },
     );
 
@@ -3211,11 +3230,11 @@ describe("MetadataHead rendering", () => {
   it("resolves relative URLs with metadataBase", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
-        metadata: {
+        metadata: resolveMetadata({
           metadataBase: new URL("https://acme.com"),
           alternates: { canonical: "/about" },
           openGraph: { images: "/og.png" },
-        },
+        }),
       }),
     );
     expect(html).toContain('href="https://acme.com/about"');
@@ -3227,11 +3246,13 @@ describe("MetadataHead rendering", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
-        metadata: {
-          metadataBase: new URL("https://mydomain.com"),
-          alternates: { canonical: "./" },
-        },
-        pathname: "/",
+        metadata: resolveMetadata(
+          {
+            metadataBase: new URL("https://mydomain.com"),
+            alternates: { canonical: "./" },
+          },
+          "/",
+        ),
       }),
     );
 
@@ -3390,7 +3411,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to root canonical '/'", () => {
     // metadataBase='http://trailingslash.com', canonical='/', pathname='/'
     // → href='http://trailingslash.com/'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/" },
@@ -3404,7 +3425,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to relative canonical './' at pathname '/a'", () => {
     // metadataBase='http://trailingslash.com', canonical='./', pathname='/a'
     // → href='http://trailingslash.com/a/'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "./" },
@@ -3417,7 +3438,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true does not append slash before query string", () => {
     // canonical='/q?x=1' → href='http://trailingslash.com/q?x=1' (no slash before '?')
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/q?x=1" },
@@ -3431,7 +3452,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true leaves external canonical unchanged", () => {
     // canonical='http://other.com/a' → href='http://other.com/a' (external host)
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://other.com/a" },
@@ -3446,7 +3467,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:false preserves a user-provided trailing slash on canonical", () => {
     // Match Next.js: trailingSlash:false (the default) does NOT strip a
     // user-provided slash; canonical='/a/' renders verbatim.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/a/" },
@@ -3459,7 +3480,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true is idempotent when canonical already ends with slash", () => {
     // canonical='http://trailingslash.com/a/' → href='http://trailingslash.com/a/' (unchanged)
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://trailingslash.com/a/" },
@@ -3471,7 +3492,7 @@ describe("MetadataHead rendering", () => {
   });
 
   it("trailingSlash:true appends slash to same-origin absolute canonical urls", () => {
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://trailingslash.com/a" },
@@ -3484,7 +3505,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true does not append slash to file-like canonical urls", () => {
     // canonical='/sitemap.xml' → href='http://trailingslash.com/sitemap.xml'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/sitemap.xml" },
@@ -3500,7 +3521,7 @@ describe("MetadataHead rendering", () => {
     // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-url.test.ts
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolvers/resolve-url.test.ts
     // .well-known is excluded from the file regex, so it is treated as a normal path.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/.well-known/apple-app-site-association" },
@@ -3517,7 +3538,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to openGraph.url and alternate urls", () => {
     // Ported from the resolver call sites in Next.js:
     // packages/next/src/lib/metadata/resolvers/resolve-opengraph.ts and resolve-basics.ts
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         openGraph: { url: "/og" },
@@ -3539,7 +3560,7 @@ describe("MetadataHead rendering", () => {
   it("resolves URL-object alternates as bases for the current pathname", () => {
     // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-basics.ts
     // URL-object alternates are bases for pathname resolution and retain their query params.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: {
@@ -3556,7 +3577,7 @@ describe("MetadataHead rendering", () => {
 
   it("resolves pagination like alternates and renders facebook and pinterest", () => {
     // Ported from Next.js: resolvePagination in packages/next/src/lib/metadata/resolvers/resolve-basics.ts
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         pagination: {
@@ -3581,22 +3602,31 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
   let _React: typeof import("react");
   let renderToStaticMarkup: typeof import("react-dom/server").renderToStaticMarkup;
 
+  let mergeMetadataEntries: typeof import("../packages/vinext/src/shims/metadata.js").mergeMetadataEntries;
+
   beforeAll(async () => {
     ({ createAppPageRouteBodyMetadata } =
       await import("../packages/vinext/src/server/app-page-route-wiring.js"));
+    ({ mergeMetadataEntries } = await import("../packages/vinext/src/shims/metadata.js"));
     _React = await import("react");
     ({ renderToStaticMarkup } = await import("react-dom/server"));
   });
 
-  it("body placement: applies trailingSlash to canonical href in the streamed body branch", () => {
+  it("body placement: renders the merged canonical href, trailing slash included", () => {
     const node = createAppPageRouteBodyMetadata(
-      {
-        metadataBase: new URL("http://trailingslash.com"),
-        alternates: { canonical: "/a" },
-      },
+      mergeMetadataEntries(
+        [
+          {
+            metadata: {
+              metadataBase: new URL("http://trailingslash.com"),
+              alternates: { canonical: "/a" },
+            },
+          },
+        ],
+        { pathname: "/a", trailingSlash: true },
+      ),
       "/a",
       "body",
-      true, // trailingSlash
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
     // Body branch wraps the metadata HTML in a hidden div (htmlLimitedBots
@@ -3608,13 +3638,19 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
 
   it("body placement: no slash inserted before query string", () => {
     const node = createAppPageRouteBodyMetadata(
-      {
-        metadataBase: new URL("http://trailingslash.com"),
-        alternates: { canonical: "/q?x=1" },
-      },
+      mergeMetadataEntries(
+        [
+          {
+            metadata: {
+              metadataBase: new URL("http://trailingslash.com"),
+              alternates: { canonical: "/q?x=1" },
+            },
+          },
+        ],
+        { pathname: "/q", trailingSlash: true },
+      ),
       "/q",
       "body",
-      true,
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
     expect(html).toContain('href="http://trailingslash.com/q?x=1"');
@@ -3626,13 +3662,12 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       { metadataBase: new URL("http://trailingslash.com"), alternates: { canonical: "/a" } },
       "/a",
       "head",
-      true,
     );
     expect(node).toBeNull();
   });
 
   it("body placement: returns null when metadata is null", () => {
-    expect(createAppPageRouteBodyMetadata(null, "/a", "body", true)).toBeNull();
+    expect(createAppPageRouteBodyMetadata(null, "/a", "body")).toBeNull();
   });
 
   it("body placement: re-inserts streamed icons into the document head", () => {
@@ -3756,7 +3791,6 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       { icons: { icon: "/favicon.ico" } },
       "/icons",
       "body",
-      false,
       "test-nonce",
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
