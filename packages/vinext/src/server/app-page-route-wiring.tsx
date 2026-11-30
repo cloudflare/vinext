@@ -240,8 +240,8 @@ export type AppPageRouteWiringRoute<
  * A parallel slot of an intercepting route's layout besides the one its page
  * renders in: the layout it belongs to, its prop, whether it shows the slot's
  * `default`, and how many segments it has. In the flattened module list each
- * segment takes four entries (layout, error, loading, not-found, null where it
- * has none) and the page or default follows (see InterceptLayoutSlot in
+ * segment takes five entries (layout, template, error, loading, not-found,
+ * null where it has none) and the page or default follows (see InterceptLayoutSlot in
  * routing/app-route-graph.ts).
  */
 export type AppPageInterceptLayoutSlot = {
@@ -251,7 +251,7 @@ export type AppPageInterceptLayoutSlot = {
   segmentCount: number;
 };
 
-const INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES = 4;
+const INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES = 5;
 
 export type AppPageSlotOverride<TModule extends AppPageModule = AppPageModule> = {
   branchSegments?: readonly string[] | null;
@@ -390,13 +390,11 @@ export function createInterceptLayoutSlotProps(
       <Component params={props.params} searchParams={props.searchParams} />
     );
     // Each segment, innermost first, as Next.js nests them per segment:
-    // layout > error > loading > not-found > the segment below.
+    // layout > template > error > loading > not-found > the segment below.
     for (let index = slot.segmentCount - 1; index >= 0; index--) {
       const base = index * INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES;
-      const [layoutModule, errorModule, loadingModule, notFoundModule] = slotModules.slice(
-        base,
-        base + INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES,
-      );
+      const [layoutModule, templateModule, errorModule, loadingModule, notFoundModule] =
+        slotModules.slice(base, base + INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES);
       const NotFound = getDefaultExport(notFoundModule);
       if (NotFound)
         element = <NotFoundBoundary fallback={<NotFound />}>{element}</NotFoundBoundary>;
@@ -405,6 +403,8 @@ export function createInterceptLayoutSlotProps(
       const ErrorComponent = getErrorBoundaryExport(errorModule as AppPageErrorModule | null);
       if (ErrorComponent)
         element = <ErrorBoundary fallback={ErrorComponent}>{element}</ErrorBoundary>;
+      const Template = getDefaultExport(templateModule);
+      if (Template) element = <Template>{element}</Template>;
       const Layout = getDefaultExport(layoutModule);
       if (Layout) element = <Layout params={props.params}>{element}</Layout>;
     }

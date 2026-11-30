@@ -124,7 +124,7 @@ export type InterceptLayoutSlot = {
   isDefault: boolean;
   /**
    * The slot's segments down to that file, outermost first, each with the
-   * layout, loading, error and not-found files it holds.
+   * layout, template, loading, error and not-found files it holds.
    */
   segments: InterceptLayoutSlotSegment[];
 };
@@ -133,6 +133,7 @@ export type InterceptLayoutSlot = {
 type InterceptLayoutSlotSegment = {
   errorPath: string | null;
   layoutPath: string | null;
+  templatePath: string | null;
   loadingPath: string | null;
   notFoundPath: string | null;
 };
@@ -140,6 +141,7 @@ type InterceptLayoutSlotSegment = {
 /** The order a slot segment's files take in the flattened module list. */
 const INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES = [
   "layoutPath",
+  "templatePath",
   "errorPath",
   "loadingPath",
   "notFoundPath",
@@ -3083,6 +3085,7 @@ function resolveInterceptLayoutSlots(
         .map((dir) => ({
           errorPath: findFile(dir, "error", matcher),
           layoutPath: findFile(dir, "layout", matcher),
+          templatePath: findFile(dir, "template", matcher),
           loadingPath: findFile(dir, "loading", matcher),
           notFoundPath: findFile(dir, "not-found", matcher),
         }));

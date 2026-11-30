@@ -6897,14 +6897,17 @@ describe("createInterceptLayoutSlotProps", () => {
           null,
           null,
           null,
+          null,
           { default: PanelDefault },
           // @sidebar: one segment with a layout, then its page.
           { default: SidebarLayout },
           null,
           null,
           null,
+          null,
           { default: SidebarPage },
           // Another layout's slot.
+          null,
           null,
           null,
           null,
@@ -6939,17 +6942,20 @@ describe("createInterceptLayoutSlotProps", () => {
   // An intercepting route renders on soft navigations only, from the RSC
   // payload, where a server component's notFound() reaches the client and the
   // slot's own boundary catches it there.
-  it("wraps a slot in its segments' boundaries, innermost last", async () => {
+  it("wraps a slot in its segments' template and boundaries, innermost last", async () => {
     const { ErrorBoundary, NotFoundBoundary } =
       await import("../packages/vinext/src/shims/error-boundary.js");
     const PanelDefault = () => createElement("p", null, "panel");
     const PanelError = () => createElement("p", null, "panel error");
     const PanelLoading = () => createElement("p", null, "panel loading");
     const PanelNotFound = () => createElement("p", null, "panel not found");
+    const PanelTemplate = ({ children }: { children?: React.ReactNode }) =>
+      createElement("section", null, children);
     const props = createInterceptLayoutSlotProps(
       {
         layoutSlotModules: [
           null,
+          { default: PanelTemplate },
           { default: PanelError },
           { default: PanelLoading },
           { default: PanelNotFound },
@@ -6964,7 +6970,9 @@ describe("createInterceptLayoutSlotProps", () => {
       children: React.ReactNode;
       fallback: React.ReactNode | React.ComponentType;
     }>;
-    const errorBoundary = props.panel as Wrapper;
+    const template = props.panel as Wrapper;
+    expect(template.type).toBe(PanelTemplate);
+    const errorBoundary = template.props.children as Wrapper;
     expect(errorBoundary.type).toBe(ErrorBoundary);
     expect(errorBoundary.props.fallback).toBe(PanelError);
     const suspense = errorBoundary.props.children as Wrapper;
