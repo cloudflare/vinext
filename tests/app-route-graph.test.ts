@@ -736,6 +736,25 @@ describe("App Router route graph builder", () => {
       expect(later.pagePath).toBe(canonical(appDir, "group-slot-order/(a)/later/page.tsx"));
     });
 
+    it("fills a sibling slot of a synthetic route with its pattern-compatible page", async () => {
+      // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+      // ("keeps a named-only matcher when every declared slot matches"):
+      // /named-catchall/foo renders @specific/foo and @catchall/[...slug].
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = findRoute(graph.routes, "/named-sibling/foo");
+      const slot = (name: string) => foo.parallelSlots.find((entry) => entry.name === name);
+      expect(slot("specific")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@specific/foo/page.tsx"),
+      );
+      expect(slot("catchall")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@catchall/[...slug]/page.tsx"),
+      );
+      expect(slot("catchall")?.routeSegments).toEqual(["[...slug]"]);
+      expect(slot("catchall")?.slotPatternParts).toEqual(["named-sibling", ":slug+"]);
+      expect(slot("catchall")?.slotParamNames).toEqual(["slug"]);
+    });
+
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
       // The layout-only owner has no page, so the slot page comes from the
       // pattern-compatible mirror @team/[id]/@children/page.tsx.

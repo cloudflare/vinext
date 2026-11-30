@@ -1452,9 +1452,19 @@ function discoverSlotSubRoutes(
       ];
 
       // Build parallel slots for this sub-route: matching slots get the sub-page,
-      // non-matching slots get null pagePath (rendering falls back to defaultPath)
+      // a sibling slot of the same owner gets a pattern-compatible page (e.g.
+      // @catchall/[...slug] for @specific/foo's /foo), and the other slots get
+      // null pagePath (rendering falls back to defaultPath).
+      const urlRawSegments = rawSegments.filter((segment) => segment !== "@children");
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
-        const slotPage = slotPages.get(slot.key);
+        const exactPage = slotPages.get(slot.key);
+        const mirror =
+          exactPage || path.dirname(slot.ownerDir) !== parentPageDir
+            ? null
+            : findMirroredSlotPage(slot.ownerDir, urlRawSegments, matcher);
+        const slotPage =
+          exactPage ??
+          (mirror ? { pagePath: mirror.pagePath, rawSegments: mirror.segments } : null);
         const subPage = slotPage?.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(
           slot.ownerDir,
@@ -1471,6 +1481,12 @@ function discoverSlotSubRoutes(
               configLayoutPaths,
             ),
             routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
+            ...(mirror
+              ? {
+                  slotPatternParts: [...parentRoute.patternParts, ...mirror.slotUrlSegments],
+                  slotParamNames: [...parentRoute.params, ...mirror.slotParamNames],
+                }
+              : {}),
           },
           subPage ?? null,
           matcher,
