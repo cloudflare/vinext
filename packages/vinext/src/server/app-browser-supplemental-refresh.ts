@@ -769,9 +769,7 @@ export function resolvePersistedSourcePageRefreshes(options: {
     if (sourceUrl.origin !== options.refreshUrl.origin) continue;
     // The query of the page that rendered the slot, which it keeps rendering
     // with, never the current one (see AppElementsSlotBinding.refreshSearch).
-    // A path whose URL was never recorded takes the refresh's query.
-    sourceUrl.search =
-      queryIndex === -1 ? options.refreshUrl.search : activeRoutePathAndSearch.slice(queryIndex);
+    sourceUrl.search = queryIndex === -1 ? "" : activeRoutePathAndSearch.slice(queryIndex);
     sourceUrlsByPathname.set(pathname, sourceUrl);
   }
 

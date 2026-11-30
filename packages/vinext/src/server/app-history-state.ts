@@ -389,10 +389,8 @@ export function readHistoryStateActiveRoutePaths(state: unknown): readonly strin
  * rendered each slot, which the client records on its binding. The slots the
  * current page rendered carry its own URL, which the refresh request already
  * covers. A binding without one falls back to its route path.
- *
- * A recorded URL always carries its `?`, an empty query included, so a path
- * without one is a slot whose URL is unknown, which takes the refresh's query
- * (see resolvePersistedSourcePageRefreshes).
+ * The query is the one recorded with it, as Next.js's reused segments keep
+ * their canonical URL.
  */
 export function resolveActiveRoutePaths(
   slotBindings: readonly {
@@ -409,7 +407,7 @@ export function resolveActiveRoutePaths(
     if (route?.kind === "route" && route.interceptionContext === null) {
       paths.add(
         binding.refreshPathname !== undefined
-          ? binding.refreshPathname + (binding.refreshSearch || "?")
+          ? binding.refreshPathname + (binding.refreshSearch ?? "")
           : route.path,
       );
     }

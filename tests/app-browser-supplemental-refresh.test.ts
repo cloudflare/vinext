@@ -628,8 +628,11 @@ describe("parallel route supplemental refreshes", () => {
               state: "active",
             },
             {
+              // Rendered by the page at /nested-revalidate?view=current.
               activeRouteId: "route:/nested-revalidate",
               ownerLayoutId: "layout:/nested-revalidate",
+              refreshPathname: "/nested-revalidate",
+              refreshSearch: "?view=current",
               slotId: "slot:children:/nested-revalidate",
               state: "active",
             },
@@ -1015,16 +1018,16 @@ describe("parallel route supplemental refreshes", () => {
       "/retained-search/three?value=third",
       "/retained-search/one?value=first",
     ]);
-    // A slot rendered without a query is asked for without one; only a slot
-    // whose URL was never recorded takes the refresh's query.
+    // A slot rendered without a query is asked for without one, whatever the
+    // refreshed URL's query.
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["/retained-search/one?", "/retained-search/legacy"],
+        activeRoutePaths: ["/retained-search/one"],
         basePath: "",
         refreshUrl: new URL("https://example.com/retained-search/three?value=third"),
         state: { previousNextUrl: null, slotBindings: [] },
       }),
-    ).toEqual(["/retained-search/one", "/retained-search/legacy?value=third"]);
+    ).toEqual(["/retained-search/one"]);
     expect(
       resolvePersistedSourcePageRefreshes({
         basePath: "",
