@@ -696,6 +696,16 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
   );
 }
 
+// The ids each merged record kept from the previous one. A kept value is the
+// only proof the router retained an element: a server page's value can be a
+// primitive, which another page can return too.
+const retainedElementIdsByElements = new WeakMap<AppElements, ReadonlySet<string>>();
+
+/** Whether the merge that produced `elements` kept `id`'s previous element. */
+export function isRetainedElement(elements: AppElements, id: string): boolean {
+  return retainedElementIdsByElements.get(elements)?.has(id) ?? false;
+}
+
 export function mergeElements(
   prev: AppElements,
   next: AppElements,
@@ -832,6 +842,7 @@ export function mergeElements(
     if (hasPreviousIdentities || hasNextIdentities) {
       merged[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = mergedIdentities;
     }
+    retainedElementIdsByElements.set(merged, preservedIdentityIds);
   }
 
   return merged;

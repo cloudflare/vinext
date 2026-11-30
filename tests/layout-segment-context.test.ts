@@ -3,6 +3,7 @@ import {
   keepRetainedSlotSegments,
   mergeLayoutSegmentMap,
 } from "../packages/vinext/src/shims/layout-segment-context.js";
+import { isRetainedElement, mergeElements } from "../packages/vinext/src/shims/slot.js";
 
 describe("layout segment context", () => {
   it("preserves omitted named-slot segments while replacing explicit keys", () => {
@@ -24,40 +25,39 @@ describe("layout segment context", () => {
     });
   });
 
-  it("keeps a retained slot element's previous segments", () => {
-    const page = { type: "page" };
+  it("keeps a retained slot's previous segments", () => {
     expect(
-      keepRetainedSlotSegments(
-        { children: ["__DEFAULT__"] },
-        { children: page },
-        { children: [] },
-        { children: page },
-      ),
+      keepRetainedSlotSegments({ children: ["__DEFAULT__"] }, ["children"], { children: [] }),
     ).toEqual({ children: [] });
   });
 
-  it("uses the new segments when the slot element changed", () => {
+  it("uses the new segments for a slot the router didn't retain", () => {
     expect(
-      keepRetainedSlotSegments(
-        { children: ["next"] },
-        { children: { type: "next" } },
-        { children: ["previous"] },
-        { children: { type: "previous" } },
-      ),
+      keepRetainedSlotSegments({ children: ["next"] }, [], { children: ["previous"] }),
     ).toEqual({ children: ["next"] });
   });
+});
 
-  // Two slot-only routes without a children page or default both store null
-  // for the children element, so matching nulls must not keep the previous
-  // route's segments.
-  it("uses the new segments between two routes whose children render nothing", () => {
-    expect(
-      keepRetainedSlotSegments(
-        { children: ["(__SLOT__)", "second"] },
-        { children: null },
-        { children: ["(__SLOT__)", "first"] },
-        { children: null },
-      ),
-    ).toEqual({ children: ["(__SLOT__)", "second"] });
+describe("retained elements", () => {
+  const pageId = "slot:children:/";
+
+  // A server page's value can be a primitive, so two pages that return the
+  // same string have equal values. Only the merge's own record of what it kept
+  // shows which one the router retained.
+  it("counts an element as retained only when the merge kept it", () => {
+    const replaced = mergeElements({ [pageId]: "same" }, { [pageId]: "same" });
+    expect(isRetainedElement(replaced, pageId)).toBe(false);
+
+    const kept = mergeElements(
+      { [pageId]: "same" },
+      {},
+      { preserveAbsentSlots: false, preservePreviousSlotIds: [pageId] },
+    );
+    expect(kept[pageId]).toBe("same");
+    expect(isRetainedElement(kept, pageId)).toBe(true);
+  });
+
+  it("retains nothing in a record no merge produced", () => {
+    expect(isRetainedElement({ [pageId]: "same" }, pageId)).toBe(false);
   });
 });

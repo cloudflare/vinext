@@ -18,46 +18,28 @@
  */
 import { createElement, useContext, useEffect, useRef, type ReactNode } from "react";
 import { getLayoutSegmentContext, type SegmentMap } from "./navigation-server.js";
-import { ElementsContext } from "./slot.js";
-
-type SlotElements = Readonly<Record<string, unknown>>;
+import { ElementsContext, isRetainedElement } from "./slot.js";
 
 const committedSegmentMapsByProviderId = new Map<string, SegmentMap>();
-const committedSlotElementsByProviderId = new Map<string, SlotElements>();
 
 export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: SegmentMap): SegmentMap {
   if (!previous) return next;
   return { ...previous, ...next };
 }
 
-function readSlotElements(
-  elements: SlotElements,
-  slotIds: Readonly<Record<string, string>> | undefined,
-): SlotElements {
-  const slotElements: Record<string, unknown> = {};
-  for (const [key, slotId] of Object.entries(slotIds ?? {})) slotElements[key] = elements[slotId];
-  return slotElements;
-}
-
 /**
- * Keeps a key's previous segments while its slot element is the one they
- * describe. A missing or null element cannot show that, since every slot that
- * renders nothing has the same one.
+ * Keeps the previous segments of each key whose slot element the router
+ * retained, since that element still renders what they describe.
  */
 export function keepRetainedSlotSegments(
   segmentMap: SegmentMap,
-  slotElements: SlotElements,
+  retainedKeys: readonly string[],
   previousSegmentMap: SegmentMap | null,
-  previousSlotElements: SlotElements | null,
 ): SegmentMap {
-  if (!previousSegmentMap || !previousSlotElements) return segmentMap;
+  if (!previousSegmentMap) return segmentMap;
   let kept = segmentMap;
-  for (const [key, element] of Object.entries(slotElements)) {
-    if (
-      element != null &&
-      previousSlotElements[key] === element &&
-      Object.hasOwn(previousSegmentMap, key)
-    ) {
+  for (const key of retainedKeys) {
+    if (Object.hasOwn(previousSegmentMap, key)) {
       kept = { ...kept, [key]: previousSegmentMap[key] };
     }
   }
@@ -92,37 +74,26 @@ export function LayoutSegmentProvider({
   children: ReactNode;
 }) {
   const previousSegmentMap = useRef<SegmentMap | null>(null);
-  const previousSlotElements = useRef<SlotElements | null>(null);
   const ctx = getLayoutSegmentContext();
   const elements = useContext(ElementsContext);
   // oxlint-disable-next-line react/refs -- merge against the last committed segment map
   const committedSegmentMap = previousSegmentMap.current;
-  // oxlint-disable-next-line react/refs -- compare against the last committed slot elements
-  const committedSlotElements = previousSlotElements.current;
   const previousSegmentMapForProvider =
     committedSegmentMap ??
     (providerId ? (committedSegmentMapsByProviderId.get(providerId) ?? null) : null);
-  const previousSlotElementsForProvider =
-    committedSlotElements ??
-    (providerId ? (committedSlotElementsByProviderId.get(providerId) ?? null) : null);
-  const slotElements = readSlotElements(elements, slotIds);
+  const retainedKeys = Object.entries(slotIds ?? {})
+    .filter(([, slotId]) => isRetainedElement(elements, slotId))
+    .map(([key]) => key);
   const mergedSegmentMap = mergeLayoutSegmentMap(
     previousSegmentMapForProvider,
-    keepRetainedSlotSegments(
-      segmentMap,
-      slotElements,
-      previousSegmentMapForProvider,
-      previousSlotElementsForProvider,
-    ),
+    keepRetainedSlotSegments(segmentMap, retainedKeys, previousSegmentMapForProvider),
   );
   useEffect(() => {
     previousSegmentMap.current = mergedSegmentMap;
-    previousSlotElements.current = slotElements;
     if (providerId) {
       committedSegmentMapsByProviderId.set(providerId, mergedSegmentMap);
-      committedSlotElementsByProviderId.set(providerId, slotElements);
     }
-  });
+  }, [mergedSegmentMap, providerId]);
   if (!ctx) {
     // No context available — expected only in RSC environment, not SSR/browser.
     return children;
