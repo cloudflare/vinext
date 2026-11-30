@@ -15,7 +15,7 @@ import {
   type ValidFileMatcher,
 } from "./file-matcher.js";
 import { validateRoutePatterns } from "./route-validation.js";
-import { compareStrings } from "../utils/compare.js";
+import { compareFolderNames, compareStrings } from "../utils/compare.js";
 import { createAppRouteGraphInterceptionId } from "./app-route-ids.js";
 
 type InterceptingRoute = {
@@ -1224,14 +1224,11 @@ function discoverSlotSubRoutes(
   // Updated as new synthetic routes are pushed so that later parents can see earlier synthetic entries.
   const routesByPattern = new Map<string, AppRoute>(routes.map((r) => [r.pattern, r]));
 
-  const applySlotSubPages = (
-    route: AppRoute,
-    slotPages: Map<string, string>,
-    rawSegments: string[],
-  ): void => {
+  const applySlotSubPages = (route: AppRoute, slotPages: Map<string, SlotSubPage>): void => {
     route.parallelSlots = route.parallelSlots.map((slot) => {
-      const subPage = slotPages.get(slot.key);
-      if (subPage !== undefined) {
+      const slotPage = slotPages.get(slot.key);
+      if (slotPage !== undefined) {
+        const subPage = slotPage.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(slot.ownerDir, subPage, matcher);
         return withSlotLoadingEntries(
           {
@@ -1242,7 +1239,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: rawSegments,
+            routeSegments: toSlotRouteSegments(slotPage.rawSegments),
           },
           subPage,
           matcher,
@@ -1277,12 +1274,12 @@ function discoverSlotSubRoutes(
     const subPathMap = new Map<
       string,
       {
-        // Raw filesystem segments (with route groups, @slots, etc.) used for routeSegments so
-        // that useSelectedLayoutSegments() sees the correct segment list at runtime.
+        // Raw filesystem segments (with route groups, @slots, etc.) of the first slot page
+        // at this URL, for the synthetic route's routeSegments.
         rawSegments: string[];
         // Pre-computed URL parts, params, isDynamic from convertSegmentsToRouteParts.
         converted: { urlSegments: string[]; params: string[]; isDynamic: boolean };
-        slotPages: Map<string, string>;
+        slotPages: Map<string, SlotSubPage>;
       }
     >();
 
@@ -1314,15 +1311,19 @@ function discoverSlotSubRoutes(
           subPathMap.set(normalizedSubPath, subPathEntry);
         }
 
-        const existingSlotPage = subPathEntry.slotPages.get(slot.key);
-        if (existingSlotPage) {
-          const pattern = joinRoutePattern(parentRoute.pattern, normalizedSubPath);
-          throw new Error(
-            `You cannot have two routes that resolve to the same path ("${pattern}").`,
-          );
-        }
+        // Several pages of one slot can resolve to the same URL, e.g.
+        // @foo/nested/page.tsx and @foo/nested/@a/page.tsx, which fills the
+        // nested @a slot of @foo/nested/layout.tsx, or @team/(a)/members and
+        // @team/(b)/members. Next.js only rejects duplicate children pages,
+        // never duplicate slot pages (webpack's next-app-loader
+        // resolveParallelSegments, Turbopack's page_path_except_parallel).
+        // findSlotSubPages lists the slot's own pages first, so they win over
+        // pages that fill a nested slot, then route groups by name.
+        if (subPathEntry.slotPages.has(slot.key)) continue;
 
-        subPathEntry.slotPages.set(slot.key, pagePath);
+        // Each slot keeps its own raw segments, so that useSelectedLayoutSegments()
+        // and its layouts' tree positions follow its own folders.
+        subPathEntry.slotPages.set(slot.key, { pagePath, rawSegments: subSegments });
       }
     }
 
@@ -1420,7 +1421,7 @@ function discoverSlotSubRoutes(
         // ["(group)"]), making useSelectedLayoutSegment return the route-group
         // name rather than null.
         if (urlParts.length > 0) {
-          applySlotSubPages(existingRoute, slotPages, rawSegments);
+          applySlotSubPages(existingRoute, slotPages);
         }
         continue;
       }
@@ -1436,10 +1437,18 @@ function discoverSlotSubRoutes(
       );
       if (hasStructuralConflict) continue;
 
+      // A slot's `@children` folder is a level of that slot, not of the route's
+      // children branch (Next.js app_structure.rs inserts it under the slot).
+      const routeSegments = [
+        ...parentRoute.routeSegments,
+        ...rawSegments.filter((segment) => segment !== "@children"),
+      ];
+
       // Build parallel slots for this sub-route: matching slots get the sub-page,
       // non-matching slots get null pagePath (rendering falls back to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
-        const subPage = slotPages.get(slot.key);
+        const slotPage = slotPages.get(slot.key);
+        const subPage = slotPage?.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(
           slot.ownerDir,
           subPage ?? null,
@@ -1454,7 +1463,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: subPage ? rawSegments : null,
+            routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
           },
           subPage ?? null,
           matcher,
@@ -1466,7 +1475,7 @@ function discoverSlotSubRoutes(
           pattern,
           pagePath: childrenFallback,
           routePath: null,
-          routeSegments: [...parentRoute.routeSegments, ...rawSegments],
+          routeSegments,
           layoutTreePositions: parentRoute.layoutTreePositions,
           templateTreePositions: parentRoute.templateTreePositions,
           slots: subSlots,
@@ -1507,7 +1516,7 @@ function discoverSlotSubRoutes(
         segmentForbiddenTreePositions: parentRoute.segmentForbiddenTreePositions,
         segmentUnauthorizedPaths: parentRoute.segmentUnauthorizedPaths,
         segmentUnauthorizedTreePositions: parentRoute.segmentUnauthorizedTreePositions,
-        routeSegments: [...parentRoute.routeSegments, ...rawSegments],
+        routeSegments,
         childrenRouteSegments: childrenDefault ? parentRoute.routeSegments : undefined,
         templateTreePositions: parentRoute.templateTreePositions,
         layoutTreePositions: parentRoute.layoutTreePositions,
@@ -1532,6 +1541,9 @@ function discoverSlotSubRoutes(
  * and intercepting route directories.
  */
 type SlotSubPageEntry = { relativePath: string; pagePath: string };
+
+/** A slot's page at a synthetic sub-route, with its folders from the slot root. */
+type SlotSubPage = { pagePath: string; rawSegments: string[] };
 
 // Per-scan memo of raw directory reads (withFileTypes). Inherited parallel-slot
 // discovery walks every ancestor directory of a route and reads it with
@@ -1592,28 +1604,62 @@ function findSlotSubPages(slotDir: string, matcher: ValidFileMatcher): SlotSubPa
 
   function scan(dir: string): void {
     if (!fs.existsSync(dir)) return;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      // Skip intercepting route directories
-      if (matchInterceptConvention(entry.name)) continue;
-      // Skip private folders (prefixed with _)
-      if (entry.name.startsWith("_")) continue;
-
-      const subDir = path.join(dir, entry.name);
-      const page = findFile(subDir, "page", matcher);
-      if (page) {
-        const relativePath = path.relative(slotDir, subDir);
-        results.push({ relativePath, pagePath: page });
-      }
-      // Continue scanning deeper for nested sub-pages
-      scan(subDir);
+    // Sorted in Turbopack's folder order so the first page found for a URL
+    // doesn't depend on the filesystem's listing order. Turbopack also takes
+    // the first route group by name: @team/(a)/members over @team/(b)/members.
+    const subDirs = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          // Skip intercepting route directories and private folders
+          !matchInterceptConvention(entry.name) &&
+          !entry.name.startsWith("_"),
+      )
+      .map((entry) => entry.name)
+      .sort(compareFolderNames);
+    // Callers keep the first page they find for a URL. Next.js 16.4.6
+    // Turbopack lets a directory's `@children` subtree replace the
+    // directory's own page and route groups (it is inserted by its key), so
+    // `members/@children/page` wins over `members/page`. A route group never
+    // replaces the page before it, so `members/page` still wins over
+    // `members/(g)/@children/page`.
+    if (subDirs.includes("@children")) scan(path.join(dir, "@children"));
+    if (dir !== slotDir) {
+      const page = findFile(dir, "page", matcher);
+      if (page) results.push({ relativePath: path.relative(slotDir, dir), pagePath: page });
+    }
+    for (const name of subDirs) {
+      if (name !== "@children") scan(path.join(dir, name));
     }
   }
 
   scan(slotDir);
-  perMatcher.set(slotDir, results);
-  return results;
+  // Pages inside one of the slot's own nested slots (e.g. `nested/@a/page`
+  // under `@foo`) fill that nested slot instead, so they go last (Array#sort
+  // is stable, keeping the scan order otherwise).
+  const ordered = results.sort(
+    (left, right) => Number(isNestedSlotSubPage(left)) - Number(isNestedSlotSubPage(right)),
+  );
+  perMatcher.set(slotDir, ordered);
+  return ordered;
+}
+
+function isNestedSlotSubPage({ relativePath }: SlotSubPageEntry): boolean {
+  return relativePath
+    .split(path.sep)
+    .some((segment) => segment.startsWith("@") && segment !== "@children");
+}
+
+/**
+ * A slot sub-page's segments as its slot's `routeSegments`. Next.js renders
+ * an `@children` directory as the virtual `(__SLOT__)` segment of the
+ * loader tree (`useSelectedLayoutSegments` returns it in Next.js 16.4.6
+ * Turbopack), so it isn't exposed as an `@children` segment. Keeping it as a
+ * segment keeps the tree positions of the slot's layouts and boundaries.
+ */
+function toSlotRouteSegments(rawSegments: readonly string[]): string[] {
+  return rawSegments.map((segment) => (segment === "@children" ? "(__SLOT__)" : segment));
 }
 
 function findSlotConfigLayoutPaths(
@@ -2357,7 +2403,7 @@ function discoverInheritedParallelSlots(
               configLayoutPaths,
             ),
             layoutIndex: slotLayoutIdx,
-            routeSegments: mirror?.segments ?? null,
+            routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
             slotPatternParts,
             slotParamNames,
             // defaultPath, loadingPath, errorPath, interceptingRoutes remain
@@ -2536,24 +2582,47 @@ export function patternsStructurallyEquivalent(
  *
  * Returns the absolute page path, or null if no root-level page is found.
  *
- * Only descends into route-group directories (those whose name starts with `(`
- * and ends with `)`). Dynamic segments, regular named dirs, and `@slot` dirs
- * are not transparent and are therefore not searched.
+ * Only descends into an `@children` directory, which holds the slot's own
+ * page at this URL level, and route-group directories (those whose name
+ * starts with `(` and ends with `)`). Dynamic segments, regular named dirs, and
+ * other `@slot` dirs are not transparent and are therefore not searched.
  */
 function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | null {
-  // Fast path: direct page.tsx at slot root.
+  // The same order as findSlotSubPages: Next.js 16.4.6 Turbopack inserts a
+  // folder's own page as `children`, an `@children` subtree replaces it, and
+  // route groups, transparent in the URL, never replace it and are read in
+  // folder-name order (app_structure.rs).
+  const subDirs = readDirEntriesCached(slotDir, matcher)
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+  if (subDirs.includes("@children")) {
+    const childrenPage = findSlotRootPage(path.join(slotDir, "@children"), matcher);
+    if (childrenPage) return childrenPage;
+  }
+
   const directPage = findFile(slotDir, "page", matcher);
   if (directPage) return directPage;
 
-  // Walk route-group subdirectories (transparent in the URL).
-  const entries = readDirEntriesCached(slotDir, matcher);
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (!entry.name.startsWith("(") || !entry.name.endsWith(")")) continue;
-    const found = findSlotRootPage(path.join(slotDir, entry.name), matcher);
+  for (const name of subDirs.filter(isRouteGroupName).sort(compareFolderNames)) {
+    const found = findSlotRootPage(path.join(slotDir, name), matcher);
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * The segments of a slot's root page. A root page inside an `@children`
+ * folder keeps that level as its `(__SLOT__)` segment, as for sub-pages. Route
+ * groups alone stay out, so useSelectedLayoutSegment() returns null for them.
+ */
+function findSlotRootPageSegments(slotDir: string, pagePath: string): string[] {
+  const relativeDir = path.relative(slotDir, path.dirname(pagePath));
+  const segments = relativeDir ? relativeDir.split(path.sep) : [];
+  return segments.includes("@children") ? toSlotRouteSegments(segments) : [];
+}
+
+function isRouteGroupName(name: string): boolean {
+  return name.startsWith("(") && name.endsWith(")");
 }
 
 /**
@@ -2628,7 +2697,7 @@ function discoverParallelSlots(
       ...findSlotNotFoundFields(slotDir, pagePath, matcher),
       interceptingRoutes,
       layoutIndex: -1, // Will be set by discoverInheritedParallelSlots
-      routeSegments: pagePath ? [] : null,
+      routeSegments: pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null,
     });
   }
 
