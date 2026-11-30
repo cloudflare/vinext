@@ -1035,10 +1035,33 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
 }
 
 /**
+ * Finds a slot's override by its key. Legacy callers may still give overrides
+ * by slot prop name, which applies only when no other slot has that name.
+ */
+function createSlotOverrideResolver<TOverride>(
+  slots: Readonly<Record<string, { name: string }>> | null | undefined,
+  slotOverrides: Readonly<Record<string, TOverride>> | null | undefined,
+): (slotKey: string, slotName: string) => TOverride | undefined {
+  const slotNameCounts = new Map<string, number>();
+  for (const slot of Object.values(slots ?? {})) {
+    slotNameCounts.set(slot.name, (slotNameCounts.get(slot.name) ?? 0) + 1);
+  }
+  return (slotKey, slotName) => {
+    const overrideByKey = slotOverrides?.[slotKey];
+    if (overrideByKey) return overrideByKey;
+    if (slotKey === slotName || (slotNameCounts.get(slotName) ?? 0) === 1) {
+      return slotOverrides?.[slotName];
+    }
+    return undefined;
+  };
+}
+
+/**
  * Drops the named slots of a segment without a layout. As in Next.js, such a
  * segment renders only its children, so its slots render nowhere: the layout
  * above it renders its own slots, even ones with the same name. The slots'
- * pages still give the segment its URLs.
+ * pages still give the segment its URLs. The kept slots' overrides are passed
+ * on by slot key, so a name that every declared slot made ambiguous stays so.
  */
 function withoutLayoutlessSegmentSlots<
   TModule extends AppPageModule,
@@ -1046,42 +1069,42 @@ function withoutLayoutlessSegmentSlots<
 >(
   route: AppPageRouteWiringRoute<TModule, TErrorModule>,
   slotOverrides: Readonly<Record<string, AppPageSlotOverride<TModule>>> | null | undefined,
-): AppPageRouteWiringRoute<TModule, TErrorModule> {
-  if (!route.slots) return route;
+): Pick<BuildAppPageElementsOptions<TModule, TErrorModule>, "route" | "slotOverrides"> | null {
+  if (!route.slots) return null;
   const layoutTreePositions = route.layoutTreePositions ?? [];
   const lastLayoutIndex = (route.layouts ?? []).length - 1;
+  const resolveSlotOverride = createSlotOverrideResolver(route.slots, slotOverrides);
   const slots = Object.entries(route.slots).filter(([slotKey, slot]) => {
     if (slot.name === "children" || slot.ownerTreePosition == null) return true;
     // An intercepting route fills its slot with an override of the slot's
     // tree, which keeps rendering beside the closest layout. An override that
     // only renames params doesn't.
-    if (
-      getAppPageSlotTreeOverride(slotOverrides?.[slotKey]) ||
-      getAppPageSlotTreeOverride(slotOverrides?.[slot.name])
-    ) {
-      return true;
-    }
+    if (getAppPageSlotTreeOverride(resolveSlotOverride(slotKey, slot.name))) return true;
     const layoutIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : lastLayoutIndex;
     const layoutTreePosition = layoutTreePositions[layoutIndex];
     return layoutTreePosition === undefined || layoutTreePosition === slot.ownerTreePosition;
   });
-  return slots.length === Object.keys(route.slots).length
-    ? route
-    : { ...route, slots: Object.fromEntries(slots) };
+  if (slots.length === Object.keys(route.slots).length) return null;
+  const keptOverrides: Record<string, AppPageSlotOverride<TModule>> = {};
+  for (const [slotKey, slot] of slots) {
+    const override = resolveSlotOverride(slotKey, slot.name);
+    if (override) keptOverrides[slotKey] = override;
+  }
+  return {
+    route: { ...route, slots: Object.fromEntries(slots) },
+    slotOverrides: slotOverrides ? keptOverrides : slotOverrides,
+  };
 }
 
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
 >(buildOptions: BuildAppPageElementsOptions<TModule, TErrorModule>): AppElements {
-  const routeWithRenderedSlots = withoutLayoutlessSegmentSlots(
+  const renderedSlots = withoutLayoutlessSegmentSlots(
     buildOptions.route,
     buildOptions.slotOverrides,
   );
-  const options =
-    routeWithRenderedSlots === buildOptions.route
-      ? buildOptions
-      : { ...buildOptions, route: routeWithRenderedSlots };
+  const options = renderedSlots ? { ...buildOptions, ...renderedSlots } : buildOptions;
   const renderIdentity = options.renderIdentity;
   const interceptionContext =
     renderIdentity?.interceptionContext ?? options.interceptionContext ?? null;
@@ -1298,11 +1321,6 @@ export function buildAppPageElements<
   const templateDependenciesBeforeById = new Map<string, AppRenderDependency[]>();
   const pageDependencies: AppRenderDependency[] = [];
   const rootLayoutTreePath = layoutEntries[0]?.treePath ?? null;
-  const slotNameCounts = new Map<string, number>();
-  for (const slot of Object.values(options.route.slots ?? {})) {
-    const slotName = slot.name;
-    slotNameCounts.set(slotName, (slotNameCounts.get(slotName) ?? 0) + 1);
-  }
   const orderedTreePositions = Array.from(
     new Set<number>([
       ...layoutEntries.map((entry) => entry.treePosition),
@@ -1314,20 +1332,10 @@ export function buildAppPageElements<
       ...unauthorizedBoundaries.keys(),
     ]),
   ).sort((left, right) => left - right);
-  const resolveSlotOverride = (slotKey: string, slotName: string) => {
-    const overrideByKey = options.slotOverrides?.[slotKey];
-    if (overrideByKey) {
-      return overrideByKey;
-    }
-
-    // Legacy callers may still provide overrides by slot prop name.
-    // Only allow that fallback when it is unambiguous.
-    if (slotKey === slotName || (slotNameCounts.get(slotName) ?? 0) === 1) {
-      return options.slotOverrides?.[slotName];
-    }
-
-    return undefined;
-  };
+  const resolveSlotOverride = createSlotOverrideResolver(
+    options.route.slots,
+    options.slotOverrides,
+  );
   const interception = renderIdentity?.interception ?? options.interception ?? null;
   const slotBindings = createAppPageSlotBindings(
     options.route,

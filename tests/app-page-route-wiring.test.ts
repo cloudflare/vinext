@@ -2345,6 +2345,41 @@ describe("app page route wiring helpers", () => {
     const paramsOverrideHtml = await renderRouteEntry(withParamsOverride, "route:/foo/photo");
     expect(paramsOverrideHtml).toContain("root sidebar");
     expect(paramsOverrideHtml).not.toContain("foo sidebar");
+
+    // A name-only override is ambiguous when both slots are named sidebar, so
+    // it fills neither and the segment's slot is still dropped.
+    const withNameOnlyOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        sidebar: { pageModule: { default: SlotPage }, props: { label: "ambiguous-override" } },
+      },
+    });
+    const nameOnlyOverrideHtml = await renderRouteEntry(withNameOnlyOverride, "route:/foo/photo");
+    expect(nameOnlyOverrideHtml).toContain("root sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("foo sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("ambiguous-override");
   });
 
   // With PPR, Next.js renders layouts for every production prefetch
