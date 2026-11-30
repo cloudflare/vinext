@@ -2867,6 +2867,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
+
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
@@ -2878,6 +2879,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
+      // A project ES module that calls require() is left to the bundler in a
+      // build: Rolldown bundles require() in ES modules and, like webpack in
+      // Next.js, drops a branch the defines make dead before resolving what it
+      // requires. vite-plugin-commonjs would hoist every require() to a static
+      // import first, so Next.js's instrumentation-hook fixture, which requires
+      // "this should fail" in a branch no NEXT_RUNTIME reaches, failed to
+      // build. The dev module runner has no require() in ES modules, so dev
+      // keeps the transform.
+      if (
+        userCondition !== true &&
+        !isDev &&
+        projectLocal &&
+        parseModuleRecord(code, parserLanguageForScript(id))?.hasModuleSyntax === true
+      ) {
+        return null;
+      }
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
       transformProjectLocalCommonJs = projectLocal && isDev;
