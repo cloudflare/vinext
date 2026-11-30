@@ -1438,6 +1438,11 @@ export async function prerenderPages({
         recordRenderError(e);
       }
     }
+    // Close the workers before the final check, so one that exited on its own
+    // after the last response, before its exit was observed, still fails the
+    // build. A shared server is checked after close by its owner.
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
@@ -2357,6 +2362,9 @@ export async function prerenderApp({
       // Pages Router 404 path).
       recordRenderError(e);
     }
+    // Close the workers before the final check (see the Pages Router path).
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────

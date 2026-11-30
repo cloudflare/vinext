@@ -11,7 +11,7 @@ import {
   appRouter,
   matchAppRoute,
 } from "../routing/app-router.js";
-import { apiRouter, matchRoute, pagesRouter } from "../routing/pages-router.js";
+import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import {
@@ -698,6 +698,39 @@ async function excludePagesApiWarmPaths(options: {
   });
 }
 
+/**
+ * The Pages route a path reaches past the `fallback: false` routes that do
+ * not list it, as at runtime (Next.js `NoFallbackError`). `exhausted` means
+ * every matching route rejects it; `match` is then the last rejecting route.
+ */
+function resolvePagesNoFallbackOwner(options: {
+  pathname: string;
+  pagesPathname: string;
+  firstMatch: { route: Route };
+  pageRoutes: readonly Route[];
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
+  i18n: ResolvedNextConfig["i18n"];
+  defaultLocale: string | undefined;
+}): { exhausted: boolean; match: { route: Route } } {
+  let match = options.firstMatch;
+  const excluded = new Set<string>();
+  for (
+    let listing = options.noFallbackListings.get(match.route.pattern);
+    listing && !listing.has(pagesListingKey(options.pathname, options.i18n, options.defaultLocale));
+    listing = options.noFallbackListings.get(match.route.pattern)
+  ) {
+    excluded.add(match.route.pattern);
+    const next = matchRouteWithTrieRawPathnameExcluding(
+      options.pagesPathname,
+      options.pageRoutes,
+      excluded,
+    );
+    if (!next) return { exhausted: true, match };
+    match = next;
+  }
+  return { exhausted: false, match };
+}
+
 /** @internal */
 export async function resolvePagesWarmRouteMetadata(options: {
   i18n: ResolvedNextConfig["i18n"];
@@ -746,21 +779,16 @@ export async function resolvePagesWarmRouteMetadata(options: {
     // A `fallback: false` route that does not list the path hands it to the
     // next matching route at runtime, as in Next.js (NoFallbackError), so that
     // route owns the warm path. With none left, the last rejecting route's 404 stays.
-    const resolveOwner = (defaultLocale: string | undefined) => {
-      let match = firstMatch;
-      const excluded = new Set<string>();
-      for (
-        let listing = options.noFallbackListings.get(match.route.pattern);
-        listing && !listing.has(pagesListingKey(pathname, options.i18n, defaultLocale));
-        listing = options.noFallbackListings.get(match.route.pattern)
-      ) {
-        excluded.add(match.route.pattern);
-        const next = matchRouteWithTrieRawPathnameExcluding(pagesPathname, pageRoutes, excluded);
-        if (!next) return { exhausted: true, match };
-        match = next;
-      }
-      return { exhausted: false, match };
-    };
+    const resolveOwner = (defaultLocale: string | undefined) =>
+      resolvePagesNoFallbackOwner({
+        pathname,
+        pagesPathname,
+        firstMatch,
+        pageRoutes,
+        noFallbackListings: options.noFallbackListings,
+        i18n: options.i18n,
+        defaultLocale,
+      });
     const html = resolveOwner(requestDefaultLocale);
     // The data target carries the global default locale.
     const data =
@@ -783,7 +811,13 @@ export async function resolvePagesWarmRouteMetadata(options: {
     const { hasServerSideProps, hasStaticProps } = classification;
     if (hasServerSideProps || hasStaticProps) dataPaths.push(pathname);
   }
-  return { dataPaths, dataRoutePatterns, exhaustedPaths, localeDependentPaths, routePatterns };
+  return {
+    dataPaths,
+    dataRoutePatterns,
+    exhaustedPaths,
+    localeDependentPaths,
+    routePatterns,
+  };
 }
 
 /**
@@ -1173,6 +1207,16 @@ async function resolveAppWarmPaths(options: {
   i18n: ResolvedNextConfig["i18n"];
   metadataRoutes: ReadonlyMap<string, MetadataWarmRoute>;
   pagesDir: string | null;
+  /** Paths each `fallback: false` route lists, by route pattern. */
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Default locale of the host warm-up requests go to. */
+  requestDefaultLocale: string | undefined;
+  /**
+   * Whether a path every matching Pages route rejects, and no App route
+   * answers, stays under the last rejecting route because a fallback rewrite
+   * may answer it.
+   */
+  keepsRejectedPath: (pathname: string) => boolean;
   pageExtensions: readonly string[];
   paths: readonly string[];
 }): Promise<{
@@ -1241,7 +1285,28 @@ async function resolveAppWarmPaths(options: {
     // locale-prefixed `/fr/api/*` path therefore remains a page candidate,
     // rather than becoming a Pages API request after normalization.
     const isPagesApiRequest = pathname === "/api" || pathname.startsWith("/api/");
-    const pagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    // A rejected path goes on to the next matching route of either router, as
+    // in Next.js (`NoFallbackError`), so the App route can own it.
+    const firstPagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    const pagesOwner =
+      firstPagesMatch && !isPagesApiRequest
+        ? resolvePagesNoFallbackOwner({
+            pathname,
+            pagesPathname,
+            firstMatch: firstPagesMatch,
+            pageRoutes,
+            noFallbackListings: options.noFallbackListings,
+            i18n: options.i18n,
+            defaultLocale: options.requestDefaultLocale,
+          })
+        : undefined;
+    const pagesMatch = pagesOwner
+      ? pagesOwner.exhausted
+        ? !appMatch && options.keepsRejectedPath(pathname)
+          ? pagesOwner.match
+          : null
+        : pagesOwner.match
+      : firstPagesMatch;
     if (
       pagesMatch &&
       (!appMatch || pagesRouteHasPriorityOverAppRoute(pagesMatch.route, appMatch.route))
@@ -1791,7 +1856,14 @@ export async function discoverPrerenderPathManifest(
         fallbackRoutePatterns.push(...pagesPathResult.fallbackRoutePatterns);
         pagesNoFallbackListings = pagesPathResult.noFallbackListings;
       }
-      prodServer?.assertHealthy();
+      // Close the server before checking it, so one that exited on its own
+      // after the last response still fails the build.
+      if (prodServer) {
+        const server = prodServer;
+        prodServer = null;
+        await server.close();
+        server.assertHealthy();
+      }
     } finally {
       if (prodServer) await prodServer.close();
     }
@@ -1862,7 +1934,10 @@ export async function discoverPrerenderPathManifest(
         i18n: config.i18n,
         pagesDir,
         pageExtensions: config.pageExtensions,
-        paths: resolvedPagesWarmPaths,
+        // A hybrid app can hand any path, App-listed ones too, to a Pages route.
+        paths: appDir
+          ? [...configuredCandidatePaths, ...configuredRouteHandlerPaths]
+          : resolvedPagesWarmPaths,
         noFallbackListings: pagesNoFallbackListings,
         requestHostname: options.pathDiscoveryTarget?.baseUrl
           ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
@@ -1876,23 +1951,22 @@ export async function discoverPrerenderPathManifest(
         routePatterns: {},
       };
   // Discovered paths win dynamic matching before `fallback` rewrites, except
-  // a path every matching `fallback: false` route rejects: runtime then goes
-  // on to the fallback rewrites (Next.js `NoFallbackError`). Hybrid apps keep
-  // the rejecting page's 404.
-  const fallbackRewriteCanReplaceWarmPath = (
+  // a path every matching `fallback: false` route rejects and no App route
+  // answers: runtime then goes on to the fallback rewrites (Next.js
+  // `NoFallbackError`).
+  const fallbackRewritesAffectWarmPath = (
     pathname: string,
     include: (rewrite: NextRewrite) => boolean,
   ): boolean =>
-    !appDir &&
-    pagesWarmMetadata.exhaustedPaths.has(pathname) &&
     configuredRulesAffectWarmPath(
       pathname,
       config.rewrites.fallback.filter(include),
       warmPathMatchConfig(config, metadataRoutes.has(pathname)),
     );
-  if (options.responseVary && !hasStagedRequestRouting) {
+  const dropsFallbackRewrittenWarmPaths = options.responseVary && !hasStagedRequestRouting;
+  if (!appDir && dropsFallbackRewrittenWarmPaths) {
     for (const pathname of pagesWarmMetadata.exhaustedPaths) {
-      if (fallbackRewriteCanReplaceWarmPath(pathname, () => true)) {
+      if (fallbackRewritesAffectWarmPath(pathname, () => true)) {
         delete pagesWarmMetadata.routePatterns[pathname];
       }
     }
@@ -1911,6 +1985,16 @@ export async function discoverPrerenderPathManifest(
         i18n: config.i18n,
         metadataRoutes,
         pagesDir,
+        noFallbackListings: pagesNoFallbackListings,
+        keepsRejectedPath: (pathname) =>
+          !dropsFallbackRewrittenWarmPaths && fallbackRewritesAffectWarmPath(pathname, () => true),
+        requestDefaultLocale:
+          detectDomainLocale(
+            config.i18n?.domains,
+            options.pathDiscoveryTarget?.baseUrl
+              ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
+              : undefined,
+          )?.defaultLocale ?? config.i18n?.defaultLocale,
         pageExtensions: config.pageExtensions,
         paths: [...configuredCandidatePaths, ...configuredRouteHandlerPaths],
       })
@@ -1924,6 +2008,18 @@ export async function discoverPrerenderPathManifest(
         routePatterns: pagesWarmMetadata.routePatterns,
         rscPaths: [],
       };
+  const fallbackRewriteCanReplaceWarmPath = (
+    pathname: string,
+    include: (rewrite: NextRewrite) => boolean,
+  ): boolean => {
+    const kind = appOwnedWarmPaths.routePatterns[pathname]?.kind;
+    return (
+      pagesWarmMetadata.exhaustedPaths.has(pathname) &&
+      kind !== "app-page" &&
+      kind !== "app-route" &&
+      fallbackRewritesAffectWarmPath(pathname, include)
+    );
+  };
   const pagesDataRequestsGetTrailingSlash = shouldAddTrailingSlashToPagesDataPath(
     true,
     config.trailingSlash,
@@ -1967,7 +2063,7 @@ export async function discoverPrerenderPathManifest(
   // A rewritten path a `fallback: false` page rejects goes on to the fallback
   // rewrites, which can end in request routing, so any rewrite may then do so.
   const rewritesMayReachFallbackRewrites =
-    !appDir && pagesNoFallbackListings.size > 0 && config.rewrites.fallback.length > 0;
+    pagesNoFallbackListings.size > 0 && config.rewrites.fallback.length > 0;
   const requestStageMayTerminateWarmPathSet = new Set(
     hasStagedRequestRouting
       ? routedWarmPaths.filter((pathname) => {

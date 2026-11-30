@@ -237,8 +237,14 @@ export async function startPrerenderServerPool(
             const port = msg.port;
             // Once ready, a later exit before close() is a crash — record it so
             // assertHealthy() can fail the build instead of shipping partial output.
+            // An exit seen during close() is one too unless close() caused it:
+            // close() kills with SIGKILL, so any exit code or other signal means
+            // the worker had already exited (e.g. a fatal error after the last
+            // response) before its exit was observed. A SIGKILL death racing
+            // close() (an OOM kill) can't be told apart from close()'s.
             child.once("exit", (code, signal) => {
-              if (!shuttingDown && !crash) {
+              const closedByUs = code === null && signal === "SIGKILL";
+              if (!crash && (!shuttingDown || !closedByUs)) {
                 // First crash is enough to fail the build; keep the earliest
                 // port/code in the error rather than collecting every exit.
                 crash = { port, code, signal };
