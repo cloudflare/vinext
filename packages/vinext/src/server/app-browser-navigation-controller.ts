@@ -38,6 +38,7 @@ import {
   applyApprovedVisibleCommit,
   approveHmrVisibleCommit,
   approvePendingNavigationCommit,
+  isParallelSlotOwnedCommit,
   resolveAndClassifyNavigationCommit,
   type ApprovedVisibleCommit,
 } from "./app-browser-visible-commit.js";
@@ -1172,7 +1173,7 @@ export function createAppBrowserNavigationController(
         },
       });
       claimAppRouterScrollIntentForCommit(options.scrollIntent, renderId, {
-        parallelSlotOwned: approvedCommit.interception !== null,
+        parallelSlotOwned: isParallelSlotOwnedCommit(approvedCommit),
       });
       // The render snapshot gives hooks this navigation's URL while it renders.
       // A retired URL is not becoming visible, so hooks read the current one.

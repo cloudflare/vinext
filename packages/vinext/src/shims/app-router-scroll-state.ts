@@ -2,9 +2,10 @@ export type AppRouterScrollIntent = Readonly<{
   commitId: number | null;
   hash: string | null;
   id: number;
-  // Set when the committed navigation is an intercepted route. The intercepted
-  // route renders into a parallel slot and leaves the `children` segment as it
-  // was, so that slot (not the retained page) owns this navigation's scroll.
+  // Set when the committed navigation changes only parallel slots and leaves
+  // the `children` segment as it was: an intercepted route, or a URL whose
+  // children has only a `default` (see isParallelSlotOwnedCommit). The slot,
+  // not the retained page, owns this navigation's scroll.
   // Next.js's new App Router scroll handler hands the signal to the changed
   // segments only; the retained page must neither scroll nor blur on its behalf.
   parallelSlotOwned: boolean;

@@ -60,6 +60,25 @@ export type ApprovedVisibleCommit = {
   readonly rootLayoutTreePath: string | null;
   readonly routeId: string;
 };
+/**
+ * Whether a commit leaves the page where it was and changes only parallel
+ * slots, so the changed slots own its scroll: an intercepted route, or a URL
+ * whose `children` has only a `default` and keeps the previous page on a soft
+ * navigation. Next.js's scroll handler acts only on the segments a navigation
+ * changed; a retained page neither scrolls nor blurs.
+ * Ref: test/e2e/app-dir/parallel-routes-and-interception ("should only scroll
+ * to the parallel route that was navigated to").
+ */
+export function isParallelSlotOwnedCommit(
+  commit: Pick<ApprovedVisibleCommit, "decision" | "interception">,
+): boolean {
+  if (commit.interception !== null) return true;
+  return commit.decision.preservePreviousSlotIds.some((slotId) => {
+    const parsed = AppElementsWire.parseElementKey(slotId);
+    return parsed?.kind === "slot" && parsed.name === "children";
+  });
+}
+
 type VisibleCommitApproval = {
   approvedCommit: ApprovedVisibleCommit;
   decision: VisibleCommitDecision;
