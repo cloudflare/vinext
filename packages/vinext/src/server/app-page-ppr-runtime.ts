@@ -17,6 +17,7 @@ import {
   type DispatchAppPageOptions,
 } from "./app-page-dispatch.js";
 import { normalizePregeneratedPathname } from "./pregenerated-concrete-paths.js";
+import type { AppPageRouteParamNames } from "./app-page-request.js";
 import { encodePrerenderRouteParams } from "./prerender-route-params.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import type { AppPagePprShellResume } from "./app-page-stream.js";
@@ -92,6 +93,7 @@ async function resolveGeneratedStaticParams<TRoute extends AppPageDispatchRoute>
       initialFetchCache: options.fetchCache ?? null,
       params: options.staticParamsValidationParams ?? options.params,
       rootParamNames: options.route.rootParamNames ?? [],
+      routeParamNames: routeParamNamesOf(options.route),
     }),
   );
 }
@@ -161,6 +163,16 @@ async function produceMissingFallbackShells<TRoute extends AppPageDispatchRoute>
       { routerKind: "App Router", routePath: options.route.pattern, routeType: "render" },
     );
   }
+}
+
+function routeParamNamesOf(route: AppPageDispatchRoute): AppPageRouteParamNames {
+  return {
+    optionalCatchAllParamNames: route.pattern
+      .split("/")
+      .filter((part) => part.startsWith(":") && part.endsWith("*"))
+      .map((part) => part.slice(1, -1)),
+    paramNames: route.params,
+  };
 }
 
 async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
