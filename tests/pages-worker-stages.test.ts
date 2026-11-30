@@ -885,6 +885,28 @@ describe("Pages Worker response stage", () => {
     expect(stages.renderPage).not.toHaveBeenCalled();
   });
 
+  // A Response Store data entry replays the stored props of the build that
+  // wrote it; one from an older protocol is incompatible, not invalid.
+  it("rejects a previous protocol's response-stage props as incompatible", async () => {
+    const response = await handleResponseStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION - 1,
+        requestHost: "example.com",
+        resolvedUrl: "/page",
+      } as unknown as Parameters<typeof handleResponseStage>[3],
+      dispatchRequestStage,
+      { cache: "shared" },
+    );
+
+    expect(response.status).toBe(409);
+    expect(stages.renderPage).not.toHaveBeenCalled();
+  });
+
   it("rejects a response-stage host mismatch before rendering", async () => {
     const response = await handleResponseStage(
       new Request("https://second.example/page"),
