@@ -47,9 +47,7 @@ export function normalizeAppPath(route: string): string {
 // --- shared/lib/router/utils/interception-routes.ts
 
 // order matters here, the first match will be used
-export const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const;
-
-export type InterceptionMarker = (typeof INTERCEPTION_ROUTE_MARKERS)[number];
+const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const;
 
 export type MissingCanonicalInterceptionRoute = {
   interceptionRoute: string;
@@ -304,7 +302,7 @@ const defaultNormalizer: AppPathNormalizer = {
  * @returns Page app paths that are not present in any retained matcher and
  * incompatible static matchers found before they were pruned.
  */
-export function normalizeCatchAllRoutesWithNormalizer(
+function normalizeCatchAllRoutesWithNormalizer(
   appPaths: Record<string, string[]>,
   normalizer: AppPathNormalizer = defaultNormalizer,
   { strictRouteMatching = false, defaultAppPaths = [] }: NormalizeCatchAllRoutesOptions = {},

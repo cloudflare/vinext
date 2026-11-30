@@ -39,7 +39,7 @@ export const MINIMUM_REACT_VERSION: [number, number, number] = [19, 3, 1];
  * (react.dev/blog/2025/10/01/react-19-2). Next.js's own Pages fixtures pin
  * React 19.3.0, so the App Router floor would fail them.
  */
-export const PAGES_MINIMUM_REACT_VERSION: [number, number, number] = [19, 2, 0];
+const PAGES_MINIMUM_REACT_VERSION: [number, number, number] = [19, 2, 0];
 
 export function getReactUpgradeDeps(
   root: string,

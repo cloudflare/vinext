@@ -130,7 +130,7 @@ export type InterceptLayoutSlot = {
 };
 
 /** The convention files one segment of an intercept layout's slot holds. */
-export type InterceptLayoutSlotSegment = {
+type InterceptLayoutSlotSegment = {
   errorPath: string | null;
   layoutPath: string | null;
   loadingPath: string | null;
@@ -138,7 +138,7 @@ export type InterceptLayoutSlotSegment = {
 };
 
 /** The order a slot segment's files take in the flattened module list. */
-export const INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES = [
+const INTERCEPT_LAYOUT_SLOT_SEGMENT_FILES = [
   "layoutPath",
   "errorPath",
   "loadingPath",

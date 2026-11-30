@@ -176,7 +176,7 @@ export function isSameOriginRefreshPathname(value: unknown): value is string {
  * Whether a value is a browser query a refresh can append to a refresh
  * pathname: empty, or `?` followed by no `#` and no control character.
  */
-export function isRefreshSearch(value: unknown): value is string {
+function isRefreshSearch(value: unknown): value is string {
   if (typeof value !== "string") return false;
   if (value === "") return true;
   if (!value.startsWith("?")) return false;

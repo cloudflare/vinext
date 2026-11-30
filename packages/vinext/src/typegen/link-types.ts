@@ -17,7 +17,7 @@
 import { parsePathPattern } from "../utils/path-to-regexp.js";
 
 /** Route (Next.js format, such as `/blog/[slug]`) → the file or source behind it. */
-export type LinkRouteMap = Record<string, { path: string }>;
+type LinkRouteMap = Record<string, { path: string }>;
 
 export type LinkTypesManifest = {
   appRoutes: LinkRouteMap;

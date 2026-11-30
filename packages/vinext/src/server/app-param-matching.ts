@@ -14,9 +14,9 @@
  * (vercel/next.js#97393)
  */
 
-export const PARAM_MATCHING_MODES = ["not-found", "blocking", "fallback", "dynamic"] as const;
+const PARAM_MATCHING_MODES = ["not-found", "blocking", "fallback", "dynamic"] as const;
 
-export type ParamMatchingMode = (typeof PARAM_MATCHING_MODES)[number];
+type ParamMatchingMode = (typeof PARAM_MATCHING_MODES)[number];
 
 export type ParamMatching = Record<string, ParamMatchingMode>;
 
@@ -31,7 +31,7 @@ export type ParamMatchingFallbackMode = "not-found" | "blocking" | "prerender";
 type ParamMatchingExport = ParamMatching | (() => Promise<ParamMatching>);
 
 /** A layout, page or default module of a route, with the params it can configure. */
-export type ParamMatchingSegment = {
+type ParamMatchingSegment = {
   /** A description of the module for error messages. */
   filePath: string | undefined;
   paramMatching: ParamMatchingExport | undefined;
@@ -83,7 +83,7 @@ function validateParamMatchingExport(
 }
 
 /** Whether a module exports either parameter matching form. */
-export function hasParamMatchingExport(mod: ParamMatchingModule): boolean {
+function hasParamMatchingExport(mod: ParamMatchingModule): boolean {
   return (
     mod !== null &&
     mod !== undefined &&
@@ -96,7 +96,7 @@ export function hasParamMatchingExport(mod: ParamMatchingModule): boolean {
  * the segment. A generator is wrapped, not called: it runs when the route's
  * policy is resolved, inside the static generation scope.
  */
-export function readParamMatchingExport(
+function readParamMatchingExport(
   route: string,
   filePath: string | undefined,
   mod: ParamMatchingModule,
@@ -145,10 +145,7 @@ export function readParamMatchingExport(
 }
 
 /** A route handler cannot configure parameter matching. */
-export function assertRouteHandlerHasNoParamMatching(
-  route: string,
-  mod: ParamMatchingModule,
-): void {
+function assertRouteHandlerHasNoParamMatching(route: string, mod: ParamMatchingModule): void {
   if (hasParamMatchingExport(mod)) {
     throw new Error(
       `Route "${route}" cannot export parameter matching. It is only supported in layouts and pages.`,
@@ -569,7 +566,7 @@ export function createParamMatchingTree(route: ParamMatchingRoute): ParamMatchin
 }
 
 /** Whether any of the route's modules exports parameter matching. */
-export function routeHasParamMatchingExport(route: ParamMatchingRoute): boolean {
+function routeHasParamMatchingExport(route: ParamMatchingRoute): boolean {
   if (route.layouts.some(hasParamMatchingExport) || hasParamMatchingExport(route.page)) return true;
   return Object.values(route.slots ?? {}).some(
     (slot) =>
