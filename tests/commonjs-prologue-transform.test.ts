@@ -141,6 +141,13 @@ describe("moveCommonJsPrependedBlocksAfterPrologue", () => {
     expect(directives(output ?? "")).toEqual(["use no memo", "use strict", "use client"]);
   });
 
+  it("keeps a client directive after a directive with a CRLF line continuation", async () => {
+    const output = await convert(
+      '"use no\\\r\nmemo";\n"use client";\nconst x = require("x");\nexport const y = x;\n',
+    );
+    expect(directives(output ?? "")).toEqual(["use no\\\r\nmemo", "use client"]);
+  });
+
   // The converted module is ESM, which is always strict, so a lone
   // "use strict" needs no repair (and no second parse of the module).
   it("leaves a module whose only directive is use strict unchanged", async () => {

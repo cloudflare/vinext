@@ -21,7 +21,7 @@ const SKIP = String.raw`(?:\s|\/\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]|\/\*(?:
 // and parsing every such module again would cost as much as the conversion
 // itself.
 const DIRECTIVE_CANDIDATE_RE = new RegExp(
-  String.raw`^${SKIP}(?:(["'])(?:(?!\1)[^\\\n\r]|\\[\s\S])*\1${SKIP}(?:;${SKIP})?)*["']use (?:client|server|cache)`,
+  String.raw`^${SKIP}(?:(["'])(?:(?!\1)[^\\\n\r]|\\(?:\r\n|[\s\S]))*\1${SKIP}(?:;${SKIP})?)*["']use (?:client|server|cache)`,
 );
 
 /**
