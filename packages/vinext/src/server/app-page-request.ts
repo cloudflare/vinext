@@ -852,41 +852,38 @@ export async function resolveAppPageGeneratedStaticParams(
     memo?: GeneratedStaticParamsMemo;
     routeParamNames?: AppPageRouteParamNames;
   },
-): Promise<{ isGenerated: boolean; staticParams: Record<string, unknown>[] } | null> {
+): Promise<{
+  isGenerated: boolean;
+  staticParams: Record<string, unknown>[];
+  /** The rows of each generator chain, a parallel slot's apart from the page's. */
+  staticParamSets: Record<string, unknown>[][];
+} | null> {
   const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
   if (generateStaticParamsSources.length === 0) return null;
-  const staticParams: Record<string, unknown>[] = [];
+  const staticParamSets: Record<string, unknown>[][] = [];
   const check = await matchGeneratedStaticParams(
     generateStaticParamsSources,
     options,
-    staticParams,
+    staticParamSets,
     options.memo,
   );
   // A param missing from the generated rows is a fallback param in Next.js, so
-  // the request is generated only when each of its params, an omitted optional
-  // catch-all included, comes from a row that agrees with it. Rows of separate
-  // slot chains may give different params, as Next.js runs every slot's
-  // generators in one chain.
+  // the request is generated only when its params, an omitted optional
+  // catch-all included, all come from rows that agree with it.
   const paramNames =
     options.routeParamNames?.paramNames ??
     Object.keys(options.params).filter((name) => options.params[name] !== undefined);
   return {
     isGenerated:
       check.response === null &&
-      paramNames.every((name) =>
-        staticParams.some(
-          (row) =>
-            Object.hasOwn(row, name) &&
-            areStaticParamsAllowed(
-              options.params,
-              [row],
-              true,
-              paramNames,
-              options.routeParamNames?.optionalCatchAllParamNames,
-            ),
-        ),
+      hasGeneratedStaticParamSetsFor(
+        options.params,
+        staticParamSets,
+        paramNames,
+        options.routeParamNames?.optionalCatchAllParamNames,
       ),
-    staticParams,
+    staticParams: staticParamSets.flat(),
+    staticParamSets,
   };
 }
 
@@ -938,6 +935,46 @@ export function isAppPageParamsGenerated(
   );
 }
 
+/**
+ * Whether the request's `paramNames` all come from generated rows that agree
+ * with it: one row from each of some generator chains. Next.js runs every
+ * slot's generators in one chain, so separate slots can give the params
+ * between them, while the rows of one chain are alternatives.
+ */
+export function hasGeneratedStaticParamSetsFor(
+  params: AppPageParams,
+  staticParamSets: readonly (readonly Record<string, unknown>[])[],
+  paramNames: readonly string[],
+  optionalCatchAllParamNames: readonly string[] = [],
+): boolean {
+  // The params each chain's agreeing rows can give, one entry per distinct set.
+  const choices = staticParamSets
+    .map((rows) => {
+      const given = new Map<string, readonly string[]>();
+      for (const row of rows) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+        const names = paramNames.filter((name) => Object.hasOwn(row, name));
+        if (
+          names.length > 0 &&
+          areStaticParamsAllowed(params, [row], false, names, optionalCatchAllParamNames)
+        ) {
+          given.set(names.join("\0"), names);
+        }
+      }
+      return [...given.values()];
+    })
+    .filter((given) => given.length > 0);
+  const covers = (index: number, covered: ReadonlySet<string>): boolean => {
+    if (paramNames.every((name) => covered.has(name))) return true;
+    if (index === choices.length) return false;
+    return (
+      covers(index + 1, covered) ||
+      choices[index]!.some((names) => covers(index + 1, new Set([...covered, ...names])))
+    );
+  };
+  return covers(0, new Set());
+}
+
 /** Whether a generated params set agrees with the request on `paramNames`. */
 export function hasGeneratedStaticParamsFor(
   params: AppPageParams,
@@ -949,8 +986,8 @@ export function hasGeneratedStaticParamsFor(
 
 /**
  * Runs the route's generators and matches the request against their results.
- * With `collectedStaticParams`, every generator runs and its results are
- * collected; otherwise matching stops at the first generator that rules the
+ * With `collectedStaticParamSets`, every generator runs and each chain's
+ * results are collected; otherwise matching stops at the first generator that rules the
  * request out.
  */
 async function matchGeneratedStaticParams(
@@ -965,7 +1002,7 @@ async function matchGeneratedStaticParams(
     | "requiredParamNames"
     | "rootParamNames"
   > & { routeParamNames?: AppPageRouteParamNames },
-  collectedStaticParams?: Record<string, unknown>[],
+  collectedStaticParamSets?: Record<string, unknown>[][],
   memo?: GeneratedStaticParamsMemo,
 ): Promise<AppPageDynamicParamsCheck> {
   const everyParamNames = options.enforceWhenEveryParamGenerated;
@@ -997,7 +1034,7 @@ async function matchGeneratedStaticParams(
       chainedResults,
       everyParamNames !== undefined && !hasIndependentSources,
     );
-    collectedStaticParams?.push(...chainedStaticParams);
+    collectedStaticParamSets?.push(chainedStaticParams);
   }
 
   if (everyParamNames && !hasIndependentSources) {
@@ -1055,13 +1092,13 @@ async function matchGeneratedStaticParams(
       options.params,
       options.rootParamNames,
     );
-    collectedStaticParams?.push(...result.staticParams);
+    collectedStaticParamSets?.push(result.staticParams);
     if (!result.validated) continue;
     independentRowSets.push(result.staticParams);
     // A miss rejects at once, unless every chain's rows decide whether the
     // route enforces at all.
     if (!everyParamNames && !isAllowedByParallelRows(result.staticParams)) {
-      if (!collectedStaticParams) return notFoundCheck();
+      if (!collectedStaticParamSets) return notFoundCheck();
       isGenerated = false;
     }
   }
