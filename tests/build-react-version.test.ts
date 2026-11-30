@@ -130,9 +130,16 @@ describe("vinext build React version check", () => {
     root = createAppWithReact("19.1.5", { declareRsdw: false, router: "pages" });
 
     await expect(createAppBuilder(root)).rejects.toThrow(
-      "vinext: requires react and react-dom 19.3.1 or later.\n" +
+      "vinext: requires react and react-dom 19.2.0 or later.\n" +
         "Run: npm install react@latest react-dom@latest",
     );
+  });
+
+  // Next.js's Pages fixtures pin React 19.3.0, below the App Router's floor,
+  // which exists for RSDW alone.
+  it("accepts a Pages Router app on React 19.3.0", async () => {
+    root = createAppWithReact("19.3.0", { declareRsdw: false, router: "pages" });
+    await expect(createAppBuilder(root)).resolves.toBeDefined();
   });
 
   it("accepts React at the floor", async () => {
