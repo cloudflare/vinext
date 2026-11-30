@@ -1720,6 +1720,59 @@ describe("app page route wiring helpers", () => {
     ).toBe(true);
   });
 
+  // Next.js 16.4.6 (webpack and Turbopack): a layout inside a slot sees only
+  // the segments below it, so @sidebar/(a)/layout.tsx sees [] beside its page.
+  it("gives a layout inside a slot only the segments below it", async () => {
+    const segmentsLayout =
+      (name: string) =>
+      (props: Record<string, unknown>): ReactNode =>
+        createElement(
+          "div",
+          { [`data-${name}`]: useSelectedLayoutSegments().join("|") },
+          readChildren(props.children),
+        );
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          sidebar: {
+            configLayouts: [{ default: segmentsLayout("group-layout") }],
+            configLayoutTreePositions: [1],
+            default: null,
+            error: null,
+            layout: { default: segmentsLayout("slot-layout") },
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["(a)", "sub"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/");
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|(a)|sub"');
+    expect(html).toContain('data-slot-layout="(a)|sub"');
+    expect(html).toContain('data-group-layout="sub"');
+  });
+
   it("positions nested named-slot loading boundaries inside co-located layouts", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),

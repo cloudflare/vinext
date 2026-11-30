@@ -2142,6 +2142,30 @@ export function buildAppPageElements<
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
       }
+      // As in Next.js, a layout inside the slot sees only the segments below
+      // it. The provider around the whole slot covers its root layout.
+      if (
+        layoutEntriesAtPosition.length > 0 &&
+        treePosition > 0 &&
+        !hasSlotTreeOverride &&
+        slotRouteSegments
+      ) {
+        slotElement = (
+          <LayoutSegmentProvider
+            providerId={`${slotId}:${treePosition}`}
+            segmentMap={{
+              children: resolveAppPageLayoutSegmentProviderSegments(
+                slotRouteSegments,
+                treePosition,
+                slotParams,
+              ),
+            }}
+            slotIds={{ children: slotId }}
+          >
+            {slotElement}
+          </LayoutSegmentProvider>
+        );
+      }
     }
 
     const unalignedBfcacheSegment = nestedBfcacheSegments.find(
