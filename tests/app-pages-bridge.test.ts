@@ -1057,6 +1057,31 @@ describe("renderPagesFallback", () => {
       });
     });
 
+    it("routes on when the rejecting page leaves the request body unread", async () => {
+      const renderPage = vi.fn<NonNullable<PagesEntry["renderPage"]>>(
+        async (pagesRequest, _url, _query, _ctx, _middlewareHeaders, renderOptions) =>
+          renderOptions?.noFallbackRoutes?.includes(closed.route.pattern)
+            ? new Response(`rest: ${await pagesRequest.text()}`)
+            : rejection(),
+      );
+      const postRequest = new Request("http://localhost/closed/unlisted", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          url: new URL(postRequest.url),
+        },
+        entry(renderPage),
+      );
+
+      await expect(response?.text()).resolves.toBe("rest: payload");
+    });
+
     // The Pages request pipeline drops the same marker from staged headers.
     it("keeps a middleware-staged marker off an ordinary 404", async () => {
       const renderPage = vi.fn(() => new Response("not found", { status: 404 }));

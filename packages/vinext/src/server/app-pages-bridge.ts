@@ -391,7 +391,9 @@ export async function renderPagesFallback(
       // route of either router, then the remaining rewrites, then the App
       // not-found page. The rejecting page no longer owns the request.
       await pagesRes.body?.cancel();
-      if (!renderRequest.bodyUsed) await renderRequest.body?.cancel();
+      // Best effort: a tee branch's cancel settles only once the original the
+      // next route reads is consumed too, so awaiting it would hang.
+      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
       noFallbackRoutes.add(pageMatch.route.pattern);
       lastRejectedPattern = pageMatch.route.pattern;
       resetRouteCacheability();

@@ -255,6 +255,36 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     });
   }, 120_000);
 
+  it("warms the RSC target of a rejected path a fallback rewrite may move to an App page", async () => {
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const manifest = await discoverPrerenderPathManifest({
+      root,
+      appDir: path.join(root, "app"),
+      pagesDir: path.join(root, "pages"),
+      rscBundlePath: path.join(root, "dist/server/index.js"),
+      includeCanonicalRsc: true,
+      requestRouting: "uncached-stage",
+      nextConfig: await resolveNextConfig({
+        async rewrites() {
+          return {
+            beforeFiles: [],
+            afterFiles: [],
+            fallback: [{ source: "/only-closed/:id", destination: "/closed/app-listed" }],
+          };
+        },
+      }),
+      candidatePaths: ["/only-closed/unlisted"],
+    });
+
+    expect(manifest?.routePatterns?.["/only-closed/unlisted"]).toMatchObject({
+      kind: "pages-page",
+      pattern: "/only-closed/:id",
+    });
+    expect(manifest?.rscPaths).toContain("/only-closed/unlisted");
+  }, 120_000);
+
   it("leaves a path the next Pages route lists to runtime instead of packaging it", async () => {
     const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
     const result = await runPrerender({ root, concurrency: 1 });

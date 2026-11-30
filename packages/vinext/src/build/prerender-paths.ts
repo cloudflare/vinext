@@ -2079,8 +2079,20 @@ export async function discoverPrerenderPathManifest(
       : [],
   );
   for (const pathname of configuredCandidatePaths) {
+    const owner = appOwnedWarmPaths.routePatterns[pathname];
+    // A path every `fallback: false` page rejects keeps its rejecting page as a
+    // placeholder owner, while a fallback rewrite may move it to an App page.
     if (
-      appOwnedWarmPaths.routePatterns[pathname] ||
+      appDir &&
+      owner?.kind === "pages-page" &&
+      pagesWarmMetadata.exhaustedPaths.has(pathname) &&
+      routeMayResolveWarmPathSet.has(pathname) &&
+      !appOwnedWarmPaths.rscPaths.includes(pathname)
+    ) {
+      appOwnedWarmPaths.rscPaths.push(pathname);
+    }
+    if (
+      owner ||
       (!routeMayResolveWarmPathSet.has(pathname) &&
         !requestStageMayTerminateWarmPathSet.has(pathname))
     ) {
