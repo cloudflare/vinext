@@ -1082,6 +1082,31 @@ describe("renderPagesFallback", () => {
       await expect(response?.text()).resolves.toBe("rest: payload");
     });
 
+    it("releases the request body when it returns the rejection to the request stage", async () => {
+      const postRequest = new Request("http://localhost/closed/unlisted", {
+        body: "payload",
+        method: "POST",
+      });
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          noFallbackRoutes: new Set(),
+          request: postRequest,
+          returnNoFallbackRejection: true,
+          url: new URL(postRequest.url),
+        },
+        entry(vi.fn(rejection)),
+      );
+
+      expect(response?.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(true);
+      // The request stage routes on with its own copy of the body.
+      await expect(postRequest.body?.getReader().read()).resolves.toEqual({
+        done: true,
+        value: undefined,
+      });
+    });
+
     // The Pages request pipeline drops the same marker from staged headers.
     it("keeps a middleware-staged marker off an ordinary 404", async () => {
       const renderPage = vi.fn(() => new Response("not found", { status: 404 }));

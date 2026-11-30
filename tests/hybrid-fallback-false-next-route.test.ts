@@ -255,7 +255,9 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     });
   }, 120_000);
 
-  it("warms the RSC target of a rejected path a fallback rewrite may move to an App page", async () => {
+  // The fallback rewrite may end at a Route Handler, whose response is no RSC
+  // payload, so the rejecting page's placeholder warms no RSC target.
+  it("warms no RSC target for a rejected path a fallback rewrite moves", async () => {
     const { discoverPrerenderPathManifest } =
       await import("../packages/vinext/src/build/prerender-paths.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
@@ -271,7 +273,7 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
           return {
             beforeFiles: [],
             afterFiles: [],
-            fallback: [{ source: "/only-closed/:id", destination: "/closed/app-listed" }],
+            fallback: [{ source: "/only-closed/:id", destination: "/gen/x/y/handler-gen" }],
           };
         },
       }),
@@ -282,7 +284,7 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
       kind: "pages-page",
       pattern: "/only-closed/:id",
     });
-    expect(manifest?.rscPaths).toContain("/only-closed/unlisted");
+    expect(manifest?.rscPaths ?? []).not.toContain("/only-closed/unlisted");
   }, 120_000);
 
   it("leaves a path the next Pages route lists to runtime instead of packaging it", async () => {

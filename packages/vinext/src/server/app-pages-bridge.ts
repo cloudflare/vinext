@@ -386,14 +386,18 @@ export async function renderPagesFallback(
       pagesRes.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER) ===
         pagesNoFallbackHeaderValue(pageMatch.route.pattern)
     ) {
-      if (returnNoFallbackRejection) return pagesRes;
+      // Best effort: a tee branch's cancel settles only once the original the
+      // next route reads is consumed too, so awaiting it would hang.
+      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
+      if (returnNoFallbackRejection) {
+        // The request stage routes on with its own copy of the body.
+        if (rendersOnCopy) void request.body?.cancel().catch(() => {});
+        return pagesRes;
+      }
       // Next.js routes the request on without the page, to the next matching
       // route of either router, then the remaining rewrites, then the App
       // not-found page. The rejecting page no longer owns the request.
       await pagesRes.body?.cancel();
-      // Best effort: a tee branch's cancel settles only once the original the
-      // next route reads is consumed too, so awaiting it would hang.
-      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
       noFallbackRoutes.add(pageMatch.route.pattern);
       lastRejectedPattern = pageMatch.route.pattern;
       resetRouteCacheability();

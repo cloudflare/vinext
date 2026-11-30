@@ -1131,6 +1131,31 @@ describe("Pages Worker request stage", () => {
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
 
+  it("releases the retained request body once a page that may reject answers", async () => {
+    mocks.matchPageRoute.mockImplementation(() => ({
+      route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" },
+    }));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async (request) => new Response(`slug: ${await request.text()}`),
+    );
+    const cancel = vi.spyOn(ReadableStream.prototype, "cancel");
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/listed", { body: "payload", method: "POST" }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      await expect(response.text()).resolves.toBe("slug: payload");
+      // The page read its copy; the retained source branch is cancelled.
+      expect(cancel).toHaveBeenCalled();
+    } finally {
+      cancel.mockRestore();
+    }
+  });
+
   it("classifies a probe that resumes past a rejecting page to an external rewrite", async () => {
     // The rejection is internal transport, so routing that then ends in this
     // stage still answers the probe with its envelope.

@@ -682,6 +682,16 @@ async function handleRequestImpl(
             sharedOuterPolicyHeaders = null;
             return response;
           }
+          // The page answered on its copy, so nothing reads the replay source
+          // unless a route-miss render may still be followed by another one.
+          if (
+            stageRequest !== req &&
+            options?.reportNoFallback === true &&
+            options.renderErrorPageOnMiss !== false &&
+            !req.bodyUsed
+          ) {
+            void req.body?.cancel().catch(() => {});
+          }
           const consumed = consumePagesResponseStagePolicyOwner(response);
           if (cache === "shared") {
             if (isSharedStaticPage && stagedHeaders) {
