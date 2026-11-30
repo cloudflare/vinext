@@ -13,8 +13,9 @@ import { frameworkTracer } from "./tracer.js";
 
 /**
  * The trace context the middleware span and the downstream request (the
- * render) share as their parent, and the request headers as the middleware
- * received them.
+ * render) share as their parent, unless the middleware sets the render's
+ * `traceparent` itself, and the request headers as the middleware received
+ * them.
  */
 export type MiddlewareTraceContext = {
   /** Whether the middleware inserted the `Next.request` root span. */
