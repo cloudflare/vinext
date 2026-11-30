@@ -133,6 +133,11 @@ export class AppRouterScrollTargetInner extends React.Component<{
    * so as in Next.js it can't take the navigation's scroll.
    */
   element?: unknown;
+  /**
+   * Whether taking the scroll also focuses the target. A parallel slot's
+   * target leaves focus where it is, as Next.js 16.4.6 does for every segment.
+   */
+  focus?: boolean;
 }> {
   scheduledCommitId: number | null = null;
   trackedCommitId: number | null = null;
@@ -207,7 +212,7 @@ export class AppRouterScrollTargetInner extends React.Component<{
     disableSmoothScrollDuringRouteTransition(() => {
       scrollToElement(target, consumed.hash);
     });
-    target.focus();
+    if (this.props.focus !== false) target.focus();
   };
 
   componentDidMount() {
@@ -243,19 +248,26 @@ export function AppRouterScrollCommitProvider({
 
 export function AppRouterScrollTarget({
   children,
+  focus,
   slotId,
 }: {
   children: React.ReactNode;
+  /** Whether taking the scroll also focuses the target. Defaults to true. */
+  focus?: boolean;
   /** The slot whose element this target wraps. */
   slotId?: string;
 }) {
   const commitId = React.useContext(AppRouterScrollCommitContext);
   const elements = React.useContext(ElementsContext);
   if (slotId === undefined) {
-    return <AppRouterScrollTargetInner commitId={commitId}>{children}</AppRouterScrollTargetInner>;
+    return (
+      <AppRouterScrollTargetInner commitId={commitId} focus={focus}>
+        {children}
+      </AppRouterScrollTargetInner>
+    );
   }
   return (
-    <AppRouterScrollTargetInner commitId={commitId} element={elements[slotId]}>
+    <AppRouterScrollTargetInner commitId={commitId} element={elements[slotId]} focus={focus}>
       {children}
     </AppRouterScrollTargetInner>
   );

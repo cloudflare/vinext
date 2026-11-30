@@ -22,3 +22,19 @@ test("only scrolls to the parallel route that was navigated to", async ({ page }
   // navigation rendered, so the page keeps its scroll position.
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(position);
 });
+
+// Next.js v16.4.6 layout-router's InnerScrollHandler "intentionally leaves
+// focus untouched" (test/e2e/app-dir/navigation-focus keeps focus on the link),
+// so a slot whose first node is focusable doesn't take focus from the link.
+test("leaves focus on the link when the navigated parallel route is focusable", async ({
+  page,
+}) => {
+  await page.goto(`${BASE}/parallel-scroll`);
+  await waitForAppRouterHydration(page);
+
+  await page.click('[href="/parallel-scroll/focusable"]');
+  await expect(page.locator("#modal-input")).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute("href") ?? null))
+    .toBe("/parallel-scroll/focusable");
+});

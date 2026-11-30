@@ -779,7 +779,10 @@ function createAppPageParallelSlotEntries<
         ) : (
           // As in Next.js, each segment the navigation renders can take its
           // scroll, so a navigation that only changes a slot scrolls to it.
-          <AppRouterScrollTarget slotId={slotId}>{slotElement}</AppRouterScrollTarget>
+          // Next.js 16.4.6 leaves focus where it is, so the slot doesn't take it.
+          <AppRouterScrollTarget focus={false} slotId={slotId}>
+            {slotElement}
+          </AppRouterScrollTarget>
         )}
       </LayoutSegmentProvider>
     );

@@ -10,6 +10,7 @@ export default function Page() {
         }}
       ></div>
       <Link href="/parallel-scroll/nav">nav</Link>
+      <Link href="/parallel-scroll/focusable">focusable</Link>
     </div>
   );
 }
