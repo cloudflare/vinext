@@ -710,6 +710,31 @@ describe("app page request helpers", () => {
     ).toBe(true);
   });
 
+  // Next.js treats an optional catch-all a generated row leaves out as a
+  // fallback param, so the row doesn't generate a request leaving it out.
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+  it("doesn't generate a request from a row without its optional catch-all", async () => {
+    const routeParamNames = {
+      optionalCatchAllParamNames: ["path"],
+      paramNames: ["locale", "path"],
+    };
+
+    await expect(
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams: () => [{ locale: "en" }],
+        params: { locale: "en" },
+        routeParamNames,
+      }),
+    ).resolves.toMatchObject({ isGenerated: false });
+    await expect(
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams: () => [{ locale: "en", path: [] }],
+        params: { locale: "en" },
+        routeParamNames,
+      }),
+    ).resolves.toMatchObject({ isGenerated: true });
+  });
+
   it("calls each generator once per parent across concurrent lookups sharing a memo", async () => {
     const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
     const localeGenerateStaticParams = vi.fn(async () => {
