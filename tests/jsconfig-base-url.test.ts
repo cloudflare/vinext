@@ -270,6 +270,23 @@ describe("jsconfig.json baseUrl", () => {
     });
   });
 
+  // Vite tries `cts-only.cts` for `cts-only.cjs` even though `.cts` isn't a
+  // default resolve extension, and `path.join` normalizes `missing/..` away.
+  it("looks up ids that Vite rewrites before resolving them", async () => {
+    const resolveId = createResolvedBaseUrlPlugin();
+    const resolve = vi.fn(async (id: string) => (path.isAbsolute(id) ? { id } : null));
+    const importer = path.join(FIXTURE, "pages/hello.js");
+    for (const [id, candidate] of [
+      ["cts-only.cjs", "cts-only.cjs"],
+      ["missing/../components/world", "components/world"],
+    ]) {
+      const expected = { id: toSlash(path.join(FIXTURE, candidate)) };
+      expect(await resolveId.handler.call(resolveContext(resolve), id, importer, {})).toEqual(
+        expected,
+      );
+    }
+  });
+
   // Bare imports such as `react` far outnumber the ones under baseUrl, so the
   // baseUrl lookup (a resolve through every other plugin) only runs when the
   // id's first segment, or a single-segment id with a resolve extension,

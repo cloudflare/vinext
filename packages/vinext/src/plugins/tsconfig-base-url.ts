@@ -68,24 +68,42 @@ function readBaseUrlEntries(dir: string, previous: BaseUrlEntries | null): BaseU
   return { dir, mtimeMs, names: new Set(names.map((name) => name.toLowerCase())) };
 }
 
+// `.` or `..` path segments, which `path.join(baseUrl, id)` normalizes away.
+const DOT_SEGMENT_RE = /(?:^|\/)\.\.?(?:\/|$)/;
+
+// The TypeScript sources Vite tries for a written JavaScript extension before
+// `resolve.extensions`, whatever that list holds (vite `tryCleanFsResolve`).
+const JS_TO_TS_EXTENSIONS: Record<string, readonly string[]> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
+};
+
 // Whether `id` can name a file or directory under baseUrl: its first segment
 // is an entry there or, for a single-segment id, a file with a resolve
 // extension is (also with the id's own extension swapped, as Vite resolves
-// `constants.js` to `constants.ts`). This is far cheaper than a resolve
-// through every plugin for each bare import that isn't under baseUrl
-// (`react`, `next/link`, ...).
+// `constants.js` to `constants.ts`). Ids with `.`/`..` segments always get the
+// lookup. This is far cheaper than a resolve through every plugin for each
+// bare import that isn't under baseUrl (`react`, `next/link`, ...).
 function mayResolveUnderBaseUrl(
   names: ReadonlySet<string>,
   id: string,
   extensions: readonly string[],
 ): boolean {
   const request = id.replace(QUERY_OR_HASH_RE, "").toLowerCase();
+  if (DOT_SEGMENT_RE.test(request)) return true;
   const slash = request.indexOf("/");
   if (names.has(slash === -1 ? request : request.slice(0, slash))) return true;
   if (slash !== -1) return false;
   const dot = request.lastIndexOf(".");
-  const stems = dot > 0 ? [request, request.slice(0, dot)] : [request];
-  return stems.some((stem) => extensions.some((ext) => names.has(stem + ext.toLowerCase())));
+  if (dot <= 0) return extensions.some((ext) => names.has(request + ext.toLowerCase()));
+  const stem = request.slice(0, dot);
+  const candidates = [
+    ...extensions.flatMap((ext) => [request + ext, stem + ext]),
+    ...(JS_TO_TS_EXTENSIONS[request.slice(dot)] ?? []).map((ext) => stem + ext),
+  ];
+  return candidates.some((candidate) => names.has(candidate.toLowerCase()));
 }
 
 function sameBaseUrlConfig(
