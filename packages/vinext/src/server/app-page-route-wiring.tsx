@@ -751,6 +751,7 @@ function createAppPageParallelSlotEntries<
     slotKey: string,
     slotName: string,
   ) => AppPageSlotOverride<TModule> | undefined,
+  isPrefetchLoadingShell: boolean,
 ): Readonly<Record<string, ReactNode>> | undefined {
   const parallelSlots: Record<string, ReactNode> = {};
 
@@ -770,9 +771,16 @@ function createAppPageParallelSlotEntries<
     const slotSegments = routeSegments
       ? resolveAppPageLayoutSegmentProviderSegments(routeSegments, 0, slotParams)
       : [];
+    const slotElement = <Slot id={slotId} />;
     parallelSlots[slotName] = (
       <LayoutSegmentProvider providerId={slotId} segmentMap={{ children: slotSegments }}>
-        <Slot id={slotId} />
+        {isPrefetchLoadingShell ? (
+          slotElement
+        ) : (
+          // As in Next.js, each segment the navigation renders can take its
+          // scroll, so a navigation that only changes a slot scrolls to it.
+          <AppRouterScrollTarget slotId={slotId}>{slotElement}</AppRouterScrollTarget>
+        )}
       </LayoutSegmentProvider>
     );
   }
@@ -1023,10 +1031,48 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
   );
 }
 
+/**
+ * Drops the named slots of a segment without a layout. As in Next.js, such a
+ * segment renders only its children, so its slots render nowhere: the layout
+ * above it renders its own slots, even ones with the same name. The slots'
+ * pages still give the segment its URLs.
+ */
+function withoutLayoutlessSegmentSlots<
+  TModule extends AppPageModule,
+  TErrorModule extends AppPageErrorModule,
+>(
+  route: AppPageRouteWiringRoute<TModule, TErrorModule>,
+  slotOverrides: Readonly<Record<string, unknown>> | null | undefined,
+): AppPageRouteWiringRoute<TModule, TErrorModule> {
+  if (!route.slots) return route;
+  const layoutTreePositions = route.layoutTreePositions ?? [];
+  const lastLayoutIndex = (route.layouts ?? []).length - 1;
+  const slots = Object.entries(route.slots).filter(([slotKey, slot]) => {
+    if (slot.name === "children" || slot.ownerTreePosition == null) return true;
+    // An intercepting route fills its slot through an override, which keeps
+    // rendering beside the closest layout.
+    if (slotOverrides?.[slotKey] || slotOverrides?.[slot.name]) return true;
+    const layoutIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : lastLayoutIndex;
+    const layoutTreePosition = layoutTreePositions[layoutIndex];
+    return layoutTreePosition === undefined || layoutTreePosition === slot.ownerTreePosition;
+  });
+  return slots.length === Object.keys(route.slots).length
+    ? route
+    : { ...route, slots: Object.fromEntries(slots) };
+}
+
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
->(options: BuildAppPageElementsOptions<TModule, TErrorModule>): AppElements {
+>(buildOptions: BuildAppPageElementsOptions<TModule, TErrorModule>): AppElements {
+  const routeWithRenderedSlots = withoutLayoutlessSegmentSlots(
+    buildOptions.route,
+    buildOptions.slotOverrides,
+  );
+  const options =
+    routeWithRenderedSlots === buildOptions.route
+      ? buildOptions
+      : { ...buildOptions, route: routeWithRenderedSlots };
   const renderIdentity = options.renderIdentity;
   const interceptionContext =
     renderIdentity?.interceptionContext ?? options.interceptionContext ?? null;
@@ -2233,7 +2279,9 @@ export function buildAppPageElements<
     // loading.js is used`) and again when the final content commits — rather than
     // relying on a raw post-navigation scrollTo fallback that only runs after the
     // streamed content resolves.
-    routeChildren = <AppRouterScrollTarget>{routeChildren}</AppRouterScrollTarget>;
+    routeChildren = (
+      <AppRouterScrollTarget slotId={pageElementId}>{routeChildren}</AppRouterScrollTarget>
+    );
   }
 
   const lastLayoutErrorModule =
@@ -2624,6 +2672,7 @@ export function buildAppPageElements<
               options.route,
               getEffectiveSlotParams,
               resolveSlotOverride,
+              isPrefetchLoadingShell,
             )}
           >
             {keepsSegmentLevelLists ? (

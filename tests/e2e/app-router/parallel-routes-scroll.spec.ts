@@ -1,0 +1,24 @@
+// Ported from Next.js v16.4.6:
+// test/e2e/app-dir/parallel-routes-and-interception/parallel-routes-and-interception.test.ts
+// ("should only scroll to the parallel route that was navigated to")
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/parallel-routes-and-interception/parallel-routes-and-interception.test.ts
+
+import { expect, test } from "@playwright/test";
+import { waitForAppRouterHydration } from "../helpers";
+
+const BASE = process.env.VINEXT_E2E_BASE_URL ?? "http://localhost:4174";
+
+test("only scrolls to the parallel route that was navigated to", async ({ page }) => {
+  await page.goto(`${BASE}/parallel-scroll`);
+  await waitForAppRouterHydration(page);
+
+  await page.evaluate(() => window.scrollTo(0, 1000));
+  const position = await page.evaluate(() => window.scrollY);
+  expect(position).toBeGreaterThan(0);
+
+  await page.click('[href="/parallel-scroll/nav"]');
+  await expect(page.locator("#modal")).toBeVisible();
+  // The children page stays mounted and the modal slot is the only segment the
+  // navigation rendered, so the page keeps its scroll position.
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(position);
+});
