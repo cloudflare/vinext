@@ -2006,6 +2006,34 @@ describe("app page dispatch", () => {
         },
       );
 
+      // Ported from Next.js: test/e2e/app-dir/segment-cache/static-shell-vary-params-regression
+      // A path the build generated answers the shell prefetch with its own
+      // render, so its page content is there and its vary params key it.
+      it("renders a generated path's App Shell with its params", async () => {
+        const fallbackParamNames: string[][] = [];
+        const { options } = createStaticShellOptions({
+          async buildPageElement() {
+            fallbackParamNames.push([...(getPprFallbackShellState()?.fallbackParamNames ?? [])]);
+            return React.createElement("main", null, "page");
+          },
+          cleanPathname: "/en/uk/posts/1",
+          params: { id: "1", lang: "en", region: "uk" },
+          renderedConcreteUrlPaths: new Set(["/en/uk/posts/1"]),
+          renderMode: APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL,
+          request: new Request("https://example.test/en/uk/posts/1"),
+          rootParams: { lang: "en" },
+          route: createRoute({
+            isDynamic: true,
+            params: ["lang", "region", "id"],
+            pattern: "/:lang/:region/posts/:id",
+            routeSegments: ["[lang]", "[region]", "posts", "[id]"],
+          }),
+        });
+
+        await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options));
+        expect(fallbackParamNames).toEqual([[]]);
+      });
+
       it("keeps both in the static shell", async () => {
         const seen: string[] = [];
         const { options, isrSetFallbackShell } = createStaticShellOptions({

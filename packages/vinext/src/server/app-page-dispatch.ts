@@ -1327,10 +1327,16 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
   // params left to holes, so it's the shell of every path that shares those.
   // A root param stays concrete: the root layout may read it, and a locale's
   // shell must not answer another locale (vercel/next.js@643e34a).
+  // A path the build generated has its own prerender, which Next.js answers a
+  // shell prefetch with (a static response the client rewinds to the shell,
+  // segment-cache/cache.ts), so its params render concretely and the vary
+  // params the render reports decide which URLs share it. Ref:
+  // test/e2e/app-dir/segment-cache/static-shell-vary-params-regression.
   const rootParamNames = new Set(Object.keys(options.rootParams ?? {}));
+  const isGeneratedPath = options.renderedConcreteUrlPaths?.has(pathname) === true;
   const pprFallbackShell = {
     fallbackParamNames:
-      prefetchStage === "shell" && !isRuntimePrefetch
+      prefetchStage === "shell" && !isRuntimePrefetch && !isGeneratedPath
         ? route.params.filter((name) => !rootParamNames.has(name))
         : [],
     ...(isRuntimePrefetch ? { isRuntimePrefetch: true } : {}),
