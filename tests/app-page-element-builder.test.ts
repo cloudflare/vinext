@@ -2292,7 +2292,7 @@ describe("buildPageElements", () => {
       "modal@(shell)/@outer/sub/@modal",
     );
     const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
-    expect(html).toContain('data-modal-segments="before|foo|1"');
+    expect(html).toContain('data-modal-segments="(__SLOT__)|before|foo|1"');
     expect(interceptedSegments).toEqual(["before", "[username]", "[id]"]);
     expect(
       resolveInterceptedSlotIdentitySegments(

@@ -1,0 +1,78 @@
+// Expected values probed against Next.js 16.4.6 (`next build` + `next start`,
+// with webpack and with Turbopack) on the same app tree. A slot's segments
+// start at the slot directory's `(__SLOT__)` segment. A default.tsx in a slot's
+// or the children's place is one `__DEFAULT__` segment, which
+// useSelectedLayoutSegment() reports as null.
+
+import { expect, test, type Page } from "@playwright/test";
+import { waitForAppRouterHydration } from "../helpers";
+
+const BASE = `${process.env.VINEXT_E2E_BASE_URL ?? "http://localhost:4174"}/parallel-slot-segments`;
+
+async function expectSegments(page: Page, expected: Record<string, string>) {
+  for (const [id, text] of Object.entries(expected)) {
+    await expect(page.locator(`#${id}`)).toHaveText(text);
+  }
+}
+
+test.describe("useSelectedLayoutSegments for named slots", () => {
+  test("a slot's root page and a slot's default", async ({ page }) => {
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await expectSegments(page, {
+      "layout-children": "[] null",
+      "layout-modal": '["__DEFAULT__"] null',
+      "layout-side": '["(__SLOT__)"] "(__SLOT__)"',
+      "side-layout-children": "[] null",
+    });
+  });
+
+  test("a slot page inside a route group", async ({ page }) => {
+    await page.goto(`${BASE}/grp`);
+    await expectSegments(page, {
+      "layout-children": '["grp"] "grp"',
+      "layout-side": '["(__SLOT__)","(g)","grp"] "grp"',
+      "side-layout-children": '["(g)","grp"] "(g)"',
+    });
+  });
+
+  test("a slot catch-all page", async ({ page }) => {
+    await page.goto(`${BASE}/cat/a/b`);
+    await expectSegments(page, {
+      "layout-children": '["cat","a/b"] "cat"',
+      "layout-side": '["(__SLOT__)","cat","a/b"] "a/b"',
+      "side-layout-children": '["cat","a/b"] "cat"',
+    });
+  });
+
+  test("children rendering their default beside a slot page", async ({ page }) => {
+    await page.goto(`${BASE}/onlyside`);
+    await expectSegments(page, {
+      "layout-children": '["__DEFAULT__"] null',
+      "layout-modal": '["__DEFAULT__"] null',
+      "layout-side": '["(__SLOT__)","onlyside"] "onlyside"',
+      "side-layout-children": '["onlyside"] "onlyside"',
+    });
+  });
+
+  test("a hard load of a URL a slot only intercepts", async ({ page }) => {
+    await page.goto(`${BASE}/foo/1`);
+    await expectSegments(page, {
+      "layout-children": '["foo","1"] "foo"',
+      "layout-modal": '["__DEFAULT__"] null',
+      "layout-side": '["__DEFAULT__"] null',
+    });
+  });
+
+  test("an intercepted dynamic slot page after a soft navigation", async ({ page }) => {
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await page.click("#to-intercepted");
+    await expect(page.locator("p", { hasText: "modal-intercepted" })).toBeVisible();
+    await expectSegments(page, {
+      "layout-children": "[] null",
+      "layout-modal": '["(__SLOT__)","foo","1"] "1"',
+      "layout-side": '["(__SLOT__)"] "(__SLOT__)"',
+    });
+  });
+});

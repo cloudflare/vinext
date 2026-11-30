@@ -795,56 +795,66 @@ describe("App Router integration", () => {
   // Ported from Next.js: test/e2e/app-dir/parallel-routes-use-selected-layout-segment
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/parallel-routes-use-selected-layout-segment
 
-  it("useSelectedLayoutSegments('team') returns [] when slot page is at root", async () => {
-    // On /dashboard, @team/page.tsx is active — page at slot root means no child segments
+  // Probed against Next.js 16.4.6 (webpack and Turbopack): a slot's segments
+  // start at the slot directory's `(__SLOT__)` segment, so a slot root page
+  // selects `(__SLOT__)` itself, and a slot showing its default is one
+  // `__DEFAULT__` segment that useSelectedLayoutSegment() reports as null.
+  it("useSelectedLayoutSegments('team') returns the slot segment when slot page is at root", async () => {
+    // On /dashboard, @team/page.tsx is active
     const res = await fetch(`${baseUrl}/dashboard`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([]);
-    expect(textContentByTestId(html, "team-segment")).toBe("null");
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["(__SLOT__)"]);
+    expect(textContentByTestId(html, "team-segment")).toBe("(__SLOT__)");
   });
 
-  it("useSelectedLayoutSegments('analytics') returns [] when slot page is at root", async () => {
+  it("useSelectedLayoutSegments('analytics') returns the slot segment when slot page is at root", async () => {
     const res = await fetch(`${baseUrl}/dashboard`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual([]);
+    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual(["(__SLOT__)"]);
   });
 
   it("useSelectedLayoutSegments('team') returns slot sub-route segments", async () => {
     // On /dashboard/members, @team/members/page.tsx is active
-    // useSelectedLayoutSegments("team") should return ["members"]
+    // useSelectedLayoutSegments("team") should return ["(__SLOT__)", "members"]
     const res = await fetch(`${baseUrl}/dashboard/members`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["members"]);
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([
+      "(__SLOT__)",
+      "members",
+    ]);
     expect(textContentByTestId(html, "team-segment")).toBe("members");
   });
 
   it("useSelectedLayoutSegment('team') returns the leaf segment for nested slot routes", async () => {
     // Mirrors Next.js @auth/reset/withEmail coverage:
-    // useSelectedLayoutSegments("team") should return ["members", "profile"],
+    // useSelectedLayoutSegments("team") should return ["(__SLOT__)", "members", "profile"],
     // while useSelectedLayoutSegment("team") should return "profile".
     const res = await fetch(`${baseUrl}/dashboard/members/profile`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
     expect(html).toContain('data-testid="team-member-profile-page"');
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["members", "profile"]);
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([
+      "(__SLOT__)",
+      "members",
+      "profile",
+    ]);
     expect(textContentByTestId(html, "team-segment")).toBe("profile");
   });
 
-  it("useSelectedLayoutSegments('analytics') returns [] when slot shows default on sub-route", async () => {
+  it("useSelectedLayoutSegments('analytics') returns the default segment when slot shows default on sub-route", async () => {
     // On /dashboard/members, @analytics shows default.tsx (no members page)
-    // useSelectedLayoutSegments("analytics") should return [] (fallback)
     const res = await fetch(`${baseUrl}/dashboard/members`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual([]);
+    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual(["__DEFAULT__"]);
   });
 
   it("useSelectedLayoutSegments() (default children) still returns correct segments after migration", async () => {

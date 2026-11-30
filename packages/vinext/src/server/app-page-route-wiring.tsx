@@ -81,6 +81,7 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import {
+  APP_PAGE_DEFAULT_SEGMENT_KEY,
   APP_PAGE_SEGMENT_KEY,
   resolveAppPageChildSegments,
   resolveAppPageSegmentStateKey,
@@ -607,9 +608,33 @@ function resolveAppPageLayoutSegmentProviderSegments(
   routeSegments: readonly string[],
   treePosition: number,
   params: AppPageParams,
+  rendersDefault = false,
 ): string[] {
   const segments = resolveAppPageChildSegments(routeSegments, treePosition, params);
-  return segments.at(-1) === APP_PAGE_SEGMENT_KEY ? segments.slice(0, -1) : segments;
+  const withoutPage = segments.at(-1) === APP_PAGE_SEGMENT_KEY ? segments.slice(0, -1) : segments;
+  // As in Next.js, a default.tsx in the page's place is its own `__DEFAULT__`
+  // segment, so the layouts above it see that segment where the page would be.
+  return rendersDefault ? [...withoutPage, APP_PAGE_DEFAULT_SEGMENT_KEY] : withoutPage;
+}
+
+/**
+ * A named slot's segments as the layout rendering the slot sees them. As in
+ * Next.js, the slot directory is a `(__SLOT__)` segment ahead of the slot
+ * page's own segments, and a slot rendering its default.tsx is one
+ * `__DEFAULT__` segment.
+ */
+function resolveAppPageNamedSlotSegments(
+  slotRouteSegments: readonly string[] | null | undefined,
+  rendersDefault: boolean,
+  params: AppPageParams,
+): string[] {
+  if (slotRouteSegments) {
+    return [
+      APP_PAGE_SLOT_SEGMENT_KEY,
+      ...resolveAppPageLayoutSegmentProviderSegments(slotRouteSegments, 0, params),
+    ];
+  }
+  return rendersDefault ? [APP_PAGE_DEFAULT_SEGMENT_KEY] : [];
 }
 
 function createAppPageErrorEntries<TErrorModule extends AppPageErrorModule>(
@@ -2583,6 +2608,7 @@ export function buildAppPageElements<
         options.route.childrenRouteSegments ?? routeSegments,
         layoutEntry.treePosition,
         options.matchedParams,
+        options.route.childrenSlot?.state === "default",
       ),
     };
     for (const [slotKey, slot] of Object.entries(options.route.slots ?? {})) {
@@ -2608,9 +2634,11 @@ export function buildAppPageElements<
         continue;
       }
       const slotRouteSegments = slotOverride?.routeSegments ?? slot.routeSegments;
-      segmentMap[slotName] = slotRouteSegments
-        ? resolveAppPageLayoutSegmentProviderSegments(slotRouteSegments, 0, slotParams)
-        : [];
+      segmentMap[slotName] = resolveAppPageNamedSlotSegments(
+        hasActiveSlotPage ? slotRouteSegments : null,
+        getDefaultExport(slot.default) !== null,
+        slotParams,
+      );
     }
 
     routeChildren = (

@@ -1297,6 +1297,12 @@ describe("app page route wiring helpers", () => {
       matchedParams: {},
       route: {
         childrenRouteSegments: ["dashboard"],
+        childrenSlot: {
+          id: "slot:children:/dashboard",
+          ownerTreePath: "/dashboard",
+          state: "default",
+          synthetic: true,
+        },
         error: null,
         errors: [null],
         layoutTreePositions: [1],
@@ -1326,8 +1332,56 @@ describe("app page route wiring helpers", () => {
 
     const html = await renderRouteEntry(elements, "route:/dashboard/members");
 
-    expect(html).toContain('data-segments=""');
-    expect(html).toContain('data-sidebar-segments="members"');
+    // As in Next.js, the default in the page's place is a `__DEFAULT__` segment
+    // and the slot's segments start at its `(__SLOT__)` directory segment.
+    expect(html).toContain('data-segments="__DEFAULT__"');
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|members"');
+  });
+
+  // Probed against Next.js 16.4.6 with webpack and Turbopack: a slot's
+  // segments start at its `(__SLOT__)` directory segment, and a slot rendering
+  // its default.tsx is one `__DEFAULT__` segment.
+  it.each([
+    { name: "a slot's root page", rendersPage: true, expected: "(__SLOT__)" },
+    { name: "a slot's default", rendersPage: false, expected: "__DEFAULT__" },
+  ])("gives the slot segments of $name", async ({ rendersPage, expected }) => {
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          sidebar: {
+            default: rendersPage ? null : { default: SlotPage },
+            page: rendersPage ? { default: SlotPage } : null,
+            routeSegments: rendersPage ? [] : null,
+            error: null,
+            layout: null,
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/");
+
+    expect(html).toContain(`data-sidebar-segments="${expected}"`);
   });
 
   it("omits mounted default-only named-slot state from soft-navigation providers", () => {
@@ -2792,7 +2846,7 @@ describe("app page route wiring helpers", () => {
     const html = await renderRouteEntry(elements, "route:/dashboard");
 
     expect(html).toContain('data-slot-page="override"');
-    expect(html).toContain('data-sidebar-segments="members|42"');
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|members|42"');
   });
 
   it("uses override route segments for intercepted named slots", async () => {
@@ -2842,7 +2896,10 @@ describe("app page route wiring helpers", () => {
       "LayoutSegmentProvider",
     );
 
-    expect(provider?.props.segmentMap).toEqual({ children: [], modal: ["foo", "1"] });
+    expect(provider?.props.segmentMap).toEqual({
+      children: [],
+      modal: ["(__SLOT__)", "foo", "1"],
+    });
     expect(provider?.props.providerId).toBe("layout:/");
   });
 
