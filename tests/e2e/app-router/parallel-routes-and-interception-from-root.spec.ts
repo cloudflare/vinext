@@ -28,9 +28,12 @@ test.describe("parallel-routes-and-interception-from-root", () => {
     await expect(page.locator("#locale-label")).toHaveText("Locale: en");
   });
 
-  test("direct visit to interception-only URL returns not found", async ({ page }) => {
+  // Next.js 16.4 requires a canonical route for every interception route, and
+  // a direct visit renders it.
+  test("direct visit to the intercepted URL renders its canonical page", async ({ page }) => {
     const response = await page.goto(`${BASE}/interception-from-root/en/intercepted`);
-    expect(response?.status()).toBe(404);
+    expect(response?.status()).toBe(200);
+    await expect(page.locator("h2")).toHaveText("Canonical page");
   });
 
   test("back navigation after interception returns to example page", async ({ page }) => {
