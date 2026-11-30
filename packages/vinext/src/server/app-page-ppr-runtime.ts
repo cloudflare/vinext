@@ -95,7 +95,10 @@ async function resolveEligibleFallbackShell<TRoute extends AppPageDispatchRoute>
   const generated = await runAppPageStaticGenerationWork(options, () =>
     resolveAppPageGeneratedStaticParams({
       generateStaticParams: options.generateStaticParams,
+      // As the routing check passes them, so both see the same generated params.
+      initialFetchCache: options.fetchCache ?? null,
       params,
+      rootParamNames: options.route.rootParamNames ?? [],
     }),
   );
   if (generated?.isGenerated) return null;
