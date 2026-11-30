@@ -437,6 +437,29 @@ describe("app page request helpers", () => {
     ).toBe(false);
   });
 
+  // A request to `/` on `/[[...path]]` leaves the optional catch-all out, and a
+  // row without it leaves it a fallback param, as in Next.js.
+  it("generates a request leaving out an optional catch-all only from a row with it empty", async () => {
+    const isGenerated = async (rows: Record<string, unknown>[]) =>
+      (
+        await runWithRequestContext(createRequestContext(), () =>
+          runStaticParamsCheckDetached(() =>
+            resolveAppPageGeneratedStaticParams({
+              generateStaticParams: async () => rows,
+              initialFetchCache: null,
+              params: {},
+              rootParamNames: [],
+              routeParamNames: { optionalCatchAllParamNames: ["path"], paramNames: ["path"] },
+            }),
+          ),
+        )
+      )?.isGenerated;
+
+    expect(await isGenerated([{ other: "x" }])).toBe(false);
+    expect(await isGenerated([{ path: ["docs"] }])).toBe(false);
+    expect(await isGenerated([{ path: [] }])).toBe(true);
+  });
+
   // A fallback shell keeping `a` and `b` serves /x/1/z when two slots give them.
   it("takes a shell's kept params from one agreeing row of each chain", () => {
     const params = { a: "x", b: "1", c: "z" };
