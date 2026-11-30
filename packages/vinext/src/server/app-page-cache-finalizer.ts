@@ -111,6 +111,8 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
    */
   status?: number;
   headers?: Record<string, string>;
+  /** Called when the render turns out dynamic, so its document isn't stored. */
+  onDynamicRender?: () => void;
   /** See FinalizeAppPageCacheabilityEvaluationOptions. Wins over `status`. */
   resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
   waitUntil?: (promise: Promise<void>) => void;
@@ -138,6 +140,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   interceptionId?: string | null;
   mountedSlotsHeader?: string | null;
   omitPendingDynamicCacheState?: boolean;
+  /** Called when the render turns out dynamic as its payload streams. */
+  onDynamicRender?: () => void;
   renderMode?: AppRscRenderMode;
   /**
    * The render's status, from its document's shell, and the page's document
@@ -440,6 +444,7 @@ export function finalizeAppPageHtmlCacheResponse(
         options.consumeDynamicUsage()
       ) {
         options.isrDebug?.("HTML cache write skipped (dynamic usage during render)", htmlKey);
+        options.onDynamicRender?.();
         return;
       }
 
@@ -595,6 +600,7 @@ export function scheduleAppPageRscCacheWrite(
 
       if (options.consumeDynamicUsage()) {
         options.isrDebug?.("RSC cache write skipped (dynamic usage during render)", rscKey);
+        options.onDynamicRender?.();
         return;
       }
 
