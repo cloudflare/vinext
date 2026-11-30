@@ -51,6 +51,44 @@ describe("app page head resolution", () => {
     await expect(prepared.metadata).resolves.toMatchObject({ title: "streamed page" });
   });
 
+  // Ported from Next.js: test/e2e/app-dir/unauthorized/default (the
+  // metadata-layout-unauthorized route). A layout's generateMetadata() throws,
+  // and the page below it doesn't read `parent`, so nothing awaits the parent
+  // metadata it would have read. That rejection must not float: during a
+  // prerender it killed the render worker.
+  it("leaves no floating rejection when an outer generateMetadata() throws", async () => {
+    const floating: unknown[] = [];
+    const onRejection = (reason: unknown) => floating.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      const failure = new Error("NEXT_UNAUTHORIZED");
+      const head = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        // The unauthorized convention's own head comes after the layout.
+        boundaryModule: { metadata: { title: "401" } },
+        boundaryParams: {},
+        errorConvention: "unauthorized",
+        layoutModules: [
+          { metadata: { title: "root" } },
+          {
+            async generateMetadata() {
+              throw failure;
+            },
+          },
+        ],
+        layoutTreePositions: [0, 1],
+        metadataRoutes: [],
+        params: {},
+        routePath: "/metadata-layout-unauthorized",
+        routeSegments: ["metadata-layout-unauthorized"],
+      });
+      await expect(head).rejects.toBe(failure);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(floating).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+
   it("reports whether the matched route has generated metadata", async () => {
     // Ported from Next.js: test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts

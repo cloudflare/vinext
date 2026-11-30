@@ -1139,6 +1139,13 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       const parentPromise = accumulatedEntriesPromise.then((entries) =>
         entries.length > 0 ? mergeParentMetadataEntries(entries) : {},
       );
+      // A segment reads its parent's metadata only if its generateMetadata()
+      // takes `parent`. When an outer one throws (a layout's notFound() or
+      // unauthorized()), this rejects with it, and nothing else awaits it: the
+      // error reaches the caller through `metadataPromises`, and a floating
+      // rejection here killed the prerender worker (Next.js's
+      // unauthorized-default and forbidden-default fixtures).
+      void parentPromise.catch(() => null);
       const metadataPromise = resolveModuleMetadata(
         source.moduleRoute,
         source.module,
