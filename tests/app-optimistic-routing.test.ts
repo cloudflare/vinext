@@ -15,6 +15,7 @@ import {
   getOptimisticPrefetchSourceKey,
   getOptimisticRouteTemplateKey,
   createShellMetadataKeeper,
+  isOptimisticRoutePredictionMismatch,
   keepOptimisticStreamingMetadata,
   matchOptimisticRouteManifestRoute,
   resolveOptimisticNavigationParamsForHref,
@@ -1693,6 +1694,110 @@ describe("optimistic route template store", () => {
     await laterPending;
     expect(store.templates.get(template.routeId)).toBe(template);
     expect(store.hasSource("source:/posts/1")).toBe(true);
+  });
+
+  it("stops predicting a retired route and never learns it again", async () => {
+    // Next.js marks the pattern with hasDynamicRewrite (markRouteEntryAsDynamicRewrite
+    // in segment-cache/cache.ts), and discoverKnownRoutePart keeps that pattern.
+    const store = createOptimisticRouteTemplateStore();
+    const retired = storedTemplate("route:/:locale/datasets/:id");
+    const other = storedTemplate("route:/posts/[id]");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    await store.learn("source:/en/datasets/x+slots", async () => ({
+      key: "retired-with-slots",
+      template: retired,
+    }));
+    await store.learn("source:/posts/1", async () => ({ key: "other", template: other }));
+
+    store.retire(retired.routeId, store.getRetirementEpoch());
+
+    expect([...store.templates.keys()]).toEqual(["other"]);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // Nor from the same prefetch learned again after a clear (a refresh or a
+    // server action), which Next.js's known routes survive too.
+    store.clear();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.size).toBe(0);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // An HMR refresh resets them, as Next.js's resetKnownRoutes does.
+    store.clear();
+    store.forgetRetiredRoutes();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.get("retired")).toBe(retired);
+  });
+
+  it("drops a learning of a retired route that was in flight", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const learning = deferredLearning();
+    const pending = store.learn("source:/en/datasets/x", learning.learnTemplate);
+
+    store.retire("route:/:locale/datasets/:id", store.getRetirementEpoch());
+    learning.resolve(storedTemplate("route:/:locale/datasets/:id"));
+    await pending;
+
+    expect(store.templates.size).toBe(0);
+  });
+
+  it("ignores a retirement predicted before an HMR refresh reset the retired routes", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const template = storedTemplate("route:/:locale/datasets/:id");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    const epochBeforeHmr = store.getRetirementEpoch();
+
+    // The navigation's payload resolves after the HMR refresh.
+    store.clear();
+    store.forgetRetiredRoutes();
+    store.retire(template.routeId, epochBeforeHmr);
+
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    expect(store.templates.get("datasets")).toBe(template);
+  });
+});
+
+describe("isOptimisticRoutePredictionMismatch", () => {
+  // app/[locale]/[...rest] and app/[locale]/datasets/[id], with middleware
+  // rewriting `/x` to `/ja/x`. The payload names the route the server matched
+  // (`routeGraphId`, #4734), so no pathname is matched again.
+  const payload = (renderedPathname: string, routeGraphId?: string): AppElements =>
+    AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: ["layout:/"],
+      rootLayoutTreePath: "/",
+      routeGraphId,
+      routeId: AppElementsWire.encodeRouteId(renderedPathname, null),
+    });
+
+  it("flags a payload a rewrite rendered with another route than the predicted one", () => {
+    // `/accounts/datasets/y` reads as `[locale]=accounts` + `datasets/[id]`,
+    // but the server rendered `/ja/accounts/datasets/y` with `[...rest]`.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
+        predictedRouteId: "route:/:locale/datasets/:id",
+      }),
+    ).toBe(true);
+  });
+
+  it("accepts a payload the predicted route rendered, rewritten or not", () => {
+    for (const pathname of ["/en/datasets/y", "/ja/datasets/y"]) {
+      expect(
+        isOptimisticRoutePredictionMismatch({
+          elements: payload(pathname, "route:/:locale/datasets/:id"),
+          predictedRouteId: "route:/:locale/datasets/:id",
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("says nothing about a payload that doesn't name its route", () => {
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/"),
+        predictedRouteId: "route:/:locale/datasets/:id",
+      }),
+    ).toBe(false);
   });
 });
 

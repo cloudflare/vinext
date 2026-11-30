@@ -136,6 +136,20 @@ export function matchOptimisticRouteManifestRoute(options: {
   return match;
 }
 
+/**
+ * Whether a navigation's payload proves the template it predicted from wrong:
+ * the server rendered another route for the URL, as when middleware rewrites
+ * it. Like Next.js's dispatchRetryDueToTreeMismatch, which marks the predicted
+ * pattern with hasDynamicRewrite. The payload names the route the server
+ * matched (`routeGraphId`, #4734); one that doesn't says nothing.
+ */
+export function isOptimisticRoutePredictionMismatch(options: {
+  elements: AppElements;
+  predictedRouteId: string;
+}): boolean {
+  const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
+  return renderedRouteId !== null && renderedRouteId !== options.predictedRouteId;
+}
 function mergeParams(
   target: Record<string, string | string[]>,
   source: Record<string, string | string[]>,
@@ -720,12 +734,23 @@ export type LearnedOptimisticRouteTemplate = {
  * it was derived from, and drops any result a learning started before the
  * clear resolves to. Sources that are still cached are learned again on the
  * next optimistic navigation.
+ *
+ * `retire()` stops predicting a route a navigation proved wrong, as when
+ * middleware rewrites URLs of its shape to another route. Like a Next.js
+ * pattern marked with hasDynamicRewrite, the route stays retired through
+ * `clear()` (refreshes, server actions) and is never learned again, until
+ * `forgetRetiredRoutes()`, which Next.js's resetKnownRoutes does on an HMR
+ * refresh. A retirement carries the epoch read with `getRetirementEpoch()`
+ * when the prediction was made, so a navigation that started before an HMR
+ * refresh can't retire a route of the new route graph.
  */
 export function createOptimisticRouteTemplateStore() {
   const templates = new Map<string, OptimisticRouteTemplate>();
   const learnedSources = new Set<string>();
   const learning = new Map<string, Promise<void>>();
+  const retiredRouteIds = new Set<string>();
   let generation = 0;
+  let retirementEpoch = 0;
 
   return {
     templates: templates as ReadonlyMap<string, OptimisticRouteTemplate>,
@@ -734,6 +759,20 @@ export function createOptimisticRouteTemplateStore() {
       templates.clear();
       learnedSources.clear();
       learning.clear();
+    },
+    forgetRetiredRoutes(): void {
+      retiredRouteIds.clear();
+      retirementEpoch++;
+    },
+    getRetirementEpoch(): number {
+      return retirementEpoch;
+    },
+    retire(routeId: string, epoch: number): void {
+      if (epoch !== retirementEpoch) return;
+      retiredRouteIds.add(routeId);
+      for (const [key, template] of templates) {
+        if (template.routeId === routeId) templates.delete(key);
+      }
     },
     hasSource(sourceKey: string): boolean {
       return learnedSources.has(sourceKey) || learning.has(sourceKey);
@@ -746,7 +785,10 @@ export function createOptimisticRouteTemplateStore() {
       const promise: Promise<void> = learnTemplate()
         .then((learned) => {
           if (learned === null || learnedGeneration !== generation) return;
-          templates.set(learned.key, learned.template);
+          // A source of a retired route stays learned, so it isn't read again.
+          if (!retiredRouteIds.has(learned.template.routeId)) {
+            templates.set(learned.key, learned.template);
+          }
           learnedSources.add(sourceKey);
         })
         .finally(() => {
