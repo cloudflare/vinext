@@ -89,7 +89,7 @@ async function resolveEligibleFallbackShell<TRoute extends AppPageDispatchRoute>
   options: DispatchAppPageOptions<TRoute>,
   fallbackShells: readonly AppPagePprFallbackCacheShell[],
 ): Promise<AppPagePprFallbackCacheShell | null> {
-  const { hasGeneratedStaticParamsFor, resolveAppPageGeneratedStaticParams } =
+  const { hasGeneratedStaticParamSetsFor, resolveAppPageGeneratedStaticParams } =
     await import("./app-page-request.js");
   const params = options.staticParamsValidationParams ?? options.params;
   const generated = await runAppPageStaticGenerationWork(options, () =>
@@ -108,7 +108,7 @@ async function resolveEligibleFallbackShell<TRoute extends AppPageDispatchRoute>
     if (
       keptParamNames.length === 0 ||
       (generated !== null &&
-        hasGeneratedStaticParamsFor(params, generated.staticParams, keptParamNames))
+        hasGeneratedStaticParamSetsFor(params, generated.staticParamSets, keptParamNames))
     ) {
       return fallbackShell;
     }
