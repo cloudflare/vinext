@@ -1459,9 +1459,22 @@ function discoverSlotSubRoutes(
       ];
 
       // Build parallel slots for this sub-route: matching slots get the sub-page,
-      // non-matching slots get null pagePath (rendering falls back to defaultPath)
+      // a sibling slot of the same owner gets a catch-all page covering the URL
+      // (e.g. @catchall/[...slug] for @specific/foo's /foo), and the other slots
+      // get null pagePath (rendering falls back to defaultPath).
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
-        const slotPage = slotPages.get(slot.key);
+        const exactPage = slotPages.get(slot.key);
+        // Next.js gives every slot's catch-all to the URLs it covers, whichever
+        // layout owns the slot, so a slot inherited from an ancestor layout is
+        // matched against the URL below that layout.
+        const ownerUrl = exactPage ? null : resolveSlotOwnerUrl(slot, parentRoute, parentPageDir);
+        const found = ownerUrl
+          ? findSlotCatchAllPage(slot.ownerDir, [...ownerUrl.urlBelow, ...urlParts], matcher)
+          : null;
+        const mirror = found && ownerUrl ? { ...found, ownerUrl } : null;
+        const slotPage =
+          exactPage ??
+          (mirror ? { pagePath: mirror.pagePath, rawSegments: mirror.segments } : null);
         const subPage = slotPage?.pagePath;
         const configLayoutPaths = findSlotConfigLayoutPaths(
           slot.ownerDir,
@@ -1478,6 +1491,12 @@ function discoverSlotSubRoutes(
               configLayoutPaths,
             ),
             routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
+            ...(mirror
+              ? {
+                  slotPatternParts: [...mirror.ownerUrl.patternParts, ...mirror.slotUrlSegments],
+                  slotParamNames: [...mirror.ownerUrl.params, ...mirror.slotParamNames],
+                }
+              : {}),
           },
           subPage ?? null,
           matcher,
@@ -2476,6 +2495,78 @@ function discoverInheritedParallelSlots(
   }
 
   return Array.from(slotMap.values());
+}
+
+/**
+ * The URL of a slot's owner layout as a prefix of `route`'s, and the rest of
+ * the route's URL below it. Null when the owner isn't `pageDir` or above it.
+ */
+function resolveSlotOwnerUrl(
+  slot: AppRouteGraphParallelSlot,
+  route: AppRouteGraphRoute,
+  pageDir: string,
+): { patternParts: string[]; params: string[]; urlBelow: string[] } | null {
+  const between = path.relative(path.dirname(slot.ownerDir), pageDir);
+  if (between === ".." || between.startsWith(`..${path.sep}`) || path.isAbsolute(between)) {
+    return null;
+  }
+  const betweenUrl = between ? convertSegmentsToRouteParts(between.split(path.sep)) : null;
+  if (between && !betweenUrl) return null;
+  const belowCount = betweenUrl?.urlSegments.length ?? 0;
+  const ownerCount = route.patternParts.length - belowCount;
+  if (ownerCount < 0) return null;
+  const belowParams = new Set(betweenUrl?.params ?? []);
+  return {
+    patternParts: route.patternParts.slice(0, ownerCount),
+    params: route.params.filter((param) => !belowParams.has(param)),
+    urlBelow: route.patternParts.slice(ownerCount),
+  };
+}
+
+/**
+ * The catch-all page of a slot that renders for `urlSegments`, the URL parts
+ * below the slot's owner of another slot's page. As in Next.js
+ * (normalize-catchall-routes.ts), only a required catch-all covers another
+ * slot's URL: the segments before it must be the same, and it needs at least
+ * one segment of its own. A dynamic segment never matches another slot's
+ * static one, and optional catch-alls aren't considered. The catch-all with the
+ * most segments wins.
+ */
+function findSlotCatchAllPage(
+  slotDir: string,
+  urlSegments: readonly string[],
+  matcher: ValidFileMatcher,
+): {
+  pagePath: string;
+  segments: string[];
+  slotUrlSegments: string[];
+  slotParamNames: string[];
+} | null {
+  let best: {
+    pagePath: string;
+    segments: string[];
+    slotUrlSegments: string[];
+    slotParamNames: string[];
+  } | null = null;
+  for (const entry of findSlotSubPages(slotDir, matcher)) {
+    // A page inside one of the slot's own nested slots fills that nested slot.
+    if (isNestedSlotSubPage(entry)) continue;
+    const segments = entry.relativePath.split(path.sep);
+    const slotUrl = convertSegmentsToRouteParts(segments);
+    const last = slotUrl?.urlSegments.at(-1);
+    if (!slotUrl || !last?.startsWith(":") || !last.endsWith("+")) continue;
+    const base = slotUrl.urlSegments.slice(0, -1);
+    if (urlSegments.length <= base.length) continue;
+    if (!base.every((segment, index) => segment === urlSegments[index])) continue;
+    if (best && best.slotUrlSegments.length >= slotUrl.urlSegments.length) continue;
+    best = {
+      pagePath: entry.pagePath,
+      segments,
+      slotUrlSegments: slotUrl.urlSegments,
+      slotParamNames: slotUrl.params,
+    };
+  }
+  return best;
 }
 
 /**

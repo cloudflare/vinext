@@ -784,6 +784,70 @@ describe("App Router route graph builder", () => {
       );
     });
 
+    it("fills a sibling slot of a synthetic route with its catch-all page", async () => {
+      // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+      // ("keeps a named-only matcher when every declared slot matches"):
+      // /named-catchall/foo renders @specific/foo and @catchall/[...slug].
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = findRoute(graph.routes, "/named-sibling/foo");
+      const slot = (name: string) => foo.parallelSlots.find((entry) => entry.name === name);
+      expect(slot("specific")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@specific/foo/page.tsx"),
+      );
+      expect(slot("catchall")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@catchall/[...slug]/page.tsx"),
+      );
+      expect(slot("catchall")?.routeSegments).toEqual(["[...slug]"]);
+      expect(slot("catchall")?.slotPatternParts).toEqual(["named-sibling", ":slug+"]);
+      expect(slot("catchall")?.slotParamNames).toEqual(["slug"]);
+      // Only a catch-all covers another slot's URL: Next.js reports /foo as
+      // missing a page or default in @dynamic rather than rendering [id].
+      expect(slot("dynamic")?.pagePath).toBeNull();
+      // A slot with a dynamic page and a catch-all gets the catch-all.
+      expect(slot("mixed")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@mixed/[...slug]/page.tsx"),
+      );
+
+      // Next.js leaves optional catch-alls out (isCatchAllRoute).
+      const optionalFoo = findRoute(graph.routes, "/named-sibling-optional/bar/foo");
+      expect(
+        optionalFoo.parallelSlots.find((entry) => entry.name === "optional")?.pagePath,
+      ).toBeNull();
+    });
+
+    it("fills a sibling slot with its longest catch-all that covers the URL", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders @deep/foo/[...b] for
+      // /named-sibling-deep/foo/x, ahead of @deep/[...a].
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const x = findRoute(graph.routes, "/named-sibling-deep/foo/x");
+      const deep = x.parallelSlots.find((entry) => entry.name === "deep");
+      expect(deep?.pagePath).toBe(
+        canonical(appDir, "named-sibling-deep/@deep/foo/[...b]/page.tsx"),
+      );
+      expect(deep?.slotPatternParts).toEqual(["named-sibling-deep", "foo", ":b+"]);
+      expect(deep?.slotParamNames).toEqual(["b"]);
+    });
+
+    it("fills a slot of an ancestor layout with its catch-all", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders @outer/[...rest] with
+      // rest = ["inner", "foo"] at /named-sibling-ancestor/inner/foo, the URL of
+      // the inner layout's @s/foo.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = findRoute(graph.routes, "/named-sibling-ancestor/inner/foo");
+      const outer = foo.parallelSlots.find((entry) => entry.name === "outer");
+      expect(outer?.pagePath).toBe(
+        canonical(appDir, "named-sibling-ancestor/@outer/[...rest]/page.tsx"),
+      );
+      expect(outer?.slotPatternParts).toEqual(["named-sibling-ancestor", ":rest+"]);
+      expect(outer?.slotParamNames).toEqual(["rest"]);
+      expect(foo.parallelSlots.find((entry) => entry.name === "s")?.pagePath).toBe(
+        canonical(appDir, "named-sibling-ancestor/inner/@s/foo/page.tsx"),
+      );
+    });
+
     it("keeps a replaced folder's own deeper slot pages", async () => {
       // Next.js 16.4.6 (webpack and Turbopack) renders ..dots/@inner/deep/page
       // for /..dots/deep, though (new)/@baz/..dots/page takes /..dots.
