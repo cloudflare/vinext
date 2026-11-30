@@ -854,7 +854,6 @@ export async function resolveAppPageGeneratedStaticParams(
   },
 ): Promise<{
   isGenerated: boolean;
-  staticParams: Record<string, unknown>[];
   /** The rows of each generator chain, a parallel slot's apart from the page's. */
   staticParamSets: Record<string, unknown>[][];
 } | null> {
@@ -882,7 +881,6 @@ export async function resolveAppPageGeneratedStaticParams(
         paramNames,
         options.routeParamNames?.optionalCatchAllParamNames,
       ),
-    staticParams: staticParamSets.flat(),
     staticParamSets,
   };
 }
@@ -935,6 +933,15 @@ export function isAppPageParamsGenerated(
   );
 }
 
+/** Whether a generated params set agrees with the request on `paramNames`. */
+export function hasGeneratedStaticParamsFor(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  paramNames: readonly string[],
+): boolean {
+  return areStaticParamsAllowed(params, staticParams, false, paramNames);
+}
+
 /**
  * Whether the request's `paramNames` all come from generated rows that agree
  * with it: one row from each of some generator chains. Next.js runs every
@@ -973,15 +980,6 @@ export function hasGeneratedStaticParamSetsFor(
     );
   };
   return covers(0, new Set());
-}
-
-/** Whether a generated params set agrees with the request on `paramNames`. */
-export function hasGeneratedStaticParamsFor(
-  params: AppPageParams,
-  staticParams: readonly Record<string, unknown>[],
-  paramNames: readonly string[],
-): boolean {
-  return areStaticParamsAllowed(params, staticParams, false, paramNames);
 }
 
 /**
