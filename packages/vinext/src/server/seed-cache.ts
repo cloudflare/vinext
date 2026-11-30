@@ -159,11 +159,6 @@ export async function seedMemoryCacheFromPrerender(
         appIsrFallbackShellKey(cachePathname, "html", buildId))
       : (options?.buildAppPageHtmlKey?.(cachePathname) ??
         appIsrCacheKey(cachePathname, "html", buildId));
-    const rscKey = isFallbackShell
-      ? (options?.buildAppPageFallbackShellKey?.(cachePathname, "rsc") ??
-        appIsrFallbackShellKey(cachePathname, "rsc", buildId))
-      : (options?.buildAppPageRscKey?.(cachePathname) ??
-        appIsrCacheKey(cachePathname, "rsc", buildId));
     const revalidateSeconds = typeof route.revalidate === "number" ? route.revalidate : undefined;
     const expireSeconds = typeof route.expire === "number" ? route.expire : undefined;
     const staleSeconds =
@@ -195,18 +190,23 @@ export async function seedMemoryCacheFromPrerender(
         isFallbackShell,
       )
     ) {
-      await seedRsc(
-        writeAppPageEntry,
-        prerenderDir,
-        rscKey,
-        artifactPathname,
-        rscHeaders,
-        status,
-        revalidateSeconds,
-        expireSeconds,
-        staleSeconds,
-        tags,
-      );
+      // Only the HTML part of a fallback shell is ever read: RSC requests
+      // don't resume one.
+      if (!isFallbackShell) {
+        await seedRsc(
+          writeAppPageEntry,
+          prerenderDir,
+          options?.buildAppPageRscKey?.(cachePathname) ??
+            appIsrCacheKey(cachePathname, "rsc", buildId),
+          artifactPathname,
+          rscHeaders,
+          status,
+          revalidateSeconds,
+          expireSeconds,
+          staleSeconds,
+          tags,
+        );
+      }
       seeded++;
     }
   }
