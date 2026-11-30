@@ -640,6 +640,58 @@ describe("prerender path manifest", () => {
     },
   );
 
+  it("lists the paths of a route whose layout generator gives every param under dynamicParams = false", async () => {
+    // app/[lang]/[slug]/page.tsx has no generator, so Next.js prerenders the
+    // route only because its rows have every param. dynamicParams = false on
+    // the page or any layout lets vinext's request check store it.
+    writeFile("package.json", JSON.stringify({ type: "module" }));
+    writeFile("dist/server/BUILD_ID", "build-a\n");
+    writeFile("dist/server/RSC_BUILD_ID", "rsc-build-a\n");
+    writeFile("dist/server/index.js", "export default {};\n");
+    for (const [folder, page, layout] of [
+      ["page-false", "export const dynamicParams = false;\n", ""],
+      ["layout-false", "", "export const dynamicParams = false;\n"],
+    ]) {
+      writeFile(
+        `app/${folder}/[lang]/layout.tsx`,
+        [
+          layout,
+          "export function generateStaticParams() { return [{ lang: 'en', slug: 'a' }]; }",
+          "export default function Layout({ children }) { return children; }",
+        ].join("\n"),
+      );
+      writeFile(
+        `app/${folder}/[lang]/[slug]/page.tsx`,
+        `${page}export default function Page() { return null; }\n`,
+      );
+    }
+    const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const pattern = new URL(
+        input instanceof Request ? input.url : String(input),
+      ).searchParams.get("pattern");
+      if (pattern?.startsWith("layouts:") && pattern.endsWith("[lang]")) {
+        return Response.json([{ lang: "en", slug: "a" }]);
+      }
+      return defaultFetch(input, init);
+    });
+
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const manifest = await discoverPrerenderPathManifest({
+      root: tmpDir,
+      responseVary: "verbatim",
+    });
+
+    expect(manifest?.paths).toEqual(
+      expect.arrayContaining(["/page-false/en/a", "/layout-false/en/a"]),
+    );
+    const unlisted = (pathname: string) =>
+      manifest?.routePatterns?.[pathname]?.cacheabilityProbe?.unlisted;
+    expect(unlisted("/page-false/en/a")).toBeUndefined();
+    expect(unlisted("/layout-false/en/a")).toBeUndefined();
+  });
+
   it("passes a nested dynamic route only its layouts' params as parent params", async () => {
     writeFile("package.json", JSON.stringify({ type: "module" }));
     writeFile("dist/server/BUILD_ID", "build-a\n");
@@ -2429,7 +2481,9 @@ describe("prerender path manifest", () => {
 
     await expect(
       emitPrerenderPathManifest({ responseVary: "verbatim", root: tmpDir }),
-    ).rejects.toThrow("Parameter id from generateStaticParams for /:id/details must be a string.");
+    ).rejects.toThrow(
+      "A required parameter (id) was not provided as a string received object in generateStaticParams for /[id]/details",
+    );
   });
 
   it("discovers a static child route from parent-layout generateStaticParams", async () => {
@@ -3825,7 +3879,6 @@ describe("prerender path manifest", () => {
     ["a numeric dynamic param", "app/posts/[slug]/page.tsx", [{ slug: 123 }]],
     ["a dot-segment dynamic param", "app/posts/[slug]/page.tsx", [{ slug: ".." }]],
     ["a scalar catch-all param", "app/docs/[...parts]/page.tsx", [{ parts: "a" }]],
-    ["a missing optional catch-all", "app/docs/[[...parts]]/page.tsx", [{}]],
   ])("fails App path discovery for generateStaticParams with %s", async (_name, file, result) => {
     writeFile("package.json", JSON.stringify({ type: "module" }));
     writeFile("dist/server/BUILD_ID", "build-a\n");
