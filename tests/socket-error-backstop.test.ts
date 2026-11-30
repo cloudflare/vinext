@@ -346,18 +346,56 @@ describe("installSocketErrorBackstop listeners", () => {
 
   // Node raises a rejection from an ESM entry's top-level await with the
   // unhandledRejection origin but emits no unhandledRejection event for it.
-  it("reports a rejected top-level await in an ESM entry and exits in a prerender worker", () => {
-    const result = spawnWithBackstop(
+  // The entry failed to evaluate, so it's an uncaught exception, whatever it
+  // rejected with.
+  it("reports a rejected top-level await in an ESM entry as an uncaught exception", () => {
+    const plain = spawnWithBackstop(
       `
       ${RENDER_WORKER_INSTALL}
       await Promise.reject(new Error("top-level await rejection"));
     `,
       { VINEXT_PRERENDER: "1" },
     );
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "[vinext] unhandledRejection during prerender: Error: top-level await rejection",
+    expect(plain.status).toBe(1);
+    expect(plain.stderr).toContain(
+      "[vinext] uncaughtException during prerender: Error: top-level await rejection",
     );
+
+    const compiled = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      await Promise.reject(Object.assign(new Error(${JSON.stringify(DYNAMIC_REQUEST_ERROR)}), { code: "MODULE_NOT_FOUND" }));
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
+    expect(compiled.status).toBe(1);
+    expect(compiled.stderr).toContain("[vinext] uncaughtException during prerender:");
+
+    const signal = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      await Promise.reject(Object.assign(new Error("NEXT_UNAUTHORIZED"), { digest: "NEXT_HTTP_ERROR_FALLBACK;401" }));
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
+    expect(signal.status).toBe(78);
+    expect(signal.stderr).toContain(
+      "A Next.js API that uses exceptions to signal framework behavior was uncaught",
+    );
+  });
+
+  // stderr is a pipe here, as in CI, where a write can still be pending when
+  // the worker exits.
+  it("writes the whole report before a prerender worker exits", () => {
+    const result = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      void Promise.reject(new Error("x".repeat(262144) + "END_OF_REPORT"));
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("END_OF_REPORT");
   });
 
   it("reports any other MODULE_NOT_FOUND rejection and exits in a prerender worker", () => {

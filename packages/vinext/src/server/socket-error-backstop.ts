@@ -110,6 +110,7 @@
  * Set `VINEXT_DEBUG_SOCKET_ERRORS=1` to log a one-line marker each
  * time the listener absorbs an error.
  */
+import { format } from "node:util";
 import { isDynamicRequestError } from "../utils/dynamic-request-error.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 
@@ -315,6 +316,14 @@ export function installSocketErrorBackstop(
   // unhandledRejection event (see the uncaughtException listener).
   let raisedRejection: { reason: unknown } | null = null;
 
+  // Ends a render worker after printing why. console.error() can be
+  // asynchronous when stderr is a pipe, so exit only once the report is
+  // written, or it could be cut short.
+  const exitAfterReport = (exitCode: number, ...lines: unknown[][]): void => {
+    const report = lines.map((args) => `${format(...args)}\n`).join("");
+    proc.stderr.write(report, () => proc.exit(exitCode));
+  };
+
   const onUnhandledRejection = (reason: unknown): void => {
     raisedRejection = null;
     if (absorbBenignAssetImport(reason, "unhandledRejection")) return;
@@ -325,8 +334,8 @@ export function installSocketErrorBackstop(
         console.error("[vinext] unhandledRejection:", reason);
         return;
       }
-      console.error("[vinext] unhandledRejection during prerender:", reason);
-      proc.exit(1);
+      exitAfterReport(1, ["[vinext] unhandledRejection during prerender:", reason]);
+      return;
     }
     const code = peerDisconnectCode(reason);
     if (code) {
@@ -340,40 +349,28 @@ export function installSocketErrorBackstop(
     throw reason;
   };
 
-  process.on("uncaughtException", (err: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
-    // With --unhandled-rejections=strict Node raises an unhandled rejection
-    // here first and, once it's handled, synchronously emits
-    // unhandledRejection for it, which classifies it. A rejection in an ESM
-    // entry's top-level await gets this origin too but no unhandledRejection
-    // event, so classify it on the next tick unless that event came.
-    if (origin === "unhandledRejection") {
-      const raised = { reason: err };
-      raisedRejection = raised;
-      process.nextTick(() => {
-        if (raisedRejection !== raised) return;
-        raisedRejection = null;
-        onUnhandledRejection(err);
-      });
-      return;
-    }
+  const onUncaughtException = (err: Error): void => {
     if (absorbBenignAssetImport(err, "uncaughtException")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw err;
       if (isFrameworkSignalError(err)) {
-        console.error(
-          "[vinext] A Next.js API that uses exceptions to signal framework behavior was uncaught. " +
-            "This suggests improper usage of a Next.js API. The original error is printed below " +
-            "and the build will now exit.",
+        exitAfterReport(
+          FATAL_UNHANDLED_NEXT_API_EXIT_CODE,
+          [
+            "[vinext] A Next.js API that uses exceptions to signal framework behavior was uncaught. " +
+              "This suggests improper usage of a Next.js API. The original error is printed below " +
+              "and the build will now exit.",
+          ],
+          [err],
         );
-        console.error(err);
-        proc.exit(FATAL_UNHANDLED_NEXT_API_EXIT_CODE);
+        return;
       }
       // Next.js's export worker logs it and keeps rendering, but bounds each
       // page by `staticPageGenerationTimeout`. vinext has no such bound, so a
       // request left waiting on the work the throw abandoned would hang the
       // build; the worker exits with the error instead.
-      console.error("[vinext] uncaughtException during prerender:", err);
-      proc.exit(1);
+      exitAfterReport(1, ["[vinext] uncaughtException during prerender:", err]);
+      return;
     }
     const code = peerDisconnectCode(err);
     if (code) {
@@ -392,6 +389,26 @@ export function installSocketErrorBackstop(
       return;
     }
     throw err;
+  };
+
+  process.on("uncaughtException", (err: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
+    // With --unhandled-rejections=strict Node raises an unhandled rejection
+    // here first and, once it's handled, synchronously emits
+    // unhandledRejection for it, which classifies it. A rejection in an ESM
+    // entry's top-level await gets this origin too but no unhandledRejection
+    // event: the entry module failed to evaluate, so unless that event came
+    // by the next tick, it's handled as the uncaught exception it is.
+    if (origin === "unhandledRejection") {
+      const raised = { reason: err };
+      raisedRejection = raised;
+      proc.nextTick(() => {
+        if (raisedRejection !== raised) return;
+        raisedRejection = null;
+        onUncaughtException(err);
+      });
+      return;
+    }
+    onUncaughtException(err);
   });
   // A rejection handled after its `unhandledRejection` turn, such as a
   // preloaded promise awaited later, is expected, so Node's
