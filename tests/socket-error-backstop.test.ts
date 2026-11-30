@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
+import { DYNAMIC_REQUEST_ERROR } from "../packages/vinext/src/utils/dynamic-request-error.js";
 import {
   isBenignAssetImportError,
   isCancelledRequestBodyEnqueueError,
@@ -257,30 +258,73 @@ describe("installSocketErrorBackstop listeners", () => {
 
   const RENDER_WORKER_INSTALL = "installSocketErrorBackstop({ prerenderWorker: true });";
 
-  // Next.js's static export worker logs unhandled rejections and keeps
-  // rendering (packages/next/src/export/worker.ts). test/e2e/react-version
-  // leaves a rejected import() floating at module scope and expects the build
-  // to succeed.
-  it("logs an unhandled rejection and keeps rendering in a prerender worker", () => {
+  // Next.js's static export worker only logs unhandled rejections
+  // (packages/next/src/export/worker.ts). vinext deliberately fails the build
+  // instead, so a failure can't silently produce a page built without it.
+  it("reports an unhandled rejection and exits in a prerender worker", () => {
     const result = spawnWithBackstop(
       `
       ${RENDER_WORKER_INSTALL}
-      process.on("unhandledRejection", () => console.log("app handler saw rejection"));
       void Promise.reject(new Error("floating rejection"));
       setTimeout(() => console.log("still running"), 50);
     `,
       { VINEXT_PRERENDER: "1" },
     );
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain("still running");
+    expect(result.stderr).toContain(
+      "[vinext] unhandledRejection during prerender: Error: floating rejection",
+    );
+  });
+
+  // Ported from Next.js: test/e2e/react-version/pages/api/pages-api-edge-url-dep.js
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/react-version/pages/api/pages-api-edge-url-dep.js
+  // A floating `import(new URL(...).href)` is too dynamic, so
+  // vinext:ignore-dynamic-requests compiles it to this rejection, as Turbopack
+  // does, and Next.js still builds the app.
+  it("logs a compiled too-dynamic import() rejection and keeps rendering in a prerender worker", () => {
+    const result = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      void Promise.resolve().then(() => {
+        const error = new Error(${JSON.stringify(DYNAMIC_REQUEST_ERROR)});
+        error.code = "MODULE_NOT_FOUND";
+        throw error;
+      });
+      setTimeout(() => console.log("still running"), 50);
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("app handler saw rejection");
     expect(result.stdout).toContain("still running");
-    expect(result.stderr).toContain("[vinext] unhandledRejection: Error: floating rejection");
+    expect(result.stderr).toContain(`[vinext] unhandledRejection: Error: ${DYNAMIC_REQUEST_ERROR}`);
+  });
+
+  it("reports any other MODULE_NOT_FOUND rejection and exits in a prerender worker", () => {
+    const result = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      void Promise.reject(Object.assign(new Error("Cannot find module './missing.js'"), { code: "MODULE_NOT_FOUND" }));
+      setTimeout(() => console.log("still running"), 50);
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain("still running");
+    expect(result.stderr).toContain("[vinext] unhandledRejection during prerender:");
   });
 
   // Without a per-page generation timeout, a request the throw left waiting
   // would hang the build, so the worker ends with the reported error.
   it("reports an uncaught exception and exits in a prerender worker", () => {
-    const result = runWithBackstop(RENDER_WORKER_INSTALL, { VINEXT_PRERENDER: "1" });
+    const result = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      setTimeout(() => { throw new Error("uncaught throw"); }, 10);
+      setTimeout(() => console.log("still running"), 50);
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
     expect(result.status).toBe(1);
     expect(result.stdout).not.toContain("still running");
     expect(result.stderr).toContain(
@@ -321,7 +365,7 @@ describe("installSocketErrorBackstop listeners", () => {
   });
 
   // A build keeps NODE_ENV=test for its prerender workers.
-  it("logs an unhandled rejection in a prerender worker with NODE_ENV=test", () => {
+  it("reports an unhandled rejection in a prerender worker with NODE_ENV=test", () => {
     const result = spawnWithBackstop(
       `
       ${RENDER_WORKER_INSTALL}
@@ -330,23 +374,22 @@ describe("installSocketErrorBackstop listeners", () => {
     `,
       { NODE_ENV: "test", VINEXT_PRERENDER: "1" },
     );
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("still running");
-    expect(result.stderr).toContain("[vinext] unhandledRejection: Error: floating rejection");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "[vinext] unhandledRejection during prerender: Error: floating rejection",
+    );
   });
 
-  // Next.js's export worker and router server register a no-op
-  // `rejectionHandled` listener, so a late-awaited rejection prints no
-  // PromiseRejectionHandledWarning.
-  it("doesn't warn when a rejection is handled late", () => {
+  // Next.js's router server registers a no-op `rejectionHandled` listener, so
+  // a late-awaited rejection prints no PromiseRejectionHandledWarning.
+  it("doesn't warn when a rejection is handled late on a production server", () => {
     const result = spawnWithBackstop(
       `
-      ${RENDER_WORKER_INSTALL}
+      installSocketErrorBackstop({ runningServer: true });
       const preloaded = Promise.reject(new Error("preloaded rejection"));
       setTimeout(() => preloaded.catch(() => console.log("handled late")), 10);
       setTimeout(() => console.log("still running"), 50);
     `,
-      { VINEXT_PRERENDER: "1" },
     );
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("handled late");
@@ -370,14 +413,16 @@ describe("installSocketErrorBackstop listeners", () => {
   }
 
   // Like Next.js's isNextRouterError, only a valid signal digest is ignored.
-  it("logs an unhandled rejection whose digest only looks like a signal", () => {
+  it("reports an unhandled rejection whose digest only looks like a signal", () => {
     const result = runSignalWithBackstop(
       "void Promise.resolve().then(() => unauthorized());",
       "NEXT_HTTP_ERROR_FALLBACK;500",
     );
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("still running");
-    expect(result.stderr).toContain("[vinext] unhandledRejection: Error: NEXT_UNAUTHORIZED");
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain("still running");
+    expect(result.stderr).toContain(
+      "[vinext] unhandledRejection during prerender: Error: NEXT_UNAUTHORIZED",
+    );
   });
 
   it("ignores an unhandled navigation signal during prerender", () => {

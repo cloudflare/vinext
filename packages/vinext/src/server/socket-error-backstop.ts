@@ -33,19 +33,25 @@
  *     `startProdServer()` opt in via `{ runningServer: true }`.
  *   - **Prerender render worker** (forked by `build/prerender-server-pool.ts`,
  *     opted in by `build/prerender-server-entry.ts` via
- *     `{ prerenderWorker: true }`): an unhandled rejection is logged and
- *     absorbed, matching Next.js's static export worker
- *     (`packages/next/src/export/worker.ts`). A rejection left floating by
- *     app code at module scope or during a render (e.g. a
- *     `"URL dependency"` `import()`) can't change the output of a render
- *     that never awaited it, and Next.js still builds. Like that worker,
- *     an unhandled framework signal (`notFound()`, `redirect()`,
- *     `forbidden()`, `unauthorized()`, dynamic usage, bailout to client
- *     rendering) is ignored. An uncaught exception is reported and ends
- *     the worker, which fails the build: a framework signal with Next.js's
- *     message and {@link FATAL_UNHANDLED_NEXT_API_EXIT_CODE}, anything
- *     else with exit code 1, since vinext has no per-page generation
- *     timeout to release a request the throw left waiting.
+ *     `{ prerenderWorker: true }`): an unhandled rejection or uncaught
+ *     exception is reported and ends the worker, which fails the build, so
+ *     a failure can't silently produce a page built without the work that
+ *     failed. Next.js's static export worker
+ *     (`packages/next/src/export/worker.ts`) logs these and keeps
+ *     rendering; vinext is deliberately stricter, and also has no per-page
+ *     generation timeout to release a request a throw left waiting. Two
+ *     exceptions follow that worker:
+ *       - An unhandled framework signal (`notFound()`, `redirect()`,
+ *         `forbidden()`, `unauthorized()`, dynamic usage, bailout to client
+ *         rendering) is control flow, not a failure, so it's ignored. An
+ *         uncaught one fails the build with Next.js's message and
+ *         {@link FATAL_UNHANDLED_NEXT_API_EXIT_CODE}.
+ *       - A rejection from a too-dynamic `import()` that
+ *         `vinext:ignore-dynamic-requests` compiled away is logged and the
+ *         render continues. Next.js builds the same floating `"URL
+ *         dependency"` import (test/e2e/react-version), and no render
+ *         awaited it.
+ *     Anything else exits with code 1 after logging the error.
  *   - **Build**, including the build process during prerender:
  *     synchronously re-thrown, preserving Node's default crash semantics,
  *     as Next.js's build process exits on these errors.
@@ -69,14 +75,10 @@
  * so by the time `VINEXT_PRERENDER` is set the listener has already
  * been installed (we cannot uninstall and re-install per phase).
  *
- * In a render worker every other unhandled rejection is logged rather
- * than absorbed silently, peer disconnects included, as Next.js's export
- * worker logs them. Only benign asset-import errors and unhandled
- * framework-signal rejections pass without a log line. A render that a
- * dropped connection breaks fails on its own, so the route is reported
- * where it rendered. The in-process prerender server, used only when
- * vinext runs from source, shares the build process and keeps its
- * re-throw.
+ * In a render worker peer disconnects aren't absorbed either: every
+ * error outside the cases above ends the worker with a reported error.
+ * The in-process prerender server, used only when vinext runs from source,
+ * shares the build process and keeps its re-throw.
  *
  * **Test skip is install-time.** Vitest workers that import
  * `index.ts` directly should never have the listener installed —
@@ -91,13 +93,13 @@
  * top of every user's `vite.config.ts`, so vinext's listener registers
  * before most user / tooling listeners (Sentry, OpenTelemetry,
  * structured logging). For peer-disconnect codes the early-return is
- * fine, and on a running production server (or for an unhandled
- * rejection in a prerender render worker) every other error is logged
+ * fine, and on a running production server every other error is logged
  * without throwing, so later listeners still observe it. In the re-throw
  * phase the synchronous re-throw still crashes the process with the
- * original stack, but listeners registered after vinext don't observe the
- * event. Users who need crash-reporter visibility there must register
- * their handler before importing vinext.
+ * original stack, and a render worker exits; either way listeners
+ * registered after vinext don't observe the event. Users who need
+ * crash-reporter visibility there must register their handler before
+ * importing vinext.
  *
  * **Symbol.for caveat.** `Symbol.for("vinext.socketErrorBackstop")`
  * is process-global, so if two different vinext versions are loaded
@@ -107,6 +109,7 @@
  * Set `VINEXT_DEBUG_SOCKET_ERRORS=1` to log a one-line marker each
  * time the listener absorbs an error.
  */
+import { isDynamicRequestError } from "../utils/dynamic-request-error.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 
 const SOCKET_BACKSTOP_FLAG = Symbol.for("vinext.socketErrorBackstop");
@@ -354,8 +357,13 @@ export function installSocketErrorBackstop(
     if (absorbBenignAssetImport(reason, "unhandledRejection")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw reason;
-      if (!isFrameworkSignalError(reason)) console.error("[vinext] unhandledRejection:", reason);
-      return;
+      if (isFrameworkSignalError(reason)) return;
+      if (isDynamicRequestError(reason)) {
+        console.error("[vinext] unhandledRejection:", reason);
+        return;
+      }
+      console.error("[vinext] unhandledRejection during prerender:", reason);
+      proc.exit(1);
     }
     const code = peerDisconnectCode(reason);
     if (code) {
