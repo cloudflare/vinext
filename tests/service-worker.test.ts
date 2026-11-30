@@ -28,6 +28,10 @@ const CONFLICT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/app-service-worker-conflict",
 );
+const SERVER_ONLY_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-service-worker-server-only",
+);
 
 function rewrite(code: string, basePath = "", id = "/app/page.js"): string {
   const { calls } = analyzeServiceWorkerCalls(code, id);
@@ -190,6 +194,19 @@ describe("service worker production build", () => {
       root: fixtureDir,
       configFile: false,
       plugins: [vinext({ appDir: fixtureDir })],
+      // The app's worker plugins apply to service workers, as to Vite's web
+      // worker bundles.
+      worker: {
+        plugins: () => [
+          {
+            name: "test:worker-marker",
+            transform: {
+              filter: { id: /sw-message\.ts$/ },
+              handler: (code) => code.replace("intercepted-by-vinext-sw", "$&:worker-plugin"),
+            },
+          },
+        ],
+      },
       logLevel: "silent",
     });
     await builder.buildApp();
@@ -207,6 +224,17 @@ describe("service worker production build", () => {
   afterAll(() => {
     server?.close();
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  it("builds workers with the app's and vinext's worker plugins", () => {
+    const worker = fs.readFileSync(
+      path.join(fixtureDir, "dist", "client", "_next", "static", "service-worker", "sw.js"),
+      "utf8",
+    );
+    expect(worker).toContain("intercepted-by-vinext-sw:worker-plugin");
+    // A "use server" import is a Server Function reference, not its body.
+    expect(worker).toContain("Server Functions cannot be called");
+    expect(worker).not.toContain("service-worker-server-action-body");
   });
 
   it("compiles each worker into one self-contained script per scope", () => {
@@ -398,5 +426,28 @@ describe("conflicting service worker registrations", () => {
     await expect(builder.buildApp()).rejects.toThrow(
       /Multiple service workers with different source files were registered for scope '\/'/,
     );
+  }, 120_000);
+});
+
+describe("service worker server-only imports", () => {
+  let fixtureDir = "";
+
+  afterAll(() => {
+    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  it("fails the build when a worker imports server-only", async () => {
+    fixtureDir = await createIsolatedFixture(
+      SERVER_ONLY_FIXTURE_DIR,
+      "vinext-service-worker-server-only-",
+    );
+    fs.writeFileSync(path.join(fixtureDir, "package.json"), '{"private":true,"type":"module"}');
+    const builder = await createBuilder({
+      root: fixtureDir,
+      configFile: false,
+      plugins: [vinext({ appDir: fixtureDir })],
+      logLevel: "silent",
+    });
+    await expect(builder.buildApp()).rejects.toThrow(/depends on "server-only"/);
   }, 120_000);
 });

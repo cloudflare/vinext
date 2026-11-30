@@ -2343,6 +2343,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // consistent resolution.
   let resolvedRscPath: string | null = null;
   let rscPluginModulePromise: Promise<typeof import("@vitejs/plugin-rsc")> | null = null;
+  // vinext's plugins for every browser worker bundle: Vite's web workers and
+  // vinext's service workers. Next.js compiles both with the client module
+  // options. `mainConfig` is the client config, for service worker builds,
+  // which run outside Vite's worker pipeline.
+  const workerBundlePlugins = (mainConfig?: ResolvedConfig): PluginOption[] => [
+    createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
+    createWorkerServerOnlyImportsPlugin(),
+    ...(rscPluginModulePromise && resolvedRscPath
+      ? [
+          createWorkerUseServerPlugins({
+            rscPluginModule: rscPluginModulePromise,
+            rscPluginPath: resolvedRscPath,
+            mainConfig,
+          }),
+        ]
+      : []),
+  ];
+  // The app's own `worker.plugins`, which service worker builds apply like
+  // Vite's web worker bundles do.
+  let appWorkerPlugins: (() => PluginOption[]) | undefined;
   // Prefer the user's project graph so vinext shares the app's Vite/plugin
   // instances. In source/workspace development, test fixtures may not declare
   // peer deps explicitly, so fall back to vinext's own install location.
@@ -3097,6 +3117,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       >),
 
       async config(config, env) {
+        const workerPlugins = config.worker?.plugins;
+        appWorkerPlugins = typeof workerPlugins === "function" ? workerPlugins : undefined;
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
         buildEmptyOutDir =
@@ -4112,18 +4134,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // Vite's config merge appends this factory to both current
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
-            plugins: () => [
-              createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
-              createWorkerServerOnlyImportsPlugin(),
-              ...(rscPluginModulePromise && resolvedRscPath
-                ? [
-                    createWorkerUseServerPlugins({
-                      rscPluginModule: rscPluginModulePromise,
-                      rscPluginPath: resolvedRscPath,
-                    }),
-                  ]
-                : []),
-            ],
+            plugins: () => workerBundlePlugins(),
           },
           // Let OPTIONS requests pass through Vite's CORS middleware to our
           // route handlers so they can set the Allow header and run user-defined
@@ -9508,7 +9519,13 @@ export const loadServerActionClient = ${
     createWasmModuleImportPlugin(),
     // `navigator.serviceWorker.register(new URL(..., import.meta.url))` —
     // see src/plugins/service-worker.ts.
-    createServiceWorkerPlugin({ getBasePath: () => nextConfig?.basePath ?? "" }),
+    createServiceWorkerPlugin({
+      getBasePath: () => nextConfig?.basePath ?? "",
+      getWorkerPlugins: (mainConfig) => [
+        ...(appWorkerPlugins?.() ?? []),
+        ...workerBundlePlugins(mainConfig),
+      ],
+    }),
     createOgHarfbuzzPlugin(),
     {
       // @vercel/og WASM patch — universal (workerd + Node.js)

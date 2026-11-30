@@ -23,6 +23,7 @@ import {
   type Connect,
   type ESTree,
   type Plugin,
+  type PluginOption,
   type ResolvedConfig,
   type Rolldown,
 } from "vite";
@@ -294,15 +295,18 @@ type DevBundle = { source: string; bundle: Promise<BundledServiceWorker> };
  * Service workers run in their own global scope and load nothing from the
  * page's bundle, so this is an isolated build that reuses the client
  * environment's defines and resolution, like Turbopack's service-worker
- * context reuses the client compile options.
+ * context reuses the client compile options. Its plugins are those of Vite's
+ * web worker bundles: the app's `worker.plugins` and vinext's worker plugins.
  */
 async function bundleServiceWorker(
   config: ResolvedConfig,
   source: string,
   minify: ResolvedConfig["build"]["minify"],
+  plugins: PluginOption[],
 ): Promise<BundledServiceWorker> {
   const output = await build({
     configFile: false,
+    plugins,
     root: config.root,
     mode: config.mode,
     base: config.base,
@@ -399,7 +403,11 @@ function sendServiceWorker(
   res.end(req.method === "HEAD" ? undefined : code);
 }
 
-export function createServiceWorkerPlugin(options: { getBasePath: () => string }): Plugin {
+export function createServiceWorkerPlugin(options: {
+  getBasePath: () => string;
+  /** Plugins for a worker build, given the client config. */
+  getWorkerPlugins?: (clientConfig: ResolvedConfig) => PluginOption[];
+}): Plugin {
   // Registrations by registering module, so a module that changes in dev
   // replaces (rather than adds to) what it registered.
   const registrationsByImporter = new Map<string, Map<string, string>>();
@@ -458,7 +466,12 @@ export function createServiceWorkerPlugin(options: { getBasePath: () => string }
     if (entry?.source !== worker.source) {
       const created: DevBundle = {
         source: worker.source,
-        bundle: bundleServiceWorker(clientConfig, worker.source, false),
+        bundle: bundleServiceWorker(
+          clientConfig,
+          worker.source,
+          false,
+          options.getWorkerPlugins?.(clientConfig) ?? [],
+        ),
       };
       devBundles.set(fileName, created);
       created.bundle.catch(() => {
@@ -628,7 +641,12 @@ export function createServiceWorkerPlugin(options: { getBasePath: () => string }
       const config = this.environment.config;
       const outputDir = serviceWorkerOutputDir(options.getBasePath());
       for (const [fileName, worker] of servedWorkers()) {
-        const { code } = await bundleServiceWorker(config, worker.source, config.build.minify);
+        const { code } = await bundleServiceWorker(
+          config,
+          worker.source,
+          config.build.minify,
+          options.getWorkerPlugins?.(config) ?? [],
+        );
         this.emitFile({
           type: "asset",
           fileName: `${outputDir}${fileName}`,
