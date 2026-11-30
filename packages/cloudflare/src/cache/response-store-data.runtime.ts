@@ -33,7 +33,8 @@ type RegenerationScope = {
    * before they finish, and a delegating cache handler may reach this one later.
    */
   sideWrites: Promise<void>[];
-  targetKey: string;
+  /** The data entry the regeneration returns; a page's regeneration has none. */
+  targetKey?: string;
   /** The target is a part of a path's own shell. */
   targetsOwnShell?: boolean;
 };
@@ -277,6 +278,23 @@ export function trackResponseStoreRegenerationWork(work: Promise<unknown>): void
   );
 }
 
+async function runRegenerationScope<T>(
+  scope: RegenerationScope,
+  callback: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await regenerationStorage.run(scope, callback);
+  } finally {
+    // Unawaited work can be cancelled once the Store's regeneration returns, even a failed one.
+    while (scope.sideWrites.length) await Promise.allSettled(scope.sideWrites.splice(0));
+  }
+}
+
+/** Re-render a page and keep the work its render hands to waitUntil inside the regeneration. */
+export function runResponseStorePageRegeneration<T>(callback: () => Promise<T>): Promise<T> {
+  return runRegenerationScope({ sideWrites: [] }, callback);
+}
+
 /** Re-render an invocation and return the exact rewritten data-cache entry. */
 export async function captureResponseStoreDataRegeneration(
   key: string,
@@ -288,12 +306,7 @@ export async function captureResponseStoreDataRegeneration(
     targetKey: key,
     ...(targetsOwnShell ? { targetsOwnShell } : {}),
   };
-  try {
-    await regenerationStorage.run(scope, callback);
-  } finally {
-    // Unawaited work can be cancelled once the Store's regeneration returns, even a failed one.
-    while (scope.sideWrites.length) await Promise.allSettled(scope.sideWrites.splice(0));
-  }
+  await runRegenerationScope(scope, callback);
   if (!scope.captured) {
     throw new Error(`vinext response-store regeneration did not rewrite data key ${key}`);
   }

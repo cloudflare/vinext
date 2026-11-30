@@ -702,6 +702,61 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     expect((replayedRequest as Request).headers.get("host")).toBe("tenant-a.example");
   });
 
+  // A stale cached fetch or unstable_cache entry the page reads refreshes itself
+  // through waitUntil, and the Store can cancel that work once the regeneration returns.
+  it("finishes a page regeneration's waitUntil work before it returns", async () => {
+    stages.request.mockImplementation((request: Request, _env, _context, dispatchResponseStage) =>
+      dispatchResponseStage(request, pageProps("/page"), { cache: "shared" }),
+    );
+    stages.response.mockImplementation(
+      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const response = await handler.fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      context(),
+    );
+    await response.text();
+    const [key] = store.fetch.mock.calls.map(([request]) => request.url);
+
+    let finishRefresh!: () => void;
+    let refreshed = false;
+    stages.response.mockImplementation(async (_request: Request, _env, stageContext) => {
+      (stageContext as { waitUntil(promise: Promise<unknown>): void }).waitUntil(
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }).then(() => {
+          refreshed = true;
+        }),
+      );
+      return new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } });
+    });
+    let regenerated = false;
+    const regeneration = Promise.resolve(
+      createVinextResponseStoreOptions().regenerate(
+        {
+          args: entries.get(key!)!.options!.revalidator!.args as string[],
+          id: "vinext:response",
+          reason: "stale",
+          request: new Request(key!),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      ),
+    ).then((stored: Response) => {
+      regenerated = true;
+      return stored;
+    });
+    await vi.waitFor(() => expect(finishRefresh).toBeTypeOf("function"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(regenerated).toBe(false);
+
+    finishRefresh();
+    expect(await (await regeneration).text()).toBe("rendered");
+    expect(refreshed).toBe(true);
+  });
+
   it("keys the full request when no identity is given", async () => {
     dispatchWithIdentity(false);
     stages.response.mockImplementation(
