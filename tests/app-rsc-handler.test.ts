@@ -11699,7 +11699,12 @@ describe("createAppRscHandler", () => {
     const actionPost = (pathname: string, origin = "https://example.test") =>
       new Request(`${origin}/docs${pathname}`, {
         method: "POST",
-        headers: { "content-type": "text/plain;charset=UTF-8", "next-action": "action-id" },
+        // A well-formed `<reference>#<export>` id: a malformed one is a 400
+        // before any routing (see server-action-not-found.ts).
+        headers: {
+          "content-type": "text/plain;charset=UTF-8",
+          "next-action": "/app/actions.ts#action",
+        },
         body: "[]",
       });
     const createActionHandler = (overrides: Partial<TestHandlerOptions>) => {
@@ -11826,7 +11831,7 @@ describe("createAppRscHandler", () => {
           const response = await handler(actionPost("/proxy"), null);
 
           expect(await response.text()).toBe("upstream");
-          expect(received).toEqual([{ action: "action-id", body: "[]" }]);
+          expect(received).toEqual([{ action: "/app/actions.ts#action", body: "[]" }]);
           expect(handleServerActionRequest).not.toHaveBeenCalled();
         } finally {
           await new Promise<void>((resolve) => server.close(() => resolve()));

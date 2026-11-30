@@ -645,7 +645,9 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      // An empty id has no `<reference>#<export>` shape: like Next.js
+      // (vercel/next.js#98123), a malformed id is a 400.
+      expect(response.status).toBe(400);
       expect(decodeAction).not.toHaveBeenCalled();
     } finally {
       warning.mockRestore();
@@ -3095,6 +3097,8 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
+        // A well-formed id, so the missing export is what answers 409.
+        actionId: "/app/actions.ts#save",
         decodeReply,
         loadServerAction() {
           return Promise.resolve(undefined);
