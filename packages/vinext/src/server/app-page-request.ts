@@ -933,6 +933,15 @@ export function isAppPageParamsGenerated(
   );
 }
 
+/** Whether a generated params set agrees with the request on `paramNames`. */
+export function hasGeneratedStaticParamsFor(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  paramNames: readonly string[],
+): boolean {
+  return areStaticParamsAllowed(params, staticParams, false, paramNames);
+}
+
 /**
  * Whether the request's `paramNames` all come from generated rows that agree
  * with it: one row from each of some generator chains. Next.js runs every
