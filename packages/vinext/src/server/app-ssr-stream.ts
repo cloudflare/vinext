@@ -12,7 +12,10 @@ import {
   RSC_EMBEDDED_BINARY_CHUNK,
   type RscEmbeddedChunk,
 } from "./app-rsc-embedded-chunks.js";
-import { NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION } from "../client/browser-globals.js";
+import {
+  INLINE_FONT_HREFS_ATTRIBUTE,
+  NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION,
+} from "../client/browser-globals.js";
 import { getVinextRscCompatibilityId } from "./app-rsc-cache-busting.js";
 
 // An embedded chunk before it's written: valid UTF-8 stays as bytes.
@@ -696,11 +699,18 @@ function replaceLinkTagsOutsideRawText(
   );
 }
 
+/**
+ * `prependFontHrefs` names the next/font stylesheets `prependCss` holds. The
+ * `<style>` that takes them carries them in `data-vinext-inline-fonts`, so the
+ * browser's route font insertion (shims/route-fonts.tsx) knows the document
+ * already has them, as it knows a linked stylesheet by its `<link>`.
+ */
 export function rewriteInlineCssStylesheetLinks(
   html: string,
   inlineCssManifest: InlineCssManifest | undefined,
   prependCss: string,
   ssrScriptNonce: string | undefined,
+  prependFontHrefs = "",
 ): InlineCssRewriteResult {
   if (!inlineCssManifest || Object.keys(inlineCssManifest).length === 0) {
     return { html, consumedPrependCss: false };
@@ -728,9 +738,13 @@ export function rewriteInlineCssStylesheetLinks(
     const shouldPrependCss = !consumedPrependCss && prependCss.length > 0 && canPrependCss(css);
     const cssPrefix = shouldPrependCss ? `${prependCss}\n` : "";
     consumedPrependCss ||= cssPrefix.length > 0;
+    const fontHrefsAttr =
+      shouldPrependCss && prependFontHrefs
+        ? ` ${INLINE_FONT_HREFS_ATTRIBUTE}="${escapeHtmlAttr(prependFontHrefs)}"`
+        : "";
 
     return (
-      `<style data-vinext-inline-css${nonceAttr}` +
+      `<style data-vinext-inline-css${nonceAttr}${fontHrefsAttr}` +
       ` data-precedence="${escapeHtmlAttr(precedence)}"` +
       ` data-href="${escapeHtmlAttr(href)}">` +
       `${escapeStyleText(cssPrefix + css)}</style>`
@@ -847,6 +861,7 @@ export function createTickBufferedTransform(
   inlineCssPrependFallbackHTML = "",
   inlineCssScriptNonce?: string,
   mode: "document" | "prelude" | "resume" = "document",
+  inlineCssPrependFontHrefs = "",
 ): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -1014,6 +1029,7 @@ export function createTickBufferedTransform(
           inlineCssManifest,
           inlineCssPrependCss,
           inlineCssScriptNonce,
+          inlineCssPrependFontHrefs,
         )
       : { html: split.complete, consumedPrependCss: false };
     if (inlineCssResult.consumedPrependCss) {

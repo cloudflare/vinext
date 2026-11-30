@@ -2,6 +2,7 @@
 
 import { useLayoutEffect } from "react";
 import { preload } from "react-dom";
+import { INLINE_FONT_HREFS_ATTRIBUTE } from "../client/browser-globals.js";
 
 /**
  * The `next/font` rules and preloads of an App Router route's server
@@ -25,6 +26,11 @@ function documentHasStyle(css: string): boolean {
 function documentHasStylesheet(href: string): boolean {
   for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')) {
     if (link.getAttribute("href") === href) return true;
+  }
+  // With experimental.inlineCss the document holds the stylesheet's CSS in an
+  // inline style, which names it, instead of linking it.
+  for (const style of document.querySelectorAll(`style[${INLINE_FONT_HREFS_ATTRIBUTE}]`)) {
+    if (style.getAttribute(INLINE_FONT_HREFS_ATTRIBUTE)?.split(" ").includes(href)) return true;
   }
   return false;
 }

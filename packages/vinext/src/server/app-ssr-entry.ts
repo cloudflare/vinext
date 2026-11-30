@@ -98,7 +98,7 @@ import {
   runWithStreamedClientReferences,
   wrapClientReferenceRequire,
 } from "./app-streamed-client-references.js";
-import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
+import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -311,7 +311,7 @@ function renderInsertedHtml(insertedElements: readonly unknown[]): string {
 function renderFontHtml(
   fontData?: FontData,
   nonce?: string,
-  options: { includeStyles?: boolean } = {},
+  options: { includeStyles?: boolean; inlinedFontHrefs?: string } = {},
 ): string {
   if (!fontData) return "";
 
@@ -331,7 +331,10 @@ function renderFontHtml(
   }
 
   if (includeStyles && fontData.styles && fontData.styles.length > 0) {
-    fontHTML += `<style data-vinext-fonts${nonceAttr}>${fontData.styles.join("\n")}</style>\n`;
+    const fontHrefsAttr = options.inlinedFontHrefs
+      ? ` ${INLINE_FONT_HREFS_ATTRIBUTE}="${escapeHtmlAttr(options.inlinedFontHrefs)}"`
+      : "";
+    fontHTML += `<style data-vinext-fonts${nonceAttr}${fontHrefsAttr}>${fontData.styles.join("\n")}</style>\n`;
   }
 
   return fontHTML;
@@ -1180,8 +1183,12 @@ export async function handleSsr(
         const mergeFontStylesIntoInlineCss =
           fontStyles.length > 0 && hasInlineCssManifest(inlineCssManifest);
         const inlineCssFontStyles = mergeFontStylesIntoInlineCss ? fontStyles.join("\n") : "";
+        // The font stylesheets whose CSS the inline styles now hold.
+        const inlinedFontHrefs = mergeFontStylesIntoInlineCss
+          ? (fontData?.links ?? []).filter((url) => !pageFontData?.links?.includes(url)).join(" ")
+          : "";
         const inlineCssFontStyleFallbackHTML = mergeFontStylesIntoInlineCss
-          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce)
+          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce, { inlinedFontHrefs })
           : "";
         const fontHTML = renderFontHtml(pageFontData, options?.scriptNonce, {
           includeStyles: !mergeFontStylesIntoInlineCss,
@@ -1306,6 +1313,7 @@ export async function handleSsr(
             inlineCssFontStyleFallbackHTML,
             options?.scriptNonce,
             isPprShellPrelude ? "prelude" : pprShellResume ? "resume" : "document",
+            inlinedFontHrefs,
           ),
         );
         const finalStream = deferUntilStreamConsumed(

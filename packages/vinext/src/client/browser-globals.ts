@@ -5,3 +5,6 @@
 
 export const RSC_FORM_STATE_GLOBAL = "__VINEXT_RSC_FORM_STATE__";
 export const NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION = "vinext.navigationRuntime";
+// The attribute of an inline `<style>` (experimental.inlineCss) that names the
+// next/font stylesheets whose CSS it holds, space-separated.
+export const INLINE_FONT_HREFS_ATTRIBUTE = "data-vinext-inline-fonts";

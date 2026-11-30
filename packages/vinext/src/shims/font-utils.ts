@@ -1,3 +1,5 @@
+import { INLINE_FONT_HREFS_ATTRIBUTE } from "../client/browser-globals.js";
+
 export type FontStyle = {
   fontFamily: string;
   fontWeight?: number;
@@ -174,6 +176,10 @@ export function addFontStylesheet(url: string): void {
   }
   for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
     if (link.getAttribute("href")?.split("?")[0] === url.split("?")[0]) return;
+  }
+  // experimental.inlineCss holds the stylesheet in an inline style instead.
+  for (const style of document.querySelectorAll(`style[${INLINE_FONT_HREFS_ATTRIBUTE}]`)) {
+    if (style.getAttribute(INLINE_FONT_HREFS_ATTRIBUTE)?.split(" ").includes(url)) return;
   }
   const link = document.createElement("link");
   link.rel = "stylesheet";
