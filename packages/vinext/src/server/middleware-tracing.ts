@@ -64,24 +64,32 @@ export async function traceMiddlewareExecution<T>(
       options.execute,
     );
   };
-  const result = await runInFrameworkRequestParentContext(request.headers, () => {
-    if (frameworkTracer.isEnabled() && !frameworkTracer.hasActiveSpanContext()) {
-      // Named after the method only, like the request span before its route
-      // is known, and backdated to when the request was received.
-      return frameworkTracer.trace(
-        {
-          attributes: { "http.method": method, "http.target": target },
-          kind: "server",
-          name: method,
-          startTime: getFrameworkRequestStartTime(),
-          type: "Next.request",
-        },
-        () => run(true),
-      );
-    }
-    return run(false);
-  });
-  return { result, trace };
+  const traced = () =>
+    runInFrameworkRequestParentContext(request.headers, () => {
+      if (frameworkTracer.isEnabled() && !frameworkTracer.hasActiveSpanContext()) {
+        // Named after the method only, like the request span before its route
+        // is known, and backdated to when the request was received.
+        return frameworkTracer.trace(
+          {
+            attributes: { "http.method": method, "http.target": target },
+            kind: "server",
+            name: method,
+            startTime: getFrameworkRequestStartTime(),
+            type: "Next.request",
+          },
+          () => run(true),
+        );
+      }
+      return run(false);
+    });
+  try {
+    return { result: await traced(), trace };
+  } catch (error) {
+    // The request span still answers a failed middleware (with an error
+    // response): keep it under the middleware's parent, like a direct response.
+    if (trace) continueRequestTrace(trace, trace.traceContext);
+    throw error;
+  }
 }
 
 /**
@@ -95,7 +103,7 @@ export function forwardMiddlewareTraceContext(
   trace: MiddlewareTraceContext | undefined,
 ): Response | undefined {
   if (!trace) return response;
-  const { insertedRoot, requestHeaders, traceContext } = trace;
+  const { requestHeaders, traceContext } = trace;
 
   let forwarded = response;
   if (forwarded) {
@@ -117,15 +125,20 @@ export function forwardMiddlewareTraceContext(
     requestHeaders,
     traceContext,
   );
-  // The request span only changes parent when the middleware inserted the root
-  // span or set another `traceparent`: otherwise it already continues the
-  // request's own trace context or the host span.
-  if (downstream && (insertedRoot || downstream.traceparent !== traceContext.traceparent)) {
-    const carrier = new Headers({ traceparent: downstream.traceparent });
-    if (downstream.tracestate) carrier.set("tracestate", downstream.tracestate);
-    continueFrameworkRequestTrace(carrier);
-  }
+  if (downstream) continueRequestTrace(trace, downstream);
   return forwarded;
+}
+
+/**
+ * Make the request span continue `downstream`. It only changes parent when the
+ * middleware inserted the root span or set another `traceparent`: otherwise it
+ * already continues the request's own trace context or the host span.
+ */
+function continueRequestTrace(trace: MiddlewareTraceContext, downstream: TraceContextHeaders) {
+  if (!trace.insertedRoot && downstream.traceparent === trace.traceContext.traceparent) return;
+  const carrier = new Headers({ traceparent: downstream.traceparent });
+  if (downstream.tracestate) carrier.set("tracestate", downstream.tracestate);
+  continueFrameworkRequestTrace(carrier);
 }
 
 /**

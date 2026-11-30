@@ -33,6 +33,11 @@ type RequestTraceInput<T> = {
   headers: Headers;
   isRsc?: boolean;
   method: string;
+  /**
+   * When the request was received (see `getRequestReceivedTime`), if that was
+   * before the request is traced, e.g. while `instrumentation.ts` registered.
+   */
+  receivedAt?: number;
   target: string;
 };
 
@@ -50,6 +55,11 @@ export function runInFrameworkRequestParentContext<T>(headers: Headers, callback
   return frameworkTracer.runWithDetachedContext(() =>
     frameworkTracer.withPropagatedContext(headers, callback),
   );
+}
+
+/** The current time, in epoch milliseconds: when a request is received. */
+export function getRequestReceivedTime(): number {
+  return performance.timeOrigin + performance.now();
 }
 
 /** When the active traced request was received (epoch milliseconds). */
@@ -234,7 +244,7 @@ export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T
   const method = input.method.toUpperCase();
   const trace = () =>
     frameworkTracer.withPropagatedContext(input.headers, () => {
-      const startTime = performance.timeOrigin + performance.now();
+      const startTime = getRequestReceivedTime();
       const parentSpan = frameworkTracer.getActiveScopeSpan();
       const runInParentContext = frameworkTracer.captureActiveContext();
       let resolveResult!: (result: T) => void;
@@ -263,7 +273,7 @@ export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T
             isRsc: input.isRsc ?? false,
             runInParentContext,
             span,
-            startTime,
+            startTime: input.receivedAt ?? startTime,
           };
           let result: T | undefined;
           let spanFinalized = false;

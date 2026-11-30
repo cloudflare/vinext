@@ -211,6 +211,8 @@ type OtelSpanContext = { spanId: string; traceId: string };
 type SdkSpan = {
   attributes: Record<string, unknown>;
   name: string;
+  /** `[seconds, nanoseconds]` since the epoch. */
+  startTime: [number, number];
   spanContext(): OtelSpanContext;
 };
 type OtelApi = {
@@ -225,7 +227,7 @@ type OtelApi = {
   trace: {
     disable(): void;
     getSpanContext(context: OtelContext): OtelSpanContext | undefined;
-    getSpan(context: OtelContext): object | undefined;
+    getSpan(context: OtelContext): { isRecording(): boolean } | undefined;
     getTracer(name: string): {
       startActiveSpan<T>(name: string, callback: (span: { end(): void }) => T): T;
     };
@@ -235,8 +237,11 @@ type OtelApi = {
 
 const requireFromSentry = createRequire(import.meta.resolve("@sentry/nextjs/package.json"));
 const api = requireFromSentry("@opentelemetry/api") as OtelApi;
-const { BasicTracerProvider } = requireFromSentry("@opentelemetry/sdk-trace-base") as {
-  BasicTracerProvider: new (config: { spanProcessors: unknown[] }) => unknown;
+const { AlwaysOffSampler, BasicTracerProvider } = requireFromSentry(
+  "@opentelemetry/sdk-trace-base",
+) as {
+  AlwaysOffSampler: new () => unknown;
+  BasicTracerProvider: new (config: { sampler?: unknown; spanProcessors: unknown[] }) => unknown;
 };
 const { W3CTraceContextPropagator } = requireFromSentry("@opentelemetry/core") as {
   W3CTraceContextPropagator: new () => unknown;
@@ -303,6 +308,7 @@ function spanTree(): string[] {
 async function serve(
   middleware: (request: Request) => Response | undefined,
   headers: Record<string, string> = {},
+  receivedAt?: number,
 ) {
   const request = new Request("https://example.com/page", { headers });
   let responseHeaders: Headers | undefined;
@@ -322,19 +328,26 @@ async function serve(
     getStatus: (response) => response?.status,
     headers: request.headers,
     method: "GET",
+    receivedAt,
     target: "/page",
   });
   return { responseHeaders };
 }
 
 describe("middleware and render trace context", () => {
-  beforeAll(() => {
+  const useTracerProvider = (sampler?: unknown) => {
     api.trace.disable();
+    api.trace.setGlobalTracerProvider(
+      new BasicTracerProvider({ sampler, spanProcessors: [spanRecorder] }),
+    );
+  };
+
+  beforeAll(() => {
     api.context.disable();
     api.propagation.disable();
     api.context.setGlobalContextManager(new AsyncLocalStorageContextManager());
     api.propagation.setGlobalPropagator(new W3CTraceContextPropagator());
-    api.trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [spanRecorder] }));
+    useTracerProvider();
   });
 
   afterAll(() => {
@@ -389,6 +402,21 @@ describe("middleware and render trace context", () => {
     expect(Object.keys(active!)).toEqual(Object.keys(requestSpan));
   });
 
+  it("backdates the Next.request root span to when the request was received", async () => {
+    // e.g. before the request waited for `instrumentation.ts` to register.
+    const receivedAt = Date.now() - 1000;
+    await serve(() => NextResponse.next(), {}, receivedAt);
+
+    const startMs = ({ startTime: [seconds, nanos] }: SdkSpan) => seconds * 1000 + nanos / 1e6;
+    const root = recorded[0]!.span;
+    expect(spanType(root)).toBe("Next.request");
+    expect(startMs(root)).toBeCloseTo(receivedAt, 0);
+    const requestSpan = recorded.find(
+      (entry) => spanType(entry.span) === "BaseServer.handleRequest",
+    );
+    expect(startMs(requestSpan!.span)).toBeGreaterThan(receivedAt + 500);
+  });
+
   it("forwards the trace context when the middleware returns nothing", async () => {
     const { responseHeaders } = await serve(() => undefined);
 
@@ -430,6 +458,38 @@ describe("middleware and render trace context", () => {
       "BaseServer.handleRequest (remote b7ad6b7169203331)",
       "AppRender.getBodyResult (BaseServer.handleRequest)",
     ]);
+  });
+
+  it("keeps the request span of a throwing middleware in the middleware's trace", async () => {
+    await serve(() => {
+      throw new Error("middleware failed");
+    });
+
+    expect(spanTree()).toEqual([
+      "Next.request (root)",
+      "Middleware.execute (Next.request)",
+      "BaseServer.handleRequest (Next.request)",
+    ]);
+  });
+
+  it("reports the sampler's decision from the request span before it starts", async () => {
+    useTracerProvider(new AlwaysOffSampler());
+    try {
+      let recording: boolean | undefined;
+      await traceFrameworkRequest({
+        callback: async () => {
+          recording = api.trace.getSpan(api.context.active())?.isRecording();
+          return new Response("rendered");
+        },
+        getStatus: (response) => response?.status,
+        headers: new Headers(),
+        method: "GET",
+        target: "/page",
+      });
+      expect(recording).toBe(false);
+    } finally {
+      useTracerProvider();
+    }
   });
 
   it("keeps a middleware redirect's request span in the middleware's trace", async () => {

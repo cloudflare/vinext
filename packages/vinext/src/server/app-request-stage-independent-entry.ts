@@ -51,7 +51,11 @@ import type {
   VinextRequestStageContext,
 } from "./multi-stage.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
-import { consumeFrameworkRequestRoute, traceFrameworkRequest } from "./request-tracing.js";
+import {
+  consumeFrameworkRequestRoute,
+  getRequestReceivedTime,
+  traceFrameworkRequest,
+} from "./request-tracing.js";
 
 export type AppRequestStageEnv = Record<string, unknown>;
 type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
@@ -71,9 +75,11 @@ export function handleRequestStage(
 ): Promise<Response> {
   const originalRequest = request;
   const handleStage = async () => {
+    const receivedAt = getRequestReceivedTime();
     await __ensureInstrumentation(ctx);
     const url = new URL(request.url);
     return traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleRequest(request, env, ctx, dispatchResponseStage, ctx?.assets).then((response) =>
           applyCdnResponseIdentityHeaders(response, originalRequest),

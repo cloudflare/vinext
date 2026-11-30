@@ -132,7 +132,7 @@ import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
@@ -2318,6 +2318,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     stripNodeRequestUrlFragment(req);
+    const receivedAt = getRequestReceivedTime();
     try {
       await ensureInstrumentation();
     } catch (error) {
@@ -2334,6 +2335,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     const target = req.url ?? "/";
     const headers = nodeHeadersToWebHeaders(req.headers);
     return traceFrameworkRequest({
+      receivedAt,
       callback: async () => {
         await handleRequestImpl(req, res);
         await waitForNodeResponseCompletion(res);
@@ -2545,6 +2547,7 @@ async function createPagesRouterRequestHandler(
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     stripNodeRequestUrlFragment(req);
+    const receivedAt = getRequestReceivedTime();
     try {
       await ensureInstrumentation();
     } catch (error) {
@@ -2559,6 +2562,7 @@ async function createPagesRouterRequestHandler(
       return;
     }
     return traceFrameworkRequest({
+      receivedAt,
       callback: async () => {
         await handleRequestImpl(req, res);
         await waitForNodeResponseCompletion(res);

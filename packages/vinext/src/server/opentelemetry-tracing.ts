@@ -74,7 +74,7 @@ const noopSpan: FrameworkTracingBackendSpan = {
 
 /**
  * Enter a span that starts only when it is first used: when a child span reads
- * its context, or when it is changed or ended. Until then,
+ * its context, or when it is read, changed or ended. Until then,
  * `continueTraceContext` can still give it another parent, e.g. the trace
  * context that middleware forwards to the render.
  */
@@ -99,7 +99,7 @@ function enterDeferredSpan<T>(
     ));
   // Forward every method of the OpenTelemetry span interface (including ones
   // this file doesn't use, for application code that reads the active span),
-  // starting the span first. Before it starts, it reports itself as recording.
+  // starting the span first, so `isRecording()` reports the sampler's decision.
   // Property writes and reflection are forwarded too: SDKs such as Sentry's
   // record child spans and scopes as properties of the parent span object
   // they find in the context, which is this one.
@@ -116,7 +116,6 @@ function enterDeferredSpan<T>(
     ownKeys: () => Reflect.ownKeys(start()),
     set: (_target, key, value) => Reflect.set(start(), key, value),
     get(_target, key) {
-      if (key === "isRecording") return () => started?.isRecording() ?? true;
       const span = start();
       const value: unknown = Reflect.get(span, key);
       if (typeof value !== "function") return value;
