@@ -1,7 +1,21 @@
+import fs from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import type { APIRequestContext, Page, Request, Response } from "@playwright/test";
 import { expect } from "@playwright/test";
+import { symlinkDir } from "../symlink-dir";
+
+/** Links app-basic's dependencies into `fixtureRoot`, but not its Vite caches. */
+export async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
+  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
+  const targetNodeModules = path.join(fixtureRoot, "node_modules");
+  await fs.mkdir(targetNodeModules, { recursive: true });
+  for (const name of await fs.readdir(sourceNodeModules)) {
+    if (name === ".vite" || name === ".vite-temp") continue;
+    symlinkDir(path.join(sourceNodeModules, name), path.join(targetNodeModules, name));
+  }
+}
 
 /**
  * Wait for a response's body to end, and fail if the page didn't receive it.
