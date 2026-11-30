@@ -508,12 +508,17 @@ describe("unrecognized Server Action responses", () => {
     },
   );
 
-  it.each(["/app/actions.ts#submit", "000000000000#missing", "c1a2b3#default", "x#$$hoist_0"])(
-    "treats %j as well-formed",
-    async (actionId) => {
-      const { isMalformedServerActionId } =
-        await import("../packages/vinext/src/server/server-action-not-found.js");
-      expect(isMalformedServerActionId(actionId)).toBe(false);
-    },
-  );
+  it.each([
+    "/app/actions.ts#submit",
+    "000000000000#missing",
+    "c1a2b3#default",
+    "x#$$hoist_0",
+    // Next.js's own id length: a client of the app's earlier Next.js
+    // deployment, ported from test/e2e/app-dir/actions-unrecognized.
+    "7f".padEnd(42, "0"),
+  ])("treats %j as well-formed", async (actionId) => {
+    const { isMalformedServerActionId } =
+      await import("../packages/vinext/src/server/server-action-not-found.js");
+    expect(isMalformedServerActionId(actionId)).toBe(false);
+  });
 });

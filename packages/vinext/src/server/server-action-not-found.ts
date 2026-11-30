@@ -15,12 +15,19 @@ const SERVER_ACTION_NOT_FOUND_DOCS =
  * builds it for `createServerReference`, so the equivalent structural check is
  * a non-empty reference key, one `#`, and an export name that is a JavaScript
  * identifier, with no whitespace or control character in the key.
+ *
+ * An id of Next.js's own length is plausible too: a client still running an
+ * app's Next.js deployment sends those after the app moves to vinext, which is
+ * deployment skew (409), not a bad request. Next.js's actions-unrecognized
+ * suite sends one as "a plausible but missing ID".
  */
 const MAX_SERVER_ACTION_ID_LENGTH = 4096;
+const NEXT_SERVER_REFERENCE_ID_LENGTH = 42;
 const SERVER_ACTION_EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;
 
 export function isMalformedServerActionId(actionId: string | null): boolean {
   if (actionId === null) return false;
+  if (actionId.length === NEXT_SERVER_REFERENCE_ID_LENGTH) return false;
   if (actionId.length > MAX_SERVER_ACTION_ID_LENGTH) return true;
   const hashIndex = actionId.lastIndexOf("#");
   if (hashIndex <= 0) return true;

@@ -2667,6 +2667,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   ): Promise<Response | null> => {
     if (!filesystemRouteEligible || !isPostRequest || !actionId) return null;
     if (routeMatch && isAppRouteHandlerRoute(routeMatch.route)) return null;
+    // Next.js doesn't support URL-encoded actions: one that names an action
+    // renders the not-found page (action-handler.ts), so a missing page is
+    // the 404 it already is (actions-unrecognized: "should error when POSTing
+    // a urlencoded action to a nonexistent page").
+    if (contentType === "application/x-www-form-urlencoded") {
+      if (!routeMatch) return null;
+      const notFound = await options.renderNotFound({
+        isRscRequest,
+        matchedParams: routeMatch.params,
+        middlewareContext,
+        request,
+        route: routeMatch.route,
+        scriptNonce,
+      });
+      return notFound && markAppRscApplicationResponse(notFound);
+    }
     if (!options.handleServerActionRequest) {
       return markServerActionResponse(
         respondServerActionNotFound(actionId, options.clearRequestContext),
