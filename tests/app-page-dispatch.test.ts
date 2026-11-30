@@ -11743,6 +11743,32 @@ describe("app page dispatch", () => {
       expect(options.isrSet).not.toHaveBeenCalled();
     },
   );
+  // As a page's own entry keeps it (app-page-render.test.ts).
+  it("keeps a cacheLife expire on a fallback shell with an indefinite lifetime", async () => {
+    const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
+      async () => {},
+    );
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: vi.fn(async () => {
+        _setRequestScopedCacheLife({ expire: 600 });
+        return React.createElement("p", null, "shell");
+      }),
+      isrGet: vi.fn(async () => null),
+      loadSsrHandler: async () => ({
+        async handleSsr() {
+          return createStream(["<!DOCTYPE html><html><head></head><body>shell</body></html>"]);
+        },
+      }),
+      revalidateSeconds: Infinity,
+    });
+
+    await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({ ...options, isrSetFallbackShell }),
+    );
+
+    expect(isrSetFallbackShell).toHaveBeenCalledTimes(1);
+    expect(isrSetFallbackShell.mock.calls[0]![2]?.cacheControl).toMatchObject({ expire: 600 });
+  });
 
   it("renders normally when generateStaticParams throws while choosing a fallback shell", async () => {
     const isrGetFallbackShell = vi.fn(async (_key: string) => null);
