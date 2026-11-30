@@ -348,6 +348,9 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
             { cache: "bypass" },
           );
           await response.body?.pipeTo(new WritableStream());
+          // The App and Pages response stages refuse another build's invocation
+          // with a 409. The entry outlives deploys; its page replay doesn't.
+          if (response.status === 409) return "incompatible";
         });
       }
       throw new Error(`Unknown vinext response-store revalidator ${input.id}`);
