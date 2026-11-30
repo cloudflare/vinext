@@ -12,6 +12,7 @@ import {
   resolveAppPageGenerateStaticParamsSources,
   resolveAppPageGeneratedStaticParams,
   resolveAppPageGeneratedStaticParamsFor,
+  hasGeneratedStaticParamSetsFor,
   validateAppPageDynamicParams,
   type GeneratedStaticParamsMemo,
   checkAppPageRouteDynamicParams,
@@ -417,6 +418,16 @@ describe("app page request helpers", () => {
         },
       ]),
     ).toBe(false);
+    // One generator's rows are alternatives: neither is `/x/1`.
+    expect(
+      await isGenerated([
+        {
+          generateStaticParams: async () => [{ a: "x" }, { b: "1" }],
+          independentChain: 0,
+          parentParamNames: [],
+        },
+      ]),
+    ).toBe(false);
     // `b` only comes from a row for another `a`.
     expect(
       await isGenerated([
@@ -427,6 +438,23 @@ describe("app page request helpers", () => {
         },
       ]),
     ).toBe(false);
+  });
+
+  // A fallback shell keeping `a` and `b` serves /x/1/z when two slots give them.
+  it("takes a shell's kept params from one agreeing row of each chain", () => {
+    const params = { a: "x", b: "1", c: "z" };
+    expect(hasGeneratedStaticParamSetsFor(params, [[{ a: "x" }], [{ b: "1" }]], ["a", "b"])).toBe(
+      true,
+    );
+    expect(hasGeneratedStaticParamSetsFor(params, [[{ a: "x" }, { b: "1" }]], ["a", "b"])).toBe(
+      false,
+    );
+    expect(hasGeneratedStaticParamSetsFor(params, [[{ a: "x" }], [{ b: "2" }]], ["a", "b"])).toBe(
+      false,
+    );
+    expect(hasGeneratedStaticParamSetsFor(params, [[{ a: "x", b: "1", c: "q" }]], ["a", "b"])).toBe(
+      true,
+    );
   });
 
   it("matches a slot's generated path beside a slot that generates none", async () => {
