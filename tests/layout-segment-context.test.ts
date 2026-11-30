@@ -57,6 +57,21 @@ describe("retained elements", () => {
     expect(isRetainedElement(kept, pageId)).toBe(true);
   });
 
+  // A restored history snapshot is merged again as the next record, with its
+  // retained page already in it.
+  it("keeps the retention of a record merged again", () => {
+    const kept = mergeElements(
+      { [pageId]: "same" },
+      {},
+      { preserveAbsentSlots: false, preservePreviousSlotIds: [pageId] },
+    );
+    const restored = mergeElements({ [pageId]: "other" }, kept, { clearAbsentSlots: true });
+    expect(isRetainedElement(restored, pageId)).toBe(true);
+
+    const replaced = mergeElements(kept, { [pageId]: "same" }, { clearAbsentSlots: true });
+    expect(isRetainedElement(replaced, pageId)).toBe(false);
+  });
+
   it("retains nothing in a record no merge produced", () => {
     expect(isRetainedElement({ [pageId]: "same" }, pageId)).toBe(false);
   });

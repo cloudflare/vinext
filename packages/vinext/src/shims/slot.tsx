@@ -842,8 +842,15 @@ export function mergeElements(
     if (hasPreviousIdentities || hasNextIdentities) {
       merged[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = mergedIdentities;
     }
-    retainedElementIdsByElements.set(merged, preservedIdentityIds);
   }
+
+  // A restored history snapshot arrives as `next` with its retained elements
+  // already in it. They're still the elements that record retained.
+  const retainedIds = new Set(preservedIdentityIds);
+  for (const id of retainedElementIdsByElements.get(next) ?? []) {
+    if (merged[id] !== undefined && merged[id] === next[id]) retainedIds.add(id);
+  }
+  if (retainedIds.size > 0) retainedElementIdsByElements.set(merged, retainedIds);
 
   return merged;
 }
