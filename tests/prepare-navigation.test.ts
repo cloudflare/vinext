@@ -7,7 +7,12 @@ describe("router.experimental_prepare", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.stubEnv("__NEXT_PREPARE_NAVIGATION", "true");
-    vi.stubGlobal("window", { location: { href: "https://app.example/hub/a" } });
+    // The navigation runtime takes the history functions it wraps when it loads.
+    vi.stubGlobal("window", {
+      addEventListener() {},
+      history: { pushState() {}, replaceState() {}, state: null },
+      location: { href: "https://app.example/hub/a" },
+    });
   });
   afterEach(() => {
     vi.unstubAllEnvs();
