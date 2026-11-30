@@ -1211,6 +1211,61 @@ describe("vinext:google-fonts plugin", () => {
     }
   });
 
+  // Ported from cloudflare/vinext#4958 (issue #4952): the fork reads the
+  // options by AST, so a comment with a quote never shifts the payload.
+  it("self-hosts font calls whose options contain a comment with a quote", async () => {
+    // An apostrophe inside a comment must not start a string literal that
+    // runs past the options object's closing brace.
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-comment-quote");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Figtree'; src: url(/figtree.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Figtree } from 'next/font/google';`,
+        `const figtree = Figtree({`,
+        `  subsets: ['latin'],`,
+        `  display: 'swap',`,
+        `  /* Not next/font's generated fallback: ... */`,
+        `  adjustFontFallback: false,`,
+        `  variable: '--font-figtree',`,
+        `});`,
+      ].join("\n");
+
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toContain("selfHostedCSS");
+      expect(result.code).not.toMatch(/,\s*,/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("separates the payload from an option that follows a CR-terminated line comment", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-comment-cr");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter({ subsets: ["latin"], // c\r display: "swap" });`,
+      ].join("\n");
+
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toMatch(/display: "swap"\s*, _vinext: \{ font: \{ selfHostedCSS/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("self-hosts aliased lowercase font imports during build", async () => {
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-alias");
