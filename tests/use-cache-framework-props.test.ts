@@ -150,6 +150,11 @@ describe("use cache framework props", () => {
         );
         await expect(result).resolves.toBe("ready");
         expect(state.hasDynamicBoundary).toBe(false);
+        // The result is in the shell but not in its resume data cache, so the
+        // shell's document isn't resumed (fallback-shells: "does not produce
+        // hydration errors when resuming a fallback shell containing a layout
+        // with unused params").
+        expect(state.hasPlaceholderParamCache).toBe(true);
         expect(observed).toEqual([]);
         // Placeholder params are incomplete and must not read or populate a
         // concrete route's data entry, or persist an unguarded replay.

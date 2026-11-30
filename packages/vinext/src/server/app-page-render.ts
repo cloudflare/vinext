@@ -4,6 +4,7 @@ import type { NavigationContext } from "vinext/shims/navigation";
 import type { AppPageCacheSetter } from "./isr-cache.js";
 import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import { getPprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import { _getResumeDataCacheCollector } from "vinext/shims/cache-request-state";
 import { isResumeDataCacheEmpty, stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -1683,8 +1684,11 @@ async function renderAppPageLifecycleImpl(
     const resumeDataCache = _getResumeDataCacheCollector();
     const { appendAppPprFallbackShellState } = await import("./app-ppr-fallback-shell.js");
     const prelude = htmlRender.pprShellPrelude;
+    const shellState = getPprFallbackShellState();
     htmlStream = appendAppPprFallbackShellState(htmlStream, () => ({
-      prelude: prelude !== undefined,
+      // A document holding a cache run with placeholder params is rendered
+      // again around its holes instead (see hasPlaceholderParamCache).
+      prelude: prelude !== undefined && shellState?.hasPlaceholderParamCache !== true,
       postponed: prelude?.postponed ?? null,
       resumeDataCache:
         resumeDataCache && !isResumeDataCacheEmpty(resumeDataCache)

@@ -14,6 +14,14 @@ export type PprFallbackShellState = {
   cacheReadyResolvers: Array<() => void>;
   fallbackParamNames: ReadonlySet<string>;
   hasDynamicBoundary: boolean;
+  /**
+   * Whether a "use cache" ran with a fallback param's placeholder among its
+   * arguments. Its result is in the shell but not in the resume data cache,
+   * whose keys hold the request's params, so the shell's document can't be
+   * resumed: a request would render that cache again and its payload would
+   * disagree with the document.
+   */
+  hasPlaceholderParamCache: boolean;
   isFinalRenderStarted: boolean;
   isAbortScheduled: boolean;
   /**
@@ -197,6 +205,7 @@ export function createPprFallbackShellState(
     cacheReadyResolvers: [],
     fallbackParamNames: new Set(options.fallbackParamNames),
     hasDynamicBoundary: false,
+    hasPlaceholderParamCache: false,
     isFinalRenderStarted: false,
     isAbortScheduled: false,
     isRuntimePrefetch: options.isRuntimePrefetch === true,
@@ -459,6 +468,7 @@ export function preparePprFallbackShellFinalRender(state: PprFallbackShellState)
   state.cacheEpoch++;
   state.cacheReadyResolvers.length = 0;
   state.hasDynamicBoundary = false;
+  state.hasPlaceholderParamCache = false;
   state.isFinalRenderStarted = false;
   state.isAbortScheduled = false;
   state.pendingCacheTasks = 0;

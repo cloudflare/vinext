@@ -911,6 +911,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           : fn;
 
       if (fallbackParams) {
+        const placeholderShellState = getPprFallbackShellState();
+        if (placeholderShellState) placeholderShellState.hasPlaceholderParamCache = true;
         // Speculative shell params are incomplete: a placeholder must not hit
         // a concrete route's entry or become an unguarded persisted replay.
         // Keep decoded values plus lazy framework suspension for execution;
