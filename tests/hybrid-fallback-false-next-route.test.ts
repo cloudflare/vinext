@@ -218,6 +218,14 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     expect(manifest?.pagesDataPaths?.some((path) => path.endsWith("/gen/x/app-gen.json"))).toBe(
       true,
     );
+    // A Route Handler's listing too.
+    expect(manifest?.routePatterns?.["/gen/x/y/handler-gen"]).toMatchObject({
+      kind: "pages-page",
+      pattern: "/gen/:rest+",
+    });
+    expect(
+      manifest?.pagesDataPaths?.some((path) => path.endsWith("/gen/x/y/handler-gen.json")),
+    ).toBe(true);
   }, 120_000);
 
   it("keeps a path every page rejects for a fallback rewrite that may answer it", async () => {

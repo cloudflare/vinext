@@ -1928,7 +1928,9 @@ export async function discoverPrerenderPathManifest(
         pagesDir,
         pageExtensions: config.pageExtensions,
         // A hybrid app can hand any path, App-listed ones too, to a Pages route.
-        paths: appDir ? configuredCandidatePaths : resolvedPagesWarmPaths,
+        paths: appDir
+          ? [...configuredCandidatePaths, ...configuredRouteHandlerPaths]
+          : resolvedPagesWarmPaths,
         noFallbackListings: pagesNoFallbackListings,
         requestHostname: options.pathDiscoveryTarget?.baseUrl
           ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
