@@ -344,6 +344,22 @@ describe("installSocketErrorBackstop listeners", () => {
     );
   });
 
+  // Node raises a rejection from an ESM entry's top-level await with the
+  // unhandledRejection origin but emits no unhandledRejection event for it.
+  it("reports a rejected top-level await in an ESM entry and exits in a prerender worker", () => {
+    const result = spawnWithBackstop(
+      `
+      ${RENDER_WORKER_INSTALL}
+      await Promise.reject(new Error("top-level await rejection"));
+    `,
+      { VINEXT_PRERENDER: "1" },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "[vinext] unhandledRejection during prerender: Error: top-level await rejection",
+    );
+  });
+
   it("reports any other MODULE_NOT_FOUND rejection and exits in a prerender worker", () => {
     const result = spawnWithBackstop(
       `

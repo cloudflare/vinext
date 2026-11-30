@@ -311,7 +311,12 @@ export function installSocketErrorBackstop(
     return true;
   };
 
+  // A rejection raised as an uncaughtException that still waits for its
+  // unhandledRejection event (see the uncaughtException listener).
+  let raisedRejection: { reason: unknown } | null = null;
+
   const onUnhandledRejection = (reason: unknown): void => {
+    raisedRejection = null;
     if (absorbBenignAssetImport(reason, "unhandledRejection")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw reason;
@@ -337,9 +342,20 @@ export function installSocketErrorBackstop(
 
   process.on("uncaughtException", (err: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
     // With --unhandled-rejections=strict Node raises an unhandled rejection
-    // here first and, once it's handled, emits unhandledRejection for it;
-    // that listener classifies it as the rejection it is.
-    if (origin === "unhandledRejection") return;
+    // here first and, once it's handled, synchronously emits
+    // unhandledRejection for it, which classifies it. A rejection in an ESM
+    // entry's top-level await gets this origin too but no unhandledRejection
+    // event, so classify it on the next tick unless that event came.
+    if (origin === "unhandledRejection") {
+      const raised = { reason: err };
+      raisedRejection = raised;
+      process.nextTick(() => {
+        if (raisedRejection !== raised) return;
+        raisedRejection = null;
+        onUnhandledRejection(err);
+      });
+      return;
+    }
     if (absorbBenignAssetImport(err, "uncaughtException")) return;
     if (proc.env.VINEXT_PRERENDER === "1") {
       if (!proc[PRERENDER_WORKER_FLAG]) throw err;
