@@ -791,6 +791,16 @@ describe("App Router route graph builder", () => {
       // Only a catch-all covers another slot's URL: Next.js reports /foo as
       // missing a page or default in @dynamic rather than rendering [id].
       expect(slot("dynamic")?.pagePath).toBeNull();
+      // A slot with a dynamic page and a catch-all gets the catch-all.
+      expect(slot("mixed")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@mixed/[...slug]/page.tsx"),
+      );
+
+      // Next.js leaves optional catch-alls out (isCatchAllRoute).
+      const optionalFoo = findRoute(graph.routes, "/named-sibling-optional/bar/foo");
+      expect(
+        optionalFoo.parallelSlots.find((entry) => entry.name === "optional")?.pagePath,
+      ).toBeNull();
     });
 
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {

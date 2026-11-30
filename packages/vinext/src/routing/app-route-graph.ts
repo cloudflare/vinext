@@ -1462,17 +1462,12 @@ function discoverSlotSubRoutes(
       // a sibling slot of the same owner gets a catch-all page covering the URL
       // (e.g. @catchall/[...slug] for @specific/foo's /foo), and the other slots
       // get null pagePath (rendering falls back to defaultPath).
-      const urlRawSegments = rawSegments.filter((segment) => segment !== "@children");
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
         const exactPage = slotPages.get(slot.key);
-        const compatiblePage =
+        const mirror =
           exactPage || path.dirname(slot.ownerDir) !== parentPageDir
             ? null
-            : findMirroredSlotPage(slot.ownerDir, urlRawSegments, matcher);
-        const mirror =
-          compatiblePage && catchAllCoversUrl(compatiblePage.slotUrlSegments, urlParts)
-            ? compatiblePage
-            : null;
+            : findSlotCatchAllPage(slot.ownerDir, urlParts, matcher);
         const slotPage =
           exactPage ??
           (mirror ? { pagePath: mirror.pagePath, rawSegments: mirror.segments } : null);
@@ -2497,30 +2492,49 @@ function discoverInheritedParallelSlots(
 }
 
 /**
- * Whether a slot page with the URL parts `slotUrlSegments` renders for the
- * URL parts `urlSegments` of a sibling slot's page. As in Next.js
- * (normalize-catchall-routes.ts), only a catch-all covers another slot's URL:
- * the segments before it must be the same, and a required catch-all needs at
- * least one segment of its own. A dynamic segment never matches another
- * slot's static one.
+ * The catch-all page of a slot that renders for `urlSegments`, the URL parts
+ * of a sibling slot's page below the same owner. As in Next.js
+ * (normalize-catchall-routes.ts), only a required catch-all covers another
+ * slot's URL: the segments before it must be the same, and it needs at least
+ * one segment of its own. A dynamic segment never matches another slot's
+ * static one, and optional catch-alls aren't considered. The catch-all with the
+ * most segments wins.
  */
-function catchAllCoversUrl(
-  slotUrlSegments: readonly string[],
+function findSlotCatchAllPage(
+  slotDir: string,
   urlSegments: readonly string[],
-): boolean {
-  const last = slotUrlSegments.at(-1);
-  if (last === undefined) return false;
-  const isCatchAll = last.startsWith(":") && last.endsWith("+");
-  const isOptionalCatchAll = last.startsWith(":") && last.endsWith("*");
-  if (!isCatchAll && !isOptionalCatchAll) {
-    return (
-      slotUrlSegments.length === urlSegments.length &&
-      slotUrlSegments.every((segment, index) => segment === urlSegments[index])
-    );
+  matcher: ValidFileMatcher,
+): {
+  pagePath: string;
+  segments: string[];
+  slotUrlSegments: string[];
+  slotParamNames: string[];
+} | null {
+  let best: {
+    pagePath: string;
+    segments: string[];
+    slotUrlSegments: string[];
+    slotParamNames: string[];
+  } | null = null;
+  for (const entry of findSlotSubPages(slotDir, matcher)) {
+    // A page inside one of the slot's own nested slots fills that nested slot.
+    if (isNestedSlotSubPage(entry)) continue;
+    const segments = entry.relativePath.split(path.sep);
+    const slotUrl = convertSegmentsToRouteParts(segments);
+    const last = slotUrl?.urlSegments.at(-1);
+    if (!slotUrl || !last?.startsWith(":") || !last.endsWith("+")) continue;
+    const base = slotUrl.urlSegments.slice(0, -1);
+    if (urlSegments.length <= base.length) continue;
+    if (!base.every((segment, index) => segment === urlSegments[index])) continue;
+    if (best && best.slotUrlSegments.length >= slotUrl.urlSegments.length) continue;
+    best = {
+      pagePath: entry.pagePath,
+      segments,
+      slotUrlSegments: slotUrl.urlSegments,
+      slotParamNames: slotUrl.params,
+    };
   }
-  const base = slotUrlSegments.slice(0, -1);
-  if (urlSegments.length < base.length + (isCatchAll ? 1 : 0)) return false;
-  return base.every((segment, index) => segment === urlSegments[index]);
+  return best;
 }
 
 /**
