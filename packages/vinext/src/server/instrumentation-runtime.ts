@@ -26,7 +26,47 @@
  */
 
 import type { OnRequestErrorHandler } from "./instrumentation.js";
+import { getOpenTelemetryApi, getOpenTelemetryRootContext } from "./opentelemetry-api.js";
 import { extendTracerProviderForCacheComponents } from "./otel-tracer-extension.js";
+
+type InstrumentationLifecycleSpan = {
+  endTime: number;
+  error?: unknown;
+  name: string;
+  startTime: number;
+  type: "Instrumentation.loadModule" | "Instrumentation.register";
+};
+
+function getInstrumentationTimestamp(): number {
+  // Date.now() counts as synchronous I/O while Cache Components render.
+  return performance.timeOrigin + performance.now();
+}
+
+/**
+ * Emit the `instrumentation.ts` lifecycle spans Next.js emits, backdated to
+ * when each step ran. They go out after `register()`, which commonly installs
+ * the tracer provider, and as roots: like `next start`, which registers at
+ * startup, outside any request.
+ * Ref: packages/next/src/server/lib/router-utils/instrumentation-globals.external.ts
+ */
+function traceInstrumentationLifecycleSpans(spans: readonly InstrumentationLifecycleSpan[]): void {
+  const api = getOpenTelemetryApi();
+  if (!api) return;
+  const tracer = api.trace.getTracer("next.js", "0.0.1");
+  for (const { endTime, error, name, startTime, type } of spans) {
+    const span = tracer.startSpan(
+      name,
+      { attributes: { "next.span_name": name, "next.span_type": type }, startTime },
+      getOpenTelemetryRootContext(),
+    ) as ReturnType<typeof tracer.startSpan> & { end(endTime?: number): void };
+    if (error !== undefined) {
+      span.recordException(error);
+      if (error instanceof Error) span.setAttribute("error.type", error.name);
+      span.setStatus({ code: 2, message: error instanceof Error ? error.message : undefined });
+    }
+    span.end(endTime);
+  }
+}
 
 type InstrumentationState = {
   initialized: boolean;
@@ -94,8 +134,38 @@ export async function ensureInstrumentationRegistered(
   if (state.initPromise) return state.initPromise;
 
   state.initPromise = (async () => {
+    // The generated entry imports instrumentation.ts with the rest of the
+    // server, so it is loaded by now: there is no separate load to time, and
+    // its span marks that point.
+    const loadedAt = getInstrumentationTimestamp();
+    const lifecycleSpans: InstrumentationLifecycleSpan[] = [
+      {
+        endTime: loadedAt,
+        name: "load instrumentation module",
+        startTime: loadedAt,
+        type: "Instrumentation.loadModule",
+      },
+    ];
     if (typeof instrumentationModule.register === "function") {
-      await instrumentationModule.register();
+      const startTime = getInstrumentationTimestamp();
+      let error: unknown;
+      try {
+        await instrumentationModule.register();
+      } catch (err) {
+        error = err;
+        throw err;
+      } finally {
+        lifecycleSpans.push({
+          endTime: getInstrumentationTimestamp(),
+          error,
+          name: "register instrumentation",
+          startTime,
+          type: "Instrumentation.register",
+        });
+        traceInstrumentationLifecycleSpans(lifecycleSpans);
+      }
+    } else {
+      traceInstrumentationLifecycleSpans(lifecycleSpans);
     }
 
     // Extend the OTel tracer provider after register() so that span creation
