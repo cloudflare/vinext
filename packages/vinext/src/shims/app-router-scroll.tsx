@@ -117,13 +117,13 @@ function scrollToElement(target: HTMLElement, hash: string | null): void {
   }
 }
 
+const NO_ELEMENT = Symbol("vinext.scroll-target.no-element");
+
 // The inner component must stay a class: findDOMNode() needs a mounted
 // class instance to locate the first DOM node rendered by the children
 // without introducing a wrapper element. The outer AppRouterScrollTarget
 // function component reads context and delegates here; only the inner
 // class retains wrapperless targeting.
-const NO_ELEMENT = Symbol("vinext.scroll-target.no-element");
-
 export class AppRouterScrollTargetInner extends React.Component<{
   children: React.ReactNode;
   commitId: number | null;
