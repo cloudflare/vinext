@@ -2365,6 +2365,8 @@ importers:
 
   tests/fixtures/pages-isr-query-context: {}
 
+  tests/fixtures/pages-route-url-query: {}
+
   tests/fixtures/pages-router-nitro:
     dependencies:
       nitro:
