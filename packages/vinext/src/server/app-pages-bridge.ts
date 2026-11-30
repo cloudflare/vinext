@@ -147,7 +147,10 @@ function applyPagesMiddlewareContext(
   const middlewareHeaders: Record<string, string | string[]> = {};
   if (middlewareContext.headers) {
     for (const [key, value] of middlewareContext.headers) {
-      if (key.toLowerCase() !== "set-cookie") {
+      // Only the page handler's own `fallback: false` rejection carries this
+      // internal marker; a copy middleware staged must not turn an ordinary
+      // 404 into one, as the Pages request pipeline also ensures.
+      if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
         middlewareHeaders[key] = value;
       }
     }

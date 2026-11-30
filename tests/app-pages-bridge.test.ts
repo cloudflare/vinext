@@ -1019,6 +1019,32 @@ describe("renderPagesFallback", () => {
       expect(renderPage).toHaveBeenCalledOnce();
     });
 
+    // The Pages request pipeline drops the same marker from staged headers.
+    it("keeps a middleware-staged marker off an ordinary 404", async () => {
+      const renderPage = vi.fn(() => new Response("not found", { status: 404 }));
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          middlewareContext: {
+            headers: new Headers({
+              [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue(closed.route.pattern),
+              "x-mw": "1",
+            }),
+            requestHeaders: null,
+            status: null,
+          },
+          noFallbackRoutes: new Set(),
+          returnNoFallbackRejection: true,
+        },
+        entry(renderPage),
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("x-mw")).toBe("1");
+      expect(response?.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+    });
+
     // A cacheability probe then classifies the last rejecting page, as it
     // does the rejecting page's own 404 in a Pages app.
     it("hands the request back to the last rejecting page when no Pages route is left", async () => {
