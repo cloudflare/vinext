@@ -2639,7 +2639,7 @@ export function buildAppPageElements<
       const slotRouteSegments = slotOverride?.routeSegments ?? slot.routeSegments;
       segmentMap[slotName] = resolveAppPageNamedSlotSegments(
         hasActiveSlotPage ? slotRouteSegments : null,
-        getDefaultExport(slot.default) !== null,
+        !hasActiveSlotPage && getDefaultExport(slot.default) !== null,
         slotParams,
       );
     }
