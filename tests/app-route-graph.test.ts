@@ -716,6 +716,26 @@ describe("App Router route graph builder", () => {
       }
     });
 
+    it("gives a URL to a route group's slot page that sorts before a sibling page's folder", async () => {
+      // Next.js 16.4.6 Turbopack reads a folder's subfolders in name order and
+      // the first one with a page for the URL fills children: (new) sorts
+      // before nested-2, (a) before (z). webpack keeps nested-2/page.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const nested = findRoute(graph.routes, "/group-slot-order/nested-2");
+      expect(nested.pagePath).toBeNull();
+      expect(nested.layouts).toContain(canonical(appDir, "group-slot-order/(new)/layout.tsx"));
+      expect(nested.parallelSlots.find((slot) => slot.name === "baz")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(new)/@baz/nested-2/page.tsx"),
+      );
+      expect(
+        graph.routes.filter((route) => route.pattern === "/group-slot-order/nested-2"),
+      ).toHaveLength(1);
+
+      const later = findRoute(graph.routes, "/group-slot-order/later");
+      expect(later.pagePath).toBe(canonical(appDir, "group-slot-order/(a)/later/page.tsx"));
+    });
+
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
       // The layout-only owner has no page, so the slot page comes from the
       // pattern-compatible mirror @team/[id]/@children/page.tsx.

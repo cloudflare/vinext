@@ -1407,7 +1407,13 @@ function discoverSlotSubRoutes(
       const pattern = joinRoutePattern(parentRoute.pattern, subUrlPath);
 
       const existingRoute = routesByPattern.get(pattern);
-      if (existingRoute) {
+      // A route group's slot page can take the URL from a page in a sibling
+      // folder that sorts after the group.
+      const replacedRoute =
+        existingRoute?.pagePath && slotGroupPrecedesPage(parentPageDir, existingRoute.pagePath)
+          ? existingRoute
+          : null;
+      if (existingRoute && !replacedRoute) {
         if (existingRoute.routePath && !existingRoute.pagePath) {
           throw new Error(
             `You cannot have two routes that resolve to the same path ("${pattern}").`,
@@ -1432,8 +1438,9 @@ function discoverSlotSubRoutes(
       // Scan routesByPattern (not just the original routes array) so synthetic
       // routes created earlier in this loop are also visible.
       const syntheticParts = [...parentRoute.patternParts, ...urlParts];
-      const hasStructuralConflict = Array.from(routesByPattern.values()).some((r) =>
-        patternsStructurallyEquivalent(r.patternParts, syntheticParts),
+      const hasStructuralConflict = Array.from(routesByPattern.values()).some(
+        (r) =>
+          r !== replacedRoute && patternsStructurallyEquivalent(r.patternParts, syntheticParts),
       );
       if (hasStructuralConflict) continue;
 
@@ -1526,12 +1533,47 @@ function discoverSlotSubRoutes(
         patternParts: [...parentRoute.patternParts, ...urlParts],
         siblingIntercepts: [],
       };
+      if (replacedRoute) {
+        // It still owns its own slots' deeper sub-routes, as a ghost parent.
+        for (const list of [routes, syntheticRoutes]) {
+          const index = list.findIndex((route) => route === replacedRoute);
+          if (index >= 0) list.splice(index, 1);
+        }
+      }
       syntheticRoutes.push(newRoute);
       routesByPattern.set(pattern, newRoute);
     }
   }
 
   return syntheticRoutes;
+}
+
+/**
+ * Whether a slot page under the route-group folder `groupDir` fills a URL
+ * before `pagePath`, a page at the same URL in a sibling folder. Next.js
+ * 16.4.6 Turbopack reads a folder's subfolders in name order and the first one
+ * with a page for the URL becomes `children`; a later sibling never replaces
+ * it, and the folder's own page comes first (app_structure.rs). webpack keeps
+ * the page; vinext follows Turbopack.
+ */
+function slotGroupPrecedesPage(groupDir: string, pagePath: string): boolean {
+  const pageDir = path.dirname(pagePath);
+  let dir = groupDir;
+  while (isRouteGroupName(path.basename(dir))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    const relative = path.relative(parent, pageDir);
+    if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
+      const pageBranch = relative.split(path.sep)[0];
+      if (pageBranch !== path.basename(dir)) {
+        return compareFolderNames(path.basename(dir), pageBranch) < 0;
+      }
+    } else if (!relative) {
+      return false;
+    }
+    dir = parent;
+  }
+  return false;
 }
 
 /**
