@@ -85,7 +85,10 @@ async function resolveGeneratedStaticParams<TRoute extends AppPageDispatchRoute>
   return runAppPageStaticGenerationWork(options, () =>
     resolveAppPageGeneratedStaticParams({
       generateStaticParams: options.generateStaticParams,
+      // As the routing check passes them, so both see the same generated params.
+      initialFetchCache: options.fetchCache ?? null,
       params: options.staticParamsValidationParams ?? options.params,
+      rootParamNames: options.route.rootParamNames ?? [],
     }),
   );
 }
