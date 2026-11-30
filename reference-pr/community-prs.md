@@ -86,3 +86,34 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
   - retiring the route, with an epoch guard against HMR;
   - retirement on server redirects, hard fallbacks and incompatible export payloads;
   - its e2e spec.
+
+### #4739, fixes #4735: page CSS below an async layout blocks the loading.js fallback's first paint
+
+- Decision: `adapted`.
+- Commits: 28ab7603e, b8e7e168a, 918f9f945, 1150c1b2d.
+- What it does: holds the reveal of the boundary whose page CSS is late, not the whole shell. It inlines late page CSS under `inlineCss`, links it with the CSP nonce, and links a streamed component that a loading fallback shares with the page inside the shell.
+- Adaptation, two conflict resolutions in 28ab7603e:
+  - `renderedRouteFiles` (`build/client-reference-groups.ts`) now maps file to element. It also lists the modules of the slots a slot sub-route's layout holds (`configLayoutSlots`, 23e7b3975 on this branch) under the owning slot's element.
+  - `Slot` (`shims/slot.tsx`) keeps both this branch's `RenderedPageEntryContext` and the PR's `ElementStylesheetsContext`.
+
+### #4961, fixes #4947: an intercepting route's force-dynamic makes direct loads of the owning route dynamic
+
+- Decision: `integrated`.
+- Commits: 1fd78c68a … ac9865356 (11).
+- Conflict: one, in the route match `entries/app-rsc-entry.ts` builds. Both sides' fields are kept: this branch's `interceptingPageSegments` and `interceptingPageParams` (rewrite headers, 6fc9078af), and the PR's `interceptionForceDynamic`.
+
+### #4962, fixes #4953: Link/router transitionTypes ignored; Suspense undefined beside ViewTransition in dev
+
+- Decision: `integrated` earlier, in c7ea837c3 (29/11/2026).
+- Why no new commit: c7ea837c3 brought the whole PR after its last commit (27/11). Its body says what was merged by hand onto this branch's navigation. It also keeps the branch's earlier `vinext check` support entry for transitionTypes.
+
+### #4965, fixes #4956: generateStaticParams reading a root param no parent provided returns undefined
+
+- Decision: `adapted`.
+- Commits: ee2503b64 … f49b01123 (8).
+- What it does: every generator runs in a generate-static-params root params scope, as in Next.js's work unit. A root param getter for a param no parent provided throws Next.js's error, naming the route in Next.js syntax. A nested `use cache` reads root params without the check. Metadata route generators get the same check.
+- Adaptation:
+  - This branch has generator walks the PR's base didn't: `resolveAppPageGeneratedStaticParams`, `resolveAppPageGeneratedStaticParamsFor` and `matchGeneratedStaticParams`, used by Cache Components shells and closed-param admission.
+  - Their root params now come from one helper, `toGenerateStaticParamsRootParams` (`server/app-page-request.ts`), with the PR's semantics: always a scope, named with `patternToNextRoute`.
+  - Their four callers pass `routePattern` (`app-page-dispatch.ts`, `app-page-ppr-runtime.ts`, `app-ppr-fallback-shell-production.ts`).
+  - `getRootParam` keeps this branch's shell vary-param record beside the PR's scope read.
