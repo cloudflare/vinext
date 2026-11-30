@@ -2287,8 +2287,9 @@ describe("formatReport", () => {
     expect(report).toContain("app/page.tsx");
   });
 
+  // ViewTransition is fully supported now, so a partial import stands in.
   it("lists affected files under partial items", () => {
-    writeFile("components/Fade.tsx", `import { ViewTransition } from "react";`);
+    writeFile("components/Status.tsx", `import { useOffline } from "next/offline";`);
     writeFile("app/page.tsx", `export default function Home() { return <div/>; }`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
@@ -2296,8 +2297,8 @@ describe("formatReport", () => {
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("ViewTransition");
-    expect(report).toContain("components/Fade.tsx");
+    expect(report).toContain("next/offline");
+    expect(report).toContain("components/Status.tsx");
   });
 
   it("shows partial support section when there are partial items", () => {
