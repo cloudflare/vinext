@@ -2073,6 +2073,7 @@ export function buildAppPageElements<
           (!isOwnedAtRoutePrefetchCutoff && treePosition <= prefetchSlotLoadingEntry.treePosition),
       )
       .sort((left, right) => left - right);
+    let wrapsLeafInScrollTarget = false;
     for (let index = branchTreePositions.length - 1; index >= 0; index--) {
       const treePosition = branchTreePositions[index];
       const loadingComponents = prefetchSlotLoadingEntry
@@ -2154,6 +2155,22 @@ export function buildAppPageElements<
       }
 
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
+      if (
+        !wrapsLeafInScrollTarget &&
+        layoutEntriesAtPosition.length > 0 &&
+        !prefetchSlotLoadingEntry &&
+        !isPrefetchLoadingShell
+      ) {
+        // As in Next.js, the segment a navigation changes takes its scroll, so
+        // a new page below the slot's own layout scrolls to the page, not to
+        // the layout. The target around the whole slot handles the rest.
+        slotElement = (
+          <AppRouterScrollTarget focus={false} slotId={slotId}>
+            {slotElement}
+          </AppRouterScrollTarget>
+        );
+        wrapsLeafInScrollTarget = true;
+      }
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
         slotElement = createSlotLayoutElement(

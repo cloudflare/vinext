@@ -38,3 +38,22 @@ test("leaves focus on the link when the navigated parallel route is focusable", 
     .poll(() => page.evaluate(() => document.activeElement?.getAttribute("href") ?? null))
     .toBe("/parallel-scroll/focusable");
 });
+
+// Probed on Next.js 16.4.6 (`next build` + `next start`, webpack and
+// Turbopack): the new page below a slot's own layout takes the scroll, so with
+// its top in view the page stays put instead of scrolling to the layout.
+test("scrolls to the new page below a parallel route's own layout", async ({ page }) => {
+  await page.goto(`${BASE}/parallel-scroll-layout/a`);
+  await waitForAppRouterHydration(page);
+
+  const position = await page.evaluate(() => {
+    const top = document.getElementById("panel-a")!.getBoundingClientRect().top;
+    window.scrollTo(0, top + window.scrollY);
+    return window.scrollY;
+  });
+  expect(position).toBeGreaterThan(0);
+
+  await page.click('[href="/parallel-scroll-layout/b"]');
+  await expect(page.locator("#panel-b")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(position);
+});
