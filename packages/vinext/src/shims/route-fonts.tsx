@@ -18,6 +18,8 @@ export type AppRouteFonts = {
   preloads: readonly { href: string; type: string }[];
   links: readonly string[];
   stylesheets?: readonly string[];
+  /** next.config's `crossOrigin` for the stylesheets; unset links them anonymously. */
+  crossOrigin?: "anonymous" | "use-credentials";
 };
 
 /**
@@ -94,6 +96,9 @@ export function RouteFontsInsertion(fonts: AppRouteFonts) {
   const requestNonce = useScriptNonce();
   const stylesheets = fonts.stylesheets ?? [];
   if (stylesheets.length === 0) return null;
+  // As @vitejs/plugin-rsc links server CSS, which can name the same file,
+  // unless next.config asks for credentials, as Next.js links stylesheets.
+  const crossOrigin = fonts.crossOrigin === "use-credentials" ? "use-credentials" : "anonymous";
   const nonce =
     (requestNonce ?? (typeof document === "undefined" ? undefined : documentStyleNonce())) ||
     undefined;
@@ -102,7 +107,7 @@ export function RouteFontsInsertion(fonts: AppRouteFonts) {
     // which a `style-src 'nonce-…'` policy blocks. It takes this preload,
     // which has the nonce, instead.
     for (const href of stylesheets) {
-      preload(href, { as: "style", crossOrigin: "anonymous", nonce });
+      preload(href, { as: "style", crossOrigin, nonce });
     }
   }
   return stylesheets.map((href) => (
@@ -111,8 +116,7 @@ export function RouteFontsInsertion(fonts: AppRouteFonts) {
       rel="stylesheet"
       href={href}
       precedence={FONT_STYLESHEET_PRECEDENCE}
-      // As @vitejs/plugin-rsc links server CSS, which can name the same file.
-      crossOrigin="anonymous"
+      crossOrigin={crossOrigin}
       nonce={nonce}
     />
   ));

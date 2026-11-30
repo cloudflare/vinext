@@ -219,6 +219,8 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
    * boundary's document and payload link (see `plugins/font-css.ts`).
    */
   getFontStylesheets?: () => Promise<string[]>;
+  /** next.config's `crossOrigin` for those stylesheets. */
+  fontCrossOrigin?: "anonymous" | "use-credentials";
   getNavigationContext: () => NavigationContext | null;
   globalErrorModule?: TModule | null;
   /**
@@ -562,6 +564,7 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
               preloads: [],
               links: [],
               stylesheets: fontStylesheets,
+              crossOrigin: options.fontCrossOrigin,
             }),
             options.element,
           )

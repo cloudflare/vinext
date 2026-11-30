@@ -1122,6 +1122,8 @@ function __getNavigationFontOwners(route, interceptionId) {
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
 }`
 }
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
 async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
@@ -1129,7 +1131,7 @@ async function __getRouteFonts(owners) {
   // The stylesheets of the owners' font CSS modules (see plugins/font-css.ts).
   const stylesheets = await _getFontStylesheets(owners);
   return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
-    ? { styles, preloads, links, stylesheets }
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
     : null;
 }
 ${
@@ -1407,6 +1409,7 @@ function __createFallbackRenderer() {
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
     getFontStylesheets: _getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,

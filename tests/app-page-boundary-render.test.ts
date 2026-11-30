@@ -373,6 +373,39 @@ describe("app page boundary render helpers", () => {
     expect(html).toContain('content="noindex"');
   });
 
+  it.each([
+    { label: "anonymously by default", fontCrossOrigin: undefined, expected: "anonymous" },
+    {
+      label: "with next.config's use-credentials",
+      fontCrossOrigin: "use-credentials" as const,
+      expected: "use-credentials",
+    },
+  ])("links the boundary's font stylesheets $label", async ({ fontCrossOrigin, expected }) => {
+    // Next.js links stylesheets with renderOpts.crossOrigin:
+    // next/dist/server/app-render/render-css-resource.js
+    const response = await renderAppPageHttpAccessFallback<TestModule>({
+      ...createCommonOptions(),
+      fontCrossOrigin,
+      getFontStylesheets: async () => ["/assets/font.css"],
+      matchedParams: { slug: "missing" },
+      rootLayouts: [rootLayoutModule],
+      route: {
+        layoutTreePositions: [0, 1],
+        layouts: [rootLayoutModule, leafLayoutModule],
+        notFound: notFoundModule,
+        params: { slug: "missing" },
+        pattern: "/posts/[slug]",
+        routeSegments: ["posts", "[slug]"],
+      },
+      statusCode: 404,
+    });
+
+    const html = (await response?.text()) ?? "";
+    const link = html.match(/<link[^>]*href="\/assets\/font\.css"[^>]*>/)?.[0];
+    expect(link).toContain('rel="stylesheet"');
+    expect(link).toContain(`crossorigin="${expected}"`);
+  });
+
   it("renders not-found boundary metadata exactly once for HTTP access fallbacks", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts
