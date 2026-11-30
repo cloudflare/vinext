@@ -57,27 +57,27 @@ describe("Interception Route helper", () => {
       expect(() =>
         extractInterceptionRouteInformation("/foo/(.."),
       ).toThrowErrorMatchingInlineSnapshot(
-        `"Invalid interception route: /foo/(... Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>"`,
+        `[Error: Invalid interception route: /foo/(... Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>]`,
       );
       expect(() =>
         extractInterceptionRouteInformation("/foo/..)/bar"),
       ).toThrowErrorMatchingInlineSnapshot(
-        `"Invalid interception route: /foo/..)/bar. Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>"`,
+        `[Error: Invalid interception route: /foo/..)/bar. Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>]`,
       );
       expect(() => extractInterceptionRouteInformation("/foo")).toThrowErrorMatchingInlineSnapshot(
-        `"Invalid interception route: /foo. Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>"`,
+        `[Error: Invalid interception route: /foo. Must be in the format /<intercepting route>/(..|...|..)(..)/<intercepted route>]`,
       );
     });
     it("should check the segment length", () => {
       expect(() =>
         extractInterceptionRouteInformation("/(..)bar"),
       ).toThrowErrorMatchingInlineSnapshot(
-        `"Invalid interception route: /(..)bar. Cannot use (..) marker at the root level, use (.) instead."`,
+        `[Error: Invalid interception route: /(..)bar. Cannot use (..) marker at the root level, use (.) instead.]`,
       );
       expect(() =>
         extractInterceptionRouteInformation("/(..)(..)bar"),
       ).toThrowErrorMatchingInlineSnapshot(
-        `"Invalid interception route: /(..)(..)bar. Cannot use (..)(..) marker at the root level or one level up."`,
+        `[Error: Invalid interception route: /(..)(..)bar. Cannot use (..)(..) marker at the root level or one level up.]`,
       );
     });
   });
