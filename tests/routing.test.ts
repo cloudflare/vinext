@@ -832,7 +832,9 @@ describe("appRouter - route discovery", () => {
       const routes = await appRouter(appDir);
       const patterns = routes.map((route) => route.pattern);
 
-      expect(patterns).toContain("/inbox");
+      // Strict route matching (Next.js's default since vercel/next.js#97397)
+      // drops /inbox too: its @modal slot renders nothing there.
+      expect(patterns).not.toContain("/inbox");
       expect(patterns).not.toContain("/inbox/profile");
       expect(matchAppRoute("/inbox/profile", routes)).toBeNull();
     });
@@ -879,6 +881,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[...slug]", "edit", "page.tsx"),
@@ -891,7 +896,7 @@ describe("appRouter - route discovery", () => {
 
       expect(feedRoute).toBeDefined();
       const modalSlot = feedRoute!.parallelSlots.find((slot) => slot.name === "modal");
-      expect(modalSlot).toBeUndefined();
+      expect(modalSlot?.interceptingRoutes ?? []).toHaveLength(0);
     });
   });
 
@@ -903,6 +908,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[[...slug]]", "edit", "page.tsx"),
@@ -915,7 +923,7 @@ describe("appRouter - route discovery", () => {
 
       expect(feedRoute).toBeDefined();
       const modalSlot = feedRoute!.parallelSlots.find((slot) => slot.name === "modal");
-      expect(modalSlot).toBeUndefined();
+      expect(modalSlot?.interceptingRoutes ?? []).toHaveLength(0);
     });
   });
 
@@ -927,6 +935,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[...slug]", "(admin)", "page.tsx"),
@@ -1137,6 +1148,9 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "shop", "(group)", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "shop", "(group)", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "shop", "(group)", "@modal", "(..)foo", "page.tsx"),
         EMPTY_PAGE,
@@ -1166,6 +1180,9 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "a", "(group)", "b", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "a", "(group)", "b", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "a", "(group)", "b", "@modal", "(..)(..)target", "page.tsx"),
         EMPTY_PAGE,
@@ -1197,6 +1214,12 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "shop", "(featured)", "products", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(
+        path.join(appDir, "shop", "(featured)", "products", "@modal", "default.tsx"),
+        EMPTY_PAGE,
+      );
       await writeFile(
         path.join(appDir, "shop", "(featured)", "products", "@modal", "(..)cart", "page.tsx"),
         EMPTY_PAGE,
@@ -1225,6 +1248,12 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "a", "(g1)", "(g2)", "b", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(
+        path.join(appDir, "a", "(g1)", "(g2)", "b", "@modal", "default.tsx"),
+        EMPTY_PAGE,
+      );
       await writeFile(
         path.join(appDir, "a", "(g1)", "(g2)", "b", "@modal", "(..)(..)target", "page.tsx"),
         EMPTY_PAGE,
@@ -1253,6 +1282,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "feed", "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "feed", "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(.)photos", "[id]", "page.tsx"),
