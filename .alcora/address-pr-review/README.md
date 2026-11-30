@@ -185,6 +185,11 @@ it never rebases or force-pushes. The fix is then **Back in review**, nobody
 is answered, and BigBonk is asked to review what it pushed. A conflict the
 agent can't resolve leaves the fix stalled, for a person.
 
+**Conflict, nothing to merge?** When the round finds every branch merges
+already, such as when someone resolved the conflict while it waited, nothing
+was pushed and the head is the one its reviews and checks were for: **Check
+review state** decides again, so a fix that was ready is ready again.
+
 A pull request that conflicts is never made **Ready for review**, and BigBonk
 isn't asked about a head that conflicts: both wait for the round that
 resolves it. It needs an Alcora that has the Pull request conflict trigger

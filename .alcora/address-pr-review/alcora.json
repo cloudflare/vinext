@@ -911,6 +911,27 @@
         }
       },
       {
+        "id": "conflict_idle",
+        "kind": "logic.if",
+        "name": "Conflict, nothing to merge?",
+        "at": [13, 6.5],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.kind",
+              "op": "==",
+              "value": "conflict"
+            },
+            {
+              "path": "steps.address.outputs.outcome",
+              "op": "==",
+              "value": "no_change"
+            }
+          ]
+        }
+      },
+      {
         "id": "bonk_quiet",
         "kind": "trigger.no_reply",
         "name": "BigBonk didn't answer",
@@ -1099,6 +1120,8 @@
       ["bonk_unasked", "first_bonk", "yes"],
       ["conflict", "conflict_current"],
       ["conflict_current", "was_ready", "yes"],
+      ["back", "conflict_idle"],
+      ["conflict_idle", "approvals", "yes"],
       ["bonk_quiet", "bonk_waiting"],
       ["bonk_waiting", "bonk_in_review", "yes"],
       ["bonk_in_review", "bonk_asks", "yes"],
