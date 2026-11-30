@@ -579,7 +579,13 @@ async function handleRequestImpl(
             }
           : null,
       renderPage: (req, resolvedUrl, options, stagedHeaders) => {
-        if (options?.renderErrorPageOnMiss === false && req.body !== null && !req.bodyUsed) {
+        // A page that may reject the path is speculative too: the route that
+        // answers once routing resumes still needs the request body.
+        if (
+          (options?.renderErrorPageOnMiss === false || options?.reportNoFallback === true) &&
+          req.body !== null &&
+          !req.bodyUsed
+        ) {
           speculativeRenderRequest = req;
         }
         const stageRequest =
@@ -667,6 +673,12 @@ async function handleRequestImpl(
           ctx,
         );
         const responsePromise = dispatched.then((response) => {
+          // A dispatcher that answered without reading the copied body (a
+          // cache hit, say) would leave it holding the whole upload. Best
+          // effort: a tee branch's cancel settles only with the other one.
+          if (stageRequest !== req && !stageRequest.bodyUsed) {
+            void stageRequest.body?.cancel().catch(() => {});
+          }
           // The rejection carries the rejecting page's policy, which must not
           // shape whatever answers once routing resumes.
           if (isPagesNoFallbackRejection(props, response)) {
@@ -675,6 +687,16 @@ async function handleRequestImpl(
             sharedResponseHeaders = null;
             sharedOuterPolicyHeaders = null;
             return response;
+          }
+          // The page answered on its copy, so nothing reads the replay source
+          // unless a route-miss render may still be followed by another one.
+          if (
+            stageRequest !== req &&
+            options?.reportNoFallback === true &&
+            options.renderErrorPageOnMiss !== false &&
+            !req.bodyUsed
+          ) {
+            void req.body?.cancel().catch(() => {});
           }
           const consumed = consumePagesResponseStagePolicyOwner(response);
           if (cache === "shared") {

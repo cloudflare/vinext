@@ -1101,6 +1101,95 @@ describe("Pages Worker request stage", () => {
     expect(second.stagedHeaders).not.toBeNull();
   });
 
+  it("hands the request body to the page that answers past a rejecting page", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      // A remote transport reads the body while sending each render.
+      const body = await request.text();
+      const rejected = props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes;
+      return rejected
+        ? new Response(null, {
+            status: 404,
+            headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+          })
+        : new Response(`catch-all: ${body}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases a copied body the rejecting dispatch leaves unread", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const unread: Request[] = [];
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      if (props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes) {
+        // Answers without reading the body, as a cache hit does.
+        unread.push(request);
+        return new Response(null, {
+          status: 404,
+          headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+        });
+      }
+      return new Response(`catch-all: ${await request.text()}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(unread).toHaveLength(1);
+    await expect(unread[0]!.body?.getReader().read()).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+  });
+
+  it("releases the retained request body once a page that may reject answers", async () => {
+    mocks.matchPageRoute.mockImplementation(() => ({
+      route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" },
+    }));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async (request) => new Response(`slug: ${await request.text()}`),
+    );
+    const cancel = vi.spyOn(ReadableStream.prototype, "cancel");
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/listed", { body: "payload", method: "POST" }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      await expect(response.text()).resolves.toBe("slug: payload");
+      // The page read its copy; the retained source branch is cancelled.
+      expect(cancel).toHaveBeenCalled();
+    } finally {
+      cancel.mockRestore();
+    }
+  });
+
   it("classifies a probe that resumes past a rejecting page to an external rewrite", async () => {
     // The rejection is internal transport, so routing that then ends in this
     // stage still answers the probe with its envelope.
