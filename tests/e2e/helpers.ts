@@ -1,7 +1,32 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { APIRequestContext, Page, Request } from "@playwright/test";
+import type { APIRequestContext, Page, Request, Response } from "@playwright/test";
 import { expect } from "@playwright/test";
+
+/**
+ * Wait for a response's body to end, whether its request finished or failed.
+ *
+ * Chromium sometimes reports a response the page read whole through a stream,
+ * as the App Router reads RSC payloads, as failed with net::ERR_ABORTED, and
+ * Playwright never settles `response.finished()` for a failed request. Check
+ * what the page shows afterwards: that still catches a body really cut short.
+ */
+export function waitForResponseEnd(page: Page, response: Response): Promise<void> {
+  const request = response.request();
+  return new Promise((resolve) => {
+    const onFailed = (failed: Request) => {
+      if (failed === request) end();
+    };
+    const end = () => {
+      page.off("requestfailed", onFailed);
+      resolve();
+    };
+    page.on("requestfailed", onFailed);
+    void response.finished().then(end, end);
+    // It may have failed before this was called.
+    if (request.failure()) end();
+  });
+}
 
 export function isAppRouterRscRequestForPath(request: Request, pathname: string): boolean {
   const url = new URL(request.url());
