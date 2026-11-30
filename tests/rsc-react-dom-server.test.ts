@@ -40,6 +40,17 @@ describe("vinext:rsc-react-dom-server", () => {
     expect(resolve("react-dom/server", APP_IMPORTER)).toThrow(REACT_DOM_SERVER_IN_RSC_MESSAGE);
   });
 
+  // A Pages Router build on Workers runs its renderer in an environment the
+  // Cloudflare plugin names `rsc`, with no React Server environment at all.
+  it("leaves a Pages Router build's `rsc` environment alone", () => {
+    const plugin = createRscReactDomServerPlugin({ isAppRouterEnabled: () => false });
+    const hook = plugin.resolveId as { handler: (...args: unknown[]) => unknown };
+    const context = { environment: { name: "rsc" }, error: vi.fn() };
+    expect(hook.handler.call(context, "react-dom/server", APP_IMPORTER, {})).toBeUndefined();
+    expect(hook.handler.call(context, "react-dom/server.edge", APP_IMPORTER, {})).toBeUndefined();
+    expect(context.error).not.toHaveBeenCalled();
+  });
+
   it("leaves react-dom/server.node and other environments to react-dom's exports map", () => {
     expect(resolve("react-dom/server.node", APP_IMPORTER)()).toBeUndefined();
     expect(resolve("react-dom/server.edge", APP_IMPORTER, "ssr")()).toBeUndefined();

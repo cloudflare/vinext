@@ -6230,7 +6230,7 @@ export const loadServerActionClient = ${
     },
     // `react-dom/server` in route handlers and server components — see
     // src/plugins/rsc-react-dom-server.ts.
-    createRscReactDomServerPlugin(),
+    createRscReactDomServerPlugin({ isAppRouterEnabled: () => hasAppDir }),
     {
       // Workers render with React's edge Fizz build. React's exports map picks
       // it for `react-dom/server` and `react-dom/static` under the `workerd`

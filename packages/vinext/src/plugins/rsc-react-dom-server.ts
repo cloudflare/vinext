@@ -101,7 +101,17 @@ export default {
 `;
 }
 
-export function createRscReactDomServerPlugin(): Plugin {
+export function createRscReactDomServerPlugin(
+  options: {
+    /**
+     * Only the App Router has a React Server environment. A Pages Router
+     * build on Workers names its server environment `rsc` too (the Cloudflare
+     * plugin's default), and its renderer imports react-dom/server itself.
+     */
+    isAppRouterEnabled?: () => boolean;
+  } = {},
+): Plugin {
+  const isAppRouterEnabled = options.isAppRouterEnabled ?? (() => true);
   return {
     name: "vinext:rsc-react-dom-server",
     enforce: "pre",
@@ -109,6 +119,7 @@ export function createRscReactDomServerPlugin(): Plugin {
       filter: { id: SPECIFIER_RE },
       handler(id, importer) {
         if (this.environment?.name !== "rsc" || !SPECIFIER_RE.test(id)) return;
+        if (!isAppRouterEnabled()) return;
         if (id === "react-dom/server" && !isLibraryImporter(importer)) {
           this.error(REACT_DOM_SERVER_IN_RSC_MESSAGE);
         }
