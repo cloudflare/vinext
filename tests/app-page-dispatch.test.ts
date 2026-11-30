@@ -31,6 +31,7 @@ import {
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { after } from "../packages/vinext/src/shims/server.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
 import type { ISRCacheEntry } from "../packages/vinext/src/server/isr-cache.js";
@@ -1642,6 +1643,88 @@ describe("app page dispatch", () => {
     expect(ensureRouteLoaded).not.toHaveBeenCalled();
   });
 
+  it("gives a route's generators their parent params as root params", async () => {
+    const seen: unknown[] = [];
+    const { options } = createDispatchOptions({
+      async buildPageElement() {
+        return "page";
+      },
+      async generateStaticParams() {
+        seen.push(await getRootParam("lang"));
+        return [{ lang: "fr" }];
+      },
+      params: { lang: "fr" },
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      rootParams: { lang: "fr" },
+      route: createRoute({
+        isDynamic: true,
+        params: ["lang"],
+        pattern: "/[lang]",
+        rootParamNames: ["lang"],
+        routeSegments: ["[lang]"],
+      }),
+    });
+    const response = await runWithRequestContext(
+      createRequestContext({ rootParams: { lang: "fr" } }),
+      () => dispatchAppPage({ ...options, dynamicParamsConfig: false }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(seen).toEqual([undefined]);
+  });
+
+  it.each([
+    { firstFetchCache: "force-cache", expected: "force-cache" },
+    { firstFetchCache: undefined, expected: null },
+  ] as const)(
+    "reruns a skipped generator with the fetchCache of its place in the chain ($expected)",
+    async ({ firstFetchCache, expected }) => {
+      const lastMode = () => vi.mocked(setCurrentFetchCacheMode).mock.calls.at(-1)?.[0];
+      const modes: unknown[] = [];
+      await runWithRequestContext(createRequestContext(), () =>
+        validateAppPageRouteDynamicParams({
+          dynamicParamsConfig: false,
+          hasGenerateStaticParams: true,
+          generateStaticParams: [
+            {
+              chained: true,
+              ...(firstFetchCache ? { fetchCache: firstFetchCache } : {}),
+              generateStaticParams: async () => [{ a: "x" }, { a: "y" }],
+              parentParamNames: [],
+            },
+            {
+              chained: true,
+              // Rewriting a parent param makes the check rerun every parent.
+              async generateStaticParams({ params }) {
+                modes.push([params.a, lastMode()]);
+                return [{ a: params.a === "x" ? "z" : params.a, b: "1" }];
+              },
+              parentParamNames: [],
+            },
+            {
+              chained: true,
+              fetchCache: "force-no-store",
+              generateStaticParams: async () => [{ c: "1" }],
+              parentParamNames: [],
+            },
+          ],
+          isDynamicRoute: true,
+          isProduction: false,
+          params: { a: "x", b: "1", c: "1" },
+          pathname: "/x/1/1",
+          routePattern: "/:a/:b/:c",
+        }),
+      );
+
+      expect(modes).toEqual([
+        ["x", expected],
+        ["y", expected],
+      ]);
+    },
+  );
+
   it("keeps a rejected param's generator cacheForRequest values out of its 404", async () => {
     const readRequestData = vi.fn(() => ({}));
     const cachedRequestData = cacheForRequest(readRequestData);
@@ -1766,7 +1849,8 @@ describe("app page dispatch", () => {
       async generateStaticParams() {
         return [{ slug: "known" }];
       },
-      isProduction: true,
+      // A production `revalidate = 0` route admits every param.
+      isProduction: false,
       isRscRequest: true,
       revalidateSeconds: 0,
       route: createRoute({ isDynamic: true, params: ["slug"] }),
@@ -3883,6 +3967,302 @@ describe("app page dispatch", () => {
     await expect(response.text()).resolves.toBe("This page could not be found");
   });
 
+  // Next.js enforces `dynamicParams = false` only where it prerenders the
+  // route's paths: where the last dynamic segment has a generator, or the
+  // generators give every param.
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+  describe("dynamicParams = false where Next.js prerenders the route", () => {
+    // app/club/[slug]/pics/[id]/page.tsx
+    const clubRoute = () =>
+      createRoute({
+        isDynamic: true,
+        params: ["slug", "id"],
+        pattern: "/club/[slug]/pics/[id]",
+        routeSegments: ["club", "[slug]", "pics", "[id]"],
+      });
+    const dispatchClub = (
+      id: string,
+      overrides: CreateDispatchOptionsOverrides = {},
+      generateStaticParams: DispatchOptions["generateStaticParams"] = null,
+    ) => {
+      const { options } = createDispatchOptions({
+        cleanPathname: `/club/acme/pics/${id}`,
+        dynamicParamsConfig: false,
+        params: { id, slug: "acme" },
+        route: clubRoute(),
+        ...overrides,
+      });
+      // The route's own layouts' and page's generators, in order.
+      return dispatchAppPage({ ...options, generateStaticParams });
+    };
+    const ownerGenerator = (rows: Record<string, string>[]) => ({
+      chained: true as const,
+      generateStaticParams: async () => rows,
+      parentParamNames: [],
+    });
+
+    it("renders any params when the last dynamic segment has no generator", async () => {
+      for (const isProduction of [true, false]) {
+        expect((await dispatchClub("2", { isProduction })).status).toBe(200);
+        // The owner's generator gives only `slug`.
+        const response = await dispatchClub("2", { isProduction }, [
+          ownerGenerator([{ slug: "acme" }]),
+        ]);
+        expect(response.status).toBe(200);
+      }
+    });
+
+    it("rejects a miss when an ancestor's generator gives every param", async () => {
+      const generators = [ownerGenerator([{ id: "1", slug: "acme" }])];
+      for (const isProduction of [true, false]) {
+        expect((await dispatchClub("1", { isProduction }, generators)).status).toBe(200);
+        expect((await dispatchClub("2", { isProduction }, generators)).status).toBe(404);
+      }
+    });
+
+    // Next.js prerenders such a route, so vinext stores a production miss
+    // once its check shows every parent's rows have every param, and serves
+    // the entry without running a generator.
+    it("stores a route whose generators give every param and serves it without running them", async () => {
+      const cache = new Map<string, ISRCacheEntry>();
+      const isrGet = vi.fn<DispatchOptions["isrGet"]>(async (key) => cache.get(key) ?? null);
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async (key, data) => {
+        cache.set(key, { isStale: false, value: { lastModified: Date.now(), value: data } });
+      });
+      const generateStaticParams = vi.fn(async () => [
+        { id: "1", slug: "acme" },
+        { id: "3", slug: "beta" },
+      ]);
+      const generators = [{ chained: true as const, generateStaticParams, parentParamNames: [] }];
+      const dispatch = async (overrides: CreateDispatchOptionsOverrides = {}) => {
+        const waitUntilPromises: Promise<unknown>[] = [];
+        const context: ExecutionContextLike = {
+          waitUntil(promise) {
+            waitUntilPromises.push(promise);
+          },
+        };
+        const response = await runWithExecutionContext(context, () =>
+          dispatchClub(
+            "1",
+            { hasAnyGenerateStaticParams: true, isProduction: true, isrGet, isrSet, ...overrides },
+            generators,
+          ),
+        );
+        await response.text();
+        await Promise.all(waitUntilPromises);
+        return response;
+      };
+
+      const miss = await dispatch();
+      expect(miss.headers.get("x-vinext-cache")).toBe("MISS");
+      expect(isrSet).toHaveBeenCalledWith(
+        "html:/club/acme/pics/1",
+        expect.objectContaining({ kind: "APP_PAGE" }),
+        expect.anything(),
+      );
+      expect(generateStaticParams).toHaveBeenCalledTimes(1);
+
+      const hit = await dispatch();
+      expect(hit.headers.get("x-vinext-cache")).toBe("HIT");
+      expect(generateStaticParams).toHaveBeenCalledTimes(1);
+
+      // A POST renders without the cache, as Next.js renders it.
+      isrGet.mockClear();
+      isrSet.mockClear();
+      const post = await dispatch({
+        request: new Request("https://example.test/club/acme/pics/1", { method: "POST" }),
+      });
+      expect(post.status).toBe(200);
+      expect(isrGet).not.toHaveBeenCalled();
+      expect(isrSet).not.toHaveBeenCalled();
+    });
+
+    it("never stores a route whose generators give a row without a param", async () => {
+      const isrGet = vi.fn<DispatchOptions["isrGet"]>(async () => null);
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const waitUntilPromises: Promise<unknown>[] = [];
+      const context: ExecutionContextLike = {
+        waitUntil(promise) {
+          waitUntilPromises.push(promise);
+        },
+      };
+      const response = await runWithExecutionContext(context, () =>
+        dispatchClub(
+          "1",
+          { hasAnyGenerateStaticParams: true, isProduction: true, isrGet, isrSet },
+          [ownerGenerator([{ id: "1", slug: "acme" }, { slug: "other" }])],
+        ),
+      );
+      await response.text();
+      await Promise.all(waitUntilPromises);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(isrSet).not.toHaveBeenCalled();
+    });
+
+    it("never stores a route where another parent's rows lack a param", async () => {
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const ids = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+        params.slug === "acme" ? [{ id: "1" }] : [],
+      );
+      const waitUntilPromises: Promise<unknown>[] = [];
+      const context: ExecutionContextLike = {
+        waitUntil(promise) {
+          waitUntilPromises.push(promise);
+        },
+      };
+      const response = await runWithExecutionContext(context, () =>
+        dispatchClub(
+          "1",
+          {
+            hasAnyGenerateStaticParams: true,
+            isProduction: true,
+            isrGet: async () => null,
+            isrSet,
+          },
+          [
+            ownerGenerator([{ slug: "acme" }, { slug: "other" }]),
+            { chained: true, generateStaticParams: ids, parentParamNames: ["slug"] },
+          ],
+        ),
+      );
+      await response.text();
+      await Promise.all(waitUntilPromises);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(ids.mock.calls.map(([{ params }]) => params.slug)).toEqual(["acme", "other"]);
+      expect(isrSet).not.toHaveBeenCalled();
+    });
+
+    // A stored payload stays whole for every client that reads it.
+    it("renders every layout for a navigation it stores", async () => {
+      const mountedLayoutsFor = async (rows: Record<string, string>[]) => {
+        const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+          React.createElement("main", null, "page"),
+        );
+        const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+        const waitUntilPromises: Promise<unknown>[] = [];
+        const context: ExecutionContextLike = {
+          waitUntil(promise) {
+            waitUntilPromises.push(promise);
+          },
+        };
+        const response = await runWithExecutionContext(context, () =>
+          dispatchClub(
+            "1",
+            {
+              buildPageElement,
+              hasAnyGenerateStaticParams: true,
+              isProduction: true,
+              isRscRequest: true,
+              isrGet: async () => null,
+              isrSet,
+              request: new Request("https://example.test/club/acme/pics/1", {
+                headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: "0123456789abcdef" },
+              }),
+            },
+            [ownerGenerator(rows)],
+          ),
+        );
+        await response.text();
+        await Promise.all(waitUntilPromises);
+        const mountedLayouts = buildPageElement.mock.calls[0]?.[4]?.mountedLayouts;
+        return { mountedLayouts: mountedLayouts ? [...mountedLayouts] : null, isrSet };
+      };
+
+      const stored = await mountedLayoutsFor([{ id: "1", slug: "acme" }]);
+      expect(stored.mountedLayouts).toBeNull();
+      expect(stored.isrSet).toHaveBeenCalledWith(
+        "rsc:/club/acme/pics/1",
+        expect.anything(),
+        expect.anything(),
+      );
+      const mixed = await mountedLayoutsFor([{ id: "1", slug: "acme" }, { slug: "other" }]);
+      expect(mixed.mountedLayouts).toEqual(["0123456789abcdef"]);
+      expect(mixed.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("reports the route's generators to the deploy probe", async () => {
+      for (const [rows, expected] of [
+        [[{ id: "1", slug: "acme" }], undefined],
+        [[{ id: "1", slug: "acme" }, { slug: "other" }], "route is not statically generated"],
+      ] as const) {
+        const context: ExecutionContextLike = { waitUntil() {} };
+        const state: RouteCacheabilityState = {
+          captureDeadlineAt: Date.now() + 10_000,
+          mode: "probe",
+        };
+        Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+        const response = await runWithExecutionContext(context, () =>
+          dispatchClub("1", { hasAnyGenerateStaticParams: true, isProduction: true }, [
+            ownerGenerator([...rows]),
+          ]),
+        );
+        await response.text();
+        expect(state.patternDynamicReason).toBe(expected);
+      }
+    });
+
+    it("renders any params when one generated row lacks a param", async () => {
+      const response = await dispatchClub("2", {}, [
+        ownerGenerator([{ id: "1", slug: "acme" }, { slug: "other" }]),
+      ]);
+      expect(response.status).toBe(200);
+    });
+
+    it("rejects a miss of an ungenerated last segment with cacheComponents", async () => {
+      const response = await dispatchClub("2", {
+        isProduction: false,
+        pprRuntime: appPagePprRuntime,
+      });
+      expect(response.status).toBe(404);
+    });
+
+    for (const dynamicConfig of ["force-static", "error"]) {
+      it(`rejects a miss of an ungenerated last segment with dynamic = "${dynamicConfig}" in production`, async () => {
+        const generators = [ownerGenerator([{ slug: "acme" }])];
+        expect(
+          (await dispatchClub("2", { dynamicConfig, isProduction: true }, generators)).status,
+        ).toBe(404);
+        // `next dev` builds no paths for it.
+        expect(
+          (await dispatchClub("2", { dynamicConfig, isProduction: false }, generators)).status,
+        ).toBe(200);
+      });
+    }
+
+    it("renders any params of a production revalidate = 0 route", async () => {
+      const generators = [ownerGenerator([{ id: "1", slug: "acme" }])];
+      for (const dynamicConfig of [undefined, "force-static"]) {
+        const dispatch = (isProduction: boolean) =>
+          dispatchClub(
+            "2",
+            { dynamicConfig, hasGenerateStaticParams: true, isProduction, revalidateSeconds: 0 },
+            generators,
+          );
+        expect((await dispatch(true)).status).toBe(200);
+        // `next dev` still checks the generated params.
+        expect((await dispatch(false)).status).toBe(404);
+      }
+    });
+
+    it("renders any params of an edge-runtime page", async () => {
+      const generators = [ownerGenerator([{ id: "1", slug: "acme" }])];
+      for (const isProduction of [true, false]) {
+        const response = await dispatchClub(
+          "2",
+          { hasGenerateStaticParams: true, isProduction, isStaticGenerationEdgeRuntime: true },
+          generators,
+        );
+        expect(response.status).toBe(200);
+      }
+    });
+  });
+
   it("serves intercepted RSC source-route payloads with middleware response state", async () => {
     const sourceRoute = createRoute({
       params: [],
@@ -4770,6 +5150,38 @@ describe("app page dispatch", () => {
     expect(config.fetchCacheMode).toBe("auto");
   });
 
+  // club/[slug]/@modal/(.)pics beside club/[slug]/@side, from club/[slug],
+  // where @side shows its page. Next.js classifies the interception from its
+  // own tree, where @side renders its default.
+  it("classifies an interception with the other slots' defaults", () => {
+    const config = resolveAppPageInterceptSegmentConfig(
+      {
+        layouts: [{ default: () => null }],
+        layoutTreePositions: [2],
+        routeSegments: ["club", "[slug]"],
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+          "side@app/club/[slug]/@side": {
+            default: { default: () => null, generateStaticParams: async () => [] },
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+            page: { default: () => null, runtime: "edge" },
+          },
+        },
+      },
+      {
+        interceptBranchSegments: ["(.)pics"],
+        interceptPage: { default: () => null },
+        interceptSlotKey: "modal@app/club/[slug]/@modal",
+      },
+    );
+    expect(config.hasAnyGenerateStaticParams).toBe(true);
+    expect(config.hasGenerateStaticParams).toBe(true);
+    expect(config.isStaticGenerationEdgeRuntime).toBe(false);
+    expect(config.isStaticEligible).toBe(true);
+  });
+
   // club/(children)/page.tsx beside club/@modal: like Next.js's, the whole
   // intercepting route's tree stops at club, whose default takes its children,
   // so neither the group's layout nor the defaults of the slots it owns render,
@@ -4872,6 +5284,605 @@ describe("app page dispatch", () => {
     expect(setCurrentForceDynamicFetchDefault).toHaveBeenLastCalledWith(false);
   });
 
+  describe("an interception's dynamicParams", () => {
+    // app/club/[slug]/@modal/(.)pics/[id] beside app/club/[slug]/pics/[id],
+    // intercepting from app/club/[slug]/page.tsx. Next.js checks the params
+    // against the intercepting route's own segments, never the target page's.
+    function createClubSource(overrides: Partial<TestRoute> = {}) {
+      return createRoute({
+        isDynamic: true,
+        layouts: [{ default: () => null }],
+        layoutTreePositions: [2],
+        params: ["slug"],
+        pattern: "/club/[slug]",
+        routeSegments: ["club", "[slug]"],
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+        },
+        ...overrides,
+      });
+    }
+
+    function createClubOptions(
+      sourceRoute: TestRoute,
+      interceptPage: Record<string, unknown>,
+      overrides: Partial<CreateDispatchOptionsOverrides> = {},
+      intercept: Record<string, unknown> = {},
+    ) {
+      const renderHttpAccessFallbackPage = vi.fn(
+        async () => new Response("not found", { status: 404 }),
+      );
+      const { options } = createDispatchOptions({
+        async buildPageElement(route) {
+          return route.pattern;
+        },
+        cleanPathname: "/club/acme/pics/2",
+        findIntercept: () => ({
+          interceptBranchSegments: ["(.)pics", "[id]"],
+          matchedParams: { id: "2", slug: "acme" },
+          page: { default: "modal-page", ...interceptPage },
+          slotKey: "modal@app/club/[slug]/@modal",
+          sourceRouteIndex: 1,
+          ...intercept,
+        }),
+        getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+        interceptionContext: "/club/acme",
+        isProduction: false,
+        isRscRequest: true,
+        params: { id: "2", slug: "acme" },
+        renderToReadableStream(element) {
+          return createStream([typeof element === "string" ? element : "unexpected-element"]);
+        },
+        route: createRoute({
+          isDynamic: true,
+          params: ["slug", "id"],
+          pattern: "/club/[slug]/pics/[id]",
+          routeSegments: ["club", "[slug]", "pics", "[id]"],
+        }),
+        ...overrides,
+      });
+      options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
+      return { options, renderHttpAccessFallbackPage };
+    }
+
+    it("intercepts a param only the target page rejects", async () => {
+      const { options, renderHttpAccessFallbackPage } = createClubOptions(createClubSource(), {});
+      const response = await dispatchAppPage({
+        ...options,
+        dynamicParamsConfig: false,
+        generateStaticParams: async () => [{ id: "1", slug: "acme" }],
+      });
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("/club/[slug]");
+      expect(renderHttpAccessFallbackPage).not.toHaveBeenCalled();
+    });
+
+    it("rejects a param the intercepting page doesn't generate", async () => {
+      const { options, renderHttpAccessFallbackPage } = createClubOptions(createClubSource(), {
+        dynamicParams: false,
+        generateStaticParams: async () => [{ id: "1", slug: "acme" }],
+      });
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(404);
+      expect(renderHttpAccessFallbackPage).toHaveBeenCalledWith(
+        404,
+        { matchedParams: {}, routeMiss: true },
+        options.middlewareContext,
+      );
+    });
+
+    it("loads the source route to read its owner layout's generators", async () => {
+      // The owner layout allows only `other`; it loads with the source route.
+      const sourceRoute = createClubSource({ layouts: [] });
+      const ownerLayout: Record<string, unknown> = {
+        default: () => null,
+        dynamicParams: false,
+        generateStaticParams: async () => [{ slug: "other" }],
+      };
+      const ensureRouteLoaded = vi.fn((route: TestRoute) => {
+        if (route === sourceRoute) route.layouts = [ownerLayout];
+        return route;
+      });
+      const { options, renderHttpAccessFallbackPage } = createClubOptions(
+        sourceRoute,
+        { generateStaticParams: async () => [{ id: "2" }] },
+        { ensureRouteLoaded },
+      );
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(404);
+      expect(renderHttpAccessFallbackPage).toHaveBeenCalledTimes(1);
+      expect(ensureRouteLoaded).toHaveBeenCalledWith(
+        sourceRoute,
+        expect.objectContaining({ rendersInterceptionSource: true }),
+      );
+    });
+
+    it("enforces an owner's dynamicParams only where the intercepting page generates params", async () => {
+      const sourceRoute = createClubSource({
+        layouts: [
+          {
+            default: () => null,
+            dynamicParams: false,
+            generateStaticParams: async () => [{ slug: "other" }],
+          } as Record<string, unknown>,
+        ],
+      });
+      const allowed = createClubOptions(sourceRoute, {});
+      expect((await dispatchAppPage(allowed.options)).status).toBe(200);
+
+      const rejected = createClubOptions(sourceRoute, {
+        generateStaticParams: async () => [{ id: "2" }],
+      });
+      expect((await dispatchAppPage(rejected.options)).status).toBe(404);
+    });
+
+    it("intercepts when the intercepting page sets dynamicParams = false without a generator", async () => {
+      // Next.js builds no paths for that route, so it renders any params.
+      for (const ownerLayouts of [
+        [],
+        [{ default: () => null, generateStaticParams: async () => [{ slug: "acme" }] }],
+      ]) {
+        const { options, renderHttpAccessFallbackPage } = createClubOptions(
+          createClubSource({ layouts: ownerLayouts as TestRoute["layouts"] }),
+          { dynamicParams: false },
+        );
+        const response = await dispatchAppPage(options);
+
+        expect(response.status).toBe(200);
+        await expect(response.text()).resolves.toBe("/club/[slug]");
+        expect(renderHttpAccessFallbackPage).not.toHaveBeenCalled();
+      }
+    });
+
+    it("rejects an interception miss when the owner's generator gives every param", async () => {
+      const generateStaticParams = vi.fn(async () => [{ id: "1", slug: "acme" }]);
+      const sourceRoute = createClubSource({
+        layouts: [{ default: () => null, generateStaticParams } as Record<string, unknown>],
+      });
+      const page = { dynamicParams: false };
+      const hit = createClubOptions(
+        sourceRoute,
+        page,
+        { cleanPathname: "/club/acme/pics/1" },
+        {
+          matchedParams: { id: "1", slug: "acme" },
+        },
+      );
+      expect((await dispatchAppPage(hit.options)).status).toBe(200);
+
+      const miss = createClubOptions(sourceRoute, page);
+      expect((await dispatchAppPage(miss.options)).status).toBe(404);
+
+      // Set only on the owner's layout, above the last dynamic segment, it
+      // still applies.
+      const ownerOnlyRoute = createClubSource({
+        layouts: [
+          { default: () => null, dynamicParams: false, generateStaticParams } as Record<
+            string,
+            unknown
+          >,
+        ],
+      });
+      const ownerOnly = createClubOptions(ownerOnlyRoute, {});
+      expect((await dispatchAppPage(ownerOnly.options)).status).toBe(404);
+    });
+
+    it("intercepts any params when the intercepting route sets revalidate = 0 in production", async () => {
+      const sourceRoute = createClubSource({
+        layouts: [{ default: () => null, dynamicParams: false } as Record<string, unknown>],
+      });
+      const page = { generateStaticParams: async () => [{ id: "1" }], revalidate: 0 };
+      const production = createClubOptions(sourceRoute, page, { isProduction: true });
+      expect((await dispatchAppPage(production.options)).status).toBe(200);
+      const dev = createClubOptions(sourceRoute, page, { isProduction: false });
+      expect((await dispatchAppPage(dev.options)).status).toBe(404);
+    });
+
+    it("intercepts any params on an edge-runtime intercepting page", async () => {
+      // A Node.js page would 404 `2`. (Next.js wants the generator in a layout
+      // of the intercepting route, beside an edge page.)
+      const sourceRoute = createClubSource({
+        layouts: [{ default: () => null, dynamicParams: false } as Record<string, unknown>],
+      });
+      for (const isProduction of [true, false]) {
+        const { options, renderHttpAccessFallbackPage } = createClubOptions(
+          sourceRoute,
+          { generateStaticParams: async () => [{ id: "1" }], runtime: "edge" },
+          { isProduction },
+        );
+        const response = await dispatchAppPage(options);
+
+        expect(response.status).toBe(200);
+        expect(renderHttpAccessFallbackPage).not.toHaveBeenCalled();
+      }
+    });
+
+    it("ignores the generators of a page another slot shows", async () => {
+      const sourceRoute = createClubSource({
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+          "side@app/club/[slug]/@side": {
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+            page: {
+              default: () => null,
+              dynamicParams: false,
+              generateStaticParams: async () => [{ slug: "other" }],
+            } as Record<string, unknown>,
+          },
+        },
+      });
+      const { options, renderHttpAccessFallbackPage } = createClubOptions(sourceRoute, {});
+      expect((await dispatchAppPage(options)).status).toBe(200);
+      expect(renderHttpAccessFallbackPage).not.toHaveBeenCalled();
+    });
+
+    it("checks the defaults of the other slots and the owner", async () => {
+      // The interception's own tree renders them, whatever the source shows.
+      const staticOnly = (slug: string): Record<string, unknown> => ({
+        default: () => null,
+        dynamicParams: false,
+        generateStaticParams: async () => [{ slug }],
+      });
+      const createSideSource = (sideDefault: Record<string, unknown>) =>
+        createClubSource({
+          slots: {
+            "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+            "side@app/club/[slug]/@side": {
+              default: sideDefault,
+              layoutIndex: 0,
+              name: "side",
+              ownerTreePosition: 2,
+              page: { default: () => null },
+            },
+          },
+        });
+      const interceptPage = { generateStaticParams: async () => [{ id: "2" }] };
+
+      for (const slug of ["acme", "other"]) {
+        const side = createClubOptions(createSideSource(staticOnly(slug)), interceptPage);
+        expect((await dispatchAppPage(side.options)).status).toBe(slug === "acme" ? 200 : 404);
+
+        const owner = createClubOptions(
+          createClubSource(),
+          interceptPage,
+          {},
+          { ownerDefault: staticOnly(slug) },
+        );
+        expect((await dispatchAppPage(owner.options)).status).toBe(slug === "acme" ? 200 : 404);
+      }
+
+      // Above an intercepting page without generators, they don't enforce.
+      const side = createClubOptions(createSideSource(staticOnly("other")), {});
+      expect((await dispatchAppPage(side.options)).status).toBe(200);
+    });
+
+    it("chains the defaults' generators into the intercepting page's", async () => {
+      const sourceRoute = createClubSource({
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+          "side@app/club/[slug]/@side": {
+            default: {
+              default: () => null,
+              generateStaticParams: async () => [{ slug: "acme" }, { slug: "other" }],
+            } as Record<string, unknown>,
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+          },
+        },
+      });
+      for (const id of ["1", "2"]) {
+        const { options } = createClubOptions(
+          sourceRoute,
+          {
+            dynamicParams: false,
+            generateStaticParams: async ({ params }: { params: { slug?: string } }) => [
+              { id: params.slug === "acme" ? "1" : "2" },
+            ],
+          },
+          {},
+          { matchedParams: { id, slug: "acme" } },
+        );
+        expect((await dispatchAppPage(options)).status).toBe(id === "1" ? 200 : 404);
+      }
+    });
+
+    it("runs the owner's default before the slot's layout", async () => {
+      // app/club/[slug]/default.tsx and app/club/[slug]/@modal/layout.tsx
+      const sourceRoute = createClubSource({
+        slots: {
+          "modal@app/club/[slug]/@modal": {
+            layout: {
+              default: () => null,
+              generateStaticParams: async ({ params }: { params: { slug?: string } }) => [
+                { id: params.slug === "acme" ? "1" : "2" },
+              ],
+            } as Record<string, unknown>,
+            layoutIndex: 0,
+            name: "modal",
+            ownerTreePosition: 2,
+          },
+        },
+      });
+      for (const id of ["1", "2"]) {
+        const { options } = createClubOptions(
+          sourceRoute,
+          { dynamicParams: false, generateStaticParams: async () => [{}] },
+          {},
+          {
+            matchedParams: { id, slug: "acme" },
+            ownerDefault: {
+              default: () => null,
+              generateStaticParams: async () => [{ slug: "acme" }],
+            },
+          },
+        );
+        expect((await dispatchAppPage(options)).status).toBe(id === "1" ? 200 : 404);
+      }
+    });
+
+    it("reads the defaults beside a slot before its first segment", async () => {
+      // app/club/[slug]/@modal/(.)[id] beside app/club/[slug]/@side/default.tsx
+      const sourceRoute = createClubSource({
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+          "side@app/club/[slug]/@side": {
+            default: {
+              default: () => null,
+              dynamicParams: false,
+              generateStaticParams: async () => [{ slug: "other" }],
+            } as Record<string, unknown>,
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+          },
+        },
+      });
+      const { options } = createClubOptions(
+        sourceRoute,
+        {},
+        { cleanPathname: "/club/acme/2" },
+        { interceptBranchSegments: ["(.)[id]"] },
+      );
+      expect((await dispatchAppPage(options)).status).toBe(200);
+    });
+
+    it("checks an intercepting page below the last dynamic segment", async () => {
+      // app/club/[slug]/@modal/(.)pics/[id]/details
+      for (const id of ["1", "2"]) {
+        const { options } = createClubOptions(
+          createClubSource(),
+          {
+            dynamicParams: false,
+            generateStaticParams: async () => [{ id, slug: "acme" }],
+          },
+          { cleanPathname: "/club/acme/pics/2/details" },
+          { interceptBranchSegments: ["(.)pics", "[id]", "details"] },
+        );
+        expect((await dispatchAppPage(options)).status).toBe(id === "2" ? 200 : 404);
+      }
+    });
+
+    it("checks an intercepting layout inside a route group", async () => {
+      // app/club/[slug]/@modal/(.)pics/[id]/(view)/layout.tsx
+      for (const id of ["1", "2"]) {
+        const { options } = createClubOptions(
+          createClubSource(),
+          {},
+          {},
+          {
+            interceptBranchSegments: ["(.)pics", "[id]", "(view)"],
+            interceptLayouts: [
+              {
+                default: () => null,
+                dynamicParams: false,
+                generateStaticParams: async () => [{ id, slug: "acme" }],
+              },
+            ],
+            interceptLayoutSegments: [["(.)pics", "[id]", "(view)"]],
+          },
+        );
+        expect((await dispatchAppPage(options)).status).toBe(id === "2" ? 200 : 404);
+      }
+    });
+
+    it("starts the interception's first generator without params", async () => {
+      const generateStaticParams = vi.fn(
+        async ({ params }: { params: Record<string, unknown> }) => [
+          { id: params.slug === undefined ? "2" : "1", slug: "acme" },
+        ],
+      );
+      const { options } = createClubOptions(createClubSource(), {
+        dynamicParams: false,
+        generateStaticParams,
+      });
+
+      expect((await dispatchAppPage(options)).status).toBe(200);
+      expect(generateStaticParams).toHaveBeenCalledWith(expect.objectContaining({ params: {} }));
+    });
+
+    // A production force-dynamic route never checks its params. The
+    // interception's tree holds @side's default, never the page it shows.
+    it.each([
+      { name: "ignores a page another slot shows", side: "page", status: 404 },
+      { name: "reads the default another slot renders", side: "default", status: 200 },
+      { name: "reads the owner's default", side: "owner", status: 200 },
+    ])("$name for a force-dynamic check", async ({ side, status }) => {
+      const forceDynamic = { default: () => null, dynamic: "force-dynamic" };
+      const sourceRoute = createClubSource({
+        slots: {
+          "modal@app/club/[slug]/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 2 },
+          "side@app/club/[slug]/@side": {
+            default: side === "default" ? forceDynamic : { default: () => null },
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+            page: side === "page" ? forceDynamic : null,
+          },
+        },
+      });
+      const { options } = createClubOptions(
+        sourceRoute,
+        { dynamicParams: false, generateStaticParams: async () => [{ id: "1", slug: "acme" }] },
+        { isProduction: true },
+        side === "owner" ? { ownerDefault: forceDynamic } : {},
+      );
+
+      expect((await dispatchAppPage(options)).status).toBe(status);
+    });
+
+    // Next.js starts the generators without a fetchCache and sets each
+    // generator segment's own before it runs, for it and those after it.
+    it("runs each interception generator with its own segment's fetchCache", async () => {
+      const modes: unknown[] = [];
+      const lastMode = () => vi.mocked(setCurrentFetchCacheMode).mock.calls.at(-1)?.[0];
+      const sourceRoute = createClubSource({
+        layouts: [
+          {
+            default: () => null,
+            async generateStaticParams() {
+              modes.push(lastMode());
+              return [{ slug: "acme" }];
+            },
+          } as Record<string, unknown>,
+        ],
+        slots: {
+          "modal@app/club/[slug]/@modal": {
+            layout: {
+              default: () => null,
+              fetchCache: "force-cache",
+              async generateStaticParams() {
+                modes.push(lastMode());
+                return [];
+              },
+            } as Record<string, unknown>,
+            layoutIndex: 0,
+            name: "modal",
+            ownerTreePosition: 2,
+          },
+          "side@app/club/[slug]/@side": {
+            default: { default: () => null, fetchCache: "only-no-store" } as Record<
+              string,
+              unknown
+            >,
+            layoutIndex: 0,
+            name: "side",
+            ownerTreePosition: 2,
+          },
+        },
+      });
+      const { options } = createClubOptions(
+        sourceRoute,
+        {
+          dynamicParams: false,
+          async generateStaticParams() {
+            modes.push(lastMode());
+            return [{ id: "2" }];
+          },
+        },
+        {},
+        { ownerDefault: { default: () => null, fetchCache: "default-no-store" } },
+      );
+
+      expect((await dispatchAppPage(options)).status).toBe(200);
+      expect(modes).toEqual([null, "force-cache", "force-cache"]);
+    });
+
+    it("gives each interception generator its parent params as root params", async () => {
+      // app/club/[slug]/layout.tsx is the root layout, and the request renders
+      // under other root params than the interception's generators see.
+      const seen: unknown[] = [];
+      const sourceRoute = createClubSource({
+        layouts: [
+          {
+            default: () => null,
+            async generateStaticParams() {
+              seen.push(await getRootParam("slug"));
+              return [{ slug: "acme" }];
+            },
+          } as Record<string, unknown>,
+        ],
+        rootParamNames: ["slug"],
+      });
+      const { options } = createClubOptions(sourceRoute, {
+        dynamicParams: false,
+        async generateStaticParams() {
+          const slug = await getRootParam("slug");
+          seen.push(slug);
+          return [{ id: slug === "acme" ? "2" : "1" }];
+        },
+      });
+      const response = await runWithRequestContext(
+        createRequestContext({ rootParams: { slug: "other" } }),
+        () => dispatchAppPage({ ...options, rootParams: { slug: "other" } }),
+      );
+
+      expect(response.status).toBe(200);
+      expect(seen).toEqual([undefined, "acme"]);
+    });
+
+    it("checks an interception of the matched route against its own generators", async () => {
+      // app/shots/[id] beside app/shots/@modal/(.)[id], from /shots/1 to /shots/2.
+      const route = createRoute({
+        isDynamic: true,
+        layouts: [{ default: () => null }],
+        layoutTreePositions: [1],
+        params: ["id"],
+        pattern: "/shots/[id]",
+        routeSegments: ["shots", "[id]"],
+        slots: {
+          "modal@app/shots/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 1 },
+        },
+      });
+      const renderInterception = (interceptPage: Record<string, unknown>) => {
+        const { options } = createDispatchOptions({
+          async buildPageElement(renderedRoute) {
+            return renderedRoute.pattern;
+          },
+          cleanPathname: "/shots/2",
+          findIntercept: () => ({
+            interceptBranchSegments: ["(.)[id]"],
+            matchedParams: { id: "2" },
+            page: { default: "modal-page", ...interceptPage },
+            slotKey: "modal@app/shots/@modal",
+            sourceRouteIndex: 0,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 0 ? route : undefined),
+          interceptionContext: "/shots/1",
+          isProduction: false,
+          isRscRequest: true,
+          params: { id: "2" },
+          renderToReadableStream(element) {
+            return createStream([typeof element === "string" ? element : "unexpected-element"]);
+          },
+          route,
+        });
+        options.renderHttpAccessFallbackPage = async () =>
+          new Response("not found", { status: 404 });
+        return dispatchAppPage({
+          ...options,
+          dynamicParamsConfig: false,
+          generateStaticParams: async () => [{ id: "1" }],
+        });
+      };
+
+      expect((await renderInterception({})).status).toBe(200);
+      expect(
+        (
+          await renderInterception({
+            dynamicParams: false,
+            generateStaticParams: async () => [{ id: "1" }],
+          })
+        ).status,
+      ).toBe(404);
+    });
+  });
+
   it.each([
     {
       name: "a static loader tree",
@@ -4910,11 +5921,19 @@ describe("app page dispatch", () => {
       },
     },
     {
-      name: "a retained slot page's edge runtime",
+      name: "a retained slot's default, not the edge runtime of the page it shows",
+      cacheControl: null,
       intercept: {
         page: { default: "modal-page", generateStaticParams: async () => [], runtime: "nodejs" },
       },
       slots: { side: { page: { default: () => null, runtime: "edge" } } },
+    },
+    {
+      name: "a retained slot default's edge runtime",
+      intercept: {
+        page: { default: "modal-page", generateStaticParams: async () => [], runtime: "nodejs" },
+      },
+      slots: { side: { default: { default: () => null, runtime: "edge" } } },
     },
     {
       name: "a generator above the interception's last dynamic segment",
@@ -8016,44 +9035,32 @@ describe("app page dispatch", () => {
       });
     }
 
-    for (const fallback of ["rendered", "plain"] as const) {
-      it(`never caches a ${fallback} generated-param miss of an edge-runtime page`, async () => {
-        const middlewareCacheControl = "public, max-age=5";
-        const dispatch = async (middlewareHeaders?: Headers) => {
-          const { options } = createDispatchOptions({
-            async generateStaticParams() {
-              return [{ slug: "known" }];
-            },
-            hasGenerateStaticParams: true,
-            isProduction: true,
-            isStaticGenerationEdgeRuntime: true,
-            route: createDynamicSegmentRoute(),
-          });
-          options.renderHttpAccessFallbackPage = async () =>
-            fallback === "rendered"
-              ? new Response("not found", {
-                  headers: middlewareHeaders ?? undefined,
-                  status: 404,
-                })
-              : null;
-          if (middlewareHeaders) options.middlewareContext.headers = middlewareHeaders;
-          return dispatchAppPage({ ...options, dynamicParamsConfig: false });
-        };
+    // Next.js builds no paths for an edge-runtime page, so its
+    // `dynamicParams = false` rejects nothing.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/utils.ts
+    it("renders an ungenerated param of an edge-runtime page, uncached", async () => {
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      for (const isProduction of [true, false]) {
+        const { options } = createDispatchOptions({
+          async generateStaticParams() {
+            return [{ slug: "known" }];
+          },
+          hasGenerateStaticParams: true,
+          isProduction,
+          isStaticGenerationEdgeRuntime: true,
+          isrSet,
+          route: createDynamicSegmentRoute(),
+        });
 
-        const response = await dispatch();
-        expect(response.status).toBe(404);
-        expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        const { response } = await dispatchAndDrain({ ...options, dynamicParamsConfig: false });
 
-        // As for an unmatched route, Next.js' routing-level 404 replaces
-        // middleware's own cache policy.
-        if (fallback === "rendered") {
-          const withMiddlewarePolicy = await dispatch(
-            new Headers({ "cache-control": middlewareCacheControl }),
-          );
-          expect(withMiddlewarePolicy.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        expect(response.status).toBe(200);
+        if (isProduction) {
+          expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
         }
-      });
-    }
+      }
+      expect(isrSet).not.toHaveBeenCalled();
+    });
 
     it("never caches a static generated-param miss", async () => {
       const dispatch = async (
@@ -8571,7 +9578,9 @@ describe("query-free App page ISR entries", () => {
   // carry its own navigation context.
   it.each([
     { name: "a notFound() that rejects the shell with its status", status: 404, suspense: false },
-    { name: "a notFound() inside Suspense as a 200", status: 200, suspense: true },
+    // As in Next.js's static generation, one a Suspense boundary caught sets
+    // the status too.
+    { name: "a notFound() inside Suspense with its status", status: 404, suspense: true },
   ])("stores $name after the request context is cleared", async ({ status, suspense }) => {
     const { cache, isrGet, isrSet } = createCache();
     let navigation: NavigationContext | null = null;
@@ -8650,11 +9659,9 @@ describe("query-free App page ISR entries", () => {
     expect(shellRenders).toEqual(
       shellRenders.map(() => ({ cleared: true, pathname: "/posts/hello" })),
     );
-    // A special error that rejects the shell leaves its document to an HTML
-    // request; the Suspense case's 200 document is stored beside its payload.
-    expect([...cache.keys()]).toEqual(
-      suspense ? ["rsc:/posts/hello", "html:/posts/hello"] : ["rsc:/posts/hello"],
-    );
+    // A special error leaves its document to an HTML request, whether it
+    // rejected the shell or a Suspense boundary caught it.
+    expect([...cache.keys()]).toEqual(["rsc:/posts/hello"]);
     const stored = cache.get("rsc:/posts/hello")!.value.value as CachedAppPageValue;
     expect(stored.status).toBe(status);
     expect(new TextDecoder().decode(stored.rscData)).toBe(body);
