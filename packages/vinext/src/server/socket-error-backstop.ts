@@ -110,7 +110,6 @@
  * Set `VINEXT_DEBUG_SOCKET_ERRORS=1` to log a one-line marker each
  * time the listener absorbs an error.
  */
-import { format } from "node:util";
 import { isDynamicRequestError } from "../utils/dynamic-request-error.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 
@@ -316,12 +315,13 @@ export function installSocketErrorBackstop(
   // unhandledRejection event (see the uncaughtException listener).
   let raisedRejection: { reason: unknown } | null = null;
 
-  // Ends a render worker after printing why. console.error() can be
-  // asynchronous when stderr is a pipe, so exit only once the report is
-  // written, or it could be cut short.
+  // Ends a render worker after printing why. It exits right away, so the
+  // pool sees the exit code even if it's closing; waiting for a write that
+  // stderr (a pipe) is still holding back would let close()'s SIGKILL hide
+  // the failure. A report bigger than the pipe's buffer can be cut short.
   const exitAfterReport = (exitCode: number, ...lines: unknown[][]): void => {
-    const report = lines.map((args) => `${format(...args)}\n`).join("");
-    proc.stderr.write(report, () => proc.exit(exitCode));
+    for (const args of lines) console.error(...args);
+    proc.exit(exitCode);
   };
 
   const onUnhandledRejection = (reason: unknown): void => {

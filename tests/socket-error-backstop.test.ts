@@ -384,20 +384,6 @@ describe("installSocketErrorBackstop listeners", () => {
     );
   });
 
-  // stderr is a pipe here, as in CI, where a write can still be pending when
-  // the worker exits.
-  it("writes the whole report before a prerender worker exits", () => {
-    const result = spawnWithBackstop(
-      `
-      ${RENDER_WORKER_INSTALL}
-      void Promise.reject(new Error("x".repeat(262144) + "END_OF_REPORT"));
-    `,
-      { VINEXT_PRERENDER: "1" },
-    );
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("END_OF_REPORT");
-  });
-
   it("reports any other MODULE_NOT_FOUND rejection and exits in a prerender worker", () => {
     const result = spawnWithBackstop(
       `
