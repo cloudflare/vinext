@@ -1037,10 +1037,10 @@ describe("seedMemoryCacheFromPrerender", () => {
       html: "<html>shell</html>",
       postponed: '{"cache":{},"fetch":{}}',
     });
-    const shellRscEntry = await getCacheHandler().get(
-      appIsrFallbackShellKey("/en/blog/[slug]", "rsc", buildId),
-    );
-    expect(shellRscEntry?.value).toMatchObject({ kind: "APP_PAGE" });
+    // Nothing reads a fallback shell's RSC part, so it isn't written.
+    await expect(
+      getCacheHandler().get(appIsrFallbackShellKey("/en/blog/[slug]", "rsc", buildId)),
+    ).resolves.toBeNull();
     await expect(
       getCacheHandler().get(appIsrCacheKey("/en/blog/[slug]", "html", buildId)),
     ).resolves.toBeNull();
