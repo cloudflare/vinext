@@ -57,9 +57,12 @@ async function resolveFallbackShellGeneratedParams<TRoute extends AppPageDispatc
     return await runAppPageStaticGenerationWork(options, () =>
       resolveAppPageGeneratedStaticParamsFor({
         generateStaticParams: options.generateStaticParams,
+        // As the routing check passes them, so both see the same generated params.
+        initialFetchCache: options.fetchCache ?? null,
         params: keptParams,
         paramNames: keptParamNames,
         memo,
+        rootParamNames: options.route.rootParamNames ?? [],
       }),
     );
   } catch (paramsError) {
