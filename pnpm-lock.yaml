@@ -2357,6 +2357,8 @@ importers:
 
   tests/fixtures/pages-cjs-package-scope: {}
 
+  tests/fixtures/pages-declaration-special-files: {}
+
   tests/fixtures/pages-isr-query-context: {}
 
   tests/fixtures/pages-router-nitro:
@@ -2524,6 +2526,12 @@ importers:
       vite:
         specifier: 'catalog:'
         version: '@voidzero-dev/vite-plus-core@8.3.8000(@types/node@25.9.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)'
+
+  tests/fixtures/tsconfig-paths-declaration-only: {}
+
+  tests/fixtures/tsconfig-paths-fallbacks: {}
+
+  tests/fixtures/tsconfig-paths-windows-separators: {}
 
   tests/fixtures/use-params-app-pages:
     dependencies:
