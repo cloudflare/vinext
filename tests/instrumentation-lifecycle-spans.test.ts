@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { ensureInstrumentationRegistered } from "../packages/vinext/src/server/instrumentation-runtime.js";
+import { markInstrumentationLoad } from "../packages/vinext/src/server/instrumentation-load-timing.js";
 
 // Ported from Next.js: test/e2e/app-dir/otel-middleware-trace ("traces
 // instrumentation registration in the triggering request"). Next.js emits
@@ -63,6 +64,9 @@ describe("instrumentation lifecycle spans", () => {
     delete (globalThis as Record<symbol, unknown>)[apiSymbol];
     const spans: RecordedSpan[] = [];
     let registerCalls = 0;
+    // A production entry marks the load around its static import.
+    markInstrumentationLoad("start");
+    markInstrumentationLoad("end");
     const before = performance.timeOrigin + performance.now();
     await ensureInstrumentationRegistered(
       {
@@ -79,11 +83,29 @@ describe("instrumentation lifecycle spans", () => {
       ["load instrumentation module", "Instrumentation.loadModule"],
       ["register instrumentation", "Instrumentation.register"],
     ]);
+    const load = spans[0]!;
+    expect(load.endTime).toBeGreaterThanOrEqual(load.startTime!);
+    expect(load.endTime).toBeLessThanOrEqual(before);
     const register = spans[1]!;
     // Backdated to register() itself, not to when the spans were emitted.
     expect(register.startTime).toBeGreaterThanOrEqual(before);
     expect(register.endTime).toBeGreaterThanOrEqual(register.startTime!);
     // Roots, like `next start`'s registration at startup.
     expect(spans.every((span) => span.parentContext !== undefined)).toBe(true);
+  });
+
+  it("uses the load timing its caller measured, as the dev server's import is", async () => {
+    delete (globalThis as Record<symbol, unknown>)[apiSymbol];
+    const spans: RecordedSpan[] = [];
+    await ensureInstrumentationRegistered(
+      { register: () => installRecordingProvider(spans) },
+      `lifecycle-spans-dev-${Math.random()}`,
+      { endTime: 2_000, startTime: 1_000 },
+    );
+    expect(spans[0]).toMatchObject({
+      endTime: 2_000,
+      name: "load instrumentation module",
+      startTime: 1_000,
+    });
   });
 });

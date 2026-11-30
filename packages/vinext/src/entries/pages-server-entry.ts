@@ -44,6 +44,14 @@ const _instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
 );
+const _instrumentationLoadStartPath = resolveEntryPath(
+  "../server/instrumentation-load-start.js",
+  import.meta.url,
+);
+const _instrumentationLoadEndPath = resolveEntryPath(
+  "../server/instrumentation-load-end.js",
+  import.meta.url,
+);
 const _isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
   import.meta.url,
@@ -175,7 +183,9 @@ export async function generatePagesRequestEntry(
     },
   });
   const instrumentationImportCode = instrumentationPath
-    ? `import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
+    ? `import ${JSON.stringify(_instrumentationLoadStartPath)};
+import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
+import ${JSON.stringify(_instrumentationLoadEndPath)};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(_instrumentationRuntimePath)};
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
@@ -476,7 +486,9 @@ export async function generateServerEntry(
   // The onRequestError handler is stored on globalThis so it is visible across
   // all code within the Worker (same global scope).
   const instrumentationImportCode = instrumentationPath
-    ? `import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
+    ? `import ${JSON.stringify(_instrumentationLoadStartPath)};
+import * as _instrumentation from ${JSON.stringify(instrumentationPath)};
+import ${JSON.stringify(_instrumentationLoadEndPath)};
 import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } from ${JSON.stringify(_instrumentationRuntimePath)};
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";

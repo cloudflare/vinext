@@ -28,6 +28,11 @@
 import type { OnRequestErrorHandler } from "./instrumentation.js";
 import { getOpenTelemetryApi, getOpenTelemetryRootContext } from "./opentelemetry-api.js";
 import { extendTracerProviderForCacheComponents } from "./otel-tracer-extension.js";
+import {
+  getInstrumentationTimestamp,
+  takeInstrumentationLoadTiming,
+  type InstrumentationLoadTiming,
+} from "./instrumentation-load-timing.js";
 
 type InstrumentationLifecycleSpan = {
   endTime: number;
@@ -36,11 +41,6 @@ type InstrumentationLifecycleSpan = {
   startTime: number;
   type: "Instrumentation.loadModule" | "Instrumentation.register";
 };
-
-function getInstrumentationTimestamp(): number {
-  // Date.now() counts as synchronous I/O while Cache Components render.
-  return performance.timeOrigin + performance.now();
-}
 
 /**
  * Emit the `instrumentation.ts` lifecycle spans Next.js emits, backdated to
@@ -127,6 +127,8 @@ function isOnRequestErrorHandler(value: unknown): value is OnRequestErrorHandler
 export async function ensureInstrumentationRegistered(
   instrumentationModule: Record<string, unknown>,
   instrumentationId?: string,
+  /** How long loading instrumentation.ts took, when the caller timed it. */
+  loadTiming?: InstrumentationLoadTiming,
 ): Promise<void> {
   if (process.env.VINEXT_PRERENDER === "1") return;
   const state = getInstrumentationState(instrumentationModule, instrumentationId);
@@ -134,18 +136,12 @@ export async function ensureInstrumentationRegistered(
   if (state.initPromise) return state.initPromise;
 
   state.initPromise = (async () => {
-    // The generated entry imports instrumentation.ts with the rest of the
-    // server, so it is loaded by now: there is no separate load to time, and
-    // its span marks that point.
-    const loadedAt = getInstrumentationTimestamp();
-    const lifecycleSpans: InstrumentationLifecycleSpan[] = [
-      {
-        endTime: loadedAt,
-        name: "load instrumentation module",
-        startTime: loadedAt,
-        type: "Instrumentation.loadModule",
-      },
-    ];
+    // Timed by the caller (dev), or by the marks the production entry
+    // imports around instrumentation.ts (instrumentation-load-timing.ts).
+    const timing = loadTiming ?? takeInstrumentationLoadTiming();
+    const lifecycleSpans: InstrumentationLifecycleSpan[] = timing
+      ? [{ ...timing, name: "load instrumentation module", type: "Instrumentation.loadModule" }]
+      : [];
     if (typeof instrumentationModule.register === "function") {
       const startTime = getInstrumentationTimestamp();
       let error: unknown;
