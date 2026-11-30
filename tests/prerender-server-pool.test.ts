@@ -190,6 +190,22 @@ describe("prerender server pool sizing", () => {
     }
   });
 
+  it("fails assertHealthy after close() for a worker killed by another signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4129 });
+      setTimeout(() => process.kill(process.pid, "SIGTERM"), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/signal SIGTERM/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("doesn't fail assertHealthy for workers that close() kills", async () => {
     const { dir, entry } = writeWorkerEntry(`
       process.send({ type: "vinext:prerender-server-ready", port: 4128 });
