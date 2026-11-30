@@ -14,6 +14,15 @@ export type FontFaceStyleInput = {
 };
 
 /**
+ * Whether a font URL can be preloaded from any page: root-relative, or an
+ * absolute HTTP(S) URL, as Vite names assets on an absolute `assetPrefix`.
+ * A relative path would resolve against each page's URL.
+ */
+export function isPreloadableFontUrl(href: string): boolean {
+  return href.startsWith("/") || /^https?:\/\//i.test(href);
+}
+
+/**
  * Escape a string for safe interpolation inside a CSS single-quoted string.
  *
  * Prevents CSS injection by escaping characters that could break out of

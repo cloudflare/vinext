@@ -4,6 +4,7 @@ import {
   escapeCSSString,
   formatFontClassRule,
   getFontMimeType,
+  isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
@@ -398,7 +399,7 @@ function collectFontPreloads(urls: string[]): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const href of urls) {
-    if (href.startsWith("/")) {
+    if (isPreloadableFontUrl(href)) {
       addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
     }
   }

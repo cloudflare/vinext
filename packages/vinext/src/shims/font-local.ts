@@ -21,6 +21,7 @@ import {
   escapeCSSString,
   formatFontClassRule,
   getFontMimeType,
+  isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
@@ -372,10 +373,10 @@ function collectFontPreloads(sources: LocalFontSrc[]): void {
 
   for (const src of sources) {
     const href = src.path;
-    // Only collect URLs that are absolute (start with /) — relative paths
-    // would resolve incorrectly from different page URLs. The vinext:local-fonts
-    // Vite transform should have already resolved them to absolute URLs.
-    if (href && href.startsWith("/")) {
+    // Only collect root-relative or absolute URLs — relative paths would
+    // resolve incorrectly from different page URLs. The vinext:local-fonts
+    // Vite transform should have already resolved them to asset URLs.
+    if (href && isPreloadableFontUrl(href)) {
       addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
     }
   }

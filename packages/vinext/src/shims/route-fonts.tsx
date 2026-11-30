@@ -20,7 +20,13 @@ export type AppRouteFonts = {
   stylesheets?: readonly string[];
 };
 
-/** The precedence of the font stylesheets, ahead of the route's other CSS. */
+/**
+ * The precedence of the font stylesheets. React orders a precedence group by
+ * where it first meets it, so a document that renders fonts puts them ahead
+ * of the route's other CSS, while a navigation that first brings them appends
+ * them after the CSS the document has, as Next.js appends a navigation's new
+ * sheets to its single `next` precedence.
+ */
 const FONT_STYLESHEET_PRECEDENCE = "vinext/fonts";
 
 function documentHasStyle(css: string): boolean {

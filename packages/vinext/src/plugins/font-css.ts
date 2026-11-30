@@ -127,6 +127,12 @@ export function relativeFontCssUrl(ownerFile: string, dir: string): string {
   return relative.startsWith("../") ? relative : `./${relative}`;
 }
 
+// The file a Vite `/@fs/` URL names, from what follows the prefix: a Windows
+// path keeps its drive (`/@fs/C:/app/…`), a POSIX one its leading slash.
+function fsPathOfUrl(rest: string): string {
+  return /^[A-Za-z]:\//.test(rest) ? rest : `/${rest}`;
+}
+
 function splitQuery(id: string): [string, string] {
   const index = id.search(/[?#]/);
   return index === -1 ? [id, ""] : [id.slice(0, index), id.slice(index)];
@@ -154,7 +160,9 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
       handler(source) {
         const [file, query] = splitQuery(toSlash(source));
         const suffix = file.endsWith(FONT_CSS_SUFFIX) ? FONT_CSS_SUFFIX : FONT_CSS_LINKS_SUFFIX;
-        const unprefixed = file.startsWith("/@fs/") ? file.slice("/@fs".length) : file;
+        const unprefixed = file.startsWith("/@fs/")
+          ? fsPathOfUrl(file.slice("/@fs/".length))
+          : file;
         // Our own imports name the absolute path; a dev stylesheet request
         // names its URL, relative to the root.
         for (const candidate of [unprefixed, path.join(root, unprefixed)]) {
