@@ -412,6 +412,11 @@ type RenderPageOptions = {
   renderErrorPageOnMiss?: boolean;
   __isInternalErrorRender?: boolean;
   __forcedRoute?: PageRoute;
+  /**
+   * Routes a `fallback: false` page left the request to: matching skips them,
+   * as Next.js's router does after a page's no-fallback answer.
+   */
+  __staticPathsMissRoutes?: ReadonlySet<PageRoute>;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
   /** Source-page expire ceiling forwarded for the outgoing notFound response. */
@@ -634,7 +639,12 @@ export function createPagesPageHandler(
           // in Next.js, even where a top-level dynamic route would match it.
           isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(routeUrl.split("?")[0])
           ? null
-          : matchRoute(routeUrl, pageRoutes);
+          : matchRoute(
+              routeUrl,
+              options?.__staticPathsMissRoutes
+                ? pageRoutes.filter((route) => !options.__staticPathsMissRoutes!.has(route))
+                : pageRoutes,
+            );
     let isRouteMissErrorRender = false;
 
     let renderStatusCodeOverride = statusCode;
@@ -1266,6 +1276,30 @@ export function createPagesPageHandler(
           ifModifiedSince: request.headers.get("if-modified-since") ?? undefined,
           requestCacheControl: request.headers.get("cache-control") ?? undefined,
         });
+
+        // A `fallback: false` page doesn't list this path: like Next.js's
+        // router, try the next dynamic route that matches it before the 404
+        // (test/e2e/dynamic-optional-routing, "should fall back to top-level
+        // catch-all").
+        if (
+          "staticPathsMiss" in pageDataResult &&
+          pageDataResult.staticPathsMiss &&
+          options?.__forcedRoute === undefined
+        ) {
+          const missRoutes = new Set(options?.__staticPathsMissRoutes);
+          missRoutes.add(route);
+          const remainingRoutes = pageRoutes.filter((candidate) => !missRoutes.has(candidate));
+          if (matchRoute(routeUrl, remainingRoutes)) {
+            return renderPage(
+              request,
+              url,
+              manifest,
+              middlewareHeaders,
+              { ...options, __staticPathsMissRoutes: missRoutes },
+              initialResponseHeaders,
+            );
+          }
+        }
 
         if (pageDataResult.kind === "notFound") {
           const notFoundRoute = findNotFoundRoute();

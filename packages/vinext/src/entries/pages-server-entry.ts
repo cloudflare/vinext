@@ -699,7 +699,10 @@ function matchRoute(url, routes) {
   // Static route selection uses raw encoded identity (/%61bout must not
   // select /about). _trieMatch decodes dynamic captures exactly once.
   const urlParts = normalizedUrl.split("/").filter(Boolean);
-  const trie = routes === pageRoutes ? _pageRouteTrie : _apiRouteTrie;
+  // A subset of the page routes (the ones a fallback: false miss leaves) gets
+  // its own trie.
+  const trie =
+    routes === pageRoutes ? _pageRouteTrie : routes === apiRoutes ? _apiRouteTrie : _buildRouteTrie(routes);
   return _trieMatch(trie, urlParts);
 }
 
@@ -747,7 +750,9 @@ function __createRenderPage() {
   return __createPagesPageHandler({
   pageRoutes,
   errorPageRoute: _errorPageRoute,
-  matchRoute: (url) => matchRoute(url, pageRoutes),
+  // The handler passes the page routes, or the ones a fallback: false miss
+  // leaves.
+  matchRoute: (url, routes) => matchRoute(url, routes ?? pageRoutes),
   i18nConfig,
   vinextConfig: {
     basePath: vinextConfig.basePath,

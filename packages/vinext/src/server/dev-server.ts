@@ -731,7 +731,7 @@ export function createSSRHandler(
   // request handler awaits _alsRegistration.
   _alsRegistration.catch(() => {});
 
-  return async (
+  const handlePagesRequest = async (
     req: IncomingMessage,
     res: ServerResponse,
     url: string,
@@ -745,6 +745,11 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
+    /**
+     * Routes a `fallback: false` page left the request to: matching skips
+     * them, as Next.js's router does after a page's no-fallback answer.
+     */
+    staticPathsMissRoutes?: ReadonlySet<Route>,
   ): Promise<void> => {
     const _reqStart = now();
     let _compileEnd: number | undefined;
@@ -811,7 +816,10 @@ export function createSSRHandler(
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
     };
 
-    const match = matchRoute(localeStrippedUrl, routes);
+    const match = matchRoute(
+      localeStrippedUrl,
+      staticPathsMissRoutes ? routes.filter((route) => !staticPathsMissRoutes.has(route)) : routes,
+    );
 
     if (!match) {
       if (isDataReq) {
@@ -1090,6 +1098,28 @@ export function createSSRHandler(
           );
 
           if (fallback === false && !isValidPath && requestPreviewData === false) {
+            // This page doesn't list the path: like Next.js's router, try the
+            // next dynamic route that matches it before the 404
+            // (test/e2e/dynamic-optional-routing, "should fall back to
+            // top-level catch-all").
+            const missRoutes = new Set(staticPathsMissRoutes);
+            missRoutes.add(route);
+            if (
+              matchRoute(
+                localeStrippedUrl,
+                routes.filter((candidate) => !missRoutes.has(candidate)),
+              )
+            ) {
+              return handlePagesRequest(
+                req,
+                res,
+                url,
+                statusCode,
+                isDataReq,
+                originalUrl,
+                missRoutes,
+              );
+            }
             if (isDataReq) {
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
@@ -1902,6 +1932,7 @@ export function createSSRHandler(
       }
     });
   };
+  return handlePagesRequest;
 }
 
 /**
