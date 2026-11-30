@@ -2915,11 +2915,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         isRewritten || resumedResultForRuntime ? "1" : "0",
       );
     }
-    const markedResponse = new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
+    const markedResponse = preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
     return markPagesResponse(markedResponse);
   };
   const staticPagesFallbackResponse = await renderPagesForMatchKind("static");

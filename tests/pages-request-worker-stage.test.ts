@@ -17,6 +17,7 @@ import {
 import { serializeWorkerCacheabilityProbeRoute } from "../packages/vinext/src/server/cacheability-request.js";
 import { VINEXT_CACHE_IDENTITY_ORIGIN } from "../packages/vinext/src/server/multi-stage.js";
 import { withRequestStageBypassCacheState } from "../packages/vinext/src/server/cache-headers.js";
+import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import type { DispatchWorkerResponseStage } from "../packages/vinext/src/server/worker-stages.js";
 import type { MiddlewareResult } from "../packages/vinext/src/server/pages-request-pipeline.js";
 import {
@@ -249,6 +250,72 @@ describe("Pages Worker request stage", () => {
       { cache: "shared" },
     );
     expect(mocks.renderResponse).not.toHaveBeenCalled();
+  });
+
+  it("returns a cache replay's body without reading it", async () => {
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stored"));
+        controller.close();
+      },
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "Content-Type": "text/html" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe("stored");
+  });
+
+  it("returns a cache replay's body unread when middleware and next.config add headers", async () => {
+    mocks.runMiddleware.mockResolvedValue({
+      continue: true,
+      responseHeaders: new Headers({ "x-middleware": "1" }),
+    });
+    mocks.configHeaders.push({
+      source: "/en/page",
+      headers: [{ key: "x-config", value: "1" }],
+    });
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stored"));
+        controller.close();
+      },
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "Content-Type": "text/html" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-middleware")).toBe("1");
+    expect(response.headers.get("x-config")).toBe("1");
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe("stored");
   });
 
   // A Node multi-stage adapter can keep a `#fragment` sent on the request
