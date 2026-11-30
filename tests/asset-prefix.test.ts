@@ -145,6 +145,21 @@ describe("renderVinextBuiltUrl", () => {
     ).toBe("/_next/static/test-image.png?dpl=dpl_123");
   });
 
+  it("names font files in stylesheets without a deployment ID, as their preloads do", () => {
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2",
+        "",
+        "dpl_123",
+        "css",
+        "layout.tsx.css",
+      ),
+    ).toBe("/_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2");
+    expect(
+      renderVinextBuiltUrl("_next/static/media/hero.png", "", "dpl_123", "css", "page.css"),
+    ).toBe("/_next/static/media/hero.png?dpl=dpl_123");
+  });
+
   it("combines path asset prefixes and deployment IDs", () => {
     expect(renderVinextBuiltUrl("cdn/_next/static/chunk.js", "/cdn", "dpl_123")).toBe(
       "/cdn/_next/static/chunk.js?dpl=dpl_123",

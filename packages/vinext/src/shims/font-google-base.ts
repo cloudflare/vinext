@@ -88,9 +88,15 @@ type InternalGoogleFontRuntimeOptions = {
   adjustedFallbackCSS?: string;
   fontWeight?: number;
   fontStyle?: "normal" | "italic";
+  /**
+   * Set by the App Router RSC transform when the calling server module
+   * imports this call's CSS as a CSS module, so the server leaves its rules
+   * out of the documents' `<style>` and the RSC payloads.
+   */
+  cssModule?: boolean;
 };
 
-type FontLoaderOptions<T extends CssVariable | undefined = CssVariable | undefined> =
+export type FontLoaderOptions<T extends CssVariable | undefined = CssVariable | undefined> =
   FontOptions<T> & {
     /**
      * Internal payload injected by the vinext:google-fonts transform after
@@ -296,6 +302,18 @@ function injectClassNameRule(className: string, fontStyle: FontStyle): void {
   document.head.appendChild(styleElement);
 }
 
+/**
+ * The rule of a `variable` class. It only sets the CSS variable, not
+ * font-family, as Next.js' `.variable` classes do.
+ */
+function formatVariableClassRule(
+  variableClassName: string,
+  cssVarName: string,
+  fontFamily: string,
+): string {
+  return `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+}
+
 /** Track which variable class CSS rules have been injected. */
 const injectedVariableRules = (_g[_INJECTED_VARIABLE_RULES_KEY] ??= new Set<string>());
 
@@ -315,9 +333,7 @@ function injectVariableClassRule(
   cssVarName: string,
   fontFamily: string,
 ): void {
-  // Only set the CSS variable — do NOT set font-family.
-  // This matches Next.js behavior where .variable classes only define CSS variables.
-  const css = `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+  const css = formatVariableClassRule(variableClassName, cssVarName, fontFamily);
 
   // On server, store the CSS for SSR injection under the calling module
   if (typeof document === "undefined") {
@@ -421,6 +437,73 @@ export type FontLoader = <T extends CssVariable | undefined = undefined>(
   options?: FontLoaderOptions<T>,
 ) => T extends undefined ? NextFont : NextFontWithVariable;
 
+/** What a loader call of `family` with `options` resolves to. */
+function describeGoogleFont(family: string, options: FontLoaderOptions) {
+  const internal = options._vinext?.font;
+  const fallback = options.fallback ?? [];
+  // The adjusted fallback family name must match the font-family emitted by
+  // buildFallbackFontFace() in build/google-fonts/fallback-metrics.ts ('{family} Fallback').
+  // Keep these two sites in sync to prevent silent fallback mismatches.
+  const adjustedFallback =
+    options.adjustFontFallback === false || !internal?.adjustedFallbackCSS
+      ? []
+      : [`'${escapeCSSString(family)} Fallback'`];
+  // Sanitize each fallback name to prevent CSS injection via crafted values
+  const fontFamily = [
+    `'${escapeCSSString(family)}'`,
+    ...adjustedFallback,
+    ...fallback.map(sanitizeFallback),
+  ].join(", ");
+  // Validate CSS variable name — reject anything that could inject CSS.
+  // Fall back to auto-generated name if invalid.
+  const defaultVarName = toVarName(family);
+  const cssVarName = options.variable
+    ? (sanitizeCSSVarName(options.variable) ?? defaultVarName)
+    : defaultVarName;
+  const id = createFontIdentity(family, options, cssVarName, fallback);
+  const classSegment = fontClassSegment(family);
+  const style = resolveSingleFaceStyle({
+    fontFamily,
+    weight: options.weight,
+    style: options.style,
+    internalWeight: internal?.fontWeight,
+    internalStyle: internal?.fontStyle,
+    google: true,
+  });
+  return {
+    internal,
+    fontFamily,
+    cssVarName,
+    className: `__font_${classSegment}_${id}`,
+    // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
+    // Users apply this class to set the CSS variable on that element.
+    variableClassName: `__variable_${classSegment}_${id}`,
+    style,
+    adjustedFallbackCSS:
+      options.adjustFontFallback !== false ? internal?.adjustedFallbackCSS : undefined,
+  };
+}
+
+/**
+ * The CSS a self-hosted loader call registers: its `@font-face` rules, its
+ * adjusted fallback face, and its class and variable rules. The App Router
+ * RSC transform of `vinext:google-fonts` serves it as a CSS module of the
+ * calling server module, as Next.js' font loader does.
+ */
+export function getGoogleFontCss(family: string, options: FontLoaderOptions): string {
+  const font = describeGoogleFont(family, options);
+  return [
+    font.internal?.selfHostedCSS,
+    font.adjustedFallbackCSS,
+    formatFontClassRule(font.className, font.style),
+    options.variable
+      ? formatVariableClassRule(font.variableClassName, font.cssVarName, font.fontFamily)
+      : undefined,
+  ]
+    .filter((css): css is string => Boolean(css))
+    .join("\n");
+}
+
 export function createFontLoader(family: string): FontLoader {
   return function fontLoader<T extends CssVariable | undefined = undefined>(
     options: FontLoaderOptions<T> = {},
@@ -431,68 +514,42 @@ export function createFontLoader(family: string): FontLoader {
   function loadFont<T extends CssVariable | undefined = undefined>(
     options: FontLoaderOptions<T>,
   ): T extends undefined ? NextFont : NextFontWithVariable {
-    const internal = options._vinext?.font;
-    const fallback = options.fallback ?? [];
-    // The adjusted fallback family name must match the font-family emitted by
-    // buildFallbackFontFace() in build/google-fonts/fallback-metrics.ts ('{family} Fallback').
-    // Keep these two sites in sync to prevent silent fallback mismatches.
-    const adjustedFallback =
-      options.adjustFontFallback === false || !internal?.adjustedFallbackCSS
-        ? []
-        : [`'${escapeCSSString(family)} Fallback'`];
-    // Sanitize each fallback name to prevent CSS injection via crafted values
-    const fontFamily = [
-      `'${escapeCSSString(family)}'`,
-      ...adjustedFallback,
-      ...fallback.map(sanitizeFallback),
-    ].join(", ");
-    // Validate CSS variable name — reject anything that could inject CSS.
-    // Fall back to auto-generated name if invalid.
-    const defaultVarName = toVarName(family);
-    const cssVarName = options.variable
-      ? (sanitizeCSSVarName(options.variable) ?? defaultVarName)
-      : defaultVarName;
-    const id = createFontIdentity(family, options, cssVarName, fallback);
-    const classSegment = fontClassSegment(family);
-    const className = `__font_${classSegment}_${id}`;
-    // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
-    // Users apply this class to set the CSS variable on that element.
-    const variableClassName = `__variable_${classSegment}_${id}`;
-    const style = resolveSingleFaceStyle({
-      fontFamily,
-      weight: options.weight,
-      style: options.style,
-      internalWeight: internal?.fontWeight,
-      internalStyle: internal?.fontStyle,
-      google: true,
-    });
+    const { internal, fontFamily, cssVarName, className, variableClassName, style } =
+      describeGoogleFont(family, options);
 
-    if (internal?.selfHostedCSS) {
-      // Self-hosted mode: inject local @font-face CSS instead of CDN link
-      injectSelfHostedCSS(internal.selfHostedCSS, internal.preloadUrls);
+    if (typeof document === "undefined" && internal?.cssModule && internal.selfHostedCSS) {
+      // The calling server module imports this call's CSS as a CSS module
+      // (see getGoogleFontCss), so a render links it: only the preloads are
+      // left to collect.
+      collectFontPreloads(internal.preloadUrls ?? []);
     } else {
-      // CDN mode: inject <link> to Google Fonts
-      const url = buildGoogleFontsUrl(family, options);
-      injectFontStylesheet(url);
+      if (internal?.selfHostedCSS) {
+        // Self-hosted mode: inject local @font-face CSS instead of CDN link
+        injectSelfHostedCSS(internal.selfHostedCSS, internal.preloadUrls);
+      } else {
+        // CDN mode: inject <link> to Google Fonts
+        const url = buildGoogleFontsUrl(family, options);
+        injectFontStylesheet(url);
 
-      // On SSR, collect the URL for head injection
-      if (typeof document === "undefined") {
-        addOwnedFontEntry(ssrFontUrls, url, url);
+        // On SSR, collect the URL for head injection
+        if (typeof document === "undefined") {
+          addOwnedFontEntry(ssrFontUrls, url, url);
+        }
       }
-    }
 
-    if (options.adjustFontFallback !== false && internal?.adjustedFallbackCSS) {
-      injectSelfHostedCSS(internal.adjustedFallbackCSS);
-    }
+      if (options.adjustFontFallback !== false && internal?.adjustedFallbackCSS) {
+        injectSelfHostedCSS(internal.adjustedFallbackCSS);
+      }
 
-    // Inject a CSS rule that maps className to font-family.
-    // This is what makes `<div className={inter.className}>` work.
-    injectClassNameRule(className, style);
+      // Inject a CSS rule that maps className to font-family.
+      // This is what makes `<div className={inter.className}>` work.
+      injectClassNameRule(className, style);
 
-    if (options.variable) {
-      // Inject a CSS rule for the variable class name.
-      // This is what makes `<html className={inter.variable}>` set the CSS variable.
-      injectVariableClassRule(variableClassName, cssVarName, fontFamily);
+      if (options.variable) {
+        // Inject a CSS rule for the variable class name.
+        // This is what makes `<html className={inter.variable}>` set the CSS variable.
+        injectVariableClassRule(variableClassName, cssVarName, fontFamily);
+      }
     }
 
     return {
