@@ -29,6 +29,7 @@ import {
 
 /** Next.js's default `expireTime`. */
 const DEFAULT_EXPIRE_SECONDS = 31_536_000;
+const SPECIAL_ERROR_STATUSES = new Set([307, 308, 401, 403, 404]);
 
 /**
  * The generated params a fallback shell records, as the build does from the
@@ -103,7 +104,12 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   const response = await renderAppPageFallbackShell(options, fallbackShell);
   const cacheControlHeader = response.headers.get("cache-control") ?? "";
   const isDynamic = cacheControlHeader.includes("no-store");
-  if (!response.ok) {
+  // The page's own redirect(), notFound(), forbidden() or unauthorized() that
+  // escapes the shell is stored with its status and location, as the build
+  // writes it, so requests render blocking instead of producing it again. A
+  // fallback shell renders without middleware, so only the page sets these.
+  const isSpecialError = SPECIAL_ERROR_STATUSES.has(response.status);
+  if (!response.ok && !isSpecialError) {
     await response.body?.cancel();
     options.isrDebug?.("SKIP (failed fallback shell render)", fallbackPathname);
     return null;
@@ -138,11 +144,15 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
     const state = hasAppPprFallbackShellPrelude(shell.html)
       ? parseAppPprShellState(shell.state ?? undefined)
       : null;
+    const location = isSpecialError ? response.headers.get("location") : null;
     value = {
       kind: "APP_PAGE",
       html: markAppPprDynamicFallbackShellHtml(shell.html),
       rscData: undefined,
-      headers: linkHeader ? { link: linkHeader } : undefined,
+      headers:
+        linkHeader || location
+          ? { ...(linkHeader ? { link: linkHeader } : {}), ...(location ? { location } : {}) }
+          : undefined,
       postponed:
         state === null && generated === null
           ? undefined
@@ -152,7 +162,7 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
               resumeDataCache: state?.resumeDataCache ?? null,
               generated,
             }),
-      status: undefined,
+      status: isSpecialError ? response.status : undefined,
     };
   }
 
