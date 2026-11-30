@@ -31,6 +31,10 @@ const targets: Array<[string, () => Promise<Target>]> = [
     async () => {
       const root = await createIsolatedFixture(FIXTURE_DIR, "vinext-hybrid-fallback-false-dev-");
       const { server, baseUrl } = await startFixtureServer(root, { appRouter: true });
+      // Compile both routers' modules up front, so a test times its own requests.
+      for (const pathname of ["/closed/unlisted", "/pages-closed/unlisted"]) {
+        await (await fetch(`${baseUrl}${pathname}`)).text();
+      }
       return {
         baseUrl,
         async close() {
