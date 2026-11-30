@@ -21,6 +21,9 @@ export default function Layout({
       <Link href="/parallel-slot-segments/grp" id="to-grp">
         Group
       </Link>
+      <Link href="/parallel-slot-segments/childonly" id="to-childonly">
+        Children only
+      </Link>
       <Segments name="layout" parallelRouteKey="children" />
       <Segments name="layout" parallelRouteKey="modal" />
       <Segments name="layout" parallelRouteKey="side" />

@@ -2605,9 +2605,11 @@ export function buildAppPageElements<
       continue;
     }
     const layoutIndex = layoutIndicesByTreePosition.get(treePosition) ?? -1;
-    // A soft navigation can keep the children's previous page in place of
-    // their default, and the layouts above it keep that page's segments.
-    const childrenSlotIds = options.route.childrenSlot ? { children: pageElementId } : undefined;
+    // A soft navigation can keep a slot's previous page in place of its
+    // default, and the layouts above the children keep that page's segments.
+    const slotIds: Record<string, string> = options.route.childrenSlot
+      ? { children: pageElementId }
+      : {};
     const segmentMap: { children: string[] } & Record<string, string[]> = {
       children: resolveAppPageLayoutSegmentProviderSegments(
         options.route.childrenRouteSegments ?? routeSegments,
@@ -2627,6 +2629,7 @@ export function buildAppPageElements<
       const hasActiveSlotPage =
         getDefaultExport(slotOverride?.pageModule) !== null || getDefaultExport(slot.page) !== null;
       const slotId = resolveAppPageSlotId(slot, layoutEntry.treePath);
+      slotIds[slotName] = slotId;
       const shouldPreserveMountedSlot =
         !hasActiveSlotPage &&
         options.isRscRequest &&
@@ -2647,11 +2650,7 @@ export function buildAppPageElements<
     }
 
     routeChildren = (
-      <LayoutSegmentProvider
-        providerId={layoutEntry.id}
-        segmentMap={segmentMap}
-        slotIds={childrenSlotIds}
-      >
+      <LayoutSegmentProvider providerId={layoutEntry.id} segmentMap={segmentMap} slotIds={slotIds}>
         {layoutHasElement ? (
           <Slot
             id={layoutEntry.id}

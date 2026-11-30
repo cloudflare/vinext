@@ -69,8 +69,8 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
   });
 
   test("retained children after going back to a slot-only URL", async ({ page }) => {
-    // Next.js 16.4.6 Turbopack restores the kept children page and its
-    // segments when history returns to /onlyside.
+    // Next.js 16.4.6 (webpack and Turbopack) restores the kept children page
+    // and its segments when history returns to /onlyside.
     await page.goto(BASE);
     await waitForAppRouterHydration(page);
     await page.click("#to-onlyside");
@@ -87,8 +87,8 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
   });
 
   test("retained children after going back past a page that replaced them", async ({ page }) => {
-    // Next.js 16.4.6 Turbopack restores the kept children page and the
-    // segments it rendered with, not those of /grp's children page.
+    // Next.js 16.4.6 (webpack and Turbopack) restores the kept children page
+    // and the segments it rendered with, not those of /grp's children page.
     await page.goto(BASE);
     await waitForAppRouterHydration(page);
     await page.click("#to-onlyside");
@@ -102,6 +102,26 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
     await expectSegments(page, {
       "layout-children": "[] null",
       "layout-side": '["(__SLOT__)","onlyside"] "onlyside"',
+    });
+  });
+
+  test("a retained named slot after going back past a page that replaced it", async ({ page }) => {
+    // Next.js 16.4.6 (webpack and Turbopack) keeps the root side page on the
+    // soft navigation to /childonly, and restores it and its segments after
+    // /grp replaced it.
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await page.click("#to-childonly");
+    await expect(page).toHaveURL(/\/childonly$/);
+    await expectSegments(page, { "layout-side": '["(__SLOT__)"] "(__SLOT__)"' });
+    await page.click("#to-grp");
+    await expect(page).toHaveURL(/\/grp$/);
+    await expectSegments(page, { "layout-side": '["(__SLOT__)","(g)","grp"] "grp"' });
+    await page.goBack();
+    await expect(page).toHaveURL(/\/childonly$/);
+    await expectSegments(page, {
+      "layout-children": '["childonly"] "childonly"',
+      "layout-side": '["(__SLOT__)"] "(__SLOT__)"',
     });
   });
 
