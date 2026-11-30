@@ -23,6 +23,7 @@ import {
 
 /** Next.js's default `expireTime`. */
 const DEFAULT_EXPIRE_SECONDS = 31_536_000;
+const SPECIAL_ERROR_STATUSES = new Set([307, 308, 401, 403, 404]);
 
 /**
  * Render a fallback shell a request needs, and store the entry the build would
@@ -44,7 +45,12 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   const response = await renderAppPageFallbackShell(options, fallbackShell);
   const cacheControlHeader = response.headers.get("cache-control") ?? "";
   const isDynamic = cacheControlHeader.includes("no-store");
-  if (!response.ok || (isDynamic && !isConcrete)) {
+  // The page's own redirect(), notFound(), forbidden() or unauthorized() that
+  // escapes the shell is stored with its status and location, as the build
+  // writes it, so requests render blocking instead of producing it again. A
+  // fallback shell renders without middleware, so only the page sets these.
+  const isSpecialError = SPECIAL_ERROR_STATUSES.has(response.status);
+  if ((!response.ok && !isSpecialError) || (isDynamic && !isConcrete)) {
     await response.body?.cancel();
     options.isrDebug?.("SKIP (dynamic fallback shell render)", fallbackPathname);
     return null;
@@ -64,14 +70,18 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   } else {
     const shell = splitAppPprFallbackShellState(await response.text());
     const linkHeader = response.headers.get("link");
+    const location = isSpecialError ? response.headers.get("location") : null;
     value = {
       kind: "APP_PAGE",
       html: markAppPprDynamicFallbackShellHtml(shell.html),
       rscData: undefined,
-      headers: linkHeader ? { link: linkHeader } : undefined,
+      headers:
+        linkHeader || location
+          ? { ...(linkHeader ? { link: linkHeader } : {}), ...(location ? { location } : {}) }
+          : undefined,
       // An empty shell renders blocking, so it keeps nothing to resume from.
       postponed: shell.state && hasAppPprFallbackShellPrelude(shell.html) ? shell.state : undefined,
-      status: undefined,
+      status: isSpecialError ? response.status : undefined,
     };
   }
 
