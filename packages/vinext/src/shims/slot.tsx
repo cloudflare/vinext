@@ -696,14 +696,26 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
   );
 }
 
-// The ids each merged record kept from the previous one. A kept value is the
-// only proof the router retained an element: a server page's value can be a
-// primitive, which another page can return too.
-const retainedElementIdsByElements = new WeakMap<AppElements, ReadonlySet<string>>();
+// The ids each merged record kept from the previous one, each with the record
+// that first rendered the kept element. A kept value is the only proof the
+// router retained an element: a server page's value can be a primitive, which
+// another page can return too.
+const retainedElementSourcesByElements = new WeakMap<
+  AppElements,
+  ReadonlyMap<string, AppElements>
+>();
+
+/**
+ * The record that first rendered `id`'s element, when the merge that produced
+ * `elements` kept it from an earlier record. Null when `elements` rendered it.
+ */
+export function getRetainedElementSource(elements: AppElements, id: string): AppElements | null {
+  return retainedElementSourcesByElements.get(elements)?.get(id) ?? null;
+}
 
 /** Whether the merge that produced `elements` kept `id`'s previous element. */
 export function isRetainedElement(elements: AppElements, id: string): boolean {
-  return retainedElementIdsByElements.get(elements)?.has(id) ?? false;
+  return getRetainedElementSource(elements, id) !== null;
 }
 
 export function mergeElements(
@@ -845,12 +857,18 @@ export function mergeElements(
   }
 
   // A restored history snapshot arrives as `next` with its retained elements
-  // already in it. They're still the elements that record retained.
-  const retainedIds = new Set(preservedIdentityIds);
-  for (const id of retainedElementIdsByElements.get(next) ?? []) {
-    if (merged[id] !== undefined && merged[id] === next[id]) retainedIds.add(id);
+  // already in it. They're still the elements that record retained, from the
+  // same source.
+  const retainedSources = new Map<string, AppElements>();
+  for (const id of preservedIdentityIds) {
+    retainedSources.set(id, getRetainedElementSource(prev, id) ?? prev);
   }
-  if (retainedIds.size > 0) retainedElementIdsByElements.set(merged, retainedIds);
+  for (const [id, source] of retainedElementSourcesByElements.get(next) ?? []) {
+    if (merged[id] !== undefined && merged[id] === next[id] && !retainedSources.has(id)) {
+      retainedSources.set(id, source);
+    }
+  }
+  if (retainedSources.size > 0) retainedElementSourcesByElements.set(merged, retainedSources);
 
   return merged;
 }

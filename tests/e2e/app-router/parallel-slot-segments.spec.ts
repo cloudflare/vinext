@@ -69,14 +69,33 @@ test.describe("useSelectedLayoutSegments for named slots", () => {
   });
 
   test("retained children after going back to a slot-only URL", async ({ page }) => {
-    // Next.js 16.4.6 (webpack and Turbopack) restores the kept children page
-    // and its segments when history returns to /onlyside.
+    // Next.js 16.4.6 Turbopack restores the kept children page and its
+    // segments when history returns to /onlyside.
     await page.goto(BASE);
     await waitForAppRouterHydration(page);
     await page.click("#to-onlyside");
     await expect(page).toHaveURL(/\/onlyside$/);
     await page.click("#to-intercepted");
     await expect(page).toHaveURL(/\/foo\/1$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/onlyside$/);
+    await expect(page.locator("p", { hasText: "children-page" })).toBeVisible();
+    await expectSegments(page, {
+      "layout-children": "[] null",
+      "layout-side": '["(__SLOT__)","onlyside"] "onlyside"',
+    });
+  });
+
+  test("retained children after going back past a page that replaced them", async ({ page }) => {
+    // Next.js 16.4.6 Turbopack restores the kept children page and the
+    // segments it rendered with, not those of /grp's children page.
+    await page.goto(BASE);
+    await waitForAppRouterHydration(page);
+    await page.click("#to-onlyside");
+    await expect(page).toHaveURL(/\/onlyside$/);
+    await page.click("#to-grp");
+    await expect(page).toHaveURL(/\/grp$/);
+    await expectSegments(page, { "layout-children": '["grp"] "grp"' });
     await page.goBack();
     await expect(page).toHaveURL(/\/onlyside$/);
     await expect(page.locator("p", { hasText: "children-page" })).toBeVisible();

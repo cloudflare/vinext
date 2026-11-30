@@ -18,6 +18,9 @@ export default function Layout({
       <Link href="/parallel-slot-segments/onlyside" id="to-onlyside">
         Only side
       </Link>
+      <Link href="/parallel-slot-segments/grp" id="to-grp">
+        Group
+      </Link>
       <Segments name="layout" parallelRouteKey="children" />
       <Segments name="layout" parallelRouteKey="modal" />
       <Segments name="layout" parallelRouteKey="side" />

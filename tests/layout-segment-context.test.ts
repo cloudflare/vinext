@@ -3,7 +3,11 @@ import {
   keepRetainedSlotSegments,
   mergeLayoutSegmentMap,
 } from "../packages/vinext/src/shims/layout-segment-context.js";
-import { isRetainedElement, mergeElements } from "../packages/vinext/src/shims/slot.js";
+import {
+  getRetainedElementSource,
+  isRetainedElement,
+  mergeElements,
+} from "../packages/vinext/src/shims/slot.js";
 
 describe("layout segment context", () => {
   it("preserves omitted named-slot segments while replacing explicit keys", () => {
@@ -25,16 +29,14 @@ describe("layout segment context", () => {
     });
   });
 
-  it("keeps a retained slot's previous segments", () => {
+  it("keeps the segments a retained slot rendered with", () => {
     expect(
-      keepRetainedSlotSegments({ children: ["__DEFAULT__"] }, ["children"], { children: [] }),
+      keepRetainedSlotSegments({ children: ["__DEFAULT__"] }, { children: { children: [] } }),
     ).toEqual({ children: [] });
   });
 
   it("uses the new segments for a slot the router didn't retain", () => {
-    expect(
-      keepRetainedSlotSegments({ children: ["next"] }, [], { children: ["previous"] }),
-    ).toEqual({ children: ["next"] });
+    expect(keepRetainedSlotSegments({ children: ["next"] }, {})).toEqual({ children: ["next"] });
   });
 });
 
@@ -70,6 +72,34 @@ describe("retained elements", () => {
 
     const replaced = mergeElements(kept, { [pageId]: "same" }, { clearAbsentSlots: true });
     expect(isRetainedElement(replaced, pageId)).toBe(false);
+  });
+
+  // A -> B keeps A's page -> C replaces it -> back to B. B's restored record
+  // still points at A, whose segments the page rendered with, not C's.
+  it("traces a retained element to the record that first rendered it", () => {
+    const first = { [pageId]: "first" };
+    const kept = mergeElements(
+      first,
+      {},
+      {
+        preserveAbsentSlots: false,
+        preservePreviousSlotIds: [pageId],
+      },
+    );
+    const keptAgain = mergeElements(
+      kept,
+      {},
+      {
+        preserveAbsentSlots: false,
+        preservePreviousSlotIds: [pageId],
+      },
+    );
+    expect(getRetainedElementSource(keptAgain, pageId)).toBe(first);
+
+    const replacing = mergeElements(keptAgain, { [pageId]: "other" });
+    expect(getRetainedElementSource(replacing, pageId)).toBe(null);
+    const restored = mergeElements(replacing, kept, { clearAbsentSlots: true });
+    expect(getRetainedElementSource(restored, pageId)).toBe(first);
   });
 
   it("retains nothing in a record no merge produced", () => {

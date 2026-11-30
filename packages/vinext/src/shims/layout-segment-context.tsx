@@ -18,9 +18,14 @@
  */
 import { createElement, useContext, useEffect, useRef, type ReactNode } from "react";
 import { getLayoutSegmentContext, type SegmentMap } from "./navigation-server.js";
-import { ElementsContext, isRetainedElement } from "./slot.js";
+import type { AppElements } from "../server/app-elements.js";
+import { ElementsContext, getRetainedElementSource } from "./slot.js";
 
 const committedSegmentMapsByProviderId = new Map<string, SegmentMap>();
+// The segment map each provider committed with each elements record, so a
+// retained element keeps the segments it rendered with, even after a history
+// traversal back past later commits.
+const committedSegmentMapsByElements = new WeakMap<AppElements, Map<string, SegmentMap>>();
 
 export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: SegmentMap): SegmentMap {
   if (!previous) return next;
@@ -28,19 +33,18 @@ export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: Segment
 }
 
 /**
- * Keeps the previous segments of each key whose slot element the router
- * retained, since that element still renders what they describe.
+ * Keeps the segments each retained key's slot element rendered with, since
+ * that element still renders what they describe. `retainedSegmentMaps` holds
+ * the segment map committed with the record that first rendered each element.
  */
 export function keepRetainedSlotSegments(
   segmentMap: SegmentMap,
-  retainedKeys: readonly string[],
-  previousSegmentMap: SegmentMap | null,
+  retainedSegmentMaps: Readonly<Record<string, SegmentMap | null>>,
 ): SegmentMap {
-  if (!previousSegmentMap) return segmentMap;
   let kept = segmentMap;
-  for (const key of retainedKeys) {
-    if (Object.hasOwn(previousSegmentMap, key)) {
-      kept = { ...kept, [key]: previousSegmentMap[key] };
+  for (const [key, retainedSegmentMap] of Object.entries(retainedSegmentMaps)) {
+    if (retainedSegmentMap && Object.hasOwn(retainedSegmentMap, key)) {
+      kept = { ...kept, [key]: retainedSegmentMap[key] };
     }
   }
   return kept;
@@ -81,19 +85,30 @@ export function LayoutSegmentProvider({
   const previousSegmentMapForProvider =
     committedSegmentMap ??
     (providerId ? (committedSegmentMapsByProviderId.get(providerId) ?? null) : null);
-  const retainedKeys = Object.entries(slotIds ?? {})
-    .filter(([, slotId]) => isRetainedElement(elements, slotId))
-    .map(([key]) => key);
+  const retainedSegmentMaps: Record<string, SegmentMap | null> = {};
+  for (const [key, slotId] of Object.entries(slotIds ?? {})) {
+    const source = getRetainedElementSource(elements, slotId);
+    if (!source) continue;
+    retainedSegmentMaps[key] =
+      (providerId ? committedSegmentMapsByElements.get(source)?.get(providerId) : undefined) ??
+      previousSegmentMapForProvider;
+  }
   const mergedSegmentMap = mergeLayoutSegmentMap(
     previousSegmentMapForProvider,
-    keepRetainedSlotSegments(segmentMap, retainedKeys, previousSegmentMapForProvider),
+    keepRetainedSlotSegments(segmentMap, retainedSegmentMaps),
   );
   useEffect(() => {
     previousSegmentMap.current = mergedSegmentMap;
     if (providerId) {
       committedSegmentMapsByProviderId.set(providerId, mergedSegmentMap);
+      let committed = committedSegmentMapsByElements.get(elements);
+      if (!committed) {
+        committed = new Map();
+        committedSegmentMapsByElements.set(elements, committed);
+      }
+      committed.set(providerId, mergedSegmentMap);
     }
-  }, [mergedSegmentMap, providerId]);
+  }, [elements, mergedSegmentMap, providerId]);
   if (!ctx) {
     // No context available — expected only in RSC environment, not SSR/browser.
     return children;
