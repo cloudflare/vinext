@@ -459,6 +459,18 @@ export async function getWarmableMetadataRoutes(
     // listed; generating the others' paths is left to request time.
     if (generatesPaths && !options.enumerateDynamicPaths) continue;
 
+    // Next.js fails the build before running a generator of an edge route:
+    // collectAppRouteSegments' attach (build/segment-config/app/app-segments.ts)
+    // throws for any route module with a generateStaticParams, its own or the
+    // one the metadata loader adds for generateSitemaps / generateImageMetadata.
+    const runsGenerator =
+      (route.type === "sitemap" && functions.generateSitemaps) ||
+      functions.generateImageMetadata ||
+      (route.patternParts && functions.generateStaticParams);
+    if (runsGenerator && route.module?.runtime === "edge") {
+      throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+    }
+
     // Below a dynamic segment, Next.js still runs the generator through the
     // generateStaticParams its metadata loader adds, with `{}` as no parent
     // provides params (build/static-paths/app.ts buildAppStaticPaths), so its

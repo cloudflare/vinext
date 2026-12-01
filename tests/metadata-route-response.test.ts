@@ -591,6 +591,65 @@ describe("handleMetadataRouteRequest", () => {
     }
   });
 
+  it("rejects edge metadata routes with a generator before running it", async () => {
+    // Next.js 16.2.7's collectAppRouteSegments throws `Edge runtime is not
+    // supported with \`generateStaticParams\`` for a route module with a
+    // generateStaticParams (its own or the metadata loader's), before
+    // buildAppStaticPaths runs it. Probed with webpack and Turbopack, below
+    // `[lang]` and at `/products/sitemap`: the build fails, the generator
+    // never runs.
+    const discover = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+      getWarmableMetadataRoutes(
+        [
+          {
+            type,
+            isDynamic: true,
+            filePath: `/tmp/app${servedUrl}.tsx`,
+            routePrefix: "",
+            routeSegments: [],
+            servedUrl,
+            contentType: type === "sitemap" ? "application/xml" : "image/png",
+            module: { runtime: "edge", ...module },
+            ...(servedUrl.startsWith("/[lang]")
+              ? { patternParts: servedUrl.slice(1).replace("[lang]", ":lang").split("/") }
+              : {}),
+          },
+        ],
+        { enumerateDynamicPaths: true },
+      );
+    const image = async () => new Response("image");
+    const message = "Edge runtime is not supported with `generateStaticParams`.";
+
+    for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
+      const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
+      await expect(
+        discover(servedUrl, "opengraph-image", { default: image, generateImageMetadata }),
+      ).rejects.toThrow(message);
+      expect(generateImageMetadata).not.toHaveBeenCalled();
+    }
+    for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
+      const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
+      await expect(
+        discover(servedUrl, "sitemap", { default: () => [], generateSitemaps }),
+      ).rejects.toThrow(message);
+      expect(generateSitemaps).not.toHaveBeenCalled();
+    }
+    const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
+    await expect(
+      discover("/[lang]/icon", "icon", { default: image, generateStaticParams }),
+    ).rejects.toThrow(message);
+    expect(generateStaticParams).not.toHaveBeenCalled();
+
+    // The Node.js runtime still runs them.
+    await expect(
+      discover("/[lang]/icon", "icon", {
+        runtime: "nodejs",
+        default: image,
+        generateStaticParams: () => [{ lang: "en" }],
+      }),
+    ).resolves.toEqual([{ routePattern: "/:lang/icon", staticParams: [{ lang: "en" }] }]);
+  });
+
   it("serves the sitemap children an iterable generateSitemaps result lists", async () => {
     // Next.js' generated sitemap GET reads generateSitemaps() with for...of,
     // as its generateStaticParams does.
