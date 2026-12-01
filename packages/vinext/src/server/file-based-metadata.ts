@@ -389,13 +389,54 @@ function getMetadataSourceForRoute(
 }
 
 /**
- * The metadataBase a file image route resolves with. Next.js merges a
+ * The index of the source a file image route merges with. Next.js merges a
  * directory's image files with its layout and its page (next-app-loader
- * attaches them to both), and mergeStaticMetadata takes the metadataBase
- * resolved so far, in loader-tree order: `children` before the named slots.
- * So the file merges with the last source at or above its segment, a slot's
- * sources placed at their slot's directory, and takes the last metadataBase
- * set up to that source. Without sources, it is the merged metadata's.
+ * attaches them to both), in loader-tree order: `children` before the named
+ * slots. So the file merges with the last source at or above its segment, a
+ * slot's sources placed at their slot's directory. -1 when none applies.
+ */
+function getSocialImageMergeIndex(
+  route: MetadataFileRoute,
+  sources: readonly FileBasedMetadataSource[],
+): number {
+  if (!route.routeSegments) return -1;
+  let mergeIndex = sources.length - 1;
+  while (
+    mergeIndex >= 0 &&
+    !routeSegmentsApply(
+      route.routeSegments,
+      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
+    )
+  ) {
+    mergeIndex--;
+  }
+  return mergeIndex;
+}
+
+/**
+ * Of the deepest file image routes, those of the last item they merge with.
+ * Next.js's mergeStaticMetadata assigns target.openGraph / target.twitter
+ * with each item's own image list, so a later item's files, like a later
+ * parallel slot's, replace an earlier one's, while one directory's files
+ * combine. This runs before the explicit-images filter: a later item with
+ * its own `images` keeps them over an earlier item's files.
+ */
+function selectLastMergedSocialRoutes(
+  routes: MetadataFileRoute[],
+  options: FileBasedMetadataOptions | undefined,
+): MetadataFileRoute[] {
+  const sources = options?.metadataSources;
+  if (!sources || routes.length < 2) return routes;
+  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources));
+  const lastIndex = Math.max(...mergeIndexes);
+  return routes.filter((_, index) => mergeIndexes[index] === lastIndex);
+}
+
+/**
+ * The metadataBase a file image route resolves with. mergeStaticMetadata
+ * takes the metadataBase resolved so far, so the file takes the last
+ * metadataBase set up to the source it merges with. Without sources, it is
+ * the merged metadata's.
  */
 function getSocialImageMetadataBase(
   route: MetadataFileRoute,
@@ -407,16 +448,7 @@ function getSocialImageMetadataBase(
     return fallbackMetadata?.metadataBase;
   }
 
-  let mergeIndex = sources.length - 1;
-  while (
-    mergeIndex >= 0 &&
-    !routeSegmentsApply(
-      route.routeSegments,
-      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
-    )
-  ) {
-    mergeIndex--;
-  }
+  const mergeIndex = getSocialImageMergeIndex(route, sources);
   for (let index = mergeIndex; index >= 0; index--) {
     const metadataBase = sources[index].metadata?.metadataBase;
     if (metadataBase !== undefined) return metadataBase;
@@ -723,19 +755,13 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
-  const openGraphRoutes = selectDeepestRoutes(
-    metadataRoutes,
-    "openGraph",
-    routePath,
-    params,
-    routeSegments,
+  const openGraphRoutes = selectLastMergedSocialRoutes(
+    selectDeepestRoutes(metadataRoutes, "openGraph", routePath, params, routeSegments),
+    options,
   ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata));
-  const twitterRoutes = selectDeepestRoutes(
-    metadataRoutes,
-    "twitter",
-    routePath,
-    params,
-    routeSegments,
+  const twitterRoutes = selectLastMergedSocialRoutes(
+    selectDeepestRoutes(metadataRoutes, "twitter", routePath, params, routeSegments),
+    options,
   ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata));
   const manifestRoutes = selectDeepestRoutes(
     metadataRoutes,
