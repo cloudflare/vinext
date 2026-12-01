@@ -837,6 +837,22 @@ async function resolveWalkedSocialFiles(
   cache: FileMetadataHeadDataCache,
 ): Promise<void> {
   if (!sources) return;
+  await resolveSocialFilesInOrder(
+    routes,
+    (segments) =>
+      sources.findIndex((source) => routeSegmentsApply(getSourceDirectory(source), segments)),
+    params,
+    cache,
+  );
+}
+
+/** Each directory's files together, by `step`, then the shallower first. */
+async function resolveSocialFilesInOrder(
+  routes: readonly MetadataFileRoute[],
+  step: (segments: readonly string[]) => number,
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
   const directories = new Map<string, { routes: MetadataFileRoute[]; segments: string[] }>();
   for (const route of routes) {
     const segments = route.routeSegments ?? [];
@@ -845,8 +861,6 @@ async function resolveWalkedSocialFiles(
     directory.routes.push(route);
     directories.set(key, directory);
   }
-  const step = (segments: readonly string[]) =>
-    sources.findIndex((source) => routeSegmentsApply(getSourceDirectory(source), segments));
   const ordered = [...directories.values()].sort(
     (left, right) =>
       step(left.segments) - step(right.segments) || left.segments.length - right.segments.length,
@@ -920,6 +934,15 @@ async function mergeSegmentSocialImages(
       route.routeSegments.length > segment.afterDepth &&
       routeSegmentsApply(segment.routeSegments, route.routeSegments),
   );
+  // Each directory of the range is a segment of its own, walked from the top,
+  // and all of its files run, shown or not (see resolveWalkedSocialFiles).
+  const headDataCache: FileMetadataHeadDataCache = options.headDataCache ?? new Map();
+  await resolveSocialFilesInOrder(
+    routes.filter((route) => route.type === "opengraph-image" || route.type === "twitter-image"),
+    () => 0,
+    params,
+    headDataCache,
+  );
   const kinds = [
     ["openGraph", hasOpenGraphImages(segment.metadata)],
     ["twitter", hasTwitterImages(segment.metadata)],
@@ -933,7 +956,7 @@ async function mergeSegmentSocialImages(
       const headData = await resolveSocialHeadDataList(
         selected,
         params,
-        { headDataCache: options.headDataCache },
+        { headDataCache },
         metadata,
       );
       const images = buildSocialImages(

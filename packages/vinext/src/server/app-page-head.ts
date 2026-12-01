@@ -1452,6 +1452,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
+  // Whether a segment's files failed in the walk (see `mergeFiles`).
+  let segmentFileFailed = false;
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
@@ -1501,9 +1503,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
         }
       },
       // A file that fails here leaves `parent` as it was; the head fails with
-      // the same cached rejection where it applies the file, at the end.
+      // the same cached rejection where it applies the file, at the end. No
+      // later segment's files run after it, as Next.js's walk stops there.
       mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata
+        applyFileBasedMetadata && !segmentFileFailed
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
@@ -1516,7 +1519,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               },
             ).then(
               (merged) => merged ?? resolved,
-              () => resolved,
+              () => {
+                segmentFileFailed = true;
+                return resolved;
+              },
             )
           : Promise.resolve(resolved),
       resolve: (segment, parent) =>
