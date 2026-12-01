@@ -42,4 +42,33 @@ describe("per-segment social image resolution", () => {
     expect(parentMetadata?.openGraph?.images).toEqual([{ url: "https://parent.example/og.png" }]);
     expect(parentMetadata?.twitter?.images).toEqual([{ url: "https://parent.example/tw.png" }]);
   });
+
+  // Next.js's isFullStringUrl counts only http(s) URLs as absolute, so a
+  // protocol-relative image is relative: without a metadataBase it takes the
+  // social-image fallback base, and with one it joins the base's path.
+  it("resolves protocol-relative images as relative URLs", async () => {
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [{ metadata: { openGraph: { images: "//cdn.example/og.png" } } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        metadata: {
+          metadataBase: new URL("https://child.example/base"),
+          twitter: { images: "//cdn.example/tw.png" },
+        },
+      },
+      params: {},
+      pathname: "/items",
+      routePath: "/items",
+      routeSegments: ["items"],
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain(
+      `<meta property="og:image" content="http://localhost:${process.env.PORT || 3000}/cdn.example/og.png">`,
+    );
+    expect(html).toContain(
+      '<meta name="twitter:image" content="https://child.example/base/cdn.example/tw.png">',
+    );
+  });
 });

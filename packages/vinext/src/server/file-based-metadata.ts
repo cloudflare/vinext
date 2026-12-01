@@ -2,7 +2,10 @@ import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
-import { routeSegmentsApplyWithParallelSlots } from "./metadata-route-segments.js";
+import {
+  routeSegmentsApply,
+  routeSegmentsApplyWithParallelSlots,
+} from "./metadata-route-segments.js";
 import {
   getMetadataImageRouteKind,
   getMetadataRouteKind,
@@ -385,7 +388,9 @@ function getMetadataSourceForRoute(
  * a directory's image files with its layout and its page (next-app-loader
  * attaches them to both), each with its effective metadataBase: its own, else
  * the one it inherits. So this is the deepest source at or above the route's
- * segment that sets one. Without sources, it is the merged metadata's.
+ * segment that sets one: its tree ancestors only, so a parallel slot's
+ * metadata never supplies the base of a file outside that slot. Without
+ * sources, it is the merged metadata's.
  */
 function getSocialImageMetadataBase(
   route: MetadataFileRoute | undefined,
@@ -400,7 +405,7 @@ function getSocialImageMetadataBase(
     const source = options.metadataSources[index];
     if (
       source.metadata?.metadataBase !== undefined &&
-      routeSegmentsApplyWithParallelSlots(route.routeSegments, source.routeSegments)
+      routeSegmentsApply(route.routeSegments, source.routeSegments)
     ) {
       return source.metadata.metadataBase;
     }

@@ -376,6 +376,35 @@ describe("applyFileBasedMetadata", () => {
     ]);
   });
 
+  it("never takes a file image's metadataBase from a parallel slot beside it", async () => {
+    const layoutMetadata: Metadata = { metadataBase: new URL("https://dashboard.example") };
+    const modalMetadata: Metadata = { metadataBase: new URL("https://modal.example") };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/dashboard/opengraph-image.png",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard"],
+        servedUrl: "/dashboard/opengraph-image.png",
+        contentType: "image/png",
+        headData: { kind: "openGraph", href: "/dashboard/opengraph-image.png?hash" },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata({}, "/dashboard", {}, routes, {
+      routeSegments: ["dashboard"],
+      metadataSources: [
+        { routeSegments: ["dashboard"], metadata: layoutMetadata },
+        { routeSegments: ["dashboard", "@modal"], metadata: modalMetadata },
+      ],
+    });
+
+    expect(result?.openGraph?.images).toEqual([
+      { url: "https://dashboard.example/dashboard/opengraph-image.png?hash" },
+    ]);
+  });
+
   it("lets a leaf Twitter file image replace inherited parent Twitter images", async () => {
     const parentMetadata: Metadata = {
       twitter: {

@@ -11,7 +11,6 @@ import type {
   Viewport as NextViewport,
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
-import { isAbsoluteOrProtocolRelativeUrl } from "./url-utils.js";
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -1127,6 +1126,9 @@ function isSocialImageDescriptor(
 
 type SocialImages = NonNullable<Metadata["openGraph"]>["images"];
 
+// Next.js's isFullStringUrl (lib/url.ts).
+const FULL_STRING_URL_REGEX = /https?:\/\//;
+
 /**
  * Next.js's resolveImages (resolvers/resolve-opengraph.ts): every image as a
  * descriptor whose URL is resolved against `metadataBase`. A relative URL
@@ -1147,12 +1149,15 @@ export function resolveSocialImages(
     if (!item) continue;
     const descriptor = isSocialImageDescriptor(item) ? item : { url: item };
     if (!descriptor.url) continue;
+    // Like Next.js's isFullStringUrl, only an http(s) URL is absolute, so a
+    // protocol-relative `//host/path` is relative. Without a base, its
+    // resolveUrl falls back to the local server.
+    const isRelativeUrl =
+      typeof descriptor.url === "string" && !FULL_STRING_URL_REGEX.test(descriptor.url);
     const imageBase =
-      typeof descriptor.url === "string" &&
-      !isAbsoluteOrProtocolRelativeUrl(descriptor.url) &&
-      (!base || isStaticMetadataRouteFile)
+      isRelativeUrl && (!base || isStaticMetadataRouteFile)
         ? getSocialImageMetadataBaseFallback(base)
-        : base;
+        : (base ?? createLocalMetadataBase());
     resolved.push({ ...descriptor, url: resolveMetadataUrl(descriptor.url, imageBase) });
   }
   return resolved;
