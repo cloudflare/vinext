@@ -1203,6 +1203,7 @@ function renderMetadataElementToHtml(node: unknown): string {
         "color",
         "media",
         "fetchPriority",
+        "title",
       ])}>`;
     default:
       return "";
@@ -1665,6 +1666,7 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
               rel="alternate"
               {...{ [attribute]: name }}
               href={stringifyUrl(descriptor.url)}
+              {...(descriptor.title ? { title: descriptor.title } : undefined)}
             />,
           );
         }
