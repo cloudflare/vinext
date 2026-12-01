@@ -1608,6 +1608,8 @@ importers:
 
   tests/fixtures/app-ssr-collection: {}
 
+  tests/fixtures/app-strict-execution-order: {}
+
   tests/fixtures/app-trailing-slash-isr: {}
 
   tests/fixtures/app-type-only-imports:
