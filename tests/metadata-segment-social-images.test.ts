@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  prepareAppPageHead,
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
   resolveSiblingInterceptDirectories,
@@ -1098,5 +1099,71 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  // A later generateMetadata() that rejects never runs in Next.js once an
+  // earlier item's files failed: collectMetadata awaits every item's
+  // resolveStaticMetadata before accumulateMetadata starts any resolver.
+  function readParentThenThrow(error: Error) {
+    return {
+      async generateMetadata(_props: unknown, parent: Promise<Record<string, any>>) {
+        await parent;
+        throw error;
+      },
+    };
+  }
+
+  it("fails the head with an earlier file over a later generateMetadata() error", async () => {
+    const fileError = new Error("root image failed");
+    const pageError = new Error("page metadata failed");
+    const options = {
+      applyFileBasedMetadata,
+      layoutModules: [site],
+      layoutTreePositions: [0],
+      metadataRoutes: [failingRootImage(fileError), socialFile("opengraph-image", ["blog"])],
+      pageModule: readParentThenThrow(pageError),
+      params: {},
+      pathname: "/blog",
+      routePath: "/blog",
+      routeSegments: ["blog"],
+    };
+
+    const prepared = prepareAppPageHead<Record<string, unknown>>(options);
+    await expect(prepared.metadata).rejects.toBe(fileError);
+    // The root layout's files come before the page in loader-tree order.
+    await expect(prepared.routeErrors).rejects.toBe(fileError);
+    // An error boundary's head logs file failures, so the page's error stays.
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(
+        resolveAppPageHead<Record<string, unknown>>({
+          ...options,
+          fallbackOnFileMetadataError: true,
+        }),
+      ).rejects.toBe(pageError);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("fails a not-found head with an earlier file over a later generateMetadata() error", async () => {
+    const fileError = new Error("root image failed");
+
+    await expect(
+      resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: readParentThenThrow(new Error("not-found metadata failed")),
+        boundaryParams: {},
+        boundaryRouteSegments: ["blog"],
+        errorConvention: "not-found",
+        layoutModules: [site],
+        layoutTreePositions: [0],
+        metadataRoutes: [failingRootImage(fileError), socialFile("opengraph-image", ["blog"])],
+        params: {},
+        pathname: "/blog",
+        routePath: "/blog",
+        routeSegments: ["blog"],
+      }),
+    ).rejects.toBe(fileError);
   });
 });
