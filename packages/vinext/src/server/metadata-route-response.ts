@@ -305,6 +305,30 @@ function isEdgeMetadataRoute(route: MetadataRuntimeRoute): boolean {
   return isEdgeRuntime(typeof runtime === "string" ? runtime : undefined);
 }
 
+/**
+ * Whether discovery skips an edge metadata route. Next.js fails the build for
+ * an edge route whose module has a generateStaticParams, its own (re-exported
+ * by the metadata loader, at a static prefix too) or the one the loader adds
+ * for generateSitemaps / generateImageMetadata, before running it:
+ * collectAppRouteSegments' attach (build/segment-config/app/app-segments.ts).
+ * This reads config only. Without a generator, the build succeeds but
+ * prerenders nothing.
+ */
+function skipsEdgeMetadataRoute(
+  route: MetadataRuntimeRoute,
+  functions: MetadataRouteFunctions,
+): boolean {
+  if (!isEdgeMetadataRoute(route)) return false;
+  if (
+    (route.type === "sitemap" && functions.generateSitemaps) ||
+    functions.generateImageMetadata ||
+    functions.generateStaticParams
+  ) {
+    throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+  }
+  return true;
+}
+
 function isUseCacheFunction(value: MetadataRouteFunction | null): boolean {
   return value !== null && Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true;
 }
@@ -320,11 +344,10 @@ export async function getPrerenderableMetadataRoutePaths(
   const paths: PrerenderableMetadataRoute[] = [];
 
   for (const route of metadataRoutes) {
-    if (!route.isDynamic || route.servedUrl.includes("[")) continue;
-    if (isEdgeMetadataRoute(route)) continue;
-
+    if (!route.isDynamic) continue;
     const functions = getMetadataRouteFunctions(route);
-    if (!isUseCacheFunction(functions.defaultExport)) continue;
+    if (!functions.defaultExport || skipsEdgeMetadataRoute(route, functions)) continue;
+    if (route.servedUrl.includes("[") || !isUseCacheFunction(functions.defaultExport)) continue;
 
     if (route.type !== "sitemap" || !functions.generateSitemaps) {
       paths.push({
@@ -478,23 +501,8 @@ export async function getWarmableMetadataRoutes(
     const forceDynamic =
       route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0;
 
-    // Next.js fails the build for an edge route whose module has a
-    // generateStaticParams, its own (re-exported by the metadata loader, at a
-    // static prefix too) or the one the loader adds for generateSitemaps /
-    // generateImageMetadata, before running it: collectAppRouteSegments'
-    // attach (build/segment-config/app/app-segments.ts). This reads config
-    // only, so it holds without enumeration too.
-    const hasStaticParamsGenerator =
-      (route.type === "sitemap" && functions.generateSitemaps) ||
-      functions.generateImageMetadata ||
-      functions.generateStaticParams;
-    if (isEdgeMetadataRoute(route)) {
-      if (hasStaticParamsGenerator) {
-        throw new Error("Edge runtime is not supported with `generateStaticParams`.");
-      }
-      // Without a generator, the build succeeds but prerenders nothing.
-      continue;
-    }
+    // This reads config only, so it holds without enumeration too.
+    if (skipsEdgeMetadataRoute(route, functions)) continue;
 
     const generatesPaths =
       (route.type === "sitemap" && functions.generateSitemaps) ||

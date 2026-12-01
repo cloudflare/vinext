@@ -689,6 +689,48 @@ describe("handleMetadataRouteRequest", () => {
       }
     }
 
+    // Build prerendering rejects them too, whether or not the default export
+    // is `"use cache"`, below `[lang]` or at a static prefix.
+    const prerender = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+      getPrerenderableMetadataRoutePaths([
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app${servedUrl}.tsx`,
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl,
+          contentType: type === "sitemap" ? "application/xml" : "image/png",
+          module: { runtime: "edge", ...module },
+        },
+      ]);
+    for (const cached of [true, false]) {
+      const wrap = <T extends () => unknown>(fn: T) => (cached ? markUseCache(fn) : fn);
+      for (const prefix of ["", "/[lang]"]) {
+        const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
+        await expect(
+          prerender(`${prefix}/sitemap.xml`, "sitemap", {
+            default: wrap(async () => []),
+            generateSitemaps,
+          }),
+        ).rejects.toThrow(message);
+        expect(generateSitemaps).not.toHaveBeenCalled();
+        const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
+        await expect(
+          prerender(`${prefix}/icon`, "icon", { default: wrap(image), generateImageMetadata }),
+        ).rejects.toThrow(message);
+        expect(generateImageMetadata).not.toHaveBeenCalled();
+        const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
+        await expect(
+          prerender(`${prefix}/robots.txt`, "robots", {
+            default: wrap(async () => ({})),
+            generateStaticParams,
+          }),
+        ).rejects.toThrow(message);
+        expect(generateStaticParams).not.toHaveBeenCalled();
+      }
+    }
+
     // The Node.js runtime still runs them.
     const nodeIcon = { runtime: "nodejs", default: image, generateStaticParams: () => [] };
     await expect(
