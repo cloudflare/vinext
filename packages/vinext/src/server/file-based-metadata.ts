@@ -125,6 +125,39 @@ function routeSpecificity(route: MetadataFileRoute): number {
   return route.routeSegments?.length ?? routeScore(route.routePrefix);
 }
 
+/** The file kinds Next.js's resolveStaticMetadata resolves for every segment. */
+const BRANCH_IMAGE_KINDS: ReadonlySet<MetadataRouteHeadData["kind"] | null> = new Set([
+  "icon",
+  "apple",
+  "openGraph",
+  "twitter",
+]);
+
+function routeKindOf(route: MetadataFileRoute): MetadataRouteHeadData["kind"] | null {
+  return route.headData?.kind ?? getMetadataRouteKind(route);
+}
+
+/** Whether a metadata file's directory is on the rendered branch. */
+function metadataRouteApplies(
+  route: MetadataFileRoute,
+  routePath: string,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+): boolean {
+  if (routeSegments && route.routeSegments) {
+    // Raw app-tree segments are authoritative when present. Falling back to
+    // visible URL prefixes here would reintroduce route-group collisions.
+    return routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments);
+  }
+
+  const routePrefix = route.routePrefix;
+  if (routeApplies(routePath, routePrefix) || routeApplies(routePath, routePattern(routePrefix))) {
+    return true;
+  }
+  const resolvedRoutePrefix = fillRoutePatternSegments(routePrefix, params);
+  return resolvedRoutePrefix ? routeApplies(routePath, resolvedRoutePrefix) : false;
+}
+
 function selectDeepestRoutes(
   metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
   kind: MetadataRouteHeadData["kind"],
@@ -140,40 +173,11 @@ function selectDeepestRoutes(
   const selectedRoutes: MetadataFileRoute[] = [];
 
   for (const route of metadataRoutes) {
-    const routeKind = route.headData?.kind ?? getMetadataRouteKind(route);
-
-    if (routeKind !== kind) {
+    if (routeKindOf(route) !== kind) {
       continue;
     }
 
-    if (routeSegments && route.routeSegments) {
-      // Raw app-tree segments are authoritative when present. Falling back to
-      // visible URL prefixes here would reintroduce route-group collisions.
-      if (!routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments)) {
-        continue;
-      }
-      const currentScore = routeSpecificity(route);
-      if (currentScore > selectedScore) {
-        selectedScore = currentScore;
-        selectedRoutes.length = 0;
-        selectedRoutes.push(route);
-        continue;
-      }
-
-      if (currentScore === selectedScore) {
-        selectedRoutes.push(route);
-      }
-      continue;
-    }
-
-    const routePrefix = route.routePrefix;
-    const resolvedRoutePrefix = fillRoutePatternSegments(routePrefix, params);
-    const normalizedRoutePrefix = routePattern(routePrefix);
-    if (
-      !routeApplies(routePath, routePrefix) &&
-      !routeApplies(routePath, normalizedRoutePrefix) &&
-      (!resolvedRoutePrefix || !routeApplies(routePath, resolvedRoutePrefix))
-    ) {
+    if (!metadataRouteApplies(route, routePath, params, routeSegments)) {
       continue;
     }
 
@@ -872,6 +876,20 @@ export async function applyFileBasedMetadata(
   );
 
   const basePath = options?.basePath ?? "";
+  // One cache for every file below, so a shown file resolves once.
+  const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
+  const resolveOptions: FileBasedMetadataOptions = { ...options, headDataCache };
+
+  // Next.js's collectMetadata resolves the icon, apple, openGraph and twitter
+  // files of every loader-tree segment (resolveStaticMetadata), whether or not
+  // they reach the head, so one that rejects fails the head even when a deeper
+  // file or explicit images hide it.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+  const branchImageRoutes = metadataRoutes.filter(
+    (route) =>
+      BRANCH_IMAGE_KINDS.has(routeKindOf(route)) &&
+      metadataRouteApplies(route, routePath, params, routeSegments),
+  );
 
   const [
     rawFaviconHeadData,
@@ -881,12 +899,13 @@ export async function applyFileBasedMetadata(
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
-    resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
-    resolveHeadDataList(iconRoutes, params, options?.headDataCache),
-    resolveHeadDataList(appleRoutes, params, options?.headDataCache),
-    resolveSocialHeadDataList(openGraphRoutes, params, options, metadata),
-    resolveSocialHeadDataList(twitterRoutes, params, options, metadata),
-    resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
+    resolveHeadDataList(faviconRoutes, params, headDataCache),
+    resolveHeadDataList(iconRoutes, params, headDataCache),
+    resolveHeadDataList(appleRoutes, params, headDataCache),
+    resolveSocialHeadDataList(openGraphRoutes, params, resolveOptions, metadata),
+    resolveSocialHeadDataList(twitterRoutes, params, resolveOptions, metadata),
+    resolveHeadDataList(manifestRoutes, params, headDataCache),
+    resolveHeadDataList(branchImageRoutes, params, headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.

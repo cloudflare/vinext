@@ -868,6 +868,79 @@ describe("applyFileBasedMetadata", () => {
     });
   });
 
+  // Next.js's collectMetadata resolves every loader-tree segment's icon, apple,
+  // openGraph and twitter files (resolveStaticMetadata), so a file that a
+  // deeper file of its kind hides still fails the head when it rejects.
+  it.each([
+    ["icon", "icon", "image/png"],
+    ["apple-icon", "apple-icon", "image/png"],
+    ["opengraph-image", "opengraph-image", "image/png"],
+    ["twitter-image", "twitter-image", "image/png"],
+  ] as const)(
+    "fails when an ancestor %s file hidden by a deeper one rejects",
+    async (type, name, contentType) => {
+      const routes: MetadataFileRoute[] = [
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app/blog/${name}.tsx`,
+          routePrefix: "/blog",
+          routeSegments: ["blog"],
+          servedUrl: `/blog/${name}`,
+          contentType,
+          module: {
+            generateImageMetadata: async () => {
+              throw new Error(`${type} boom`);
+            },
+          },
+        },
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app/blog/post/${name}.tsx`,
+          routePrefix: "/blog/post",
+          routeSegments: ["blog", "post"],
+          servedUrl: `/blog/post/${name}`,
+          contentType,
+          module: { size: { width: 1, height: 1 } },
+        },
+      ];
+
+      await expect(
+        applyFileBasedMetadata(null, "/blog/post", {}, routes, {
+          routeSegments: ["blog", "post"],
+          metadataSources: [{ routeSegments: ["blog", "post"], metadata: null }],
+        }),
+      ).rejects.toThrow(`${type} boom`);
+    },
+  );
+
+  it("runs a shown file's generateImageMetadata once", async () => {
+    const generateImageMetadata = vi.fn(async () => [{ id: "a" }]);
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(null, "/", {}, routes, {
+      routeSegments: [],
+      metadataSources: [{ routeSegments: [], metadata: null }],
+    });
+
+    expect(result?.openGraph?.images).toEqual([
+      { url: "http://localhost:3000/opengraph-image/a", type: "image/png" },
+    ]);
+    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+  });
+
   // Regression for cloudflare/vinext#1493 — covers the full pipeline (file-based
   // metadata + MetadataHead) for the Next.js metadata-dynamic-routes test
   // `should support generate multi images with generateImageMetadata`. With
