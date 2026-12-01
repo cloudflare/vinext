@@ -42,4 +42,22 @@ describe("a hidden metadata image file that fails", () => {
     // The head fails with the hidden file's own error.
     expect(html).toContain("hidden og generateImageMetadata boom");
   }, 120_000);
+
+  // Next.js's resolveMetadata awaits resolveMetadataItems, which resolves
+  // every segment's image files, before accumulateMetadata calls any
+  // generateMetadata (next/dist/lib/metadata/resolve-metadata.js, 16.2.7).
+  it("fails with the file's error before any generateMetadata runs", async () => {
+    const res = await fetch(`${baseUrl}/metadata-hidden-image-error/boom/dynamic`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("hidden image error dynamic");
+    expect(html).toContain("hidden og generateImageMetadata boom");
+    expect(html).not.toContain("hidden-image-error page generateMetadata boom");
+  }, 120_000);
+
+  it("runs generateMetadata once the files resolve", async () => {
+    const res = await fetch(`${baseUrl}/metadata-hidden-image-error/fine/dynamic`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<title>hidden-image-error-dynamic</title>");
+  }, 120_000);
 });

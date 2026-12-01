@@ -915,6 +915,79 @@ describe("applyFileBasedMetadata", () => {
     },
   );
 
+  // An unmatched slot renders its default as Next.js's `__DEFAULT__` segment,
+  // which carries none of the slot directory's files.
+  it("never runs a parallel slot's file that the head doesn't show", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("slot boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/dashboard/@modal/opengraph-image.tsx",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard", "@modal"],
+        servedUrl: "/dashboard/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+    const metadata: Metadata = { openGraph: { images: ["https://example.com/explicit.png"] } };
+
+    const result = await applyFileBasedMetadata(metadata, "/dashboard", {}, routes, {
+      routeSegments: ["dashboard"],
+      metadataSources: [{ routeSegments: ["dashboard"], metadata }],
+    });
+
+    expect(result?.openGraph?.images).toEqual(["https://example.com/explicit.png"]);
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+  });
+
+  // Next.js's resolveMetadataItems awaits each segment's static metadata
+  // before the next segment's, so an ancestor's rejection wins.
+  it("resolves the branch's files one directory at a time, from the root down", async () => {
+    const deeper = vi.fn(async () => {
+      throw new Error("deeper boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "twitter-image",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/post/twitter-image.tsx",
+        routePrefix: "/blog/post",
+        routeSegments: ["blog", "post"],
+        servedUrl: "/blog/post/twitter-image",
+        contentType: "image/png",
+        module: { generateImageMetadata: deeper },
+      },
+      {
+        type: "icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: () =>
+            new Promise((_, reject) => setTimeout(() => reject(new Error("ancestor boom")), 10)),
+        },
+      },
+    ];
+
+    for (const branchFiles of [true, false]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog/post", {}, routes, {
+          branchFiles,
+          routeSegments: ["blog", "post"],
+          metadataSources: [{ routeSegments: ["blog", "post"], metadata: null }],
+        }),
+      ).rejects.toThrow("ancestor boom");
+    }
+    expect(deeper).not.toHaveBeenCalled();
+  });
+
   it("runs a shown file's generateImageMetadata once", async () => {
     const generateImageMetadata = vi.fn(async () => [{ id: "a" }]);
     const routes: MetadataFileRoute[] = [

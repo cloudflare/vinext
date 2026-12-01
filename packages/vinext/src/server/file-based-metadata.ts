@@ -91,6 +91,12 @@ type FileBasedMetadataOptions = {
     /** The own metadata of the segment at `routeSegments`; its explicit images keep its files out. */
     metadata: Metadata | null;
   };
+  /**
+   * Only resolve the image files of the route's own branch into
+   * `headDataCache`, in loader-tree order, and return `metadata` unchanged.
+   * Rejects with the first file's rejection in that order.
+   */
+  branchFiles?: boolean;
 };
 
 /**
@@ -156,6 +162,52 @@ function metadataRouteApplies(
   }
   const resolvedRoutePrefix = fillRoutePatternSegments(routePrefix, params);
   return resolvedRoutePrefix ? routeApplies(routePath, resolvedRoutePrefix) : false;
+}
+
+/**
+ * The icon, apple-icon, opengraph-image and twitter-image files of the
+ * directories on the route's own branch, which Next.js's collectMetadata
+ * resolves (resolveStaticMetadata) whether or not they reach the head.
+ * Parallel slot files stay out: an unmatched slot renders its default as a
+ * `__DEFAULT__` segment, which carries none of its directory's files.
+ */
+function selectBranchImageRoutes(
+  metadataRoutes: readonly MetadataFileRoute[],
+  routePath: string,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+): MetadataFileRoute[] {
+  return metadataRoutes.filter((route) => {
+    if (!BRANCH_IMAGE_KINDS.has(routeKindOf(route))) return false;
+    if (routeSegments && route.routeSegments) {
+      return routeSegmentsApply(routeSegments, route.routeSegments);
+    }
+    return metadataRouteApplies(route, routePath, params, routeSegments);
+  });
+}
+
+/**
+ * Resolve branch files one directory at a time, from the root down, as
+ * Next.js's resolveMetadataItems awaits each loader-tree segment's static
+ * metadata before the next one's. So an ancestor's rejection wins, and a
+ * deeper directory's files never run after it.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+async function resolveBranchImageRoutes(
+  routes: readonly MetadataFileRoute[],
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
+  const directories = new Map<number, MetadataFileRoute[]>();
+  for (const route of routes) {
+    const depth = routeSpecificity(route);
+    const directory = directories.get(depth);
+    if (directory) directory.push(route);
+    else directories.set(depth, [route]);
+  }
+  for (const depth of [...directories.keys()].sort((left, right) => left - right)) {
+    await resolveHeadDataList(directories.get(depth) ?? [], params, cache);
+  }
 }
 
 function selectDeepestRoutes(
@@ -832,6 +884,15 @@ export async function applyFileBasedMetadata(
   }
 
   const routeSegments = options?.routeSegments ?? null;
+  if (options?.branchFiles) {
+    await resolveBranchImageRoutes(
+      selectBranchImageRoutes(metadataRoutes, routePath, params, routeSegments),
+      params,
+      options.headDataCache ?? new Map(),
+    );
+    return metadata;
+  }
+
   const faviconRoutes = selectDeepestRoutes(
     metadataRoutes,
     "favicon",
@@ -880,15 +941,12 @@ export async function applyFileBasedMetadata(
   const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
   const resolveOptions: FileBasedMetadataOptions = { ...options, headDataCache };
 
-  // Next.js's collectMetadata resolves the icon, apple, openGraph and twitter
-  // files of every loader-tree segment (resolveStaticMetadata), whether or not
-  // they reach the head, so one that rejects fails the head even when a deeper
-  // file or explicit images hide it.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
-  const branchImageRoutes = metadataRoutes.filter(
-    (route) =>
-      BRANCH_IMAGE_KINDS.has(routeKindOf(route)) &&
-      metadataRouteApplies(route, routePath, params, routeSegments),
+  // The branch's files first, even those the head doesn't show, so one that
+  // rejects fails the head even when a deeper file or explicit images hide it.
+  await resolveBranchImageRoutes(
+    selectBranchImageRoutes(metadataRoutes, routePath, params, routeSegments),
+    params,
+    headDataCache,
   );
 
   const [
@@ -905,7 +963,6 @@ export async function applyFileBasedMetadata(
     resolveSocialHeadDataList(openGraphRoutes, params, resolveOptions, metadata),
     resolveSocialHeadDataList(twitterRoutes, params, resolveOptions, metadata),
     resolveHeadDataList(manifestRoutes, params, headDataCache),
-    resolveHeadDataList(branchImageRoutes, params, headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.
