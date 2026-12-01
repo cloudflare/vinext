@@ -303,6 +303,20 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           directory: activeBoundarySegments,
         },
       });
+    } else if (item.leafDirectory) {
+      // Without a convention, Next.js's walk still merges the leaf's
+      // directories (collectMetadata pushes every segment's files), so a
+      // later source's `parent` sees them: a source with no metadata of its
+      // own carries them, as the page's segment would.
+      run.push({
+        source: {
+          module: {} as TModule,
+          moduleRoute: createAppMetadataModuleRoute(item.leafDirectory, options.errorConvention),
+          params: runParams ?? options.params,
+          routeSegments: item.leafDirectory,
+        },
+        step: { beforeDirectory: item.leafDirectory, directory: item.leafDirectory },
+      });
     }
   }
   placeRun();

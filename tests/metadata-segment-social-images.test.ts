@@ -1699,4 +1699,41 @@ describe("file images in generateMetadata's parent outside the route branch", ()
       ]);
     },
   );
+
+  // Next.js's walk pushes every segment's files, with or without a
+  // convention module (collectMetadata), so a later slot reads them.
+  it("gives a later slot the route leaf's files in a fallback with no convention", async () => {
+    const routeSegments = ["dashboard", "photo"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: { layout: readParent(seen), layoutIndex: 1, page: {}, routeSegments: [] },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "photo"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/photo",
+      routePath: "/dashboard/photo",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual([
+      "https://site.example/dashboard/photo/opengraph-image.png",
+    ]);
+  });
 });
