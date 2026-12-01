@@ -453,11 +453,7 @@ export async function getWarmableMetadataRoutes(
     // listed.
     if (route.type === "sitemap" && functions.generateSitemaps) {
       const generateSitemaps = functions.generateSitemaps;
-      const sitemaps = await runMetadataRouteGenerator(
-        route,
-        async () => generateSitemaps(),
-        true,
-      );
+      const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
       const paths = generatedSitemapPaths(route, sitemaps);
       if (!route.patternParts) routes.push({ ...base, paths });
     } else if (functions.generateImageMetadata) {
