@@ -349,6 +349,29 @@ describe("Next.js compat: metadata", () => {
     );
   });
 
+  // Next.js 16.2.7 picks twitter.card in resolveTwitter as each segment
+  // resolves (lib/metadata/resolvers/resolve-opengraph.ts). Images copied in
+  // later, by postProcessMetadata's openGraph auto-fill or mergeStaticMetadata's
+  // twitter-image file, keep the card already picked (resolve-metadata.ts).
+  it("keeps twitter:card summary when openGraph images fill an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/og-images");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(/meta\s+name="twitter:image"\s+content="https:\/\/example\.com\/og\.png"/);
+  });
+
+  it("keeps twitter:card summary when a twitter-image file fills an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/file-image");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(
+      /meta\s+name="twitter:image"\s+content="[^"]*\/nextjs-compat\/metadata-twitter-card\/file-image\/twitter-image\.png/,
+    );
+  });
+
+  it("picks twitter:card summary_large_image for a twitter-image file without a twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/metadata-static");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary_large_image"/);
+  });
+
   // ── Robots (complex) ────────────────────────────────────────
   // Next.js: 'should support robots tags'
   // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts#L113-L121
