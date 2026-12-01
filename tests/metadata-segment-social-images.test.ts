@@ -724,3 +724,145 @@ describe("file images of several loader-tree items", () => {
     expect(html).not.toContain("settings-og.png");
   });
 });
+
+function emptyGeneratedImage(
+  type: "opengraph-image" | "twitter-image",
+  routeSegments: string[],
+): MetadataFileRoute {
+  const servedUrl = `/${[...routeSegments.filter((s) => !s.startsWith("@")), type].join("/")}`;
+  return {
+    ...socialFile(type, routeSegments),
+    filePath: `/app/${routeSegments.join("/")}/${type}.tsx`,
+    headData: undefined,
+    isDynamic: true,
+    module: { default: () => null, generateImageMetadata: () => [] },
+    servedUrl,
+  };
+}
+
+describe("file images of several loader-tree items, edge cases", () => {
+  // Next.js's collectStaticImagesFiles keeps an empty generateImageMetadata()
+  // list, and mergeStaticMetadata assigns it: the later item's images are [].
+  // postProcessMetadata then has twitter images, so copies none from openGraph.
+  it("keeps a later slot's empty generated twitter images over an earlier slot's og image", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+        emptyGeneratedImage("twitter-image", ["dashboard", "@beta"]),
+      ],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { title: "Beta" } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("twitter:image");
+  });
+
+  it("keeps a later slot's empty generated og images over an earlier slot's", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [emptyGeneratedImage("opengraph-image", ["dashboard", "@beta"])],
+      slots: {
+        alpha: {
+          page: { metadata: { openGraph: { images: "/alpha-og.png" }, title: "Alpha" } },
+        },
+        beta: { page: { metadata: { title: "Beta" } } },
+      },
+    });
+
+    expect(html).not.toContain("alpha-og.png");
+    expect(html).not.toContain("og:image");
+    expect(html).not.toContain("twitter:image");
+  });
+
+  // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
+  // segment, which carries none of the slot directory's files, so its leaf
+  // never puts the slot's images after the children branch's.
+  it("keeps the children page's images over an unmatched slot's in a not-found fallback", async () => {
+    const routeSegments = ["dashboard", "settings"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: { alpha: { layoutIndex: 0, page: null, routeSegments: null } },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: routeSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+      ],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/settings",
+      routePath: "/dashboard/settings",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  // @alpha's not-found fills every leaf. @beta's file image merges at @beta's
+  // item, after @alpha's leaf and before @beta's own, so it takes the base of
+  // @alpha's boundary, not the root's or its own leaf's.
+  it("gives a later slot's image the metadataBase of the boundary before its item", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          notFound: {
+            metadata: { metadataBase: new URL("https://alpha-missing.example"), title: "Gone" },
+          },
+          notFoundTreePosition: 0,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: [],
+        },
+        beta: { layoutIndex: 0, page: { metadata: { title: "Beta" } }, routeSegments: [] },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: routeSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png")],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(metadata?.title).toBe("Gone");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://alpha-missing.example/beta-og.png">',
+    );
+  });
+});

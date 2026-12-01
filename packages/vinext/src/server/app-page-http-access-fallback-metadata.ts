@@ -189,7 +189,11 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       ];
       activeBoundarySlotSegments = parallelRoute.slotSegments;
     }
-    appendFallbackLeaf(parallelRoute.slotSegments ?? undefined);
+    // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
+    // segment, without the slot directory's files, so its leaf ranks none.
+    appendFallbackLeaf(
+      parallelRoute.pageModule ? (parallelRoute.slotSegments ?? undefined) : undefined,
+    );
   }
 
   return plan.flatMap((item) => {

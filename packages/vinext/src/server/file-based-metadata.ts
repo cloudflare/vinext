@@ -396,19 +396,16 @@ function getMetadataSourceForRoute(
  * attaches them to both), in loader-tree order: `children` before the named
  * slots. So the file merges with the last source at or above its segment, a
  * slot's sources placed at their slot's directory. -1 when none applies.
- * With `rankByLeaf`, a convention appended at a slot's leaf counts as part
- * of that slot's branch: it orders the items, but the images merge before it.
+ * A convention appended at a slot's leaf counts as part of that slot's
+ * branch: it orders the items, but the images merge before it.
  */
 function getSocialImageMergeIndex(
   route: MetadataFileRoute,
   sources: readonly FileBasedMetadataSource[],
-  rankByLeaf = false,
 ): number {
   if (!route.routeSegments) return -1;
   const sourceSegments = (source: FileBasedMetadataSource) =>
-    (rankByLeaf ? source.leafSlotSegments : undefined) ??
-    source.slotSegments ??
-    source.routeSegments;
+    source.leafSlotSegments ?? source.slotSegments ?? source.routeSegments;
   let mergeIndex = sources.length - 1;
   while (
     mergeIndex >= 0 &&
@@ -435,7 +432,7 @@ function selectLastMergedSocialRoutes(
 ): MetadataFileRoute[] {
   const sources = options?.metadataSources;
   if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
-  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources, true));
+  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources));
   const lastIndex = Math.max(...mergeIndexes);
   return keepDeepestRoutes(routes.filter((_, index) => mergeIndexes[index] === lastIndex));
 }
@@ -443,8 +440,10 @@ function selectLastMergedSocialRoutes(
 /**
  * The metadataBase a file image route resolves with. mergeStaticMetadata
  * takes the metadataBase resolved so far, so the file takes the last
- * metadataBase set up to the source it merges with. Without sources, it is
- * the merged metadata's.
+ * metadataBase set up to the source it merges with. When that is a
+ * convention appended at the image's slot leaf, the image merges just before
+ * it: the sources before the leaf apply, the leaf's own metadata doesn't.
+ * Without sources, it is the merged metadata's.
  */
 function getSocialImageMetadataBase(
   route: MetadataFileRoute,
@@ -457,7 +456,8 @@ function getSocialImageMetadataBase(
   }
 
   const mergeIndex = getSocialImageMergeIndex(route, sources);
-  for (let index = mergeIndex; index >= 0; index--) {
+  const lastIndex = sources[mergeIndex]?.leafSlotSegments ? mergeIndex - 1 : mergeIndex;
+  for (let index = lastIndex; index >= 0; index--) {
     const metadataBase = sources[index].metadata?.metadataBase;
     if (metadataBase !== undefined) return metadataBase;
   }
@@ -877,25 +877,20 @@ export async function applyFileBasedMetadata(
     }
   }
 
-  if (openGraphHeadData.length > 0) {
-    const socialEntries = buildSocialImages(openGraphHeadData);
-    if (socialEntries.length > 0) {
-      const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
-        ? { ...nextMetadata.openGraph }
-        : {};
-      nextOpenGraph.images = socialEntries;
-      nextMetadata.openGraph = nextOpenGraph;
+  // mergeStaticMetadata assigns the item's file images even when there are
+  // none, as from a generateImageMetadata() returning []: the empty list
+  // replaces earlier images, and keeps openGraph's out of twitter.
+  if (openGraphRoutes.length > 0) {
+    const images = buildSocialImages(openGraphHeadData);
+    if (images.length > 0 || nextMetadata.openGraph) {
+      nextMetadata.openGraph = { ...nextMetadata.openGraph, images };
     }
   }
 
-  if (twitterHeadData.length > 0) {
-    const socialEntries = buildSocialImages(twitterHeadData);
-    if (socialEntries.length > 0) {
-      const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
-        ? { ...nextMetadata.twitter }
-        : {};
-      nextTwitter.images = socialEntries;
-      nextMetadata.twitter = nextTwitter;
+  if (twitterRoutes.length > 0) {
+    const images = buildSocialImages(twitterHeadData);
+    if (images.length > 0 || nextMetadata.twitter || nextMetadata.openGraph) {
+      nextMetadata.twitter = { ...nextMetadata.twitter, images };
     }
   }
 
