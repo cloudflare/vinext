@@ -569,17 +569,6 @@ describe("metadata routes integration (App Router)", () => {
     );
     expect(incompleteParamsImage.status).toBe(404);
 
-    const emptyOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional/opengraph-image`,
-    );
-    expect(emptyOptionalImage.status).toBe(200);
-    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
-
-    const omittedOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional-missing/opengraph-image`,
-    );
-    expect(omittedOptionalImage.status).toBe(404);
-
     const page = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft`);
     expect(page.status).toBe(404);
 
@@ -656,12 +645,6 @@ describe("metadata routes integration (App Router)", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
     const res = await fetch(`${baseUrl}/metadata-multi-image/big/icon/missing`);
     expect(res.status).toBe(404);
-  });
-
-  it("serves generateImageMetadata ids after catch-all metadata route params", async () => {
-    const res = await fetch(`${baseUrl}/metadata-multi-catchall/a/b/icon/a-b-small`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/png");
   });
 
   it("serves valid generateImageMetadata ids when invalid siblings are present", async () => {

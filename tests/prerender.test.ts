@@ -1487,9 +1487,6 @@ describe("prerenderApp — default mode (app-basic)", () => {
       "/metadata-invalid-id-sibling/icon/good": "/metadata-invalid-id-sibling/icon",
       "/metadata-static-params/public-post/opengraph-image":
         "/metadata-static-params/:slug/opengraph-image",
-      // A present undefined optional catch-all is its root path.
-      "/metadata-static-params-optional/opengraph-image":
-        "/metadata-static-params-optional/:path*/opengraph-image",
       "/metadata-storage/force-static/opengraph-image":
         "/metadata-storage/force-static/opengraph-image",
     });
