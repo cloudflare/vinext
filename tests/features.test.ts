@@ -2783,8 +2783,10 @@ describe("metadata OG/Twitter inheritance", () => {
   });
 
   it("auto-fills twitter:images from openGraph:images", () => {
-    const result = mergeMetadata([{ openGraph: { images: ["/og.png"] } }]);
-    expect(result.twitter?.images).toEqual(["/og.png"]);
+    const result = mergeMetadata([
+      { metadataBase: new URL("https://acme.com"), openGraph: { images: ["/og.png"] } },
+    ]);
+    expect(result.twitter?.images).toEqual([{ url: "https://acme.com/og.png" }]);
   });
 
   it("auto-fills twitter:title from metadata.title when openGraph.title is absent", () => {
@@ -2876,6 +2878,7 @@ describe("MetadataHead rendering", () => {
   let MetadataHead: typeof import("../packages/vinext/src/shims/metadata.js").MetadataHead;
   let renderMetadataToHtml: typeof import("../packages/vinext/src/shims/metadata.js").renderMetadataToHtml;
   let mergeMetadataEntries: typeof import("../packages/vinext/src/shims/metadata.js").mergeMetadataEntries;
+  let resolveSocialImages: typeof import("../packages/vinext/src/shims/metadata.js").resolveSocialImages;
   let React: typeof import("react");
   let renderToStaticMarkup: typeof import("react-dom/server").renderToStaticMarkup;
 
@@ -2884,6 +2887,7 @@ describe("MetadataHead rendering", () => {
     MetadataHead = mod.MetadataHead;
     renderMetadataToHtml = mod.renderMetadataToHtml;
     mergeMetadataEntries = mod.mergeMetadataEntries;
+    resolveSocialImages = mod.resolveSocialImages;
     React = await import("react");
     renderToStaticMarkup = (await import("react-dom/server")).renderToStaticMarkup;
   });
@@ -2902,22 +2906,26 @@ describe("MetadataHead rendering", () => {
     return renderMetadataToHtml(resolveMetadata(metadata, pathname, options?.trailingSlash));
   }
 
-  function metadataRouteImage(url: string): { url: string } {
-    const image = { url };
-    Object.defineProperty(image, "metadataRoute", { value: true });
-    return image;
-  }
-
+  // File-based opengraph-image and twitter-image entries, resolved as
+  // applyFileBasedMetadata resolves them (Next.js's isStaticMetadataRouteFile).
   function renderStaticSocialImagesMetadata(metadataBase: URL | null): string {
     return renderToStaticMarkup(
       React.createElement(MetadataHead, {
         metadata: {
           metadataBase,
           openGraph: {
-            images: [metadataRouteImage("/metadata-base/unset/opengraph-image2/100")],
+            images: resolveSocialImages(
+              [{ url: "/metadata-base/unset/opengraph-image2/100" }],
+              metadataBase,
+              true,
+            ),
           },
           twitter: {
-            images: metadataRouteImage("/metadata-base/unset/twitter-image.png"),
+            images: resolveSocialImages(
+              { url: "/metadata-base/unset/twitter-image.png" },
+              metadataBase,
+              true,
+            ),
           },
         },
       }),

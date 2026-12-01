@@ -1,4 +1,4 @@
-import type { Metadata } from "vinext/shims/metadata";
+import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
@@ -32,7 +32,6 @@ type SocialImageEntry = {
   height?: number;
   alt?: string;
   type?: string;
-  metadataRoute?: true;
 };
 
 type DynamicImageSize = {
@@ -301,15 +300,6 @@ function normalizeAppleEntry(value: string | URL | AppleIconEntry): AppleIconEnt
   return { ...value };
 }
 
-function markMetadataRouteSocialImage(entry: SocialImageEntry): SocialImageEntry {
-  Object.defineProperty(entry, "metadataRoute", {
-    configurable: true,
-    enumerable: false,
-    value: true,
-  });
-  return entry;
-}
-
 function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | null {
   if (headData.kind !== "openGraph" && headData.kind !== "twitter") {
     return null;
@@ -330,7 +320,7 @@ function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | n
   if (headData.type) {
     socialEntry.type = headData.type;
   }
-  return markMetadataRouteSocialImage(socialEntry);
+  return socialEntry;
 }
 
 function normalizeMetadataImageId(route: MetadataFileRoute, id: string | number): string | null {
@@ -388,6 +378,35 @@ function getMetadataSourceForRoute(
   }
 
   return null;
+}
+
+/**
+ * The metadataBase a file image route's segment resolves with. Next.js merges
+ * a directory's image files with its layout and its page (next-app-loader
+ * attaches them to both), each with its effective metadataBase: its own, else
+ * the one it inherits. So this is the deepest source at or above the route's
+ * segment that sets one. Without sources, it is the merged metadata's.
+ */
+function getSocialImageMetadataBase(
+  route: MetadataFileRoute | undefined,
+  options: FileBasedMetadataOptions | undefined,
+  fallbackMetadata: Metadata | null,
+): Metadata["metadataBase"] {
+  if (!options?.metadataSources || !route?.routeSegments) {
+    return fallbackMetadata?.metadataBase;
+  }
+
+  for (let index = options.metadataSources.length - 1; index >= 0; index--) {
+    const source = options.metadataSources[index];
+    if (
+      source.metadata?.metadataBase !== undefined &&
+      routeSegmentsApplyWithParallelSlots(route.routeSegments, source.routeSegments)
+    ) {
+      return source.metadata.metadataBase;
+    }
+  }
+
+  return undefined;
 }
 
 function socialRouteHasExplicitImagesAtSource(
@@ -772,7 +791,11 @@ export async function applyFileBasedMetadata(
       const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
         ? { ...nextMetadata.openGraph }
         : {};
-      nextOpenGraph.images = socialEntries;
+      nextOpenGraph.images = resolveSocialImages(
+        socialEntries,
+        getSocialImageMetadataBase(openGraphRoutes[0], options, metadata),
+        true,
+      );
       nextMetadata.openGraph = nextOpenGraph;
     }
   }
@@ -789,7 +812,11 @@ export async function applyFileBasedMetadata(
       const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
         ? { ...nextMetadata.twitter }
         : {};
-      nextTwitter.images = socialEntries;
+      nextTwitter.images = resolveSocialImages(
+        socialEntries,
+        getSocialImageMetadataBase(twitterRoutes[0], options, metadata),
+        true,
+      );
       nextMetadata.twitter = nextTwitter;
     }
   }

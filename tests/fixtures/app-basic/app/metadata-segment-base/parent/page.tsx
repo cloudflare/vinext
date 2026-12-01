@@ -14,6 +14,8 @@ export async function generateMetadata(
       "parent-og-url": String(resolved.openGraph?.url ?? ""),
       "parent-previous": resolved.pagination?.previous ?? "",
       "parent-app-argument": resolved.itunes?.appArgument ?? "",
+      "parent-og-image": String(resolved.openGraph?.images?.[0]?.url ?? ""),
+      "parent-twitter-image": String(resolved.twitter?.images?.[0]?.url ?? ""),
     },
   };
 }

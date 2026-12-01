@@ -8,7 +8,8 @@ export const metadata: Metadata = {
     canonical: "./",
     languages: { "de-DE": "/de/metadata-segment-base" },
   },
-  openGraph: { url: "/og" },
+  openGraph: { url: "/og", images: "/og.png" },
+  twitter: { images: "/tw.png" },
   pagination: { previous: "/metadata-segment-base?page=1" },
   itunes: { appId: "123456789", appArgument: "/app" },
 };

@@ -770,6 +770,13 @@ function mergeEntries(
         url: openGraph.url ? resolveCanonicalUrl(openGraph.url, url) : null,
       };
     }
+    // The images of Next.js's resolveOpenGraph and resolveTwitter.
+    for (const key of SOCIAL_TITLE_KEYS) {
+      const social = merged[key];
+      if (url && social && Object.hasOwn(meta, key) && Object.hasOwn(social, "images")) {
+        merged[key] = { ...social, images: resolveSocialImages(social.images, url.metadataBase) };
+      }
+    }
     if (!entry.isPage) stashedTemplates = { ...titleTemplates };
   }
 
@@ -1118,31 +1125,49 @@ function isSocialImageDescriptor(
   return typeof value === "object" && !(value instanceof URL);
 }
 
-function isMetadataRouteSocialImage(value: SocialImageDescriptor): boolean {
-  return Reflect.get(value, "metadataRoute") === true;
+type SocialImages = NonNullable<Metadata["openGraph"]>["images"];
+
+/**
+ * Next.js's resolveImages (resolvers/resolve-opengraph.ts): every image as a
+ * descriptor whose URL is resolved against `metadataBase`. A relative URL
+ * uses the social-image fallback base when there is no metadataBase, or when
+ * it is a file-based `opengraph-image`/`twitter-image`
+ * (`isStaticMetadataRouteFile`).
+ */
+export function resolveSocialImages(
+  images: SocialImages | null,
+  metadataBase: string | URL | null | undefined,
+  isStaticMetadataRouteFile = false,
+): SocialImageDescriptor[] | undefined {
+  const items = resolveAsArrayOrUndefined(images);
+  if (!items) return undefined;
+  const base = normalizeMetadataBase(metadataBase);
+  const resolved: SocialImageDescriptor[] = [];
+  for (const item of items) {
+    if (!item) continue;
+    const descriptor = isSocialImageDescriptor(item) ? item : { url: item };
+    if (!descriptor.url) continue;
+    const imageBase =
+      typeof descriptor.url === "string" &&
+      !isAbsoluteOrProtocolRelativeUrl(descriptor.url) &&
+      (!base || isStaticMetadataRouteFile)
+        ? getSocialImageMetadataBaseFallback(base)
+        : base;
+    resolved.push({ ...descriptor, url: resolveMetadataUrl(descriptor.url, imageBase) });
+  }
+  return resolved;
 }
 
-function resolveSocialImageUrl(
-  image: string | URL | SocialImageDescriptor,
-  metadataBase: URL | null | undefined,
-): string {
-  const imageUrl = isSocialImageDescriptor(image) ? image.url : image;
-  const metadataRoute = isSocialImageDescriptor(image) && isMetadataRouteSocialImage(image);
-  if (
-    typeof imageUrl === "string" &&
-    !isAbsoluteOrProtocolRelativeUrl(imageUrl) &&
-    (!metadataBase || metadataRoute)
-  ) {
-    return resolveMetadataUrl(imageUrl, getSocialImageMetadataBaseFallback(metadataBase));
-  }
-  return resolveMetadataUrl(imageUrl, metadataBase);
+/** The URL a social image renders, resolved as it merged. */
+function socialImageUrl(image: string | URL | SocialImageDescriptor): string {
+  return stringifyUrl(isSocialImageDescriptor(image) ? image.url : image);
 }
 
 type MetadataHeadProps = {
   /**
    * Merged metadata. Like Next.js's, its alternates, `openGraph.url`,
-   * pagination and `itunes.appArgument` are already resolved per segment, and
-   * render as they are.
+   * `openGraph.images`, `twitter.images`, pagination and `itunes.appArgument`
+   * are already resolved per segment, and render as they are.
    */
   metadata: Metadata;
   streamedIconKey?: string;
@@ -1412,9 +1437,7 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             ? og.images
             : [og.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} property="og:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} property="og:image" content={socialImageUrl(img)} />);
         if (typeof img !== "string" && !(img instanceof URL)) {
           if (img.width)
             elements.push(
@@ -1513,9 +1536,7 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             ? tw.images
             : [tw.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} name="twitter:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} name="twitter:image" content={socialImageUrl(img)} />);
         if (typeof img !== "string" && !(img instanceof URL)) {
           if (img.type) {
             elements.push(<meta key={key++} name="twitter:image:type" content={img.type} />);
