@@ -506,7 +506,10 @@ function getSocialImageMergePosition(
   // or below it: the walk reaches the leaf, merging its files, right before
   // the boundary.
   const below = sources.findIndex((source) => {
-    if (source.leafSegments) return routeSegmentsApply(source.leafSegments, fileSegments);
+    // A leaf that walks none (null) stands for no directory, not the boundary's.
+    if (source.leafSegments !== undefined) {
+      return source.leafSegments !== null && routeSegmentsApply(source.leafSegments, fileSegments);
+    }
     const directory = getSourceDirectory(source);
     return directory.length > fileSegments.length && routeSegmentsApply(directory, fileSegments);
   });

@@ -625,6 +625,55 @@ it("the not-found head: a default slot's leaf doesn't pull a later slot's bounda
   expect(slotCGenerateImageMetadata).not.toHaveBeenCalled();
 });
 
+// A default slot's leaf walks no directory, so a nested final boundary's copy
+// there doesn't place a later slot's file before the slots between them.
+it("the not-found head: a default slot's leaf doesn't move a later slot's file before another slot", async () => {
+  const routeSegments = ["photo"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      a: { layoutIndex: 0, page: null, routeSegments: ["photo"] }, // app/@a/default
+      b: {
+        layout: { metadata: { openGraph: { images: ["https://example.com/b.png"] } } }, // app/@b/layout
+        layoutIndex: 0,
+        page: { metadata: {} }, // app/@b/photo/page
+        routeSegments: ["photo"],
+      },
+      c: {
+        layoutIndex: 0,
+        notFound: { metadata: {} }, // app/@c/photo/not-found
+        notFoundTreePosition: 1,
+        page: { metadata: {} }, // app/@c/photo/page
+        pageTreePosition: 1,
+        routeSegments: ["photo"],
+      },
+    },
+  });
+
+  const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+    applyFileBasedMetadata,
+    boundaryModule: { metadata: {} }, // app/not-found
+    boundaryParams: {},
+    boundaryRouteSegments: [],
+    errorConvention: "not-found",
+    layoutModules: [{ metadata: {} }], // app/layout
+    layoutTreePositions,
+    metadataRoutes: [openGraphFile(["@c"], "/c-og.png")],
+    parallelBranches,
+    params: {},
+    pathname: "/photo",
+    routePath: "/photo",
+    routeSegments,
+  });
+
+  const html = renderMetadataToHtml(metadata as never);
+  expect(html).toContain('<meta property="og:image" content="http://localhost:3000/c-og.png">');
+  expect(html).not.toContain("example.com/b.png");
+});
+
 // The slot's leaf is walked after `children`, so a file there with no source
 // of its own merges at that leaf, after a `children` layout's images.
 it("the not-found head: a source-less slot leaf file merges after the children layout", async () => {
