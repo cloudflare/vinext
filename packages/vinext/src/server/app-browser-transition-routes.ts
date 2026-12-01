@@ -46,10 +46,12 @@ function routePathFromId(routeId: string): string | null {
   return parsed?.kind === "route" ? parsed.path : null;
 }
 
+type ManifestRoute = { id: string; patternParts: readonly string[]; sourcePagePath?: string };
+
 function matchManifestRoute(
   routePath: string,
   routeManifest: BrowserRouteManifest | null,
-): { id: string; patternParts: readonly string[] } | null {
+): ManifestRoute | null {
   if (routeManifest === null) return null;
   return (
     matchOptimisticRouteManifestRoute({ basePath: "", href: routePath, routeManifest })?.route ??
@@ -61,7 +63,7 @@ function matchManifestRoute(
 function resolveManifestRoute(
   routeId: string,
   routeManifest: BrowserRouteManifest | null,
-): { id: string; patternParts: readonly string[] } | null {
+): ManifestRoute | null {
   const direct = routeManifest?.segmentGraph.routes.get(routeId);
   if (direct) return direct;
   const routePath = routePathFromId(routeId);
@@ -224,7 +226,8 @@ export function resolveRouterTransitionFromRoutes(
     // route reports only its slots (Next.js explicitParallelRouteChildren).
     // A slot-only navigation keeps the children branch that was showing, so
     // its binding, not the latest payload's source page, names that route.
-    // The id is the render's concrete URL, so the manifest gives its pattern.
+    // The id is the render's concrete URL, so the manifest gives its pattern,
+    // or its source spelling where the pattern decodes it (`%5Fsites`).
     const keptChildrenRoute =
       children?.binding.state === "active" &&
       children.binding.activeRouteId != null &&
@@ -233,7 +236,9 @@ export function resolveRouterTransitionFromRoutes(
         : null;
     primary =
       keptChildrenRoute !== null
-        ? patternToNextFormat(`/${keptChildrenRoute.patternParts.join("/")}`)
+        ? keptChildrenRoute.sourcePagePath === undefined
+          ? patternToNextFormat(`/${keptChildrenRoute.patternParts.join("/")}`)
+          : normalizeSourcePagePath(keptChildrenRoute.sourcePagePath)
         : children === null || children.binding.state === "active"
           ? joinSourcePath(sourceSegments)
           : children.binding.state === "unmatched"

@@ -19,6 +19,7 @@ export type BrowserRouteManifestRoute = Pick<
   | "pageId"
   | "layoutIds"
   | "slotIds"
+  | "sourcePagePath"
 >;
 
 type BrowserRouteManifestLayout = Pick<
@@ -246,6 +247,7 @@ export function toBrowserRouteManifestWire(routeManifest: RouteManifest): Browse
       pageId: route.pageId,
       layoutIds: route.layoutIds,
       slotIds: route.slotIds,
+      ...(route.sourcePagePath === undefined ? {} : { sourcePagePath: route.sourcePagePath }),
     })),
     layouts: browserGraph.layouts.map((layout) => ({
       id: layout.id,

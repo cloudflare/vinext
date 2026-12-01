@@ -181,6 +181,42 @@ describe("resolveRouterTransitionFromRoutes", () => {
     ).toEqual(["/blog/[slug]"]);
   });
 
+  it("keeps the source spelling of a children route a slot-only navigation kept", async () => {
+    // app-basic's `%5Fsites` directory serves `/_sites/...`. The kept route
+    // reports the directory as the source page does, not the decoded pattern.
+    const graph = await appRouteGraph(path.resolve(import.meta.dirname, "fixtures/app-basic/app"));
+    const appBasicManifest = decodeBrowserRouteManifest(
+      toBrowserRouteManifestWire(graph.routeManifest),
+    );
+    expect(
+      resolveRouterTransitionFromRoutes(
+        committed({
+          routeId: "route:/some-page",
+          slotBindings: [
+            {
+              activeRouteId: "route:/_sites/acme",
+              ownerLayoutId: "layout:/",
+              slotId: "slot:children:/",
+              state: "active",
+            },
+          ],
+          sourcePage: "/some-page/page",
+        }),
+        appBasicManifest,
+      ),
+    ).toEqual(["/%5Fsites/[subdomain]"]);
+  });
+
+  it("ships a source page path only for a route the pattern spells differently", () => {
+    // Groups, dynamic segments and catch-alls all read the same from the
+    // pattern, so this app's manifest carries no source paths.
+    expect(
+      [...manifest.segmentGraph.routes.values()].filter(
+        (route) => route.sourcePagePath !== undefined,
+      ),
+    ).toEqual([]);
+  });
+
   it("reports only the slots of a layout composed only of named slots", async () => {
     // parallel-nested/home declares no children: its route renders through
     // @parallelB, so Next.js's tree has no children branch to report.

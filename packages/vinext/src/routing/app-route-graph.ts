@@ -14,7 +14,7 @@ import {
   scanWithExtensions,
   type ValidFileMatcher,
 } from "./file-matcher.js";
-import { validateRoutePatterns } from "./route-validation.js";
+import { patternToNextFormat, validateRoutePatterns } from "./route-validation.js";
 import { compareFolderNames, compareStrings } from "../utils/compare.js";
 import { createAppRouteGraphInterceptionId } from "./app-route-ids.js";
 
@@ -343,6 +343,13 @@ export type RouteManifestRoute = {
   layoutIds: readonly string[];
   templateIds: readonly string[];
   slotIds: readonly string[];
+  /**
+   * The page's directory from app/ in Next.js' source-path form, route groups
+   * omitted, set only where the pattern spells it differently (e.g.
+   * `/%5Fsites/[subdomain]` for `/_sites/:subdomain`). Reported in the
+   * instrumentation-client router transition event's `fromRoutes`.
+   */
+  sourcePagePath?: string;
 };
 
 type RouteManifestPage = {
@@ -548,6 +555,7 @@ function createStaticSegmentGraph(routes: readonly AppRouteGraphRoute[]): Static
       layoutIds: [...route.ids.layouts],
       templateIds: [...route.ids.templates],
       slotIds: route.parallelSlots.map((slot) => slot.id).sort(compareStableStrings),
+      ...createRouteSourcePagePath(route),
     });
 
     if (route.childrenSlot) {
@@ -842,12 +850,23 @@ function addRouteManifestInterceptionFacts(input: {
   }
 }
 
+function toSourcePagePath(segments: readonly string[]): string {
+  const visible = segments.filter((segment) => !(segment.startsWith("(") && segment.endsWith(")")));
+  return `/${visible.join("/")}`;
+}
+
 function createInterceptionSourcePagePath(
   segments: readonly string[] | undefined,
 ): Pick<RouteManifestInterception, "sourcePagePath"> {
-  if (segments === undefined) return {};
-  const visible = segments.filter((segment) => !(segment.startsWith("(") && segment.endsWith(")")));
-  return { sourcePagePath: `/${visible.join("/")}` };
+  return segments === undefined ? {} : { sourcePagePath: toSourcePagePath(segments) };
+}
+
+function createRouteSourcePagePath(
+  route: AppRouteGraphRoute,
+): Pick<RouteManifestRoute, "sourcePagePath"> {
+  if (!route.pagePath) return {};
+  const sourcePagePath = toSourcePagePath(route.routeSegments);
+  return sourcePagePath === patternToNextFormat(route.pattern) ? {} : { sourcePagePath };
 }
 
 function createRouteManifestInterceptionsBySlotId(
