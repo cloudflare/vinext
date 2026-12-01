@@ -9,9 +9,11 @@ import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-sta
 import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
+  placeAppPageSegmentFiles,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
+  type AppPageSegmentFileStep,
   type ApplyAppPageFileBasedMetadata,
   type OrderedAppPageMetadataSource,
 } from "./app-page-head.js";
@@ -68,16 +70,25 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   fallbackLeafMode: "final" | "snapshot",
 ): OrderedAppPageMetadataSource<TModule>[] {
   const routeSegments = options.routeSegments ?? [];
+  // Each source's directory in the app tree, where the opengraph-image and
+  // twitter-image files Next.js merges into a later `parent` are, and each
+  // branch's start: the route's at the app root, a slot's at its `@name` folder.
   const plan: (
-    | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf" }
-  )[] = [];
+    | { kind: "branch"; startDepth: number }
+    | {
+        directory: readonly string[] | null;
+        kind: "source";
+        source: OrderedAppPageMetadataSource<TModule>;
+      }
+    | { kind: "fallback-leaf"; leafDirectory: readonly string[] | null }
+  )[] = [{ kind: "branch", startDepth: -1 }];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
     if (!isPresent(layoutModule)) continue;
 
     const treePosition = options.layoutTreePositions?.[index] ?? 0;
     plan.push({
+      directory: routeSegments.slice(0, treePosition),
       kind: "source",
       source: {
         includeWhenEmpty: true,
@@ -98,6 +109,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // A slot's not-found convention sits in the slot's branch, so file-based
   // metadata places it by the slot's own place in the tree, as its layouts.
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
+  let activeBoundaryDirectory: readonly string[] | null = activeBoundaryRouteSegments;
   const createBoundarySource = (module: TModule): OrderedAppPageMetadataSource<TModule> => ({
     includeWhenEmpty: true,
     module,
@@ -106,17 +118,23 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     routeSegments: activeBoundaryRouteSegments,
     ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
   });
-  const appendFallbackLeaf = () => {
+  // `leafDirectory` is the branch's leaf, whose directories Next.js walks
+  // before the convention it appends there.
+  const appendFallbackLeaf = (leafDirectory: readonly string[] | null) => {
     if (fallbackLeafMode === "final") {
-      plan.push({ kind: "fallback-leaf" });
+      plan.push({ kind: "fallback-leaf", leafDirectory });
       return;
     }
     if (!activeBoundaryModule) return;
-    plan.push({ kind: "source", source: createBoundarySource(activeBoundaryModule) });
+    plan.push({
+      directory: activeBoundaryDirectory,
+      kind: "source",
+      source: createBoundarySource(activeBoundaryModule),
+    });
   };
 
   if (!options.primaryParallelBranch) {
-    appendFallbackLeaf();
+    appendFallbackLeaf(routeSegments);
   }
 
   const parallelBranches = [
@@ -138,9 +156,13 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     ].filter(isPresent);
     const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
     const layoutParams = parallelRoute.layoutParams ?? [];
+    // Without its place in the tree, none of the branch's directories is known.
+    const slotSegments = parallelRoute.slotSegments ?? null;
+    plan.push({ kind: "branch", startDepth: (slotSegments?.length ?? 0) - 1 });
 
     for (const [index, layoutModule] of layoutModules.entries()) {
       plan.push({
+        directory: slotSegments ? (parallelRoute.layoutDirectories?.[index] ?? null) : null,
         kind: "source",
         source: {
           includeWhenEmpty: true,
@@ -174,15 +196,68 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRouteSegments,
       ];
       activeBoundarySlotSegments = parallelRoute.slotSegments;
+      activeBoundaryDirectory = branch.notFoundDirectory ?? null;
     }
-    appendFallbackLeaf();
+    // An unmatched slot's default carries none of the slot's files.
+    appendFallbackLeaf(
+      slotSegments && parallelRoute.pageModule ? (parallelRoute.pageDirectory ?? null) : null,
+    );
   }
 
-  return plan.flatMap((item) => {
-    if (item.kind === "source") return [item.source];
-    if (!activeBoundaryModule) return [];
-    return [createBoundarySource(activeBoundaryModule)];
-  });
+  const sources: OrderedAppPageMetadataSource<TModule>[] = [];
+  // One branch's sources, with where each merges its files.
+  let run: { source: OrderedAppPageMetadataSource<TModule>; step: AppPageSegmentFileStep }[] = [];
+  let startDepth = -1;
+  const placeRun = () => {
+    const files = placeAppPageSegmentFiles(
+      run.map((entry) => entry.step),
+      startDepth,
+    );
+    run.forEach(({ source }, index) => {
+      const sourceFiles = files[index];
+      sources.push(sourceFiles ? { ...source, files: sourceFiles } : source);
+    });
+    run = [];
+  };
+  for (const item of plan) {
+    if (item.kind === "branch") {
+      placeRun();
+      startDepth = item.startDepth;
+    } else if (item.kind === "source") {
+      run.push({ source: item.source, step: { directory: item.directory } });
+    } else if (activeBoundaryModule) {
+      // In final mode, every leaf appends the deepest convention on the walk.
+      run.push({
+        source: createBoundarySource(activeBoundaryModule),
+        step: {
+          beforeDirectory: resolveFallbackLeafDirectory(
+            item.leafDirectory,
+            activeBoundaryDirectory,
+          ),
+          directory: activeBoundaryDirectory,
+        },
+      });
+    }
+  }
+  placeRun();
+  return sources;
+}
+
+/**
+ * The directory down to which Next.js's walk merges files before a fallback
+ * leaf: the branch's leaf, or the convention's own directory below it, which
+ * the walk passes too.
+ */
+function resolveFallbackLeafDirectory(
+  leafDirectory: readonly string[] | null,
+  boundaryDirectory: readonly string[] | null,
+): readonly string[] | null {
+  return leafDirectory &&
+    boundaryDirectory &&
+    boundaryDirectory.length > leafDirectory.length &&
+    leafDirectory.every((segment, index) => boundaryDirectory[index] === segment)
+    ? boundaryDirectory
+    : leafDirectory;
 }
 
 export function createHttpAccessFallbackMetadataPlan<TModule extends AppPageHeadModule>(

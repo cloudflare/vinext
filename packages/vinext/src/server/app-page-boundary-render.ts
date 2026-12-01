@@ -35,6 +35,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptDirectories,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   resolveAppPageHead,
@@ -799,6 +800,11 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         slotParams,
         slots: options.route?.slots ?? null,
       });
+      const siblingInterceptDirectories = resolveSiblingInterceptDirectories({
+        layoutSegments: intercept?.interceptLayoutSegments,
+        notFoundTreePosition: intercept?.interceptNotFoundTreePosition,
+        sourcePageSegments: intercept?.interceptSourcePageSegments,
+      });
       // A sibling intercept replaces `children`, so its page heads the route.
       const resolvePrimaryParallelBranch = (
         segments: readonly string[],
@@ -806,6 +812,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         isSiblingIntercept
           ? {
               head: {
+                layoutDirectories: siblingInterceptDirectories.layoutDirectories,
                 layoutModules: intercept?.interceptLayouts ?? [],
                 layoutParams: (intercept?.interceptLayoutSegments ?? []).map((layoutSegments) =>
                   resolveAppPageBranchParams(
@@ -819,6 +826,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                   intercept?.interceptLayoutSegments,
                   intercept?.interceptBranchSegments,
                 ),
+                pageDirectory: siblingInterceptDirectories.pageDirectory,
                 pageModule: intercept?.interceptPage ?? null,
                 params: effectiveParams,
                 routeSegments: intercept?.interceptSourcePageSegments ?? segments,
@@ -828,6 +836,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               },
               ...(intercept?.interceptNotFound
                 ? {
+                    notFoundDirectory: siblingInterceptDirectories.notFoundDirectory,
                     notFoundModule: intercept.interceptNotFound,
                     notFoundModuleRouteSegments: (
                       intercept.interceptNotFoundBranchSegments ??

@@ -753,7 +753,8 @@ function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] 
  * images resolved so far, so the deepest one in the range wins, unless the
  * segment's own metadata sets that kind's `images`. They resolve against the
  * metadataBase resolved so far, which already holds the segment's own.
- * Parallel slot files stay out: their directories are no step of this branch.
+ * A parallel slot's files apply only to a range of its own branch, whose
+ * directories hold its `@name` folder.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function mergeSegmentSocialImages(
