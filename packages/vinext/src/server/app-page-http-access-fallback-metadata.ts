@@ -51,6 +51,15 @@ type ResolveHttpAccessFallbackMetadataOptions<
   trailingSlash?: boolean;
 };
 
+/**
+ * The branch a fallback leaf closes: `children`, with its page's directory,
+ * a slot, with its slotSegments, or a slot showing its default, whose
+ * branch has no files.
+ */
+type FallbackLeafBranch =
+  | { kind: "children" | "slot"; segments: readonly string[] }
+  | { kind: "default" };
+
 function isPresent<T>(value: T | null | undefined): value is T {
   return value !== null && value !== undefined;
 }
@@ -70,7 +79,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   const routeSegments = options.routeSegments ?? [];
   const plan: (
     | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf"; slotSegments?: readonly string[] }
+    | { kind: "fallback-leaf"; branch: FallbackLeafBranch }
   )[] = [];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
@@ -98,39 +107,39 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // A slot's not-found convention sits in the slot's branch, so file-based
   // metadata places it by the slot's own place in the tree, as its layouts.
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
-  // A leaf appended in a slot's branch stays in that branch whichever
-  // convention fills it, so a file image of the children branch never ranks
-  // after the slot's. It only orders the images: they merge before the leaf,
-  // so their metadataBase never comes from it.
+  // A leaf stays in the branch it closes whichever convention fills it, so a
+  // file image of the children branch never ranks after the slot's. The head
+  // has no page items, so the leaf stands in for its branch's: that branch's
+  // images merge just before it, and their metadataBase never comes from it.
+  // Every leaf also carries the image files of the boundary's own directory,
+  // as Next.js's errorMetadataItem does (see file-based-metadata).
   const createBoundarySource = (
     module: TModule,
-    leafSlotSegments?: readonly string[],
+    branch: FallbackLeafBranch,
   ): OrderedAppPageMetadataSource<TModule> => ({
+    fallbackLeaf: branch.kind,
     includeWhenEmpty: true,
     module,
     moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
     params: activeBoundaryParams,
     routeSegments: activeBoundaryRouteSegments,
     ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
-    ...(leafSlotSegments ? { leafSlotSegments } : {}),
+    ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
   });
-  const appendFallbackLeaf = (leafSlotSegments?: readonly string[]) => {
+  const appendFallbackLeaf = (branch: FallbackLeafBranch) => {
     if (fallbackLeafMode === "final") {
-      plan.push({
-        kind: "fallback-leaf",
-        ...(leafSlotSegments ? { slotSegments: leafSlotSegments } : {}),
-      });
+      plan.push({ kind: "fallback-leaf", branch });
       return;
     }
     if (!activeBoundaryModule) return;
     plan.push({
       kind: "source",
-      source: createBoundarySource(activeBoundaryModule, leafSlotSegments),
+      source: createBoundarySource(activeBoundaryModule, branch),
     });
   };
 
   if (!options.primaryParallelBranch) {
-    appendFallbackLeaf();
+    appendFallbackLeaf({ kind: "children", segments: routeSegments });
   }
 
   const parallelBranches = [
@@ -191,15 +200,22 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     }
     // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
     // segment, without the slot directory's files, so its leaf ranks none.
+    // A sibling intercept stands in for `children`.
     appendFallbackLeaf(
-      parallelRoute.pageModule ? (parallelRoute.slotSegments ?? undefined) : undefined,
+      !parallelRoute.pageModule
+        ? { kind: "default" }
+        : parallelRoute.slotSegments
+          ? { kind: "slot", segments: parallelRoute.slotSegments }
+          : branch === options.primaryParallelBranch
+            ? { kind: "children", segments: routeSegments }
+            : { kind: "default" },
     );
   }
 
   return plan.flatMap((item) => {
     if (item.kind === "source") return [item.source];
     if (!activeBoundaryModule) return [];
-    return [createBoundarySource(activeBoundaryModule, item.slotSegments)];
+    return [createBoundarySource(activeBoundaryModule, item.branch)];
   });
 }
 

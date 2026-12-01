@@ -58,10 +58,14 @@ type FileBasedMetadataSource = {
    */
   slotSegments?: readonly string[];
   /**
-   * An HTTP-access convention appended at a slot's leaf: that slot's segments.
-   * It ranks file images by loader-tree item, never gives them its metadataBase.
+   * An HTTP-access convention appended at a leaf, placed at the boundary's
+   * directory (its `slotSegments`, else its `routeSegments`), and the branch
+   * it closes: `children` or a slot, at `leafBranchSegments`, or a slot's
+   * default, which has no files.
    */
-  leafSlotSegments?: readonly string[];
+  fallbackLeaf?: "children" | "default" | "slot";
+  /** The page's directory for a `children` leaf, the slot's for a slot's. */
+  leafBranchSegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -396,24 +400,42 @@ function getMetadataSourceForRoute(
  * attaches them to both), in loader-tree order: `children` before the named
  * slots. So the file merges with the last source at or above its segment, a
  * slot's sources placed at their slot's directory. -1 when none applies.
- * A convention appended at a slot's leaf counts as part of that slot's
- * branch: it orders the items, but the images merge before it.
+ * A convention appended at a leaf counts as part of the branch it closes: it
+ * orders that branch's items, but their images merge before it.
+ *
+ * Next.js's errorMetadataItem, appended at every leaf, carries the static
+ * files of the boundary's own directory (collectMetadata), so those files
+ * merge again with each leaf: `atLeaf`, after anything else merged there.
  */
-function getSocialImageMergeIndex(
+function getSocialImageMerge(
   route: MetadataFileRoute,
   sources: readonly FileBasedMetadataSource[],
-): number {
-  if (!route.routeSegments) return -1;
-  const sourceSegments = (source: FileBasedMetadataSource) =>
-    source.leafSlotSegments ?? source.slotSegments ?? source.routeSegments;
-  let mergeIndex = sources.length - 1;
-  while (
-    mergeIndex >= 0 &&
-    !routeSegmentsApply(route.routeSegments, sourceSegments(sources[mergeIndex]))
-  ) {
-    mergeIndex--;
+): { atLeaf: boolean; index: number } {
+  const imageSegments = route.routeSegments;
+  if (!imageSegments) return { atLeaf: false, index: -1 };
+  for (let index = sources.length - 1; index >= 0; index--) {
+    const source = sources[index];
+    const segments = source.slotSegments ?? source.routeSegments;
+    if (source.fallbackLeaf) {
+      if (segments.length === imageSegments.length && routeSegmentsApply(imageSegments, segments)) {
+        return { atLeaf: true, index };
+      }
+      // Any other image merges at its own item, before the leaf. The head has
+      // no page items, so the leaf stands in for its branch's: the images of
+      // the children page's directory, or a slot's. A default has none.
+      const branchSegments = source.leafBranchSegments;
+      const inBranch =
+        branchSegments !== undefined &&
+        routeSegmentsApply(imageSegments, branchSegments) &&
+        (source.fallbackLeaf === "slot" || imageSegments.length === branchSegments.length);
+      if (inBranch) return { atLeaf: false, index };
+      continue;
+    }
+    if (routeSegmentsApply(imageSegments, segments)) {
+      return { atLeaf: false, index };
+    }
   }
-  return mergeIndex;
+  return { atLeaf: false, index: -1 };
 }
 
 /**
@@ -432,17 +454,21 @@ function selectLastMergedSocialRoutes(
 ): MetadataFileRoute[] {
   const sources = options?.metadataSources;
   if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
-  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources));
-  const lastIndex = Math.max(...mergeIndexes);
-  return keepDeepestRoutes(routes.filter((_, index) => mergeIndexes[index] === lastIndex));
+  const mergeOrders = routes.map((route) => {
+    const merge = getSocialImageMerge(route, sources);
+    return merge.index * 2 + (merge.atLeaf ? 1 : 0);
+  });
+  const lastOrder = Math.max(...mergeOrders);
+  return keepDeepestRoutes(routes.filter((_, index) => mergeOrders[index] === lastOrder));
 }
 
 /**
  * The metadataBase a file image route resolves with. mergeStaticMetadata
  * takes the metadataBase resolved so far, so the file takes the last
  * metadataBase set up to the source it merges with. When that is a
- * convention appended at the image's slot leaf, the image merges just before
- * it: the sources before the leaf apply, the leaf's own metadata doesn't.
+ * convention appended at the leaf of the image's branch, the image merges
+ * just before it: the sources before the leaf apply, its own metadata doesn't.
+ * A boundary's own file merges with the leaf, so the leaf's applies too.
  * Without sources, it is the merged metadata's.
  */
 function getSocialImageMetadataBase(
@@ -455,8 +481,8 @@ function getSocialImageMetadataBase(
     return fallbackMetadata?.metadataBase;
   }
 
-  const mergeIndex = getSocialImageMergeIndex(route, sources);
-  const lastIndex = sources[mergeIndex]?.leafSlotSegments ? mergeIndex - 1 : mergeIndex;
+  const { atLeaf, index: mergeIndex } = getSocialImageMerge(route, sources);
+  const lastIndex = !atLeaf && sources[mergeIndex]?.fallbackLeaf ? mergeIndex - 1 : mergeIndex;
   for (let index = lastIndex; index >= 0; index--) {
     const metadataBase = sources[index].metadata?.metadataBase;
     if (metadataBase !== undefined) return metadataBase;

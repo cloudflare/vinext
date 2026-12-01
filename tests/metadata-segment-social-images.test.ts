@@ -633,6 +633,7 @@ describe("file images of several loader-tree items", () => {
 
   // The fallback convention is appended at each active leaf, the slot's
   // included, so the slot's file images still come after the children's.
+  // The boundary's own directory has no image to merge again at the leaves.
   it("lets a slot's images replace the children page's in a not-found fallback", async () => {
     const routeSegments = ["dashboard", "settings"];
     const layoutTreePositions = [1];
@@ -654,7 +655,7 @@ describe("file images of several loader-tree items", () => {
       applyFileBasedMetadata,
       boundaryModule: { metadata: { title: "Missing" } },
       boundaryParams: params,
-      boundaryRouteSegments: routeSegments,
+      boundaryRouteSegments: ["dashboard"],
       errorConvention: "not-found",
       layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
       layoutTreePositions,
@@ -678,6 +679,7 @@ describe("file images of several loader-tree items", () => {
 
   // The inherited boundary only fills the slot's leaf: the slot's file images
   // merge at their own item, before it, so they keep the slot's metadataBase.
+  // Next.js 16.2.7 (Turbopack) renders https://alpha.example/... here.
   it("keeps the slot's metadataBase on its images when an inherited boundary sets another", async () => {
     const routeSegments = ["dashboard", "settings"];
     const layoutTreePositions = [1];
@@ -702,7 +704,7 @@ describe("file images of several loader-tree items", () => {
         metadata: { metadataBase: new URL("https://boundary.example"), title: "Missing" },
       },
       boundaryParams: params,
-      boundaryRouteSegments: routeSegments,
+      boundaryRouteSegments: ["dashboard"],
       errorConvention: "not-found",
       layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
       layoutTreePositions,
@@ -796,7 +798,7 @@ describe("file images of several loader-tree items, edge cases", () => {
       applyFileBasedMetadata,
       boundaryModule: { metadata: { title: "Missing" } },
       boundaryParams: params,
-      boundaryRouteSegments: routeSegments,
+      boundaryRouteSegments: ["dashboard"],
       errorConvention: "not-found",
       layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
       layoutTreePositions,
@@ -863,6 +865,105 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(metadata?.title).toBe("Gone");
     expect(html).toContain(
       '<meta property="og:image" content="https://alpha-missing.example/beta-og.png">',
+    );
+  });
+});
+
+// Next.js's errorMetadataItem holds the boundary's metadata and the static
+// files of the boundary's own directory (collectMetadata), and
+// resolveMetadataItemsImpl appends it at every leaf. So those files merge
+// again with the last leaf, while any other file merges at its own item.
+// Each expectation is what Next.js 16.2.7 (Turbopack) renders for that tree.
+describe("file images of an HTTP-access fallback boundary's directory", () => {
+  async function resolveFallbackHead(options: {
+    boundaryMetadata?: Record<string, unknown>;
+    boundaryRouteSegments: string[];
+    layoutMetadata: Record<string, unknown>;
+    layoutTreePosition: number;
+    metadataRoutes: MetadataFileRoute[];
+    routeSegments: string[];
+    slots?: Parameters<typeof resolveActiveParallelRouteHeadInputs>[0]["slots"];
+  }): Promise<string> {
+    const layoutTreePositions = [options.layoutTreePosition];
+    const params = {};
+    const pathname = `/${options.routeSegments.join("/")}`;
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing", ...options.boundaryMetadata } },
+      boundaryParams: params,
+      boundaryRouteSegments: options.boundaryRouteSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: options.layoutMetadata }],
+      layoutTreePositions,
+      metadataRoutes: options.metadataRoutes,
+      parallelBranches: resolveActiveParallelRouteHeadInputs({
+        layoutTreePositions,
+        params,
+        routeSegments: options.routeSegments,
+        slots: options.slots ?? null,
+      }),
+      params,
+      pathname,
+      routePath: pathname,
+      routeSegments: options.routeSegments,
+    });
+    return renderMetadataToHtml(metadata as never);
+  }
+
+  it("keeps the boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard", "settings"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha", "settings"], "/alpha-og.png"),
+      ],
+      routeSegments: ["dashboard", "settings"],
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["settings"],
+        },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("keeps the root boundary's image over a deeper page's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryMetadata: { title: "Root missing" },
+      boundaryRouteSegments: [],
+      layoutMetadata: { metadataBase: new URL("https://root.example") },
+      layoutTreePosition: 0,
+      metadataRoutes: [
+        slotImage("opengraph-image", [], "/root-og.png"),
+        slotImage("opengraph-image", ["blog"], "/blog-og.png"),
+      ],
+      routeSegments: ["blog", "post"],
+    });
+
+    expect(html).toContain('<meta property="og:image" content="https://root.example/root-og.png">');
+    expect(html).not.toContain("blog-og.png");
+  });
+
+  it("keeps the boundary's metadataBase off a deeper page's image", async () => {
+    const html = await resolveFallbackHead({
+      boundaryMetadata: { metadataBase: new URL("https://boundary.example") },
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png")],
+      routeSegments: ["dashboard", "settings"],
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
     );
   });
 });

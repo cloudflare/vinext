@@ -60,7 +60,8 @@ type AppPageHeadSource = {
   metadata: Metadata | null;
   routeSegments: readonly string[];
   slotSegments?: readonly string[];
-  leafSlotSegments?: readonly string[];
+  fallbackLeaf?: "children" | "default" | "slot";
+  leafBranchSegments?: readonly string[];
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -75,10 +76,14 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
   /**
-   * An HTTP-access convention appended at a slot's leaf: that slot's place in
-   * the tree. It orders file images only, never gives them its metadataBase.
+   * An HTTP-access convention appended at a leaf, and the branch it closes,
+   * whose place in the tree is `leafBranchSegments`: the page's directory for
+   * `children`, the slot's for a slot. It orders that branch's file images,
+   * never gives them its metadataBase. Like Next.js's errorMetadataItem, it
+   * also carries the image files of its own directory.
    */
-  leafSlotSegments?: readonly string[];
+  fallbackLeaf?: "children" | "default" | "slot";
+  leafBranchSegments?: readonly string[];
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -1225,7 +1230,10 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
-              ...(source.leafSlotSegments ? { leafSlotSegments: source.leafSlotSegments } : {}),
+              ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
+              ...(source.leafBranchSegments
+                ? { leafBranchSegments: source.leafBranchSegments }
+                : {}),
             },
           ]
         : [];
