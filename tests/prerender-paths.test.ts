@@ -101,6 +101,51 @@ describe("prerender path manifest", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // A discovery server that exits on its own after the last response is only
+  // seen once close() has collected its exit, so the check has to come after.
+  it("fails path discovery when the server exited before close() collected it", async () => {
+    writeFile("package.json", JSON.stringify({ type: "module" }));
+    writeFile("dist/server/BUILD_ID", "build-a\n");
+    writeFile("dist/server/RSC_BUILD_ID", "rsc-build-a\n");
+    writeFile("dist/server/index.js", "export default {};\n");
+    writeFile(
+      "app/cached/[slug]/page.tsx",
+      [
+        "export function generateStaticParams() { return [{ slug: 'intro' }]; }",
+        "export default function Page() { return null; }",
+      ].join("\n"),
+    );
+
+    let closed = false;
+    vi.resetModules();
+    vi.doMock("../packages/vinext/src/build/prerender-server-pool.js", () => ({
+      startPrerenderProdServer: async () => ({
+        port: 43210,
+        recordRenderError() {},
+        assertHealthy() {
+          if (closed) throw new Error("render worker exited during close()");
+        },
+        async close() {
+          closed = true;
+        },
+      }),
+    }));
+    try {
+      const { emitPrerenderPathManifest } =
+        await import("../packages/vinext/src/build/prerender-paths.js");
+      await expect(
+        emitPrerenderPathManifest({
+          root: tmpDir,
+          buildIdentity: "response-header",
+          responseVary: "verbatim",
+        }),
+      ).rejects.toThrow("render worker exited during close()");
+    } finally {
+      vi.doUnmock("../packages/vinext/src/build/prerender-server-pool.js");
+      vi.resetModules();
+    }
+  });
+
   it("writes concrete warmup paths without rendering page artifacts", async () => {
     writeFile("package.json", JSON.stringify({ type: "module" }));
     writeFile("dist/server/BUILD_ID", "build-a\n");
@@ -2526,8 +2571,9 @@ describe("prerender path manifest", () => {
     expect(manifest?.paths).toEqual(["/news/foo"]);
     expect(manifest?.rscPaths).toEqual(["/news/foo"]);
     expect(manifest?.loadingShellPaths).toEqual(["/news/foo"]);
+    // The layout key carries the route being built, which its root param errors name.
     expect(fetch).toHaveBeenCalledWith(
-      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D",
+      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D&route=%2F%3Acategory%2Ffoo",
       expect.any(Object),
     );
   });

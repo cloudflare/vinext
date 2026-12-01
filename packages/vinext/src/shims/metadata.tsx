@@ -290,8 +290,26 @@ export type Metadata = {
     email?: boolean;
     address?: boolean;
     telephone?: boolean;
+    date?: boolean;
+    url?: boolean;
   };
   category?: string;
+  classification?: string | null;
+  abstract?: string | null;
+  archives?: string | string[] | null;
+  assets?: string | string[] | null;
+  bookmarks?: string | string[] | null;
+  pagination?: {
+    previous?: string | URL | null;
+    next?: string | URL | null;
+  };
+  facebook?: {
+    appId?: string;
+    admins?: string | string[];
+  } | null;
+  pinterest?: {
+    richPin?: string | boolean;
+  } | null;
   itunes?: {
     appId: string;
     appArgument?: string;
@@ -433,6 +451,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof URL)
   );
+}
+
+// Next.js's resolveAsArrayOrUndefined (lib/metadata/generate/utils.ts).
+function resolveAsArrayOrUndefined<T>(value: T | T[] | null | undefined): T[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  return Array.isArray(value) ? value : [value];
 }
 
 function isOtherMetadata(value: unknown): value is NonNullable<Metadata["other"]> {
@@ -642,6 +666,16 @@ function mergeEntries(entries: readonly MetadataMergeEntry[], resolvedTitle: boo
 
       if (key === "other" && isOtherMetadata(existing) && isOtherMetadata(incoming)) {
         merged.other = { ...existing, ...incoming };
+      } else if (key === "archives" || key === "assets" || key === "bookmarks") {
+        // Next.js resolves these to arrays as it accumulates, so a later
+        // segment's `parent` always sees arrays.
+        merged[key] = resolveAsArrayOrUndefined(meta[key]);
+      } else if (key === "facebook") {
+        // Next.js's resolveFacebook.
+        const facebook = meta.facebook;
+        merged.facebook = facebook
+          ? { appId: facebook.appId, admins: resolveAsArrayOrUndefined(facebook.admins) }
+          : null;
       } else {
         // Plain replacement for everything else
         merged[key] = incoming;
@@ -1114,10 +1148,12 @@ export function MetadataHead({
 
   // Format detection
   if (metadata.formatDetection) {
+    // Same keys and order as Next.js lib/metadata/metadata.tsx.
+    const formatDetectionKeys = ["telephone", "date", "address", "email", "url"] as const;
     const parts: string[] = [];
-    if (metadata.formatDetection.telephone === false) parts.push("telephone=no");
-    if (metadata.formatDetection.address === false) parts.push("address=no");
-    if (metadata.formatDetection.email === false) parts.push("email=no");
+    for (const name of formatDetectionKeys) {
+      if (metadata.formatDetection[name] === false) parts.push(`${name}=no`);
+    }
     if (parts.length > 0) {
       elements.push(<meta key={key++} name="format-detection" content={parts.join(", ")} />);
     }
@@ -1126,6 +1162,11 @@ export function MetadataHead({
   // Category
   if (metadata.category) {
     elements.push(<meta key={key++} name="category" content={metadata.category} />);
+  }
+
+  // Classification
+  if (metadata.classification) {
+    elements.push(<meta key={key++} name="classification" content={metadata.classification} />);
   }
 
   // Robots
@@ -1159,6 +1200,47 @@ export function MetadataHead({
           }
         }
       }
+    }
+  }
+
+  // Abstract
+  if (metadata.abstract) {
+    elements.push(<meta key={key++} name="abstract" content={metadata.abstract} />);
+  }
+
+  // Link rel lists, already arrays once merged. Next.js renders each href as
+  // written, without resolving it against metadataBase.
+  const linkRelLists = [
+    ["archives", metadata.archives],
+    ["assets", metadata.assets],
+    ["bookmarks", metadata.bookmarks],
+  ] as const;
+  for (const [rel, value] of linkRelLists) {
+    for (const href of resolveAsArrayOrUndefined(value) ?? []) {
+      elements.push(<link key={key++} rel={rel} href={href} />);
+    }
+  }
+
+  // Pagination resolves like an alternate URL (Next.js's resolvePagination).
+  if (metadata.pagination) {
+    const { previous, next } = metadata.pagination;
+    if (previous) {
+      elements.push(
+        <link
+          key={key++}
+          rel="prev"
+          href={resolveAlternateUrl(previous, base, pathname, trailingSlash)}
+        />,
+      );
+    }
+    if (next) {
+      elements.push(
+        <link
+          key={key++}
+          rel="next"
+          href={resolveAlternateUrl(next, base, pathname, trailingSlash)}
+        />,
+      );
     }
   }
 
@@ -1542,6 +1624,28 @@ export function MetadataHead({
       content += `, app-argument=${appArgument}`;
     }
     elements.push(<meta key={key++} name="apple-itunes-app" content={content} />);
+  }
+
+  // Facebook
+  if (metadata.facebook) {
+    const { appId, admins } = metadata.facebook;
+    if (appId) {
+      elements.push(<meta key={key++} property="fb:app_id" content={appId} />);
+    }
+    for (const admin of resolveAsArrayOrUndefined(admins) ?? []) {
+      elements.push(<meta key={key++} property="fb:admins" content={admin} />);
+    }
+  }
+
+  // Pinterest
+  if (metadata.pinterest && metadata.pinterest.richPin !== undefined) {
+    elements.push(
+      <meta
+        key={key++}
+        property="pinterest-rich-pin"
+        content={String(metadata.pinterest.richPin)}
+      />,
+    );
   }
 
   // App Links
