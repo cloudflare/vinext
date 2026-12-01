@@ -9,6 +9,7 @@ import {
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
+import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 
 describe("app page head resolution", () => {
   it("prepares viewport independently while generated metadata is pending", async () => {
@@ -2986,5 +2987,43 @@ describe("app page head resolution", () => {
         routeSegments: ["dashboard"],
       }),
     ).rejects.toThrow("slot metadata failed");
+  });
+
+  // Next.js's resolveMetadataItems resolves every segment's image files before
+  // accumulateMetadata calls any generateMetadata, for an error convention's
+  // head too (next/dist/lib/metadata/resolve-metadata.js, 16.2.7).
+  it("fails an HTTP-access fallback head with a branch file's error before any generateMetadata runs", async () => {
+    const generateMetadata = vi.fn(async () => {
+      throw new Error("layout generateMetadata failed");
+    });
+    const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } },
+      boundaryParams: {},
+      errorConvention: "not-found",
+      layoutModules: [{ generateMetadata }],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/opengraph-image.tsx",
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl: "/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () =>
+              new Promise((_, reject) => setTimeout(() => reject(new Error("file failed")), 10)),
+          },
+        },
+      ],
+      params: {},
+      routePath: "/missing",
+      routeSegments: ["missing"],
+    });
+
+    await expect(metadata).rejects.toThrow("file failed");
+    expect(generateMetadata).not.toHaveBeenCalled();
   });
 });

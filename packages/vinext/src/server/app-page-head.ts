@@ -829,6 +829,41 @@ function createMetadataSources(
   return metadataSources;
 }
 
+/**
+ * Start resolving the image files of the head's branch into `headDataCache`,
+ * or `null` when none can reject. Next.js's resolveMetadataItems resolves
+ * every loader-tree segment's image files, in order, before accumulateMetadata
+ * calls any generateMetadata(), so each metadata resolver waits for this: a
+ * file that rejects fails the head first, and no generateMetadata() runs.
+ * Only a dynamic file can reject. Error-boundary heads, which fall back on a
+ * file's failure, don't wait.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function startBranchImageFiles(
+  options: AppPageMetadataOutputOptions,
+  headDataCache: FileMetadataHeadDataCache,
+): Promise<unknown> | null {
+  const { applyFileBasedMetadata } = options;
+  if (!applyFileBasedMetadata || options.fallbackOnFileMetadataError) return null;
+  const fileSegments = options.fileMetadataRouteSegments ?? options.routeSegments ?? [];
+  const hasDynamicImageFile = options.metadataRoutes.some(
+    (file) =>
+      file.isDynamic &&
+      DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
+      (!file.routeSegments || routeSegmentsApply(fileSegments, file.routeSegments)),
+  );
+  if (!hasDynamicImageFile) return null;
+  const branchFiles = applyFileBasedMetadata(
+    null,
+    options.routePath,
+    options.fileMetadataParams ?? options.params,
+    options.metadataRoutes,
+    { branchFiles: true, headDataCache, routeSegments: fileSegments },
+  );
+  void branchFiles.catch(() => null);
+  return branchFiles;
+}
+
 async function finalizeAppPageMetadata(
   metadata: Metadata | null,
   metadataSources: readonly AppPageHeadSource[],
@@ -1260,6 +1295,8 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
   return runWithFetchDedupe(async () => {
     const metadataPromises: Promise<Metadata | null>[] = [];
     let accumulatedEntriesPromise = Promise.resolve<MetadataMergeEntry[]>([]);
+    const headDataCache: FileMetadataHeadDataCache = new Map();
+    const branchFiles = startBranchImageFiles(options, headDataCache);
 
     for (const source of options.sources) {
       const parentPromise = accumulatedEntriesPromise.then((entries) =>
@@ -1269,14 +1306,20 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       // failure before it would otherwise reject this promise unhandled. The
       // failure is still reported through `accumulatedEntriesPromise`.
       void parentPromise.catch(() => null);
-      const metadataPromise = resolveModuleMetadata(
-        source.moduleRoute,
-        source.module,
-        source.params,
-        source.searchParams,
-        parentPromise,
-        source.searchParamsObserver,
-      );
+      const resolveSource = () =>
+        resolveModuleMetadata(
+          source.moduleRoute,
+          source.module,
+          source.params,
+          source.searchParams,
+          parentPromise,
+          source.searchParamsObserver,
+        );
+      // When a file rejects, the head fails with its error (below), and no
+      // source resolves.
+      const metadataPromise = branchFiles
+        ? branchFiles.then(resolveSource, () => null)
+        : resolveSource();
       metadataPromises.push(metadataPromise);
       void metadataPromise.catch(() => null);
 
@@ -1290,6 +1333,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       accumulatedEntriesPromise,
       Promise.all(metadataPromises),
     ]);
+    await branchFiles;
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
       return metadata || source.includeWhenEmpty
@@ -1307,6 +1351,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
       metadataSources,
       options,
+      headDataCache,
     );
   });
 }
@@ -1379,30 +1424,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
-  // Next.js's resolveMetadataItems resolves every loader-tree segment's image
-  // files, in order, before accumulateMetadata calls any generateMetadata(),
-  // so a file that rejects fails the head first, and no generateMetadata()
-  // runs. Only a dynamic file can reject.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
-  const fileSegments = options.fileMetadataRouteSegments ?? routeSegments;
-  const branchFiles =
-    applyFileBasedMetadata &&
-    !options.fallbackOnFileMetadataError &&
-    options.metadataRoutes.some(
-      (file) =>
-        file.isDynamic &&
-        DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
-        (!file.routeSegments || routeSegmentsApply(fileSegments, file.routeSegments)),
-    )
-      ? applyFileBasedMetadata(
-          null,
-          options.routePath,
-          options.fileMetadataParams ?? options.params,
-          options.metadataRoutes,
-          { branchFiles: true, headDataCache, routeSegments: fileSegments },
-        )
-      : null;
-  void branchFiles?.catch(() => null);
+  const branchFiles = startBranchImageFiles(options, headDataCache);
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
