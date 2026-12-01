@@ -57,6 +57,11 @@ type FileBasedMetadataSource = {
    * its owner's and its `@name`. Its `routeSegments` are relative to the slot.
    */
   slotSegments?: readonly string[];
+  /**
+   * An HTTP-access convention appended at a slot's leaf: that slot's segments.
+   * It ranks file images by loader-tree item, never gives them its metadataBase.
+   */
+  leafSlotSegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -391,19 +396,23 @@ function getMetadataSourceForRoute(
  * attaches them to both), in loader-tree order: `children` before the named
  * slots. So the file merges with the last source at or above its segment, a
  * slot's sources placed at their slot's directory. -1 when none applies.
+ * With `rankByLeaf`, a convention appended at a slot's leaf counts as part
+ * of that slot's branch: it orders the items, but the images merge before it.
  */
 function getSocialImageMergeIndex(
   route: MetadataFileRoute,
   sources: readonly FileBasedMetadataSource[],
+  rankByLeaf = false,
 ): number {
   if (!route.routeSegments) return -1;
+  const sourceSegments = (source: FileBasedMetadataSource) =>
+    (rankByLeaf ? source.leafSlotSegments : undefined) ??
+    source.slotSegments ??
+    source.routeSegments;
   let mergeIndex = sources.length - 1;
   while (
     mergeIndex >= 0 &&
-    !routeSegmentsApply(
-      route.routeSegments,
-      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
-    )
+    !routeSegmentsApply(route.routeSegments, sourceSegments(sources[mergeIndex]))
   ) {
     mergeIndex--;
   }
@@ -426,7 +435,7 @@ function selectLastMergedSocialRoutes(
 ): MetadataFileRoute[] {
   const sources = options?.metadataSources;
   if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
-  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources));
+  const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources, true));
   const lastIndex = Math.max(...mergeIndexes);
   return keepDeepestRoutes(routes.filter((_, index) => mergeIndexes[index] === lastIndex));
 }

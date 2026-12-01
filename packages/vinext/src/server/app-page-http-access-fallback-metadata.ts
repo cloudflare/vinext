@@ -99,25 +99,21 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // metadata places it by the slot's own place in the tree, as its layouts.
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
   // A leaf appended in a slot's branch stays in that branch whichever
-  // convention fills it, so a file image of the children branch never merges
-  // after the slot's.
+  // convention fills it, so a file image of the children branch never ranks
+  // after the slot's. It only orders the images: they merge before the leaf,
+  // so their metadataBase never comes from it.
   const createBoundarySource = (
     module: TModule,
     leafSlotSegments?: readonly string[],
-  ): OrderedAppPageMetadataSource<TModule> => {
-    const slotSegments = leafSlotSegments ?? activeBoundarySlotSegments;
-    return {
-      includeWhenEmpty: true,
-      module,
-      moduleRoute: createAppMetadataModuleRoute(
-        activeBoundaryRouteSegments,
-        options.errorConvention,
-      ),
-      params: activeBoundaryParams,
-      routeSegments: activeBoundaryRouteSegments,
-      ...(slotSegments ? { slotSegments } : {}),
-    };
-  };
+  ): OrderedAppPageMetadataSource<TModule> => ({
+    includeWhenEmpty: true,
+    module,
+    moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
+    params: activeBoundaryParams,
+    routeSegments: activeBoundaryRouteSegments,
+    ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
+    ...(leafSlotSegments ? { leafSlotSegments } : {}),
+  });
   const appendFallbackLeaf = (leafSlotSegments?: readonly string[]) => {
     if (fallbackLeafMode === "final") {
       plan.push({

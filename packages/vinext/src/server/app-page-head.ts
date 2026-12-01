@@ -60,6 +60,7 @@ type AppPageHeadSource = {
   metadata: Metadata | null;
   routeSegments: readonly string[];
   slotSegments?: readonly string[];
+  leafSlotSegments?: readonly string[];
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -73,6 +74,11 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   searchParamsObserver?: ThenableParamsObserver;
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /**
+   * An HTTP-access convention appended at a slot's leaf: that slot's place in
+   * the tree. It orders file images only, never gives them its metadataBase.
+   */
+  leafSlotSegments?: readonly string[];
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -1219,6 +1225,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
+              ...(source.leafSlotSegments ? { leafSlotSegments: source.leafSlotSegments } : {}),
             },
           ]
         : [];

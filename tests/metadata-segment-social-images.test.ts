@@ -675,4 +675,52 @@ describe("file images of several loader-tree items", () => {
     );
     expect(html).not.toContain("settings-og.png");
   });
+
+  // The inherited boundary only fills the slot's leaf: the slot's file images
+  // merge at their own item, before it, so they keep the slot's metadataBase.
+  it("keeps the slot's metadataBase on its images when an inherited boundary sets another", async () => {
+    const routeSegments = ["dashboard", "settings"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layout: { metadata: { metadataBase: new URL("https://alpha.example") } },
+          layoutIndex: 0,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["settings"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: {
+        metadata: { metadataBase: new URL("https://boundary.example"), title: "Missing" },
+      },
+      boundaryParams: params,
+      boundaryRouteSegments: routeSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha", "settings"], "/alpha-og.png"),
+      ],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/settings",
+      routePath: "/dashboard/settings",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://alpha.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("settings-og.png");
+  });
 });
