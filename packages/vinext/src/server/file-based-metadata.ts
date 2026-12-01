@@ -206,6 +206,24 @@ function selectDeepestRoutes(
   );
 }
 
+/**
+ * The favicon or manifest files of the app directory itself. Next.js collects
+ * them only for the root layout and page (discover.ts's
+ * createStaticMetadataFromRoute with isRootLayoutOrRootPage), so the ones in a
+ * parallel slot or a route group folder never reach the head.
+ */
+function selectAppRootRoutes(
+  metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
+  kind: "favicon" | "manifest",
+  routePath: string,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+): MetadataFileRoute[] {
+  return selectApplicableRoutes(metadataRoutes, kind, routePath, params, routeSegments).filter(
+    (route) => !route.routeSegments || route.routeSegments.length === 0,
+  );
+}
+
 function isStringOrUrl(value: unknown): value is string | URL {
   return typeof value === "string" || (typeof value === "object" && value instanceof URL);
 }
@@ -488,13 +506,15 @@ function getSocialImageMergeOrder(
  * The file image routes Next.js keeps: those of the last loader-tree item
  * they merge with, then the deepest within it. Next.js walks the tree
  * depth-first, the whole `children` branch before the named slots, and its
- * mergeStaticMetadata assigns target.openGraph / target.twitter with each
- * item's own image list. So a later item's files, like a parallel slot's,
- * replace an earlier one's whatever their depth, while one directory's files
- * combine. This runs before the explicit-images filter: a later item with
- * its own `images` keeps them over an earlier item's files.
+ * mergeStaticMetadata assigns target.openGraph / target.twitter, and
+ * leafSegmentStaticIcons.icon / .apple, with each item's own image list. So a
+ * later item's files, like a parallel slot's, replace an earlier one's
+ * whatever their depth, while one directory's files combine. This runs before
+ * the explicit-images and explicit-icons filters: a later item with its own
+ * `images` keeps them over an earlier item's files, and any resolved `icons`
+ * keeps out every icon file.
  */
-function selectLastMergedSocialRoutes(
+function selectLastMergedImageRoutes(
   routes: MetadataFileRoute[],
   options: FileBasedMetadataOptions | undefined,
 ): MetadataFileRoute[] {
@@ -911,26 +931,20 @@ export async function applyFileBasedMetadata(
   }
 
   const routeSegments = options?.routeSegments ?? null;
-  const faviconRoutes = selectDeepestRoutes(
+  const faviconRoutes = selectAppRootRoutes(
     metadataRoutes,
     "favicon",
     routePath,
     params,
     routeSegments,
   );
-  const iconRoutes = selectDeepestRoutes(
-    metadataRoutes,
-    "icon",
-    routePath,
-    params,
-    routeSegments,
+  const iconRoutes = selectLastMergedImageRoutes(
+    selectApplicableRoutes(metadataRoutes, "icon", routePath, params, routeSegments),
+    options,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
-  const appleRoutes = selectDeepestRoutes(
-    metadataRoutes,
-    "apple",
-    routePath,
-    params,
-    routeSegments,
+  const appleRoutes = selectLastMergedImageRoutes(
+    selectApplicableRoutes(metadataRoutes, "apple", routePath, params, routeSegments),
+    options,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
   const applicableOpenGraphRoutes = selectApplicableRoutes(
     metadataRoutes,
@@ -946,10 +960,10 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   );
-  const openGraphRoutes = selectLastMergedSocialRoutes(applicableOpenGraphRoutes, options).filter(
+  const openGraphRoutes = selectLastMergedImageRoutes(applicableOpenGraphRoutes, options).filter(
     (route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata),
   );
-  const twitterRoutes = selectLastMergedSocialRoutes(applicableTwitterRoutes, options).filter(
+  const twitterRoutes = selectLastMergedImageRoutes(applicableTwitterRoutes, options).filter(
     (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
   );
   // Next.js's collectMetadata resolves each item's image files, in
@@ -975,7 +989,7 @@ export async function applyFileBasedMetadata(
         .sort((left, right) => left.order - right.order)
         .map(({ route }) => route)
     : socialRoutes;
-  const manifestRoutes = selectDeepestRoutes(
+  const manifestRoutes = selectAppRootRoutes(
     metadataRoutes,
     "manifest",
     routePath,

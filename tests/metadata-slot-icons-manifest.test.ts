@@ -1,0 +1,229 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  resolveActiveParallelRouteHeadInputs,
+  resolveAppPageHead,
+} from "../packages/vinext/src/server/app-page-head.js";
+import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
+import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
+import { renderMetadataToHtml } from "../packages/vinext/src/shims/metadata.js";
+
+function metadataFile(
+  type: "favicon" | "icon" | "apple-icon" | "manifest",
+  routeSegments: string[],
+  servedUrl: string,
+  sizes?: string,
+): MetadataFileRoute {
+  const kind = type === "apple-icon" ? "apple" : type;
+  const visibleSegments = routeSegments.filter(
+    (segment) => !segment.startsWith("@") && !segment.startsWith("("),
+  );
+  return {
+    type,
+    isDynamic: false,
+    filePath: `/app/${routeSegments.join("/")}${servedUrl}`,
+    routePrefix: visibleSegments.length > 0 ? `/${visibleSegments.join("/")}` : "",
+    routeSegments,
+    servedUrl,
+    contentType: type === "manifest" ? "application/manifest+json" : "image/png",
+    headData:
+      kind === "manifest"
+        ? { kind, href: servedUrl }
+        : { kind, href: servedUrl, type: "image/png", sizes },
+  };
+}
+
+/**
+ * The head of a page at `routeSegments` whose deepest layout owns an @alpha
+ * and a @beta slot, each rendering its own page.
+ */
+async function resolveHead(options: {
+  routeSegments: string[];
+  layoutTreePositions: number[];
+  layoutModules: Record<string, unknown>[];
+  metadataRoutes: MetadataFileRoute[];
+  slots?: string[];
+}): Promise<string> {
+  const { routeSegments, layoutTreePositions } = options;
+  const params = {};
+  const slotNames = options.slots ?? ["alpha", "beta"];
+  const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params,
+    routeSegments,
+    slots: Object.fromEntries(
+      slotNames.map((name) => [
+        name,
+        { layoutIndex: layoutTreePositions.length - 1, page: { metadata: {} }, routeSegments: [] },
+      ]),
+    ),
+  }).map((input) => input.head);
+  const pathname = `/${routeSegments.filter((segment) => !segment.startsWith("(")).join("/")}`;
+  const result = await resolveAppPageHead<Record<string, unknown>>({
+    applyFileBasedMetadata,
+    layoutModules: options.layoutModules,
+    layoutTreePositions,
+    metadataRoutes: options.metadataRoutes,
+    pageModule: { metadata: { title: "Page" } },
+    parallelRoutes,
+    params,
+    pathname,
+    routePath: pathname,
+    routeSegments,
+  });
+  return renderMetadataToHtml(result.metadata as never);
+}
+
+// Next.js 16.2.7 (`next build --webpack` and Turbopack) renders, for
+// app/dashboard/{layout,page}.js with @alpha and @beta slots that each have
+// icon.png and apple-icon.png, only @beta's icon and apple-touch-icon links.
+// mergeStaticMetadata (lib/metadata/resolve-metadata.ts) assigns
+// leafSegmentStaticIcons.icon / .apple with each loader-tree item's own files,
+// so the last item (children, then the slots) wins, and accumulateMetadata
+// adds them only when no `icons` metadata was resolved.
+describe("icon files of several loader-tree items", () => {
+  const dashboard = {
+    routeSegments: ["dashboard"],
+    layoutTreePositions: [0, 1],
+  };
+
+  it("keeps only the later slot's icon and apple-icon", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [
+        metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png", "16x16"),
+        metadataFile("icon", ["dashboard", "@beta"], "/dashboard/beta-icon.png", "32x32"),
+        metadataFile("apple-icon", ["dashboard", "@alpha"], "/dashboard/alpha-apple.png", "48x48"),
+        metadataFile("apple-icon", ["dashboard", "@beta"], "/dashboard/beta-apple.png", "64x64"),
+      ],
+    });
+
+    expect(html).toContain(
+      '<link rel="icon" href="/dashboard/beta-icon.png" type="image/png" sizes="32x32">',
+    );
+    expect(html).toContain(
+      '<link rel="apple-touch-icon" href="/dashboard/beta-apple.png" type="image/png" sizes="64x64">',
+    );
+    expect(html).not.toContain("alpha-icon.png");
+    expect(html).not.toContain("alpha-apple.png");
+  });
+
+  it("picks the icon and the apple-icon each from the last item that has one", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [
+        metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png"),
+        metadataFile("apple-icon", ["dashboard", "@alpha"], "/dashboard/alpha-apple.png"),
+        metadataFile("apple-icon", ["dashboard", "@beta"], "/dashboard/beta-apple.png"),
+      ],
+    });
+
+    expect(html).toContain('<link rel="icon" href="/dashboard/alpha-icon.png"');
+    expect(html).toContain('<link rel="apple-touch-icon" href="/dashboard/beta-apple.png"');
+    expect(html).not.toContain("alpha-apple.png");
+  });
+
+  it("keeps every icon file of the later slot's directory", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [
+        metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png"),
+        metadataFile("icon", ["dashboard", "@beta"], "/dashboard/beta-icon.png"),
+        metadataFile("icon", ["dashboard", "@beta"], "/dashboard/beta-icon2.png"),
+      ],
+    });
+
+    expect(html).toContain('<link rel="icon" href="/dashboard/beta-icon.png"');
+    expect(html).toContain('<link rel="icon" href="/dashboard/beta-icon2.png"');
+    expect(html).not.toContain("alpha-icon.png");
+  });
+
+  it("lets a slot's icon replace the children page directory's", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [
+        metadataFile("icon", ["dashboard"], "/dashboard/icon.png"),
+        metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png"),
+      ],
+      slots: ["alpha"],
+    });
+
+    expect(html).toContain('<link rel="icon" href="/dashboard/alpha-icon.png"');
+    expect(html).not.toContain('href="/dashboard/icon.png"');
+  });
+
+  it("renders no icon file when a layout sets icons", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: { icons: "/explicit.png" } }],
+      metadataRoutes: [
+        metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png"),
+        metadataFile("icon", ["dashboard", "@beta"], "/dashboard/beta-icon.png"),
+      ],
+    });
+
+    expect(html).toContain('<link rel="icon" href="/explicit.png">');
+    expect(html).not.toContain("alpha-icon.png");
+    expect(html).not.toContain("beta-icon.png");
+  });
+});
+
+// Next.js 16.2.7 (both bundlers) collects favicon.ico and manifest.json only
+// for the root layout and page (build/webpack/loaders/metadata/discover.ts,
+// createStaticMetadataFromRoute with isRootLayoutOrRootPage). With them only in
+// app/@alpha, app/@beta and app/(g), it renders no favicon or manifest link;
+// in app/ itself, it renders both.
+describe("favicon and manifest files outside the app directory itself", () => {
+  const root = { routeSegments: [], layoutTreePositions: [0], layoutModules: [{ metadata: {} }] };
+
+  it("renders neither slot's manifest or favicon", async () => {
+    const html = await resolveHead({
+      ...root,
+      metadataRoutes: [
+        metadataFile("manifest", ["@alpha"], "/alpha-manifest.json"),
+        metadataFile("manifest", ["@beta"], "/beta-manifest.json"),
+        metadataFile("favicon", ["@alpha"], "/alpha-favicon.ico"),
+        metadataFile("favicon", ["@beta"], "/beta-favicon.ico"),
+      ],
+    });
+
+    expect(html).not.toContain('rel="manifest"');
+    expect(html).not.toContain("favicon.ico");
+  });
+
+  it("renders no route group's manifest or favicon", async () => {
+    const html = await resolveHead({
+      routeSegments: ["(g)", "grp"],
+      layoutTreePositions: [0],
+      layoutModules: [{ metadata: {} }],
+      metadataRoutes: [
+        metadataFile("manifest", ["(g)"], "/manifest.json"),
+        metadataFile("favicon", ["(g)"], "/favicon.ico"),
+      ],
+      slots: [],
+    });
+
+    expect(html).not.toContain('rel="manifest"');
+    expect(html).not.toContain("favicon.ico");
+  });
+
+  it("renders the app directory's manifest and favicon alongside the slots'", async () => {
+    const html = await resolveHead({
+      ...root,
+      metadataRoutes: [
+        metadataFile("manifest", [], "/manifest.json"),
+        metadataFile("favicon", [], "/favicon.ico"),
+        metadataFile("manifest", ["@alpha"], "/alpha-manifest.json"),
+        metadataFile("favicon", ["@alpha"], "/alpha-favicon.ico"),
+      ],
+    });
+
+    expect(html).toContain('<link rel="manifest" href="/manifest.json">');
+    expect(html).toContain('<link rel="icon" href="/favicon.ico"');
+    expect(html).not.toContain("alpha-manifest.json");
+    expect(html).not.toContain("alpha-favicon.ico");
+  });
+});
