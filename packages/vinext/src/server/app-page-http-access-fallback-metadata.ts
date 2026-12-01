@@ -10,6 +10,7 @@ import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./ap
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
   resolveOrderedAppPageMetadata,
+  resolveParallelRouteSourceDirectory,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
   type ApplyAppPageFileBasedMetadata,
@@ -140,6 +141,14 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const layoutParams = parallelRoute.layoutParams ?? [];
 
     for (const [index, layoutModule] of layoutModules.entries()) {
+      // A slot's routeSegments are relative to it, so file-based metadata
+      // places its sources by their own directory in the tree, or the slot's.
+      const slotSegments =
+        resolveParallelRouteSourceDirectory(
+          parallelRoute,
+          routeSegments,
+          layoutTreePositions[index] ?? 0,
+        ) ?? parallelRoute.slotSegments;
       plan.push({
         kind: "source",
         source: {
@@ -160,9 +169,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
               parallelParams,
             ),
           routeSegments: parallelRouteSegments,
-          // A slot's routeSegments are relative to it, so file-based metadata
-          // places its sources by the slot's own place in the tree.
-          ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+          ...(slotSegments ? { slotSegments } : {}),
         },
       });
     }

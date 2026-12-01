@@ -95,6 +95,11 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
   moduleRoutePrefixSegments?: readonly string[] | null;
   moduleRouteSegments?: readonly string[] | null;
   pageModule?: TModule | null;
+  /**
+   * The page's tree position below the slot's directory, route groups
+   * included, in the coordinates of `layoutTreePositions`.
+   */
+  pageTreePosition?: number | null;
   params?: AppPageParams | null;
   routeSegments?: readonly string[] | null;
   /**
@@ -552,6 +557,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               layoutsBesidePage: layoutTreePositions.map(
                 (treePosition) => treePosition >= pageTreePosition,
               ),
+              pageTreePosition,
             }),
         layoutTreePositions,
         pageModule: slot.page,
@@ -978,6 +984,38 @@ function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
   });
 }
 
+/** A route group whose name a slot's segments don't report. */
+const UNNAMED_ROUTE_GROUP = "()";
+
+/**
+ * A slot branch source's own directory in the app tree, for file-based
+ * metadata: the slot's directory, then the slot's segments down to the
+ * source's tree position. A slot page at its owner's URL reports no segments
+ * for the route groups above it, which its tree positions count, so each
+ * stays an unnamed group: still a directory below the slot's own.
+ *
+ * `undefined` for an intercept, whose segments are its source page's absolute
+ * ones, with no place per layout: its sources stay at the slot's directory.
+ */
+export function resolveParallelRouteSourceDirectory(
+  parallelRoute: Pick<
+    AppPageHeadParallelRoute,
+    "moduleRouteSegments" | "routeSegments" | "slotSegments"
+  >,
+  fallbackRouteSegments: readonly string[],
+  treePosition: number,
+): readonly string[] | undefined {
+  const { slotSegments } = parallelRoute;
+  const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
+  if (!slotSegments || routeSegmentsApply(routeSegments, slotSegments)) return undefined;
+  const segments = (parallelRoute.moduleRouteSegments ?? routeSegments).slice(0, treePosition);
+  return [
+    ...slotSegments,
+    ...segments,
+    ...Array.from({ length: treePosition - segments.length }, () => UNNAMED_ROUTE_GROUP),
+  ];
+}
+
 function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
   fallbackParams: AppPageParams,
@@ -989,17 +1027,14 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   const moduleRouteSegments = parallelRoute.moduleRouteSegments ?? routeSegments;
   const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
   const layoutParams = parallelRoute.layoutParams ?? [];
-  // A slot's segments are relative to its directory, so each source's own
-  // directory is below it. An intercept's report its source page's absolute
-  // segments instead, with no place per layout, so its sources stay at the
-  // slot's directory.
-  const { slotSegments } = parallelRoute;
-  const directory =
-    slotSegments && !routeSegmentsApply(routeSegments, slotSegments)
-      ? (depth: number) => ({
-          directorySegments: [...slotSegments, ...moduleRouteSegments.slice(0, depth)],
-        })
-      : () => ({});
+  const directory = (treePosition: number) => {
+    const directorySegments = resolveParallelRouteSourceDirectory(
+      parallelRoute,
+      routeSegments,
+      treePosition,
+    );
+    return directorySegments ? { directorySegments } : {};
+  };
   const segments = getParallelRouteModules(parallelRoute).map(
     (module, index): AppPageHeadSegment<TModule> => ({
       ...directory(layoutTreePositions[index] ?? 0),
@@ -1020,7 +1055,7 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   );
   if (parallelRoute.pageModule) {
     segments.push({
-      ...directory(moduleRouteSegments.length),
+      ...directory(Math.max(moduleRouteSegments.length, parallelRoute.pageTreePosition ?? 0)),
       module: parallelRoute.pageModule,
       moduleRoute: createAppMetadataModuleRoute(
         [...moduleRoutePrefixSegments, ...moduleRouteSegments],

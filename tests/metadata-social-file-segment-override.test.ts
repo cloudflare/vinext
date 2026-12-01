@@ -178,4 +178,81 @@ describe("slot opengraph-image files in loader-tree order", () => {
     );
     expect(html).not.toContain("/a/b/opengraph-image.png");
   });
+
+  // A slot page at its owner's URL reports no segments for the route group it
+  // sits in, but the group is still a loader-tree segment below the slot's.
+  it("a slot page in a route group replaces the slot root's file", async () => {
+    const routeSegments: string[] = [];
+    const layoutTreePositions = [0];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        modal: {
+          layoutIndex: 0,
+          page: { metadata: { openGraph: { title: "Modal" } } }, // app/@modal/(group)/page
+          pageTreePosition: 1,
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [openGraphFile(["@modal"], "/modal-og.png")],
+      pageModule: { metadata: {} }, // app/page
+      parallelRoutes,
+      params: {},
+      pathname: "/",
+      routePath: "/",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:title" content="Modal">');
+    expect(html).not.toContain("og:image");
+  });
+
+  it("the not-found head: a nested slot layout's openGraph.images wins over the slot root's file", async () => {
+    const routeSegments = ["photo"];
+    const layoutTreePositions = [0];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        modal: {
+          // app/@modal/photo/layout
+          configLayouts: [{ metadata: { openGraph: { images: ["https://example.com/x.png"] } } }],
+          configLayoutTreePositions: [1],
+          layoutIndex: 0,
+          page: { metadata: { title: "Photo" } }, // app/@modal/photo/page
+          routeSegments: ["photo"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [openGraphFile(["@modal"], "/modal-og.png")],
+      parallelBranches,
+      params: {},
+      pathname: "/photo",
+      routePath: "/photo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain('<meta property="og:image" content="https://example.com/x.png">');
+    expect(html).not.toContain("modal-og.png");
+  });
 });
