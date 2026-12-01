@@ -61,9 +61,10 @@ type FileBasedMetadataSource = {
   leafBoundary?: boolean;
   /**
    * A leaf boundary's branch leaf directory, which the walk steps through at
-   * that boundary's place even when no source sits there.
+   * that boundary's place even when no source sits there; null for a leaf
+   * that walks none, a slot's `__DEFAULT__`.
    */
-  leafSegments?: readonly string[];
+  leafSegments?: readonly string[] | null;
   routeSegments: readonly string[];
   metadata: Metadata | null;
   /**
@@ -416,9 +417,17 @@ function getMetadataSourceForRoute(
     return null;
   }
 
+  // A slot's file belongs to its slot's sources, placed by their directory
+  // in the tree: `children` ones with the same URL segments aren't its own.
+  const fileSegments = route.routeSegments;
+  const inSlot = fileSegments.some((segment) => segment.startsWith("@"));
   for (let index = options.metadataSources.length - 1; index >= 0; index--) {
     const source = options.metadataSources[index];
-    if (routeSegmentsApplyWithParallelSlots(source.routeSegments, route.routeSegments)) {
+    if (
+      inSlot
+        ? routeSegmentsApply(getSourceDirectory(source), fileSegments)
+        : routeSegmentsApplyWithParallelSlots(source.routeSegments, fileSegments)
+    ) {
       return source.metadata;
     }
   }
@@ -468,6 +477,7 @@ function sourceWalksDirectory(
   source: FileBasedMetadataSource,
   segments: readonly string[],
 ): boolean {
+  if (source.leafSegments === null) return false;
   return routeSegmentsApply(source.leafSegments ?? getSourceDirectory(source), segments);
 }
 
@@ -492,7 +502,11 @@ function getSocialImageMergePosition(
   sources: readonly FileBasedMetadataSource[],
 ): number {
   let position = 0;
+  // A source below the directory, or a leaf boundary whose branch leaf is at
+  // or below it: the walk reaches the leaf, merging its files, right before
+  // the boundary.
   const below = sources.findIndex((source) => {
+    if (source.leafSegments) return routeSegmentsApply(source.leafSegments, fileSegments);
     const directory = getSourceDirectory(source);
     return directory.length > fileSegments.length && routeSegmentsApply(directory, fileSegments);
   });

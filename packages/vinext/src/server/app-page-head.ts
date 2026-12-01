@@ -75,9 +75,10 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   leafBoundary?: boolean;
   /**
    * The directory of the branch leaf a leaf boundary is appended at, which
-   * the walk steps through there even without a source of its own.
+   * the walk steps through there even without a source of its own; null for
+   * a leaf that walks none, a slot's `__DEFAULT__`.
    */
-  leafSegments?: readonly string[];
+  leafSegments?: readonly string[] | null;
   module: TModule;
   moduleRoute: string;
   params: AppPageParams;
@@ -1391,7 +1392,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         ? [
             {
               ...(source.leafBoundary ? { leafBoundary: true } : {}),
-              ...(source.leafSegments ? { leafSegments: source.leafSegments } : {}),
+              ...(source.leafSegments !== undefined ? { leafSegments: source.leafSegments } : {}),
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),

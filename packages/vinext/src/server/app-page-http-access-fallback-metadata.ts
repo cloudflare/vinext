@@ -71,7 +71,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   const routeSegments = options.routeSegments ?? [];
   const plan: (
     | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf"; leafSegments: readonly string[] | undefined }
+    | { kind: "fallback-leaf"; leafSegments: readonly string[] | null | undefined }
   )[] = [];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
@@ -101,19 +101,20 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
   const createBoundarySource = (
     module: TModule,
-    leafSegments: readonly string[] | undefined,
+    leafSegments: readonly string[] | null | undefined,
   ): OrderedAppPageMetadataSource<TModule> => ({
     includeWhenEmpty: true,
     leafBoundary: true,
-    ...(leafSegments ? { leafSegments } : {}),
+    ...(leafSegments !== undefined ? { leafSegments } : {}),
     module,
     moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
     params: activeBoundaryParams,
     routeSegments: activeBoundaryRouteSegments,
     ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
   });
-  // `leafSegments`: the directory of the branch's leaf it's appended at.
-  const appendFallbackLeaf = (leafSegments: readonly string[] | undefined) => {
+  // `leafSegments`: the directory of the branch's leaf it's appended at, null
+  // for a leaf that walks none, undefined when it isn't known.
+  const appendFallbackLeaf = (leafSegments: readonly string[] | null | undefined) => {
     if (fallbackLeafMode === "final") {
       plan.push({ kind: "fallback-leaf", leafSegments });
       return;
@@ -204,7 +205,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
             routeSegments,
             Math.max(parallelModuleRouteSegments.length, parallelRoute.pageTreePosition ?? 0),
           )
-        : undefined,
+        : null,
     );
   }
 
