@@ -780,6 +780,33 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(html).not.toContain("twitter:image");
   });
 
+  // Next.js's collectMetadata resolves every loader-tree item's
+  // staticFilesMetadata before mergeStaticMetadata replaces an earlier
+  // item's images, so an earlier slot's generateImageMetadata() still runs.
+  it("still runs an earlier slot's replaced generateImageMetadata", async () => {
+    const generateImageMetadata = vi.fn(() => {
+      throw new Error("alpha generateImageMetadata failed");
+    });
+    const alphaImage: MetadataFileRoute = {
+      ...emptyGeneratedImage("opengraph-image", ["dashboard", "@alpha"]),
+      module: { default: () => null, generateImageMetadata },
+    };
+
+    await expect(
+      resolveDashboardHead({
+        metadataRoutes: [
+          alphaImage,
+          slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+        ],
+        slots: {
+          alpha: { page: { metadata: { title: "Alpha" } } },
+          beta: { page: { metadata: { title: "Beta" } } },
+        },
+      }),
+    ).rejects.toThrow("alpha generateImageMetadata failed");
+    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+  });
+
   // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
   // segment, which carries none of the slot directory's files, so its leaf
   // never puts the slot's images after the children branch's.

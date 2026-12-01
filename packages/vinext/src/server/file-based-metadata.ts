@@ -919,14 +919,37 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
-  const openGraphRoutes = selectLastMergedSocialRoutes(
-    selectApplicableRoutes(metadataRoutes, "openGraph", routePath, params, routeSegments),
-    options,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata));
-  const twitterRoutes = selectLastMergedSocialRoutes(
-    selectApplicableRoutes(metadataRoutes, "twitter", routePath, params, routeSegments),
-    options,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata));
+  const applicableOpenGraphRoutes = selectApplicableRoutes(
+    metadataRoutes,
+    "openGraph",
+    routePath,
+    params,
+    routeSegments,
+  );
+  const applicableTwitterRoutes = selectApplicableRoutes(
+    metadataRoutes,
+    "twitter",
+    routePath,
+    params,
+    routeSegments,
+  );
+  const openGraphRoutes = selectLastMergedSocialRoutes(applicableOpenGraphRoutes, options).filter(
+    (route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata),
+  );
+  const twitterRoutes = selectLastMergedSocialRoutes(applicableTwitterRoutes, options).filter(
+    (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
+  );
+  // Next.js's collectMetadata resolves each item's image files before
+  // mergeStaticMetadata replaces an earlier item's, so a replaced slot's
+  // generateImageMetadata() still runs, and its errors still surface. Resolve
+  // the deepest applicable files too, through the head's cache, so the kept
+  // ones run once.
+  const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
+  const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
+  const replacedSocialRoutes = [
+    ...keepDeepestRoutes(applicableOpenGraphRoutes),
+    ...keepDeepestRoutes(applicableTwitterRoutes),
+  ];
   const manifestRoutes = selectDeepestRoutes(
     metadataRoutes,
     "manifest",
@@ -948,9 +971,10 @@ export async function applyFileBasedMetadata(
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
     resolveHeadDataList(iconRoutes, params, options?.headDataCache),
     resolveHeadDataList(appleRoutes, params, options?.headDataCache),
-    resolveSocialHeadDataList(openGraphRoutes, params, options, metadata),
-    resolveSocialHeadDataList(twitterRoutes, params, options, metadata),
+    resolveSocialHeadDataList(openGraphRoutes, params, socialOptions, metadata),
+    resolveSocialHeadDataList(twitterRoutes, params, socialOptions, metadata),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
+    resolveHeadDataList(replacedSocialRoutes, params, headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.
