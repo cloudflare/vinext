@@ -1906,14 +1906,14 @@ describe("app page head resolution", () => {
       "Beside",
     ]);
     // `/social/child`: they wrap a deeper page's titles, and `parent` holds
-    // each title as `{ absolute, template }`.
+    // each title as `{ absolute, template }`, and twitter its resolved card.
     expect(await resolveSocialTitles(["social", "child"], [[1, social]], titled("Child"))).toEqual([
       "Child | OG",
       "Child | TW",
     ]);
     expect(seenTitles.at(-1)).toEqual([
       { title: { absolute: "OG Default", template: "%s | OG" }, url: null },
-      { title: { absolute: "TW Default", template: "%s | TW" } },
+      { card: "summary", title: { absolute: "TW Default", template: "%s | TW" } },
     ]);
     // `/social/inherit`: a page without them shows the layout's defaults.
     expect(await resolveSocialTitles(["social", "inherit"], [[1, social]], {})).toEqual([

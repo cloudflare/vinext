@@ -1,4 +1,4 @@
-import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
+import { resolveSocialImages, withTwitterCard, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
@@ -890,7 +890,9 @@ export async function applyFileBasedMetadata(
   if (twitterRoutes.length > 0) {
     const images = buildSocialImages(twitterHeadData);
     if (images.length > 0 || nextMetadata.twitter || nextMetadata.openGraph) {
-      nextMetadata.twitter = { ...nextMetadata.twitter, images };
+      // Like Next.js's mergeStaticMetadata, which re-resolves
+      // `{ ...target.twitter, images }`: a card already picked stays.
+      nextMetadata.twitter = withTwitterCard({ ...nextMetadata.twitter, images });
     }
   }
 

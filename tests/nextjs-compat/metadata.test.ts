@@ -251,6 +251,43 @@ describe("Next.js compat: metadata", () => {
     );
   });
 
+  // ── Social image descriptor tags ─────────────────────────────
+  // Next.js 16.2.7 (dist/lib/metadata/metadata.js) renders `secureUrl` on
+  // image descriptors. Its per-image order is url, secure_url, type, width,
+  // height, alt for openGraph, and url, alt, secure_url, type, width, height
+  // for twitter.
+
+  function socialImageTags(html: string, prefix: "og:image" | "twitter:image"): string[] {
+    return Array.from(
+      html.matchAll(/<meta\s+(?:property|name)="([^"]*)"\s+content="([^"]*)"/g),
+      (match) => `${match[1]}=${match[2]}`,
+    ).filter((tag) => tag.startsWith(prefix));
+  }
+
+  it("should render og:image:secure_url in Next.js tag order", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-opengraph-image-secure-url");
+    expect(socialImageTags(html, "og:image")).toEqual([
+      "og:image=http://example.com/og.png",
+      "og:image:secure_url=https://example.com/og.png",
+      "og:image:type=image/png",
+      "og:image:width=1200",
+      "og:image:height=630",
+      "og:image:alt=OG image",
+    ]);
+  });
+
+  it("should render twitter:image:secure_url in Next.js tag order", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-opengraph-image-secure-url");
+    expect(socialImageTags(html, "twitter:image")).toEqual([
+      "twitter:image=http://example.com/tw.png",
+      "twitter:image:alt=Twitter image",
+      "twitter:image:secure_url=https://example.com/tw.png",
+      "twitter:image:type=image/png",
+      "twitter:image:width=1200",
+      "twitter:image:height=630",
+    ]);
+  });
+
   // ── OpenGraph videos and audio ───────────────────────────────
   // Next.js accepts a single entry or an array, where each entry is a string,
   // a URL, or a descriptor. Expected tags were captured from next@16.2.7, which
@@ -347,6 +384,29 @@ describe("Next.js compat: metadata", () => {
     expect(html).toMatch(
       /meta\s+name="twitter:image"\s+content="https:\/\/twitter\.com\/image\.png"/,
     );
+  });
+
+  // Next.js 16.2.7 picks twitter.card in resolveTwitter as each segment
+  // resolves (lib/metadata/resolvers/resolve-opengraph.ts). Images copied in
+  // later, by postProcessMetadata's openGraph auto-fill or mergeStaticMetadata's
+  // twitter-image file, keep the card already picked (resolve-metadata.ts).
+  it("keeps twitter:card summary when openGraph images fill an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/og-images");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(/meta\s+name="twitter:image"\s+content="https:\/\/example\.com\/og\.png"/);
+  });
+
+  it("keeps twitter:card summary when a twitter-image file fills an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/file-image");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(
+      /meta\s+name="twitter:image"\s+content="[^"]*\/nextjs-compat\/metadata-twitter-card\/file-image\/twitter-image\.png/,
+    );
+  });
+
+  it("picks twitter:card summary_large_image for a twitter-image file without a twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/metadata-static");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary_large_image"/);
   });
 
   // ── Robots (complex) ────────────────────────────────────────
