@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../../helpers";
 
 type FullPrefetchState = {
   release: (() => void) | null;
@@ -282,7 +282,7 @@ test("a settled prepared prefetch commits without refetching the page", async ({
     });
     await page.goto(baseUrl);
     await waitForAppRouterHydration(page);
-    await (await settledFullResponse).finished();
+    await waitForResponseEnd(page, await settledFullResponse);
     // Preparation is CPU-local once the full response body settles.
     await page.waitForTimeout(50);
     const targetRequests: string[] = [];
