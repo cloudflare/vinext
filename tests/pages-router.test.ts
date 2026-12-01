@@ -29,6 +29,7 @@ import {
   expectRepeatedSlashRedirects,
   requestExternalRewriteHeaders,
   requestExternalRewriteWithConnectionTokens,
+  sourceVinextWorkerDeps,
   startFixtureServer,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
@@ -4714,7 +4715,11 @@ describe("Virtual server entry generation", () => {
     const testServer = await createServer({
       root: tmpDir,
       configFile: false,
-      plugins: [vinext({ appDir: tmpDir }), cloudflareModule.cloudflare({ inspectorPort: false })],
+      plugins: [
+        vinext({ appDir: tmpDir }),
+        cloudflareModule.cloudflare({ inspectorPort: false }),
+        sourceVinextWorkerDeps(),
+      ],
       resolve: {
         alias: {
           "@theme/global": aliasedCssPath,
