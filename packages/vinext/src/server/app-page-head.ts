@@ -94,6 +94,13 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
   layoutTreePositions?: readonly number[] | null;
   moduleRoutePrefixSegments?: readonly string[] | null;
   moduleRouteSegments?: readonly string[] | null;
+  /**
+   * The folders from the slot's directory to its page, as named on disk, for
+   * file-based metadata: `routeSegments` report an `@children` folder as
+   * `(__SLOT__)`, as a route group really named so, and drop the route groups
+   * above a slot page at its owner's URL.
+   */
+  pageDirectorySegments?: readonly string[] | null;
   pageModule?: TModule | null;
   /**
    * The page's tree position below the slot's directory, route groups
@@ -148,6 +155,8 @@ type AppPageHeadSlot<TModule extends AppPageHeadModule = AppPageHeadModule> = {
   /** Directory depth of the folder holding the `@slot` directory. */
   ownerTreePosition?: number | null;
   page?: TModule | null;
+  /** See {@link AppPageHeadParallelRoute.pageDirectorySegments}. */
+  pageDirectorySegments?: readonly string[] | null;
   /**
    * The active page's tree position below the slot root, route groups
    * included, in the coordinates of `configLayoutTreePositions`.
@@ -565,6 +574,9 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               pageTreePosition,
             }),
         layoutTreePositions,
+        ...(slot.pageDirectorySegments
+          ? { pageDirectorySegments: slot.pageDirectorySegments }
+          : {}),
         pageModule: slot.page,
         params: slotParams,
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
@@ -995,10 +1007,11 @@ const UNNAMED_ROUTE_GROUP = "()";
 
 /**
  * A slot branch source's own directory in the app tree, for file-based
- * metadata: the slot's directory, then the slot's segments down to the
- * source's tree position. A slot page at its owner's URL reports no segments
- * for the route groups above it, which its tree positions count, so each
- * stays an unnamed group: still a directory below the slot's own.
+ * metadata: the slot's directory, then its page's folders down to the
+ * source's tree position. Without those folders it falls back to the slot's
+ * segments, where a slot page at its owner's URL reports no segments for the
+ * route groups above it, which its tree positions count, so each stays an
+ * unnamed group: still a directory below the slot's own.
  *
  * `undefined` for an intercept, whose segments are its source page's absolute
  * ones, with no place per layout: its sources stay at the slot's directory.
@@ -1006,7 +1019,7 @@ const UNNAMED_ROUTE_GROUP = "()";
 export function resolveParallelRouteSourceDirectory(
   parallelRoute: Pick<
     AppPageHeadParallelRoute,
-    "moduleRouteSegments" | "routeSegments" | "slotSegments"
+    "moduleRouteSegments" | "pageDirectorySegments" | "routeSegments" | "slotSegments"
   >,
   fallbackRouteSegments: readonly string[],
   treePosition: number,
@@ -1014,11 +1027,11 @@ export function resolveParallelRouteSourceDirectory(
   const { slotSegments } = parallelRoute;
   const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
   if (!slotSegments || routeSegmentsApply(routeSegments, slotSegments)) return undefined;
-  // A slot's `@children` folder is reported as its virtual `(__SLOT__)`
-  // loader-tree segment; metadata files keep the folder's own name.
-  const segments = (parallelRoute.moduleRouteSegments ?? routeSegments)
-    .slice(0, treePosition)
-    .map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
+  const segments = (
+    parallelRoute.pageDirectorySegments ??
+    parallelRoute.moduleRouteSegments ??
+    routeSegments
+  ).slice(0, treePosition);
   return [
     ...slotSegments,
     ...segments,

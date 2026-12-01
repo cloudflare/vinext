@@ -322,6 +322,7 @@ describe("slot opengraph-image files in loader-tree order", () => {
           layoutIndex: 0,
           // app/@team/members/@children/page
           page: { metadata: { openGraph: { title: "Members" } } },
+          pageDirectorySegments: ["members", "@children"],
           pageTreePosition: 2,
           routeSegments: ["members", "(__SLOT__)"],
         },
@@ -362,6 +363,7 @@ describe("slot opengraph-image files in loader-tree order", () => {
           notFound: { metadata: { openGraph: { title: "Members" } } },
           notFoundTreePosition: 2,
           page: { metadata: {} }, // app/@team/members/@children/page
+          pageDirectorySegments: ["members", "@children"],
           pageTreePosition: 2,
           routeSegments: ["members", "(__SLOT__)"],
         },
@@ -388,6 +390,48 @@ describe("slot opengraph-image files in loader-tree order", () => {
     expect(html).toContain('<meta property="og:title" content="Members">');
     expect(html).toContain(
       '<meta property="og:image" content="http://localhost:3000/members/children-og.png">',
+    );
+  });
+
+  // A route group really named `(__SLOT__)` reports the same segment as an
+  // `@children` folder, so the page's own folders place it.
+  it("a file in a slot route group named (__SLOT__) merges after the page beside it", async () => {
+    // The route's own page, app/foo/(__SLOT__)/page, puts the group on its branch.
+    const routeSegments = ["foo", "(__SLOT__)"];
+    const layoutTreePositions = [0];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        modal: {
+          layoutIndex: 0,
+          // app/@modal/foo/(__SLOT__)/page
+          page: { metadata: { openGraph: { title: "Foo" } } },
+          pageDirectorySegments: ["foo", "(__SLOT__)"],
+          pageTreePosition: 2,
+          routeSegments: ["foo", "(__SLOT__)"],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [openGraphFile(["@modal", "foo", "(__SLOT__)"], "/foo/group-og.png")],
+      pageModule: { metadata: {} }, // app/foo/(__SLOT__)/page
+      parallelRoutes,
+      params: {},
+      pathname: "/foo",
+      routePath: "/foo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:title" content="Foo">');
+    expect(html).toContain(
+      '<meta property="og:image" content="http://localhost:3000/foo/group-og.png">',
     );
   });
 });
