@@ -62,6 +62,12 @@ type FileBasedMetadataSource = {
    */
   slotSegments?: readonly string[];
   /**
+   * A layout of a slot that renders its default.tsx. Next.js's `__DEFAULT__`
+   * loader-tree node holds the default page alone, so no file image merges
+   * at it.
+   */
+  unmatchedSlot?: boolean;
+  /**
    * An HTTP-access convention appended at a leaf, placed at the boundary's
    * directory (`boundarySegments`), and the branch it closes: `children` or a
    * slot, at `leafBranchSegments`, or a slot's default, which has no files.
@@ -442,6 +448,7 @@ function getSocialImageMerge(
   if (!imageSegments) return { atLeaf: false, index: -1 };
   for (let index = sources.length - 1; index >= 0; index--) {
     const source = sources[index];
+    if (source.unmatchedSlot) continue;
     if (source.fallbackLeaf) {
       const boundarySegments = source.boundarySegments ?? source.routeSegments;
       if (
@@ -468,6 +475,15 @@ function getSocialImageMerge(
   return { atLeaf: false, index: -1 };
 }
 
+/** Where a file image route merges in loader-tree order (getSocialImageMerge). */
+function getSocialImageMergeOrder(
+  route: MetadataFileRoute,
+  sources: readonly FileBasedMetadataSource[],
+): number {
+  const merge = getSocialImageMerge(route, sources);
+  return merge.index * 2 + (merge.atLeaf ? 1 : 0);
+}
+
 /**
  * The file image routes Next.js keeps: those of the last loader-tree item
  * they merge with, then the deepest within it. Next.js walks the tree
@@ -484,10 +500,7 @@ function selectLastMergedSocialRoutes(
 ): MetadataFileRoute[] {
   const sources = options?.metadataSources;
   if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
-  const mergeOrders = routes.map((route) => {
-    const merge = getSocialImageMerge(route, sources);
-    return merge.index * 2 + (merge.atLeaf ? 1 : 0);
-  });
+  const mergeOrders = routes.map((route) => getSocialImageMergeOrder(route, sources));
   const lastOrder = Math.max(...mergeOrders);
   return keepDeepestRoutes(routes.filter((_, index) => mergeOrders[index] === lastOrder));
 }
@@ -939,17 +952,29 @@ export async function applyFileBasedMetadata(
   const twitterRoutes = selectLastMergedSocialRoutes(applicableTwitterRoutes, options).filter(
     (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
   );
-  // Next.js's collectMetadata resolves each item's image files before
-  // mergeStaticMetadata replaces an earlier item's, so a replaced slot's
-  // generateImageMetadata() still runs, and its errors still surface. Resolve
-  // the deepest applicable files too, through the head's cache, so the kept
-  // ones run once.
+  // Next.js's collectMetadata resolves each item's image files, in
+  // loader-tree order and its openGraph files before its twitter files,
+  // before mergeStaticMetadata replaces an earlier item's. So a replaced
+  // slot's generateImageMetadata() still runs, before a later item's, and its
+  // errors still surface. Start the deepest applicable files too, in that
+  // order, through the head's cache, so the kept ones run once.
   const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
   const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
-  const replacedSocialRoutes = [
-    ...keepDeepestRoutes(applicableOpenGraphRoutes),
-    ...keepDeepestRoutes(applicableTwitterRoutes),
+  const socialRoutes = [
+    ...new Set([
+      ...keepDeepestRoutes(applicableOpenGraphRoutes),
+      ...openGraphRoutes,
+      ...keepDeepestRoutes(applicableTwitterRoutes),
+      ...twitterRoutes,
+    ]),
   ];
+  const sources = options?.metadataSources;
+  const orderedSocialRoutes = sources
+    ? socialRoutes
+        .map((route) => ({ order: getSocialImageMergeOrder(route, sources), route }))
+        .sort((left, right) => left.order - right.order)
+        .map(({ route }) => route)
+    : socialRoutes;
   const manifestRoutes = selectDeepestRoutes(
     metadataRoutes,
     "manifest",
@@ -964,6 +989,8 @@ export async function applyFileBasedMetadata(
     rawFaviconHeadData,
     rawIconHeadData,
     rawAppleHeadData,
+    // The social routes, started in merge order and read through the lists.
+    ,
     rawOpenGraphHeadData,
     rawTwitterHeadData,
     rawManifestHeadData,
@@ -971,10 +998,10 @@ export async function applyFileBasedMetadata(
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
     resolveHeadDataList(iconRoutes, params, options?.headDataCache),
     resolveHeadDataList(appleRoutes, params, options?.headDataCache),
+    resolveHeadDataList(orderedSocialRoutes, params, headDataCache),
     resolveSocialHeadDataList(openGraphRoutes, params, socialOptions, metadata),
     resolveSocialHeadDataList(twitterRoutes, params, socialOptions, metadata),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
-    resolveHeadDataList(replacedSocialRoutes, params, headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.

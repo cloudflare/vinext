@@ -807,40 +807,116 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(generateImageMetadata).toHaveBeenCalledTimes(1);
   });
 
+  // collectMetadata runs in loader-tree order, so @alpha's generator starts
+  // before @beta's, and the earlier branch's failure is the one reported.
+  it("runs replaced and kept generateImageMetadata in loader-tree order", async () => {
+    const calls: string[] = [];
+    const failingImage = (slot: string): MetadataFileRoute => ({
+      ...emptyGeneratedImage("opengraph-image", ["dashboard", `@${slot}`]),
+      module: {
+        default: () => null,
+        generateImageMetadata: () => {
+          calls.push(slot);
+          throw new Error(`${slot} generateImageMetadata failed`);
+        },
+      },
+    });
+
+    await expect(
+      resolveDashboardHead({
+        metadataRoutes: [failingImage("beta"), failingImage("alpha")],
+        slots: {
+          alpha: { page: { metadata: { title: "Alpha" } } },
+          beta: { page: { metadata: { title: "Beta" } } },
+        },
+      }),
+    ).rejects.toThrow("alpha generateImageMetadata failed");
+    expect(calls).toEqual(["alpha", "beta"]);
+  });
+
   // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
   // segment, which carries none of the slot directory's files, so its leaf
   // never puts the slot's images after the children branch's.
-  it("keeps the children page's images over an unmatched slot's in a not-found fallback", async () => {
+  // The slot's own layout is no part of that segment either, so no file image
+  // merges at it.
+  it.each([
+    ["without", undefined],
+    ["with", { metadata: { description: "Alpha layout" } }],
+  ])(
+    "keeps the children page's images over an unmatched slot's, %s a slot layout, in a not-found fallback",
+    async (_, slotLayout) => {
+      const routeSegments = ["dashboard", "settings"];
+      const layoutTreePositions = [1];
+      const params = {};
+      const parallelBranches = resolveActiveParallelRouteHeadInputs({
+        layoutTreePositions,
+        params,
+        routeSegments,
+        slots: { alpha: { layout: slotLayout, layoutIndex: 0, page: null, routeSegments: null } },
+      });
+
+      const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Missing" } },
+        boundaryParams: params,
+        boundaryRouteSegments: ["dashboard"],
+        errorConvention: "not-found",
+        layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+        layoutTreePositions,
+        metadataRoutes: [
+          slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
+          slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+        ],
+        parallelBranches,
+        params,
+        pathname: "/dashboard/settings",
+        routePath: "/dashboard/settings",
+        routeSegments,
+      });
+
+      const html = renderMetadataToHtml(metadata as never);
+      expect(html).toContain(
+        '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
+      );
+      expect(html).not.toContain("alpha-og.png");
+    },
+  );
+
+  it("keeps the children page's images over an unmatched slot's with a slot layout", async () => {
     const routeSegments = ["dashboard", "settings"];
     const layoutTreePositions = [1];
     const params = {};
-    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
       layoutTreePositions,
       params,
       routeSegments,
-      slots: { alpha: { layoutIndex: 0, page: null, routeSegments: null } },
-    });
+      slots: {
+        alpha: {
+          layout: { metadata: { description: "Alpha layout" } },
+          layoutIndex: 0,
+          page: null,
+          routeSegments: null,
+        },
+      },
+    }).map((input) => input.head);
 
-    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+    const result = await resolveAppPageHead<Record<string, unknown>>({
       applyFileBasedMetadata,
-      boundaryModule: { metadata: { title: "Missing" } },
-      boundaryParams: params,
-      boundaryRouteSegments: ["dashboard"],
-      errorConvention: "not-found",
       layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
       layoutTreePositions,
       metadataRoutes: [
         slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
         slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
       ],
-      parallelBranches,
+      pageModule: { metadata: { title: "Settings" } },
+      parallelRoutes,
       params,
       pathname: "/dashboard/settings",
       routePath: "/dashboard/settings",
       routeSegments,
     });
 
-    const html = renderMetadataToHtml(metadata as never);
+    const html = renderMetadataToHtml(result.metadata as never);
     expect(html).toContain(
       '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
     );

@@ -77,6 +77,8 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   searchParamsObserver?: ThenableParamsObserver;
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /** A layout of a slot that renders its default.tsx (see file-based-metadata). */
+  unmatchedSlot?: boolean;
   /**
    * An HTTP-access convention appended at a leaf, and the branch it closes,
    * whose place in the tree is `leafBranchSegments`: the page's directory for
@@ -337,6 +339,8 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   segments: AppPageHeadSegment<TModule>[];
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /** A slot without a page, which renders its default.tsx. */
+  unmatchedSlot?: boolean;
 };
 
 /**
@@ -431,6 +435,23 @@ export function resolveSiblingInterceptSlotSegments(
   const markerIndex = sourcePageSegments?.findIndex((segment) => /^\(\.{1,3}\)/.test(segment));
   return sourcePageSegments && markerIndex !== undefined && markerIndex >= 0
     ? sourcePageSegments.slice(0, markerIndex + 1)
+    : undefined;
+}
+
+/**
+ * A sibling intercept's not-found directory in the app tree, for file-based
+ * metadata. Its tree positions count from the folder holding the
+ * interception marker, the marker's folder at 1, so the directory comes from
+ * the source page's filesystem segments, which keep the marker, as file image
+ * routes do: `feed/(.)photo/[id]` for a not-found at position 2.
+ */
+export function resolveSiblingInterceptNotFoundSegments(
+  sourcePageSegments: readonly string[] | null | undefined,
+  notFoundTreePosition: number | null | undefined,
+): readonly string[] | undefined {
+  const slotSegments = resolveSiblingInterceptSlotSegments(sourcePageSegments);
+  return sourcePageSegments && slotSegments && notFoundTreePosition != null
+    ? sourcePageSegments.slice(0, slotSegments.length - 1 + notFoundTreePosition)
     : undefined;
 }
 
@@ -1057,6 +1078,7 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+    ...(parallelRoute.pageModule ? {} : { unmatchedSlot: true }),
   };
 }
 
@@ -1328,6 +1350,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
+              ...(source.unmatchedSlot ? { unmatchedSlot: true } : {}),
               ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
               ...(source.leafBranchSegments
                 ? { leafBranchSegments: source.leafBranchSegments }
@@ -1550,11 +1573,12 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     // own place in the tree comes with them.
     metadataSources.push(
       ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
+        const { routeSegments: slotRouteSegments, slotSegments, unmatchedSlot } = slots[index];
         return results.map((entry) => ({
           metadata: entry,
           routeSegments: slotRouteSegments,
           ...(slotSegments ? { slotSegments } : {}),
+          ...(unmatchedSlot ? { unmatchedSlot } : {}),
         }));
       }),
     );
