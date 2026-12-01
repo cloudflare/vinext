@@ -105,8 +105,9 @@ describe("scanMetadataFiles page extensions that are also static extensions", ()
 
   it("treats robots.txt as a route handler when txt is a page extension", () => {
     invalidateMetadataFileCache();
-    // favicon.ico stays static even with `ico`: vinext has no dynamic favicon
-    // route (a known limitation; Next.js would run it through its loader).
+    // favicon.ico stays static even with `ico`. Next.js 16.2.7 fails the build
+    // for that setup with both bundlers (it maps app/favicon.ico to the page
+    // /favicon), so vinext keeps serving it as a static file.
     expect(scan(["tsx", "txt", "ico"])).toEqual([
       "/favicon.ico static",
       "/icon.png static",

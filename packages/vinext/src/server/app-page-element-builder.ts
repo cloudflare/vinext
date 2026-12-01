@@ -19,6 +19,7 @@ import {
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
   resolveSiblingInterceptDirectories,
+  resolveSiblingInterceptNotFoundSegments,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   type ActiveParallelRouteHeadInput,
@@ -561,7 +562,6 @@ export async function buildPageElements<
   });
   const siblingInterceptDirectories = resolveSiblingInterceptDirectories({
     layoutSegments: opts?.interceptLayoutSegments,
-    notFoundTreePosition: opts?.interceptNotFoundTreePosition,
     sourcePageSegments: opts?.interceptSourcePageSegments,
   });
   const primaryParallelRouteHeadInput = isSiblingIntercept
@@ -588,7 +588,6 @@ export async function buildPageElements<
         },
         ...(opts?.interceptNotFound
           ? {
-              notFoundDirectory: siblingInterceptDirectories.notFoundDirectory,
               notFoundModule: opts.interceptNotFound,
               notFoundModuleRouteSegments: (
                 opts.interceptNotFoundBranchSegments ??
@@ -596,6 +595,10 @@ export async function buildPageElements<
                 route.routeSegments ??
                 []
               ).slice(0, opts.interceptNotFoundTreePosition ?? 0),
+              notFoundSegments: resolveSiblingInterceptNotFoundSegments(
+                opts.interceptSourcePageSegments,
+                opts.interceptNotFoundTreePosition,
+              ),
               notFoundParams: resolveAppPageBranchParams(
                 opts.interceptNotFoundBranchSegments ??
                   opts.interceptBranchSegments ??

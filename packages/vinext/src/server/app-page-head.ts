@@ -61,6 +61,9 @@ type AppPageHeadSource = {
   metadata: Metadata | null;
   routeSegments: readonly string[];
   slotSegments?: readonly string[];
+  fallbackLeaf?: "children" | "default" | "slot";
+  leafBranchSegments?: readonly string[];
+  boundarySegments?: readonly string[];
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -80,6 +83,18 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   searchParamsObserver?: ThenableParamsObserver;
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /** A layout of a slot that renders its default.tsx (see file-based-metadata). */
+  unmatchedSlot?: boolean;
+  /**
+   * An HTTP-access convention appended at a leaf, and the branch it closes,
+   * whose place in the tree is `leafBranchSegments`: the page's directory for
+   * `children`, the slot's for a slot. It orders that branch's file images,
+   * never gives them its metadataBase. Like Next.js's errorMetadataItem, it
+   * also carries the image files of its own directory, `boundarySegments`.
+   */
+  fallbackLeaf?: "children" | "default" | "slot";
+  leafBranchSegments?: readonly string[];
+  boundarySegments?: readonly string[];
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -121,10 +136,13 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
 
 export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = AppPageHeadModule> = {
   head: AppPageHeadParallelRoute<TModule>;
-  /** The not-found convention's directory in the app tree, as `layoutDirectories`. */
-  notFoundDirectory?: readonly string[] | null;
   notFoundModule?: TModule | null;
   notFoundModuleRouteSegments?: readonly string[] | null;
+  /**
+   * The not-found convention's own directory in the app tree, for file-based
+   * metadata: the slot's segments and its place below the slot root.
+   */
+  notFoundSegments?: readonly string[] | null;
   notFoundParams?: AppPageParams | null;
   ownerTreePosition: number;
   /** The `slots` key of the slot this branch renders in. */
@@ -351,6 +369,8 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   segments: AppPageHeadSegment<TModule>[];
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /** A slot without a page, which renders its default.tsx. */
+  unmatchedSlot?: boolean;
 };
 
 /**
@@ -452,17 +472,14 @@ export function resolveSiblingInterceptSlotSegments(
 
 /**
  * A sibling intercept branch's directories in the app tree (see
- * AppPageHeadParallelRoute): the intercepting page's, and its layouts' and
- * not-found's, its ancestors as deep below the marker's parent folder as their
- * branch segments reach.
+ * AppPageHeadParallelRoute): the intercepting page's, and its layouts', its
+ * ancestors as deep below the marker's parent folder as their branch segments
+ * reach. Its not-found's is resolveSiblingInterceptNotFoundSegments.
  */
 export function resolveSiblingInterceptDirectories(options: {
   layoutSegments?: readonly (readonly string[])[] | null;
-  notFoundTreePosition?: number | null;
   sourcePageSegments?: readonly string[] | null;
-}): Pick<AppPageHeadParallelRoute, "layoutDirectories" | "pageDirectory"> & {
-  notFoundDirectory: readonly string[] | null;
-} {
+}): Pick<AppPageHeadParallelRoute, "layoutDirectories" | "pageDirectory"> {
   const pageDirectory = options.sourcePageSegments ?? null;
   const parentDepth = (resolveSiblingInterceptSlotSegments(pageDirectory)?.length ?? 0) - 1;
   const directory = (depth: number | null | undefined) =>
@@ -471,9 +488,25 @@ export function resolveSiblingInterceptDirectories(options: {
       : null;
   return {
     layoutDirectories: (options.layoutSegments ?? []).map((segments) => directory(segments.length)),
-    notFoundDirectory: directory(options.notFoundTreePosition),
     pageDirectory: parentDepth >= 0 ? pageDirectory : null,
   };
+}
+
+/**
+ * A sibling intercept's not-found directory in the app tree, for file-based
+ * metadata. Its tree positions count from the folder holding the
+ * interception marker, the marker's folder at 1, so the directory comes from
+ * the source page's filesystem segments, which keep the marker, as file image
+ * routes do: `feed/(.)photo/[id]` for a not-found at position 2.
+ */
+export function resolveSiblingInterceptNotFoundSegments(
+  sourcePageSegments: readonly string[] | null | undefined,
+  notFoundTreePosition: number | null | undefined,
+): readonly string[] | undefined {
+  const slotSegments = resolveSiblingInterceptSlotSegments(sourcePageSegments);
+  return sourcePageSegments && slotSegments && notFoundTreePosition != null
+    ? sourcePageSegments.slice(0, slotSegments.length - 1 + notFoundTreePosition)
+    : undefined;
 }
 
 export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHeadModule>(
@@ -525,7 +558,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
             ...(slot.routeSegments ?? []).slice(0, slot.notFoundTreePosition ?? 0),
           ];
       // The intercepting page's folders, marker included, name its layouts'
-      // and not-found's directories: they are the page directory's ancestors,
+      // directories: they are the page directory's ancestors,
       // as deep below the slot as their branch segments reach.
       const interceptPageDirectory =
         options.interceptSourcePageSegments &&
@@ -596,11 +629,24 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
         },
         ...(interceptNotFound
           ? {
-              notFoundDirectory: options.interceptNotFound
-                ? interceptDirectory(options.interceptNotFoundTreePosition ?? 0)
-                : slotSegments,
               notFoundModule: interceptNotFound,
               notFoundModuleRouteSegments: interceptNotFoundRouteSegments,
+              // The intercept's tree positions start at the slot root. Its
+              // branch segments drop the interception marker, so the
+              // directory comes from the source page's filesystem segments,
+              // which keep it, as file image routes do.
+              notFoundSegments: options.interceptNotFound
+                ? [
+                    ...slotSegments,
+                    ...(options.interceptSourcePageSegments?.[slotSegments.length - 1] ===
+                    slotSegments[slotSegments.length - 1]
+                      ? options.interceptSourcePageSegments.slice(slotSegments.length)
+                      : (options.interceptNotFoundBranchSegments ??
+                        options.interceptBranchSegments ??
+                        [])
+                    ).slice(0, options.interceptNotFoundTreePosition ?? 0),
+                  ]
+                : slotSegments,
               notFoundParams: interceptNotFoundParams,
             }
           : {}),
@@ -665,10 +711,13 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
       // slot's not-found never supplies the fallback's head.
       ...(slot.notFound && slot.page
         ? {
-            notFoundDirectory: slotDirectory(slot.notFoundTreePosition ?? 0),
             notFoundModule: slot.notFound,
             notFoundModuleRouteSegments: [
               ...ownerRouteSegments,
+              ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
+            ],
+            notFoundSegments: [
+              ...slotSegments,
               ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
             ],
             notFoundParams,
@@ -1176,7 +1225,9 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
     });
   }
   // The route's walk merged the directories above the slot's `@name` folder.
-  if (parallelRoute.slotSegments) {
+  // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
+  // layouts, so no file image merges at them.
+  if (parallelRoute.slotSegments && parallelRoute.pageModule) {
     const layoutDirectories = parallelRoute.layoutDirectories ?? [];
     placeBranchSegmentFiles(
       segments,
@@ -1192,6 +1243,7 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+    ...(parallelRoute.pageModule ? {} : { unmatchedSlot: true }),
   };
 }
 
@@ -1535,6 +1587,12 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
+              ...(source.unmatchedSlot ? { unmatchedSlot: true } : {}),
+              ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
+              ...(source.leafBranchSegments
+                ? { leafBranchSegments: source.leafBranchSegments }
+                : {}),
+              ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
             },
           ]
         : [];
@@ -1767,11 +1825,12 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     // own place in the tree comes with them.
     metadataSources.push(
       ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
+        const { routeSegments: slotRouteSegments, slotSegments, unmatchedSlot } = slots[index];
         return results.map((entry) => ({
           metadata: entry,
           routeSegments: slotRouteSegments,
           ...(slotSegments ? { slotSegments } : {}),
+          ...(unmatchedSlot ? { unmatchedSlot } : {}),
         }));
       }),
     );

@@ -36,6 +36,7 @@ import {
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
   resolveSiblingInterceptDirectories,
+  resolveSiblingInterceptNotFoundSegments,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   resolveAppPageHead,
@@ -802,7 +803,6 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
       });
       const siblingInterceptDirectories = resolveSiblingInterceptDirectories({
         layoutSegments: intercept?.interceptLayoutSegments,
-        notFoundTreePosition: intercept?.interceptNotFoundTreePosition,
         sourcePageSegments: intercept?.interceptSourcePageSegments,
       });
       // A sibling intercept replaces `children`, so its page heads the route.
@@ -836,13 +836,16 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               },
               ...(intercept?.interceptNotFound
                 ? {
-                    notFoundDirectory: siblingInterceptDirectories.notFoundDirectory,
                     notFoundModule: intercept.interceptNotFound,
                     notFoundModuleRouteSegments: (
                       intercept.interceptNotFoundBranchSegments ??
                       intercept.interceptSourcePageSegments ??
                       segments
                     ).slice(0, intercept.interceptNotFoundTreePosition ?? 0),
+                    notFoundSegments: resolveSiblingInterceptNotFoundSegments(
+                      intercept.interceptSourcePageSegments,
+                      intercept.interceptNotFoundTreePosition,
+                    ),
                     notFoundParams: resolveAppPageBranchParams(
                       intercept.interceptNotFoundBranchSegments ??
                         intercept.interceptBranchSegments ??

@@ -1659,6 +1659,55 @@ describe("app page boundary render helpers", () => {
       });
     }
 
+    // Next.js's errorMetadataItem carries the files of the boundary's own
+    // directory and merges at the leaf, after the boundary's metadataBase. A
+    // sibling intercept's tree positions count from the marker's parent, so
+    // `feed/(.)photo/[id]/not-found` sits at position 2, in `[id]`.
+    it("places a sibling intercept's nested not-found at its own directory", async () => {
+      const pageSegments = ["feed", "(.)photo", "[id]"];
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...createCommonOptions(),
+        intercept: {
+          interceptBranchSegments: ["photo", "[id]"],
+          interceptLayouts: [],
+          interceptNotFound: {
+            default: NotFoundBoundary,
+            generateMetadata: () => ({
+              metadataBase: new URL("https://missing.example"),
+              title: "Photo missing",
+            }),
+          },
+          interceptNotFoundBranchSegments: ["photo", "[id]"],
+          interceptNotFoundTreePosition: 2,
+          interceptPage,
+          interceptParams: { id: "1" },
+          interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          interceptSourcePageSegments: pageSegments,
+        },
+        matchedParams: {},
+        metadataRoutes: [metadataFile("opengraph-image", pageSegments, { href: "/photo-og.png" })],
+        request: new Request("https://example.com/photo/1"),
+        requestUrl: "https://example.com/photo/1",
+        route: {
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          notFound: notFoundModuleWithMetadata,
+          notFoundTreePosition: 0,
+          page: null,
+          pattern: "/feed",
+          routeSegments: ["feed"],
+          slots: {},
+        },
+        statusCode: 404,
+      });
+      const html = await response?.text();
+
+      expect(html).toContain("<title>Photo missing</title>");
+      expect(html).toContain(
+        '<meta property="og:image" content="https://missing.example/photo-og.png"/>',
+      );
+    });
+
     // A static source route doesn't declare the slot's own dynamic folder
     // above the marker, which the rewrite still captures from its URL.
     it("fills a slot's dynamic folder above the marker from a static source's URL", async () => {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
+import { symlinkDir } from "../../symlink-dir";
 
 type CapturedRequest = {
   logicalHostHeader: string | undefined;
@@ -33,10 +34,9 @@ async function writeFile(filePath: string, contents: string): Promise<void> {
 
 async function createHybridFixture(externalOrigin: string): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-hybrid-revalidate-"));
-  await fs.symlink(
+  symlinkDir(
     path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules"),
     path.join(root, "node_modules"),
-    "junction",
   );
   await writeFile(path.join(root, "package.json"), '{"type":"module"}\n');
   await writeFile(
