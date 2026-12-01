@@ -453,24 +453,40 @@ function getSourceDirectory(source: FileBasedMetadataSource): readonly string[] 
 }
 
 /**
- * How many sources merge before a file's directory's files, in loader-tree
- * order: its directory is a segment between those at or above it and those
- * below it. So the file merges right before the first source below its
- * directory, or else after the last source at or above it.
+ * How many sources merge before a file's directory's files last merge, in
+ * loader-tree order. Its directory is a segment between those at or above it
+ * and those below it, so its files merge right before the first source below
+ * it, or else after the last source at or above it. Each source of that
+ * directory itself merges them again after it, as Next.js's collectMetadata
+ * pairs a segment's files with its layout or page and with its error
+ * convention, which the fallback head appends at the leaf.
  */
 function getSocialImageMergePosition(
   fileSegments: readonly string[],
   sources: readonly FileBasedMetadataSource[],
 ): number {
+  let position = 0;
   const below = sources.findIndex((source) => {
     const directory = getSourceDirectory(source);
     return directory.length > fileSegments.length && routeSegmentsApply(directory, fileSegments);
   });
-  if (below >= 0) return below;
-  for (let index = sources.length - 1; index >= 0; index--) {
-    if (routeSegmentsApply(fileSegments, getSourceDirectory(sources[index]))) return index + 1;
+  if (below >= 0) {
+    position = below;
+  } else {
+    for (let index = sources.length - 1; index >= 0; index--) {
+      if (routeSegmentsApply(fileSegments, getSourceDirectory(sources[index]))) {
+        position = index + 1;
+        break;
+      }
+    }
   }
-  return 0;
+  for (let index = sources.length - 1; index >= position; index--) {
+    const directory = getSourceDirectory(sources[index]);
+    if (directory.length === fileSegments.length && routeSegmentsApply(fileSegments, directory)) {
+      return index + 1;
+    }
+  }
+  return position;
 }
 
 /**

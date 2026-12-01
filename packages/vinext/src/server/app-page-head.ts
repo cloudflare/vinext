@@ -1014,7 +1014,11 @@ export function resolveParallelRouteSourceDirectory(
   const { slotSegments } = parallelRoute;
   const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
   if (!slotSegments || routeSegmentsApply(routeSegments, slotSegments)) return undefined;
-  const segments = (parallelRoute.moduleRouteSegments ?? routeSegments).slice(0, treePosition);
+  // A slot's `@children` folder is reported as its virtual `(__SLOT__)`
+  // loader-tree segment; metadata files keep the folder's own name.
+  const segments = (parallelRoute.moduleRouteSegments ?? routeSegments)
+    .slice(0, treePosition)
+    .map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
   return [
     ...slotSegments,
     ...segments,

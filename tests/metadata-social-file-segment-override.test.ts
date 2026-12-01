@@ -304,4 +304,118 @@ describe("slot opengraph-image files in loader-tree order", () => {
       expect(html).not.toContain("og:image");
     },
   );
+
+  // A slot's `@children` folder is its virtual `(__SLOT__)` segment in the
+  // slot's routeSegments, but its files keep the folder's name.
+  const slotChildrenFile = () =>
+    openGraphFile(["@team", "members", "@children"], "/members/children-og.png");
+
+  it("a file in a slot's @children folder merges after the page beside it", async () => {
+    const routeSegments = ["members"];
+    const layoutTreePositions = [0];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        team: {
+          layoutIndex: 0,
+          // app/@team/members/@children/page
+          page: { metadata: { openGraph: { title: "Members" } } },
+          pageTreePosition: 2,
+          routeSegments: ["members", "(__SLOT__)"],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [slotChildrenFile()],
+      pageModule: { metadata: {} }, // app/members/page
+      parallelRoutes,
+      params: {},
+      pathname: "/members",
+      routePath: "/members",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:title" content="Members">');
+    expect(html).toContain(
+      '<meta property="og:image" content="http://localhost:3000/members/children-og.png">',
+    );
+  });
+
+  it("the not-found head: a file in a slot's @children folder merges after the not-found beside it", async () => {
+    const routeSegments = ["members"];
+    const layoutTreePositions = [0];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        team: {
+          layoutIndex: 0,
+          // app/@team/members/@children/not-found
+          notFound: { metadata: { openGraph: { title: "Members" } } },
+          notFoundTreePosition: 2,
+          page: { metadata: {} }, // app/@team/members/@children/page
+          pageTreePosition: 2,
+          routeSegments: ["members", "(__SLOT__)"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [slotChildrenFile()],
+      parallelBranches,
+      params: {},
+      pathname: "/members",
+      routePath: "/members",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain('<meta property="og:title" content="Members">');
+    expect(html).toContain(
+      '<meta property="og:image" content="http://localhost:3000/members/children-og.png">',
+    );
+  });
+});
+
+// Next.js's collectMetadata pairs the segment holding the error convention
+// with that segment's files (errorMetadataItem), and the fallback head appends
+// it at the leaf, so those files merge again after it.
+it("the not-found head: the root not-found merges the root file again after a nested layout's openGraph", async () => {
+  const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+    applyFileBasedMetadata,
+    boundaryModule: { metadata: { title: "Not found" } }, // app/not-found
+    boundaryParams: {},
+    boundaryRouteSegments: [],
+    errorConvention: "not-found",
+    layoutModules: [
+      { metadata: {} }, // app/layout
+      { metadata: { openGraph: { title: "A" } } }, // app/a/layout
+    ],
+    layoutTreePositions: [0, 1],
+    metadataRoutes: [rootOpenGraphFile()],
+    params: {},
+    routePath: "/a/missing",
+    routeSegments: ["a", "missing"],
+  });
+
+  const html = renderMetadataToHtml(metadata as never);
+  expect(html).toContain('<meta property="og:title" content="A">');
+  expect(html).toContain(
+    '<meta property="og:image" content="http://localhost:3000/opengraph-image.png">',
+  );
 });
