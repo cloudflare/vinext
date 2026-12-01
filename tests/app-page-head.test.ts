@@ -436,6 +436,73 @@ describe("app page head resolution", () => {
     expect(result.metadata).toMatchObject(resolvedUrls);
   });
 
+  it("resolves metadata URLs against a string metadataBase as a URL", async () => {
+    // Next.js's mergeMetadata normalizes a string metadataBase with `new URL()`
+    // (normalizeMetadataBase) before resolving the segment's URLs.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolve-metadata.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: "https://example.com/base/",
+            alternates: { canonical: "/docs" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://example.com/base/") };
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://example.com/base/docs" },
+      }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("skips the trailing slash for any resolved URL containing `?`, as Next.js does", async () => {
+    // Next.js's resolveAbsoluteUrlWithPathname checks the whole resolved string
+    // for `?` and appends the slash to its end.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://base.test"),
+            alternates: { canonical: "/b#x" },
+            itunes: { appId: "1", appArgument: "https://base.test/a#?h" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: { metadata: {} },
+      params: {},
+      pathname: "/b",
+      routePath: "/b",
+      routeSegments: ["b"],
+      trailingSlash: true,
+    });
+
+    expect(result.metadata).toMatchObject({
+      alternates: expect.objectContaining({ canonical: { url: "https://base.test/b#x/" } }),
+      itunes: { appId: "1", appArgument: "https://base.test/a#?h" },
+    });
+  });
+
   it("resolves viewport descriptors with parent chaining", async () => {
     // Matches Next.js's sequential parent resolution in accumulateViewport:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts

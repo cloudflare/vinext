@@ -670,6 +670,19 @@ function titleTemplateOf(title: MetadataTitle | undefined): string | null {
   return typeof title === "object" && title ? (title.template ?? null) : null;
 }
 
+// Next.js's normalizeMetadataBase (resolve-metadata.ts): a string metadataBase
+// becomes a URL before a segment's URLs resolve against it.
+function normalizeMetadataBase(
+  metadataBase: string | URL | null | undefined,
+): URL | null | undefined {
+  if (typeof metadataBase !== "string") return metadataBase;
+  try {
+    return new URL(metadataBase);
+  } catch {
+    throw new Error(`metadataBase is not a valid URL: ${metadataBase}`);
+  }
+}
+
 function mergeEntries(
   entries: readonly MetadataMergeEntry[],
   resolvedTitle: boolean,
@@ -694,7 +707,9 @@ function mergeEntries(
     const url: MetadataUrlContext | null = entry.resolved
       ? null
       : {
-          metadataBase: meta.metadataBase !== undefined ? meta.metadataBase : merged.metadataBase,
+          metadataBase: normalizeMetadataBase(
+            meta.metadataBase !== undefined ? meta.metadataBase : merged.metadataBase,
+          ),
           pathname,
           trailingSlash: urlOptions.trailingSlash,
         };
@@ -968,23 +983,17 @@ function resolveMetadataUrl(
     if (isAbsolute && composed.origin !== metadataBase.origin) {
       return value;
     }
-    // Match Next.js's resolveAbsoluteUrlWithPathname: only ADD a trailing slash
-    // when trailingSlash is true; never strip when false. See
-    // packages/next/src/lib/metadata/resolvers/resolve-url.ts.
-    if (trailingSlash === true && composed.search === "") {
-      if (
-        composed.pathname !== "/" &&
-        !composed.pathname.endsWith("/") &&
-        !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
-      ) {
-        composed.pathname += "/";
-      }
-    }
     const result = formatResolvedMetadataUrl(composed);
-    // formatResolvedMetadataUrl collapses pathname '/' with no query to bare
-    // origin (no trailing slash). For trailingSlash:true restore the slash.
-    if (trailingSlash === true && result === metadataBase.origin) {
-      return `${metadataBase.origin}/`;
+    // Next.js's resolveAbsoluteUrlWithPathname (resolvers/resolve-url.ts) only
+    // ADDS a trailing slash, to the end of the resolved string, unless it
+    // already ends in one, contains a `?` anywhere or is a file URL.
+    if (
+      trailingSlash === true &&
+      !result.endsWith("/") &&
+      !result.includes("?") &&
+      !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
+    ) {
+      return `${result}/`;
     }
     return result;
   } catch {
