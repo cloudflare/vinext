@@ -94,6 +94,42 @@ describe("per-segment social image resolution", () => {
     );
   });
 
+  // Next.js's resolveUrl returns a URL, absolute ones parsed as they are, and
+  // convertUrlsToStrings stringifies it with URL#toString, so an origin-root
+  // image keeps its trailing slash.
+  it("keeps the trailing slash of an origin-root image URL", async () => {
+    let parentMetadata: Record<string, any> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com"),
+            openGraph: { images: "/" },
+            twitter: { images: "https://cdn.example" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/items",
+      routePath: "/items",
+      routeSegments: ["items"],
+    });
+
+    expect(parentMetadata?.openGraph?.images).toEqual([{ url: "https://example.com/" }]);
+    expect(parentMetadata?.twitter?.images).toEqual([{ url: "https://cdn.example/" }]);
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:image" content="https://example.com/">');
+    expect(html).toContain('<meta name="twitter:image" content="https://cdn.example/">');
+  });
+
   // Next.js merges a slot directory's image files in that slot's branch, with
   // its layouts' and page's metadataBase, never the other branch's. A slot's
   // head sources are relative to the slot, so the head resolver passes the

@@ -1129,6 +1129,17 @@ type SocialImages = NonNullable<Metadata["openGraph"]>["images"];
 // Next.js's isFullStringUrl (lib/url.ts).
 const FULL_STRING_URL_REGEX = /https?:\/\//;
 
+// Next.js's resolveUrl (resolvers/resolve-url.ts), stringified like
+// convertUrlsToStrings does: an absolute URL is parsed as it is, whatever its
+// origin, and the result is always URL#toString, so an origin root keeps its
+// trailing slash.
+function resolveSocialImageUrl(url: string | URL, metadataBase: URL): string {
+  if (url instanceof URL) return url.href;
+  const absolute = parseAbsoluteUrl(url);
+  if (absolute) return absolute.href;
+  return new URL(joinMetadataPath(metadataBase.pathname, url), metadataBase).href;
+}
+
 /**
  * Next.js's resolveImages (resolvers/resolve-opengraph.ts): every image as a
  * descriptor whose URL is resolved against `metadataBase`. A relative URL
@@ -1158,7 +1169,7 @@ export function resolveSocialImages(
       isRelativeUrl && (!base || isStaticMetadataRouteFile)
         ? getSocialImageMetadataBaseFallback(base)
         : (base ?? createLocalMetadataBase());
-    resolved.push({ ...descriptor, url: resolveMetadataUrl(descriptor.url, imageBase) });
+    resolved.push({ ...descriptor, url: resolveSocialImageUrl(descriptor.url, imageBase) });
   }
   return resolved;
 }
