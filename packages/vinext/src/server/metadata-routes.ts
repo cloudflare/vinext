@@ -655,9 +655,13 @@ export type MetadataFileMatch = {
  * handler), as `isDynamicRouteExtension` is `pageExtensions.includes(ext)` in
  * Next.js `createAppRouteCode`
  * (packages/next/src/build/webpack/loaders/next-app-loader/create-app-route-code.ts).
- * Known limitation: `favicon.ico` stays a static file even with `ico` as a
- * page extension, because vinext has no dynamic favicon route (head links,
- * image metadata) and Vite loads `.ico` imports as assets.
+ * `favicon.ico` is the exception: vinext keeps serving it as a static file
+ * even with `ico` as a page extension. Next.js 16.2.7 has no dynamic favicon
+ * route either; it fails the build for that setup with both webpack and
+ * Turbopack, because `getPageFromPath` (build/route-discovery.ts) strips the
+ * `.ico` page extension to the page key `/favicon`, which `isMetadataPage`
+ * rejects (`FAVICON_REGEX` needs `.ico`), so the file becomes the page
+ * `/favicon` rather than the `/favicon.ico` route.
  */
 export function matchMetadataFile(
   metaType: string,
