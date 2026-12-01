@@ -41,4 +41,23 @@ describe("metadata route below a catch-all segment", () => {
       'Optional catch-all must be the last part of the URL in route "/docs/[[...slug]]/icon.svg".',
     );
   });
+
+  // Next.js validates the intercepted part of an interception route on its
+  // own, so the error names that part. Probed on next@16.2.7 (webpack and
+  // Turbopack) with the same layouts.
+  it("rejects an icon below an intercepted required catch-all", async () => {
+    const appDir = fixtureAppDir("app-metadata-intercepted-catchall-invalid");
+    await expect(appRouter(appDir)).resolves.toBeDefined();
+    expect(() => scanMetadataFiles(appDir)).toThrow(
+      'Catch-all must be the last part of the URL in route "[...slug]/icon".',
+    );
+  });
+
+  it("rejects a static icon below an intercepted optional catch-all", async () => {
+    const appDir = fixtureAppDir("app-metadata-intercepted-optional-catchall-invalid");
+    await expect(appRouter(appDir)).resolves.toBeDefined();
+    expect(() => scanMetadataFiles(appDir)).toThrow(
+      'Optional catch-all must be the last part of the URL in route "[[...slug]]/icon.svg".',
+    );
+  });
 });

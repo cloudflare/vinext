@@ -657,6 +657,13 @@ export function invalidateMetadataFileCache(): void {
   cachedMetadataAppDir = null;
 }
 
+// Next.js `INTERCEPTION_ROUTE_MARKERS`, in its order.
+const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const;
+
+function findInterceptionMarker(segment: string): string | undefined {
+  return INTERCEPTION_ROUTE_MARKERS.find((marker) => segment.startsWith(marker));
+}
+
 /**
  * Reject a metadata route whose URL has a segment after a catch-all, as
  * `next build` does. Next.js validates every app path, metadata routes
@@ -664,15 +671,34 @@ export function invalidateMetadataFileCache(): void {
  * leaves its file name after the catch-all.
  *
  * Ported from Next.js `validateAppRoute` in
- * packages/next/src/build/validate-app-paths.ts (next@16.2.7).
+ * packages/next/src/build/validate-app-paths.ts (next@16.2.7). As there, an
+ * interception route (`/x/(.)[...slug]/icon`) is split at its marker, as
+ * `parseAppRoute` does, and each part is validated on its own, so the error
+ * names the intercepted part (`[...slug]/icon`).
  */
 function validateMetadataRouteCatchAll(route: string): void {
+  const segments = route.split("/").filter(Boolean);
+  // As in `parseAppRoute`, the last marked segment decides the split.
+  let interceptionMarker: string | undefined;
+  for (const segment of segments) {
+    interceptionMarker = findInterceptionMarker(segment) ?? interceptionMarker;
+  }
+  if (interceptionMarker) {
+    const parts = route.split(interceptionMarker);
+    if (parts.length === 2) {
+      validateMetadataRouteCatchAll(parts[0]);
+      validateMetadataRouteCatchAll(parts[1]);
+      return;
+    }
+  }
+
   let hasCatchAll = false;
   let hasOptionalCatchAllInPath = false;
   let catchAllPosition = -1;
-  const segments = route.split("/").filter(Boolean);
   for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i];
+    // As in Next's `getSegmentParam`, a marker prefix doesn't hide the param.
+    const marker = findInterceptionMarker(segments[i]);
+    const segment = marker ? segments[i].slice(marker.length) : segments[i];
     if (segment.startsWith("[[...") && segment.endsWith("]]")) {
       hasOptionalCatchAllInPath = true;
       catchAllPosition = i;
