@@ -538,3 +538,45 @@ it("a replaced dynamic file's generateImageMetadata() still runs and rejects the
   ).rejects.toBe(error);
   expect(generateImageMetadata).toHaveBeenCalledTimes(1);
 });
+
+// Next.js's collectMetadata awaits a segment's resolveStaticMetadata() before
+// it walks below it, so a parent file's rejection stops a child's generator.
+it("walked dynamic files run in loader-tree order: a root rejection stops the child's", async () => {
+  const error = new Error("root image metadata boom");
+  const childGenerateImageMetadata = vi.fn(async () => [{ id: "child" }]);
+  const dynamicFile = (
+    routeSegments: string[],
+    generateImageMetadata: () => unknown,
+  ): MetadataFileRoute => {
+    const prefix = routeSegments.map((segment) => `/${segment}`).join("");
+    return {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: `/app${prefix}/opengraph-image.tsx`,
+      routePrefix: prefix,
+      routeSegments,
+      servedUrl: `${prefix}/opengraph-image`,
+      contentType: "image/png",
+      module: { generateImageMetadata },
+    };
+  };
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      // Request-match order: the child's file comes before the root's.
+      metadataRoutes: [
+        dynamicFile(["a"], childGenerateImageMetadata),
+        dynamicFile([], () => Promise.reject(error)),
+      ],
+      pageModule: { metadata: {} }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(error);
+  expect(childGenerateImageMetadata).not.toHaveBeenCalled();
+});

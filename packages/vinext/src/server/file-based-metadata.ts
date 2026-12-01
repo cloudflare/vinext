@@ -821,20 +821,39 @@ type SocialHeadData = {
   metadataBase: Metadata["metadataBase"];
 };
 
-/** The shown files' head data, once every walked file's has resolved too. */
-async function resolveSelectedSocialHeadDataList(
-  { selected, walked }: SocialRouteSelection,
+/**
+ * Resolve the walked opengraph-image and twitter-image files' head data one
+ * directory at a time, in loader-tree order: Next.js's collectMetadata awaits
+ * a segment's resolveStaticMetadata() before it walks below it, so an earlier
+ * segment's rejection is the one the head fails with, and stops the
+ * generators after it. A directory's own files run together. A directory
+ * steps in at the first source at or below it, the shallower first.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+async function resolveWalkedSocialFiles(
+  routes: readonly MetadataFileRoute[],
+  sources: readonly FileBasedMetadataSource[] | null | undefined,
   params: AppPageParams,
-  options: FileBasedMetadataOptions | undefined,
-  metadata: Metadata | null,
-): Promise<SocialHeadData[]> {
-  const [list] = await Promise.all([
-    resolveSocialHeadDataList(selected, params, options, metadata),
-    ...walked
-      .filter((route) => !selected.includes(route))
-      .map((route) => resolveRouteHeadData(route, params, options?.headDataCache)),
-  ]);
-  return list;
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
+  if (!sources) return;
+  const directories = new Map<string, { routes: MetadataFileRoute[]; segments: string[] }>();
+  for (const route of routes) {
+    const segments = route.routeSegments ?? [];
+    const key = JSON.stringify(segments);
+    const directory = directories.get(key) ?? { routes: [], segments: [...segments] };
+    directory.routes.push(route);
+    directories.set(key, directory);
+  }
+  const step = (segments: readonly string[]) =>
+    sources.findIndex((source) => routeSegmentsApply(getSourceDirectory(source), segments));
+  const ordered = [...directories.values()].sort(
+    (left, right) =>
+      step(left.segments) - step(right.segments) || left.segments.length - right.segments.length,
+  );
+  for (const directory of ordered) {
+    await Promise.all(directory.routes.map((route) => resolveRouteHeadData(route, params, cache)));
+  }
 }
 
 async function resolveSocialHeadDataList(
@@ -1006,20 +1025,33 @@ export async function applyFileBasedMetadata(
   );
 
   const basePath = options?.basePath ?? "";
+  // The shown files resolve from the walked ones, which hold them.
+  const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
+  const socialOptions = { ...options, headDataCache };
+  const resolveSocialFiles = async () => {
+    await resolveWalkedSocialFiles(
+      [...openGraphRoutes.walked, ...twitterRoutes.walked],
+      options?.metadataSources,
+      params,
+      headDataCache,
+    );
+    return Promise.all([
+      resolveSocialHeadDataList(openGraphRoutes.selected, params, socialOptions, metadata),
+      resolveSocialHeadDataList(twitterRoutes.selected, params, socialOptions, metadata),
+    ]);
+  };
 
   const [
     rawFaviconHeadData,
     rawIconHeadData,
     rawAppleHeadData,
-    rawOpenGraphHeadData,
-    rawTwitterHeadData,
+    [rawOpenGraphHeadData, rawTwitterHeadData],
     rawManifestHeadData,
   ] = await Promise.all([
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
     resolveHeadDataList(iconRoutes, params, options?.headDataCache),
     resolveHeadDataList(appleRoutes, params, options?.headDataCache),
-    resolveSelectedSocialHeadDataList(openGraphRoutes, params, options, metadata),
-    resolveSelectedSocialHeadDataList(twitterRoutes, params, options, metadata),
+    resolveSocialFiles(),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
   ]);
 
