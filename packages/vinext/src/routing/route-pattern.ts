@@ -92,6 +92,23 @@ function appendParamValue(target: string[], value: string | string[]): void {
   target.push(value);
 }
 
+/** The params {@link fillRoutePatternSegments} fills `pathname` with, in order. */
+export function routePatternParamNames(pathname: string): string[] {
+  const names: string[] = [];
+  for (const segment of pathname.split("/").filter(Boolean)) {
+    if (segment.startsWith("[[...") && segment.endsWith("]]")) {
+      names.push(segment.slice(5, -2));
+    } else if (segment.startsWith("[...") && segment.endsWith("]")) {
+      names.push(segment.slice(4, -1));
+    } else {
+      const markerParam = interceptionMarkerSegmentParam(segment);
+      if (markerParam) names.push(markerParam.name);
+      else if (segment.startsWith("[") && segment.endsWith("]")) names.push(segment.slice(1, -1));
+    }
+  }
+  return names;
+}
+
 export function fillRoutePatternSegments(
   pathname: string,
   params: RoutePatternParams,

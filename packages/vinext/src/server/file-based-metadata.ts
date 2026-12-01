@@ -1,12 +1,15 @@
 import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
-import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
+import {
+  fillRoutePatternSegments,
+  routePattern,
+  routePatternParamNames,
+} from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import {
   routeSegmentsApply,
   routeSegmentsApplyWithParallelSlots,
 } from "./metadata-route-segments.js";
-import { resolveAppPageSegmentParams } from "./app-page-params.js";
 import {
   getMetadataImageRouteKind,
   getMetadataRouteKind,
@@ -553,9 +556,10 @@ async function resolveDynamicImageMetadataSources(
 export type FileMetadataHeadDataCache = Map<MetadataFileRoute, Promise<MetadataRouteHeadData[]>>;
 
 /**
- * A file's head data, with the params of its own segments only: Next.js
- * passes each loader-tree segment's static metadata the params known down to
- * that segment (`currentParams` in collectMetadata), never a deeper one's.
+ * A file's head data, with the params of its own segments only, the ones its
+ * served URL is filled with: Next.js passes each loader-tree segment's static
+ * metadata the params known down to that segment (`currentParams` in
+ * collectMetadata), never a deeper one's.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 function resolveRouteHeadData(
@@ -565,9 +569,10 @@ function resolveRouteHeadData(
 ): Promise<MetadataRouteHeadData[]> {
   const cached = cache?.get(route);
   if (cached) return cached;
-  const segmentParams = route.routeSegments
-    ? resolveAppPageSegmentParams(route.routeSegments, route.routeSegments.length, params)
-    : params;
+  const segmentParams: AppPageParams = {};
+  for (const name of routePatternParamNames(route.servedUrl)) {
+    if (params[name] !== undefined) segmentParams[name] = params[name];
+  }
   const headData = resolveRouteHeadDataForParams(route, segmentParams);
   cache?.set(route, headData);
   return headData;
