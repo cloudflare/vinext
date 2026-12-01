@@ -390,7 +390,12 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
   const inputs = slotEntries.map(([slotKey, slot]) => {
     const ownerTreePosition = options.layoutTreePositions?.[slot.layoutIndex ?? 0] ?? 0;
     const ownerRouteSegments = options.routeSegments.slice(0, ownerTreePosition);
-    const slotSegments = [...ownerRouteSegments, `@${slot.name ?? slotKey}`];
+    // The folder holding the slot's directory, which can sit below the layout
+    // that renders it, as `app/(group)/@modal` does beneath `app/layout`.
+    const slotSegments = [
+      ...options.routeSegments.slice(0, slot.ownerTreePosition ?? ownerTreePosition),
+      `@${slot.name ?? slotKey}`,
+    ];
     const ownerParams = resolveAppPageSegmentParams(
       options.routeSegments,
       ownerTreePosition,

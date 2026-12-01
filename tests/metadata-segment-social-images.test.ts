@@ -182,4 +182,121 @@ describe("per-segment social image resolution", () => {
       '<meta name="twitter:image" content="https://dashboard.example/dashboard/twitter-image.png">',
     );
   });
+
+  // A slot's folder can sit below the layout that renders it, as
+  // `app/(group)/@modal` does beneath `app/layout`.
+  it("places a slot's sources at its own folder below the rendering layout", async () => {
+    const routeSegments = ["(group)"];
+    const layoutTreePositions = [0];
+    const params = {};
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: {
+          layoutIndex: 0,
+          ownerTreePosition: 1,
+          page: { metadata: { metadataBase: new URL("https://modal.example") } },
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { metadataBase: new URL("https://root.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["(group)", "@modal"])],
+      pageModule: { metadata: { title: "Group" } },
+      parallelRoutes,
+      params,
+      pathname: "/",
+      routePath: "/",
+      routeSegments,
+    });
+
+    expect(renderMetadataToHtml(result.metadata as never)).toContain(
+      '<meta property="og:image" content="https://modal.example/(group)/opengraph-image.png">',
+    );
+  });
+
+  // Next.js merges `children` before the named slots, and mergeStaticMetadata
+  // takes the metadataBase resolved so far, so a slot without one inherits the
+  // children page's.
+  it("gives a slot's file images the base resolved before the slot", async () => {
+    const routeSegments = ["dashboard", "photo"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: { layoutIndex: 0, page: { metadata: { title: "Photo" } }, routeSegments: ["photo"] },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "@modal", "photo"])],
+      pageModule: { metadata: { metadataBase: new URL("https://child.example") } },
+      parallelRoutes,
+      params,
+      pathname: "/dashboard/photo",
+      routePath: "/dashboard/photo",
+      routeSegments,
+    });
+
+    expect(renderMetadataToHtml(result.metadata as never)).toContain(
+      '<meta property="og:image" content="https://child.example/dashboard/photo/opengraph-image.png">',
+    );
+  });
+
+  it("resolves each slot's file images against that slot's own metadataBase", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          page: { metadata: { metadataBase: new URL("https://alpha.example") } },
+          routeSegments: [],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { metadataBase: new URL("https://beta.example") } },
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [
+        { ...socialFile("opengraph-image", ["dashboard", "@alpha"]), servedUrl: "/alpha-og.png" },
+        { ...socialFile("opengraph-image", ["dashboard", "@beta"]), servedUrl: "/beta-og.png" },
+      ].map((route) => ({ ...route, headData: { kind: "openGraph", href: route.servedUrl } })),
+      pageModule: { metadata: { title: "Dashboard" } },
+      parallelRoutes,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://alpha.example/alpha-og.png">',
+    );
+    expect(html).toContain('<meta property="og:image" content="https://beta.example/beta-og.png">');
+  });
 });
