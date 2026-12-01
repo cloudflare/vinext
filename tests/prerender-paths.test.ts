@@ -1150,7 +1150,7 @@ describe("prerender path manifest", () => {
       "app/blog/[slug]/opengraph-image.tsx",
       "export function generateStaticParams() { return []; }\nexport default function Image() {}",
     );
-    let invalidValidateOnlyParams = false;
+    let validateOnlyParams: unknown[] = [{ tag: "news" }];
     const fetchMock = vi.mocked(fetch);
     const defaultFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input, init) => {
@@ -1187,7 +1187,7 @@ describe("prerender path manifest", () => {
           // Dynamic config: its params are checked, but no path is warmed.
           {
             routePattern: "/tags/:tag/icon",
-            staticParams: invalidValidateOnlyParams ? [{ tag: 1 }] : [{ tag: "news" }],
+            staticParams: validateOnlyParams,
             validateOnly: true,
           },
         ]);
@@ -1255,7 +1255,7 @@ describe("prerender path manifest", () => {
     // Next.js' build (16.2.7, webpack and Turbopack) checks a force-dynamic
     // route's params too: `A required parameter (tag) was not provided as a
     // string received number in generateStaticParams for /[tag]/icon`.
-    invalidValidateOnlyParams = true;
+    validateOnlyParams = [{ tag: 1 }];
     await expect(
       discoverPrerenderPathManifest({
         root: tmpDir,
@@ -1264,6 +1264,15 @@ describe("prerender path manifest", () => {
     ).rejects.toThrow(
       "Failed to discover warmup path(s) for /tags/:tag/icon: A required parameter (tag) was not provided as a string received number",
     );
+    // It also builds each path (encodeURIComponent in buildAppStaticPaths)
+    // before the config drops it, so a lone surrogate fails the build.
+    validateOnlyParams = [{ tag: "\uD800" }];
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow("Failed to discover warmup path(s) for /tags/:tag/icon: URI malformed");
   });
 
   it("warms the metadata routes the deployed build serves after the source drops them", async () => {
