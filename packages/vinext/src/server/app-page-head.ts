@@ -864,7 +864,11 @@ async function finalizeAppPageMetadata(
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
-      const applied = options.applyFileBasedMetadata(
+      // The walk's own rejection, the first of a segment's files to fail: the
+      // walk started that segment's icon, apple and social image files
+      // together, and ran no later segment's.
+      if (segmentFileError) throw segmentFileError.error;
+      resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
         options.fileMetadataParams ?? options.params,
@@ -876,16 +880,6 @@ async function finalizeAppPageMetadata(
           headDataCache,
         },
       );
-      if (segmentFileError) {
-        // The walk's own rejection, the first of its segment's files to fail,
-        // is the one the head fails with: replaying the settled files here
-        // could pick a later one. The pass still runs, so the icon and apple
-        // files resolving with that segment's start, as Next.js's
-        // resolveStaticMetadata starts them with its social image files.
-        await Promise.resolve(applied).catch(() => null);
-        throw segmentFileError.error;
-      }
-      resolvedMetadata = await applied;
     } catch (error) {
       if (!options.fallbackOnFileMetadataError) {
         throw error;
@@ -980,24 +974,37 @@ function createRouteHeadBranch<TModule extends AppPageHeadModule>(
 }
 
 /**
- * Place a route branch's opengraph-image and twitter-image files where
- * Next.js's accumulateMetadata merges them: every directory is a loader-tree
- * segment, whose files merge after its layout, or right away when it has
- * none, and the page's directory's again after the page
- * (mergeStaticMetadata). So a later segment's `parent` sees them. Only
- * ranges that hold a file get one.
+ * The files Next.js's resolveStaticMetadata starts together for a segment, in
+ * one Promise.all, so the first of them to reject is the segment's error.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+const SEGMENT_STEP_FILE_TYPES: ReadonlySet<string> = new Set([
+  "icon",
+  "apple-icon",
+  "opengraph-image",
+  "twitter-image",
+]);
+
+/**
+ * Place a route branch's icon, apple-icon, opengraph-image and twitter-image
+ * files where Next.js's accumulateMetadata merges them: every directory is a
+ * loader-tree segment, whose files merge after its layout, or right away when
+ * it has none, and the page's directory's again after the page
+ * (mergeStaticMetadata). So a later segment's `parent` sees the social image
+ * files, and each segment's files start together. Only ranges that hold a
+ * file get one.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
   branch: AppPageHeadBranch<TModule>,
   layoutInputs: readonly AppPageHeadLayout<TModule>[],
-  socialFiles: readonly MetadataFileRoute[],
+  files: readonly MetadataFileRoute[],
 ): void {
-  if (socialFiles.length === 0) return;
+  if (files.length === 0) return;
   const { routeSegments } = branch;
   const range = (depth: number, afterDepth: number): AppPageSegmentFileRange | undefined => {
     const segments = routeSegments.slice(0, depth);
-    const hasFile = socialFiles.some(
+    const hasFile = files.some(
       (file) =>
         file.routeSegments &&
         file.routeSegments.length > afterDepth &&
@@ -1469,9 +1476,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     placeRouteSegmentFiles(
       route,
       layoutInputs,
-      options.metadataRoutes.filter(
-        (file) => file.type === "opengraph-image" || file.type === "twitter-image",
-      ),
+      options.metadataRoutes.filter((file) => SEGMENT_STEP_FILE_TYPES.has(file.type)),
     );
   }
   const slots = parallelRoutes.map((parallelRoute) =>

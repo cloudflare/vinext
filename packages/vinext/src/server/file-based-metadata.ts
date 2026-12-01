@@ -935,10 +935,19 @@ async function mergeSegmentSocialImages(
       routeSegmentsApply(segment.routeSegments, route.routeSegments),
   );
   // Each directory of the range is a segment of its own, walked from the top,
-  // and all of its files run, shown or not (see resolveWalkedSocialFiles).
+  // and all of its files run, shown or not (see resolveWalkedSocialFiles):
+  // its icon and apple files with its social image files, as Next.js's
+  // resolveStaticMetadata starts them in one Promise.all, so the first of them
+  // to reject is the segment's error.
   const headDataCache: FileMetadataHeadDataCache = options.headDataCache ?? new Map();
   await resolveSocialFilesInOrder(
-    routes.filter((route) => route.type === "opengraph-image" || route.type === "twitter-image"),
+    routes.filter(
+      (route) =>
+        route.type === "icon" ||
+        route.type === "apple-icon" ||
+        route.type === "opengraph-image" ||
+        route.type === "twitter-image",
+    ),
     () => 0,
     params,
     headDataCache,

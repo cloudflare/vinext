@@ -675,3 +675,45 @@ it("with generateMetadata(), a segment's dynamic icon still runs after its socia
   ).rejects.toBe(error);
   expect(iconGenerateImageMetadata).toHaveBeenCalledTimes(1);
 });
+
+// The same Promise.all: an icon that rejects before the segment's
+// opengraph-image is the error the head fails with, such as a notFound().
+it("with generateMetadata(), a segment's icon rejecting first is the head's error", async () => {
+  const iconError = new Error("icon image metadata boom");
+  const openGraphError = new Error("opengraph image metadata boom");
+  const iconFile: MetadataFileRoute = {
+    type: "icon",
+    isDynamic: true,
+    filePath: "/app/icon.tsx",
+    routePrefix: "",
+    routeSegments: [],
+    servedUrl: "/icon",
+    contentType: "image/png",
+    module: {
+      generateImageMetadata: () => {
+        throw iconError;
+      },
+    },
+  };
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        dynamicOpenGraphFile([], async () => {
+          // Rejects after the icon's has.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          throw openGraphError;
+        }),
+        iconFile,
+      ],
+      pageModule: { generateMetadata: async () => ({}) }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(iconError);
+});
