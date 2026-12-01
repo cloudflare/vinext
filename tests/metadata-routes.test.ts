@@ -1092,7 +1092,6 @@ describe("METADATA_FILE_MAP", () => {
 
   it("favicon is not dynamic-capable", () => {
     expect(METADATA_FILE_MAP.favicon.canBeDynamic).toBe(false);
-    expect(METADATA_FILE_MAP.favicon.dynamicExtensions).toEqual([]);
   });
 
   it("robots is not nestable", () => {
@@ -1102,6 +1101,5 @@ describe("METADATA_FILE_MAP", () => {
   it("icon is nestable and dynamic-capable", () => {
     expect(METADATA_FILE_MAP.icon.nestable).toBe(true);
     expect(METADATA_FILE_MAP.icon.canBeDynamic).toBe(true);
-    expect(METADATA_FILE_MAP.icon.dynamicExtensions).toContain(".tsx");
   });
 });
