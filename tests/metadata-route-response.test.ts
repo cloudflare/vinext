@@ -689,6 +689,48 @@ describe("handleMetadataRouteRequest", () => {
       }
     }
 
+    // Build prerendering rejects them too, whether or not the default export
+    // is `"use cache"`, below `[lang]` or at a static prefix.
+    const prerender = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+      getPrerenderableMetadataRoutePaths([
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app${servedUrl}.tsx`,
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl,
+          contentType: type === "sitemap" ? "application/xml" : "image/png",
+          module: { runtime: "edge", ...module },
+        },
+      ]);
+    for (const cached of [true, false]) {
+      const wrap = <T extends () => unknown>(fn: T) => (cached ? markUseCache(fn) : fn);
+      for (const prefix of ["", "/[lang]"]) {
+        const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
+        await expect(
+          prerender(`${prefix}/sitemap.xml`, "sitemap", {
+            default: wrap(async () => []),
+            generateSitemaps,
+          }),
+        ).rejects.toThrow(message);
+        expect(generateSitemaps).not.toHaveBeenCalled();
+        const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
+        await expect(
+          prerender(`${prefix}/icon`, "icon", { default: wrap(image), generateImageMetadata }),
+        ).rejects.toThrow(message);
+        expect(generateImageMetadata).not.toHaveBeenCalled();
+        const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
+        await expect(
+          prerender(`${prefix}/robots.txt`, "robots", {
+            default: wrap(async () => ({})),
+            generateStaticParams,
+          }),
+        ).rejects.toThrow(message);
+        expect(generateStaticParams).not.toHaveBeenCalled();
+      }
+    }
+
     // The Node.js runtime still runs them.
     const nodeIcon = { runtime: "nodejs", default: image, generateStaticParams: () => [] };
     await expect(
@@ -699,6 +741,73 @@ describe("handleMetadataRouteRequest", () => {
     ).resolves.toEqual([{ routePattern: "/:lang/icon", staticParams: [{ lang: "en" }] }]);
     await expect(discover("/icon", "icon", nodeIcon)).resolves.toEqual([
       { routePattern: "/icon", paths: ["/icon"] },
+    ]);
+  });
+
+  it("does not list edge metadata routes without a generator, which Next.js never prerenders", async () => {
+    // next@16.2.7 build/index.ts sets `isStatic = false; isSSG = false` for an
+    // app route on the edge runtime ("Using edge runtime on a page currently
+    // disables static generation for that page"). Probed with webpack and
+    // Turbopack: an edge `app/robots.js` builds as `ƒ /robots.txt` and leaves
+    // no robots.txt.body.
+    const route = (
+      servedUrl: string,
+      type: string,
+      contentType: string,
+      runtime: string,
+      defaultExport: () => unknown,
+    ): MetadataFileRoute => ({
+      type,
+      isDynamic: true,
+      filePath: `/tmp/app${servedUrl}.tsx`,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl,
+      contentType,
+      module: { runtime, default: defaultExport },
+    });
+    const routes = (runtime: string, cached = false) => {
+      const wrap = <T extends () => unknown>(fn: T) => (cached ? markUseCache(fn) : fn);
+      return [
+        route("/icon", "icon", "image/png", runtime, async () => new Response("icon")),
+        route(
+          "/sitemap.xml",
+          "sitemap",
+          "application/xml",
+          runtime,
+          wrap(async () => []),
+        ),
+        route(
+          "/robots.txt",
+          "robots",
+          "text/plain",
+          runtime,
+          wrap(async () => ({})),
+        ),
+      ];
+    };
+
+    for (const runtime of ["edge", "experimental-edge"]) {
+      for (const enumerateDynamicPaths of [true, false]) {
+        await expect(
+          getWarmableMetadataRoutes(routes(runtime), { enumerateDynamicPaths }),
+        ).resolves.toEqual([]);
+      }
+      // Nor is a `"use cache"` one prerendered at build.
+      await expect(getPrerenderableMetadataRoutePaths(routes(runtime, true))).resolves.toEqual([]);
+    }
+
+    // The Node.js runtime still lists them.
+    await expect(
+      getWarmableMetadataRoutes(routes("nodejs"), { enumerateDynamicPaths: false }),
+    ).resolves.toEqual([
+      { routePattern: "/icon", paths: ["/icon"] },
+      { routePattern: "/sitemap.xml", paths: ["/sitemap.xml"] },
+      { routePattern: "/robots.txt", paths: ["/robots.txt"] },
+    ]);
+    await expect(getPrerenderableMetadataRoutePaths(routes("nodejs", true))).resolves.toEqual([
+      { path: "/sitemap.xml", routePattern: "/sitemap.xml", routeSegments: [] },
+      { path: "/robots.txt", routePattern: "/robots.txt", routeSegments: [] },
     ]);
   });
 
