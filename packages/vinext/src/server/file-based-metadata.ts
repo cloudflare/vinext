@@ -52,6 +52,11 @@ type DynamicImageMetadataSource = {
 type FileBasedMetadataSource = {
   routeSegments: readonly string[];
   metadata: Metadata | null;
+  /**
+   * A parallel slot's source: the slot directory's segments in the app tree,
+   * its owner's and its `@name`. Its `routeSegments` are relative to the slot.
+   */
+  slotSegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -389,8 +394,10 @@ function getMetadataSourceForRoute(
  * attaches them to both), each with its effective metadataBase: its own, else
  * the one it inherits. So this is the deepest source at or above the route's
  * segment that sets one: its tree ancestors only, so a parallel slot's
- * metadata never supplies the base of a file outside that slot. Without
- * sources, it is the merged metadata's.
+ * metadata never supplies the base of a file outside that slot. A slot's
+ * sources carry no tree position of their own, only their slot's, so each
+ * counts as an ancestor of every file in its slot. Without sources, it is the
+ * merged metadata's.
  */
 function getSocialImageMetadataBase(
   route: MetadataFileRoute | undefined,
@@ -405,7 +412,7 @@ function getSocialImageMetadataBase(
     const source = options.metadataSources[index];
     if (
       source.metadata?.metadataBase !== undefined &&
-      routeSegmentsApply(route.routeSegments, source.routeSegments)
+      routeSegmentsApply(route.routeSegments, source.slotSegments ?? source.routeSegments)
     ) {
       return source.metadata.metadataBase;
     }

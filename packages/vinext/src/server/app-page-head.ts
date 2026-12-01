@@ -59,6 +59,7 @@ export type ApplyAppPageFileBasedMetadata =
 type AppPageHeadSource = {
   metadata: Metadata | null;
   routeSegments: readonly string[];
+  slotSegments?: readonly string[];
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -93,6 +94,12 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
   pageModule?: TModule | null;
   params?: AppPageParams | null;
   routeSegments?: readonly string[] | null;
+  /**
+   * The slot directory's place in the app tree, its owner's segments and its
+   * `@name`. A slot's `routeSegments` are relative to it, or an intercept's
+   * source page's, so file-based metadata places the slot's sources by it.
+   */
+  slotSegments?: readonly string[] | null;
 };
 
 export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -302,6 +309,8 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   /** The route its metadata sources report. */
   routeSegments: readonly string[];
   segments: AppPageHeadSegment<TModule>[];
+  /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
+  slotSegments?: readonly string[];
 };
 
 /**
@@ -381,6 +390,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
   const inputs = slotEntries.map(([slotKey, slot]) => {
     const ownerTreePosition = options.layoutTreePositions?.[slot.layoutIndex ?? 0] ?? 0;
     const ownerRouteSegments = options.routeSegments.slice(0, ownerTreePosition);
+    const slotSegments = [...ownerRouteSegments, `@${slot.name ?? slotKey}`];
     const ownerParams = resolveAppPageSegmentParams(
       options.routeSegments,
       ownerTreePosition,
@@ -461,6 +471,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
           pageModule: options.interceptPage,
           params: options.interceptParams ?? options.params,
           routeSegments: interceptRouteSegments,
+          slotSegments,
         },
         ...(interceptNotFound
           ? {
@@ -508,6 +519,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
         ...(slot.routeSegments ? {} : { moduleRouteSegments }),
         routeSegments: slotRouteSegments,
+        slotSegments,
       },
       // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
       // segment, which carries none of the slot directory's files, so the
@@ -922,7 +934,11 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
       params,
     });
   }
-  return { routeSegments, segments };
+  return {
+    routeSegments,
+    segments,
+    ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+  };
 }
 
 /** A hidden branch without the layouts it shares with its slot, which resolve once. */
@@ -1355,11 +1371,17 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       Boolean(options.pageModule),
     );
     // Each slot's sources are scoped to its own branch, because the route tree
-    // input does not carry per-layout segment positions inside it.
+    // input does not carry per-layout segment positions inside it. The slot's
+    // own place in the tree comes with them.
     metadataSources.push(
-      ...slotResults.flatMap((results, index) =>
-        results.map((entry) => ({ metadata: entry, routeSegments: slots[index].routeSegments })),
-      ),
+      ...slotResults.flatMap((results, index) => {
+        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
+        return results.map((entry) => ({
+          metadata: entry,
+          routeSegments: slotRouteSegments,
+          ...(slotSegments ? { slotSegments } : {}),
+        }));
+      }),
     );
     return finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
