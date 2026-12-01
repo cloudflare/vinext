@@ -1063,14 +1063,6 @@ describe("scanMetadataFiles", () => {
     expect(og!.servedUrl).toBe("/blog/-/opengraph-image.png");
   });
 
-  it("static metadata under catch-all parent uses '-' placeholder", () => {
-    createFile("docs/[...slug]/icon.png");
-    const routes = scanMetadataFiles(tmpDir);
-    const icon = routes.find((r) => r.type === "icon" && r.isDynamic === false);
-    expect(icon).toBeDefined();
-    expect(icon!.servedUrl).toBe("/docs/-/icon.png");
-  });
-
   it("static metadata under route group with dynamic parent", () => {
     createFile("(marketing)/blog/[slug]/icon.png");
     const routes = scanMetadataFiles(tmpDir);

@@ -658,6 +658,38 @@ export function invalidateMetadataFileCache(): void {
 }
 
 /**
+ * Reject a metadata route whose URL has a segment after a catch-all, as
+ * `next build` does. Next.js validates every app path, metadata routes
+ * included, and a metadata file below `[...slug]` or `[[...slug]]` always
+ * leaves its file name after the catch-all.
+ *
+ * Ported from Next.js `validateAppRoute` in
+ * packages/next/src/build/validate-app-paths.ts (next@16.2.7).
+ */
+function validateMetadataRouteCatchAll(route: string): void {
+  let hasCatchAll = false;
+  let hasOptionalCatchAllInPath = false;
+  let catchAllPosition = -1;
+  const segments = route.split("/").filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    if (segment.startsWith("[[...") && segment.endsWith("]]")) {
+      hasOptionalCatchAllInPath = true;
+      catchAllPosition = i;
+    } else if (segment.startsWith("[...") && segment.endsWith("]")) {
+      hasCatchAll = true;
+      catchAllPosition = i;
+    }
+    if (hasCatchAll && i > catchAllPosition) {
+      throw new Error(`Catch-all must be the last part of the URL in route "${route}".`);
+    }
+    if (hasOptionalCatchAllInPath && i > catchAllPosition) {
+      throw new Error(`Optional catch-all must be the last part of the URL in route "${route}".`);
+    }
+  }
+}
+
+/**
  * Scan an app directory for metadata files.
  */
 export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
@@ -712,6 +744,7 @@ export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
           suffix,
           routeBaseName,
         );
+        validateMetadataRouteCatchAll(`${urlPrefix}${urlPath}`);
         const servedUrl = isStatic
           ? fillStaticMetadataSegment(appDirPath, `${routeBaseName}${ext}`)
           : urlPrefix === ""
