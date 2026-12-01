@@ -923,24 +923,24 @@ describe("applyFileBasedMetadata", () => {
     });
     const routes: MetadataFileRoute[] = [
       {
-        type: "opengraph-image",
+        type: "icon",
         isDynamic: true,
-        filePath: "/tmp/app/dashboard/@modal/opengraph-image.tsx",
+        filePath: "/tmp/app/dashboard/@modal/icon.tsx",
         routePrefix: "/dashboard",
         routeSegments: ["dashboard", "@modal"],
-        servedUrl: "/dashboard/opengraph-image",
+        servedUrl: "/dashboard/icon",
         contentType: "image/png",
         module: { generateImageMetadata },
       },
     ];
-    const metadata: Metadata = { openGraph: { images: ["https://example.com/explicit.png"] } };
+    const metadata: Metadata = { icons: { icon: "https://example.com/explicit.png" } };
 
     const result = await applyFileBasedMetadata(metadata, "/dashboard", {}, routes, {
       routeSegments: ["dashboard"],
       metadataSources: [{ routeSegments: ["dashboard"], metadata }],
     });
 
-    expect(result?.openGraph?.images).toEqual(["https://example.com/explicit.png"]);
+    expect(result?.icons).toEqual({ icon: "https://example.com/explicit.png" });
     expect(generateImageMetadata).not.toHaveBeenCalled();
   });
 
