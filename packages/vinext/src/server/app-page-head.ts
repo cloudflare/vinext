@@ -864,10 +864,7 @@ async function finalizeAppPageMetadata(
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
-      // The walk's own rejection, the first of its segment's files to fail:
-      // replaying the settled files here could pick a later one.
-      if (segmentFileError) throw segmentFileError.error;
-      resolvedMetadata = await options.applyFileBasedMetadata(
+      const applied = options.applyFileBasedMetadata(
         metadata,
         options.routePath,
         options.fileMetadataParams ?? options.params,
@@ -879,6 +876,16 @@ async function finalizeAppPageMetadata(
           headDataCache,
         },
       );
+      if (segmentFileError) {
+        // The walk's own rejection, the first of its segment's files to fail,
+        // is the one the head fails with: replaying the settled files here
+        // could pick a later one. The pass still runs, so the icon and apple
+        // files resolving with that segment's start, as Next.js's
+        // resolveStaticMetadata starts them with its social image files.
+        await Promise.resolve(applied).catch(() => null);
+        throw segmentFileError.error;
+      }
+      resolvedMetadata = await applied;
     } catch (error) {
       if (!options.fallbackOnFileMetadataError) {
         throw error;

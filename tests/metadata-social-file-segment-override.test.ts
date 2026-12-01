@@ -642,3 +642,36 @@ it("with generateMetadata(), the head fails with the first file rejection of a s
     }),
   ).rejects.toBe(twitterError);
 });
+
+// Next.js's resolveStaticMetadata starts a segment's icon, apple, opengraph and
+// twitter files together, so the segment's icon still runs when its
+// opengraph-image rejects in a generateMetadata() walk.
+it("with generateMetadata(), a segment's dynamic icon still runs after its social file rejects", async () => {
+  const error = new Error("opengraph image metadata boom");
+  const iconGenerateImageMetadata = vi.fn(async () => [{ id: "small" }]);
+  const iconFile: MetadataFileRoute = {
+    type: "icon",
+    isDynamic: true,
+    filePath: "/app/icon.tsx",
+    routePrefix: "",
+    routeSegments: [],
+    servedUrl: "/icon",
+    contentType: "image/png",
+    module: { generateImageMetadata: iconGenerateImageMetadata },
+  };
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [dynamicOpenGraphFile([], () => Promise.reject(error)), iconFile],
+      pageModule: { generateMetadata: async () => ({}) }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(error);
+  expect(iconGenerateImageMetadata).toHaveBeenCalledTimes(1);
+});
