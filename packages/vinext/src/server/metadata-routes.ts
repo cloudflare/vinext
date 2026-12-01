@@ -665,6 +665,28 @@ function findInterceptionMarker(segment: string): string | undefined {
 }
 
 /**
+ * Decode a percent-encoded dynamic placeholder (`%5B...slug%5D`) so it is
+ * validated as the param it spells, as `next build` does. Only validation
+ * decodes: the directory is still routed as a static segment, as in Next.js.
+ *
+ * Ported from Next.js `normalizeEncodedDynamicPlaceholder` in
+ * packages/next/src/shared/lib/router/routes/app.ts (next@16.2.7).
+ */
+function normalizeEncodedDynamicPlaceholder(segment: string): string {
+  if (!/%5b|%5d/i.test(segment)) return segment;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+  // As Next's `getSegmentParam`: a marker prefix doesn't hide the param.
+  const marker = findInterceptionMarker(decoded);
+  const param = marker ? decoded.slice(marker.length) : decoded;
+  return param.startsWith("[") && param.endsWith("]") ? decoded : segment;
+}
+
+/**
  * Reject a metadata route whose URL has a segment after a catch-all, as
  * `next build` does. Next.js validates every app path, metadata routes
  * included, and a metadata file below `[...slug]` or `[[...slug]]` always
@@ -674,22 +696,29 @@ function findInterceptionMarker(segment: string): string | undefined {
  * packages/next/src/build/validate-app-paths.ts (next@16.2.7). As there, an
  * interception route (`/x/(.)[...slug]/icon`) is split at its marker, as
  * `parseAppRoute` does, and each part is validated on its own, so the error
- * names the intercepted part (`[...slug]/icon`).
+ * names the intercepted part (`[...slug]/icon`). A percent-encoded placeholder
+ * (`%5B...slug%5D`) counts as the param it decodes to, and the error keeps the
+ * route as written.
  */
 function validateMetadataRouteCatchAll(route: string): void {
-  const segments = route.split("/").filter(Boolean);
-  // As in `parseAppRoute`, the last marked segment decides the split.
+  const segments = route.split("/").filter(Boolean).map(normalizeEncodedDynamicPlaceholder);
+  // As in `parseAppRoute`, the route as written must split in exactly two at
+  // every marker, so a marker only revealed by decoding (`%28.%29%5Bslug%5D`)
+  // is rejected. The last marked segment decides the split.
   let interceptionMarker: string | undefined;
   for (const segment of segments) {
-    interceptionMarker = findInterceptionMarker(segment) ?? interceptionMarker;
+    const marker = findInterceptionMarker(segment);
+    if (!marker) continue;
+    if (route.split(marker).length !== 2) {
+      throw new Error(`Invalid interception route: ${route}`);
+    }
+    interceptionMarker = marker;
   }
   if (interceptionMarker) {
     const parts = route.split(interceptionMarker);
-    if (parts.length === 2) {
-      validateMetadataRouteCatchAll(parts[0]);
-      validateMetadataRouteCatchAll(parts[1]);
-      return;
-    }
+    validateMetadataRouteCatchAll(parts[0]);
+    validateMetadataRouteCatchAll(parts[1]);
+    return;
   }
 
   let hasCatchAll = false;
