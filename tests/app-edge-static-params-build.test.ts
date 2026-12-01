@@ -118,4 +118,16 @@ describe("which sources Next.js analyzes", () => {
   it("reads a re-export specifier's local name, as Next.js' analyzer does", async () => {
     await expect(analyze("local-alias")).rejects.toThrow(edgeStaticParamsError("/page"));
   });
+
+  it("doesn't collect a slot layout above the slot's default, as Next.js doesn't", async () => {
+    await expect(analyze("slot-layout")).resolves.toBeUndefined();
+  });
+
+  it("collects the root not-found", async () => {
+    await expect(analyze("root-not-found")).rejects.toThrow(COLLECTED_EDGE_STATIC_PARAMS_ERROR);
+  });
+
+  it("skips a dangling symlink", async () => {
+    await expect(analyze("dangling-symlink")).resolves.toBeUndefined();
+  });
 });
