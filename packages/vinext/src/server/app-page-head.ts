@@ -115,6 +115,11 @@ export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = App
   notFoundModule?: TModule | null;
   notFoundModuleRouteSegments?: readonly string[] | null;
   notFoundParams?: AppPageParams | null;
+  /**
+   * The slot not-found's tree position below the slot's directory, route
+   * groups included, in the coordinates of the head's `layoutTreePositions`.
+   */
+  notFoundTreePosition?: number | null;
   ownerTreePosition: number;
   /** The `slots` key of the slot this branch renders in. */
   slotKey?: string;
@@ -578,6 +583,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
             ],
             notFoundParams,
+            notFoundTreePosition: slot.notFoundTreePosition ?? 0,
           }
         : {}),
       ownerTreePosition,

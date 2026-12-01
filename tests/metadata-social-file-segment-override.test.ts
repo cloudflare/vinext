@@ -255,4 +255,53 @@ describe("slot opengraph-image files in loader-tree order", () => {
     expect(html).toContain('<meta property="og:image" content="https://example.com/x.png">');
     expect(html).not.toContain("modal-og.png");
   });
+
+  // The slot's not-found is a source at its own directory, so its `openGraph`
+  // replaces a file of the slot's directory above it.
+  it.each([
+    // app/@modal/photo/not-found, at /photo
+    { name: "a nested folder", routeSegments: ["photo"], slotRouteSegments: ["photo"] },
+    // app/@modal/(group)/not-found beside app/@modal/(group)/page, at /
+    { name: "a route group", routeSegments: [], slotRouteSegments: [] },
+  ])(
+    "the not-found head: a slot not-found in $name replaces the slot root's file",
+    async ({ routeSegments, slotRouteSegments }) => {
+      const layoutTreePositions = [0];
+      const parallelBranches = resolveActiveParallelRouteHeadInputs({
+        layoutTreePositions,
+        params: {},
+        routeSegments,
+        slots: {
+          modal: {
+            layoutIndex: 0,
+            notFound: { metadata: { openGraph: { title: "Modal missing" } } },
+            notFoundTreePosition: 1,
+            page: { metadata: { title: "Modal" } },
+            pageTreePosition: 1,
+            routeSegments: slotRouteSegments,
+          },
+        },
+      });
+
+      const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Not found" } }, // app/not-found
+        boundaryParams: {},
+        boundaryRouteSegments: [],
+        errorConvention: "not-found",
+        layoutModules: [{ metadata: {} }], // app/layout
+        layoutTreePositions,
+        metadataRoutes: [openGraphFile(["@modal"], "/modal-og.png")],
+        parallelBranches,
+        params: {},
+        pathname: `/${routeSegments.join("/")}`,
+        routePath: `/${routeSegments.join("/")}`,
+        routeSegments,
+      });
+
+      const html = renderMetadataToHtml(metadata as never);
+      expect(html).toContain('<meta property="og:title" content="Modal missing">');
+      expect(html).not.toContain("og:image");
+    },
+  );
 });

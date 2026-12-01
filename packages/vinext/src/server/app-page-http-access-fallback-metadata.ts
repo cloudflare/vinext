@@ -97,7 +97,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundaryParams = options.boundaryParams;
   let activeBoundaryRouteSegments = options.boundaryRouteSegments ?? [];
   // A slot's not-found convention sits in the slot's branch, so file-based
-  // metadata places it by the slot's own place in the tree, as its layouts.
+  // metadata places it by its own directory in the tree, as its layouts.
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
   const createBoundarySource = (module: TModule): OrderedAppPageMetadataSource<TModule> => ({
     includeWhenEmpty: true,
@@ -180,7 +180,14 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRoutePrefix,
         ...parallelModuleRouteSegments,
       ];
-      activeBoundarySlotSegments = parallelRoute.slotSegments;
+      activeBoundarySlotSegments =
+        (branch.notFoundTreePosition != null
+          ? resolveParallelRouteSourceDirectory(
+              parallelRoute,
+              routeSegments,
+              branch.notFoundTreePosition,
+            )
+          : undefined) ?? parallelRoute.slotSegments;
     }
     appendFallbackLeaf();
   }
