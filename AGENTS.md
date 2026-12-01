@@ -165,7 +165,7 @@ pnpm test -t "middleware"
 | Build/deploy                                   | `tests/deploy.test.ts`, `tests/build-optimization.test.ts`                               |
 | Next.js compat features                        | `tests/nextjs-compat/` (the relevant file)                                               |
 
-**Let CI run the full suite.** The full `pnpm test` and all 5 Playwright E2E projects run in CI on every PR. You do not need to run the full suite locally before pushing. CI will catch any cross-cutting regressions.
+**Let CI run the full suite.** The full Vitest suite and the Playwright E2E matrix in `.github/workflows/ci.yml` run in CI on PRs. You do not need to run the full suite locally before pushing. CI will catch any cross-cutting regressions.
 
 **When to run the full suite locally:** Only if you're making a broad change that touches shared infrastructure (e.g., the Vite plugin's `resolveId` hook, virtual module generation, or the test helpers themselves). Even then, consider pushing and letting CI do it.
 
