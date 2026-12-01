@@ -630,4 +630,49 @@ describe("file images of several loader-tree items", () => {
     expect(html).not.toContain("deep-og.png");
     expect(html).not.toContain("dashboard-og.png");
   });
+
+  // The fallback convention is appended at each active leaf, the slot's
+  // included, so the slot's file images still come after the children's.
+  it("lets a slot's images replace the children page's in a not-found fallback", async () => {
+    const routeSegments = ["dashboard", "settings"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["settings"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: routeSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "settings"], "/settings-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha", "settings"], "/alpha-og.png"),
+      ],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/settings",
+      routePath: "/dashboard/settings",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("settings-og.png");
+  });
 });

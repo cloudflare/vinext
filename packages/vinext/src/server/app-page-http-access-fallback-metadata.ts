@@ -70,7 +70,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   const routeSegments = options.routeSegments ?? [];
   const plan: (
     | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf" }
+    | { kind: "fallback-leaf"; slotSegments?: readonly string[] }
   )[] = [];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
@@ -98,21 +98,39 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // A slot's not-found convention sits in the slot's branch, so file-based
   // metadata places it by the slot's own place in the tree, as its layouts.
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
-  const createBoundarySource = (module: TModule): OrderedAppPageMetadataSource<TModule> => ({
-    includeWhenEmpty: true,
-    module,
-    moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
-    params: activeBoundaryParams,
-    routeSegments: activeBoundaryRouteSegments,
-    ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
-  });
-  const appendFallbackLeaf = () => {
+  // A leaf appended in a slot's branch stays in that branch whichever
+  // convention fills it, so a file image of the children branch never merges
+  // after the slot's.
+  const createBoundarySource = (
+    module: TModule,
+    leafSlotSegments?: readonly string[],
+  ): OrderedAppPageMetadataSource<TModule> => {
+    const slotSegments = leafSlotSegments ?? activeBoundarySlotSegments;
+    return {
+      includeWhenEmpty: true,
+      module,
+      moduleRoute: createAppMetadataModuleRoute(
+        activeBoundaryRouteSegments,
+        options.errorConvention,
+      ),
+      params: activeBoundaryParams,
+      routeSegments: activeBoundaryRouteSegments,
+      ...(slotSegments ? { slotSegments } : {}),
+    };
+  };
+  const appendFallbackLeaf = (leafSlotSegments?: readonly string[]) => {
     if (fallbackLeafMode === "final") {
-      plan.push({ kind: "fallback-leaf" });
+      plan.push({
+        kind: "fallback-leaf",
+        ...(leafSlotSegments ? { slotSegments: leafSlotSegments } : {}),
+      });
       return;
     }
     if (!activeBoundaryModule) return;
-    plan.push({ kind: "source", source: createBoundarySource(activeBoundaryModule) });
+    plan.push({
+      kind: "source",
+      source: createBoundarySource(activeBoundaryModule, leafSlotSegments),
+    });
   };
 
   if (!options.primaryParallelBranch) {
@@ -175,13 +193,13 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       ];
       activeBoundarySlotSegments = parallelRoute.slotSegments;
     }
-    appendFallbackLeaf();
+    appendFallbackLeaf(parallelRoute.slotSegments ?? undefined);
   }
 
   return plan.flatMap((item) => {
     if (item.kind === "source") return [item.source];
     if (!activeBoundaryModule) return [];
-    return [createBoundarySource(activeBoundaryModule)];
+    return [createBoundarySource(activeBoundaryModule, item.slotSegments)];
   });
 }
 
