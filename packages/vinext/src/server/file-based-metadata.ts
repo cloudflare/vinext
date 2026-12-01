@@ -55,12 +55,7 @@ type DynamicImageMetadataSource = {
 
 type FileBasedMetadataSource = {
   /**
-   * An error convention appended at a leaf of the walk, after every segment's
-   * own step: only its own directory's files merge again after it.
-   */
-  leafBoundary?: boolean;
-  /**
-   * A leaf boundary's branch leaf directory, which the walk steps through at
+   * A `fallbackLeaf`'s branch leaf directory, which the walk steps through at
    * that boundary's place even when no source sits there; null for a leaf
    * that walks none, a slot's `__DEFAULT__`.
    */
@@ -74,6 +69,22 @@ type FileBasedMetadataSource = {
    * to the slot.
    */
   slotSegments?: readonly string[];
+  /**
+   * A layout of a slot that renders its default.tsx. Next.js's `__DEFAULT__`
+   * loader-tree node holds the default page alone, so no file image merges
+   * at it.
+   */
+  unmatchedSlot?: boolean;
+  /**
+   * An HTTP-access convention appended at a leaf of the walk, after every
+   * segment's own step, placed at the boundary's directory
+   * (`boundarySegments`), and the kind of branch it closes: `children`, a
+   * slot, or a slot's default, which has no files. Only its own directory's
+   * files merge again after it.
+   */
+  fallbackLeaf?: "children" | "default" | "slot";
+  /** A fallback leaf's boundary directory in the app tree, `@name` included. */
+  boundarySegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -436,13 +447,13 @@ function getMetadataSourceForRoute(
 }
 
 /**
- * The metadataBase a file image route resolves with. Next.js merges a
- * directory's image files with its layout and its page (next-app-loader
- * attaches them to both), and mergeStaticMetadata takes the metadataBase
- * resolved so far, in loader-tree order: `children` before the named slots.
- * So the file merges with the last source at or above its segment, a slot's
- * sources placed at their slot's directory, and takes the last metadataBase
- * set up to that source. Without sources, it is the merged metadata's.
+ * The metadataBase a file image route resolves with. mergeStaticMetadata
+ * takes the metadataBase resolved so far, so the file takes the last
+ * metadataBase set up to the source it merges with. When that is a
+ * convention appended at the leaf of the image's branch, the image merges
+ * just before it: the sources before the leaf apply, its own metadata doesn't.
+ * A boundary's own file merges with the leaf, so the leaf's applies too.
+ * Without sources, it is the merged metadata's.
  */
 function getSocialImageMetadataBase(
   route: MetadataFileRoute,
@@ -477,13 +488,16 @@ function sourceWalksDirectory(
   source: FileBasedMetadataSource,
   segments: readonly string[],
 ): boolean {
-  if (source.leafSegments === null) return false;
+  if (source.unmatchedSlot || source.leafSegments === null) return false;
   return routeSegmentsApply(source.leafSegments ?? getSourceDirectory(source), segments);
 }
 
-/** A source's directory in the app tree (see {@link FileBasedMetadataSource}). */
+/**
+ * A source's directory in the app tree (see {@link FileBasedMetadataSource}):
+ * a fallback leaf's boundary directory, a slot source's, or its segments.
+ */
 function getSourceDirectory(source: FileBasedMetadataSource): readonly string[] {
-  return source.slotSegments ?? source.routeSegments;
+  return source.boundarySegments ?? source.slotSegments ?? source.routeSegments;
 }
 
 /**
@@ -501,11 +515,36 @@ function getSocialImageMergePosition(
   fileSegments: readonly string[],
   sources: readonly FileBasedMetadataSource[],
 ): number {
+  return getSocialImageMerge(fileSegments, sources).position;
+}
+
+/**
+ * Where a file's directory's files last merge in loader-tree order, for
+ * ranking files against each other: at {@link getSocialImageMergePosition},
+ * where files merged right before the first source below their directory
+ * come after files merged right after a source at or above theirs. The walk
+ * leaves that source's branch, such as `children`, before it steps into the
+ * next one, such as a slot's root, so the slot's files merge later.
+ */
+function getSocialImageMergeRank(
+  fileSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): number {
+  const { beforeSource, position } = getSocialImageMerge(fileSegments, sources);
+  return beforeSource ? position : position - 0.5;
+}
+
+function getSocialImageMerge(
+  fileSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): { beforeSource: boolean; position: number } {
   let position = 0;
   // A source below the directory, or a leaf boundary whose branch leaf is at
   // or below it: the walk reaches the leaf, merging its files, right before
-  // the boundary.
+  // the boundary. A default slot's layouts are Next.js's `__DEFAULT__` node,
+  // where no file merges.
   const below = sources.findIndex((source) => {
+    if (source.unmatchedSlot) return false;
     // A leaf that walks none (null) stands for no directory, not the boundary's.
     if (source.leafSegments !== undefined) {
       return source.leafSegments !== null && routeSegmentsApply(source.leafSegments, fileSegments);
@@ -513,24 +552,30 @@ function getSocialImageMergePosition(
     const directory = getSourceDirectory(source);
     return directory.length > fileSegments.length && routeSegmentsApply(directory, fileSegments);
   });
+  let beforeSource = below >= 0;
   if (below >= 0) {
     position = below;
   } else {
     for (let index = sources.length - 1; index >= 0; index--) {
       const source = sources[index];
-      if (!source.leafBoundary && routeSegmentsApply(fileSegments, getSourceDirectory(source))) {
+      if (
+        !source.fallbackLeaf &&
+        !source.unmatchedSlot &&
+        routeSegmentsApply(fileSegments, getSourceDirectory(source))
+      ) {
         position = index + 1;
         break;
       }
     }
   }
   for (let index = sources.length - 1; index >= position; index--) {
+    if (sources[index].unmatchedSlot) continue;
     const directory = getSourceDirectory(sources[index]);
     if (directory.length === fileSegments.length && routeSegmentsApply(fileSegments, directory)) {
-      return index + 1;
+      return { beforeSource: false, position: index + 1 };
     }
   }
-  return position;
+  return { beforeSource, position };
 }
 
 /**
@@ -579,12 +624,14 @@ function selectSocialRoutes(
 
   const position = (route: MetadataFileRoute) =>
     getSocialImageMergePosition(route.routeSegments ?? [], sources);
+  const rank = (route: MetadataFileRoute) =>
+    getSocialImageMergeRank(route.routeSegments ?? [], sources);
   const selected = selectHighestRoutes(
     selectHighestRoutes(
       routes.filter(
         (route) => !socialRouteHasExplicitImagesAtSource(route, kind, options, metadata),
       ),
-      position,
+      rank,
     ),
     routeSpecificity,
   );
