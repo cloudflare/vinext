@@ -982,35 +982,37 @@ function resolveMetadataUrl(
   trailingSlash?: boolean,
 ): string {
   const value = stringifyUrl(url);
-  if (!metadataBase) {
-    return value;
-  }
-
-  try {
-    // Like Next.js's resolveUrl, a value is absolute only when it parses
-    // without a base: a protocol-relative `//host/path` joins the base path.
-    const absolute = parseAbsoluteUrl(value);
-    const composed =
-      absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
+  // Like Next.js's resolveUrl, a value is absolute only when it parses
+  // without a base: a protocol-relative `//host/path` joins the base path.
+  const absolute = parseAbsoluteUrl(value);
+  let result = value;
+  let composed = absolute;
+  if (metadataBase) {
+    try {
+      composed =
+        absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
+    } catch {
+      return value;
+    }
     if (absolute && composed.origin !== metadataBase.origin) {
       return value;
     }
-    const result = formatResolvedMetadataUrl(composed);
-    // Next.js's resolveAbsoluteUrlWithPathname (resolvers/resolve-url.ts) only
-    // ADDS a trailing slash, to the end of the resolved string, unless it
-    // already ends in one, contains a `?` anywhere or is a file URL.
-    if (
-      trailingSlash === true &&
-      !result.endsWith("/") &&
-      !result.includes("?") &&
-      !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
-    ) {
-      return `${result}/`;
-    }
-    return result;
-  } catch {
-    return value;
+    result = formatResolvedMetadataUrl(composed);
   }
+  // Next.js's resolveAbsoluteUrlWithPathname (resolvers/resolve-url.ts) only
+  // ADDS a trailing slash, to the end of the resolved string, unless it
+  // already ends in one, contains a `?` anywhere or is a file URL. Without a
+  // metadataBase the value stays as written, and only an absolute one gets it.
+  if (
+    trailingSlash === true &&
+    composed &&
+    !result.endsWith("/") &&
+    !result.includes("?") &&
+    !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
+  ) {
+    return `${result}/`;
+  }
+  return result;
 }
 
 /** A segment's effective metadataBase, with the route's pathname and trailingSlash. */

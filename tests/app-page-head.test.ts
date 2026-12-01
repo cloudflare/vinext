@@ -566,6 +566,45 @@ describe("app page head resolution", () => {
     expect(result.metadata).toMatchObject(resolvedUrls);
   });
 
+  it("adds the trailing slash to an absolute metadata URL without a metadataBase", async () => {
+    // Next.js's resolveAbsoluteUrlWithPathname keeps the URL as written without
+    // a metadataBase, but still applies trailingSlash to a parseable absolute URL.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            alternates: { canonical: "https://same.test/post" },
+            openGraph: { url: "https://same.test/og" },
+            pagination: { next: "/relative" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://same.test") };
+        },
+      },
+      params: {},
+      pathname: "/post",
+      routePath: "/post",
+      routeSegments: ["post"],
+      trailingSlash: true,
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({ canonical: { url: "https://same.test/post/" } }),
+      openGraph: expect.objectContaining({ url: "https://same.test/og/" }),
+      pagination: { previous: null, next: "/relative" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
   it("resolves viewport descriptors with parent chaining", async () => {
     // Matches Next.js's sequential parent resolution in accumulateViewport:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
