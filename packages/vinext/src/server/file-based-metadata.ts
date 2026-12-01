@@ -147,13 +147,16 @@ function routeSpecificity(route: MetadataFileRoute): number {
   return route.routeSegments?.length ?? routeScore(route.routePrefix);
 }
 
-/** The file kinds Next.js's resolveStaticMetadata resolves for every segment. */
-const BRANCH_IMAGE_KINDS: ReadonlySet<MetadataRouteHeadData["kind"] | null> = new Set([
+/**
+ * The file kinds Next.js's resolveStaticMetadata resolves for every segment,
+ * in the order its Promise.all starts them.
+ */
+const BRANCH_IMAGE_KINDS: readonly (MetadataRouteHeadData["kind"] | null)[] = [
   "icon",
   "apple",
   "openGraph",
   "twitter",
-]);
+];
 
 function routeKindOf(route: MetadataFileRoute): MetadataRouteHeadData["kind"] | null {
   return route.headData?.kind ?? getMetadataRouteKind(route);
@@ -194,7 +197,7 @@ function selectBranchImageRoutes(
   routeSegments: readonly string[] | null | undefined,
 ): MetadataFileRoute[] {
   return metadataRoutes.filter((route) => {
-    if (!BRANCH_IMAGE_KINDS.has(routeKindOf(route))) return false;
+    if (!BRANCH_IMAGE_KINDS.includes(routeKindOf(route))) return false;
     if (routeSegments && route.routeSegments) {
       return routeSegmentsApply(routeSegments, route.routeSegments);
     }
@@ -206,7 +209,8 @@ function selectBranchImageRoutes(
  * Resolve branch files one directory at a time, from the root down, as
  * Next.js's resolveMetadataItems awaits each loader-tree segment's static
  * metadata before the next one's. So an ancestor's rejection wins, and a
- * deeper directory's files never run after it.
+ * deeper directory's files never run after it. Within a directory, the files
+ * start by kind, in BRANCH_IMAGE_KINDS order, as its Promise.all does.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function resolveBranchImageRoutes(
@@ -214,8 +218,11 @@ async function resolveBranchImageRoutes(
   params: AppPageParams,
   cache: FileMetadataHeadDataCache,
 ): Promise<void> {
+  const kindOrder = (route: MetadataFileRoute) => BRANCH_IMAGE_KINDS.indexOf(routeKindOf(route));
+  // A stable sort, so files of one kind keep their order.
+  const byKind = [...routes].sort((left, right) => kindOrder(left) - kindOrder(right));
   const directories = new Map<number, MetadataFileRoute[]>();
-  for (const route of routes) {
+  for (const route of byKind) {
     const depth = routeSpecificity(route);
     const directory = directories.get(depth);
     if (directory) directory.push(route);

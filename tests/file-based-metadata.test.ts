@@ -988,6 +988,52 @@ describe("applyFileBasedMetadata", () => {
     expect(deeper).not.toHaveBeenCalled();
   });
 
+  // Next.js's resolveStaticMetadata starts a directory's files with
+  // Promise.all([icon, apple, openGraph, twitter]), so the icon's rejection
+  // wins over an apple icon's, whatever order the scanner found them in.
+  it("starts a directory's files in Next.js's kind order", async () => {
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "apple-icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/apple-icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/apple-icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: async () => {
+            throw new Error("apple boom");
+          },
+        },
+      },
+      {
+        type: "icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: async () => {
+            throw new Error("icon boom");
+          },
+        },
+      },
+    ];
+
+    for (const branchFiles of [true, false]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog", {}, routes, {
+          branchFiles,
+          routeSegments: ["blog"],
+          metadataSources: [{ routeSegments: ["blog"], metadata: null }],
+        }),
+      ).rejects.toThrow("icon boom");
+    }
+  });
+
   it("runs a shown file's generateImageMetadata once", async () => {
     const generateImageMetadata = vi.fn(async () => [{ id: "a" }]);
     const routes: MetadataFileRoute[] = [
