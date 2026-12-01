@@ -484,6 +484,90 @@ describe("handleMetadataRouteRequest", () => {
     await expect(discover(sitemapRoute(async () => [{ id: 0 }]))).resolves.toEqual([]);
   });
 
+  it("runs metadata generators of routes with dynamic config", async () => {
+    // Probed on next@16.2.7 (webpack and Turbopack): `dynamic = "force-dynamic"`
+    // and `revalidate = 0` don't stop isPageStatic from calling
+    // buildAppStaticPaths, so a throwing generator still fails `next build`
+    // (`Failed to collect page data for /[lang]/opengraph-image/[__metadata_id__]`).
+    const discover = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+      getWarmableMetadataRoutes(
+        [
+          {
+            type,
+            isDynamic: true,
+            filePath: `/tmp/app${servedUrl}.tsx`,
+            routePrefix: "",
+            routeSegments: [],
+            servedUrl,
+            contentType: type === "sitemap" ? "application/xml" : "image/png",
+            module,
+            ...(servedUrl.startsWith("/[lang]")
+              ? { patternParts: servedUrl.slice(1).replace("[lang]", ":lang").split("/") }
+              : {}),
+          },
+        ],
+        { enumerateDynamicPaths: true },
+      );
+    const image = async () => new Response("image");
+
+    for (const config of [{ dynamic: "force-dynamic" }, { revalidate: 0 }]) {
+      for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
+        const generateImageMetadata = vi.fn(() => {
+          throw new Error("generateImageMetadata failed");
+        });
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata,
+          }),
+        ).rejects.toThrow("generateImageMetadata failed");
+        expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata: () => [{}],
+          }),
+        ).rejects.toThrow(
+          "id property is required for every item returned from generateImageMetadata",
+        );
+        // A valid result is still not a warm target.
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata: () => [{ id: "small" }],
+          }),
+        ).resolves.toEqual([]);
+      }
+
+      for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
+        const generateSitemaps = vi.fn(async () => {
+          throw new Error("generateSitemaps failed");
+        });
+        await expect(
+          discover(servedUrl, "sitemap", { ...config, default: () => [], generateSitemaps }),
+        ).rejects.toThrow("generateSitemaps failed");
+        expect(generateSitemaps).toHaveBeenCalledWith();
+        await expect(
+          discover(servedUrl, "sitemap", {
+            ...config,
+            default: () => [],
+            generateSitemaps: async () => undefined,
+          }),
+        ).rejects.toThrow("generateSitemaps() must return an array");
+        await expect(
+          discover(servedUrl, "sitemap", {
+            ...config,
+            default: () => [],
+            generateSitemaps: async () => [{ id: 0 }],
+          }),
+        ).resolves.toEqual([]);
+      }
+    }
+  });
+
   it("serves the sitemap children an iterable generateSitemaps result lists", async () => {
     // Next.js' generated sitemap GET reads generateSitemaps() with for...of,
     // as its generateStaticParams does.

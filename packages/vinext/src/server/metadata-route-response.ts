@@ -434,9 +434,13 @@ export async function getWarmableMetadataRoutes(
       routes.push({ ...base, paths: [route.servedUrl] });
       continue;
     }
-    if (route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0) continue;
     const functions = getMetadataRouteFunctions(route);
     if (!functions.defaultExport) continue;
+    // Dynamic config keeps a route from being prerendered, but Next.js still
+    // runs its generators below (isPageStatic calls buildAppStaticPaths for
+    // every dynamic route whatever its config).
+    const forceDynamic =
+      route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0;
 
     const generatesPaths =
       (route.type === "sitemap" && functions.generateSitemaps) ||
@@ -455,7 +459,7 @@ export async function getWarmableMetadataRoutes(
       const generateSitemaps = functions.generateSitemaps;
       const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
       const paths = generatedSitemapPaths(route, sitemaps);
-      if (!route.patternParts) routes.push({ ...base, paths });
+      if (!route.patternParts && !forceDynamic) routes.push({ ...base, paths });
     } else if (functions.generateImageMetadata) {
       // Next.js's generated generateStaticParams passes its plain params.
       const generateImageMetadata = functions.generateImageMetadata;
@@ -465,7 +469,9 @@ export async function getWarmableMetadataRoutes(
         true,
       );
       const paths = generatedImagePaths(route, imageMetadata);
-      if (!route.patternParts) routes.push({ ...base, paths });
+      if (!route.patternParts && !forceDynamic) routes.push({ ...base, paths });
+    } else if (forceDynamic) {
+      continue;
     } else if (route.patternParts) {
       const generateStaticParams = functions.generateStaticParams;
       if (!generateStaticParams) continue;
