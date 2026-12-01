@@ -1,8 +1,11 @@
-import type { Metadata } from "vinext/shims/metadata";
+import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
-import { routeSegmentsApplyWithParallelSlots } from "./metadata-route-segments.js";
+import {
+  routeSegmentsApply,
+  routeSegmentsApplyWithParallelSlots,
+} from "./metadata-route-segments.js";
 import {
   getMetadataImageRouteKind,
   getMetadataRouteKind,
@@ -32,7 +35,6 @@ type SocialImageEntry = {
   height?: number;
   alt?: string;
   type?: string;
-  metadataRoute?: true;
 };
 
 type DynamicImageSize = {
@@ -50,6 +52,11 @@ type DynamicImageMetadataSource = {
 type FileBasedMetadataSource = {
   routeSegments: readonly string[];
   metadata: Metadata | null;
+  /**
+   * A parallel slot's source: the slot directory's segments in the app tree,
+   * its owner's and its `@name`. Its `routeSegments` are relative to the slot.
+   */
+  slotSegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -301,15 +308,6 @@ function normalizeAppleEntry(value: string | URL | AppleIconEntry): AppleIconEnt
   return { ...value };
 }
 
-function markMetadataRouteSocialImage(entry: SocialImageEntry): SocialImageEntry {
-  Object.defineProperty(entry, "metadataRoute", {
-    configurable: true,
-    enumerable: false,
-    value: true,
-  });
-  return entry;
-}
-
 function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | null {
   if (headData.kind !== "openGraph" && headData.kind !== "twitter") {
     return null;
@@ -330,7 +328,7 @@ function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | n
   if (headData.type) {
     socialEntry.type = headData.type;
   }
-  return markMetadataRouteSocialImage(socialEntry);
+  return socialEntry;
 }
 
 function normalizeMetadataImageId(route: MetadataFileRoute, id: string | number): string | null {
@@ -388,6 +386,43 @@ function getMetadataSourceForRoute(
   }
 
   return null;
+}
+
+/**
+ * The metadataBase a file image route resolves with. Next.js merges a
+ * directory's image files with its layout and its page (next-app-loader
+ * attaches them to both), and mergeStaticMetadata takes the metadataBase
+ * resolved so far, in loader-tree order: `children` before the named slots.
+ * So the file merges with the last source at or above its segment, a slot's
+ * sources placed at their slot's directory, and takes the last metadataBase
+ * set up to that source. Without sources, it is the merged metadata's.
+ */
+function getSocialImageMetadataBase(
+  route: MetadataFileRoute,
+  options: FileBasedMetadataOptions | undefined,
+  fallbackMetadata: Metadata | null,
+): Metadata["metadataBase"] {
+  const sources = options?.metadataSources;
+  if (!sources || !route.routeSegments) {
+    return fallbackMetadata?.metadataBase;
+  }
+
+  let mergeIndex = sources.length - 1;
+  while (
+    mergeIndex >= 0 &&
+    !routeSegmentsApply(
+      route.routeSegments,
+      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
+    )
+  ) {
+    mergeIndex--;
+  }
+  for (let index = mergeIndex; index >= 0; index--) {
+    const metadataBase = sources[index].metadata?.metadataBase;
+    if (metadataBase !== undefined) return metadataBase;
+  }
+
+  return undefined;
 }
 
 function socialRouteHasExplicitImagesAtSource(
@@ -607,6 +642,54 @@ function applyBasePathToHeadDataList(
   }));
 }
 
+/** A file image's head data, with the metadataBase of the route it comes from. */
+type SocialHeadData = {
+  headData: MetadataRouteHeadData;
+  metadataBase: Metadata["metadataBase"];
+};
+
+async function resolveSocialHeadDataList(
+  routes: MetadataFileRoute[],
+  params: AppPageParams,
+  options: FileBasedMetadataOptions | undefined,
+  metadata: Metadata | null,
+): Promise<SocialHeadData[]> {
+  const lists = await Promise.all(
+    routes.map(async (route) => {
+      const metadataBase = getSocialImageMetadataBase(route, options, metadata);
+      const headDataList = await resolveRouteHeadData(route, params);
+      return headDataList.map((headData) => ({ headData, metadataBase }));
+    }),
+  );
+  return lists.flat();
+}
+
+function applyBasePathToSocialHeadDataList(
+  list: SocialHeadData[],
+  basePath: string,
+): SocialHeadData[] {
+  if (!basePath) return list;
+  return list.map((entry) => ({
+    ...entry,
+    headData: {
+      ...entry.headData,
+      href: prefixMetadataHrefWithBasePath(entry.headData.href, basePath),
+    },
+  }));
+}
+
+/** Each file image, resolved against its own route's metadataBase (Next.js's resolveImages). */
+function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] {
+  const images: SocialImageEntry[] = [];
+  for (const { headData, metadataBase } of list) {
+    const socialEntry = buildSocialEntry(headData);
+    if (socialEntry) {
+      images.push(...(resolveSocialImages(socialEntry, metadataBase, true) ?? []));
+    }
+  }
+  return images;
+}
+
 export async function applyFileBasedMetadata(
   metadata: Metadata | null,
   routePath: string,
@@ -675,8 +758,8 @@ export async function applyFileBasedMetadata(
     resolveHeadDataList(faviconRoutes, params),
     resolveHeadDataList(iconRoutes, params),
     resolveHeadDataList(appleRoutes, params),
-    resolveHeadDataList(openGraphRoutes, params),
-    resolveHeadDataList(twitterRoutes, params),
+    resolveSocialHeadDataList(openGraphRoutes, params, options, metadata),
+    resolveSocialHeadDataList(twitterRoutes, params, options, metadata),
     resolveHeadDataList(manifestRoutes, params),
   ]);
 
@@ -688,8 +771,8 @@ export async function applyFileBasedMetadata(
   const faviconHeadData = applyBasePathToHeadDataList(rawFaviconHeadData, basePath);
   const iconHeadData = applyBasePathToHeadDataList(rawIconHeadData, basePath);
   const appleHeadData = applyBasePathToHeadDataList(rawAppleHeadData, basePath);
-  const openGraphHeadData = applyBasePathToHeadDataList(rawOpenGraphHeadData, basePath);
-  const twitterHeadData = applyBasePathToHeadDataList(rawTwitterHeadData, basePath);
+  const openGraphHeadData = applyBasePathToSocialHeadDataList(rawOpenGraphHeadData, basePath);
+  const twitterHeadData = applyBasePathToSocialHeadDataList(rawTwitterHeadData, basePath);
   const manifestHeadData = applyBasePathToHeadDataList(rawManifestHeadData, basePath);
 
   if (
@@ -761,13 +844,7 @@ export async function applyFileBasedMetadata(
   }
 
   if (openGraphHeadData.length > 0) {
-    const socialEntries: SocialImageEntry[] = [];
-    for (const headData of openGraphHeadData) {
-      const socialEntry = buildSocialEntry(headData);
-      if (socialEntry) {
-        socialEntries.push(socialEntry);
-      }
-    }
+    const socialEntries = buildSocialImages(openGraphHeadData);
     if (socialEntries.length > 0) {
       const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
         ? { ...nextMetadata.openGraph }
@@ -778,13 +855,7 @@ export async function applyFileBasedMetadata(
   }
 
   if (twitterHeadData.length > 0) {
-    const socialEntries: SocialImageEntry[] = [];
-    for (const headData of twitterHeadData) {
-      const socialEntry = buildSocialEntry(headData);
-      if (socialEntry) {
-        socialEntries.push(socialEntry);
-      }
-    }
+    const socialEntries = buildSocialImages(twitterHeadData);
     if (socialEntries.length > 0) {
       const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
         ? { ...nextMetadata.twitter }

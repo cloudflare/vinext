@@ -1900,8 +1900,9 @@ describe("App Router integration", () => {
     expect(html).toContain('<meta property="fb:admins" content="100"');
   });
 
-  // Next.js resolves alternates, openGraph.url, pagination and itunes per
-  // segment, against that segment's own metadataBase (mergeMetadata in
+  // Next.js resolves alternates, openGraph.url and images, twitter.images,
+  // pagination and itunes per segment, against that segment's own
+  // metadataBase (mergeMetadata in
   // packages/next/src/lib/metadata/resolve-metadata.ts), so the page's
   // metadataBase never moves the layout's URLs.
   it("resolves a layout's metadata URLs against its own metadataBase", async () => {
@@ -1913,6 +1914,8 @@ describe("App Router integration", () => {
       '<link rel="canonical" href="https://parent.example/metadata-segment-base"/>',
       '<link rel="alternate" hrefLang="de-DE" href="https://parent.example/de/metadata-segment-base"/>',
       '<meta property="og:url" content="https://parent.example/og"/>',
+      '<meta property="og:image" content="https://parent.example/og.png"/>',
+      '<meta name="twitter:image" content="https://parent.example/tw.png"/>',
       '<link rel="prev" href="https://parent.example/metadata-segment-base?page=1"/>',
       '<meta name="apple-itunes-app" content="app-id=123456789, app-argument=https://parent.example/app"/>',
     ]) {
@@ -1933,6 +1936,8 @@ describe("App Router integration", () => {
       '<meta name="parent-og-url" content="https://parent.example/og"',
       '<meta name="parent-previous" content="https://parent.example/metadata-segment-base?page=1"',
       '<meta name="parent-app-argument" content="https://parent.example/app"',
+      '<meta name="parent-og-image" content="https://parent.example/og.png"',
+      '<meta name="parent-twitter-image" content="https://parent.example/tw.png"',
       '<link rel="canonical" href="https://parent.example/metadata-segment-base/parent"',
     ]) {
       expect(html, `missing ${tag}`).toContain(tag);

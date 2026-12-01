@@ -197,11 +197,18 @@ describe("app page head resolution", () => {
       searchParams: new URLSearchParams("tag=next&tag=vinext"),
     });
 
+    // Like Next.js's resolveImages, each segment's images resolve as it
+    // merges, here against the social-image fallback base, so `parent` gets
+    // resolved descriptors.
+    const resolvedImages = [
+      { url: `http://localhost:${process.env.PORT || 3000}/root-og.png` },
+      { url: `http://localhost:${process.env.PORT || 3000}/nested-og.png` },
+    ];
     expect(result.metadata).toEqual({
       description: "tag next,vinext",
       openGraph: {
         description: "tag next,vinext",
-        images: ["/root-og.png", "/nested-og.png"],
+        images: resolvedImages,
         title: "Post | Root",
         url: null,
       },
@@ -209,7 +216,7 @@ describe("app page head resolution", () => {
       twitter: {
         card: "summary_large_image",
         description: "tag next,vinext",
-        images: ["/root-og.png", "/nested-og.png"],
+        images: resolvedImages,
         title: "Post | Root",
       },
     });
@@ -223,7 +230,7 @@ describe("app page head resolution", () => {
     expect(result.hasSearchParams).toBe(true);
     expect(layoutSearchParamsSeen).toEqual([undefined]);
     expect(layoutParamsSeen).toEqual([{}]);
-    expect(pageParentImages).toEqual(["/root-og.png", "/nested-og.png"]);
+    expect(pageParentImages).toEqual(resolvedImages);
   });
 
   it("normalizes `./` metadata URLs against the pathname without a metadataBase", async () => {
@@ -1060,6 +1067,7 @@ describe("app page head resolution", () => {
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
+          slotSegments: ["@sidebar"],
         },
         ownerTreePosition: 0,
         slotKey: "sidebar",
@@ -1255,6 +1263,7 @@ describe("app page head resolution", () => {
           pageModule: interceptPage,
           params: { locale: "en", photo: "42", comment: "7" },
           routeSegments: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
+          slotSegments: ["[locale]", "@modal"],
         },
         notFoundModule: interceptNotFound,
         notFoundModuleRouteSegments: ["[locale]", "@modal"],

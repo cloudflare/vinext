@@ -11,7 +11,6 @@ import type {
   Viewport as NextViewport,
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
-import { isAbsoluteOrProtocolRelativeUrl } from "./url-utils.js";
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -398,6 +397,7 @@ type OGAudio = string | URL | OGAudioDescriptor;
 
 type SocialImageDescriptor = {
   url: string | URL;
+  secureUrl?: string | URL;
   alt?: string;
   width?: number;
   height?: number;
@@ -770,6 +770,13 @@ function mergeEntries(
         url: openGraph.url ? resolveCanonicalUrl(openGraph.url, url) : null,
       };
     }
+    // The images of Next.js's resolveOpenGraph and resolveTwitter.
+    for (const key of SOCIAL_TITLE_KEYS) {
+      const social = merged[key];
+      if (url && social && Object.hasOwn(meta, key) && Object.hasOwn(social, "images")) {
+        merged[key] = { ...social, images: resolveSocialImages(social.images, url.metadataBase) };
+      }
+    }
     if (!entry.isPage) stashedTemplates = { ...titleTemplates };
   }
 
@@ -1117,31 +1124,74 @@ function isSocialImageDescriptor(
   return typeof value === "object" && !(value instanceof URL);
 }
 
-function isMetadataRouteSocialImage(value: SocialImageDescriptor): boolean {
-  return Reflect.get(value, "metadataRoute") === true;
+type SocialImages = NonNullable<Metadata["openGraph"]>["images"];
+
+// Next.js's isFullStringUrl (lib/url.ts).
+const FULL_STRING_URL_REGEX = /https?:\/\//;
+
+// Next.js's resolveUrl (resolvers/resolve-url.ts), stringified like
+// convertUrlsToStrings does: an absolute URL is parsed as it is, whatever its
+// origin, and the result is always URL#toString, so an origin root keeps its
+// trailing slash.
+function resolveSocialImageUrl(url: string | URL, metadataBase: URL): string {
+  if (url instanceof URL) return url.href;
+  const absolute = parseAbsoluteUrl(url);
+  if (absolute) return absolute.href;
+  return new URL(joinMetadataPath(metadataBase.pathname, url), metadataBase).href;
 }
 
-function resolveSocialImageUrl(
-  image: string | URL | SocialImageDescriptor,
-  metadataBase: URL | null | undefined,
-): string {
-  const imageUrl = isSocialImageDescriptor(image) ? image.url : image;
-  const metadataRoute = isSocialImageDescriptor(image) && isMetadataRouteSocialImage(image);
-  if (
-    typeof imageUrl === "string" &&
-    !isAbsoluteOrProtocolRelativeUrl(imageUrl) &&
-    (!metadataBase || metadataRoute)
-  ) {
-    return resolveMetadataUrl(imageUrl, getSocialImageMetadataBaseFallback(metadataBase));
+/**
+ * Next.js's resolveImages (resolvers/resolve-opengraph.ts): every image as a
+ * descriptor whose URL is resolved against `metadataBase`. A relative URL
+ * uses the social-image fallback base when there is no metadataBase, or when
+ * it is a file-based `opengraph-image`/`twitter-image`
+ * (`isStaticMetadataRouteFile`).
+ */
+export function resolveSocialImages(
+  images: SocialImages | null,
+  metadataBase: string | URL | null | undefined,
+  isStaticMetadataRouteFile = false,
+): SocialImageDescriptor[] | undefined {
+  const items = resolveAsArrayOrUndefined(images);
+  if (!items) return undefined;
+  const base = normalizeMetadataBase(metadataBase);
+  const resolved: SocialImageDescriptor[] = [];
+  for (const item of items) {
+    if (!item) continue;
+    const descriptor = isSocialImageDescriptor(item) ? item : { url: item };
+    if (!descriptor.url) continue;
+    // Like Next.js's isFullStringUrl, only an http(s) URL is absolute, so a
+    // protocol-relative `//host/path` is relative. Without a base, its
+    // resolveUrl falls back to the local server.
+    const isRelativeUrl =
+      typeof descriptor.url === "string" && !FULL_STRING_URL_REGEX.test(descriptor.url);
+    const imageBase =
+      isRelativeUrl && (!base || isStaticMetadataRouteFile)
+        ? getSocialImageMetadataBaseFallback(base)
+        : (base ?? createLocalMetadataBase());
+    // Like convertUrlsToStrings, every other URL field, such as `secureUrl`,
+    // is stringified as it is, without the metadataBase.
+    const fields = Object.fromEntries(
+      Object.entries(descriptor).map(([key, value]) => [
+        key,
+        value instanceof URL ? value.href : value,
+      ]),
+    );
+    resolved.push({ ...fields, url: resolveSocialImageUrl(descriptor.url, imageBase) });
   }
-  return resolveMetadataUrl(imageUrl, metadataBase);
+  return resolved;
+}
+
+/** The URL a social image renders, resolved as it merged. */
+function socialImageUrl(image: string | URL | SocialImageDescriptor): string {
+  return stringifyUrl(isSocialImageDescriptor(image) ? image.url : image);
 }
 
 type MetadataHeadProps = {
   /**
    * Merged metadata. Like Next.js's, its alternates, `openGraph.url`,
-   * pagination and `itunes.appArgument` are already resolved per segment, and
-   * render as they are.
+   * `openGraph.images`, `twitter.images`, pagination and `itunes.appArgument`
+   * are already resolved per segment, and render as they are.
    */
   metadata: Metadata;
   streamedIconKey?: string;
@@ -1412,9 +1462,7 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             ? og.images
             : [og.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} property="og:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} property="og:image" content={socialImageUrl(img)} />);
         if (typeof img !== "string" && !(img instanceof URL)) {
           if (img.width)
             elements.push(
@@ -1513,9 +1561,7 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             ? tw.images
             : [tw.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} name="twitter:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} name="twitter:image" content={socialImageUrl(img)} />);
         if (typeof img !== "string" && !(img instanceof URL)) {
           if (img.type) {
             elements.push(<meta key={key++} name="twitter:image:type" content={img.type} />);
