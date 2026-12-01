@@ -859,10 +859,14 @@ async function finalizeAppPageMetadata(
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
+  segmentFileError?: { error: unknown } | null,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
+      // The walk's own rejection, the first of its segment's files to fail:
+      // replaying the settled files here could pick a later one.
+      if (segmentFileError) throw segmentFileError.error;
       resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
@@ -1452,8 +1456,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
-  // Whether a segment's files failed in the walk (see `mergeFiles`).
-  let segmentFileFailed = false;
+  // The first rejection of a segment's files in the walk (see `mergeFiles`).
+  let segmentFileError: { error: unknown } | null = null;
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
@@ -1503,10 +1507,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
         }
       },
       // A file that fails here leaves `parent` as it was; the head fails with
-      // the same cached rejection where it applies the file, at the end. No
-      // later segment's files run after it, as Next.js's walk stops there.
+      // this rejection where it applies the files, at the end. No later
+      // segment's files run after it, as Next.js's walk stops there.
       mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata && !segmentFileFailed
+        applyFileBasedMetadata && !segmentFileError
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
@@ -1519,8 +1523,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               },
             ).then(
               (merged) => merged ?? resolved,
-              () => {
-                segmentFileFailed = true;
+              (error: unknown) => {
+                segmentFileError = { error };
                 return resolved;
               },
             )
@@ -1610,6 +1614,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataSources,
       options,
       headDataCache,
+      segmentFileError,
     );
   });
   const viewport = viewportWalk.resolved;

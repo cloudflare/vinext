@@ -598,3 +598,47 @@ it.each([
     expect(childGenerateImageMetadata).not.toHaveBeenCalled();
   },
 );
+
+// A segment's opengraph-image and twitter-image files run together; the first
+// to reject is the one the head fails with, whatever their order in the list.
+it("with generateMetadata(), the head fails with the first file rejection of a segment", async () => {
+  const openGraphError = new Error("opengraph image metadata boom");
+  const twitterError = new Error("twitter image metadata boom");
+  const twitterFile: MetadataFileRoute = {
+    type: "twitter-image",
+    isDynamic: true,
+    filePath: "/app/twitter-image.tsx",
+    routePrefix: "",
+    routeSegments: [],
+    servedUrl: "/twitter-image",
+    contentType: "image/png",
+    module: { generateImageMetadata: () => Promise.reject(twitterError) },
+  };
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        dynamicOpenGraphFile([], async () => {
+          // Rejects after the twitter file's has.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          throw openGraphError;
+        }),
+        twitterFile,
+      ],
+      pageModule: {
+        // Settles after both files did, so the final head sees both rejected.
+        generateMetadata: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return {};
+        },
+      }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(twitterError);
+});
