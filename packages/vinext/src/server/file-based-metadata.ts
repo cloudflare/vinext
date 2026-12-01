@@ -59,13 +59,14 @@ type FileBasedMetadataSource = {
   slotSegments?: readonly string[];
   /**
    * An HTTP-access convention appended at a leaf, placed at the boundary's
-   * directory (its `slotSegments`, else its `routeSegments`), and the branch
-   * it closes: `children` or a slot, at `leafBranchSegments`, or a slot's
-   * default, which has no files.
+   * directory (`boundarySegments`), and the branch it closes: `children` or a
+   * slot, at `leafBranchSegments`, or a slot's default, which has no files.
    */
   fallbackLeaf?: "children" | "default" | "slot";
   /** The page's directory for a `children` leaf, the slot's for a slot's. */
   leafBranchSegments?: readonly string[];
+  /** A fallback leaf's boundary directory in the app tree, `@name` included. */
+  boundarySegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -415,9 +416,12 @@ function getSocialImageMerge(
   if (!imageSegments) return { atLeaf: false, index: -1 };
   for (let index = sources.length - 1; index >= 0; index--) {
     const source = sources[index];
-    const segments = source.slotSegments ?? source.routeSegments;
     if (source.fallbackLeaf) {
-      if (segments.length === imageSegments.length && routeSegmentsApply(imageSegments, segments)) {
+      const boundarySegments = source.boundarySegments ?? source.routeSegments;
+      if (
+        boundarySegments.length === imageSegments.length &&
+        routeSegmentsApply(imageSegments, boundarySegments)
+      ) {
         return { atLeaf: true, index };
       }
       // Any other image merges at its own item, before the leaf. The head has
@@ -431,7 +435,7 @@ function getSocialImageMerge(
       if (inBranch) return { atLeaf: false, index };
       continue;
     }
-    if (routeSegmentsApply(imageSegments, segments)) {
+    if (routeSegmentsApply(imageSegments, source.slotSegments ?? source.routeSegments)) {
       return { atLeaf: false, index };
     }
   }

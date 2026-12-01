@@ -935,6 +935,42 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
     expect(html).not.toContain("alpha-og.png");
   });
 
+  // errorMetadataItem is one array that collectMetadata overwrites in place,
+  // so @alpha's nested boundary, the last found, fills @beta's later leaf too,
+  // with the files of its own directory, not of @alpha's root.
+  it("keeps a nested slot boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha", "settings"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta", "settings"], "/beta-og.png"),
+      ],
+      routeSegments: ["dashboard", "settings"],
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          notFound: { metadata: { title: "Alpha missing" } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["settings"],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Beta" } },
+          routeSegments: ["settings"],
+        },
+      },
+    });
+
+    expect(html).toContain("<title>Alpha missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+  });
+
   it("keeps the root boundary's image over a deeper page's", async () => {
     const html = await resolveFallbackHead({
       boundaryMetadata: { title: "Root missing" },

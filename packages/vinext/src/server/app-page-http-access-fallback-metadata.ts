@@ -104,9 +104,10 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundaryModule = options.boundaryModule;
   let activeBoundaryParams = options.boundaryParams;
   let activeBoundaryRouteSegments = options.boundaryRouteSegments ?? [];
-  // A slot's not-found convention sits in the slot's branch, so file-based
-  // metadata places it by the slot's own place in the tree, as its layouts.
-  let activeBoundarySlotSegments: readonly string[] | null | undefined;
+  // The boundary's own directory in the app tree, whose image files every
+  // leaf carries. A slot's not-found sits in the slot's branch, below its
+  // `@name` folder, so its routeSegments alone don't place it.
+  let activeBoundarySegments: readonly string[] = activeBoundaryRouteSegments;
   // A leaf stays in the branch it closes whichever convention fills it, so a
   // file image of the children branch never ranks after the slot's. The head
   // has no page items, so the leaf stands in for its branch's: that branch's
@@ -123,7 +124,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
     params: activeBoundaryParams,
     routeSegments: activeBoundaryRouteSegments,
-    ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
+    boundarySegments: activeBoundarySegments,
     ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
   });
   const appendFallbackLeaf = (branch: FallbackLeafBranch) => {
@@ -196,7 +197,8 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRoutePrefix,
         ...parallelModuleRouteSegments,
       ];
-      activeBoundarySlotSegments = parallelRoute.slotSegments;
+      activeBoundarySegments =
+        branch.notFoundSegments ?? parallelRoute.slotSegments ?? activeBoundaryRouteSegments;
     }
     // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
     // segment, without the slot directory's files, so its leaf ranks none.

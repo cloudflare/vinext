@@ -62,6 +62,7 @@ type AppPageHeadSource = {
   slotSegments?: readonly string[];
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
+  boundarySegments?: readonly string[];
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -80,10 +81,11 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
    * whose place in the tree is `leafBranchSegments`: the page's directory for
    * `children`, the slot's for a slot. It orders that branch's file images,
    * never gives them its metadataBase. Like Next.js's errorMetadataItem, it
-   * also carries the image files of its own directory.
+   * also carries the image files of its own directory, `boundarySegments`.
    */
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
+  boundarySegments?: readonly string[];
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -119,6 +121,11 @@ export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = App
   head: AppPageHeadParallelRoute<TModule>;
   notFoundModule?: TModule | null;
   notFoundModuleRouteSegments?: readonly string[] | null;
+  /**
+   * The not-found convention's own directory in the app tree, for file-based
+   * metadata: the slot's segments and its place below the slot root.
+   */
+  notFoundSegments?: readonly string[] | null;
   notFoundParams?: AppPageParams | null;
   ownerTreePosition: number;
   /** The `slots` key of the slot this branch renders in. */
@@ -510,6 +517,17 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
           ? {
               notFoundModule: interceptNotFound,
               notFoundModuleRouteSegments: interceptNotFoundRouteSegments,
+              // The intercept's branch segments start at the slot root.
+              notFoundSegments: options.interceptNotFound
+                ? [
+                    ...slotSegments,
+                    ...(
+                      options.interceptNotFoundBranchSegments ??
+                      options.interceptBranchSegments ??
+                      []
+                    ).slice(0, options.interceptNotFoundTreePosition ?? 0),
+                  ]
+                : slotSegments,
               notFoundParams: interceptNotFoundParams,
             }
           : {}),
@@ -562,6 +580,10 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
             notFoundModule: slot.notFound,
             notFoundModuleRouteSegments: [
               ...ownerRouteSegments,
+              ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
+            ],
+            notFoundSegments: [
+              ...slotSegments,
               ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
             ],
             notFoundParams,
@@ -1234,6 +1256,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               ...(source.leafBranchSegments
                 ? { leafBranchSegments: source.leafBranchSegments }
                 : {}),
+              ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
             },
           ]
         : [];
