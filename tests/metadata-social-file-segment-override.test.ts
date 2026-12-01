@@ -580,6 +580,54 @@ it("the not-found head: the route's source-less leaf files run before a slot's",
   expect(slotGenerateImageMetadata).not.toHaveBeenCalled();
 });
 
+// The final boundary repeats at every leaf; a slot not-found's own directory
+// still steps in at its slot's leaf, not at the route's before it.
+it("the not-found head: a slot not-found's directory files run after the route's leaf files", async () => {
+  const leafError = new Error("route leaf image metadata boom");
+  const slotGenerateImageMetadata = vi.fn(() => {
+    throw new Error("slot image metadata boom");
+  });
+  const routeSegments = ["a", "b"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        layoutIndex: 0,
+        notFound: { metadata: {} }, // app/@modal/not-found
+        notFoundTreePosition: 0,
+        page: { metadata: {} }, // app/@modal/page
+        routeSegments: [],
+      },
+    },
+  });
+
+  await expect(
+    resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: {} }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [
+        dynamicOpenGraphFile(["@modal"], slotGenerateImageMetadata),
+        dynamicOpenGraphFile(["a", "b"], () => {
+          throw leafError;
+        }),
+      ],
+      parallelBranches,
+      params: {},
+      routePath: "/a/b",
+      routeSegments,
+    }),
+  ).rejects.toBe(leafError);
+  expect(slotGenerateImageMetadata).not.toHaveBeenCalled();
+});
+
 // The error convention merges at the leaf, after the slot's own directory, and
 // carries only its own segment's files, so its `openGraph` replaces a slot file.
 it("the not-found head: the root not-found's openGraph replaces a slot root's file", async () => {

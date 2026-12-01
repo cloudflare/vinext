@@ -459,16 +459,16 @@ function getSocialImageMetadataBase(
 
 /**
  * Whether the walk steps through `segments` at `source`: the source's
- * directory is at or below it, or its branch leaf is.
+ * directory is at or below it, or, for a leaf boundary, its branch leaf is.
+ * The fallback head repeats the final boundary at every leaf, so each
+ * occurrence stands for its leaf, never for the boundary's own directory,
+ * which steps in at its own branch's leaf or source.
  */
 function sourceWalksDirectory(
   source: FileBasedMetadataSource,
   segments: readonly string[],
 ): boolean {
-  return (
-    routeSegmentsApply(getSourceDirectory(source), segments) ||
-    Boolean(source.leafSegments && routeSegmentsApply(source.leafSegments, segments))
-  );
+  return routeSegmentsApply(source.leafSegments ?? getSourceDirectory(source), segments);
 }
 
 /** A source's directory in the app tree (see {@link FileBasedMetadataSource}). */
