@@ -12,6 +12,9 @@
  *   Catch-all must be the last part of the URL in route "/x/%5B...slug%5D/icon".
  * - app/x/%5B...slug%5D/sub/page.js fails:
  *   Catch-all must be the last part of the URL in route "/x/%5B...slug%5D/sub".
+ * - app/docs/%28.%29%5Bslug%5D/icon.jsx fails, since the segment decodes to an
+ *   interception route but the route as written has no "(.)" to split at:
+ *   Invalid interception route: /docs/%28.%29%5Bslug%5D/icon
  */
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -44,6 +47,13 @@ describe("percent-encoded dynamic placeholder directories", () => {
     const appDir = fixtureAppDir("app-metadata-encoded-catchall-invalid");
     expect(() => scanMetadataFiles(appDir)).toThrow(
       'Catch-all must be the last part of the URL in route "/docs/%5B...slug%5D/icon".',
+    );
+  });
+
+  it("rejects a metadata route whose interception marker only appears once decoded", () => {
+    const appDir = fixtureAppDir("app-metadata-encoded-interception-invalid");
+    expect(() => scanMetadataFiles(appDir)).toThrow(
+      "Invalid interception route: /docs/%28.%29%5Bslug%5D/icon",
     );
   });
 

@@ -702,18 +702,23 @@ function normalizeEncodedDynamicPlaceholder(segment: string): string {
  */
 function validateMetadataRouteCatchAll(route: string): void {
   const segments = route.split("/").filter(Boolean).map(normalizeEncodedDynamicPlaceholder);
-  // As in `parseAppRoute`, the last marked segment decides the split.
+  // As in `parseAppRoute`, the route as written must split in exactly two at
+  // every marker, so a marker only revealed by decoding (`%28.%29%5Bslug%5D`)
+  // is rejected. The last marked segment decides the split.
   let interceptionMarker: string | undefined;
   for (const segment of segments) {
-    interceptionMarker = findInterceptionMarker(segment) ?? interceptionMarker;
+    const marker = findInterceptionMarker(segment);
+    if (!marker) continue;
+    if (route.split(marker).length !== 2) {
+      throw new Error(`Invalid interception route: ${route}`);
+    }
+    interceptionMarker = marker;
   }
   if (interceptionMarker) {
     const parts = route.split(interceptionMarker);
-    if (parts.length === 2) {
-      validateMetadataRouteCatchAll(parts[0]);
-      validateMetadataRouteCatchAll(parts[1]);
-      return;
-    }
+    validateMetadataRouteCatchAll(parts[0]);
+    validateMetadataRouteCatchAll(parts[1]);
+    return;
   }
 
   let hasCatchAll = false;
