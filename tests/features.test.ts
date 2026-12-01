@@ -2869,6 +2869,46 @@ describe("metadata OG/Twitter inheritance", () => {
     expect(html).toContain('name="twitter:card"');
     expect(html).toContain('content="summary"');
   });
+
+  // Next.js 16.2.7 picks twitter.card in resolveTwitter as each segment
+  // resolves (lib/metadata/resolvers/resolve-opengraph.ts):
+  //   card = card || (resolved.images?.length ? "summary_large_image" : "summary")
+  // postProcessMetadata's openGraph auto-fill then only assigns title,
+  // description and images to an existing twitter object, so its card stays.
+  it("keeps twitter:card summary when openGraph images fill an existing twitter object", () => {
+    const metadata = mergeMetadata([
+      {
+        metadataBase: new URL("https://acme.com"),
+        openGraph: { images: "/og.png" },
+        twitter: { site: "@x" },
+      },
+    ]);
+    expect(metadata.twitter?.images).toEqual([{ url: "https://acme.com/og.png" }]);
+    expect(metadata.twitter?.card).toBe("summary");
+    const html = renderToStaticMarkup(React.createElement(MetadataHead, { metadata }));
+    expect(html).toContain('<meta name="twitter:card" content="summary"/>');
+  });
+
+  it("picks twitter:card from the segment that sets twitter", () => {
+    // The layout's twitter has no images, so it keeps summary under a page
+    // that only sets openGraph images.
+    expect(
+      mergeMetadata([{ twitter: { site: "@x" } }, { openGraph: { images: "/og.png" } }]).twitter
+        ?.card,
+    ).toBe("summary");
+    // A page twitter with images replaces the layout's and picks its own card.
+    expect(
+      mergeMetadata([{ twitter: { site: "@x" } }, { twitter: { images: "/tw.png" } }]).twitter
+        ?.card,
+    ).toBe("summary_large_image");
+  });
+
+  it("picks twitter:card summary_large_image when the auto-fill creates twitter", () => {
+    const metadata = mergeMetadata([
+      { metadataBase: new URL("https://acme.com"), openGraph: { images: "/og.png" } },
+    ]);
+    expect(metadata.twitter?.card).toBe("summary_large_image");
+  });
 });
 
 // ---------------------------------------------------------------------------

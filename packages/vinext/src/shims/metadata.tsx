@@ -526,6 +526,19 @@ function resolveTitle(title: Metadata["title"], stashedTemplate: string | undefi
 }
 
 /**
+ * Like Next.js's resolveTwitter (resolvers/resolve-opengraph.ts), a twitter
+ * object without a card gets `summary_large_image` when it has images, else
+ * `summary`. Next.js picks it as each segment's `twitter` resolves, before
+ * postProcessMetadata copies openGraph images in.
+ */
+export function withTwitterCard<T extends NonNullable<Metadata["twitter"]>>(twitter: T): T {
+  if (twitter.card) return twitter;
+  const images = twitter.images;
+  const hasImages = Array.isArray(images) ? images.length > 0 : Boolean(images);
+  return { ...twitter, card: hasImages ? "summary_large_image" : "summary" };
+}
+
+/**
  * Post-process merged metadata to cross-fill openGraph and Twitter fields.
  *
  * Next.js runs this once after all layouts/pages and file-based metadata
@@ -588,9 +601,13 @@ export function postProcessMetadata(merged: Metadata): Metadata {
 
     if (Object.keys(autoFill).length > 0) {
       if (existingTwitter) {
+        // Like Next.js's Object.assign of title, description and images only:
+        // the card the segment picked stays.
         result.twitter = { ...existingTwitter, ...autoFill };
       } else {
-        result.twitter = autoFill;
+        // Next.js resolves the auto-filled object with resolveTwitter, so it
+        // picks its card from the copied images.
+        result.twitter = withTwitterCard(autoFill);
       }
     }
   }
@@ -602,18 +619,6 @@ export function postProcessMetadata(merged: Metadata): Metadata {
     }
     if (!tw.description && result.description) {
       tw.description = result.description;
-    }
-    result.twitter = tw;
-  }
-
-  // If twitter exists (either originally or via auto-fill), ensure card type is set.
-  // Next.js resolveTwitter defaults: summary_large_image when images present, else summary.
-  if (result.twitter) {
-    const tw = { ...result.twitter };
-    if (!tw.card) {
-      const images = tw.images;
-      const hasImages = Array.isArray(images) ? images.length > 0 : Boolean(images);
-      tw.card = hasImages ? "summary_large_image" : "summary";
     }
     result.twitter = tw;
   }
@@ -776,6 +781,10 @@ function mergeEntries(
       if (url && social && Object.hasOwn(meta, key) && Object.hasOwn(social, "images")) {
         merged[key] = { ...social, images: resolveSocialImages(social.images, url.metadataBase) };
       }
+    }
+    // The card of Next.js's resolveTwitter, from this segment's own images.
+    if (merged.twitter && Object.hasOwn(meta, "twitter")) {
+      merged.twitter = withTwitterCard(merged.twitter);
     }
     if (!entry.isPage) stashedTemplates = { ...titleTemplates };
   }
@@ -1463,7 +1472,18 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             : [og.images];
       for (const img of imgList) {
         elements.push(<meta key={key++} property="og:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, secure_url, type, width, height, alt.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.secureUrl)
+            elements.push(
+              <meta
+                key={key++}
+                property="og:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          if (img.type)
+            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.width)
             elements.push(
               <meta key={key++} property="og:image:width" content={String(img.width)} />,
@@ -1472,8 +1492,6 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             elements.push(
               <meta key={key++} property="og:image:height" content={String(img.height)} />,
             );
-          if (img.type)
-            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.alt)
             elements.push(<meta key={key++} property="og:image:alt" content={img.alt} />);
         }
@@ -1562,7 +1580,20 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             : [tw.images];
       for (const img of imgList) {
         elements.push(<meta key={key++} name="twitter:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, alt, secure_url, type, width, height.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.alt) {
+            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
+          }
+          if (img.secureUrl) {
+            elements.push(
+              <meta
+                key={key++}
+                name="twitter:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          }
           if (img.type) {
             elements.push(<meta key={key++} name="twitter:image:type" content={img.type} />);
           }
@@ -1575,9 +1606,6 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             elements.push(
               <meta key={key++} name="twitter:image:height" content={String(img.height)} />,
             );
-          }
-          if (img.alt) {
-            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
           }
         }
       }

@@ -17,6 +17,7 @@
  */
 import fs from "node:fs";
 import path from "pathslash";
+import { normalizePageExtensions } from "../routing/file-matcher.js";
 import { matchRoutePattern } from "../routing/route-pattern.js";
 
 // -------------------------------------------------------------------
@@ -99,12 +100,10 @@ export const METADATA_FILE_MAP: Record<
     urlPath: string;
     /** Content type for the response */
     contentType: string;
-    /** Whether this can be dynamic (.ts/.tsx/.js) */
+    /** Whether this can be dynamic (a file with one of the `pageExtensions`) */
     canBeDynamic: boolean;
     /** File extensions for static variants */
     staticExtensions: string[];
-    /** File extensions for dynamic variants */
-    dynamicExtensions: string[];
     /** Whether this can be nested in sub-segments */
     nestable: boolean;
   }
@@ -114,7 +113,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "application/xml",
     canBeDynamic: true,
     staticExtensions: [".xml"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: true,
   },
   robots: {
@@ -122,7 +120,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "text/plain",
     canBeDynamic: true,
     staticExtensions: [".txt"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: false,
   },
   manifest: {
@@ -130,7 +127,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "application/manifest+json",
     canBeDynamic: true,
     staticExtensions: [".json", ".webmanifest"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: false,
   },
   favicon: {
@@ -138,7 +134,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/x-icon",
     canBeDynamic: false,
     staticExtensions: [".ico"],
-    dynamicExtensions: [],
     nestable: false,
   },
   icon: {
@@ -146,7 +141,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/png",
     canBeDynamic: true,
     staticExtensions: [".ico", ".jpg", ".jpeg", ".png", ".svg"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: true,
   },
   "opengraph-image": {
@@ -154,7 +148,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/png",
     canBeDynamic: true,
     staticExtensions: [".jpg", ".jpeg", ".png", ".gif"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: true,
   },
   "twitter-image": {
@@ -162,7 +155,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/png",
     canBeDynamic: true,
     staticExtensions: [".jpg", ".jpeg", ".png", ".gif"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: true,
   },
   "apple-icon": {
@@ -170,7 +162,6 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/png",
     canBeDynamic: true,
     staticExtensions: [".jpg", ".jpeg", ".png"],
-    dynamicExtensions: [".tsx", ".ts", ".jsx", ".js"],
     nestable: true,
   },
 };
@@ -642,19 +633,71 @@ export function matchMetadataFileBaseName(metaType: string, baseName: string): s
   return null;
 }
 
+export type MetadataFileMatch = {
+  /** The file name without its extension (`icon`, `icon1`, `sitemap`). */
+  routeBaseName: string;
+  /** The matched extension, with its leading dot (`.png`, `.tsx`, `.page.tsx`). */
+  ext: string;
+  isDynamic: boolean;
+};
+
+/**
+ * Match a file name against one metadata file type. A static variant uses one
+ * of the type's fixed `staticExtensions`; a dynamic variant uses one of the
+ * configured `pageExtensions` (normalized, without leading dots).
+ *
+ * Ported from Next.js `getCompiledRegexes` in
+ * packages/next/src/lib/metadata/is-metadata-route.ts (next@16.2.7), which
+ * builds every dynamic metadata pattern from `pageExtensions`, so a file whose
+ * extension is not a page extension is no metadata route.
+ *
+ * A page extension wins over a static one (`robots.txt` with `txt` is a route
+ * handler), as `isDynamicRouteExtension` is `pageExtensions.includes(ext)` in
+ * Next.js `createAppRouteCode`
+ * (packages/next/src/build/webpack/loaders/next-app-loader/create-app-route-code.ts).
+ * Known limitation: `favicon.ico` stays a static file even with `ico` as a
+ * page extension, because vinext has no dynamic favicon route (head links,
+ * image metadata) and Vite loads `.ico` imports as assets.
+ */
+export function matchMetadataFile(
+  metaType: string,
+  fileName: string,
+  pageExtensions: readonly string[],
+): MetadataFileMatch | null {
+  const config = METADATA_FILE_MAP[metaType];
+  if (!config) return null;
+
+  for (const extension of config.canBeDynamic ? pageExtensions : []) {
+    const ext = `.${extension}`;
+    if (!fileName.endsWith(ext)) continue;
+    const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -ext.length));
+    if (routeBaseName) return { routeBaseName, ext, isDynamic: true };
+  }
+
+  const staticExt = path.extname(fileName);
+  if (staticExt && config.staticExtensions.includes(staticExt)) {
+    const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -staticExt.length));
+    if (routeBaseName) return { routeBaseName, ext: staticExt, isDynamic: false };
+  }
+  return null;
+}
+
 // Cache the metadata-file scan per appDir. `scanMetadataFiles` runs once per
 // build pass that loads the RSC entry (measured: twice per Vite build), and
 // an app's metadata files don't change within a build, so memoizing the full
 // recursive scan avoids re-walking the whole app tree — mirroring app-router's
 // `cachedGraph`. In dev it is invalidated alongside the route graph when app
 // files change (see `invalidateMetadataFileCache`).
+// The page extensions decide which files are dynamic, so they are part of the key.
 let cachedMetadataRoutes: MetadataFileRoute[] | null = null;
 let cachedMetadataAppDir: string | null = null;
+let cachedMetadataPageExtensionsKey: string | null = null;
 
 /** Clear the {@link scanMetadataFiles} cache (call when app files change in dev). */
 export function invalidateMetadataFileCache(): void {
   cachedMetadataRoutes = null;
   cachedMetadataAppDir = null;
+  cachedMetadataPageExtensionsKey = null;
 }
 
 // Next.js `INTERCEPTION_ROUTE_MARKERS`, in its order.
@@ -662,6 +705,28 @@ const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const
 
 function findInterceptionMarker(segment: string): string | undefined {
   return INTERCEPTION_ROUTE_MARKERS.find((marker) => segment.startsWith(marker));
+}
+
+/**
+ * Decode a percent-encoded dynamic placeholder (`%5B...slug%5D`) so it is
+ * validated as the param it spells, as `next build` does. Only validation
+ * decodes: the directory is still routed as a static segment, as in Next.js.
+ *
+ * Ported from Next.js `normalizeEncodedDynamicPlaceholder` in
+ * packages/next/src/shared/lib/router/routes/app.ts (next@16.2.7).
+ */
+function normalizeEncodedDynamicPlaceholder(segment: string): string {
+  if (!/%5b|%5d/i.test(segment)) return segment;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+  // As Next's `getSegmentParam`: a marker prefix doesn't hide the param.
+  const marker = findInterceptionMarker(decoded);
+  const param = marker ? decoded.slice(marker.length) : decoded;
+  return param.startsWith("[") && param.endsWith("]") ? decoded : segment;
 }
 
 /**
@@ -674,22 +739,29 @@ function findInterceptionMarker(segment: string): string | undefined {
  * packages/next/src/build/validate-app-paths.ts (next@16.2.7). As there, an
  * interception route (`/x/(.)[...slug]/icon`) is split at its marker, as
  * `parseAppRoute` does, and each part is validated on its own, so the error
- * names the intercepted part (`[...slug]/icon`).
+ * names the intercepted part (`[...slug]/icon`). A percent-encoded placeholder
+ * (`%5B...slug%5D`) counts as the param it decodes to, and the error keeps the
+ * route as written.
  */
 function validateMetadataRouteCatchAll(route: string): void {
-  const segments = route.split("/").filter(Boolean);
-  // As in `parseAppRoute`, the last marked segment decides the split.
+  const segments = route.split("/").filter(Boolean).map(normalizeEncodedDynamicPlaceholder);
+  // As in `parseAppRoute`, the route as written must split in exactly two at
+  // every marker, so a marker only revealed by decoding (`%28.%29%5Bslug%5D`)
+  // is rejected. The last marked segment decides the split.
   let interceptionMarker: string | undefined;
   for (const segment of segments) {
-    interceptionMarker = findInterceptionMarker(segment) ?? interceptionMarker;
+    const marker = findInterceptionMarker(segment);
+    if (!marker) continue;
+    if (route.split(marker).length !== 2) {
+      throw new Error(`Invalid interception route: ${route}`);
+    }
+    interceptionMarker = marker;
   }
   if (interceptionMarker) {
     const parts = route.split(interceptionMarker);
-    if (parts.length === 2) {
-      validateMetadataRouteCatchAll(parts[0]);
-      validateMetadataRouteCatchAll(parts[1]);
-      return;
-    }
+    validateMetadataRouteCatchAll(parts[0]);
+    validateMetadataRouteCatchAll(parts[1]);
+    return;
   }
 
   let hasCatchAll = false;
@@ -716,10 +788,20 @@ function validateMetadataRouteCatchAll(route: string): void {
 }
 
 /**
- * Scan an app directory for metadata files.
+ * Scan an app directory for metadata files. Dynamic metadata files are the ones
+ * with one of the configured `pageExtensions` (Next.js defaults when omitted).
  */
-export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
-  if (cachedMetadataRoutes && cachedMetadataAppDir === appDir) {
+export function scanMetadataFiles(
+  appDir: string,
+  pageExtensions?: readonly string[] | null,
+): MetadataFileRoute[] {
+  const extensions = normalizePageExtensions(pageExtensions);
+  const pageExtensionsKey = JSON.stringify(extensions);
+  if (
+    cachedMetadataRoutes &&
+    cachedMetadataAppDir === appDir &&
+    cachedMetadataPageExtensionsKey === pageExtensionsKey
+  ) {
     return cachedMetadataRoutes;
   }
 
@@ -745,21 +827,16 @@ export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
 
       // Check each metadata file pattern
       const fileName = entry.name;
-      const baseName = fileName.replace(/\.[^.]+$/, "");
-      const ext = fileName.slice(baseName.length);
 
       for (const [metaType, config] of Object.entries(METADATA_FILE_MAP)) {
-        const routeBaseName = matchMetadataFileBaseName(metaType, baseName);
-        if (!routeBaseName) continue;
-
         // Check nestability — non-nestable types only at root
         if (!config.nestable && urlPrefix !== "") continue;
 
         // Check if this is a static or dynamic variant
-        const isStatic = config.staticExtensions.includes(ext);
-        const isDynamic = config.dynamicExtensions.includes(ext);
-
-        if (!isStatic && !isDynamic) continue;
+        const match = matchMetadataFile(metaType, fileName, extensions);
+        if (!match) continue;
+        const { routeBaseName, ext, isDynamic } = match;
+        const isStatic = !isDynamic;
         const appDirPath = parentSegments.length > 0 ? `/${parentSegments.join("/")}` : "";
         const suffix = metadataRouteSuffix(parentSegments, metaType);
         const urlPath = getMetadataServedUrl(
@@ -778,7 +855,7 @@ export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
             : `${urlPrefix}${urlPath}`;
         const altFilePath =
           isStatic && (metaType === "opengraph-image" || metaType === "twitter-image")
-            ? resolveStaticMetadataAltFilePath(dir, baseName)
+            ? resolveStaticMetadataAltFilePath(dir, routeBaseName)
             : undefined;
 
         routes.push({
@@ -822,6 +899,7 @@ export function scanMetadataFiles(appDir: string): MetadataFileRoute[] {
     compareMetadataRouteDirectories(a.routePrefix, b.routePrefix),
   );
   cachedMetadataAppDir = appDir;
+  cachedMetadataPageExtensionsKey = pageExtensionsKey;
   return cachedMetadataRoutes;
 }
 

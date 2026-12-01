@@ -1,4 +1,4 @@
-import { resolveSocialImages, type Metadata } from "vinext/shims/metadata";
+import { resolveSocialImages, withTwitterCard, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import {
   fillRoutePatternSegments,
@@ -797,7 +797,7 @@ async function mergeSegmentSocialImages(
     nextMetadata.openGraph = { ...nextMetadata.openGraph, images: openGraphImages };
   }
   if (twitterImages) {
-    nextMetadata.twitter = { ...nextMetadata.twitter, images: twitterImages };
+    nextMetadata.twitter = withTwitterCard({ ...nextMetadata.twitter, images: twitterImages });
   }
   return nextMetadata;
 }
@@ -983,7 +983,9 @@ export async function applyFileBasedMetadata(
         ? { ...nextMetadata.twitter }
         : {};
       nextTwitter.images = socialEntries;
-      nextMetadata.twitter = nextTwitter;
+      // Like Next.js's mergeStaticMetadata, which re-resolves
+      // `{ ...target.twitter, images }`: a card already picked stays.
+      nextMetadata.twitter = withTwitterCard(nextTwitter);
     }
   }
 
