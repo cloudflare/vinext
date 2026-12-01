@@ -846,7 +846,13 @@ async function resolveWalkedSocialFiles(
   );
 }
 
-/** Each directory's files together, by `step`, then the shallower first. */
+/** The order Next.js's resolveStaticMetadata starts a segment's files in. */
+const SEGMENT_FILE_KIND_ORDER = ["icon", "apple-icon", "opengraph-image", "twitter-image"];
+
+/**
+ * Each directory's files together, in Next.js's kind order, by `step`, then
+ * the shallower first.
+ */
 async function resolveSocialFilesInOrder(
   routes: readonly MetadataFileRoute[],
   step: (segments: readonly string[]) => number,
@@ -865,8 +871,12 @@ async function resolveSocialFilesInOrder(
     (left, right) =>
       step(left.segments) - step(right.segments) || left.segments.length - right.segments.length,
   );
+  const kindOrder = (route: MetadataFileRoute) => SEGMENT_FILE_KIND_ORDER.indexOf(route.type);
   for (const directory of ordered) {
-    await Promise.all(directory.routes.map((route) => resolveRouteHeadData(route, params, cache)));
+    const routesInKindOrder = [...directory.routes].sort(
+      (left, right) => kindOrder(left) - kindOrder(right),
+    );
+    await Promise.all(routesInKindOrder.map((route) => resolveRouteHeadData(route, params, cache)));
   }
 }
 

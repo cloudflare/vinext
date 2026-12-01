@@ -717,3 +717,43 @@ it("with generateMetadata(), a segment's icon rejecting first is the head's erro
     }),
   ).rejects.toBe(iconError);
 });
+
+// resolveStaticMetadata starts a segment's files in kind order, icon, apple,
+// openGraph, twitter, so of files that reject at once the icon's wins,
+// whatever their order in the list.
+it("with generateMetadata(), a segment's files start in Next.js's kind order", async () => {
+  const rejectingFile = (type: MetadataFileRoute["type"], name: string, error: Error) => ({
+    type,
+    isDynamic: true,
+    filePath: `/app/${name}.tsx`,
+    routePrefix: "",
+    routeSegments: [],
+    servedUrl: `/${name}`,
+    contentType: "image/png",
+    module: {
+      generateImageMetadata: () => {
+        throw error;
+      },
+    },
+  });
+  const iconError = new Error("icon image metadata boom");
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        rejectingFile("twitter-image", "twitter-image", new Error("twitter boom")),
+        rejectingFile("apple-icon", "apple-icon", new Error("apple boom")),
+        rejectingFile("opengraph-image", "opengraph-image", new Error("opengraph boom")),
+        rejectingFile("icon", "icon", iconError),
+      ],
+      pageModule: { generateMetadata: async () => ({}) }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(iconError);
+});
