@@ -10,8 +10,10 @@ import { expect } from "@playwright/test";
  * as the App Router reads RSC payloads, as failed with net::ERR_ABORTED, and
  * Playwright never settles `response.finished()` for a failed request. Such a
  * request still records its whole body in the page's Resource Timing entry,
- * while a body really cut short records a size of 0, so a failed request
- * counts only when its entry shows the body arrived.
+ * while a request the page really aborted or cancelled records a size of 0,
+ * and a body the server cut short fails with another error. So a failed
+ * request counts only when it failed with net::ERR_ABORTED and its own entry
+ * shows the body arrived.
  */
 export async function waitForResponseEnd(page: Page, response: Response): Promise<void> {
   const request = response.request();
@@ -34,31 +36,38 @@ export async function waitForResponseEnd(page: Page, response: Response): Promis
   if (!failed) return;
 
   const url = response.url();
+  const errorText = request.failure()?.errorText;
+  const message = `${url} failed (${errorText}) before the page received its body`;
+  // Only the false abort is net::ERR_ABORTED with a body. A body the server
+  // cut short fails with another error, such as
+  // net::ERR_INCOMPLETE_CHUNKED_ENCODING, even when some of it arrived.
+  expect(errorText, message).toBe("net::ERR_ABORTED");
+
   const startTime = request.timing().startTime;
   await expect
     .poll(
       () =>
         page.evaluate(
-          ({ url, startTime }) => {
+          ({ url, startTime, maxDistance }) => {
             // The same URL can be fetched more than once: take this request's
-            // entry, the one that started closest to it.
+            // entry, the one that started closest to it, and none at all when
+            // none started close enough to be its own.
             let closest: PerformanceResourceTiming | undefined;
-            let closestDistance = Infinity;
+            let closestDistance = maxDistance;
             for (const entry of performance.getEntriesByName(url, "resource")) {
               const distance = Math.abs(performance.timeOrigin + entry.startTime - startTime);
-              if (distance < closestDistance && entry instanceof PerformanceResourceTiming) {
+              if (distance <= closestDistance && entry instanceof PerformanceResourceTiming) {
                 closest = entry;
                 closestDistance = distance;
               }
             }
             return closest?.encodedBodySize ?? 0;
           },
-          { url, startTime },
+          // A request's entry starts within about 10ms of Playwright's start
+          // time for it.
+          { url, startTime, maxDistance: 50 },
         ),
-      {
-        message: `${url} failed (${request.failure()?.errorText}) before the page received its body`,
-        timeout: 2_000,
-      },
+      { message, timeout: 2_000 },
     )
     .toBeGreaterThan(0);
 }
