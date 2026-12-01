@@ -776,6 +776,13 @@ describe("paired performance benchmarks", () => {
       pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
       associated: [42],
     },
+    {
+      // GitHub recomputes a run's PRs from the branch's open PRs, so a closed
+      // PR's run can list only an open sibling on the same branch and commit.
+      reason: "merged, with the run now listing an open sibling",
+      pullRequest: { ...pullRequest("a".repeat(40), "b".repeat(40)), state: "closed" },
+      associated: [43],
+    },
   ])(
     "skips publishing PR results once the PR was $reason",
     ({ pullRequest: sourcePr, associated = [] }) => {
@@ -850,12 +857,6 @@ describe("paired performance benchmarks", () => {
     {
       name: "a sibling PR the source run isn't associated with",
       pr: {},
-      associated: [43],
-      error: "Pull request number does not match workflow run",
-    },
-    {
-      name: "a moved sibling PR the source run isn't associated with",
-      pr: { head: { sha: "d".repeat(40) } },
       associated: [43],
       error: "Pull request number does not match workflow run",
     },

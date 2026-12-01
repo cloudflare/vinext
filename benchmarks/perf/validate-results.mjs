@@ -363,13 +363,6 @@ if (sourceEvent === "pull_request") {
     Number.isInteger(payload.run.pullRequest) && payload.run.pullRequest > 0,
     "Invalid PR number",
   );
-  // GitHub lists the run's PRs only while they're open (and never for a fork's
-  // PR), so bind the artifact's PR number to that list whenever it has one.
-  const associatedPullRequests = (sourceRun.pull_requests ?? []).map(({ number }) => number);
-  assert(
-    associatedPullRequests.length === 0 || associatedPullRequests.includes(payload.run.pullRequest),
-    "Pull request number does not match workflow run",
-  );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
   // A deleted fork leaves a closed PR with no head repository, which can't be
   // bound to the run.
@@ -398,6 +391,15 @@ if (sourceEvent === "pull_request") {
       `pull request #${payload.run.pullRequest} moved from ${sourceRun.head_sha} to ${sourcePullRequest.head.sha}`,
     );
   }
+  // Publishing: bind the PR number to the PRs GitHub lists for the run, which
+  // tells apart sibling PRs sharing a branch and commit. GitHub recomputes that
+  // list from the branch's current open PRs (and never fills it in for a fork's
+  // PR), so it's only meaningful here, for a still-open PR at the run's head.
+  const associatedPullRequests = (sourceRun.pull_requests ?? []).map(({ number }) => number);
+  assert(
+    associatedPullRequests.length === 0 || associatedPullRequests.includes(payload.run.pullRequest),
+    "Pull request number does not match workflow run",
+  );
 } else if (sourceEvent === "workflow_dispatch" && payload.run.kind === "pull_request") {
   assert(
     Number.isInteger(payload.run.pullRequest) && payload.run.pullRequest > 0,
