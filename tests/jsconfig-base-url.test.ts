@@ -126,6 +126,56 @@ describe("jsconfig.json baseUrl", () => {
     }
   }, 60_000);
 
+  // A paths edit in the jsconfig.json that a missing typescript.tsconfigPath
+  // falls back to restarts dev too.
+  it("applies a fallback jsconfig.json paths edit in dev", async () => {
+    const jsconfigPath = path.join(FIXTURE, "jsconfig.json");
+    const original = fs.readFileSync(jsconfigPath, "utf-8");
+    const { server, baseUrl } = await startFixtureServer(FIXTURE, {
+      nextConfig: { typescript: { tsconfigPath: "tsconfig.missing.json" } },
+    });
+    const hello = async () => (await fetchHtml(baseUrl, "/hello")).html;
+    try {
+      expect(await hello()).toContain("Tilde import");
+      fs.writeFileSync(
+        jsconfigPath,
+        JSON.stringify(
+          {
+            compilerOptions: {
+              baseUrl: ".",
+              paths: { "components/*": ["custom-base/components/*"] },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+      await expect.poll(hello, { timeout: 15_000 }).toContain("Custom base world");
+    } finally {
+      fs.writeFileSync(jsconfigPath, original);
+      await server.close();
+    }
+  }, 60_000);
+
+  // A parent shared by both `extends` entries is read through each of them,
+  // so an edit to it that changes the inherited baseUrl restarts dev.
+  it("applies an edit to an extends parent shared by both parents in dev", async () => {
+    const parentPath = path.join(FIXTURE, "tsconfig.diamond-d.json");
+    const original = fs.readFileSync(parentPath, "utf-8");
+    const { server, baseUrl } = await startFixtureServer(FIXTURE, {
+      nextConfig: { typescript: { tsconfigPath: "tsconfig.diamond.json" } },
+    });
+    const hello = async () => (await fetchHtml(baseUrl, "/hello")).html;
+    try {
+      expect(await hello()).toContain("Tilde import");
+      fs.writeFileSync(parentPath, original.replace('"baseUrl": "."', '"baseUrl": "custom-base"'));
+      await expect.poll(hello, { timeout: 15_000 }).toContain("Custom base world");
+    } finally {
+      fs.writeFileSync(parentPath, original);
+      await server.close();
+    }
+  }, 60_000);
+
   // `${configDir}` in an inherited baseUrl is the directory of the config the
   // chain starts from (Next.js lib/typescript/loadTsConfig.ts).
   it("expands ${configDir} in an inherited baseUrl to the root config directory", async () => {

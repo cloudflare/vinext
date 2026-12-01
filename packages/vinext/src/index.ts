@@ -3559,7 +3559,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ? nextConfig.typescript.tsconfigPath
             : undefined
           : undefined;
-        const resolvedTsconfigAliases = resolveTsconfigAliases(root, configuredTsconfigPath);
+        // Next.js reads compiler options from one config: typescript.tsconfigPath
+        // (else tsconfig.json) when it exists, else jsconfig.json
+        // (build/load-jsconfig.ts). `paths` come from that config too.
+        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
+        nextTsconfig = loadNextTsconfigForRoot();
+        const aliasesFor = (selected: NextTsconfig, fresh?: boolean) =>
+          resolveTsconfigAliases(root, selected.configPath ?? configuredTsconfigPath, fresh);
+        const resolvedTsconfigAliases = aliasesFor(nextTsconfig);
         tsconfigPathAliases = resolvedTsconfigAliases.vite;
         tsconfigExactPathAliases = resolvedTsconfigAliases.viteExact;
         tsconfigPathFallbacks = resolvedTsconfigAliases.viteFallbacks;
@@ -3569,15 +3576,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Next.js reads compiler options from one config: typescript.tsconfigPath
-        // (else tsconfig.json) when it exists, else jsconfig.json
-        // (build/load-jsconfig.ts). Vite discovers only tsconfig.json, so any
-        // other selected config is passed as Vite's top-level `tsconfig`, which
-        // its native resolve.tsconfigPaths (paths and baseUrl) and transforms
-        // read. An explicit user `tsconfig` or resolve.tsconfigPaths value
-        // remains untouched.
-        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
-        nextTsconfig = loadNextTsconfigForRoot();
+        // Vite discovers only tsconfig.json, so any other selected config is
+        // passed as Vite's top-level `tsconfig`, which its native
+        // resolve.tsconfigPaths (paths and baseUrl) and transforms read. An
+        // explicit user `tsconfig` or resolve.tsconfigPaths value remains
+        // untouched.
         const nextTsconfigForVite =
           config.tsconfig === undefined &&
           nextTsconfig.configPath !== null &&
@@ -3589,11 +3592,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const shouldAutoEnableNativeTsconfigPaths =
           userResolve?.tsconfigPaths === undefined &&
           (configuredTsconfigPath === undefined || nextTsconfig.configPath !== null);
-        // Refreshes the alias cache, so a dev restart reads the edited paths,
-        // and compares with the latest state so every transition is seen.
+        // Refreshes the alias cache for the config selected now, so a dev
+        // restart reads the edited paths, and compares with the latest state
+        // so every transition is seen.
         let tsconfigAliasesSnapshot = JSON.stringify(resolvedTsconfigAliases);
         tsconfigPathAliasesChanged = () => {
-          const next = JSON.stringify(resolveTsconfigAliases(root, configuredTsconfigPath, true));
+          const next = JSON.stringify(
+            aliasesFor(loadNextTsconfig(root, configuredTsconfigPath), true),
+          );
           const changed = next !== tsconfigAliasesSnapshot;
           tsconfigAliasesSnapshot = next;
           return changed;
