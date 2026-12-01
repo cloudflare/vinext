@@ -294,6 +294,17 @@ function isMetadataRouteStaticGenEnabled(route: MetadataRuntimeRoute): boolean {
   );
 }
 
+/**
+ * Next.js never prerenders an app route on the edge runtime: its build sets
+ * `isStatic = false; isSSG = false` for it ("Using edge runtime on a page
+ * currently disables static generation for that page", build/index.ts in
+ * next@16.2.7), so it stores no body for an edge metadata route.
+ */
+function isEdgeMetadataRoute(route: MetadataRuntimeRoute): boolean {
+  const runtime = route.module?.runtime;
+  return isEdgeRuntime(typeof runtime === "string" ? runtime : undefined);
+}
+
 function isUseCacheFunction(value: MetadataRouteFunction | null): boolean {
   return value !== null && Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true;
 }
@@ -310,6 +321,7 @@ export async function getPrerenderableMetadataRoutePaths(
 
   for (const route of metadataRoutes) {
     if (!route.isDynamic || route.servedUrl.includes("[")) continue;
+    if (isEdgeMetadataRoute(route)) continue;
 
     const functions = getMetadataRouteFunctions(route);
     if (!isUseCacheFunction(functions.defaultExport)) continue;
@@ -476,12 +488,12 @@ export async function getWarmableMetadataRoutes(
       (route.type === "sitemap" && functions.generateSitemaps) ||
       functions.generateImageMetadata ||
       functions.generateStaticParams;
-    const runtime = route.module?.runtime;
-    if (
-      hasStaticParamsGenerator &&
-      isEdgeRuntime(typeof runtime === "string" ? runtime : undefined)
-    ) {
-      throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+    if (isEdgeMetadataRoute(route)) {
+      if (hasStaticParamsGenerator) {
+        throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+      }
+      // Without a generator, the build succeeds but prerenders nothing.
+      continue;
     }
 
     const generatesPaths =
