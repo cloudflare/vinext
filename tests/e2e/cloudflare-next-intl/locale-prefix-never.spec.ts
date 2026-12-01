@@ -3,10 +3,11 @@
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl with
 // NEXT_PUBLIC_USE_CASE=locale-prefix-never.
 import {expect, test as it} from '@playwright/test';
-import {assertLocaleCookieValue} from './utils';
+import {assertLocaleCookieValue, waitForHydration} from './utils';
 
 it('clears the router cache when changing the locale', async ({page}) => {
   await page.goto('/');
+  await waitForHydration(page);
 
   async function expectDocumentLang(lang: string) {
     await page.locator(`html[lang="${lang}"]`).waitFor();
