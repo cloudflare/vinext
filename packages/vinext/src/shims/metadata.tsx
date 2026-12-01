@@ -1472,7 +1472,18 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             : [og.images];
       for (const img of imgList) {
         elements.push(<meta key={key++} property="og:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, secure_url, type, width, height, alt.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.secureUrl)
+            elements.push(
+              <meta
+                key={key++}
+                property="og:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          if (img.type)
+            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.width)
             elements.push(
               <meta key={key++} property="og:image:width" content={String(img.width)} />,
@@ -1481,8 +1492,6 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             elements.push(
               <meta key={key++} property="og:image:height" content={String(img.height)} />,
             );
-          if (img.type)
-            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.alt)
             elements.push(<meta key={key++} property="og:image:alt" content={img.alt} />);
         }
@@ -1571,7 +1580,20 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             : [tw.images];
       for (const img of imgList) {
         elements.push(<meta key={key++} name="twitter:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, alt, secure_url, type, width, height.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.alt) {
+            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
+          }
+          if (img.secureUrl) {
+            elements.push(
+              <meta
+                key={key++}
+                name="twitter:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          }
           if (img.type) {
             elements.push(<meta key={key++} name="twitter:image:type" content={img.type} />);
           }
@@ -1584,9 +1606,6 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             elements.push(
               <meta key={key++} name="twitter:image:height" content={String(img.height)} />,
             );
-          }
-          if (img.alt) {
-            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
           }
         }
       }
