@@ -376,7 +376,7 @@ type AppPageHeadKind<TResolved, TValue> = {
    * Merge a segment's metadata files (see {@link AppPageHeadSegment}) into
    * everything resolved so far. `own` is the segment's value, or `null` for
    * directories without one, and `params` its branch's own (see
-   * {@link AppPageSegmentFiles}). Rejects when a file fails.
+   * {@link AppPageSegmentFiles}). Never rejects.
    */
   mergeFiles?: (
     resolved: TResolved,
@@ -419,14 +419,6 @@ type AppPageHeadWalk<TResolved, TValue> = {
   errors: { error: Promise<null>; owner: AppPageHeadOwner }[];
   /** The route's items' errors known only after the outlet branch, in loader-tree order. */
   deferredErrors: Promise<null>[];
-  /**
-   * The first metadata file to fail as a shown item's files merged, in
-   * loader-tree order, known once `resolved` settles. The merge leaves the
-   * value as it was, but Next.js resolves every item's files before any
-   * resolver runs, so it fails the head, over any later item's error. It is
-   * also that item's own error in `errors` or `deferredErrors`.
-   */
-  fileFailure: () => { error: unknown } | null;
   /** Every shown item's value, merged in loader-tree order. */
   resolved: Promise<TResolved>;
   /** Each value of the route's segments. */
@@ -931,35 +923,15 @@ function createMetadataSources(
   return metadataSources;
 }
 
-/**
- * A head's rejection handler: an item's error is the head's, unless a file
- * before it failed, which Next.js resolves before any resolver runs.
- */
-function rejectWithFileFailure(
-  fileFailure: () => { error: unknown } | null,
-): (error: unknown) => never {
-  return (error) => {
-    throw fileFailure()?.error ?? error;
-  };
-}
-
-/**
- * Apply the head's file-based metadata. `fileFailure` is the first file that
- * failed as the walk merged files into `parent`: Next.js awaits every
- * segment's files (resolveStaticMetadata in collectMetadata), so it fails the
- * head even when a deeper file of its kind replaces it here.
- */
 async function finalizeAppPageMetadata(
   metadata: Metadata | null,
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
-  fileFailure?: { error: unknown } | null,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
-      if (fileFailure) throw fileFailure.error;
       resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
@@ -1394,82 +1366,34 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
     }
     return item;
   };
-  let fileFailure: { error: unknown } | null = null;
-  // Merge a segment's files into `value`, which a file that fails leaves as
-  // it was. Next.js resolves every item's files before any resolver runs, so
-  // a shown item's failure is its own error, in its place in loader-tree
-  // order, and wins over a later item's (see AppPageHeadWalk's fileFailure).
-  const mergeSegmentFiles = (
-    segment: AppPageHeadSegment<TModule>,
-    value: Promise<TResolved>,
-    range: AppPageSegmentFileRange,
-    own: Promise<TValue | null>,
-    shown: boolean,
-  ) => {
+  // The segment's metadata files that merge before it, into its `parent`.
+  const mergeBefore = (segment: AppPageHeadSegment<TModule>, parent: Promise<TResolved>) => {
     const { mergeFiles } = kind;
-    if (!mergeFiles) return value;
-    const attempt = value.then((resolvedValue) =>
-      own.then((ownValue) =>
-        mergeFiles(resolvedValue, range, ownValue, segment.files?.params).then(
-          (merged) => ({ failure: null, merged }),
-          (error: unknown) => ({ failure: { error }, merged: resolvedValue }),
-        ),
-      ),
-    );
-    void attempt.catch(() => null);
-    if (shown) {
-      // Settles with the items before it: one of theirs failing first is theirs.
-      const error = attempt.then(
-        ({ failure }) => {
-          if (!failure) return null;
-          fileFailure ??= failure;
-          throw failure.error;
-        },
-        () => null,
-      );
-      void error.catch(() => null);
-      if (slotBranchParent) {
-        const slotError = slotBranchParent.then(
-          () => error,
-          () => null,
-        );
-        void slotError.catch(() => null);
-        errors.push({ error: slotError, owner: "slot" });
-      } else if (afterOutlet) {
-        deferredErrors.push(error);
-      } else {
-        errors.push({ error, owner: "route" });
-      }
-    }
-    const merged = attempt.then(({ merged: mergedValue }) => mergedValue);
+    const before = segment.files?.before;
+    if (!mergeFiles || !before) return parent;
+    const merged = parent.then((value) => mergeFiles(value, before, null, segment.files?.params));
     void merged.catch(() => null);
     return merged;
-  };
-  // The segment's metadata files that merge before it, into its `parent`.
-  const mergeBefore = (
-    segment: AppPageHeadSegment<TModule>,
-    parent: Promise<TResolved>,
-    shown: boolean,
-  ) => {
-    const before = segment.files?.before;
-    if (!kind.mergeFiles || !before) return parent;
-    return mergeSegmentFiles(segment, parent, before, Promise.resolve(null), shown);
   };
   // Everything resolved through the segment, its own directory's files merged.
   const mergeAfter = (
     segment: AppPageHeadSegment<TModule>,
     item: AppPageHeadItem<TResolved, TValue>,
-    shown: boolean,
   ) => {
+    const { mergeFiles } = kind;
     const after = segment.files?.after;
-    if (!kind.mergeFiles || !after) return item.resolved;
-    return mergeSegmentFiles(segment, item.resolved, after, item.result, shown);
+    if (!mergeFiles || !after) return item.resolved;
+    const merged = item.resolved.then((value) =>
+      item.result.then((own) => mergeFiles(value, after, own, segment.files?.params)),
+    );
+    void merged.catch(() => null);
+    return merged;
   };
   const startShown = (segment: AppPageHeadSegment<TModule>) => {
-    resolved = mergeBefore(segment, resolved, true);
+    resolved = mergeBefore(segment, resolved);
     if (segment === lastPageLayout && segment.besidePage) beforeLastPageLayout = resolved;
     const item = start(segment, resolved, segment === lastPage ? beforeLastPageLayout : undefined);
-    resolved = mergeAfter(segment, item, true);
+    resolved = mergeAfter(segment, item);
     return item.result;
   };
   const startHidden = (parallelRouteIndex: number, sharedLayoutCount: number) => {
@@ -1484,8 +1408,8 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
       slotBranchParent = resolved;
       let parent = resolved;
       for (const segment of hidden.segments) {
-        parent = mergeBefore(segment, parent, false);
-        parent = mergeAfter(segment, start(segment, parent), false);
+        parent = mergeBefore(segment, parent);
+        parent = mergeAfter(segment, start(segment, parent));
       }
       slotBranchParent = shownBranchParent;
     }
@@ -1507,14 +1431,7 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   });
   startHidden(-1, 0);
 
-  return {
-    deferredErrors,
-    errors,
-    fileFailure: () => fileFailure,
-    resolved,
-    route: routeResults,
-    slots: slotResults,
-  };
+  return { deferredErrors, errors, resolved, route: routeResults, slots: slotResults };
 }
 
 /**
@@ -1536,10 +1453,9 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       ? options.metadataRoutes.filter(isSocialImageFile)
       : [];
   const headDataCache: FileMetadataHeadDataCache = new Map();
-  let fileFailure: { error: unknown } | null = null;
   // Merge a source's metadata files into the parent entries so far, which
   // become that one merge. A file that fails here leaves them as they were;
-  // the head fails with the first such failure at the end.
+  // the head fails with the same cached rejection where it applies the file.
   const mergeFiles = (
     entries: MetadataMergeEntry[],
     range: AppPageSegmentFileRange,
@@ -1557,10 +1473,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       { basePath: options.basePath ?? "", headDataCache, segment: { ...range, metadata: own } },
     ).then(
       (merged) => (merged && merged !== parent ? [{ metadata: merged, resolved: true }] : entries),
-      (error: unknown) => {
-        fileFailure ??= { error };
-        return entries;
-      },
+      () => entries,
     );
   };
   return runWithFetchDedupe(async () => {
@@ -1601,29 +1514,19 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         ([entries, metadata]) => (metadata ? [...entries, { metadata }] : entries),
       );
       void accumulatedEntriesPromise.catch(() => null);
-      // In order, as accumulateMetadata awaits them, so a source's files
-      // have merged, or failed, by the time anything after it settles.
-      parentEntriesPromise = parentEntriesPromise.then((entries) =>
-        metadataPromise.then((metadata) => {
+      parentEntriesPromise = Promise.all([parentEntriesPromise, metadataPromise]).then(
+        ([entries, metadata]) => {
           const merged = metadata ? [...entries, { metadata }] : entries;
           return after ? mergeFiles(merged, after, metadata, afterParams ?? params) : merged;
-        }),
+        },
       );
       void parentEntriesPromise.catch(() => null);
     }
 
-    let settled: [MetadataMergeEntry[], (Metadata | null)[]];
-    try {
-      settled = await Promise.all([accumulatedEntriesPromise, Promise.all(metadataPromises)]);
-    } catch (error) {
-      // Next.js resolves every item's files before any resolver runs, so a
-      // file that failed before the failing source fails the head instead.
-      await parentEntriesPromise.catch(() => null);
-      throw options.fallbackOnFileMetadataError ? error : (fileFailure?.error ?? error);
-    }
-    const [metadataEntries, metadataResults] = settled;
-    // Every file merge has settled once the last source's has.
-    await parentEntriesPromise.catch(() => null);
+    const [metadataEntries, metadataResults] = await Promise.all([
+      accumulatedEntriesPromise,
+      Promise.all(metadataPromises),
+    ]);
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
       return metadata || source.includeWhenEmpty
@@ -1642,7 +1545,6 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       metadataSources,
       options,
       headDataCache,
-      fileFailure,
     );
   });
 }
@@ -1777,8 +1679,6 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       // A file that fails here leaves `parent` as it was; the head fails with
       // the same cached rejection where it applies the file, at the end.
-      // A file that fails here rejects; the walk keeps `parent` as it was and
-      // the head fails with it at the end (finalizeAppPageMetadata).
       mergeFiles: (resolved, range, own, params) => {
         const headParams = options.fileMetadataParams ?? options.params;
         return applyFileBasedMetadata
@@ -1792,7 +1692,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
                 headDataCache,
                 segment: { ...range, metadata: own },
               },
-            ).then((merged) => merged ?? resolved)
+            ).then(
+              (merged) => merged ?? resolved,
+              () => resolved,
+            )
           : Promise.resolve(resolved);
       },
       resolve: (segment, parent) =>
@@ -1829,63 +1732,56 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     outletIndex,
   );
 
-  const metadata = metadataWalk.resolved.then(
-    async (accumulated) => {
-      const [routeResults, slotResults] = await Promise.all([
-        Promise.all(metadataWalk.route),
-        Promise.all(metadataWalk.slots.map((results) => Promise.all(results))),
-      ]);
-      const layoutMetadataResults = routeResults.slice(0, layoutInputs.length);
-      const pageMetadata = options.pageModule ? (routeResults[layoutInputs.length] ?? null) : null;
+  const metadata = metadataWalk.resolved.then(async (accumulated) => {
+    const [routeResults, slotResults] = await Promise.all([
+      Promise.all(metadataWalk.route),
+      Promise.all(metadataWalk.slots.map((results) => Promise.all(results))),
+    ]);
+    const layoutMetadataResults = routeResults.slice(0, layoutInputs.length);
+    const pageMetadata = options.pageModule ? (routeResults[layoutInputs.length] ?? null) : null;
 
-      // The walk merged every shown item once, in loader-tree order, and
-      // Turbopack (Next.js 16's default bundler) always puts `children` before
-      // the named slots, so a slot page's title, like every other field,
-      // overrides the page's. Webpack builds can order slots first; vinext
-      // follows Turbopack.
-      //
-      // Next.js's accumulateMetadata lets every loader-tree item but the last two
-      // set the title template (`i < metadataItems.length - 2`). Each slot adds at
-      // least two items, its directory and its page or default, so with a slot
-      // after it a page's template wraps later titles: the route's page's, and
-      // every slot page's but the last slot's. The last branch's page and a
-      // layout beside it are the last two, which the walk handles.
-      // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts (accumulateMetadata)
-      // https://github.com/vercel/next.js/blob/canary/crates/next-core/src/app_structure.rs
-      const hasMetadata = [...routeResults, ...slotResults.flat()].some(isPresent);
-      const metadataSources = createMetadataSources(
-        layoutMetadataResults,
-        routeSegments,
-        layoutSourcePositions,
-        pageMetadata,
-        Boolean(options.pageModule),
-      );
-      // Each slot's sources are scoped to its own branch, because the route tree
-      // input does not carry per-layout segment positions inside it. The slot's
-      // own place in the tree comes with them.
-      metadataSources.push(
-        ...slotResults.flatMap((results, index) => {
-          const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
-          return results.map((entry) => ({
-            metadata: entry,
-            routeSegments: slotRouteSegments,
-            ...(slotSegments ? { slotSegments } : {}),
-          }));
-        }),
-      );
-      return finalizeAppPageMetadata(
-        hasMetadata ? toShownMetadata(accumulated) : null,
-        metadataSources,
-        options,
-        headDataCache,
-        metadataWalk.fileFailure(),
-      );
-      // An error boundary's head only logs file failures (finalizeAppPageMetadata).
-    },
-    options.fallbackOnFileMetadataError
-      ? undefined
-      : rejectWithFileFailure(metadataWalk.fileFailure),
-  );
+    // The walk merged every shown item once, in loader-tree order, and
+    // Turbopack (Next.js 16's default bundler) always puts `children` before
+    // the named slots, so a slot page's title, like every other field,
+    // overrides the page's. Webpack builds can order slots first; vinext
+    // follows Turbopack.
+    //
+    // Next.js's accumulateMetadata lets every loader-tree item but the last two
+    // set the title template (`i < metadataItems.length - 2`). Each slot adds at
+    // least two items, its directory and its page or default, so with a slot
+    // after it a page's template wraps later titles: the route's page's, and
+    // every slot page's but the last slot's. The last branch's page and a
+    // layout beside it are the last two, which the walk handles.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts (accumulateMetadata)
+    // https://github.com/vercel/next.js/blob/canary/crates/next-core/src/app_structure.rs
+    const hasMetadata = [...routeResults, ...slotResults.flat()].some(isPresent);
+    const metadataSources = createMetadataSources(
+      layoutMetadataResults,
+      routeSegments,
+      layoutSourcePositions,
+      pageMetadata,
+      Boolean(options.pageModule),
+    );
+    // Each slot's sources are scoped to its own branch, because the route tree
+    // input does not carry per-layout segment positions inside it. The slot's
+    // own place in the tree comes with them.
+    metadataSources.push(
+      ...slotResults.flatMap((results, index) => {
+        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
+        return results.map((entry) => ({
+          metadata: entry,
+          routeSegments: slotRouteSegments,
+          ...(slotSegments ? { slotSegments } : {}),
+        }));
+      }),
+    );
+    return finalizeAppPageMetadata(
+      hasMetadata ? toShownMetadata(accumulated) : null,
+      metadataSources,
+      options,
+      headDataCache,
+    );
+  });
   const viewport = viewportWalk.resolved;
 
   // Both branches begin eagerly. If a caller observes one rejection first,
