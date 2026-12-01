@@ -314,9 +314,12 @@ export type WorkerdWorker = {
   teardown(): Promise<void>;
 };
 
+type WorkerdStartupError = Error | { source: string; reason: string; cause?: unknown };
+
 /**
  * Runs a built Worker in workerd through the wrangler copy under `root`'s
- * node_modules (wrangler's unstable_startWorker).
+ * node_modules (wrangler's `unstable_DevEnv`, which `unstable_startWorker`
+ * wraps), and resolves once workerd serves the Worker.
  */
 export async function startWorkerdWorker(
   root: string,
@@ -325,58 +328,70 @@ export async function startWorkerdWorker(
 ): Promise<WorkerdWorker> {
   const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
   const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
-    unstable_startWorker(options: {
-      config: string;
-      dev: {
-        remote: false;
-        persist: false;
-        logLevel: "none";
-        watch: false;
-        server: { hostname: string; port: 0 };
-        inspector: false | { port: 0 };
-      };
-    }): Promise<{
-      url: Promise<URL>;
-      inspectorUrl: Promise<URL | undefined>;
-      raw: {
-        once(
-          event: "error",
-          listener: (error: Error | { source: string; reason: string; cause?: unknown }) => void,
-        ): void;
-        teardown(): Promise<void>;
-      };
-    }>;
+    unstable_DevEnv: new () => {
+      once(event: "error" | "buildFailed", listener: (error: WorkerdStartupError) => void): void;
+      once(event: "reloadComplete", listener: () => void): void;
+      teardown(): Promise<void>;
+      startWorker(options: {
+        config: string;
+        dev: {
+          remote: false;
+          persist: false;
+          logLevel: "none";
+          watch: false;
+          server: { hostname: string; port: 0 };
+          inspector: false | { port: 0 };
+        };
+      }): Promise<{ url: Promise<URL>; inspectorUrl: Promise<URL | undefined> }>;
+    };
   };
-  const started = await wrangler.unstable_startWorker({
-    config,
-    dev: {
-      remote: false,
-      persist: false,
-      logLevel: "none",
-      watch: false,
-      server: { hostname: "127.0.0.1", port: 0 },
-      // Most tests never use the inspector. Without an explicit port, wrangler
-      // probes for a free one near 9229, which parallel test processes can race
-      // for, so an opted-in inspector takes an OS-assigned port instead.
-      inspector: options.inspector ? { port: 0 } : false,
-    },
-  });
-  // `dispose()` waits for a startup that may never finish; tear down directly.
-  const teardown = () => started.raw.teardown();
-  // wrangler reports startup failures as `error` events and leaves `url` (and
-  // `inspectorUrl`) pending, so fail with the cause instead of waiting out the
-  // hook timeout.
+  const devEnv = new wrangler.unstable_DevEnv();
+  // wrangler reports startup failures as `error` events, and config parse and
+  // bundling failures as `buildFailed` (like its own `waitForReloadComplete`
+  // rejects on), and leaves `url`, `inspectorUrl` and `reloadComplete` pending.
+  // Fail with the cause instead of waiting out the hook timeout.
   const startupError = new Promise<never>((_, reject) => {
-    started.raw.once("error", (error) => {
+    const fail = (error: WorkerdStartupError) => {
       reject(
         error instanceof Error
           ? error
           : new Error(`${error.source}: ${error.reason}`, { cause: error.cause }),
       );
-    });
+    };
+    devEnv.once("error", fail);
+    devEnv.once("buildFailed", fail);
   });
+  // `url` resolves once wrangler's proxy listens, before workerd has started
+  // the Worker; the proxy holds requests until then. `reloadComplete` fires
+  // when workerd serves the Worker, so wait for it here: otherwise a test's
+  // first request pays for workerd's startup, which can outlast the default
+  // 5s test timeout on a busy runner. Listen before starting so the event
+  // can't be missed.
+  const runtimeReady = new Promise<void>((resolve) => {
+    devEnv.once("reloadComplete", () => resolve());
+  });
+  // `dispose()` waits for a startup that may never finish; tear down directly.
+  const teardown = () => devEnv.teardown();
   try {
+    const started = await Promise.race([
+      devEnv.startWorker({
+        config,
+        dev: {
+          remote: false,
+          persist: false,
+          logLevel: "none",
+          watch: false,
+          server: { hostname: "127.0.0.1", port: 0 },
+          // Most tests never use the inspector. Without an explicit port, wrangler
+          // probes for a free one near 9229, which parallel test processes can race
+          // for, so an opted-in inspector takes an OS-assigned port instead.
+          inspector: options.inspector ? { port: 0 } : false,
+        },
+      }),
+      startupError,
+    ]);
     const url = await Promise.race([started.url, startupError]);
+    await Promise.race([runtimeReady, startupError]);
     if (options.inspector) {
       const inspectorUrl = await Promise.race([started.inspectorUrl, startupError]);
       if (!inspectorUrl) throw new Error("The worker started without an inspector");
