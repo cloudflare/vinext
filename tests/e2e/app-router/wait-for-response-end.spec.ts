@@ -42,9 +42,13 @@ async function fetchFromPage(
       const reader = (await fetch(path, { signal: controller.signal })).body!.getReader();
       try {
         await reader.read();
-        if (readUntil === "abort") return controller.abort();
-        if (readUntil === "cancel") return void (await reader.cancel());
-        while (!(await reader.read()).done);
+        if (readUntil === "abort") {
+          controller.abort();
+        } else if (readUntil === "cancel") {
+          await reader.cancel();
+        } else {
+          while (!(await reader.read()).done);
+        }
       } catch {
         // A body cut short rejects the read; the helper must report it.
       }
