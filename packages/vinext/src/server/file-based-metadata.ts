@@ -99,7 +99,7 @@ function routeSpecificity(route: MetadataFileRoute): number {
   return route.routeSegments?.length ?? routeScore(route.routePrefix);
 }
 
-function selectDeepestRoutes(
+function selectApplicableRoutes(
   metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
   kind: MetadataRouteHeadData["kind"],
   routePath: string,
@@ -110,61 +110,58 @@ function selectDeepestRoutes(
     return [];
   }
 
-  let selectedScore = -1;
-  const selectedRoutes: MetadataFileRoute[] = [];
-
-  for (const route of metadataRoutes) {
+  return metadataRoutes.filter((route) => {
     const routeKind = route.headData?.kind ?? getMetadataRouteKind(route);
 
     if (routeKind !== kind) {
-      continue;
+      return false;
     }
 
     if (routeSegments && route.routeSegments) {
       // Raw app-tree segments are authoritative when present. Falling back to
       // visible URL prefixes here would reintroduce route-group collisions.
-      if (!routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments)) {
-        continue;
-      }
-      const currentScore = routeSpecificity(route);
-      if (currentScore > selectedScore) {
-        selectedScore = currentScore;
-        selectedRoutes.length = 0;
-        selectedRoutes.push(route);
-        continue;
-      }
-
-      if (currentScore === selectedScore) {
-        selectedRoutes.push(route);
-      }
-      continue;
+      return routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments);
     }
 
     const routePrefix = route.routePrefix;
     const resolvedRoutePrefix = fillRoutePatternSegments(routePrefix, params);
     const normalizedRoutePrefix = routePattern(routePrefix);
-    if (
-      !routeApplies(routePath, routePrefix) &&
-      !routeApplies(routePath, normalizedRoutePrefix) &&
-      (!resolvedRoutePrefix || !routeApplies(routePath, resolvedRoutePrefix))
-    ) {
-      continue;
-    }
+    return (
+      routeApplies(routePath, routePrefix) ||
+      routeApplies(routePath, normalizedRoutePrefix) ||
+      Boolean(resolvedRoutePrefix && routeApplies(routePath, resolvedRoutePrefix))
+    );
+  });
+}
 
+function keepDeepestRoutes(routes: readonly MetadataFileRoute[]): MetadataFileRoute[] {
+  let selectedScore = -1;
+  const selectedRoutes: MetadataFileRoute[] = [];
+
+  for (const route of routes) {
     const currentScore = routeSpecificity(route);
     if (currentScore > selectedScore) {
       selectedScore = currentScore;
       selectedRoutes.length = 0;
-      selectedRoutes.push(route);
-      continue;
     }
-
     if (currentScore === selectedScore) {
       selectedRoutes.push(route);
     }
   }
 
   return selectedRoutes;
+}
+
+function selectDeepestRoutes(
+  metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
+  kind: MetadataRouteHeadData["kind"],
+  routePath: string,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+): MetadataFileRoute[] {
+  return keepDeepestRoutes(
+    selectApplicableRoutes(metadataRoutes, kind, routePath, params, routeSegments),
+  );
 }
 
 function isStringOrUrl(value: unknown): value is string | URL {
@@ -414,10 +411,12 @@ function getSocialImageMergeIndex(
 }
 
 /**
- * Of the deepest file image routes, those of the last item they merge with.
- * Next.js's mergeStaticMetadata assigns target.openGraph / target.twitter
- * with each item's own image list, so a later item's files, like a later
- * parallel slot's, replace an earlier one's, while one directory's files
+ * The file image routes Next.js keeps: those of the last loader-tree item
+ * they merge with, then the deepest within it. Next.js walks the tree
+ * depth-first, the whole `children` branch before the named slots, and its
+ * mergeStaticMetadata assigns target.openGraph / target.twitter with each
+ * item's own image list. So a later item's files, like a parallel slot's,
+ * replace an earlier one's whatever their depth, while one directory's files
  * combine. This runs before the explicit-images filter: a later item with
  * its own `images` keeps them over an earlier item's files.
  */
@@ -426,10 +425,10 @@ function selectLastMergedSocialRoutes(
   options: FileBasedMetadataOptions | undefined,
 ): MetadataFileRoute[] {
   const sources = options?.metadataSources;
-  if (!sources || routes.length < 2) return routes;
+  if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
   const mergeIndexes = routes.map((route) => getSocialImageMergeIndex(route, sources));
   const lastIndex = Math.max(...mergeIndexes);
-  return routes.filter((_, index) => mergeIndexes[index] === lastIndex);
+  return keepDeepestRoutes(routes.filter((_, index) => mergeIndexes[index] === lastIndex));
 }
 
 /**
@@ -756,11 +755,11 @@ export async function applyFileBasedMetadata(
     routeSegments,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
   const openGraphRoutes = selectLastMergedSocialRoutes(
-    selectDeepestRoutes(metadataRoutes, "openGraph", routePath, params, routeSegments),
+    selectApplicableRoutes(metadataRoutes, "openGraph", routePath, params, routeSegments),
     options,
   ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata));
   const twitterRoutes = selectLastMergedSocialRoutes(
-    selectDeepestRoutes(metadataRoutes, "twitter", routePath, params, routeSegments),
+    selectApplicableRoutes(metadataRoutes, "twitter", routePath, params, routeSegments),
     options,
   ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata));
   const manifestRoutes = selectDeepestRoutes(

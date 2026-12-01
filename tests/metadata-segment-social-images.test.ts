@@ -590,4 +590,44 @@ describe("file images of several loader-tree items", () => {
     );
     expect(html).not.toContain("settings-og.png");
   });
+
+  it("lets a shallower slot's images replace a deeper children page's", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "settings", "deep"], "/deep-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+      ],
+      routeSegments: ["dashboard", "settings", "deep"],
+      slots: { alpha: { page: { metadata: { title: "Alpha" } } } },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("deep-og.png");
+  });
+
+  it("keeps the deepest image within one branch", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard"], "/dashboard-og.png"),
+        slotImage("opengraph-image", ["dashboard", "settings", "deep"], "/deep-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+        slotImage(
+          "opengraph-image",
+          ["dashboard", "@alpha", "settings", "deep"],
+          "/alpha-deep.png",
+        ),
+      ],
+      routeSegments: ["dashboard", "settings", "deep"],
+      slots: { alpha: { page: { metadata: { title: "Alpha" } } } },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-deep.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+    expect(html).not.toContain("deep-og.png");
+    expect(html).not.toContain("dashboard-og.png");
+  });
 });
