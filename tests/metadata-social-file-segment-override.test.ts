@@ -491,6 +491,95 @@ it("the not-found head: a leaf file without a source still runs and rejects the 
   expect(generateImageMetadata).toHaveBeenCalledTimes(1);
 });
 
+// The same holds for an active slot's leaf: Next.js walks it though it has no
+// source of its own.
+it("the not-found head: a slot leaf file without a source still runs and rejects the head", async () => {
+  const error = new Error("slot leaf image metadata boom");
+  const generateImageMetadata = vi.fn(() => {
+    throw error;
+  });
+  const routeSegments = ["photo"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        layoutIndex: 0,
+        page: { metadata: {} }, // app/@modal/photo/page
+        routeSegments: ["photo"],
+      },
+    },
+  });
+
+  await expect(
+    resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { openGraph: { title: "Not found" } } }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [dynamicOpenGraphFile(["@modal", "photo"], generateImageMetadata)],
+      parallelBranches,
+      params: {},
+      routePath: "/photo",
+      routeSegments,
+    }),
+  ).rejects.toBe(error);
+  expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+});
+
+// Next.js walks `children` before the named slots, so the route's leaf files
+// run, and fail, before a slot's.
+it("the not-found head: the route's source-less leaf files run before a slot's", async () => {
+  const leafError = new Error("route leaf image metadata boom");
+  const slotGenerateImageMetadata = vi.fn(() => {
+    throw new Error("slot image metadata boom");
+  });
+  const routeSegments = ["a", "b"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        configLayouts: [{ metadata: {} }], // app/@modal/layout
+        configLayoutTreePositions: [0],
+        layoutIndex: 0,
+        page: { metadata: {} }, // app/@modal/page
+        routeSegments: [],
+      },
+    },
+  });
+
+  await expect(
+    resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: {} }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [
+        dynamicOpenGraphFile(["@modal"], slotGenerateImageMetadata),
+        dynamicOpenGraphFile(["a", "b"], () => {
+          throw leafError;
+        }),
+      ],
+      parallelBranches,
+      params: {},
+      routePath: "/a/b",
+      routeSegments,
+    }),
+  ).rejects.toBe(leafError);
+  expect(slotGenerateImageMetadata).not.toHaveBeenCalled();
+});
+
 // The error convention merges at the leaf, after the slot's own directory, and
 // carries only its own segment's files, so its `openGraph` replaces a slot file.
 it("the not-found head: the root not-found's openGraph replaces a slot root's file", async () => {

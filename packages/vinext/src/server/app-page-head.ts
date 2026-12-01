@@ -73,6 +73,11 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
    * `errorMetadataItem`: it merges after the walk, not at its own directory.
    */
   leafBoundary?: boolean;
+  /**
+   * The directory of the branch leaf a leaf boundary is appended at, which
+   * the walk steps through there even without a source of its own.
+   */
+  leafSegments?: readonly string[];
   module: TModule;
   moduleRoute: string;
   params: AppPageParams;
@@ -1386,6 +1391,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         ? [
             {
               ...(source.leafBoundary ? { leafBoundary: true } : {}),
+              ...(source.leafSegments ? { leafSegments: source.leafSegments } : {}),
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
