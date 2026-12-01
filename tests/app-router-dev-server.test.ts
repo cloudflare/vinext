@@ -1856,6 +1856,50 @@ describe("App Router integration", () => {
     expect(html).toMatch(/property="og:type".*content="website"/);
   });
 
+  // Next.js renders these in lib/metadata/metadata.tsx; pagination resolves
+  // against metadataBase like alternates (resolvePagination in resolve-basics.ts).
+  it("renders abstract, classification, link rel lists, pagination, facebook and pinterest metadata", async () => {
+    const res = await fetch(`${baseUrl}/metadata-extra-fields`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    expect(html).toContain("<title>Metadata Extra Fields</title>");
+    for (const tag of [
+      '<meta name="abstract" content="Page abstract"/>',
+      '<meta name="classification" content="Page classification"/>',
+      '<link rel="archives" href="https://example.com/archives"/>',
+      '<link rel="assets" href="https://example.com/assets"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks/2"/>',
+      '<link rel="prev" href="https://example.com/metadata-extra-fields?page=1"/>',
+      '<link rel="next" href="https://example.com/metadata-extra-fields?page=3"/>',
+      '<meta property="fb:app_id" content="12345678"/>',
+      '<meta property="fb:admins" content="120"/>',
+      '<meta property="fb:admins" content="122"/>',
+      '<meta property="pinterest-rich-pin" content="true"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
+  it("passes archives, assets, bookmarks and facebook admins to generateMetadata's parent as arrays", async () => {
+    // Next.js resolves them as it accumulates (resolveAsArrayOrUndefined,
+    // resolveFacebook in resolve-metadata.ts); the layout sets single strings.
+    const res = await fetch(`${baseUrl}/metadata-extra-fields/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML
+    // (`<meta …>`) rather than render in the head (`<meta …/>`), so match
+    // the tags without their closing characters.
+    const html = await res.text();
+    expect(html).toContain(
+      '<meta name="parent-assets" content="https://example.com/layout-assets"',
+    );
+    expect(html).toContain('<meta name="parent-facebook-admins" content="100"');
+    expect(html).toContain('<link rel="assets" href="https://example.com/layout-assets"');
+    expect(html).toContain('<meta property="fb:admins" content="100"');
+  });
+
   it("renders viewport metadata (export const viewport) as head elements", async () => {
     const res = await fetch(`${baseUrl}/metadata-test`);
     expect(res.status).toBe(200);
@@ -2111,9 +2155,12 @@ describe("App Router integration", () => {
     expect(unknown.status).toBe(404);
   });
 
-  it("returns 404 when dynamicParams = false has no generateStaticParams sources", async () => {
+  // Next.js builds no paths for a route without generateStaticParams, so its
+  // dynamicParams = false rejects nothing.
+  it("renders any params when dynamicParams = false has no generateStaticParams sources", async () => {
     const res = await fetch(`${baseUrl}/layout-segment-config/no-gsp/anything`);
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('data-testid="layout-segment-config-no-gsp"');
   });
 
   it("passes parent-only params to nested generateStaticParams during dynamicParams validation", async () => {
@@ -2316,9 +2363,13 @@ describe("App Router integration", () => {
     const rscGlob = (rscEntries as string[]).join(",");
     const ssrGlob = (ssrEntries as string[]).join(",");
     const clientGlob = (clientEntries as string[]).join(",");
-    expect(rscGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(ssrGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(clientGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
+    // `.ts` leaves skip TypeScript declaration files, which are never route
+    // modules (Next.js build/route-discovery.ts).
+    for (const entries of [rscEntries, ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["app/**/*.{tsx,jsx,js}", "app/**/!(.*|*.d).ts"]),
+      );
+    }
     expect(rscGlob).toContain("instrumentation.ts");
     expect(rscGlob).toContain("instrumentation-client.ts");
     expect(ssrGlob).toContain("instrumentation.ts");
@@ -2326,9 +2377,13 @@ describe("App Router integration", () => {
     expect(clientGlob).toContain("instrumentation.ts");
     expect(clientGlob).toContain("instrumentation-client.ts");
     // Pages Router modules render in ssr and hydrate in client, never in rsc.
-    expect(ssrEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
-    expect(clientEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
-    expect(rscEntries).not.toContain("pages/**/*.{tsx,ts,jsx,js}");
+    for (const entries of [ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+      );
+    }
+    expect(rscEntries).not.toContain("pages/**/*.{tsx,jsx,js}");
+    expect(rscEntries).not.toContain("pages/**/!(.*|*.d).ts");
   });
 
   it("pre-includes framework dependencies in optimizeDeps.include to avoid late discovery", () => {
