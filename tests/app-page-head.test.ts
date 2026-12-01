@@ -399,6 +399,43 @@ describe("app page head resolution", () => {
     expect(result.metadata).toMatchObject(resolvedUrls);
   });
 
+  it("resolves a bare `.` metadata URL against the metadataBase path, not the pathname", async () => {
+    // Next.js's resolveRelativeUrl only rewrites URLs starting with `./`, so
+    // `.` reaches resolveUrl's `path.posix.join(metadataBase.pathname, ".")`.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com/base/"),
+            alternates: { canonical: "." },
+            openGraph: { url: "." },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({ canonical: { url: "https://example.com/base" } }),
+      openGraph: expect.objectContaining({ url: "https://example.com/base" }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
   it("resolves viewport descriptors with parent chaining", async () => {
     // Matches Next.js's sequential parent resolution in accumulateViewport:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts

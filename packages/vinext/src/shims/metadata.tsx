@@ -928,11 +928,9 @@ function joinMetadataPath(basePathname: string, pathname: string): string {
 
 // Next.js's resolveRelativeUrl (resolvers/resolve-url.ts) resolves `./` URLs
 // with `path.posix.resolve(pathname, url)`: `.` and `..` segments collapse and
-// a trailing slash drops.
+// a trailing slash drops. Any other URL, a bare `.` included, is left to the
+// metadataBase join.
 function resolveRelativeMetadataUrl(url: string, pathname: string): string {
-  if (url === ".") {
-    return pathname || "/";
-  }
   if (!url.startsWith("./")) {
     return url;
   }
