@@ -989,8 +989,7 @@ function resolveMetadataUrl(
   let composed = absolute;
   if (metadataBase) {
     try {
-      composed =
-        absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
+      composed = absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
     } catch {
       return value;
     }
