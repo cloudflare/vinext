@@ -983,47 +983,52 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/alice/opengraph-image"]);
   });
 
-  it("fills a slot's file URLs with the slot's own params in a not-found fallback", async () => {
-    const routeSegments = ["dashboard"];
-    const layoutTreePositions = [0, 1];
-    const params = {};
-    const seen: Record<string, any>[] = [];
-    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
-      layoutTreePositions,
-      params,
-      routeSegments,
-      slotParams: { sidebar: { member: "alice" } },
-      slots: {
-        sidebar: {
-          layoutIndex: 1,
-          notFound: readParent(seen),
-          notFoundTreePosition: 0,
-          page: {},
-          routeSegments: ["[member]"],
+  // A not-found in the slot's `[member]` folder is appended at the route's
+  // leaf first, where its own folder's files still take the slot's params.
+  it.each([0, 1])(
+    "fills a slot's file URLs with the slot's own params in a not-found fallback (not-found at %i)",
+    async (notFoundTreePosition) => {
+      const routeSegments = ["dashboard"];
+      const layoutTreePositions = [0, 1];
+      const params = {};
+      const seen: Record<string, any>[] = [];
+      const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        layoutTreePositions,
+        params,
+        routeSegments,
+        slotParams: { sidebar: { member: "alice" } },
+        slots: {
+          sidebar: {
+            layoutIndex: 1,
+            notFound: readParent(seen),
+            notFoundTreePosition,
+            page: {},
+            routeSegments: ["[member]"],
+          },
         },
-      },
-    });
+      });
 
-    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
-      applyFileBasedMetadata,
-      boundaryModule: null,
-      boundaryParams: params,
-      boundaryRouteSegments: [],
-      errorConvention: "not-found",
-      layoutModules: [site, {}],
-      layoutTreePositions,
-      metadataRoutes: [memberImage()],
-      parallelBranches,
-      params,
-      pathname: "/dashboard",
-      routePath: "/dashboard",
-      routeSegments,
-    });
+      await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: null,
+        boundaryParams: params,
+        boundaryRouteSegments: [],
+        errorConvention: "not-found",
+        layoutModules: [site, {}],
+        layoutTreePositions,
+        metadataRoutes: [memberImage()],
+        parallelBranches,
+        params,
+        pathname: "/dashboard",
+        routePath: "/dashboard",
+        routeSegments,
+      });
 
-    expect(imageUrls(seen.at(-1))).toEqual([
-      "https://site.example/dashboard/alice/opengraph-image",
-    ]);
-  });
+      expect(imageUrls(seen.at(-1))).toEqual([
+        "https://site.example/dashboard/alice/opengraph-image",
+      ]);
+    },
+  );
 
   // Next.js awaits every segment's static files (resolveStaticMetadata in
   // collectMetadata), so an ancestor's failing file fails the head, even

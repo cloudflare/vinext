@@ -340,6 +340,8 @@ export type AppPageSegmentFiles = {
    * has its own: a slot's, which can hold values the route's don't.
    */
   params?: AppPageParams;
+  /** The `after` files' own, when they aren't `params`: a slot's convention at another branch's leaf. */
+  afterParams?: AppPageParams;
 };
 
 /** A branch's segments in loader-tree order: its layouts, then its page. */
@@ -1569,7 +1571,8 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     let parentEntriesPromise = accumulatedEntriesPromise;
 
     for (const source of options.sources) {
-      const { after, before, params } = filterSegmentFiles(source.files, socialFiles) ?? {};
+      const { after, afterParams, before, params } =
+        filterSegmentFiles(source.files, socialFiles) ?? {};
       if (before) {
         parentEntriesPromise = parentEntriesPromise.then((entries) =>
           mergeFiles(entries, before, null, params),
@@ -1603,7 +1606,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       parentEntriesPromise = parentEntriesPromise.then((entries) =>
         metadataPromise.then((metadata) => {
           const merged = metadata ? [...entries, { metadata }] : entries;
-          return after ? mergeFiles(merged, after, metadata, params) : merged;
+          return after ? mergeFiles(merged, after, metadata, afterParams ?? params) : merged;
         }),
       );
       void parentEntriesPromise.catch(() => null);

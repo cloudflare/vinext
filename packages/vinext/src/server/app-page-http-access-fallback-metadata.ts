@@ -211,7 +211,12 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
 
   const sources: OrderedAppPageMetadataSource<TModule>[] = [];
   // One branch's sources, with where each merges its files.
-  let run: { source: OrderedAppPageMetadataSource<TModule>; step: AppPageSegmentFileStep }[] = [];
+  let run: {
+    /** The params of the convention's own directory, when it is a slot's. */
+    afterParams?: AppPageParams;
+    source: OrderedAppPageMetadataSource<TModule>;
+    step: AppPageSegmentFileStep;
+  }[] = [];
   let startDepth = -1;
   let runParams: AppPageParams | undefined;
   const placeRun = () => {
@@ -219,11 +224,18 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       run.map((entry) => entry.step),
       startDepth,
     );
-    run.forEach(({ source }, index) => {
+    run.forEach(({ afterParams, source }, index) => {
       const sourceFiles = files[index];
       sources.push(
         sourceFiles
-          ? { ...source, files: runParams ? { ...sourceFiles, params: runParams } : sourceFiles }
+          ? {
+              ...source,
+              files: {
+                ...sourceFiles,
+                ...(runParams ? { params: runParams } : {}),
+                ...(afterParams ? { afterParams } : {}),
+              },
+            }
           : source,
       );
     });
@@ -237,8 +249,11 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     } else if (item.kind === "source") {
       run.push({ source: item.source, step: { directory: item.directory } });
     } else if (activeBoundaryModule) {
-      // In final mode, every leaf appends the deepest convention on the walk.
+      // In final mode, every leaf appends the deepest convention on the walk,
+      // whose own directory a slot's convention fills with its own params,
+      // whichever branch's leaf it is appended at.
       run.push({
+        ...(activeBoundarySlotSegments ? { afterParams: activeBoundaryParams } : {}),
         source: createBoundarySource(activeBoundaryModule),
         step: {
           beforeDirectory: resolveFallbackLeafDirectory(
@@ -257,7 +272,8 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
 /**
  * The directory down to which Next.js's walk merges files before a fallback
  * leaf: the branch's leaf, or the convention's own directory below it, which
- * the walk passes too.
+ * the walk passes too. One below it through a `@slot` folder is in another
+ * branch, such as a slot's convention appended at the route's leaf.
  */
 function resolveFallbackLeafDirectory(
   leafDirectory: readonly string[] | null,
@@ -266,7 +282,8 @@ function resolveFallbackLeafDirectory(
   return leafDirectory &&
     boundaryDirectory &&
     boundaryDirectory.length > leafDirectory.length &&
-    leafDirectory.every((segment, index) => boundaryDirectory[index] === segment)
+    leafDirectory.every((segment, index) => boundaryDirectory[index] === segment) &&
+    !boundaryDirectory.slice(leafDirectory.length).some((segment) => segment.startsWith("@"))
     ? boundaryDirectory
     : leafDirectory;
 }
