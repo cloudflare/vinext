@@ -192,10 +192,14 @@ type ResolveAppPageHeadOptions<TModule extends AppPageHeadModule = AppPageHeadMo
   pageModule?: TModule | null;
   parallelRoutes?: readonly AppPageHeadParallelRoute<TModule>[] | null;
   params: AppPageParams;
+  /** The route's pathname, which `./` metadata URLs and URL-object alternates resolve against. */
+  pathname?: string;
   routePath: string;
   routeSegments?: readonly string[] | null;
   searchParams?: URLSearchParams | null;
   searchParamsObserver?: ThenableParamsObserver;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
 
 type AppPageMetadataOutputOptions = {
@@ -207,8 +211,12 @@ type AppPageMetadataOutputOptions = {
   fileMetadataRouteSegments?: readonly string[] | null;
   metadataRoutes: readonly MetadataFileRoute[];
   params: AppPageParams;
+  /** The route's pathname, which `./` metadata URLs and URL-object alternates resolve against. */
+  pathname?: string;
   routePath: string;
   routeSegments?: readonly string[] | null;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
 
 export type ResolveOrderedAppPageMetadataOptions<
@@ -1131,13 +1139,14 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
 export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>(
   options: ResolveOrderedAppPageMetadataOptions<TModule>,
 ): Promise<Metadata | null> {
+  const urlOptions = { pathname: options.pathname, trailingSlash: options.trailingSlash };
   return runWithFetchDedupe(async () => {
     const metadataPromises: Promise<Metadata | null>[] = [];
     let accumulatedEntriesPromise = Promise.resolve<MetadataMergeEntry[]>([]);
 
     for (const source of options.sources) {
       const parentPromise = accumulatedEntriesPromise.then((entries) =>
-        entries.length > 0 ? mergeParentMetadataEntries(entries) : {},
+        entries.length > 0 ? mergeParentMetadataEntries(entries, urlOptions) : {},
       );
       // A source without generateMetadata() never reads its parent, so a
       // failure before it would otherwise reject this promise unhandled. The
@@ -1172,7 +1181,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     });
 
     return finalizeAppPageMetadata(
-      metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries) : null,
+      metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
       metadataSources,
       options,
     );
@@ -1264,10 +1273,17 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
           // the title templates. Merged after it as a page entry, `resolved`
           // keeps its values but hands `metadata` the templates of `stashed`,
           // even for a value it cleared, such as `openGraph: null`.
+          // Both are merges already, whose URLs stay resolved against their
+          // own segments' metadataBase.
           return mergeParentMetadataEntries(
             resolved === stashed
-              ? [{ metadata: resolved }, { metadata }]
-              : [{ metadata: stashed }, { isPage: true, metadata: resolved }, { metadata }],
+              ? [{ metadata: resolved, resolved: true }, { metadata }]
+              : [
+                  { metadata: stashed, resolved: true },
+                  { isPage: true, metadata: resolved, resolved: true },
+                  { metadata },
+                ],
+            { pathname: options.pathname, trailingSlash: options.trailingSlash },
           );
         } catch (error) {
           throw tagAppPageMetadataError(error);

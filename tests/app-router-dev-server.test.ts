@@ -1900,6 +1900,45 @@ describe("App Router integration", () => {
     expect(html).toContain('<meta property="fb:admins" content="100"');
   });
 
+  // Next.js resolves alternates, openGraph.url, pagination and itunes per
+  // segment, against that segment's own metadataBase (mergeMetadata in
+  // packages/next/src/lib/metadata/resolve-metadata.ts), so the page's
+  // metadataBase never moves the layout's URLs.
+  it("resolves a layout's metadata URLs against its own metadataBase", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    for (const tag of [
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base"/>',
+      '<link rel="alternate" hrefLang="de-DE" href="https://parent.example/de/metadata-segment-base"/>',
+      '<meta property="og:url" content="https://parent.example/og"/>',
+      '<link rel="prev" href="https://parent.example/metadata-segment-base?page=1"/>',
+      '<meta name="apple-itunes-app" content="app-id=123456789, app-argument=https://parent.example/app"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+    expect(html).not.toMatch(/(?:href|content)="[^"]*https:\/\/child\.example/);
+  });
+
+  it("passes a layout's resolved metadata URLs to generateMetadata's parent", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML, so
+    // match them without their closing characters.
+    const html = await res.text();
+    for (const tag of [
+      '<meta name="parent-canonical" content="https://parent.example/metadata-segment-base/parent"',
+      '<meta name="parent-og-url" content="https://parent.example/og"',
+      '<meta name="parent-previous" content="https://parent.example/metadata-segment-base?page=1"',
+      '<meta name="parent-app-argument" content="https://parent.example/app"',
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base/parent"',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
   it("renders viewport metadata (export const viewport) as head elements", async () => {
     const res = await fetch(`${baseUrl}/metadata-test`);
     expect(res.status).toBe(200);
