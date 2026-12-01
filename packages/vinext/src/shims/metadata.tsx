@@ -1064,8 +1064,7 @@ function resolveAlternateUrls(
   return result;
 }
 
-// Next.js's resolveAlternates (resolvers/resolve-basics.ts), with vinext's
-// canonical resolution.
+// Next.js's resolveAlternates and resolveCanonicalUrl (resolvers/resolve-basics.ts).
 function resolveAlternates(
   alternates: Metadata["alternates"],
   context: MetadataUrlContext,
@@ -1074,7 +1073,7 @@ function resolveAlternates(
   const { canonical } = alternates;
   const canonicalUrl = canonical && (isUrlValue(canonical) ? canonical : canonical.url);
   return {
-    canonical: canonicalUrl ? { url: resolveCanonicalUrl(canonicalUrl, context) } : null,
+    canonical: canonicalUrl ? { url: resolveAlternateUrl(canonicalUrl, context) } : null,
     languages: resolveAlternateUrls(alternates.languages, context),
     media: resolveAlternateUrls(alternates.media, context),
     types: resolveAlternateUrls(alternates.types, context),
