@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -788,24 +789,66 @@ describe("paired performance benchmarks", () => {
     ]);
   });
 
-  itWithMockGh("still rejects open PR results from another head repository", () => {
+  itWithMockGh.each([
+    {
+      name: "an open PR from another head repository",
+      state: "open",
+      headRepository: "someone/vinext",
+      headRef: "benchmark-branch",
+      payloadSha: "a".repeat(40),
+      error: "Source run repository does not match PR",
+    },
+    {
+      name: "a closed PR from another head repository",
+      state: "closed",
+      headRepository: "someone/vinext",
+      headRef: "benchmark-branch",
+      payloadSha: "a".repeat(40),
+      error: "Source run repository does not match PR",
+    },
+    {
+      name: "a closed PR from another branch",
+      state: "closed",
+      headRepository: "cloudflare/vinext",
+      headRef: "other-branch",
+      payloadSha: "a".repeat(40),
+      error: "Source run branch does not match PR",
+    },
+    {
+      name: "a closed PR with a commit the source run didn't build",
+      state: "closed",
+      headRepository: "cloudflare/vinext",
+      headRef: "benchmark-branch",
+      payloadSha: "e".repeat(40),
+      error: "Performance commit SHA does not match workflow run",
+    },
+  ])("rejects results that name $name", ({ state, headRepository, headRef, payloadSha, error }) => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const payload = performancePayload({
-      headSha,
+      headSha: payloadSha,
       baseSha,
       measuredAt: "2026-06-18T12:00:00.000Z",
       benchmarks: [performanceBenchmark("vinext", false)],
     });
-    const forkPr = pullRequest(headSha, baseSha);
-    forkPr.head.repo.full_name = "someone/vinext";
+    const sourcePr = pullRequest(headSha, baseSha);
+    sourcePr.state = state;
+    sourcePr.head.repo.full_name = headRepository;
+    sourcePr.head.ref = headRef;
+    const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
 
     expect(() =>
-      validatePerformancePayload(payload, "pull_request", {
-        "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
-        "repos/cloudflare/vinext/pulls/42": forkPr,
-      }),
-    ).toThrow("Source run repository does not match PR");
+      validatePerformancePayload(
+        payload,
+        "pull_request",
+        {
+          "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
+          "repos/cloudflare/vinext/pulls/42": sourcePr,
+        },
+        { GITHUB_OUTPUT: outputPath },
+      ),
+    ).toThrow(error);
+    expect(existsSync(outputPath)).toBe(false);
   });
 
   itWithMockGh("accepts dispatched PR artifacts that skip unchanged Next.js", () => {

@@ -364,6 +364,20 @@ if (sourceEvent === "pull_request") {
     "Invalid PR number",
   );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
+  // Bind the artifact's PR number and commit to the trusted source run before
+  // anything below can end validation early.
+  assert(
+    sourcePullRequest.head.repo.full_name === sourceRun.head_repository?.full_name,
+    "Source run repository does not match PR",
+  );
+  assert(
+    sourcePullRequest.head.ref === sourceRun.head_branch,
+    "Source run branch does not match PR",
+  );
+  assert(
+    payload.run.commitSha === sourceRun.head_sha,
+    "Performance commit SHA does not match workflow run",
+  );
   // A PR can merge, close or get a new push while its benchmarks run or this
   // publish job waits for a runner. Those results describe nothing anyone will
   // look at again (main benchmarks its merge commit, a new push benchmarks its
@@ -376,14 +390,6 @@ if (sourceEvent === "pull_request") {
       `pull request #${payload.run.pullRequest} moved from ${sourceRun.head_sha} to ${sourcePullRequest.head.sha}`,
     );
   }
-  assert(
-    sourcePullRequest.head.repo.full_name === sourceRun.head_repository?.full_name,
-    "Source run repository does not match PR",
-  );
-  assert(
-    sourcePullRequest.head.ref === sourceRun.head_branch,
-    "Source run branch does not match PR",
-  );
 } else if (sourceEvent === "workflow_dispatch" && payload.run.kind === "pull_request") {
   assert(
     Number.isInteger(payload.run.pullRequest) && payload.run.pullRequest > 0,
