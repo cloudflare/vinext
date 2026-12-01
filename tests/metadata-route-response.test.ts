@@ -221,7 +221,8 @@ describe("handleMetadataRouteRequest", () => {
       // Discovery reports that generateStaticParams must return an array.
       { routePattern: "/news/:slug/opengraph-image", staticParams: null },
     ]);
-    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+    // Next.js runs it for /shop/[id] too, but lists none of its ids.
+    expect(generateImageMetadata).toHaveBeenCalledTimes(2);
     expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
     expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
 
@@ -411,6 +412,71 @@ describe("handleMetadataRouteRequest", () => {
         { enumerateDynamicPaths: true },
       ),
     ).resolves.toEqual([{ paths: ["/sitemap/a.xml"], routePattern: "/sitemap.xml" }]);
+  });
+
+  it("runs generateSitemaps and generateImageMetadata below a dynamic segment", async () => {
+    // Next.js 16.2.7's metadata loader gives these routes a generateStaticParams
+    // that calls the generator (next-metadata-route-loader.ts), and
+    // buildAppStaticPaths calls it with `{}` when no parent provides params, so
+    // anything it throws fails `next build`, even below `[lang]`.
+    const route = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+      patternParts: string[],
+    ): MetadataFileRoute => ({
+      type,
+      isDynamic: true,
+      filePath: `/tmp/app${servedUrl}.tsx`,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl,
+      contentType: type === "sitemap" ? "application/xml" : "image/png",
+      module,
+      patternParts,
+    });
+    const image = async () => new Response("image");
+    const imageRoute = (generateImageMetadata: unknown) =>
+      route(
+        "/[lang]/opengraph-image",
+        "opengraph-image",
+        { default: image, generateImageMetadata },
+        [":lang", "opengraph-image"],
+      );
+    const sitemapRoute = (generateSitemaps: unknown) =>
+      route("/[lang]/sitemap.xml", "sitemap", { default: () => [], generateSitemaps }, [
+        ":lang",
+        "sitemap.xml",
+      ]);
+    const discover = (metadataRoute: MetadataFileRoute) =>
+      getWarmableMetadataRoutes([metadataRoute], { enumerateDynamicPaths: true });
+
+    const failingImageMetadata = vi.fn(() => {
+      throw new Error("generateImageMetadata failed");
+    });
+    await expect(discover(imageRoute(failingImageMetadata))).rejects.toThrow(
+      "generateImageMetadata failed",
+    );
+    expect(failingImageMetadata).toHaveBeenCalledWith({ params: {} });
+
+    const failingSitemaps = vi.fn(async () => {
+      throw new Error("generateSitemaps failed");
+    });
+    await expect(discover(sitemapRoute(failingSitemaps))).rejects.toThrow(
+      "generateSitemaps failed",
+    );
+    expect(failingSitemaps).toHaveBeenCalled();
+
+    await expect(discover(imageRoute(() => undefined))).rejects.toThrow(
+      "generateImageMetadata() must return an array",
+    );
+    await expect(discover(sitemapRoute(async () => [{}]))).rejects.toThrow(
+      "id property is required for every item returned from generateSitemaps",
+    );
+
+    // A valid result still lists no paths: its ids lack the segment's params.
+    await expect(discover(imageRoute(() => [{ id: "small" }]))).resolves.toEqual([]);
+    await expect(discover(sitemapRoute(async () => [{ id: 0 }]))).resolves.toEqual([]);
   });
 
   it("serves the sitemap children an iterable generateSitemaps result lists", async () => {

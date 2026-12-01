@@ -408,7 +408,8 @@ function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown
  * (collectAppRouteSegments reads no page or layout).
  * `generateSitemaps` and `generateImageMetadata` give the ids below a static
  * prefix; under a dynamic segment their ids lack the segment's params, so none
- * is prerendered. Probed on next@16.2.7 with webpack and Turbopack.
+ * is prerendered, but the generator still runs and its errors fail discovery.
+ * Probed on next@16.2.7 with webpack and Turbopack.
  *
  * Without `enumerateDynamicPaths` (traffic-aware warming), a route whose paths
  * need generating is skipped.
@@ -444,17 +445,21 @@ export async function getWarmableMetadataRoutes(
     // listed; generating the others' paths is left to request time.
     if (generatesPaths && !options.enumerateDynamicPaths) continue;
 
+    // Below a dynamic segment, Next.js still runs the generator through the
+    // generateStaticParams its metadata loader adds, with `{}` as no parent
+    // provides params (build/static-paths/app.ts buildAppStaticPaths), so its
+    // errors fail the build; its ids lack the segment's params, so no path is
+    // listed.
     if (route.type === "sitemap" && functions.generateSitemaps) {
-      if (route.patternParts) continue;
       const generateSitemaps = functions.generateSitemaps;
       const sitemaps = await runMetadataRouteGenerator(
         route,
         async () => generateSitemaps({}),
         true,
       );
-      routes.push({ ...base, paths: generatedSitemapPaths(route, sitemaps) });
+      const paths = generatedSitemapPaths(route, sitemaps);
+      if (!route.patternParts) routes.push({ ...base, paths });
     } else if (functions.generateImageMetadata) {
-      if (route.patternParts) continue;
       // Next.js's generated generateStaticParams passes its plain params.
       const generateImageMetadata = functions.generateImageMetadata;
       const imageMetadata = await runMetadataRouteGenerator(
@@ -462,7 +467,8 @@ export async function getWarmableMetadataRoutes(
         async () => generateImageMetadata({ params: {} }),
         true,
       );
-      routes.push({ ...base, paths: generatedImagePaths(route, imageMetadata) });
+      const paths = generatedImagePaths(route, imageMetadata);
+      if (!route.patternParts) routes.push({ ...base, paths });
     } else if (route.patternParts) {
       const generateStaticParams = functions.generateStaticParams;
       if (!generateStaticParams) continue;
