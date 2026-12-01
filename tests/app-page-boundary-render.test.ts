@@ -2185,6 +2185,63 @@ describe("app page boundary render helpers", () => {
     expect(html).toContain("route:safe:secret");
   });
 
+  // As in the route's own render and the HTTP-access fallback, relative
+  // metadata URLs resolve against the normalized route pathname, never the
+  // pre-rewrite request path or one still carrying the basePath.
+  describe("resolves error-boundary metadata URLs against the normalized route pathname", () => {
+    const route = {
+      error: routeErrorModule,
+      layouts: [
+        {
+          default: RootLayout,
+          generateMetadata: () => ({
+            alternates: { canonical: "./" },
+            metadataBase: new URL("https://example.com"),
+          }),
+        },
+      ],
+      layoutTreePositions: [0],
+      params: { slug: "post" },
+      pattern: "/posts/[slug]",
+      routeSegments: ["posts", "[slug]"],
+    };
+
+    it("after a rewrite", async () => {
+      const response = await renderAppPageErrorBoundary<TestModule>({
+        ...createCommonOptions(),
+        error: new Error("secret"),
+        matchedParams: { slug: "post" },
+        request: new Request("https://example.com/legacy/post"),
+        requestUrl: "https://example.com/legacy/post",
+        route,
+        // A rewrite served /legacy/post from /posts/post.
+        routePathname: "/posts/post",
+        sanitizeErrorForClient: (error: Error) => error,
+      });
+
+      const html = await response?.text();
+      expect(html).toContain('<link rel="canonical" href="https://example.com/posts/post"/>');
+      expect(html).not.toContain("/legacy/post");
+    });
+
+    it("under a basePath", async () => {
+      const response = await renderAppPageErrorBoundary<TestModule>({
+        ...createCommonOptions(),
+        basePath: "/base",
+        error: new Error("secret"),
+        matchedParams: { slug: "post" },
+        request: new Request("https://example.com/base/posts/post"),
+        requestUrl: "https://example.com/base/posts/post",
+        route,
+        sanitizeErrorForClient: (error: Error) => error,
+      });
+
+      const html = await response?.text();
+      expect(html).toContain('<link rel="canonical" href="https://example.com/posts/post"/>');
+      expect(html).not.toContain("https://example.com/base/posts/post");
+    });
+  });
+
   it("streams a route error boundary's RSC payload with a 200", async () => {
     const common = createCommonOptions();
 

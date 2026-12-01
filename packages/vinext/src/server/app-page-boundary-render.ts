@@ -294,6 +294,8 @@ type RenderAppPageErrorBoundaryOptions<TModule extends AppPageModule = AppPageMo
   errorOrigin?: "rsc" | "ssr";
   matchedParams?: AppPageParams | null;
   route?: AppPageBoundaryRoute<TModule> | null;
+  /** Normalized, basePath-free application pathname used for route matching. */
+  routePathname?: string;
   sanitizeErrorForClient: (error: Error) => Error;
 } & AppPageBoundaryRenderCommonOptions<TModule>;
 
@@ -1234,6 +1236,9 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
   const matchedParams = options.matchedParams ?? options.route?.params ?? {};
   const layoutModules = options.route?.layouts ?? options.rootLayouts;
   const pathname = new URL(options.requestUrl).pathname;
+  // As in the HTTP-access fallback: relative metadata URLs resolve against the
+  // normalized route pathname, never the pre-rewrite or basePath-prefixed one.
+  const routePathname = options.routePathname ?? stripBasePath(pathname, options.basePath ?? "");
 
   const headElements: ReactNode[] = [createElement("meta", { charSet: "utf-8", key: "charset" })];
   if (!errorBoundary.isGlobalError) {
@@ -1246,7 +1251,7 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
         layoutTreePositions: options.route?.layoutTreePositions,
         metadataRoutes: options.metadataRoutes,
         params: matchedParams,
-        pathname,
+        pathname: routePathname,
         routePath: options.route?.pattern ?? pathname,
         routeSegments: options.route?.routeSegments,
         trailingSlash: options.trailingSlash,
