@@ -29,7 +29,6 @@ import { parseStaticObjectLiteral } from "../plugins/fonts.js";
 import { isUnknownRecord as isRecord } from "../utils/record.js";
 
 const TSCONFIG_FILES = ["tsconfig.json", "jsconfig.json"];
-const CONFIG_DIR_TEMPLATE_RE = /\$\{configDir\}/g;
 
 type TsconfigPathResolution = {
   aliases: Record<string, string>;
@@ -131,32 +130,15 @@ function emptyResolution(): TsconfigPathResolution {
 
 function loadResolutionFromTsconfigFile(
   configPath: string,
-  activeConfigs: Set<string>,
+  seen: Set<string>,
   // Collects every config file read (and missing relative parents), for
   // watching.
   readConfigs?: Set<string>,
-  // The directory of the config the chain starts from, for `${configDir}`.
-  rootConfigDir = path.dirname(configPath),
 ): TsconfigPathResolution {
-  // `activeConfigs` holds only the configs on the current `extends` chain, so
-  // it breaks cycles while a config shared by several parents (`[B, C]` both
-  // extending `D`) is still read through each of them.
-  if (activeConfigs.has(configPath)) return emptyResolution();
-  activeConfigs.add(configPath);
+  if (seen.has(configPath)) return emptyResolution();
+  seen.add(configPath);
   readConfigs?.add(configPath);
-  try {
-    return readResolutionFromTsconfigFile(configPath, activeConfigs, readConfigs, rootConfigDir);
-  } finally {
-    activeConfigs.delete(configPath);
-  }
-}
 
-function readResolutionFromTsconfigFile(
-  configPath: string,
-  activeConfigs: Set<string>,
-  readConfigs: Set<string> | undefined,
-  rootConfigDir: string,
-): TsconfigPathResolution {
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(configPath, "utf-8"));
@@ -180,12 +162,7 @@ function readResolutionFromTsconfigFile(
       for (const candidate of tsconfigPathCandidates(parentPath)) readConfigs.add(candidate);
     }
     if (extendedPath) {
-      const parent = loadResolutionFromTsconfigFile(
-        extendedPath,
-        activeConfigs,
-        readConfigs,
-        rootConfigDir,
-      );
+      const parent = loadResolutionFromTsconfigFile(extendedPath, seen, readConfigs);
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
@@ -196,12 +173,7 @@ function readResolutionFromTsconfigFile(
   const compilerOptions = isRecord(parsed.compilerOptions) ? parsed.compilerOptions : null;
   const ownBaseUrl =
     compilerOptions && typeof compilerOptions.baseUrl === "string"
-      ? // Like TypeScript and Next.js lib/typescript/loadTsConfig.ts,
-        // `${configDir}` is the directory of the config the chain starts from.
-        path.resolve(
-          path.dirname(configPath),
-          compilerOptions.baseUrl.replace(CONFIG_DIR_TEMPLATE_RE, () => rootConfigDir),
-        )
+      ? path.resolve(path.dirname(configPath), compilerOptions.baseUrl)
       : null;
   const baseUrl = ownBaseUrl ?? resolution.baseUrl;
 
@@ -253,28 +225,22 @@ export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPath
   return emptyResolution();
 }
 
-export type TsconfigBaseUrlConfig = { configPath: string; baseUrl: string };
-
-export type TsconfigBaseUrlLoad = {
-  config: TsconfigBaseUrlConfig | null;
+export type NextTsconfig = {
+  // The config file Next.js reads compiler options from, or null for none.
+  configPath: string | null;
+  // Its explicit `compilerOptions.baseUrl` (own or inherited).
+  baseUrl: string | null;
   // The candidate configs and every config the selected one extends, including
   // missing relative parents.
   watchFiles: string[];
 };
 
 /**
- * Return the explicit `compilerOptions.baseUrl` (own or inherited through
- * `extends`) of the config file vinext reads compiler options from:
- * `typescript.tsconfigPath` when set, else `tsconfig.json`, else
- * `jsconfig.json` (Next.js build/load-jsconfig.ts). `config` is null when no
- * config file sets `baseUrl`.
+ * Select the config file Next.js reads compiler options from, like Next.js
+ * build/load-jsconfig.ts: `typescript.tsconfigPath` (else `tsconfig.json`)
+ * when it exists, else `jsconfig.json`.
  */
-export function loadTsconfigBaseUrl(
-  projectRoot: string,
-  configuredPath?: string,
-): TsconfigBaseUrlLoad {
-  // Like Next.js build/load-jsconfig.ts: the configured tsconfigPath (else
-  // tsconfig.json) when it exists, else jsconfig.json.
+export function loadNextTsconfig(projectRoot: string, configuredPath?: string): NextTsconfig {
   const candidates = [
     configuredPath
       ? path.resolve(projectRoot, configuredPath)
@@ -282,14 +248,11 @@ export function loadTsconfigBaseUrl(
     path.join(projectRoot, "jsconfig.json"),
   ];
   const readConfigs = new Set<string>();
-  let config: TsconfigBaseUrlConfig | null = null;
-  for (const configPath of candidates) {
-    if (!fs.existsSync(configPath)) continue;
-    const { baseUrl } = loadResolutionFromTsconfigFile(configPath, new Set(), readConfigs);
-    config = baseUrl ? { configPath, baseUrl } : null;
-    break;
-  }
-  return { config, watchFiles: [...new Set([...candidates, ...readConfigs])] };
+  const configPath = candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+  const baseUrl = configPath
+    ? loadResolutionFromTsconfigFile(configPath, new Set(), readConfigs).baseUrl
+    : null;
+  return { configPath, baseUrl, watchFiles: [...new Set([...candidates, ...readConfigs])] };
 }
 
 /**

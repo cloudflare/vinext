@@ -284,8 +284,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
-import { createTsconfigBaseUrlPlugin } from "./plugins/tsconfig-base-url.js";
-import { loadTsconfigBaseUrl, type TsconfigBaseUrlLoad } from "./config/tsconfig-paths.js";
+import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
+import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -2277,8 +2277,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let registerNodeOpenTelemetryLoader = false;
   let pagesTsconfigAliases: Record<string, string> = {};
   let pagesTsconfigExactAliases: Record<string, string> = {};
-  // The config whose explicit baseUrl Next.js resolves bare imports against.
-  let loadBaseUrlConfig: (() => TsconfigBaseUrlLoad) | null = null;
+  // The config Next.js reads compiler options from (build/load-jsconfig.ts).
+  let nextTsconfig: NextTsconfig | null = null;
+  let loadNextTsconfigForRoot: (() => NextTsconfig) | null = null;
   let tsconfigPathAliasesChanged: (() => boolean) | null = null;
   let pagesBundledPackages = new Set<string>();
   let isServeCommand = false;
@@ -3111,11 +3112,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
-    // Vite 8+ supports this natively via resolve.tsconfigPaths, which only
-    // reads tsconfig.json; this covers baseUrl from jsconfig.json or a custom
-    // typescript.tsconfigPath.
-    createTsconfigBaseUrlPlugin({
-      load: () => loadBaseUrlConfig?.() ?? null,
+    // Vite 8+ supports this natively via resolve.tsconfigPaths, reading the
+    // config vinext passes as Vite's `tsconfig`. This restarts dev when that
+    // config changes in a way vinext or Vite only reads at startup.
+    createNextTsconfigWatchPlugin({
+      current: () => nextTsconfig,
+      load: () => loadNextTsconfigForRoot?.() ?? null,
       pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
     }),
     createStyledJsxPlugin(earlyBaseDir),
@@ -3567,15 +3569,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Vite's native option discovers tsconfig.json and cannot receive Next's
-        // typescript.tsconfigPath. Only auto-enable it for the default config;
-        // an explicit user resolve.tsconfigPaths value remains untouched.
+        // Next.js reads compiler options from one config: typescript.tsconfigPath
+        // (else tsconfig.json) when it exists, else jsconfig.json
+        // (build/load-jsconfig.ts). Vite discovers only tsconfig.json, so any
+        // other selected config is passed as Vite's top-level `tsconfig`, which
+        // its native resolve.tsconfigPaths (paths and baseUrl) and transforms
+        // read. An explicit user `tsconfig` or resolve.tsconfigPaths value
+        // remains untouched.
+        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
+        nextTsconfig = loadNextTsconfigForRoot();
+        const nextTsconfigForVite =
+          config.tsconfig === undefined &&
+          nextTsconfig.configPath !== null &&
+          nextTsconfig.configPath !== path.join(root, "tsconfig.json")
+            ? nextTsconfig.configPath
+            : undefined;
+        // With a configured tsconfigPath and no file to read, Next.js reads no
+        // config, while Vite would discover tsconfig.json.
         const shouldAutoEnableNativeTsconfigPaths =
-          userResolve?.tsconfigPaths === undefined && configuredTsconfigPath === undefined;
-        // Next.js also reads jsconfig.json (build/load-jsconfig.ts) and the
-        // configured tsconfigPath. Whether Vite's native resolver already reads
-        // this config is decided from the final config (see the plugin).
-        loadBaseUrlConfig = () => loadTsconfigBaseUrl(root, configuredTsconfigPath);
+          userResolve?.tsconfigPaths === undefined &&
+          (configuredTsconfigPath === undefined || nextTsconfig.configPath !== null);
         // Refreshes the alias cache, so a dev restart reads the edited paths,
         // and compares with the latest state so every transition is seen.
         let tsconfigAliasesSnapshot = JSON.stringify(resolvedTsconfigAliases);
@@ -4234,6 +4247,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
 
         const viteConfig: UserConfig = {
+          ...(nextTsconfigForVite ? { tsconfig: nextTsconfigForVite } : {}),
           // Vite resolves `root` after every config hook. Hand it the root
           // resolved above, so a later plugin enabling resolve.preserveSymlinks
           // cannot leave Vite on the symlinked path while vinext uses the real one.
