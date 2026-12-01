@@ -75,6 +75,26 @@ type FileBasedMetadataOptions = {
    * @see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/metadata/discover.ts#L88
    */
   basePath?: string;
+  /**
+   * Merge only the opengraph-image and twitter-image files of some directories
+   * into `metadata`, the metadata resolved so far, as Next.js's
+   * mergeStaticMetadata does for each loader-tree segment, so a later
+   * segment's `parent` sees them.
+   */
+  segment?: AppPageSegmentFileRange & {
+    /** The own metadata of the segment at `routeSegments`; its explicit images keep its files out. */
+    metadata: Metadata | null;
+  };
+};
+
+/**
+ * The directories along a branch whose files merge at one step of the
+ * metadata walk: `routeSegments` and the directories above it that are deeper
+ * than `afterDepth` segments.
+ */
+export type AppPageSegmentFileRange = {
+  afterDepth: number;
+  routeSegments: readonly string[];
 };
 
 type IconMap = {
@@ -690,6 +710,54 @@ function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] 
   return images;
 }
 
+/**
+ * Next.js's mergeStaticMetadata for the opengraph-image and twitter-image
+ * files of the directories in `segment`: each directory's files replace the
+ * images resolved so far, so the deepest one in the range wins, unless the
+ * segment's own metadata sets that kind's `images`. They resolve against the
+ * metadataBase resolved so far, which already holds the segment's own.
+ * Parallel slot files stay out: their directories are no step of this branch.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+async function mergeSegmentSocialImages(
+  metadata: Metadata,
+  params: AppPageParams,
+  metadataRoutes: readonly MetadataFileRoute[],
+  segment: NonNullable<FileBasedMetadataOptions["segment"]>,
+  basePath: string,
+): Promise<Metadata> {
+  const routes = metadataRoutes.filter(
+    (route) =>
+      route.routeSegments &&
+      route.routeSegments.length > segment.afterDepth &&
+      routeSegmentsApply(segment.routeSegments, route.routeSegments),
+  );
+  const kinds = [
+    ["openGraph", hasOpenGraphImages(segment.metadata)],
+    ["twitter", hasTwitterImages(segment.metadata)],
+  ] as const;
+  const merged = await Promise.all(
+    kinds.map(async ([kind, explicit]) => {
+      if (explicit) return null;
+      const selected = selectDeepestRoutes(routes, kind, "", params, segment.routeSegments);
+      const headData = await resolveSocialHeadDataList(selected, params, undefined, metadata);
+      const images = buildSocialImages(applyBasePathToSocialHeadDataList(headData, basePath));
+      return images.length > 0 ? images : null;
+    }),
+  );
+  const [openGraphImages, twitterImages] = merged;
+  if (!openGraphImages && !twitterImages) return metadata;
+
+  const nextMetadata: Metadata = { ...metadata };
+  if (openGraphImages) {
+    nextMetadata.openGraph = { ...nextMetadata.openGraph, images: openGraphImages };
+  }
+  if (twitterImages) {
+    nextMetadata.twitter = { ...nextMetadata.twitter, images: twitterImages };
+  }
+  return nextMetadata;
+}
+
 export async function applyFileBasedMetadata(
   metadata: Metadata | null,
   routePath: string,
@@ -699,6 +767,16 @@ export async function applyFileBasedMetadata(
 ): Promise<Metadata | null> {
   if (!metadataRoutes || metadataRoutes.length === 0) {
     return metadata;
+  }
+
+  if (options?.segment) {
+    return mergeSegmentSocialImages(
+      metadata ?? {},
+      params,
+      metadataRoutes,
+      options.segment,
+      options.basePath ?? "",
+    );
   }
 
   const routeSegments = options?.routeSegments ?? null;

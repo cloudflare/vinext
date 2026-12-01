@@ -17,7 +17,8 @@ import { tagAppPageMetadataError } from "./app-page-execution.js";
 import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metadata-tracing.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
-import { filterMetadataRoutesForSegments } from "./metadata-route-segments.js";
+import type { AppPageSegmentFileRange } from "./file-based-metadata.js";
+import { filterMetadataRoutesForSegments, routeSegmentsApply } from "./metadata-route-segments.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { extractRawRoutePatternParams, routePatternParts } from "../routing/route-pattern.js";
 import { isInvisibleSegment, splitPathSegments } from "../routing/utils.js";
@@ -303,6 +304,11 @@ type AppPageHeadSegment<TModule extends AppPageHeadModule> = {
   page: boolean;
   /** A layout in the same loader-tree segment as its branch's page. */
   besidePage?: boolean;
+  /**
+   * The metadata files Next.js merges around the segment: `before` those of
+   * the directories above it that have no layout, `after` its own directory's.
+   */
+  files?: { after?: AppPageSegmentFileRange; before?: AppPageSegmentFileRange };
   params: AppPageParams;
 };
 
@@ -334,6 +340,16 @@ type AppPageHeadKind<TResolved, TValue> = {
    * comes last (see {@link walkAppPageHead}).
    */
   merge: (resolved: TResolved, value: TValue, stashed: TResolved) => TResolved;
+  /**
+   * Merge a segment's metadata files (see {@link AppPageHeadSegment}) into
+   * everything resolved so far. `own` is the segment's value, or `null` for
+   * directories without one. Never rejects.
+   */
+  mergeFiles?: (
+    resolved: TResolved,
+    range: AppPageSegmentFileRange,
+    own: TValue | null,
+  ) => Promise<TResolved>;
   resolve: (
     segment: AppPageHeadSegment<AppPageHeadModule>,
     parent: Promise<TResolved>,
@@ -917,6 +933,47 @@ function createRouteHeadBranch<TModule extends AppPageHeadModule>(
   return { routeSegments, segments };
 }
 
+/**
+ * Place a route branch's opengraph-image and twitter-image files where
+ * Next.js's accumulateMetadata merges them: every directory is a loader-tree
+ * segment, whose files merge after its layout, or right away when it has
+ * none, and the page's directory's again after the page
+ * (mergeStaticMetadata). So a later segment's `parent` sees them. Only
+ * ranges that hold a file get one.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
+  branch: AppPageHeadBranch<TModule>,
+  layoutInputs: readonly AppPageHeadLayout<TModule>[],
+  socialFiles: readonly MetadataFileRoute[],
+): void {
+  if (socialFiles.length === 0) return;
+  const { routeSegments } = branch;
+  const range = (depth: number, afterDepth: number): AppPageSegmentFileRange | undefined => {
+    const segments = routeSegments.slice(0, depth);
+    const hasFile = socialFiles.some(
+      (file) =>
+        file.routeSegments &&
+        file.routeSegments.length > afterDepth &&
+        routeSegmentsApply(segments, file.routeSegments),
+    );
+    return hasFile ? { afterDepth, routeSegments: segments } : undefined;
+  };
+  let previousDepth = -1;
+  branch.segments.forEach((segment, index) => {
+    const depth = segment.page
+      ? routeSegments.length
+      : Math.min(layoutInputs[index]?.treePosition ?? 0, routeSegments.length);
+    // A layout's own directory merges after it; a page's merges before it too
+    // when no layout stands for that directory.
+    const beforeDepth = segment.page ? depth : depth - 1;
+    const before = beforeDepth > previousDepth ? range(beforeDepth, previousDepth) : undefined;
+    const after = range(depth, depth - 1);
+    if (before || after) segment.files = { after, before };
+    previousDepth = depth;
+  });
+}
+
 function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
   fallbackParams: AppPageParams,
@@ -1127,9 +1184,21 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
     return item;
   };
   const startShown = (segment: AppPageHeadSegment<TModule>) => {
+    const { mergeFiles } = kind;
+    const { after, before } = segment.files ?? {};
+    if (mergeFiles && before) {
+      resolved = resolved.then((value) => mergeFiles(value, before, null));
+      void resolved.catch(() => null);
+    }
     if (segment === lastPageLayout && segment.besidePage) beforeLastPageLayout = resolved;
     const item = start(segment, resolved, segment === lastPage ? beforeLastPageLayout : undefined);
     resolved = item.resolved;
+    if (mergeFiles && after) {
+      resolved = item.resolved.then((value) =>
+        item.result.then((own) => mergeFiles(value, after, own)),
+      );
+      void resolved.catch(() => null);
+    }
     return item.result;
   };
   const startHidden = (parallelRouteIndex: number, sharedLayoutCount: number) => {
@@ -1294,6 +1363,19 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     options.params,
     options.pageModule,
   );
+  const hasDynamicMetadata = hasAppPageDynamicMetadata(options);
+  const { applyFileBasedMetadata } = options;
+  // Only a generateMetadata() reads `parent`; the shown head's file metadata
+  // is applied once, at the end (finalizeAppPageMetadata).
+  if (hasDynamicMetadata && applyFileBasedMetadata) {
+    placeRouteSegmentFiles(
+      route,
+      layoutInputs,
+      options.metadataRoutes.filter(
+        (file) => file.type === "opengraph-image" || file.type === "twitter-image",
+      ),
+    );
+  }
   const slots = parallelRoutes.map((parallelRoute) =>
     createParallelRouteHeadBranch(parallelRoute, options.params, routeSegments),
   );
@@ -1333,6 +1415,20 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
           throw tagAppPageMetadataError(error);
         }
       },
+      // A file that fails here fails the head where it is applied, at the end.
+      mergeFiles: (resolved, range, own) =>
+        applyFileBasedMetadata
+          ? applyFileBasedMetadata(
+              resolved,
+              options.routePath,
+              options.fileMetadataParams ?? options.params,
+              options.metadataRoutes,
+              { basePath: options.basePath ?? "", segment: { ...range, metadata: own } },
+            ).then(
+              (merged) => merged ?? resolved,
+              () => resolved,
+            )
+          : Promise.resolve(resolved),
       resolve: (segment, parent) =>
         resolveModuleMetadata(
           segment.moduleRoute,
@@ -1366,7 +1462,6 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     hiddenBranches,
     outletIndex,
   );
-  const hasDynamicMetadata = hasAppPageDynamicMetadata(options);
 
   const metadata = metadataWalk.resolved.then(async (accumulated) => {
     const [routeResults, slotResults] = await Promise.all([

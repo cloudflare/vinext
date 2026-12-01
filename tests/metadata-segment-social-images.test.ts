@@ -475,3 +475,112 @@ describe("per-segment social image resolution", () => {
     expect(html).not.toContain("https://beta.example/alpha-og.png");
   });
 });
+
+// Next.js's accumulateMetadata merges every directory's opengraph-image and
+// twitter-image files in that directory's loader-tree segment, after its
+// layout or right away when it has none, and the page's directory's again
+// after the page (mergeStaticMetadata in
+// packages/next/src/lib/metadata/resolve-metadata.ts). So a deeper
+// generateMetadata() reads them, resolved, from `parent`.
+describe("file images in generateMetadata's parent", () => {
+  function readParent(seen: Record<string, any>[]) {
+    return {
+      async generateMetadata(_props: unknown, parent: Promise<Record<string, any>>) {
+        seen.push(await parent);
+        return {};
+      },
+    };
+  }
+
+  it("passes a layout's own file images to the page", async () => {
+    const seen: Record<string, any>[] = [];
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { metadataBase: new URL("https://root.example") } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [socialFile("opengraph-image", []), socialFile("twitter-image", [])],
+      pageModule: readParent(seen),
+      params: {},
+      pathname: "/blog",
+      routePath: "/blog",
+      routeSegments: ["blog"],
+    });
+
+    expect(seen[0]?.openGraph?.images).toEqual([
+      { url: "https://root.example/opengraph-image.png" },
+    ]);
+    expect(seen[0]?.twitter?.images).toEqual([{ url: "https://root.example/twitter-image.png" }]);
+  });
+
+  it("merges the files of a directory without a layout before the next segment", async () => {
+    const seen: Record<string, any>[] = [];
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        { metadata: { metadataBase: new URL("https://root.example") } },
+        readParent(seen),
+      ],
+      layoutTreePositions: [0, 2],
+      metadataRoutes: [
+        socialFile("opengraph-image", []),
+        socialFile("opengraph-image", ["blog"]),
+        socialFile("twitter-image", ["blog", "post", "[slug]"]),
+      ],
+      pageModule: readParent(seen),
+      params: { slug: "a" },
+      pathname: "/blog/post/a",
+      routePath: "/blog/post/a",
+      routeSegments: ["blog", "post", "[slug]"],
+    });
+
+    // The deeper directory's files replace the root's.
+    expect(seen[0]?.openGraph?.images).toEqual([
+      { url: "https://root.example/blog/opengraph-image.png" },
+    ]);
+    expect(seen[0]?.twitter).toBeUndefined();
+    // The page's own directory has no layout, so its files merge before it.
+    expect(seen[1]?.twitter?.images).toEqual([
+      { url: "https://root.example/blog/post/[slug]/twitter-image.png" },
+    ]);
+  });
+
+  it("keeps a layout's files out when the layout sets its own images", async () => {
+    const seen: Record<string, any>[] = [];
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://root.example"),
+            openGraph: { images: "/explicit.png" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [socialFile("opengraph-image", []), socialFile("twitter-image", [])],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, any>>) {
+          const resolved = await parent;
+          seen.push(resolved);
+          return {
+            openGraph: { images: [...resolved.openGraph.images, "https://cdn.example/page.png"] },
+          };
+        },
+      },
+      params: {},
+      pathname: "/",
+      routePath: "/",
+      routeSegments: [],
+    });
+
+    expect(seen[0]?.openGraph?.images).toEqual([{ url: "https://root.example/explicit.png" }]);
+    expect(seen[0]?.twitter?.images).toEqual([{ url: "https://root.example/twitter-image.png" }]);
+    // The page sets its own images, which the head keeps.
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://root.example/explicit.png">',
+    );
+    expect(html).toContain('<meta property="og:image" content="https://cdn.example/page.png">');
+    expect(html).not.toContain("opengraph-image.png");
+  });
+});
