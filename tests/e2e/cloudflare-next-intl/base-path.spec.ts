@@ -3,7 +3,11 @@
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl with
 // NEXT_PUBLIC_USE_CASE=base-path.
 import {Locator, Page, expect, test as it} from '@playwright/test';
-import {assertLocaleCookieValue} from './utils';
+import {
+  assertLocaleCookieValue,
+  waitForHydration,
+  waitForLinkPrefetches
+} from './utils';
 
 // vinext: rarely, a client navigation never commits and the old page stays up.
 // That is an upstream React bug: a lazy Flight chunk's ping is dropped during
@@ -29,6 +33,7 @@ async function navigate(page: Page, trigger: Locator, url: string) {
 
 it('updates the cookie correctly', async ({page}) => {
   await page.goto('/base/path');
+  await waitForHydration(page);
   await assertLocaleCookieValue(page, undefined);
 
   await navigate(
@@ -50,6 +55,7 @@ it('updates the cookie correctly', async ({page}) => {
     '/base/path/de/verschachtelt'
   );
   await navigate(page, page.getByRole('link', {name: 'Start'}), '/base/path/de');
+  await waitForLinkPrefetches(page);
   await navigate(
     page,
     page.getByRole('link', {name: 'Zu Englisch wechseln'}),
@@ -61,6 +67,7 @@ it('updates the cookie correctly', async ({page}) => {
 
 it('updates the cookie correctly when using the router', async ({page}) => {
   await page.goto('/base/path/client');
+  await waitForHydration(page);
   await navigate(
     page,
     page.getByRole('button', {name: 'Switch to de'}),
