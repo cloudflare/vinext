@@ -395,16 +395,30 @@ function generatedIds(
   return ids;
 }
 
+/**
+ * The ids below a static prefix. buildAppStaticPaths encodes each one's path
+ * (encodeURIComponent), whichever are served and whatever the route's config,
+ * so an id no URL can encode fails the build.
+ */
+function prefixedGeneratedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids = generatedIds(result, generator);
+  for (const id of ids) encodeURIComponent(id);
+  return ids;
+}
+
 function generatedSitemapPaths(route: MetadataRuntimeRoute, entries: unknown): string[] {
   const sitemapPrefix = route.servedUrl.slice(0, -4);
-  return generatedIds(entries, "generateSitemaps")
+  return prefixedGeneratedIds(entries, "generateSitemaps")
     .filter((id) => id && !id.includes("/"))
     .map((id) => `${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
 }
 
 function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown): string[] {
   // The request handler serves only valid ids (findGeneratedImageId).
-  return generatedIds(imageMetadata, "generateImageMetadata")
+  return prefixedGeneratedIds(imageMetadata, "generateImageMetadata")
     .filter(isValidMetadataImageId)
     .map((id) => `${route.servedUrl}/${id}`);
 }

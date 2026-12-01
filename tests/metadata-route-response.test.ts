@@ -563,6 +563,16 @@ describe("handleMetadataRouteRequest", () => {
             generateImageMetadata: () => [{ id: "small" }],
           }),
         ).resolves.toEqual([]);
+        // At a static prefix, buildAppStaticPaths encodes each id's path
+        // (encodeURIComponent) before the config drops it, so an id no URL
+        // can encode fails; below `[lang]` it builds no path.
+        const loneSurrogate = discover(servedUrl, "opengraph-image", {
+          ...config,
+          default: image,
+          generateImageMetadata: () => [{ id: "\uD800" }],
+        });
+        if (servedUrl.startsWith("/[lang]")) await expect(loneSurrogate).resolves.toEqual([]);
+        else await expect(loneSurrogate).rejects.toThrow("URI malformed");
       }
 
       for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
@@ -587,6 +597,14 @@ describe("handleMetadataRouteRequest", () => {
             generateSitemaps: async () => [{ id: 0 }],
           }),
         ).resolves.toEqual([]);
+        // The same holds for an id the served paths leave out (`/`).
+        const loneSurrogate = discover(servedUrl, "sitemap", {
+          ...config,
+          default: () => [],
+          generateSitemaps: async () => [{ id: "a/\uD800" }],
+        });
+        if (servedUrl.startsWith("/[lang]")) await expect(loneSurrogate).resolves.toEqual([]);
+        else await expect(loneSurrogate).rejects.toThrow("URI malformed");
       }
     }
   });
