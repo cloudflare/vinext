@@ -2321,6 +2321,8 @@ importers:
 
   tests/fixtures/og-font-package: {}
 
+  tests/fixtures/optimize-imports-node-cjs: {}
+
   tests/fixtures/pages-app-props: {}
 
   tests/fixtures/pages-basepath-trailing-slash:
