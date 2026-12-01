@@ -131,6 +131,47 @@ describe("per-segment social image resolution", () => {
     expect(html).toContain('<meta name="twitter:image" content="https://cdn.example/">');
   });
 
+  // Next.js's resolveImages keeps a descriptor's other fields as they are, and
+  // convertUrlsToStrings stringifies every URL in it, a `secureUrl` included,
+  // without resolving it against the metadataBase.
+  it("stringifies the URL fields of a resolved image descriptor", async () => {
+    let parentMetadata: Record<string, any> | undefined;
+    const descriptor = {
+      url: "/og.png",
+      secureUrl: new URL("https://cdn.example/og.png"),
+      alt: "OG",
+    };
+    await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://parent.example"),
+            openGraph: { images: [descriptor] },
+            twitter: { images: [descriptor] },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/items",
+      routePath: "/items",
+      routeSegments: ["items"],
+    });
+
+    const expected = [
+      { url: "https://parent.example/og.png", secureUrl: "https://cdn.example/og.png", alt: "OG" },
+    ];
+    expect(parentMetadata?.openGraph?.images).toStrictEqual(expected);
+    expect(parentMetadata?.twitter?.images).toStrictEqual(expected);
+  });
+
   // Next.js merges a slot directory's image files in that slot's branch, with
   // its layouts' and page's metadataBase, never the other branch's. A slot's
   // head sources are relative to the slot, so the head resolver passes the

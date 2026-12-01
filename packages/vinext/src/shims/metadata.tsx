@@ -397,6 +397,7 @@ type OGAudio = string | URL | OGAudioDescriptor;
 
 type SocialImageDescriptor = {
   url: string | URL;
+  secureUrl?: string | URL;
   alt?: string;
   width?: number;
   height?: number;
@@ -1169,7 +1170,15 @@ export function resolveSocialImages(
       isRelativeUrl && (!base || isStaticMetadataRouteFile)
         ? getSocialImageMetadataBaseFallback(base)
         : (base ?? createLocalMetadataBase());
-    resolved.push({ ...descriptor, url: resolveSocialImageUrl(descriptor.url, imageBase) });
+    // Like convertUrlsToStrings, every other URL field, such as `secureUrl`,
+    // is stringified as it is, without the metadataBase.
+    const fields = Object.fromEntries(
+      Object.entries(descriptor).map(([key, value]) => [
+        key,
+        value instanceof URL ? value.href : value,
+      ]),
+    );
+    resolved.push({ ...fields, url: resolveSocialImageUrl(descriptor.url, imageBase) });
   }
   return resolved;
 }
