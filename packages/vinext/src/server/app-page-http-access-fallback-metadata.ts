@@ -74,7 +74,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // twitter-image files Next.js merges into a later `parent` are, and each
   // branch's start: the route's at the app root, a slot's at its `@name` folder.
   const plan: (
-    | { kind: "branch"; startDepth: number }
+    | { kind: "branch"; params?: AppPageParams; startDepth: number }
     | {
         directory: readonly string[] | null;
         kind: "source";
@@ -158,7 +158,12 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const layoutParams = parallelRoute.layoutParams ?? [];
     // Without its place in the tree, none of the branch's directories is known.
     const slotSegments = parallelRoute.slotSegments ?? null;
-    plan.push({ kind: "branch", startDepth: (slotSegments?.length ?? 0) - 1 });
+    // A slot's files fill their URLs with its own params, as its page's.
+    plan.push({
+      kind: "branch",
+      ...(slotSegments ? { params: parallelParams } : {}),
+      startDepth: (slotSegments?.length ?? 0) - 1,
+    });
 
     for (const [index, layoutModule] of layoutModules.entries()) {
       plan.push({
@@ -208,6 +213,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // One branch's sources, with where each merges its files.
   let run: { source: OrderedAppPageMetadataSource<TModule>; step: AppPageSegmentFileStep }[] = [];
   let startDepth = -1;
+  let runParams: AppPageParams | undefined;
   const placeRun = () => {
     const files = placeAppPageSegmentFiles(
       run.map((entry) => entry.step),
@@ -215,7 +221,11 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     );
     run.forEach(({ source }, index) => {
       const sourceFiles = files[index];
-      sources.push(sourceFiles ? { ...source, files: sourceFiles } : source);
+      sources.push(
+        sourceFiles
+          ? { ...source, files: runParams ? { ...sourceFiles, params: runParams } : sourceFiles }
+          : source,
+      );
     });
     run = [];
   };
@@ -223,6 +233,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     if (item.kind === "branch") {
       placeRun();
       startDepth = item.startDepth;
+      runParams = item.params;
     } else if (item.kind === "source") {
       run.push({ source: item.source, step: { directory: item.directory } });
     } else if (activeBoundaryModule) {

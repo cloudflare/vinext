@@ -335,6 +335,11 @@ type AppPageHeadSegment<TModule extends AppPageHeadModule> = {
 export type AppPageSegmentFiles = {
   after?: AppPageSegmentFileRange;
   before?: AppPageSegmentFileRange;
+  /**
+   * The params the files' URLs fill, over the head's, when the item's branch
+   * has its own: a slot's, which can hold values the route's don't.
+   */
+  params?: AppPageParams;
 };
 
 /** A branch's segments in loader-tree order: its layouts, then its page. */
@@ -368,12 +373,14 @@ type AppPageHeadKind<TResolved, TValue> = {
   /**
    * Merge a segment's metadata files (see {@link AppPageHeadSegment}) into
    * everything resolved so far. `own` is the segment's value, or `null` for
-   * directories without one. Never rejects.
+   * directories without one, and `params` its branch's own (see
+   * {@link AppPageSegmentFiles}). Rejects when a file fails.
    */
   mergeFiles?: (
     resolved: TResolved,
     range: AppPageSegmentFileRange,
     own: TValue | null,
+    params: AppPageParams | undefined,
   ) => Promise<TResolved>;
   resolve: (
     segment: AppPageHeadSegment<AppPageHeadModule>,
@@ -410,6 +417,12 @@ type AppPageHeadWalk<TResolved, TValue> = {
   errors: { error: Promise<null>; owner: AppPageHeadOwner }[];
   /** The route's items' errors known only after the outlet branch, in loader-tree order. */
   deferredErrors: Promise<null>[];
+  /**
+   * The first metadata file to fail as a shown item's files merged, in
+   * loader-tree order, known once `resolved` settles. The merge leaves the
+   * value as it was, but Next.js awaits every item's files, so it fails the head.
+   */
+  fileFailure: () => { error: unknown } | null;
   /** Every shown item's value, merged in loader-tree order. */
   resolved: Promise<TResolved>;
   /** Each value of the route's segments. */
@@ -914,15 +927,23 @@ function createMetadataSources(
   return metadataSources;
 }
 
+/**
+ * Apply the head's file-based metadata. `fileFailure` is the first file that
+ * failed as the walk merged files into `parent`: Next.js awaits every
+ * segment's files (resolveStaticMetadata in collectMetadata), so it fails the
+ * head even when a deeper file of its kind replaces it here.
+ */
 async function finalizeAppPageMetadata(
   metadata: Metadata | null,
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
+  fileFailure?: { error: unknown } | null,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
+      if (fileFailure) throw fileFailure.error;
       resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
@@ -1097,15 +1118,20 @@ function filterSegmentFiles(
       : undefined;
   const after = holdingFile(files?.after);
   const before = holdingFile(files?.before);
-  return after || before ? { after, before } : undefined;
+  return after || before ? { ...files, after, before } : undefined;
 }
 
-/** Give a branch's segments, at `directories`, the files that merge around them. */
+/**
+ * Give a branch's segments, at `directories`, the files that merge around
+ * them. A slot's files fill their URLs with its segments' params, which hold
+ * the slot's own values (see AppPageSegmentFiles).
+ */
 function placeBranchSegmentFiles<TModule extends AppPageHeadModule>(
   segments: readonly AppPageHeadSegment<TModule>[],
   directories: readonly (readonly string[] | null | undefined)[],
   startDepth: number,
   socialFiles: readonly MetadataFileRoute[],
+  ownParams = false,
 ): void {
   if (socialFiles.length === 0) return;
   const placed = placeAppPageSegmentFiles(
@@ -1117,7 +1143,7 @@ function placeBranchSegmentFiles<TModule extends AppPageHeadModule>(
   );
   segments.forEach((segment, index) => {
     const files = filterSegmentFiles(placed[index], socialFiles);
-    if (files) segment.files = files;
+    if (files) segment.files = ownParams ? { ...files, params: segment.params } : files;
   });
 }
 
@@ -1171,6 +1197,7 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
       ),
       parallelRoute.slotSegments.length - 1,
       socialFiles,
+      true,
     );
   }
   return {
@@ -1351,12 +1378,31 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
     }
     return item;
   };
+  let fileFailure: { error: unknown } | null = null;
+  // Merge a segment's files into `value`. A file that fails leaves it as it
+  // was; a shown item's failure is kept for the head, which fails with it.
+  const mergeSegmentFiles = (
+    segment: AppPageHeadSegment<TModule>,
+    value: TResolved,
+    range: AppPageSegmentFileRange,
+    own: TValue | null,
+    shown: boolean,
+  ) =>
+    kind.mergeFiles
+      ? kind.mergeFiles(value, range, own, segment.files?.params).catch((error: unknown) => {
+          if (shown) fileFailure ??= { error };
+          return value;
+        })
+      : Promise.resolve(value);
   // The segment's metadata files that merge before it, into its `parent`.
-  const mergeBefore = (segment: AppPageHeadSegment<TModule>, parent: Promise<TResolved>) => {
-    const { mergeFiles } = kind;
+  const mergeBefore = (
+    segment: AppPageHeadSegment<TModule>,
+    parent: Promise<TResolved>,
+    shown: boolean,
+  ) => {
     const before = segment.files?.before;
-    if (!mergeFiles || !before) return parent;
-    const merged = parent.then((value) => mergeFiles(value, before, null));
+    if (!kind.mergeFiles || !before) return parent;
+    const merged = parent.then((value) => mergeSegmentFiles(segment, value, before, null, shown));
     void merged.catch(() => null);
     return merged;
   };
@@ -1364,21 +1410,21 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   const mergeAfter = (
     segment: AppPageHeadSegment<TModule>,
     item: AppPageHeadItem<TResolved, TValue>,
+    shown: boolean,
   ) => {
-    const { mergeFiles } = kind;
     const after = segment.files?.after;
-    if (!mergeFiles || !after) return item.resolved;
+    if (!kind.mergeFiles || !after) return item.resolved;
     const merged = item.resolved.then((value) =>
-      item.result.then((own) => mergeFiles(value, after, own)),
+      item.result.then((own) => mergeSegmentFiles(segment, value, after, own, shown)),
     );
     void merged.catch(() => null);
     return merged;
   };
   const startShown = (segment: AppPageHeadSegment<TModule>) => {
-    resolved = mergeBefore(segment, resolved);
+    resolved = mergeBefore(segment, resolved, true);
     if (segment === lastPageLayout && segment.besidePage) beforeLastPageLayout = resolved;
     const item = start(segment, resolved, segment === lastPage ? beforeLastPageLayout : undefined);
-    resolved = mergeAfter(segment, item);
+    resolved = mergeAfter(segment, item, true);
     return item.result;
   };
   const startHidden = (parallelRouteIndex: number, sharedLayoutCount: number) => {
@@ -1393,8 +1439,8 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
       slotBranchParent = resolved;
       let parent = resolved;
       for (const segment of hidden.segments) {
-        parent = mergeBefore(segment, parent);
-        parent = mergeAfter(segment, start(segment, parent));
+        parent = mergeBefore(segment, parent, false);
+        parent = mergeAfter(segment, start(segment, parent), false);
       }
       slotBranchParent = shownBranchParent;
     }
@@ -1416,7 +1462,14 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   });
   startHidden(-1, 0);
 
-  return { deferredErrors, errors, resolved, route: routeResults, slots: slotResults };
+  return {
+    deferredErrors,
+    errors,
+    fileFailure: () => fileFailure,
+    resolved,
+    route: routeResults,
+    slots: slotResults,
+  };
 }
 
 /**
@@ -1438,25 +1491,31 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       ? options.metadataRoutes.filter(isSocialImageFile)
       : [];
   const headDataCache: FileMetadataHeadDataCache = new Map();
+  let fileFailure: { error: unknown } | null = null;
   // Merge a source's metadata files into the parent entries so far, which
   // become that one merge. A file that fails here leaves them as they were;
-  // the head fails with the same cached rejection where it applies the file.
+  // the head fails with the first such failure at the end.
   const mergeFiles = (
     entries: MetadataMergeEntry[],
     range: AppPageSegmentFileRange,
     own: Metadata | null,
+    params: AppPageParams | undefined,
   ): Promise<MetadataMergeEntry[]> => {
     if (!applyFileBasedMetadata) return Promise.resolve(entries);
     const parent = entries.length > 0 ? mergeParentMetadataEntries(entries, urlOptions) : {};
+    const headParams = options.fileMetadataParams ?? options.params;
     return applyFileBasedMetadata(
       parent,
       options.routePath,
-      options.fileMetadataParams ?? options.params,
+      params ? { ...headParams, ...params } : headParams,
       options.metadataRoutes,
       { basePath: options.basePath ?? "", headDataCache, segment: { ...range, metadata: own } },
     ).then(
       (merged) => (merged && merged !== parent ? [{ metadata: merged, resolved: true }] : entries),
-      () => entries,
+      (error: unknown) => {
+        fileFailure ??= { error };
+        return entries;
+      },
     );
   };
   return runWithFetchDedupe(async () => {
@@ -1467,10 +1526,10 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     let parentEntriesPromise = accumulatedEntriesPromise;
 
     for (const source of options.sources) {
-      const { after, before } = filterSegmentFiles(source.files, socialFiles) ?? {};
+      const { after, before, params } = filterSegmentFiles(source.files, socialFiles) ?? {};
       if (before) {
         parentEntriesPromise = parentEntriesPromise.then((entries) =>
-          mergeFiles(entries, before, null),
+          mergeFiles(entries, before, null, params),
         );
         void parentEntriesPromise.catch(() => null);
       }
@@ -1499,7 +1558,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       parentEntriesPromise = Promise.all([parentEntriesPromise, metadataPromise]).then(
         ([entries, metadata]) => {
           const merged = metadata ? [...entries, { metadata }] : entries;
-          return after ? mergeFiles(merged, after, metadata) : merged;
+          return after ? mergeFiles(merged, after, metadata, params) : merged;
         },
       );
       void parentEntriesPromise.catch(() => null);
@@ -1509,6 +1568,8 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       accumulatedEntriesPromise,
       Promise.all(metadataPromises),
     ]);
+    // Every file merge has settled once the last source's has.
+    await parentEntriesPromise.catch(() => null);
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
       return metadata || source.includeWhenEmpty
@@ -1527,6 +1588,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       metadataSources,
       options,
       headDataCache,
+      fileFailure,
     );
   });
 }
@@ -1661,23 +1723,24 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       // A file that fails here leaves `parent` as it was; the head fails with
       // the same cached rejection where it applies the file, at the end.
-      mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata
+      // A file that fails here rejects; the walk keeps `parent` as it was and
+      // the head fails with it at the end (finalizeAppPageMetadata).
+      mergeFiles: (resolved, range, own, params) => {
+        const headParams = options.fileMetadataParams ?? options.params;
+        return applyFileBasedMetadata
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
-              options.fileMetadataParams ?? options.params,
+              params ? { ...headParams, ...params } : headParams,
               options.metadataRoutes,
               {
                 basePath: options.basePath ?? "",
                 headDataCache,
                 segment: { ...range, metadata: own },
               },
-            ).then(
-              (merged) => merged ?? resolved,
-              () => resolved,
-            )
-          : Promise.resolve(resolved),
+            ).then((merged) => merged ?? resolved)
+          : Promise.resolve(resolved);
+      },
       resolve: (segment, parent) =>
         resolveModuleMetadata(
           segment.moduleRoute,
@@ -1760,6 +1823,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataSources,
       options,
       headDataCache,
+      metadataWalk.fileFailure(),
     );
   });
   const viewport = viewportWalk.resolved;

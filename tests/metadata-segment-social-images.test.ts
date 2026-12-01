@@ -934,4 +934,169 @@ describe("file images in generateMetadata's parent outside the route branch", ()
       "https://site.example/dashboard/photo/opengraph-image.png",
     ]);
   });
+
+  // A slot's own params, such as a mirrored slot's `[member]`, can hold values
+  // the route's don't; Next.js fills each segment's files with the params
+  // known down to it (`currentParams` in resolveMetadataItemsImpl).
+  function memberImage(): MetadataFileRoute {
+    return {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: "/app/dashboard/@sidebar/[member]/opengraph-image.tsx",
+      routePrefix: "/dashboard/[member]",
+      routeSegments: ["dashboard", "@sidebar", "[member]"],
+      servedUrl: "/dashboard/[member]/opengraph-image",
+      contentType: "image/png",
+      module: {},
+    };
+  }
+
+  it("fills a slot's file URLs with the slot's own params", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slotParams: { sidebar: { member: "alice" } },
+      slots: {
+        sidebar: { layoutIndex: 1, page: readParent(seen), routeSegments: ["[member]"] },
+      },
+    }).map((input) => input.head);
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [memberImage()],
+      pageModule: {},
+      parallelRoutes,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/alice/opengraph-image"]);
+  });
+
+  it("fills a slot's file URLs with the slot's own params in a not-found fallback", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slotParams: { sidebar: { member: "alice" } },
+      slots: {
+        sidebar: {
+          layoutIndex: 1,
+          notFound: readParent(seen),
+          notFoundTreePosition: 0,
+          page: {},
+          routeSegments: ["[member]"],
+        },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [memberImage()],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen.at(-1))).toEqual([
+      "https://site.example/dashboard/alice/opengraph-image",
+    ]);
+  });
+
+  // Next.js awaits every segment's static files (resolveStaticMetadata in
+  // collectMetadata), so an ancestor's failing file fails the head, even
+  // where a deeper file of its kind replaces it.
+  function failingRootImage(error: Error): MetadataFileRoute {
+    return {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: "/app/opengraph-image.tsx",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/opengraph-image",
+      contentType: "image/png",
+      module: {
+        generateImageMetadata: () => {
+          throw error;
+        },
+      },
+    };
+  }
+
+  it("fails the head with an ancestor's file that a deeper one replaces", async () => {
+    const error = new Error("root image failed");
+    const seen: Record<string, any>[] = [];
+
+    await expect(
+      resolveAppPageHead<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        layoutModules: [site],
+        layoutTreePositions: [0],
+        metadataRoutes: [failingRootImage(error), socialFile("opengraph-image", ["blog"])],
+        pageModule: readParent(seen),
+        params: {},
+        pathname: "/blog",
+        routePath: "/blog",
+        routeSegments: ["blog"],
+      }),
+    ).rejects.toBe(error);
+    // The page still read the parent so far, without the failed file.
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/blog/opengraph-image.png"]);
+  });
+
+  it("fails a not-found head with an ancestor's file that a deeper one replaces", async () => {
+    const error = new Error("root image failed");
+    const options = {
+      applyFileBasedMetadata,
+      boundaryModule: readParent([]),
+      boundaryParams: {},
+      boundaryRouteSegments: ["blog"],
+      errorConvention: "not-found" as const,
+      layoutModules: [site],
+      layoutTreePositions: [0],
+      metadataRoutes: [failingRootImage(error), socialFile("opengraph-image", ["blog"])],
+      params: {},
+      pathname: "/blog",
+      routePath: "/blog",
+      routeSegments: ["blog"],
+    };
+
+    await expect(resolveHttpAccessFallbackMetadata<Record<string, unknown>>(options)).rejects.toBe(
+      error,
+    );
+    // An error boundary's head logs it instead, as for the deepest file.
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(
+        resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+          ...options,
+          fallbackOnFileMetadataError: true,
+        }),
+      ).resolves.toBeTruthy();
+      expect(consoleError).toHaveBeenCalledWith(expect.any(String), error);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 });
