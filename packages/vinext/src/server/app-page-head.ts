@@ -71,6 +71,8 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   routeSegments: readonly string[];
   searchParams?: AppPageSearchParams;
   searchParamsObserver?: ThenableParamsObserver;
+  /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
+  slotSegments?: readonly string[];
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -1197,7 +1199,13 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
       return metadata || source.includeWhenEmpty
-        ? [{ metadata, routeSegments: source.routeSegments }]
+        ? [
+            {
+              metadata,
+              routeSegments: source.routeSegments,
+              ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
+            },
+          ]
         : [];
     });
 

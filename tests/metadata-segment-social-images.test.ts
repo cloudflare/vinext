@@ -3,6 +3,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
 } from "../packages/vinext/src/server/app-page-head.js";
+import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
 import { renderMetadataToHtml } from "../packages/vinext/src/shims/metadata.js";
@@ -176,6 +177,51 @@ describe("per-segment social image resolution", () => {
       '<meta name="twitter:image" content="https://dashboard.example/dashboard/photo/twitter-image.png">',
     );
   });
+
+  // An HTTP-access fallback resolves the same slot branches through its own
+  // ordered source plan, so the slot's place in the tree has to reach the
+  // file images there too.
+  it.each(["not-found", "forbidden"] as const)(
+    "resolves a slot's file images against the slot's metadataBase in a %s fallback",
+    async (errorConvention) => {
+      const routeSegments = ["dashboard", "photo"];
+      const layoutTreePositions = [1];
+      const params = {};
+      const parallelBranches = resolveActiveParallelRouteHeadInputs({
+        layoutTreePositions,
+        params,
+        routeSegments,
+        slots: {
+          modal: {
+            layout: { metadata: { metadataBase: new URL("https://modal.example") } },
+            layoutIndex: 0,
+            page: { metadata: { title: "Photo" } },
+            routeSegments: ["photo"],
+          },
+        },
+      });
+
+      const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Missing" } },
+        boundaryParams: params,
+        boundaryRouteSegments: routeSegments,
+        errorConvention,
+        layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+        layoutTreePositions,
+        metadataRoutes: [socialFile("opengraph-image", ["dashboard", "@modal", "photo"])],
+        parallelBranches,
+        params,
+        pathname: "/dashboard/photo",
+        routePath: "/dashboard/photo",
+        routeSegments,
+      });
+
+      expect(renderMetadataToHtml(metadata as never)).toContain(
+        '<meta property="og:image" content="https://modal.example/dashboard/photo/opengraph-image.png">',
+      );
+    },
+  );
 
   it("keeps a slot page's metadataBase off the other branch's file images", async () => {
     const routeSegments = ["dashboard"];
