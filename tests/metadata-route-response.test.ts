@@ -482,6 +482,9 @@ describe("handleMetadataRouteRequest", () => {
     // A valid result still lists no paths: its ids lack the segment's params.
     await expect(discover(imageRoute(() => [{ id: "small" }]))).resolves.toEqual([]);
     await expect(discover(sitemapRoute(async () => [{ id: 0 }]))).resolves.toEqual([]);
+    // Next.js only checks and stringifies the ids here (buildAppStaticPaths
+    // builds no path), so an id no URL can encode doesn't fail discovery.
+    await expect(discover(sitemapRoute(async () => [{ id: "\uD800" }]))).resolves.toEqual([]);
   });
 
   it("runs metadata generators of routes with dynamic config", async () => {

@@ -372,31 +372,38 @@ function generatorItems(result: unknown, generator: string): Iterable<unknown> {
   return result as Iterable<unknown>;
 }
 
+/**
+ * The ids a generator returned, checked as Next.js' generated
+ * generateStaticParams checks them. Below a dynamic segment, that is all
+ * Next.js does with them: buildAppStaticPaths builds no path, as the segment's
+ * param is missing.
+ */
+function generatedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids: string[] = [];
+  for (const item of generatorItems(result, generator)) {
+    if (!isObject(item) || Reflect.get(item, "id") == null) {
+      throw new Error(`id property is required for every item returned from ${generator}`);
+    }
+    ids.push(String(Reflect.get(item, "id")));
+  }
+  return ids;
+}
+
 function generatedSitemapPaths(route: MetadataRuntimeRoute, entries: unknown): string[] {
   const sitemapPrefix = route.servedUrl.slice(0, -4);
-  const paths: string[] = [];
-  for (const entry of generatorItems(entries, "generateSitemaps")) {
-    if (!isObject(entry) || Reflect.get(entry, "id") == null) {
-      throw new Error("id property is required for every item returned from generateSitemaps");
-    }
-    const id = String(Reflect.get(entry, "id"));
-    if (!id || id.includes("/")) continue;
-    paths.push(`${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
-  }
-  return paths;
+  return generatedIds(entries, "generateSitemaps")
+    .filter((id) => id && !id.includes("/"))
+    .map((id) => `${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
 }
 
 function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown): string[] {
-  const paths: string[] = [];
-  for (const item of generatorItems(imageMetadata, "generateImageMetadata")) {
-    if (!isObject(item) || Reflect.get(item, "id") == null) {
-      throw new Error("id property is required for every item returned from generateImageMetadata");
-    }
-    // The request handler serves only valid ids (findGeneratedImageId).
-    const id = String(Reflect.get(item, "id"));
-    if (isValidMetadataImageId(id)) paths.push(`${route.servedUrl}/${id}`);
-  }
-  return paths;
+  // The request handler serves only valid ids (findGeneratedImageId).
+  return generatedIds(imageMetadata, "generateImageMetadata")
+    .filter(isValidMetadataImageId)
+    .map((id) => `${route.servedUrl}/${id}`);
 }
 
 /**
@@ -458,8 +465,12 @@ export async function getWarmableMetadataRoutes(
     if (route.type === "sitemap" && functions.generateSitemaps) {
       const generateSitemaps = functions.generateSitemaps;
       const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
-      const paths = generatedSitemapPaths(route, sitemaps);
-      if (!route.patternParts && !forceDynamic) routes.push({ ...base, paths });
+      if (route.patternParts) {
+        generatedIds(sitemaps, "generateSitemaps");
+      } else {
+        const paths = generatedSitemapPaths(route, sitemaps);
+        if (!forceDynamic) routes.push({ ...base, paths });
+      }
     } else if (functions.generateImageMetadata) {
       // Next.js's generated generateStaticParams passes its plain params.
       const generateImageMetadata = functions.generateImageMetadata;
@@ -468,8 +479,12 @@ export async function getWarmableMetadataRoutes(
         async () => generateImageMetadata({ params: {} }),
         true,
       );
-      const paths = generatedImagePaths(route, imageMetadata);
-      if (!route.patternParts && !forceDynamic) routes.push({ ...base, paths });
+      if (route.patternParts) {
+        generatedIds(imageMetadata, "generateImageMetadata");
+      } else {
+        const paths = generatedImagePaths(route, imageMetadata);
+        if (!forceDynamic) routes.push({ ...base, paths });
+      }
     } else if (forceDynamic) {
       continue;
     } else if (route.patternParts) {
