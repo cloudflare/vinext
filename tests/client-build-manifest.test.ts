@@ -784,12 +784,18 @@ describe("computeClientRuntimeMetadata", () => {
       JSON.stringify({
         appBrowserEntry: "_next/static/app-entry.js",
         appClientReferenceChunks: {
-          references: { aaa: 0 },
+          references: { aaa: 0, bbb: 1 },
           modules: [
             {
               file: "_next/static/m.js",
               imports: ["_next/static/d.js"],
               css: ["_next/static/a.css"],
+            },
+            {
+              file: "_next/static/m.js",
+              imports: [],
+              css: [],
+              host: { file: "_next/static/h.js", index: 2 },
             },
           ],
         },
@@ -799,14 +805,24 @@ describe("computeClientRuntimeMetadata", () => {
     const referenceChunks = (assetBase: string, assetPrefix: string) =>
       computeClientRuntimeMetadata({ clientDir, assetBase, assetPrefix }).appClientReferenceChunks;
     expect(referenceChunks("/", "")).toEqual({
-      references: { aaa: 0 },
+      references: { aaa: 0, bbb: 1 },
       modules: [
         {
           file: "/_next/static/m.js",
           imports: ["/_next/static/d.js"],
           css: ["/_next/static/a.css"],
         },
+        {
+          file: "/_next/static/m.js",
+          imports: [],
+          css: [],
+          host: { file: "/_next/static/h.js", index: 2 },
+        },
       ],
+    });
+    expect(referenceChunks("/docs/", "/cdn")!.modules[1]!.host).toEqual({
+      file: "/cdn/_next/static/h.js",
+      index: 2,
     });
     expect(referenceChunks("/docs/", "")!.modules[0]!.file).toBe("/docs/_next/static/m.js");
     expect(referenceChunks("/docs/", "/cdn")!.modules[0]!.imports).toEqual([
