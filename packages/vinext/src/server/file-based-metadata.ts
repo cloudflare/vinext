@@ -569,7 +569,8 @@ function resolveRouteHeadData(
 ): Promise<MetadataRouteHeadData[]> {
   const cached = cache?.get(route);
   if (cached) return cached;
-  const segmentParams: AppPageParams = {};
+  // Null-prototype, so a param named `__proto__` is kept as a param.
+  const segmentParams: AppPageParams = Object.create(null);
   for (const name of routePatternParamNames(route.servedUrl)) {
     if (params[name] !== undefined) segmentParams[name] = params[name];
   }
@@ -776,6 +777,7 @@ async function mergeSegmentSocialImages(
     kinds.map(async ([kind, explicit]) => {
       if (explicit) return null;
       const selected = selectDeepestRoutes(routes, kind, "", params, segment.routeSegments);
+      if (selected.length === 0) return null;
       // Without sources, each file resolves against the metadataBase so far.
       const headData = await resolveSocialHeadDataList(
         selected,
@@ -786,7 +788,9 @@ async function mergeSegmentSocialImages(
       const images = buildSocialImages(
         applyBasePathToSocialHeadDataList(headData, options.basePath ?? ""),
       );
-      return images.length > 0 ? images : null;
+      // Like Next.js's collectStaticImagesFiles, a directory's files that
+      // generate no images still replace the images so far, with none.
+      return images;
     }),
   );
   const [openGraphImages, twitterImages] = merged;
@@ -965,28 +969,24 @@ export async function applyFileBasedMetadata(
     }
   }
 
-  if (openGraphHeadData.length > 0) {
-    const socialEntries = buildSocialImages(openGraphHeadData);
-    if (socialEntries.length > 0) {
-      const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
-        ? { ...nextMetadata.openGraph }
-        : {};
-      nextOpenGraph.images = socialEntries;
-      nextMetadata.openGraph = nextOpenGraph;
-    }
+  // Like Next.js's collectStaticImagesFiles and mergeStaticMetadata, the
+  // selected files replace the images so far, even when they generate none.
+  if (openGraphRoutes.length > 0) {
+    const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
+      ? { ...nextMetadata.openGraph }
+      : {};
+    nextOpenGraph.images = buildSocialImages(openGraphHeadData);
+    nextMetadata.openGraph = nextOpenGraph;
   }
 
-  if (twitterHeadData.length > 0) {
-    const socialEntries = buildSocialImages(twitterHeadData);
-    if (socialEntries.length > 0) {
-      const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
-        ? { ...nextMetadata.twitter }
-        : {};
-      nextTwitter.images = socialEntries;
-      // Like Next.js's mergeStaticMetadata, which re-resolves
-      // `{ ...target.twitter, images }`: a card already picked stays.
-      nextMetadata.twitter = withTwitterCard(nextTwitter);
-    }
+  if (twitterRoutes.length > 0) {
+    const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
+      ? { ...nextMetadata.twitter }
+      : {};
+    nextTwitter.images = buildSocialImages(twitterHeadData);
+    // Like Next.js's mergeStaticMetadata, which re-resolves
+    // `{ ...target.twitter, images }`: a card already picked stays.
+    nextMetadata.twitter = withTwitterCard(nextTwitter);
   }
 
   if (manifestHeadData.length > 0 && manifestHeadData[0].kind === "manifest") {
