@@ -225,6 +225,7 @@ describe("handleMetadataRouteRequest", () => {
     expect(generateImageMetadata).toHaveBeenCalledTimes(2);
     expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
     expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
+    expect(generateSitemaps).toHaveBeenCalledWith();
 
     generateSitemaps.mockClear();
     generateImageMetadata.mockClear();
@@ -465,7 +466,8 @@ describe("handleMetadataRouteRequest", () => {
     await expect(discover(sitemapRoute(failingSitemaps))).rejects.toThrow(
       "generateSitemaps failed",
     );
-    expect(failingSitemaps).toHaveBeenCalled();
+    // Next.js' generated generateStaticParams calls it with no arguments.
+    expect(failingSitemaps).toHaveBeenCalledWith();
 
     await expect(discover(imageRoute(() => undefined))).rejects.toThrow(
       "generateImageMetadata() must return an array",
@@ -492,13 +494,15 @@ describe("handleMetadataRouteRequest", () => {
       contentType: "application/xml",
       module: {
         default: () => [{ url: "https://example.com/a" }],
-        generateSitemaps: async () => new Set([{ id: "a" }, { id: "b" }]),
+        generateSitemaps: vi.fn(async () => new Set([{ id: "a" }, { id: "b" }])),
       },
     } satisfies MetadataFileRoute;
     const request = (cleanPathname: string) =>
       handleMetadataRouteRequest({ cleanPathname, makeThenableParams, metadataRoutes: [route] });
 
     expect((await request("/sitemap/b.xml"))?.status).toBe(200);
+    // Next.js' generated GET calls generateSitemaps() with no arguments.
+    expect(route.module.generateSitemaps).toHaveBeenCalledWith();
     expect((await request("/sitemap/c.xml"))?.status).toBe(404);
     await expect(
       handleMetadataRouteRequest({

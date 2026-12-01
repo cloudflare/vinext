@@ -77,7 +77,7 @@ import { staticParamsToJson } from "./prerender-static-params-json.js";
 import { decodeMatchedParams, normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 type AppPageParams = Record<string, string | string[]>;
-type MetadataRouteFunction = (props: Record<string, unknown>) => unknown;
+type MetadataRouteFunction = (props?: Record<string, unknown>) => unknown;
 type MetadataRouteMakeThenableParams = (params: AppPageParams) => unknown;
 type MetadataRouteCacheGetter = (key: string) => Promise<ISRCacheEntry | null>;
 type MetadataRouteCacheSetter = (
@@ -182,7 +182,8 @@ function readFunction(
   if (typeof value !== "function") {
     return null;
   }
-  const fn: MetadataRouteFunction = (props) => Reflect.apply(value, module, [props]);
+  // Forward the arguments as given: Next.js calls generateSitemaps() with none.
+  const fn: MetadataRouteFunction = (...args) => Reflect.apply(value, module, args);
   if (Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true) {
     Reflect.set(fn, USE_CACHE_FUNCTION_SYMBOL, true);
   }
@@ -320,7 +321,7 @@ export async function getPrerenderableMetadataRoutePaths(
     }
 
     const generateSitemaps = functions.generateSitemaps;
-    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps({}), true);
+    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
     for (const path of generatedSitemapPaths(route, sitemaps)) {
       paths.push({
         path,
@@ -454,7 +455,7 @@ export async function getWarmableMetadataRoutes(
       const generateSitemaps = functions.generateSitemaps;
       const sitemaps = await runMetadataRouteGenerator(
         route,
-        async () => generateSitemaps({}),
+        async () => generateSitemaps(),
         true,
       );
       const paths = generatedSitemapPaths(route, sitemaps);
@@ -882,7 +883,7 @@ async function handleGeneratedSitemap(
     return null;
   }
 
-  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps({}), rawId);
+  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps(), rawId);
   if (!matchedId) {
     return notFoundResponse();
   }
