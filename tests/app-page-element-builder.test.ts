@@ -65,6 +65,16 @@ import {
 } from "../packages/vinext/src/server/app-page-execution.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 
+// Like Next.js's resolveImages for static metadata route files, a file image
+// without a metadataBase resolves against the social-image fallback base, the
+// local server outside development and Vercel. The path is the file a route
+// selected.
+function fallbackImagePath(url: unknown): string {
+  const resolved = new URL(String(url));
+  expect(resolved.origin).toBe(`http://localhost:${process.env.PORT || 3000}`);
+  return `${resolved.pathname}${resolved.search}`;
+}
+
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
@@ -5148,7 +5158,7 @@ describe("buildPageElements", () => {
       const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
         .metadata) as { openGraph?: { images?: readonly { url: unknown }[] } } | null;
 
-      expect(metadata?.openGraph?.images?.map((image) => String(image.url))).toEqual([
+      expect(metadata?.openGraph?.images?.map((image) => fallbackImagePath(image.url))).toEqual([
         "/modal-image.png",
       ]);
     });
@@ -5182,7 +5192,7 @@ describe("buildPageElements", () => {
       const imageUrls = (metadata: unknown, kind: "openGraph" | "twitter"): string[] | undefined =>
         (metadata as Record<string, { images?: readonly { url: unknown }[] }> | null)?.[
           kind
-        ]?.images?.map((image) => String(image.url));
+        ]?.images?.map((image) => fallbackImagePath(image.url));
       const interceptOpts = (
         options: ReturnType<typeof createSourceFixture>["options"],
         interceptSourcePageSegments: string[],
