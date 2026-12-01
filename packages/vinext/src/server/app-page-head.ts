@@ -533,14 +533,19 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
           ? {
               notFoundModule: interceptNotFound,
               notFoundModuleRouteSegments: interceptNotFoundRouteSegments,
-              // The intercept's branch segments start at the slot root.
+              // The intercept's tree positions start at the slot root. Its
+              // branch segments drop the interception marker, so the
+              // directory comes from the source page's filesystem segments,
+              // which keep it, as file image routes do.
               notFoundSegments: options.interceptNotFound
                 ? [
                     ...slotSegments,
-                    ...(
-                      options.interceptNotFoundBranchSegments ??
-                      options.interceptBranchSegments ??
-                      []
+                    ...(options.interceptSourcePageSegments?.[slotSegments.length - 1] ===
+                    slotSegments[slotSegments.length - 1]
+                      ? options.interceptSourcePageSegments.slice(slotSegments.length)
+                      : (options.interceptNotFoundBranchSegments ??
+                        options.interceptBranchSegments ??
+                        [])
                     ).slice(0, options.interceptNotFoundTreePosition ?? 0),
                   ]
                 : slotSegments,

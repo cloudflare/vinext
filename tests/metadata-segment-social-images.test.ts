@@ -883,6 +883,8 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
     metadataRoutes: MetadataFileRoute[];
     routeSegments: string[];
     slots?: Parameters<typeof resolveActiveParallelRouteHeadInputs>[0]["slots"];
+    intercept?: Partial<Parameters<typeof resolveActiveParallelRouteHeadInputs>[0]>;
+    fileMetadataRouteSegments?: string[];
   }): Promise<string> {
     const layoutTreePositions = [options.layoutTreePosition];
     const params = {};
@@ -893,6 +895,7 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
       boundaryParams: params,
       boundaryRouteSegments: options.boundaryRouteSegments,
       errorConvention: "not-found",
+      fileMetadataRouteSegments: options.fileMetadataRouteSegments,
       layoutModules: [{ metadata: options.layoutMetadata }],
       layoutTreePositions,
       metadataRoutes: options.metadataRoutes,
@@ -901,6 +904,7 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
         params,
         routeSegments: options.routeSegments,
         slots: options.slots ?? null,
+        ...options.intercept,
       }),
       params,
       pathname,
@@ -969,6 +973,42 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
       '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
     );
     expect(html).not.toContain("beta-og.png");
+  });
+
+  // The same for a not-found inside a slot intercept: its directory keeps the
+  // interception marker, as the intercept's file image routes do.
+  it("keeps a nested slot intercept boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      // The intercept's own image files apply through its source page.
+      fileMetadataRouteSegments: ["dashboard", "@modal", "foo", "(.)video"],
+      intercept: {
+        interceptBranchSegments: ["foo", "video"],
+        interceptNotFound: { metadata: { title: "Video missing" } },
+        interceptNotFoundBranchSegments: ["foo", "video"],
+        interceptNotFoundTreePosition: 2,
+        interceptPage: { metadata: { title: "Video" } },
+        interceptSlotKey: "modal",
+        interceptSourcePageSegments: ["dashboard", "@modal", "foo", "(.)video"],
+      },
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@modal", "foo", "(.)video"], "/video-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@zeta"], "/zeta-og.png"),
+      ],
+      routeSegments: ["dashboard"],
+      slots: {
+        modal: { layoutIndex: 0 },
+        zeta: { layoutIndex: 0, page: { metadata: { title: "Zeta" } }, routeSegments: [] },
+      },
+    });
+
+    expect(html).toContain("<title>Video missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/video-og.png">',
+    );
+    expect(html).not.toContain("zeta-og.png");
   });
 
   it("keeps the root boundary's image over a deeper page's", async () => {

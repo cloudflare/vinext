@@ -1267,7 +1267,7 @@ describe("app page head resolution", () => {
         },
         notFoundModule: interceptNotFound,
         notFoundModuleRouteSegments: ["[locale]", "@modal"],
-        notFoundSegments: ["[locale]", "@modal", "[photo]", "[comment]"],
+        notFoundSegments: ["[locale]", "@modal", "(.)photos", "[photo]"],
         notFoundParams: { locale: "en", photo: "42", comment: "7" },
         ownerTreePosition: 1,
         slotKey: "modal",
