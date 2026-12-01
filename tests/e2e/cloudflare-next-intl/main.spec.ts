@@ -6,11 +6,15 @@ import {BrowserContext, expect, test as it} from '@playwright/test';
 import {
   assertLocaleCookieValue,
   getAlternateLinks,
+  trackLinkPrefetches,
   waitForHydration,
   waitForLinkPrefetches
 } from './utils';
 
 const describe = it.describe;
+
+// vinext: record Link prefetches before the test navigates (see utils.ts).
+it.beforeEach(({context}) => trackLinkPrefetches(context));
 
 function getPageLoadTracker(
   context: BrowserContext,

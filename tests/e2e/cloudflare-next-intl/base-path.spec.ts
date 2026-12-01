@@ -5,9 +5,13 @@
 import {Locator, Page, expect, test as it} from '@playwright/test';
 import {
   assertLocaleCookieValue,
+  trackLinkPrefetches,
   waitForHydration,
   waitForLinkPrefetches
 } from './utils';
+
+// vinext: record Link prefetches before the test navigates (see utils.ts).
+it.beforeEach(({context}) => trackLinkPrefetches(context));
 
 // vinext: rarely, a client navigation never commits and the old page stays up.
 // That is an upstream React bug: a lazy Flight chunk's ping is dropped during

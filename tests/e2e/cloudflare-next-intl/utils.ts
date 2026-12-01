@@ -1,6 +1,13 @@
 // Ported from next-intl: examples/example-app-router-playground/tests/utils.ts
 // https://github.com/amannn/next-intl/blob/main/examples/example-app-router-playground/tests/utils.ts
-import {APIResponse, Page, Request, expect, test} from '@playwright/test';
+import {
+  APIResponse,
+  BrowserContext,
+  Page,
+  Request,
+  expect,
+  test
+} from '@playwright/test';
 
 // vinext: upstream's playwright config exports its server port as
 // `process.env.PORT`. The vinext config runs several projects in one process, so
@@ -58,6 +65,29 @@ export {waitForAppRouterHydration as waitForHydration} from '../helpers';
 // its own has its response: each same-origin Link in or within 250px of the
 // viewport (the prefetch observer's margin), except the current URL and the
 // locale switch Links, which next-intl never prefetches (they carry `hreflang`).
+//
+// `page.requests()` keeps only the most recent requests, so a prefetch can fall
+// out of it before the wait looks. Record every prefetch from a listener that
+// `trackLinkPrefetches` registers on the context before the test navigates.
+const linkPrefetches = new WeakMap<Page, Map<string, Request>>();
+
+export function trackLinkPrefetches(context: BrowserContext) {
+  context.on('request', (request) => {
+    if (request.headers()['next-router-prefetch'] !== '1') return;
+    const frame = request.frame();
+    const page = frame.page();
+    let prefetches = linkPrefetches.get(page);
+    if (!prefetches) {
+      prefetches = new Map();
+      linkPrefetches.set(page, prefetches);
+    }
+    const url = new URL(request.url());
+    url.searchParams.delete('_rsc');
+    // The latest request for an href is the one still in flight, if any.
+    prefetches.set(url.pathname + url.search, request);
+  });
+}
+
 export async function waitForLinkPrefetches(page: Page) {
   const hrefs = await page.evaluate(() => {
     const margin = 250;
@@ -82,19 +112,13 @@ export async function waitForLinkPrefetches(page: Page) {
     return [...new Set(links)].filter((href): href is string => href !== null);
   });
 
-  const prefetches = new Map<string, Request>();
   await expect
-    .poll(async () => {
-      for (const request of await page.requests()) {
-        if (request.headers()['next-router-prefetch'] !== '1') continue;
-        const url = new URL(request.url());
-        url.searchParams.delete('_rsc');
-        // The latest request for an href is the one still in flight, if any.
-        prefetches.set(url.pathname + url.search, request);
-      }
-      return hrefs.filter((href) => !prefetches.has(href));
+    .poll(() => {
+      const prefetches = linkPrefetches.get(page);
+      return hrefs.filter((href) => !prefetches?.has(href));
     })
     .toEqual([]);
   // The response headers carry the cookie; the body can keep streaming.
+  const prefetches = linkPrefetches.get(page)!;
   await Promise.all(hrefs.map((href) => prefetches.get(href)!.response()));
 }
