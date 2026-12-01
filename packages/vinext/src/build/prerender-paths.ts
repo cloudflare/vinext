@@ -503,7 +503,11 @@ async function shouldStartPathDiscoveryServer(options: {
     const routes = await appRouter(options.appDir, options.pageExtensions);
     if (routes.some((route) => route.isDynamic)) return true;
     // Code-generated metadata routes are classified by their loaded modules.
-    if (scanMetadataFiles(options.appDir).some((route) => route.isDynamic)) return true;
+    if (
+      scanMetadataFiles(options.appDir, options.pageExtensions).some((route) => route.isDynamic)
+    ) {
+      return true;
+    }
   }
 
   if (options.pagesDir) {
@@ -1138,10 +1142,11 @@ async function collectMetadataRoutePaths(options: {
   appDir: string;
   baseUrl: string | null;
   enumerateDynamicPaths: boolean;
+  pageExtensions: readonly string[];
   retryOptions?: PathDiscoveryRetryOptions;
   secretHeaders: Record<string, string>;
 }): Promise<Map<string, MetadataWarmRoute>> {
-  const metadataRoutes = scanMetadataFiles(options.appDir);
+  const metadataRoutes = scanMetadataFiles(options.appDir, options.pageExtensions);
   const routes = new Map<string, MetadataWarmRoute>();
   // The server lists routes in the runtime's match order, and the runtime
   // serves a path with the first route that lists it.
@@ -1836,6 +1841,7 @@ export async function discoverPrerenderPathManifest(
           appDir,
           baseUrl,
           enumerateDynamicPaths: options.candidatePathsOnly !== true,
+          pageExtensions: config.pageExtensions,
           retryOptions: pathDiscoveryRetryOptions,
           secretHeaders,
         });
