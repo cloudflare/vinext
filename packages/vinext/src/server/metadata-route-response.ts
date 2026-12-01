@@ -73,6 +73,7 @@ import {
 import { completeAppRouteHandlerResponse } from "./app-route-handler-execution.js";
 import { buildAppRouteMissIsrCacheControl } from "./isr-decision.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
+import { staticParamsToJson } from "./prerender-static-params-json.js";
 import { decodeMatchedParams, normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 type AppPageParams = Record<string, string | string[]>;
@@ -319,7 +320,7 @@ export async function getPrerenderableMetadataRoutePaths(
     }
 
     const generateSitemaps = functions.generateSitemaps;
-    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps({}));
+    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps({}), true);
     for (const path of generatedSitemapPaths(route, sitemaps)) {
       paths.push({
         path,
@@ -340,12 +341,21 @@ export async function getPrerenderableMetadataRoutePaths(
 function runMetadataRouteGenerator<T>(
   route: MetadataRuntimeRoute,
   fn: () => Promise<T>,
+  generatesIds = false,
 ): Promise<T> {
+  const pattern = metadataRouteCacheabilityPattern(route);
   return runStaticParamsGeneration(
     route.module ?? {},
-    metadataRouteCacheabilityPattern(route),
+    pattern,
     route.routeSegments ?? [],
     fn,
+    // Next.js serves a route whose generateSitemaps or generateImageMetadata
+    // makes ids as a route handler below the metadata route's page, which its
+    // errors name: /sitemap.xml as /sitemap/[__metadata_id__]
+    // (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
+    generatesIds
+      ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
+      : pattern,
   );
 }
 
@@ -437,14 +447,20 @@ export async function getWarmableMetadataRoutes(
     if (route.type === "sitemap" && functions.generateSitemaps) {
       if (route.patternParts) continue;
       const generateSitemaps = functions.generateSitemaps;
-      const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps({}));
+      const sitemaps = await runMetadataRouteGenerator(
+        route,
+        async () => generateSitemaps({}),
+        true,
+      );
       routes.push({ ...base, paths: generatedSitemapPaths(route, sitemaps) });
     } else if (functions.generateImageMetadata) {
       if (route.patternParts) continue;
       // Next.js's generated generateStaticParams passes its plain params.
       const generateImageMetadata = functions.generateImageMetadata;
-      const imageMetadata = await runMetadataRouteGenerator(route, async () =>
-        generateImageMetadata({ params: {} }),
+      const imageMetadata = await runMetadataRouteGenerator(
+        route,
+        async () => generateImageMetadata({ params: {} }),
+        true,
       );
       routes.push({ ...base, paths: generatedImagePaths(route, imageMetadata) });
     } else if (route.patternParts) {
@@ -454,8 +470,8 @@ export async function getWarmableMetadataRoutes(
         generateStaticParams({ params: {} }),
       );
       // JSON drops an undefined value, so send null to keep the route named in
-      // the discovery error.
-      routes.push({ ...base, staticParams: staticParams ?? null });
+      // the discovery error, and mark a present undefined param.
+      routes.push({ ...base, staticParams: staticParamsToJson(staticParams) ?? null });
     } else {
       routes.push({ ...base, paths: [route.servedUrl] });
     }
@@ -1242,6 +1258,7 @@ async function renderMetadataRouteRequest(
         ),
         params: validationParams,
         requiredParamNames: routePatternParamNames(route.patternParts ?? []),
+        routePattern: metadataRouteCacheabilityPattern(route),
       });
       if (dynamicParamsResponse) return dynamicParamsResponse;
     }

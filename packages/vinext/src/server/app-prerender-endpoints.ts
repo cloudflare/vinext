@@ -5,13 +5,22 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import {
+  paramsFromJson,
+  staticParamsToJson,
+  staticPathsToJson,
+} from "./prerender-static-params-json.js";
 import type { RootParams } from "vinext/shims/root-params";
 import {
   runInWorkStoreScope,
   runOutsideWorkStoreScope,
 } from "vinext/shims/internal/work-store-scope";
 
-type GenerateStaticParams = (args: { params: RootParams; rejectEmptyResults?: boolean }) => unknown;
+type GenerateStaticParams = (args: {
+  params: RootParams;
+  rejectEmptyResults?: boolean;
+  route?: string;
+}) => unknown;
 
 export type AppPrerenderStaticParamsMap = Record<string, GenerateStaticParams | null | undefined>;
 export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | undefined>;
@@ -118,11 +127,12 @@ async function handleStaticParamsEndpoint(
         params,
         pattern,
         rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+        route: url.searchParams.get("route") ?? undefined,
         rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
       }),
     );
     if (result === null) return jsonNullResponse();
-    return jsonResponse(result);
+    return jsonResponse(staticParamsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -151,7 +161,7 @@ async function handlePagesStaticPathsEndpoint(
     const locales = parseLocales(url.searchParams.get("locales"));
     const defaultLocale = url.searchParams.get("defaultLocale") ?? "";
     const result = await runOutsideWorkStoreScope(() => getStaticPaths({ locales, defaultLocale }));
-    return jsonResponse(result);
+    return jsonResponse(staticPathsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -175,7 +185,7 @@ function jsonNullResponse(): Response {
 function parseParentParams(raw: string | null): RootParams {
   if (!raw) return {};
 
-  const value = JSON.parse(raw);
+  const value = paramsFromJson(JSON.parse(raw));
   if (!isPlainObject(value)) return {};
 
   const params: RootParams = {};

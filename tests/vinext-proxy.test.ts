@@ -1,10 +1,12 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
+import { sendSignal, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const VINEXT_ENTRY_URL = pathToFileURL(
@@ -51,7 +53,11 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 10_000): Promis
 }
 
 afterEach(async () => {
-  if (child?.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  if (child?.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await exited;
+  }
   child = undefined;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -629,10 +635,7 @@ export default { plugins: [vinext()] };
   it("serves configured projects and forwards termination to Vite", async () => {
     const root = createRoot();
     writeProject(root);
-    child = spawn(process.execPath, [CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], {
-      cwd: root,
-      stdio: "pipe",
-    });
+    child = spawnNode([CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], { cwd: root });
 
     const info = await waitFor(() => {
       const current = readLockfile(getLockfilePath(root));
@@ -647,7 +650,7 @@ export default { plugins: [vinext()] };
         child!.once("exit", (code, signal) => resolve({ code, signal }));
       },
     );
-    child.kill("SIGTERM");
+    sendSignal(child, "SIGTERM");
     const result = await exited;
     child = undefined;
 
