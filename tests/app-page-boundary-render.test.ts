@@ -564,6 +564,7 @@ describe("app page boundary render helpers", () => {
             layout: slotLayout,
             layoutIndex: 0,
             name: "sidebar",
+            page: { default: () => null },
             routeSegments: ["[locale]", "posts", "[slug]"],
           },
         },

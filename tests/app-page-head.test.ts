@@ -1336,6 +1336,7 @@ describe("app page head resolution", () => {
         {
           layoutModules: [makeLayout(), makeLayout()],
           layoutTreePositions: [0, 1],
+          pageModule: {},
           params: { owner: "root", team: "alpha", member: "bob" },
           routeSegments: ["[team]", "[member]"],
         },
@@ -2149,7 +2150,7 @@ describe("app page head resolution", () => {
       layoutTreePositions: [0],
       metadataRoutes: [],
       pageModule: { metadata: { title: "Feed page" } },
-      parallelRoutes: [slotLayoutBranch],
+      parallelRoutes: [{ ...slotLayoutBranch, pageModule: {} }],
       params: {},
       routePath: "/",
       routeSegments: [],

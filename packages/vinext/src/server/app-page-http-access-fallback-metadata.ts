@@ -9,6 +9,7 @@ import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-sta
 import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
+  getParallelRouteModules,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
@@ -156,10 +157,9 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const parallelRouteSegments = parallelRoute.routeSegments ?? routeSegments;
     const parallelModuleRoutePrefix = parallelRoute.moduleRoutePrefixSegments ?? [];
     const parallelModuleRouteSegments = parallelRoute.moduleRouteSegments ?? parallelRouteSegments;
-    const layoutModules = [
-      ...(parallelRoute.layoutModules ?? []),
-      parallelRoute.layoutModule,
-    ].filter(isPresent);
+    // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
+    // layouts, so they take no part in the fallback's head.
+    const layoutModules = getParallelRouteModules(parallelRoute);
     const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
     const layoutParams = parallelRoute.layoutParams ?? [];
 
@@ -187,9 +187,6 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           // A slot's routeSegments are relative to it, so file-based metadata
           // places its sources by the slot's own place in the tree.
           ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
-          // An unmatched slot is Next.js's `__DEFAULT__` node, without the
-          // slot's layouts, so no file image merges at them.
-          ...(parallelRoute.pageModule ? {} : { unmatchedSlot: true }),
         },
       });
     }
