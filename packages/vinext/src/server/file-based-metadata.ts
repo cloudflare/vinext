@@ -1016,13 +1016,15 @@ export async function applyFileBasedMetadata(
   const twitterHeadData = applyBasePathToSocialHeadDataList(rawTwitterHeadData, basePath);
   const manifestHeadData = applyBasePathToHeadDataList(rawManifestHeadData, basePath);
 
+  // Selected social routes count even when they generate no images: Next.js
+  // still creates `openGraph` / `twitter` with `images: []` for them.
   if (
     !metadata &&
     faviconHeadData.length === 0 &&
     iconHeadData.length === 0 &&
     appleHeadData.length === 0 &&
-    openGraphHeadData.length === 0 &&
-    twitterHeadData.length === 0 &&
+    openGraphRoutes.length === 0 &&
+    twitterRoutes.length === 0 &&
     manifestHeadData.length === 0
   ) {
     return null;
