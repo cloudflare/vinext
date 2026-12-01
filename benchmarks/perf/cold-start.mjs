@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { processGroupCpuMs } from "./process-cpu.mjs";
 import { reportPerformanceSample } from "./report-sample.mjs";
 
 const repositoryRoot = process.env.VINEXT_PERF_TARGET_ROOT ?? process.cwd();
@@ -181,7 +182,8 @@ async function main() {
   try {
     await waitForRoute(`http://127.0.0.1:${port}${route}`, child, output, () => spawnError);
     const durationMs = performance.now() - startedAt;
-    await reportPerformanceSample(durationMs);
+    // The dev server is detached, so it leads its own process group.
+    await reportPerformanceSample(durationMs, { cpuMs: processGroupCpuMs(child.pid) });
   } finally {
     await stopProcessGroup(child);
   }

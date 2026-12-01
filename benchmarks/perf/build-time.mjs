@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { reapedChildrenCpuMs } from "./process-cpu.mjs";
 import { reportPerformanceSample } from "./report-sample.mjs";
 
 const repositoryRoot = process.env.VINEXT_PERF_TARGET_ROOT ?? process.cwd();
@@ -103,6 +104,7 @@ async function main() {
     globalThis.process.chdir(projectDir);
     globalThis.process.execve(command, [command, ...args], targetEnvironment());
   }
+  const cpuBefore = reapedChildrenCpuMs();
   const startedAt = performance.now();
   const child = spawn(command, args, {
     cwd: projectDir,
@@ -133,7 +135,13 @@ async function main() {
         `${framework} build exited with ${signal ? `signal ${signal}` : `code ${code}`}\n${output.join("")}`,
       );
     }
-    await reportPerformanceSample(performance.now() - startedAt);
+    const durationMs = performance.now() - startedAt;
+    // The exit event fires once libuv has waited for the build, so its CPU time
+    // (and that of any children it waited for) is in this process's cutime.
+    const cpuAfter = reapedChildrenCpuMs();
+    await reportPerformanceSample(durationMs, {
+      cpuMs: cpuBefore === null || cpuAfter === null ? null : cpuAfter - cpuBefore,
+    });
   } finally {
     clearTimeout(timeoutId);
     await stopProcessGroup(child);

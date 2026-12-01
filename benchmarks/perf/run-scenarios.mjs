@@ -18,6 +18,16 @@ const direct = process.argv.includes("--direct");
 const setupOnly = process.argv.includes("--setup-only");
 const roundsArgument = process.argv.find((argument) => argument.startsWith("--rounds="));
 const requestedRounds = roundsArgument ? Number(roundsArgument.slice("--rounds=".length)) : null;
+const shardArgument = process.argv.find((argument) => argument.startsWith("--shard="));
+// One machine of several running the same comparison: odd shards start head-first,
+// and the shard index is recorded on every sample.
+const shard = shardArgument ? Number(shardArgument.slice("--shard=".length)) : 0;
+// Shards other than the one that keeps profiles skip the profiled round.
+const profilingEnabled = !process.argv.includes("--no-profile");
+const scenariosArgument = process.argv.find((argument) => argument.startsWith("--scenarios="));
+const selectedScenarios = scenariosArgument
+  ? new Set(scenariosArgument.slice("--scenarios=".length).split(",").filter(Boolean))
+  : null;
 const implementationArgument = process.argv.find((argument) =>
   argument.startsWith("--implementation="),
 );
@@ -26,6 +36,10 @@ const pairedRun = process.env.VINEXT_PERF_RUN_KIND === "pull_request" && Boolean
 const skippedImplementations = new Set(
   (process.env.VINEXT_PERF_SKIP_IMPLEMENTATIONS ?? "").split(",").filter(Boolean),
 );
+
+if (!Number.isInteger(shard) || shard < 0) {
+  throw new Error(`--shard must be a non-negative integer, received ${shardArgument}`);
+}
 
 if (requestedRounds !== null && (!Number.isInteger(requestedRounds) || requestedRounds < 1)) {
   throw new Error(`--rounds must be a positive integer, received ${roundsArgument}`);
@@ -136,10 +150,12 @@ if (setupOnly) {
   process.exit(0);
 }
 
-function benchmarkEnvironment(scenario, implementation, revision, root) {
+function benchmarkEnvironment(scenario, implementation, revision, root, round = null) {
   const id = benchmarkId(scenario, implementation);
   return {
     ...process.env,
+    VINEXT_PERF_SHARD: String(shard),
+    ...(round === null ? {} : { VINEXT_PERF_ROUND: String(round) }),
     VINEXT_PERF_TARGET_ROOT: root,
     VINEXT_PERF_BENCHMARK_ID: id,
     VINEXT_PERF_SCENARIO_ID: scenario.id,
@@ -156,9 +172,9 @@ function benchmarkEnvironment(scenario, implementation, revision, root) {
   };
 }
 
-async function runTimingSample(scenario, implementation, revision, root) {
+async function runTimingSample(scenario, implementation, revision, root, round) {
   const command = trustedCommand(implementation.command);
-  const timingEnv = benchmarkEnvironment(scenario, implementation, revision, root);
+  const timingEnv = benchmarkEnvironment(scenario, implementation, revision, root, round);
   await runUntrusted(command[0], command.slice(1), timingEnv, root, root);
 }
 
@@ -205,6 +221,7 @@ async function runProfile(scenario, implementation) {
 }
 
 for (const scenario of performanceScenarios) {
+  if (selectedScenarios && !selectedScenarios.has(scenario.id)) continue;
   if (
     scenario.rounds !== undefined &&
     (!Number.isInteger(scenario.rounds) || scenario.rounds < 1)
@@ -222,7 +239,7 @@ for (const scenario of performanceScenarios) {
     if (direct) {
       const directRounds = scenarioRounds ?? 5;
       for (let round = 0; round < directRounds; round++) {
-        await runTimingSample(scenario, implementation, "head", targetRoot);
+        await runTimingSample(scenario, implementation, "head", targetRoot, round);
       }
       continue;
     }
@@ -231,22 +248,25 @@ for (const scenario of performanceScenarios) {
       const pairedRounds = scenarioRounds ?? DEFAULT_PAIRED_ROUNDS;
       for (let round = 0; round < pairedRounds; round++) {
         const roots = { base: baseRoot, head: targetRoot };
-        const order = pairedRevisionOrder(round).map((revision) => [revision, roots[revision]]);
+        const order = pairedRevisionOrder(round, shard).map((revision) => [
+          revision,
+          roots[revision],
+        ]);
         console.log(
           `  Paired round ${round + 1}/${pairedRounds}: ${order.map(([revision]) => revision).join(" → ")}`,
         );
         for (const [revision, root] of order) {
-          await runTimingSample(scenario, implementation, revision, root);
+          await runTimingSample(scenario, implementation, revision, root, round);
         }
       }
-      if (profile) await runProfile(scenario, implementation);
+      if (profile && profilingEnabled) await runProfile(scenario, implementation);
       continue;
     }
 
     const timingRounds = scenarioRounds ?? 5;
     for (let round = 0; round < timingRounds; round++) {
-      await runTimingSample(scenario, implementation, "head", targetRoot);
+      await runTimingSample(scenario, implementation, "head", targetRoot, round);
     }
-    if (profile) await runProfile(scenario, implementation);
+    if (profile && profilingEnabled) await runProfile(scenario, implementation);
   }
 }

@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 
-export async function reportPerformanceSample(value) {
+export async function reportPerformanceSample(value, { cpuMs = null } = {}) {
   if (!Number.isFinite(value))
     throw new Error(`Performance sample must be finite, received ${value}`);
 
@@ -18,6 +18,9 @@ export async function reportPerformanceSample(value) {
     lowerIsBetter: process.env.VINEXT_PERF_LOWER_IS_BETTER !== "false",
     revision: process.env.VINEXT_PERF_REVISION === "base" ? "base" : "head",
     value,
+    cpuMs: Number.isFinite(cpuMs) ? cpuMs : null,
+    shard: optionalInteger("VINEXT_PERF_SHARD"),
+    round: optionalInteger("VINEXT_PERF_ROUND"),
     measuredAt: new Date().toISOString(),
   };
 
@@ -33,4 +36,9 @@ function requiredEnvironment(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required; run the adapter through run-scenarios.mjs`);
   return value;
+}
+
+function optionalInteger(name) {
+  const value = Number(process.env[name]);
+  return process.env[name] !== undefined && Number.isInteger(value) ? value : null;
 }

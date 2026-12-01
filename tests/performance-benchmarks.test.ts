@@ -19,6 +19,7 @@ import {
   nextjsInputFingerprint,
 } from "../benchmarks/perf/nextjs-input-fingerprint.mts";
 import { DEFAULT_PAIRED_ROUNDS, pairedRevisionOrder } from "../benchmarks/perf/pairing.mts";
+import { comparePairs, pairSamples, type Sample } from "../benchmarks/perf/paired-stats.mts";
 
 // Windows can't spawn the mock `gh`, an extensionless Node script. The
 // validator only runs in perf-publish.yml, on ubuntu.
@@ -69,6 +70,65 @@ describe("paired performance benchmarks", () => {
     expect(pairedRevisionOrder(0)).toEqual(["base", "head"]);
     expect(pairedRevisionOrder(1)).toEqual(["head", "base"]);
     expect(pairedRevisionOrder(2)).toEqual(["base", "head"]);
+  });
+
+  it("starts odd shards head-first so several machines stay balanced", () => {
+    expect(pairedRevisionOrder(0, 1)).toEqual(["head", "base"]);
+    expect(pairedRevisionOrder(1, 1)).toEqual(["base", "head"]);
+    expect(pairedRevisionOrder(0, 2)).toEqual(["base", "head"]);
+  });
+
+  it("pairs samples by shard and round, or by recording order without metadata", () => {
+    const keyed: Sample[] = [
+      { shard: 1, round: 0, revision: "head", value: 110 },
+      { shard: 0, round: 0, revision: "base", value: 100 },
+      { shard: 1, round: 0, revision: "base", value: 100 },
+      { shard: 0, round: 0, revision: "head", value: 105 },
+    ];
+    expect(pairSamples(keyed).sort((left, right) => left.shard - right.shard)).toEqual([
+      { shard: 0, round: 0, base: 100, head: 105 },
+      { shard: 1, round: 0, base: 100, head: 110 },
+    ]);
+    const ordered: Sample[] = [
+      { revision: "base", value: 100 },
+      { revision: "head", value: 102 },
+      { revision: "head", value: 103 },
+      { revision: "base", value: 101 },
+    ];
+    expect(pairSamples(ordered).map((pair) => pair.head / pair.base)).toEqual([1.02, 103 / 101]);
+  });
+
+  it("reports a change only when its whole confidence interval clears the threshold", () => {
+    const noisy = (ratio: number) =>
+      Array.from({ length: 16 }, (_, round) => {
+        const base = 1000 * (1 + ((round * 37) % 11) / 100);
+        return {
+          shard: 0,
+          round,
+          base,
+          head: base * ratio * (1 + (((round * 53) % 7) - 3) / 1000),
+        };
+      });
+    const regression = comparePairs(noisy(1.05), { threshold: 1 });
+    expect(regression?.verdict).toBe("changed");
+    expect(regression?.direction).toBe("regression");
+    expect(regression?.change).toBeCloseTo(5, 0);
+    expect(comparePairs(noisy(1), { threshold: 1 })?.verdict).toBe("unchanged");
+    expect(comparePairs(noisy(0.95), { threshold: 1 })?.direction).toBe("improvement");
+
+    const sizes = Array.from({ length: 4 }, (_, round) => ({
+      shard: 0,
+      round,
+      base: 2000,
+      head: 2010,
+    }));
+    const size = comparePairs(sizes, { threshold: 1 });
+    expect(size).toMatchObject({
+      deterministic: true,
+      verdict: "changed",
+      direction: "regression",
+    });
+    expect(size?.change).toBeCloseTo(0.5, 5);
   });
 
   it("installs the base checkout before overlaying trusted benchmark files", () => {
