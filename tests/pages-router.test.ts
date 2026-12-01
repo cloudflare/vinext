@@ -29,6 +29,7 @@ import {
   expectRepeatedSlashRedirects,
   requestExternalRewriteHeaders,
   requestExternalRewriteWithConnectionTokens,
+  sourceVinextWorkerDeps,
   startFixtureServer,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
@@ -4714,7 +4715,11 @@ describe("Virtual server entry generation", () => {
     const testServer = await createServer({
       root: tmpDir,
       configFile: false,
-      plugins: [vinext({ appDir: tmpDir }), cloudflareModule.cloudflare({ inspectorPort: false })],
+      plugins: [
+        vinext({ appDir: tmpDir }),
+        cloudflareModule.cloudflare({ inspectorPort: false }),
+        sourceVinextWorkerDeps(),
+      ],
       resolve: {
         alias: {
           "@theme/global": aliasedCssPath,
@@ -8836,6 +8841,12 @@ describe("Production server middleware (Pages Router)", () => {
     } finally {
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
+  });
+
+  it("keeps a getServerSideProps redirect's 307 over middleware's status in production", async () => {
+    const res = await fetch(`${prodUrl}/middleware-status-gssp-redirect`, { redirect: "manual" });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/gssp-redirect-target");
   });
 
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts

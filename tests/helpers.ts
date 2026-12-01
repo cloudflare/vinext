@@ -17,6 +17,7 @@ import {
   createServer,
   build,
   type AliasOptions,
+  type Plugin,
   type PluginOption,
   type ViteDevServer,
 } from "vite";
@@ -274,6 +275,36 @@ export async function createIsolatedFixture(
   symlinkDir(resolvedNodeModules, path.join(tmpDir, "node_modules"));
 
   return tmpDir;
+}
+
+/**
+ * The bare imports of vinext's Worker runtime that only exist when vinext runs
+ * from source, as every test here does. The published `dist` inlines these
+ * packages (`bundledDependencies` in packages/vinext/vite.config.ts), so an
+ * installed vinext never imports them.
+ */
+export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
+  "vinext > pathslash",
+  "vinext > ua-parser-js",
+  "vinext > iconv-lite",
+]);
+
+/**
+ * Pre-bundle {@link SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE} in every
+ * server environment of a Cloudflare dev server. The Worker's dependency scan
+ * never crawls vinext's own modules, so without this the optimizer discovers
+ * them while the Worker loads its entry and re-optimizes once per package.
+ * Each run swaps the deps directory under module loads already in flight,
+ * which then fail with "The file does not exist at .../deps_ssr/...".
+ */
+export function sourceVinextWorkerDeps(): Plugin {
+  return {
+    name: "test:source-vinext-worker-deps",
+    configEnvironment(name, config) {
+      if ((config.consumer ?? name) === "client") return;
+      return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
+    },
+  };
 }
 
 export type WorkerdWorker = {

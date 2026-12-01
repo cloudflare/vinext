@@ -224,7 +224,7 @@ import { validateDevRequest } from "./server/dev-origin-check.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { traceFrameworkRequest } from "./server/request-tracing.js";
+import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
 
@@ -403,6 +403,7 @@ import {
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
+import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
@@ -443,7 +444,12 @@ import {
 } from "./utils/vite-cli-invocation.js";
 import { resolvePluginReactPath } from "./utils/plugin-react-version.js";
 import { assertPluginRscVersion, needsAppReactServerDom } from "./utils/plugin-rsc-version.js";
-import { getReactUpgradeDeps, reactUpgradeRequiredMessage } from "./utils/react-version.js";
+import {
+  getReactUpgradeDeps,
+  reactViewTransitionExports,
+  type ViewTransitionApiName,
+  reactUpgradeRequiredMessage,
+} from "./utils/react-version.js";
 import {
   canonicalizeFilePath,
   isPathInside,
@@ -2202,6 +2208,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     (output) => output !== undefined,
   );
   let root: string;
+  const projectReactViewTransitionExports = new Map<
+    "default" | "react-server",
+    ReadonlySet<ViewTransitionApiName>
+  >();
   let pagesDir: string;
   let canonicalPagesDir: string;
   let appDir: string;
@@ -3152,6 +3162,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // files actually loaded through a bundled SSR graph are converted on
     // demand instead of requiring Vite's environment-wide dependency crawl.
     commonJsPlugin,
+    // Keep a converted module's hashbang and directives ahead of the blocks
+    // vite-plugin-commonjs prepends. Runs right after it.
+    commonJsProloguePlugin,
     {
       name: "vinext:global-not-found-css-isolation",
       apply: "build",
@@ -4525,14 +4538,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ...(nextConfig.assetPrefix || nextConfig.deploymentId
             ? {
                 experimental: {
+                  // Vite also calls this for public/ files (e.g. `url(/icon.svg)`
+                  // in CSS). Those are not emitted under `_next/static`, and
+                  // Next.js never applies `assetPrefix` or `?dpl=` to them:
+                  // return undefined so Vite keeps its `base + url` default.
                   renderBuiltUrl: (filename: string, context) =>
-                    renderVinextBuiltUrl(
-                      filename,
-                      nextConfig.assetPrefix,
-                      nextConfig.deploymentId,
-                      context.hostType,
-                      context.hostId,
-                    ),
+                    context.type === "public"
+                      ? undefined
+                      : renderVinextBuiltUrl(
+                          filename,
+                          nextConfig.assetPrefix,
+                          nextConfig.deploymentId,
+                          context.hostType,
+                          context.hostId,
+                        ),
                 },
               }
             : {}),
@@ -4715,8 +4734,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // vite-plugin-commonjs's pre-bundle plugin runs in this optimizer.
             // The alias plugin would inline excluded shims into App Router deps.
             plugins: hasAppDir
-              ? [commonJsEsmFacadeOptimizeDepsPlugin]
-              : [depOptimizeAliasPlugin, commonJsEsmFacadeOptimizeDepsPlugin],
+              ? [commonJsProloguePlugin, commonJsEsmFacadeOptimizeDepsPlugin]
+              : [
+                  depOptimizeAliasPlugin,
+                  commonJsProloguePlugin,
+                  commonJsEsmFacadeOptimizeDepsPlugin,
+                ],
           },
         };
         pagesOptimizeEntries = !hasAppDir
@@ -6725,7 +6748,8 @@ export const loadServerActionClient = ${
     mdxConfigProxyPlugin,
     createCssModuleImportCompatibilityPlugin({ compiledMdx: true }),
     // Shim React canary/experimental APIs (ViewTransition, addTransitionType)
-    // that exist in Next.js's bundled React canary but not in stable React 19.
+    // that exist in Next.js's bundled React canary but not in a React that
+    // predates them (React 19.2 exports both).
     // Provides graceful no-op fallbacks so projects using these APIs degrade
     // instead of crashing with "does not provide an export named 'ViewTransition'".
     {
@@ -6764,6 +6788,27 @@ export const loadServerActionClient = ${
           code: /import\s*\{[^}]*(ViewTransition|addTransitionType)[^}]*\}\s*from\s*['"]react['"]/,
         },
         handler(code) {
+          // A React that exports both APIs needs no shim. The rewrite would only
+          // cost exports: in dev, Vite cannot interop the shim's
+          // `export * from "react"` against React's CommonJS build on the
+          // server, so `Suspense` imported beside `ViewTransition` was undefined.
+          // The RSC environment resolves React's `react-server` entry, which has
+          // `ViewTransition` but no `addTransitionType`: keep the shim for the
+          // names this module imports that its React lacks.
+          const condition = this.environment.config.resolve.conditions.includes("react-server")
+            ? "react-server"
+            : "default";
+          let exported = projectReactViewTransitionExports.get(condition);
+          if (!exported) {
+            exported = reactViewTransitionExports(root, condition);
+            projectReactViewTransitionExports.set(condition, exported);
+          }
+          const requested = new Set<ViewTransitionApiName>();
+          for (const match of code.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]react['"]/g)) {
+            if (/\bViewTransition\b/.test(match[1])) requested.add("ViewTransition");
+            if (/\baddTransitionType\b/.test(match[1])) requested.add("addTransitionType");
+          }
+          if ([...requested].every((name) => exported.has(name))) return null;
           // Rewrite all `from "react"` / `from 'react'` to use the canary shim.
           // This is safe because the virtual module re-exports everything from
           // react, so non-canary imports continue to work.
@@ -8416,6 +8461,17 @@ export const loadServerActionClient = ${
                         return [key, Array.isArray(value) ? [...value] : value] as const;
                       })
                     : undefined;
+                  // A hybrid app hands a rejected path to the RSC plugin, which
+                  // reads the request as middleware left it.
+                  const requestBeforeFlush =
+                    resumeAfterNoFallback && hasAppDir
+                      ? {
+                          headers: { ...req.headers },
+                          middlewareStatus: req.__vinextMiddlewareStatus,
+                          rawHeaders: [...req.rawHeaders],
+                          url: req.url,
+                        }
+                      : undefined;
                   flushStagedHeaders();
                   flushRequestHeaders();
                   if (pipelineResult.middlewareStatus !== undefined) {
@@ -8432,26 +8488,44 @@ export const loadServerActionClient = ${
                     originalRequestUrl,
                     {
                       excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
-                      // Hybrid dev keeps the rejecting page's 404, like the
-                      // hybrid production bridge.
-                      resume:
-                        resumeAfterNoFallback && !hasAppDir
-                          ? async (pattern) => {
-                              // The next result flushes its own headers, and
-                              // may answer before this returns.
-                              for (const [key, value] of headersBeforeFlush ?? []) {
-                                if (value === undefined) res.removeHeader(key);
-                                else res.setHeader(key, value);
-                              }
-                              const resumed = await resumeAfterNoFallback(pattern);
-                              if (!resumed) {
-                                flushStagedHeaders();
-                                return false;
-                              }
-                              await handlePipelineResult(resumed);
+                      resume: resumeAfterNoFallback
+                        ? async (pattern) => {
+                            // The next result flushes its own headers, and
+                            // may answer before this returns.
+                            for (const [key, value] of headersBeforeFlush ?? []) {
+                              if (value === undefined) res.removeHeader(key);
+                              else res.setHeader(key, value);
+                            }
+                            if (requestBeforeFlush) {
+                              // The next matching route may belong to either
+                              // router, so App routing goes on from here, as
+                              // in production: its Pages bridge renders the
+                              // rejecting page again and skips it.
+                              for (const key of Object.keys(req.headers)) delete req.headers[key];
+                              Object.assign(req.headers, requestBeforeFlush.headers);
+                              req.rawHeaders.splice(
+                                0,
+                                req.rawHeaders.length,
+                                ...requestBeforeFlush.rawHeaders,
+                              );
+                              req.__vinextMiddlewareStatus = requestBeforeFlush.middlewareStatus;
+                              req.url = requestBeforeFlush.url;
+                              // The rejecting page no longer owns the request,
+                              // even when an App route answers without the
+                              // bridge rendering that page again.
+                              resetFrameworkRequestRoute();
+                              await next();
                               return true;
                             }
-                          : undefined,
+                            const resumed = await resumeAfterNoFallback(pattern);
+                            if (!resumed) {
+                              flushStagedHeaders();
+                              return false;
+                            }
+                            await handlePipelineResult(resumed);
+                            return true;
+                          }
+                        : undefined,
                     },
                   );
                 }

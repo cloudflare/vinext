@@ -9,7 +9,7 @@ import { toSlash } from "pathslash";
 import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
+import { sourceVinextWorkerDeps, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 const CLOUDFLARE_NODE_MODULES = path.resolve(
@@ -1141,6 +1141,7 @@ describe("bundled module identity on the Cloudflare development runtime", () => 
         vinext({ appDir: root }),
         identityResourcePlugin(),
         await loadCloudflarePlugin(root),
+        sourceVinextWorkerDeps(),
       ],
       server: { host: "127.0.0.1", port: 0 },
       logLevel: "silent",

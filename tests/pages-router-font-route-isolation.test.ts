@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { build, createServer, type Plugin, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps, startFixtureServer } from "./helpers.js";
 
 // Issue #4810, Pages Router: each page's document carries the next/font rules
 // and preloads of `_app` and of its own page, whatever the process served
@@ -199,6 +199,7 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
       plugins: [
         vinext({ appDir: root }),
         cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
+        sourceVinextWorkerDeps(),
       ],
       server: { host: "127.0.0.1", port: 0 },
       logLevel: "silent",
@@ -224,6 +225,17 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
         expect({ request, style: /font-lazy[.-]/.test(style) }).toEqual({ request, style: true });
       }
     }
+    // Every Worker dependency was pre-bundled at startup. One the optimizer
+    // discovered instead re-optimizes, swapping the deps directory under the
+    // Worker's in-flight module loads, so name it here rather than flake.
+    const environment = server!.environments.ssr;
+    const included = new Set(environment.config.optimizeDeps.include);
+    const { metadata } = environment.depsOptimizer!;
+    expect(
+      [...Object.keys(metadata.optimized), ...Object.keys(metadata.discovered)].filter(
+        (id) => !included.has(id),
+      ),
+    ).toEqual([]);
   }, 60000);
 
   // A `pages/_app` added after the page's owners were computed. The owners
