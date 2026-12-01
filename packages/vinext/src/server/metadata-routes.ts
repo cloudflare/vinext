@@ -650,6 +650,12 @@ export type MetadataFileMatch = {
  * packages/next/src/lib/metadata/is-metadata-route.ts (next@16.2.7), which
  * builds every dynamic metadata pattern from `pageExtensions`, so a file whose
  * extension is not a page extension is no metadata route.
+ *
+ * A page extension wins over a static one (`robots.txt` with `txt`, or
+ * `favicon.ico` with `ico`, is a route handler), as `isDynamicRouteExtension`
+ * is `pageExtensions.includes(ext)` in Next.js `createAppRouteCode`
+ * (packages/next/src/build/webpack/loaders/next-app-loader/create-app-route-code.ts).
+ * `favicon` has no code-generated variant: only `favicon.ico` matches it.
  */
 export function matchMetadataFile(
   metaType: string,
@@ -659,18 +665,18 @@ export function matchMetadataFile(
   const config = METADATA_FILE_MAP[metaType];
   if (!config) return null;
 
+  for (const extension of pageExtensions) {
+    const ext = `.${extension}`;
+    if (!fileName.endsWith(ext)) continue;
+    if (!config.canBeDynamic && !config.staticExtensions.includes(ext)) continue;
+    const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -ext.length));
+    if (routeBaseName) return { routeBaseName, ext, isDynamic: true };
+  }
+
   const staticExt = path.extname(fileName);
   if (staticExt && config.staticExtensions.includes(staticExt)) {
     const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -staticExt.length));
     if (routeBaseName) return { routeBaseName, ext: staticExt, isDynamic: false };
-  }
-
-  if (!config.canBeDynamic) return null;
-  for (const extension of pageExtensions) {
-    const ext = `.${extension}`;
-    if (!fileName.endsWith(ext)) continue;
-    const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -ext.length));
-    if (routeBaseName) return { routeBaseName, ext, isDynamic: true };
   }
   return null;
 }

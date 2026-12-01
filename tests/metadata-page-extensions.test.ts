@@ -86,6 +86,38 @@ describe("scanMetadataFiles pageExtensions", () => {
   });
 });
 
+// Next.js 16.2.7 makes a metadata file a route handler when its extension is a
+// page extension, even one of the static extensions (`isDynamicRouteExtension`
+// in create-app-route-code.ts). Probed with pageExtensions ["jsx", "txt"]: the
+// webpack build serves the module's output at /robots.txt, and Turbopack
+// compiles app/robots.txt as a module ("Unknown module type" without a loader).
+describe("scanMetadataFiles page extensions that are also static extensions", () => {
+  const OVERLAP_APP_DIR = path.resolve(
+    import.meta.dirname,
+    "fixtures",
+    "app-metadata-page-extension-overlap",
+    "app",
+  );
+  const scan = (pageExtensions?: string[]) =>
+    scanMetadataFiles(OVERLAP_APP_DIR, pageExtensions)
+      .map((route) => `${route.servedUrl} ${route.isDynamic ? "dynamic" : "static"}`)
+      .sort();
+
+  it("treats robots.txt and favicon.ico as route handlers when txt and ico are page extensions", () => {
+    invalidateMetadataFileCache();
+    expect(scan(["tsx", "txt", "ico"])).toEqual([
+      "/favicon.ico dynamic",
+      "/icon.png static",
+      "/robots.txt dynamic",
+    ]);
+  });
+
+  it("keeps them static files otherwise", () => {
+    invalidateMetadataFileCache();
+    expect(scan()).toEqual(["/favicon.ico static", "/icon.png static", "/robots.txt static"]);
+  });
+});
+
 describe("dev route-file invalidation pageExtensions", () => {
   const matcher = createValidFileMatcher(PAGE_EXTENSIONS);
 
