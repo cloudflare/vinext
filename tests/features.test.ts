@@ -3593,6 +3593,32 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('href="http://trailingslash.com/docs?source=print" media="print"');
   });
 
+  it("resolves a URL-object canonical as a base for the current pathname", () => {
+    // Ported from Next.js: resolveCanonicalUrl in packages/next/src/lib/metadata/resolvers/resolve-basics.ts
+    // resolves the canonical with resolveAlternateUrl, like the other alternates.
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: new URL("https://example.com/page") } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs">');
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: new URL("https://example.com/page?ref=x") } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs?ref=x">');
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: { url: new URL("https://example.com/page") } } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs">');
+    expect(
+      renderResolvedMetadata({ alternates: { canonical: "https://example.com/page" } }, "/docs"),
+    ).toContain('<link rel="canonical" href="https://example.com/page">');
+  });
+
   it("resolves pagination like alternates and renders facebook and pinterest", () => {
     // Ported from Next.js: resolvePagination in packages/next/src/lib/metadata/resolvers/resolve-basics.ts
     const html = renderResolvedMetadata(
