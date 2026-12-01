@@ -727,6 +727,80 @@ describe("file images of several loader-tree items", () => {
   });
 });
 
+// Next.js's mergeStaticMetadata (lib/metadata/resolve-metadata.ts) skips an
+// item's file images when that item's own metadata sets openGraph.images /
+// twitter.images, and a later item's explicit images replace what merged
+// before them.
+describe("a slot's explicit social images", () => {
+  it("keep that slot's opengraph-image file out", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { openGraph: { images: "/beta-explicit.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-explicit.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("keep that slot's twitter-image file out", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("twitter-image", ["dashboard", "@alpha"], "/alpha-tw.png"),
+        slotImage("twitter-image", ["dashboard", "@beta"], "/beta-tw.png"),
+      ],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { twitter: { images: "/beta-explicit-tw.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta name="twitter:image" content="https://dashboard.example/beta-explicit-tw.png">',
+    );
+    expect(html).not.toContain("beta-tw.png");
+    expect(html).not.toContain("alpha-tw.png");
+  });
+
+  it("replace an earlier slot's file images", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { openGraph: { images: "/beta-explicit.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-explicit.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("give way to a later slot's file images", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png")],
+      slots: {
+        alpha: { page: { metadata: { openGraph: { images: "/alpha-explicit.png" } } } },
+        beta: { page: { metadata: { title: "Beta" } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-og.png">',
+    );
+    expect(html).not.toContain("alpha-explicit.png");
+  });
+});
+
 function emptyGeneratedImage(
   type: "opengraph-image" | "twitter-image",
   routeSegments: string[],

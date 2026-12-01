@@ -534,16 +534,29 @@ function getSocialImageMetadataBase(
   return undefined;
 }
 
+/**
+ * Whether a file image route's images give way to explicit ones. Next.js's
+ * mergeStaticMetadata skips an item's files when that item's own metadata
+ * sets the kind's `images`, and any later item that sets them replaces the
+ * files merged before it. So the file gives way to the explicit images of the
+ * source it merges with (getSocialImageMerge, a slot's sources placed at its
+ * slot's directory) or of any source after it in loader-tree order.
+ */
 function socialRouteHasExplicitImagesAtSource(
   route: MetadataFileRoute,
   kind: "openGraph" | "twitter",
   options: FileBasedMetadataOptions | undefined,
   fallbackMetadata: Metadata | null,
 ): boolean {
-  const sourceMetadata = getMetadataSourceForRoute(route, options, fallbackMetadata);
-  return kind === "openGraph"
-    ? hasOpenGraphImages(sourceMetadata)
-    : hasTwitterImages(sourceMetadata);
+  const hasImages = kind === "openGraph" ? hasOpenGraphImages : hasTwitterImages;
+  const sources = options?.metadataSources;
+  if (!sources) return hasImages(fallbackMetadata);
+  if (!route.routeSegments) return false;
+  const { index: mergeIndex } = getSocialImageMerge(route, sources);
+  for (let index = Math.max(mergeIndex, 0); index < sources.length; index++) {
+    if (hasImages(sources[index].metadata)) return true;
+  }
+  return false;
 }
 
 function iconRouteHasExplicitIconsAtSource(

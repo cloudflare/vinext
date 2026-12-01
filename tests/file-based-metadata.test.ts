@@ -316,6 +316,35 @@ describe("applyFileBasedMetadata", () => {
     expect(result?.openGraph?.images).toEqual(["/manual-og.png"]);
   });
 
+  // Next.js's mergeStaticMetadata merges the root file with the root layout;
+  // the blog layout, merged after it, replaces it with its own images.
+  it("keeps a deeper layout's explicit Open Graph images over an ancestor's file", async () => {
+    const blogLayoutMetadata: Metadata = { openGraph: { images: ["/blog-layout-og.png"] } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/opengraph-image.png",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image.png",
+        contentType: "image/png",
+        headData: { ...ogHeadData, href: "/opengraph-image.png?hash" },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(blogLayoutMetadata, "/blog", {}, routes, {
+      routeSegments: ["blog"],
+      metadataSources: [
+        { routeSegments: [], metadata: { title: "Root" } },
+        { routeSegments: ["blog"], metadata: blogLayoutMetadata },
+        { routeSegments: ["blog"], metadata: { title: "Blog" } },
+      ],
+    });
+
+    expect(result?.openGraph?.images).toEqual(["/blog-layout-og.png"]);
+  });
+
   // Next.js merges a directory's image files with that segment's layout and
   // page, resolved against the segment's effective metadataBase, so a deeper
   // segment's metadataBase never moves an ancestor's file image
