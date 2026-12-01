@@ -170,6 +170,73 @@ describe("prerender server pool sizing", () => {
     }
   });
 
+  // A worker can fail after the last response, before the build closes the
+  // pool; close() still notices that it exited on its own.
+  it("fails assertHealthy after close() for a worker that exited on its own", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4127 });
+      setTimeout(() => process.exit(1), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      // Block the event loop while the worker exits, so close() starts before
+      // the exit is observed.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 1/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails assertHealthy after close() for a worker that exited 0 on its own", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4130 });
+      setTimeout(() => process.exit(0), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 0/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails assertHealthy after close() for a worker killed by another signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4129 });
+      setTimeout(() => process.kill(process.pid, "SIGTERM"), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/signal SIGTERM/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("doesn't fail assertHealthy for workers that close() kills", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4128 });
+      setInterval(() => {}, 1000);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      await pool.close();
+      expect(() => pool.assertHealthy()).not.toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("explains a worker that exits on an uncaught Next.js API signal", async () => {
     const { dir, entry } = writeWorkerEntry(`
       process.send({ type: "vinext:prerender-server-ready", port: 4125 });

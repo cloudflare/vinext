@@ -39,6 +39,7 @@ Before writing the fix, determine Next.js behavior as the triage rules' "Determi
 
 Fixture and test gotchas:
 
+- A new fixture directory with a `package.json` is a workspace package, so it needs its importer in `pnpm-lock.yaml` in the same commit. For a fixture without dependencies, hand-add `  tests/fixtures/<name>: {}` in sorted order under `importers:`, then check that `vp install` leaves `pnpm-lock.yaml` unchanged. A missing importer makes every later install on `main` rewrite the lockfile, and Bonk pushes that rewrite to unrelated PRs.
 - Several tests copy `tests/fixtures/app-basic` and `cf-app-basic` into a temporary directory where `next` can't be resolved. Put dev e2e pages that need `next` itself in `tests/fixtures/app-with-src`.
 - A new test file that starts a dev server must be added to both the `unit` project's `exclude` and the `integration` project's `include` in the root `vite.config.ts`.
 - Run Playwright with `PLAYWRIGHT_PROJECT=<name> vp exec playwright test --project=<name> <spec>`. Without the variable every project's server starts, and parallel `app-basic` builds overwrite each other.
