@@ -906,21 +906,24 @@ function getSocialImageMetadataBaseFallback(metadataBase: URL | null | undefined
   return metadataBase || productionDeploymentUrl || defaultMetadataBase;
 }
 
-function trimSlashes(value: string): string {
-  return value.replace(/^\/+|\/+$/g, "");
+// An absolute path with empty, `.` and `..` segments collapsed, as Node's
+// `path.posix` normalizes it.
+function collapsePathSegments(path: string): string {
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return `/${segments.join("/")}`;
 }
 
-// Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`,
-// which keeps the URL's terminal slash.
+// Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`:
+// separators and `.`/`..` segments collapse, and a terminal slash stays.
 function joinMetadataPath(basePathname: string, pathname: string): string {
-  if (!basePathname || basePathname === "/") {
-    return pathname;
-  }
-
-  const base = trimSlashes(basePathname);
-  const path = trimSlashes(pathname);
-  const trailing = pathname.endsWith("/") ? "/" : "";
-  return path ? `/${base}/${path}${trailing}` : `/${base}${trailing}`;
+  const joined = pathname ? `${basePathname || "/"}/${pathname}` : basePathname || "/";
+  const collapsed = collapsePathSegments(joined);
+  return joined.endsWith("/") && collapsed !== "/" ? `${collapsed}/` : collapsed;
 }
 
 // Next.js's resolveRelativeUrl (resolvers/resolve-url.ts) resolves `./` URLs
@@ -934,13 +937,7 @@ function resolveRelativeMetadataUrl(url: string, pathname: string): string {
     return url;
   }
 
-  const segments: string[] = [];
-  for (const segment of `${pathname}/${url}`.split("/")) {
-    if (segment === "" || segment === ".") continue;
-    if (segment === "..") segments.pop();
-    else segments.push(segment);
-  }
-  return `/${segments.join("/")}`;
+  return collapsePathSegments(`${pathname}/${url}`);
 }
 
 function formatResolvedMetadataUrl(url: URL): string {
