@@ -433,22 +433,59 @@ function getSocialImageMetadataBase(
     return fallbackMetadata?.metadataBase;
   }
 
-  let mergeIndex = sources.length - 1;
-  while (
-    mergeIndex >= 0 &&
-    !routeSegmentsApply(
-      route.routeSegments,
-      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
-    )
-  ) {
-    mergeIndex--;
-  }
-  for (let index = mergeIndex; index >= 0; index--) {
+  for (let index = getSocialImageMergeIndex(route.routeSegments, sources); index >= 0; index--) {
     const metadataBase = sources[index].metadata?.metadataBase;
     if (metadataBase !== undefined) return metadataBase;
   }
 
   return undefined;
+}
+
+/**
+ * The index of the last source at or above a file's directory, a slot's
+ * sources placed at their slot's directory: the source the file merges with
+ * (see {@link getSocialImageMetadataBase}). `-1` when there is none.
+ */
+function getSocialImageMergeIndex(
+  fileSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): number {
+  let mergeIndex = sources.length - 1;
+  while (
+    mergeIndex >= 0 &&
+    !routeSegmentsApply(
+      fileSegments,
+      sources[mergeIndex].slotSegments ?? sources[mergeIndex].routeSegments,
+    )
+  ) {
+    mergeIndex--;
+  }
+  return mergeIndex;
+}
+
+/**
+ * Whether a source merged after the file sets that kind's object. Next.js's
+ * mergeMetadata replaces the whole resolved `openGraph` or `twitter` with a
+ * segment's own (resolveOpenGraph, resolveTwitter), and mergeStaticMetadata
+ * applies a directory's files only in that directory's segment, so a later
+ * segment's value drops the file's images, with or without its own `images`.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function socialRouteIsReplacedAfterSource(
+  route: MetadataFileRoute,
+  kind: "openGraph" | "twitter",
+  options: FileBasedMetadataOptions | undefined,
+): boolean {
+  const sources = options?.metadataSources;
+  if (!sources || !route.routeSegments) return false;
+  for (
+    let index = getSocialImageMergeIndex(route.routeSegments, sources) + 1;
+    index < sources.length;
+    index++
+  ) {
+    if (hasOwnProperty(sources[index].metadata, kind)) return true;
+  }
+  return false;
 }
 
 function socialRouteHasExplicitImagesAtSource(
@@ -855,14 +892,22 @@ export async function applyFileBasedMetadata(
     routePath,
     params,
     routeSegments,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata));
+  ).filter(
+    (route) =>
+      !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata) &&
+      !socialRouteIsReplacedAfterSource(route, "openGraph", options),
+  );
   const twitterRoutes = selectDeepestRoutes(
     metadataRoutes,
     "twitter",
     routePath,
     params,
     routeSegments,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata));
+  ).filter(
+    (route) =>
+      !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata) &&
+      !socialRouteIsReplacedAfterSource(route, "twitter", options),
+  );
   const manifestRoutes = selectDeepestRoutes(
     metadataRoutes,
     "manifest",
