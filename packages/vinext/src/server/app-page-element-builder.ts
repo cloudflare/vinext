@@ -18,6 +18,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptNotFoundSegments,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   type ActiveParallelRouteHeadInput,
@@ -587,6 +588,10 @@ export async function buildPageElements<
                 route.routeSegments ??
                 []
               ).slice(0, opts.interceptNotFoundTreePosition ?? 0),
+              notFoundSegments: resolveSiblingInterceptNotFoundSegments(
+                opts.interceptSourcePageSegments,
+                opts.interceptNotFoundTreePosition,
+              ),
               notFoundParams: resolveAppPageBranchParams(
                 opts.interceptNotFoundBranchSegments ??
                   opts.interceptBranchSegments ??
