@@ -54,6 +54,11 @@ type DynamicImageMetadataSource = {
 };
 
 type FileBasedMetadataSource = {
+  /**
+   * An error convention appended at a leaf of the walk, after every segment's
+   * own step: only its own directory's files merge again after it.
+   */
+  leafBoundary?: boolean;
   routeSegments: readonly string[];
   metadata: Metadata | null;
   /**
@@ -456,10 +461,12 @@ function getSourceDirectory(source: FileBasedMetadataSource): readonly string[] 
  * How many sources merge before a file's directory's files last merge, in
  * loader-tree order. Its directory is a segment between those at or above it
  * and those below it, so its files merge right before the first source below
- * it, or else after the last source at or above it. Each source of that
- * directory itself merges them again after it, as Next.js's collectMetadata
- * pairs a segment's files with its layout or page and with its error
- * convention, which the fallback head appends at the leaf.
+ * it, or else after the last source of the walk at or above it: an error
+ * convention appended at a leaf comes after the file's directory however high
+ * its own sits. Each source of that directory itself merges them again after
+ * it, as Next.js's collectMetadata pairs a segment's files with its layout or
+ * page and with its error convention, which the fallback head appends at the
+ * leaf (`errorMetadataItem`).
  */
 function getSocialImageMergePosition(
   fileSegments: readonly string[],
@@ -474,7 +481,8 @@ function getSocialImageMergePosition(
     position = below;
   } else {
     for (let index = sources.length - 1; index >= 0; index--) {
-      if (routeSegmentsApply(fileSegments, getSourceDirectory(sources[index]))) {
+      const source = sources[index];
+      if (!source.leafBoundary && routeSegmentsApply(fileSegments, getSourceDirectory(source))) {
         position = index + 1;
         break;
       }
@@ -499,6 +507,10 @@ function getSocialImageMergePosition(
  * merge last show, the deepest of those at one place, unless a later source
  * sets that kind, with or without `images`. Without sources, the deepest
  * files show.
+ *
+ * `walked` are the files of every directory the walk steps through, at or
+ * above a source's: collectStaticImagesFiles runs all of them before merging,
+ * so each dynamic one's generateImageMetadata() runs even when replaced.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 function selectSocialRoutes(
@@ -508,7 +520,7 @@ function selectSocialRoutes(
   params: AppPageParams,
   options: FileBasedMetadataOptions | undefined,
   metadata: Metadata | null,
-): MetadataFileRoute[] {
+): SocialRouteSelection {
   const routes = selectApplicableRoutes(
     metadataRoutes,
     kind,
@@ -518,10 +530,17 @@ function selectSocialRoutes(
   );
   const sources = options?.metadataSources;
   if (!sources || routes.some((route) => !route.routeSegments)) {
-    return selectHighestRoutes(routes, routeSpecificity).filter(
+    const selected = selectHighestRoutes(routes, routeSpecificity).filter(
       (route) => !socialRouteHasExplicitImagesAtSource(route, kind, options, metadata),
     );
+    return { selected, walked: selected };
   }
+
+  const walked = routes.filter((route) =>
+    sources.some((source) =>
+      routeSegmentsApply(getSourceDirectory(source), route.routeSegments ?? []),
+    ),
+  );
 
   const position = (route: MetadataFileRoute) =>
     getSocialImageMergePosition(route.routeSegments ?? [], sources);
@@ -534,12 +553,19 @@ function selectSocialRoutes(
     ),
     routeSpecificity,
   );
-  if (selected.length === 0) return [];
+  if (selected.length === 0) return { selected, walked };
   const replaced = sources
     .slice(position(selected[0]))
     .some((source) => hasOwnProperty(source.metadata, kind));
-  return replaced ? [] : selected;
+  return { selected: replaced ? [] : selected, walked };
 }
+
+type SocialRouteSelection = {
+  /** The files whose images the head shows. */
+  selected: MetadataFileRoute[];
+  /** The files whose head data resolves, shown or not. */
+  walked: MetadataFileRoute[];
+};
 
 function socialRouteHasExplicitImagesAtSource(
   route: MetadataFileRoute,
@@ -795,6 +821,22 @@ type SocialHeadData = {
   metadataBase: Metadata["metadataBase"];
 };
 
+/** The shown files' head data, once every walked file's has resolved too. */
+async function resolveSelectedSocialHeadDataList(
+  { selected, walked }: SocialRouteSelection,
+  params: AppPageParams,
+  options: FileBasedMetadataOptions | undefined,
+  metadata: Metadata | null,
+): Promise<SocialHeadData[]> {
+  const [list] = await Promise.all([
+    resolveSocialHeadDataList(selected, params, options, metadata),
+    ...walked
+      .filter((route) => !selected.includes(route))
+      .map((route) => resolveRouteHeadData(route, params, options?.headDataCache)),
+  ]);
+  return list;
+}
+
 async function resolveSocialHeadDataList(
   routes: MetadataFileRoute[],
   params: AppPageParams,
@@ -976,8 +1018,8 @@ export async function applyFileBasedMetadata(
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
     resolveHeadDataList(iconRoutes, params, options?.headDataCache),
     resolveHeadDataList(appleRoutes, params, options?.headDataCache),
-    resolveSocialHeadDataList(openGraphRoutes, params, options, metadata),
-    resolveSocialHeadDataList(twitterRoutes, params, options, metadata),
+    resolveSelectedSocialHeadDataList(openGraphRoutes, params, options, metadata),
+    resolveSelectedSocialHeadDataList(twitterRoutes, params, options, metadata),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
   ]);
 
@@ -1063,7 +1105,7 @@ export async function applyFileBasedMetadata(
 
   // Like Next.js's collectStaticImagesFiles and mergeStaticMetadata, the
   // selected files replace the images so far, even when they generate none.
-  if (openGraphRoutes.length > 0) {
+  if (openGraphRoutes.selected.length > 0) {
     const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
       ? { ...nextMetadata.openGraph }
       : {};
@@ -1071,7 +1113,7 @@ export async function applyFileBasedMetadata(
     nextMetadata.openGraph = nextOpenGraph;
   }
 
-  if (twitterRoutes.length > 0) {
+  if (twitterRoutes.selected.length > 0) {
     const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
       ? { ...nextMetadata.twitter }
       : {};

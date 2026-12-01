@@ -101,6 +101,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundarySlotSegments: readonly string[] | null | undefined;
   const createBoundarySource = (module: TModule): OrderedAppPageMetadataSource<TModule> => ({
     includeWhenEmpty: true,
+    leafBoundary: true,
     module,
     moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
     params: activeBoundaryParams,

@@ -58,6 +58,8 @@ export type ApplyAppPageFileBasedMetadata =
   typeof import("./file-based-metadata.js").applyFileBasedMetadata;
 
 type AppPageHeadSource = {
+  /** See {@link OrderedAppPageMetadataSource.leafBoundary}. */
+  leafBoundary?: boolean;
   metadata: Metadata | null;
   routeSegments: readonly string[];
   slotSegments?: readonly string[];
@@ -66,6 +68,11 @@ type AppPageHeadSource = {
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
   /** Preserve an empty result as the most specific file-metadata source. */
   includeWhenEmpty?: boolean;
+  /**
+   * An error convention the fallback head appends at a leaf, as Next.js's
+   * `errorMetadataItem`: it merges after the walk, not at its own directory.
+   */
+  leafBoundary?: boolean;
   module: TModule;
   moduleRoute: string;
   params: AppPageParams;
@@ -1360,6 +1367,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       return metadata || source.includeWhenEmpty
         ? [
             {
+              ...(source.leafBoundary ? { leafBoundary: true } : {}),
               metadata,
               routeSegments: source.routeSegments,
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),

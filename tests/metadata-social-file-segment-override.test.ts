@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
@@ -462,4 +462,79 @@ it("the not-found head: the root not-found merges the root file again after a ne
   expect(html).toContain(
     '<meta property="og:image" content="http://localhost:3000/opengraph-image.png">',
   );
+});
+
+// The error convention merges at the leaf, after the slot's own directory, and
+// carries only its own segment's files, so its `openGraph` replaces a slot file.
+it("the not-found head: the root not-found's openGraph replaces a slot root's file", async () => {
+  const routeSegments = ["photo"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        layout: { metadata: {} }, // app/@modal/layout
+        layoutIndex: 0,
+        page: { metadata: {} }, // app/@modal/page
+        routeSegments: [],
+      },
+    },
+  });
+
+  const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+    applyFileBasedMetadata,
+    boundaryModule: { metadata: { openGraph: { title: "Not found" } } }, // app/not-found
+    boundaryParams: {},
+    boundaryRouteSegments: [],
+    errorConvention: "not-found",
+    layoutModules: [{ metadata: {} }], // app/layout
+    layoutTreePositions,
+    metadataRoutes: [openGraphFile(["@modal"], "/modal-og.png")],
+    parallelBranches,
+    params: {},
+    pathname: "/photo",
+    routePath: "/photo",
+    routeSegments,
+  });
+
+  const html = renderMetadataToHtml(metadata as never);
+  expect(html).toContain('<meta property="og:title" content="Not found">');
+  expect(html).not.toContain("og:image");
+});
+
+// Next.js's collectStaticImagesFiles runs every walked segment's image files
+// before merging, so a file's generateImageMetadata() rejects the head even
+// when a later segment's `openGraph` replaces its images.
+it("a replaced dynamic file's generateImageMetadata() still runs and rejects the head", async () => {
+  const error = new Error("image metadata boom");
+  const generateImageMetadata = vi.fn(() => {
+    throw error;
+  });
+  const dynamicRootFile: MetadataFileRoute = {
+    type: "opengraph-image",
+    isDynamic: true,
+    filePath: "/app/opengraph-image.tsx",
+    routePrefix: "",
+    routeSegments: [],
+    servedUrl: "/opengraph-image",
+    contentType: "image/png",
+    module: { generateImageMetadata },
+  };
+
+  await expect(
+    resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [dynamicRootFile],
+      pageModule: { metadata: { openGraph: { title: "child" } } }, // app/a/page
+      params: {},
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["a"],
+    }),
+  ).rejects.toBe(error);
+  expect(generateImageMetadata).toHaveBeenCalledTimes(1);
 });
