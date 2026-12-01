@@ -329,7 +329,7 @@ export async function startWorkerdWorker(
   const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
   const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
     unstable_DevEnv: new () => {
-      once(event: "error", listener: (error: WorkerdStartupError) => void): void;
+      once(event: "error" | "buildFailed", listener: (error: WorkerdStartupError) => void): void;
       once(event: "reloadComplete", listener: () => void): void;
       teardown(): Promise<void>;
       startWorker(options: {
@@ -346,17 +346,20 @@ export async function startWorkerdWorker(
     };
   };
   const devEnv = new wrangler.unstable_DevEnv();
-  // wrangler reports startup failures as `error` events and leaves `url` (and
-  // `inspectorUrl`) pending, so fail with the cause instead of waiting out the
-  // hook timeout.
+  // wrangler reports startup failures as `error` events, and config parse and
+  // bundling failures as `buildFailed` (like its own `waitForReloadComplete`
+  // rejects on), and leaves `url`, `inspectorUrl` and `reloadComplete` pending.
+  // Fail with the cause instead of waiting out the hook timeout.
   const startupError = new Promise<never>((_, reject) => {
-    devEnv.once("error", (error) => {
+    const fail = (error: WorkerdStartupError) => {
       reject(
         error instanceof Error
           ? error
           : new Error(`${error.source}: ${error.reason}`, { cause: error.cause }),
       );
-    });
+    };
+    devEnv.once("error", fail);
+    devEnv.once("buildFailed", fail);
   });
   // `url` resolves once wrangler's proxy listens, before workerd has started
   // the Worker; the proxy holds requests until then. `reloadComplete` fires
