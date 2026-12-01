@@ -4,28 +4,63 @@ import type { APIRequestContext, Page, Request, Response } from "@playwright/tes
 import { expect } from "@playwright/test";
 
 /**
- * Wait for a response's body to end, whether its request finished or failed.
+ * Wait for a response's body to end, and fail if the page didn't receive it.
  *
  * Chromium sometimes reports a response the page read whole through a stream,
  * as the App Router reads RSC payloads, as failed with net::ERR_ABORTED, and
- * Playwright never settles `response.finished()` for a failed request. Check
- * what the page shows afterwards: that still catches a body really cut short.
+ * Playwright never settles `response.finished()` for a failed request. Such a
+ * request still records its whole body in the page's Resource Timing entry,
+ * while a body really cut short records a size of 0, so a failed request
+ * counts only when its entry shows the body arrived.
  */
-export function waitForResponseEnd(page: Page, response: Response): Promise<void> {
+export async function waitForResponseEnd(page: Page, response: Response): Promise<void> {
   const request = response.request();
-  return new Promise((resolve) => {
-    const onFailed = (failed: Request) => {
-      if (failed === request) end();
+  const failed = await new Promise<boolean>((resolve) => {
+    const onFailed = (failedRequest: Request) => {
+      if (failedRequest === request) end(true);
     };
-    const end = () => {
+    const end = (didFail: boolean) => {
       page.off("requestfailed", onFailed);
-      resolve();
+      resolve(didFail);
     };
     page.on("requestfailed", onFailed);
-    void response.finished().then(end, end);
+    void response.finished().then(
+      () => end(false),
+      () => end(true),
+    );
     // It may have failed before this was called.
-    if (request.failure()) end();
+    if (request.failure()) end(true);
   });
+  if (!failed) return;
+
+  const url = response.url();
+  const startTime = request.timing().startTime;
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          ({ url, startTime }) => {
+            // The same URL can be fetched more than once: take this request's
+            // entry, the one that started closest to it.
+            let closest: PerformanceResourceTiming | undefined;
+            let closestDistance = Infinity;
+            for (const entry of performance.getEntriesByName(url, "resource")) {
+              const distance = Math.abs(performance.timeOrigin + entry.startTime - startTime);
+              if (distance < closestDistance && entry instanceof PerformanceResourceTiming) {
+                closest = entry;
+                closestDistance = distance;
+              }
+            }
+            return closest?.encodedBodySize ?? 0;
+          },
+          { url, startTime },
+        ),
+      {
+        message: `${url} failed (${request.failure()?.errorText}) before the page received its body`,
+        timeout: 2_000,
+      },
+    )
+    .toBeGreaterThan(0);
 }
 
 export function isAppRouterRscRequestForPath(request: Request, pathname: string): boolean {
