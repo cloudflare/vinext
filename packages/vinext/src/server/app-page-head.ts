@@ -309,6 +309,8 @@ type AppPageHeadSegment<TModule extends AppPageHeadModule> = {
    * the directories above it that have no layout, `after` its own directory's.
    */
   files?: { after?: AppPageSegmentFileRange; before?: AppPageSegmentFileRange };
+  /** A slot segment's own directory in the app tree, for file-based metadata. */
+  directorySegments?: readonly string[];
   params: AppPageParams;
 };
 
@@ -987,8 +989,20 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   const moduleRouteSegments = parallelRoute.moduleRouteSegments ?? routeSegments;
   const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
   const layoutParams = parallelRoute.layoutParams ?? [];
+  // A slot's segments are relative to its directory, so each source's own
+  // directory is below it. An intercept's report its source page's absolute
+  // segments instead, with no place per layout, so its sources stay at the
+  // slot's directory.
+  const { slotSegments } = parallelRoute;
+  const directory =
+    slotSegments && !routeSegmentsApply(routeSegments, slotSegments)
+      ? (depth: number) => ({
+          directorySegments: [...slotSegments, ...moduleRouteSegments.slice(0, depth)],
+        })
+      : () => ({});
   const segments = getParallelRouteModules(parallelRoute).map(
     (module, index): AppPageHeadSegment<TModule> => ({
+      ...directory(layoutTreePositions[index] ?? 0),
       besidePage: parallelRoute.layoutsBesidePage?.[index] ?? false,
       module,
       moduleRoute: createAppMetadataModuleRoute(
@@ -1006,6 +1020,7 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   );
   if (parallelRoute.pageModule) {
     segments.push({
+      ...directory(moduleRouteSegments.length),
       module: parallelRoute.pageModule,
       moduleRoute: createAppMetadataModuleRoute(
         [...moduleRoutePrefixSegments, ...moduleRouteSegments],
@@ -1503,16 +1518,19 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       Boolean(options.pageModule),
     );
     // Each slot's sources are scoped to its own branch, because the route tree
-    // input does not carry per-layout segment positions inside it. The slot's
-    // own place in the tree comes with them.
+    // input does not carry per-layout segment positions inside it. Each
+    // source's own directory in the tree comes with them, or else the slot's.
     metadataSources.push(
       ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
-        return results.map((entry) => ({
-          metadata: entry,
-          routeSegments: slotRouteSegments,
-          ...(slotSegments ? { slotSegments } : {}),
-        }));
+        const { routeSegments: slotRouteSegments, segments, slotSegments } = slots[index];
+        return results.map((entry, segmentIndex) => {
+          const directorySegments = segments[segmentIndex]?.directorySegments ?? slotSegments;
+          return {
+            metadata: entry,
+            routeSegments: slotRouteSegments,
+            ...(directorySegments ? { slotSegments: directorySegments } : {}),
+          };
+        });
       }),
     );
     return finalizeAppPageMetadata(

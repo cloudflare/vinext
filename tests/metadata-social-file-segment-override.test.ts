@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
-import { resolveAppPageHead } from "../packages/vinext/src/server/app-page-head.js";
+import {
+  resolveActiveParallelRouteHeadInputs,
+  resolveAppPageHead,
+} from "../packages/vinext/src/server/app-page-head.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
@@ -80,5 +83,99 @@ describe("root opengraph-image vs deeper segments' openGraph", () => {
     const html = renderMetadataToHtml(metadata as never);
     expect(html).toContain('<meta property="og:image" content="https://example.com/x.png">');
     expect(html).not.toContain("opengraph-image.png");
+  });
+});
+
+function openGraphFile(routeSegments: string[], servedUrl: string): MetadataFileRoute {
+  return {
+    type: "opengraph-image",
+    isDynamic: false,
+    filePath: `/app/${routeSegments.join("/")}/opengraph-image.png`,
+    routePrefix: "",
+    routeSegments,
+    servedUrl,
+    contentType: "image/png",
+    headData: { kind: "openGraph", href: servedUrl },
+  };
+}
+
+// A slot is walked after `children`, and each of its directories is its own
+// loader-tree segment, so its files merge in that order too.
+describe("slot opengraph-image files in loader-tree order", () => {
+  it("a nested slot layout's openGraph.images wins over the slot root's file", async () => {
+    const routeSegments = ["photo"];
+    const layoutTreePositions = [0];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        modal: {
+          // app/@modal/photo/layout
+          configLayouts: [{ metadata: { openGraph: { images: ["https://example.com/x.png"] } } }],
+          configLayoutTreePositions: [1],
+          layoutIndex: 0,
+          page: { metadata: { title: "Photo" } }, // app/@modal/photo/page
+          routeSegments: ["photo"],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [openGraphFile(["@modal"], "/modal-og.png")],
+      pageModule: { metadata: {} }, // app/photo/page
+      parallelRoutes,
+      params: {},
+      pathname: "/photo",
+      routePath: "/photo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:image" content="https://example.com/x.png">');
+    expect(html).not.toContain("modal-og.png");
+  });
+
+  it("a slot's file merges after a deeper children file and the slot page's openGraph", async () => {
+    const routeSegments = ["a", "b"];
+    const layoutTreePositions = [0];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params: {},
+      routeSegments,
+      slots: {
+        modal: {
+          layoutIndex: 0,
+          page: { metadata: { openGraph: { title: "Modal" } } }, // app/@modal/page
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [
+        openGraphFile(["a", "b"], "/a/b/opengraph-image.png"),
+        openGraphFile(["@modal"], "/modal-og.png"),
+      ],
+      pageModule: { metadata: {} }, // app/a/b/page
+      parallelRoutes,
+      params: {},
+      pathname: "/a/b",
+      routePath: "/a/b",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain('<meta property="og:title" content="Modal">');
+    expect(html).toContain(
+      '<meta property="og:image" content="http://localhost:3000/modal-og.png">',
+    );
+    expect(html).not.toContain("/a/b/opengraph-image.png");
   });
 });
