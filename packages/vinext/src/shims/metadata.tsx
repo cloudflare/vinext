@@ -910,6 +910,8 @@ function trimSlashes(value: string): string {
   return value.replace(/^\/+|\/+$/g, "");
 }
 
+// Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`,
+// which keeps the URL's terminal slash.
 function joinMetadataPath(basePathname: string, pathname: string): string {
   if (!basePathname || basePathname === "/") {
     return pathname;
@@ -917,7 +919,8 @@ function joinMetadataPath(basePathname: string, pathname: string): string {
 
   const base = trimSlashes(basePathname);
   const path = trimSlashes(pathname);
-  return path ? `/${base}/${path}` : `/${base}`;
+  const trailing = pathname.endsWith("/") ? "/" : "";
+  return path ? `/${base}/${path}${trailing}` : `/${base}${trailing}`;
 }
 
 // Next.js's resolveRelativeUrl (resolvers/resolve-url.ts) resolves `./` URLs

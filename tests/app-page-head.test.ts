@@ -311,6 +311,50 @@ describe("app page head resolution", () => {
     });
   });
 
+  it("keeps a URL's trailing slash when joining it to a metadataBase path", async () => {
+    // Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`,
+    // which keeps the URL's terminal slash.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com/base/"),
+            alternates: { canonical: "/docs/", languages: { de: "/" } },
+            openGraph: { url: "/og/" },
+            pagination: { next: "/page/2/" },
+            itunes: { appId: "1", appArgument: "/app/" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://example.com/base/docs/" },
+        languages: { de: [{ url: "https://example.com/base/" }] },
+      }),
+      openGraph: expect.objectContaining({ url: "https://example.com/base/og/" }),
+      pagination: { previous: null, next: "https://example.com/base/page/2/" },
+      itunes: { appId: "1", appArgument: "https://example.com/base/app/" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
   it("resolves viewport descriptors with parent chaining", async () => {
     // Matches Next.js's sequential parent resolution in accumulateViewport:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
