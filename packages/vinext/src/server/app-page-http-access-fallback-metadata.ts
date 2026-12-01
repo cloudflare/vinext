@@ -195,12 +195,16 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
             )
           : undefined) ?? parallelRoute.slotSegments;
     }
+    // A slot without an active page renders its default as Next.js's
+    // `__DEFAULT__` segment, which carries none of the slot's files.
     appendFallbackLeaf(
-      resolveParallelRouteSourceDirectory(
-        parallelRoute,
-        routeSegments,
-        Math.max(parallelModuleRouteSegments.length, parallelRoute.pageTreePosition ?? 0),
-      ),
+      parallelRoute.pageModule
+        ? resolveParallelRouteSourceDirectory(
+            parallelRoute,
+            routeSegments,
+            Math.max(parallelModuleRouteSegments.length, parallelRoute.pageTreePosition ?? 0),
+          )
+        : undefined,
     );
   }
 

@@ -532,6 +532,48 @@ it("the not-found head: a slot leaf file without a source still runs and rejects
   expect(generateImageMetadata).toHaveBeenCalledTimes(1);
 });
 
+// An unmatched slot renders its default as Next.js's `__DEFAULT__` segment,
+// which carries none of the slot's files: its page's directory isn't walked.
+it("the not-found head: a default slot's inactive page directory files don't run", async () => {
+  const generateImageMetadata = vi.fn(() => {
+    throw new Error("inactive slot image metadata boom");
+  });
+  const routeSegments = ["photo"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        layoutIndex: 0,
+        page: null, // app/@modal/default
+        pageDirectorySegments: ["photo"],
+        pageTreePosition: 1,
+        routeSegments: ["photo"],
+      },
+    },
+  });
+
+  const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+    applyFileBasedMetadata,
+    boundaryModule: { metadata: { openGraph: { title: "Not found" } } }, // app/not-found
+    boundaryParams: {},
+    boundaryRouteSegments: [],
+    errorConvention: "not-found",
+    layoutModules: [{ metadata: {} }], // app/layout
+    layoutTreePositions,
+    metadataRoutes: [dynamicOpenGraphFile(["@modal", "photo"], generateImageMetadata)],
+    parallelBranches,
+    params: {},
+    routePath: "/photo",
+    routeSegments,
+  });
+
+  expect(renderMetadataToHtml(metadata as never)).not.toContain("og:image");
+  expect(generateImageMetadata).not.toHaveBeenCalled();
+});
+
 // Next.js walks `children` before the named slots, so the route's leaf files
 // run, and fail, before a slot's.
 it("the not-found head: the route's source-less leaf files run before a slot's", async () => {
