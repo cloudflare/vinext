@@ -363,10 +363,16 @@ if (sourceEvent === "pull_request") {
     Number.isInteger(payload.run.pullRequest) && payload.run.pullRequest > 0,
     "Invalid PR number",
   );
+  // GitHub lists the run's PRs only while they're open (and never for a fork's
+  // PR), so bind the artifact's PR number to that list whenever it has one.
+  const associatedPullRequests = (sourceRun.pull_requests ?? []).map(({ number }) => number);
+  assert(
+    associatedPullRequests.length === 0 || associatedPullRequests.includes(payload.run.pullRequest),
+    "Pull request number does not match workflow run",
+  );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
-  // Bind the artifact's PR number and commit to the trusted source run before
-  // anything below can end validation early. A deleted fork leaves a closed
-  // PR with no head repository, which can't be bound.
+  // A deleted fork leaves a closed PR with no head repository, which can't be
+  // bound to the run.
   assert(
     sourcePullRequest.head.repo?.full_name === sourceRun.head_repository?.full_name,
     "Source run repository does not match PR",
@@ -379,20 +385,11 @@ if (sourceEvent === "pull_request") {
     payload.run.commitSha === sourceRun.head_sha,
     "Performance commit SHA does not match workflow run",
   );
-  // The run's `pull_requests` association empties once a PR merges, so bind a
-  // reused branch name by time instead: the source run started while this PR
-  // was open, never for an older PR from the same branch.
-  const runStartedAt = Date.parse(sourceRun.created_at);
-  assert(
-    Date.parse(sourcePullRequest.created_at) <= runStartedAt &&
-      (sourcePullRequest.closed_at == null ||
-        runStartedAt < Date.parse(sourcePullRequest.closed_at)),
-    "Source run did not start while the PR was open",
-  );
   // A PR can merge, close or get a new push while its benchmarks run or this
   // publish job waits for a runner. Those results describe nothing anyone will
   // look at again (main benchmarks its merge commit, a new push benchmarks its
-  // own head), so skip publishing instead of failing the run.
+  // own head), so skip publishing instead of failing the run. A skip publishes
+  // nothing, so it never depends on which PR an unbound artifact names.
   if (sourcePullRequest.state !== "open") {
     skipStaleSource(`pull request #${payload.run.pullRequest} is ${sourcePullRequest.state}`);
   }

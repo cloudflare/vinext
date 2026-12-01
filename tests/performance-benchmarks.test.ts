@@ -758,7 +758,6 @@ describe("paired performance benchmarks", () => {
       pullRequest: {
         ...pullRequest("a".repeat(40), "b".repeat(40)),
         state: "closed",
-        closed_at: "2026-06-18T11:30:00Z",
       },
     },
     {
@@ -766,50 +765,59 @@ describe("paired performance benchmarks", () => {
       pullRequest: {
         ...pullRequest("d".repeat(40), "b".repeat(40)),
         state: "closed",
-        closed_at: "2026-06-18T11:30:00Z",
       },
     },
     {
       reason: "pushed again",
       pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
     },
-  ])("skips publishing PR results once the PR was $reason", ({ pullRequest: sourcePr }) => {
-    const headSha = "a".repeat(40);
-    const payload = performancePayload({
-      headSha,
-      baseSha: "b".repeat(40),
-      measuredAt: "2026-06-18T12:00:00.000Z",
-      benchmarks: [performanceBenchmark("vinext", false)],
-    });
-    const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
+    {
+      reason: "pushed again, with the run still associated with it",
+      pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
+      associated: [42],
+    },
+  ])(
+    "skips publishing PR results once the PR was $reason",
+    ({ pullRequest: sourcePr, associated = [] }) => {
+      const headSha = "a".repeat(40);
+      const payload = performancePayload({
+        headSha,
+        baseSha: "b".repeat(40),
+        measuredAt: "2026-06-18T12:00:00.000Z",
+        benchmarks: [performanceBenchmark("vinext", false)],
+      });
+      const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
 
-    const requests = validatePerformancePayload(
-      payload,
-      "pull_request",
-      {
-        "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
-        "repos/cloudflare/vinext/pulls/42": sourcePr,
-      },
-      { GITHUB_OUTPUT: outputPath },
-    );
+      const requests = validatePerformancePayload(
+        payload,
+        "pull_request",
+        {
+          "repos/cloudflare/vinext/actions/runs/123": {
+            ...sourceRun("pull_request", headSha),
+            pull_requests: associated.map((number) => ({ number })),
+          },
+          "repos/cloudflare/vinext/pulls/42": sourcePr,
+        },
+        { GITHUB_OUTPUT: outputPath },
+      );
 
-    expect(readFileSync(outputPath, "utf8")).toBe("skip=true\n");
-    // Nothing past the PR lookup runs: no scenario manifest, no commit, no trees.
-    expect(requests.map((request) => request[1])).toEqual([
-      "repos/cloudflare/vinext/actions/runs/123",
-      "repos/cloudflare/vinext/pulls/42",
-    ]);
-  });
+      expect(readFileSync(outputPath, "utf8")).toBe("skip=true\n");
+      // Nothing past the PR lookup runs: no scenario manifest, no commit, no trees.
+      expect(requests.map((request) => request[1])).toEqual([
+        "repos/cloudflare/vinext/actions/runs/123",
+        "repos/cloudflare/vinext/pulls/42",
+      ]);
+    },
+  );
 
-  const closedAfterRun = { state: "closed", closed_at: "2026-06-18T11:30:00Z" };
+  const closed = { state: "closed" };
   itWithMockGh.each<{
     name: string;
     pr: {
       state?: string;
-      created_at?: string;
-      closed_at?: string;
-      head?: { repo?: { full_name: string } | null; ref?: string };
+      head?: { repo?: { full_name: string } | null; ref?: string; sha?: string };
     };
+    associated?: number[];
     payloadSha?: string;
     error: string;
   }>([
@@ -820,36 +828,38 @@ describe("paired performance benchmarks", () => {
     },
     {
       name: "a closed PR from another head repository",
-      pr: { ...closedAfterRun, head: { repo: { full_name: "someone/vinext" } } },
+      pr: { ...closed, head: { repo: { full_name: "someone/vinext" } } },
       error: "Source run repository does not match PR",
     },
     {
       name: "a closed PR whose fork was deleted",
-      pr: { ...closedAfterRun, head: { repo: null } },
+      pr: { ...closed, head: { repo: null } },
       error: "Source run repository does not match PR",
     },
     {
       name: "a closed PR from another branch",
-      pr: { ...closedAfterRun, head: { ref: "other-branch" } },
+      pr: { ...closed, head: { ref: "other-branch" } },
       error: "Source run branch does not match PR",
     },
     {
       name: "a closed PR with a commit the source run didn't build",
-      pr: closedAfterRun,
+      pr: closed,
       payloadSha: "e".repeat(40),
       error: "Performance commit SHA does not match workflow run",
     },
     {
-      name: "an older PR from the same branch, closed before the run started",
-      pr: { state: "closed", closed_at: "2026-06-18T10:30:00Z" },
-      error: "Source run did not start while the PR was open",
+      name: "a sibling PR the source run isn't associated with",
+      pr: {},
+      associated: [43],
+      error: "Pull request number does not match workflow run",
     },
     {
-      name: "a PR opened after the run started",
-      pr: { created_at: "2026-06-18T11:30:00Z" },
-      error: "Source run did not start while the PR was open",
+      name: "a moved sibling PR the source run isn't associated with",
+      pr: { head: { sha: "d".repeat(40) } },
+      associated: [43],
+      error: "Pull request number does not match workflow run",
     },
-  ])("rejects results that name $name", ({ pr, payloadSha, error }) => {
+  ])("rejects results that name $name", ({ pr, associated = [], payloadSha, error }) => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const payload = performancePayload({
@@ -867,7 +877,10 @@ describe("paired performance benchmarks", () => {
         payload,
         "pull_request",
         {
-          "repos/cloudflare/vinext/actions/runs/123": sourceRun("pull_request", headSha),
+          "repos/cloudflare/vinext/actions/runs/123": {
+            ...sourceRun("pull_request", headSha),
+            pull_requests: associated.map((number) => ({ number })),
+          },
           "repos/cloudflare/vinext/pulls/42": sourcePr,
         },
         { GITHUB_OUTPUT: outputPath },
@@ -1413,7 +1426,7 @@ function sourceRun(event: string, headSha: string, headBranch = "benchmark-branc
     head_sha: headSha,
     head_repository: { full_name: "cloudflare/vinext" },
     head_branch: headBranch,
-    created_at: "2026-06-18T11:00:00Z",
+    pull_requests: [] as Array<{ number: number }>,
   };
 }
 
@@ -1421,8 +1434,6 @@ function pullRequest(headSha: string, baseSha: string, mergeSha = "c".repeat(40)
   return {
     number: 42,
     state: "open",
-    created_at: "2026-06-18T10:00:00Z",
-    closed_at: null as string | null,
     merge_commit_sha: mergeSha,
     head: {
       sha: headSha,
