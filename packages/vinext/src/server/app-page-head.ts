@@ -17,7 +17,7 @@ import { tagAppPageMetadataError } from "./app-page-execution.js";
 import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metadata-tracing.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
-import type { AppPageSegmentFileRange } from "./file-based-metadata.js";
+import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
 import { filterMetadataRoutesForSegments, routeSegmentsApply } from "./metadata-route-segments.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { extractRawRoutePatternParams, routePatternParts } from "../routing/route-pattern.js";
@@ -825,6 +825,7 @@ async function finalizeAppPageMetadata(
   metadata: Metadata | null,
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
+  headDataCache?: FileMetadataHeadDataCache,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
@@ -838,6 +839,7 @@ async function finalizeAppPageMetadata(
           routeSegments: options.fileMetadataRouteSegments ?? options.routeSegments ?? [],
           metadataSources,
           basePath: options.basePath ?? "",
+          headDataCache,
         },
       );
     } catch (error) {
@@ -1366,7 +1368,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   const hasDynamicMetadata = hasAppPageDynamicMetadata(options);
   const { applyFileBasedMetadata } = options;
   // Only a generateMetadata() reads `parent`; the shown head's file metadata
-  // is applied once, at the end (finalizeAppPageMetadata).
+  // is applied once, at the end (finalizeAppPageMetadata), from the same
+  // resolved files.
+  const headDataCache: FileMetadataHeadDataCache = new Map();
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
@@ -1415,7 +1419,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
           throw tagAppPageMetadataError(error);
         }
       },
-      // A file that fails here fails the head where it is applied, at the end.
+      // A file that fails here leaves `parent` as it was; the head fails with
+      // the same cached rejection where it applies the file, at the end.
       mergeFiles: (resolved, range, own) =>
         applyFileBasedMetadata
           ? applyFileBasedMetadata(
@@ -1423,7 +1428,11 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               options.routePath,
               options.fileMetadataParams ?? options.params,
               options.metadataRoutes,
-              { basePath: options.basePath ?? "", segment: { ...range, metadata: own } },
+              {
+                basePath: options.basePath ?? "",
+                headDataCache,
+                segment: { ...range, metadata: own },
+              },
             ).then(
               (merged) => merged ?? resolved,
               () => resolved,
@@ -1510,6 +1519,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,
       options,
+      headDataCache,
     );
   });
   const viewport = viewportWalk.resolved;

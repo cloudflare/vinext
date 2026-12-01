@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
@@ -582,5 +582,46 @@ describe("file images in generateMetadata's parent", () => {
     );
     expect(html).toContain('<meta property="og:image" content="https://cdn.example/page.png">');
     expect(html).not.toContain("opengraph-image.png");
+  });
+
+  // Next.js hands a segment's static metadata only the params down to that
+  // segment (`currentParams` in collectMetadata), and the head shows the
+  // images `parent` saw.
+  it("resolves an ancestor's generated images once, with its own params", async () => {
+    const generateImageMetadata = vi.fn((props: { params: Record<string, unknown> }) => [
+      { id: `ids-${Object.keys(props.params).length}` },
+    ]);
+    const seen: Record<string, any>[] = [];
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { metadataBase: new URL("https://root.example") } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/app/opengraph-image.tsx",
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl: "/opengraph-image",
+          contentType: "image/png",
+          module: { generateImageMetadata },
+        },
+      ],
+      pageModule: readParent(seen),
+      params: { slug: "a" },
+      pathname: "/a",
+      routePath: "/a",
+      routeSegments: ["[slug]"],
+    });
+
+    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+    expect(seen[0]?.openGraph?.images).toEqual([
+      { type: "image/png", url: "https://root.example/opengraph-image/ids-0" },
+    ]);
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://root.example/opengraph-image/ids-0">',
+    );
   });
 });

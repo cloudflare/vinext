@@ -6,6 +6,7 @@ import {
   routeSegmentsApply,
   routeSegmentsApplyWithParallelSlots,
 } from "./metadata-route-segments.js";
+import { resolveAppPageSegmentParams } from "./app-page-params.js";
 import {
   getMetadataImageRouteKind,
   getMetadataRouteKind,
@@ -75,6 +76,8 @@ type FileBasedMetadataOptions = {
    * @see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/metadata/discover.ts#L88
    */
   basePath?: string;
+  /** Shares file head data between the steps of one head (see {@link FileMetadataHeadDataCache}). */
+  headDataCache?: FileMetadataHeadDataCache;
   /**
    * Merge only the opengraph-image and twitter-image files of some directories
    * into `metadata`, the metadata resolved so far, as Next.js's
@@ -543,7 +546,34 @@ async function resolveDynamicImageMetadataSources(
   return sources;
 }
 
-async function resolveRouteHeadData(
+/**
+ * One head's resolved file head data, so each dynamic file's
+ * generateImageMetadata() runs once for it, whichever steps read it.
+ */
+export type FileMetadataHeadDataCache = Map<MetadataFileRoute, Promise<MetadataRouteHeadData[]>>;
+
+/**
+ * A file's head data, with the params of its own segments only: Next.js
+ * passes each loader-tree segment's static metadata the params known down to
+ * that segment (`currentParams` in collectMetadata), never a deeper one's.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function resolveRouteHeadData(
+  route: MetadataFileRoute,
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache | undefined,
+): Promise<MetadataRouteHeadData[]> {
+  const cached = cache?.get(route);
+  if (cached) return cached;
+  const segmentParams = route.routeSegments
+    ? resolveAppPageSegmentParams(route.routeSegments, route.routeSegments.length, params)
+    : params;
+  const headData = resolveRouteHeadDataForParams(route, segmentParams);
+  cache?.set(route, headData);
+  return headData;
+}
+
+async function resolveRouteHeadDataForParams(
   route: MetadataFileRoute,
   params: AppPageParams,
 ): Promise<MetadataRouteHeadData[]> {
@@ -611,9 +641,10 @@ async function resolveRouteHeadData(
 async function resolveHeadDataList(
   routes: MetadataFileRoute[],
   params: AppPageParams,
+  cache: FileMetadataHeadDataCache | undefined,
 ): Promise<MetadataRouteHeadData[]> {
   const headDataList = await Promise.all(
-    routes.map((route) => resolveRouteHeadData(route, params)),
+    routes.map((route) => resolveRouteHeadData(route, params, cache)),
   );
   return headDataList.flat();
 }
@@ -677,7 +708,7 @@ async function resolveSocialHeadDataList(
   const lists = await Promise.all(
     routes.map(async (route) => {
       const metadataBase = getSocialImageMetadataBase(route, options, metadata);
-      const headDataList = await resolveRouteHeadData(route, params);
+      const headDataList = await resolveRouteHeadData(route, params, options?.headDataCache);
       return headDataList.map((headData) => ({ headData, metadataBase }));
     }),
   );
@@ -724,7 +755,7 @@ async function mergeSegmentSocialImages(
   params: AppPageParams,
   metadataRoutes: readonly MetadataFileRoute[],
   segment: NonNullable<FileBasedMetadataOptions["segment"]>,
-  basePath: string,
+  options: FileBasedMetadataOptions,
 ): Promise<Metadata> {
   const routes = metadataRoutes.filter(
     (route) =>
@@ -740,8 +771,16 @@ async function mergeSegmentSocialImages(
     kinds.map(async ([kind, explicit]) => {
       if (explicit) return null;
       const selected = selectDeepestRoutes(routes, kind, "", params, segment.routeSegments);
-      const headData = await resolveSocialHeadDataList(selected, params, undefined, metadata);
-      const images = buildSocialImages(applyBasePathToSocialHeadDataList(headData, basePath));
+      // Without sources, each file resolves against the metadataBase so far.
+      const headData = await resolveSocialHeadDataList(
+        selected,
+        params,
+        { headDataCache: options.headDataCache },
+        metadata,
+      );
+      const images = buildSocialImages(
+        applyBasePathToSocialHeadDataList(headData, options.basePath ?? ""),
+      );
       return images.length > 0 ? images : null;
     }),
   );
@@ -775,7 +814,7 @@ export async function applyFileBasedMetadata(
       params,
       metadataRoutes,
       options.segment,
-      options.basePath ?? "",
+      options,
     );
   }
 
@@ -833,12 +872,12 @@ export async function applyFileBasedMetadata(
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
-    resolveHeadDataList(faviconRoutes, params),
-    resolveHeadDataList(iconRoutes, params),
-    resolveHeadDataList(appleRoutes, params),
+    resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
+    resolveHeadDataList(iconRoutes, params, options?.headDataCache),
+    resolveHeadDataList(appleRoutes, params, options?.headDataCache),
     resolveSocialHeadDataList(openGraphRoutes, params, options, metadata),
     resolveSocialHeadDataList(twitterRoutes, params, options, metadata),
-    resolveHeadDataList(manifestRoutes, params),
+    resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.
