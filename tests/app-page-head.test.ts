@@ -225,6 +225,42 @@ describe("app page head resolution", () => {
     expect(pageParentImages).toEqual(["/root-og.png", "/nested-og.png"]);
   });
 
+  it("normalizes `./` metadata URLs against the pathname without a metadataBase", async () => {
+    // Next.js's resolveRelativeUrl resolves `./` URLs with
+    // `path.posix.resolve(pathname, url)`, so `parent` gets a normalized path.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            alternates: { canonical: "./../feed" },
+            pagination: { next: "./c/./../d/" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/a/b",
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    });
+
+    const resolvedUrls = {
+      alternates: { canonical: { url: "/a/feed" } },
+      pagination: { previous: null, next: "/a/b/d" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
   it("resolves each segment's metadata URLs against its own metadataBase", async () => {
     // Next.js's mergeMetadata resolves alternates, openGraph.url, pagination
     // and itunes per segment, so `parent` gets the layout's absolute URLs and a

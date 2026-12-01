@@ -920,16 +920,24 @@ function joinMetadataPath(basePathname: string, pathname: string): string {
   return path ? `/${base}/${path}` : `/${base}`;
 }
 
+// Next.js's resolveRelativeUrl (resolvers/resolve-url.ts) resolves `./` URLs
+// with `path.posix.resolve(pathname, url)`: `.` and `..` segments collapse and
+// a trailing slash drops.
 function resolveRelativeMetadataUrl(url: string, pathname: string): string {
-  if (url === "." || url === "./") {
+  if (url === ".") {
     return pathname || "/";
   }
   if (!url.startsWith("./")) {
     return url;
   }
 
-  const base = pathname === "/" ? "" : pathname.replace(/\/+$/g, "");
-  return `${base}/${url.slice(2)}`;
+  const segments: string[] = [];
+  for (const segment of `${pathname}/${url}`.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return `/${segments.join("/")}`;
 }
 
 function formatResolvedMetadataUrl(url: URL): string {
