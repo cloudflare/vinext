@@ -3575,6 +3575,31 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('href="http://trailingslash.com/feed/" type="application/rss+xml"');
   });
 
+  it("renders the title of alternate link descriptors", () => {
+    // Ported from Next.js 16.2.7: createMetadataElements in packages/next/src/lib/metadata/metadata.tsx
+    // renders `title` on each languages, media and types link whose descriptor has one.
+    const html = renderResolvedMetadata({
+      metadataBase: new URL("https://example.com"),
+      alternates: {
+        languages: { "en-US": [{ url: "/en", title: "English" }, { url: "/en-plain" }] },
+        media: { "only screen and (max-width: 600px)": [{ url: "/mobile", title: "Mobile" }] },
+        types: { "application/rss+xml": [{ url: "/blog.rss", title: "rss & more" }] },
+      },
+    });
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/en" hreflang="en-US" title="English">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/en-plain" hreflang="en-US">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/mobile" media="only screen and (max-width: 600px)" title="Mobile">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/blog.rss" type="application/rss+xml" title="rss &amp; more">',
+    );
+  });
+
   it("resolves URL-object alternates as bases for the current pathname", () => {
     // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-basics.ts
     // URL-object alternates are bases for pathname resolution and retain their query params.

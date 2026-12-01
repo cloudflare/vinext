@@ -382,6 +382,23 @@ describe("Next.js compat: metadata", () => {
     expect(html).toMatch(/hrefLang="de-DE"/i);
   });
 
+  it("should render media alternate links", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-alternates");
+    expect(html).toContain(
+      '<link rel="alternate" media="only screen and (max-width: 600px)" href="https://example.com/mobile"/>',
+    );
+  });
+
+  it("should render the title of type alternate link descriptors", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-alternates");
+    expect(html).toContain(
+      '<link rel="alternate" type="application/rss+xml" href="https://example.com/blog.rss" title="rss"/>',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" type="application/rss+xml" href="https://example.com/blog/js.rss" title="js title"/>',
+    );
+  });
+
   // ── generateMetadata with dynamic params ─────────────────────
   // Next.js: 'should support generateMetadata dynamic props'
   // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts#L174-L184
