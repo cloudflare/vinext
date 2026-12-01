@@ -49,6 +49,7 @@ describe("handleMetadataRouteRequest", () => {
     // Ported from Next.js:
     // test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
+    const generateSitemaps = vi.fn(async () => [{ id: 0 }, { id: "one" }]);
     const routes = [
       {
         type: "sitemap",
@@ -69,7 +70,7 @@ describe("handleMetadataRouteRequest", () => {
         servedUrl: "/products/sitemap.xml",
         contentType: "application/xml",
         module: {
-          generateSitemaps: async () => [{ id: 0 }, { id: "one" }],
+          generateSitemaps,
           default: markUseCache(async () => []),
         },
       },
@@ -124,6 +125,8 @@ describe("handleMetadataRouteRequest", () => {
         routeSegments: [],
       },
     ]);
+    // Next.js' generated generateStaticParams calls generateSitemaps() with no arguments.
+    expect(generateSitemaps).toHaveBeenCalledWith();
   });
 
   it("lists the metadata routes a Next.js build prerenders for CDN warming", async () => {
