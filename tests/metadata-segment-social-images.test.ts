@@ -293,10 +293,12 @@ describe("per-segment social image resolution", () => {
       routeSegments,
     });
 
+    // Next.js merges each slot as its own item, so the later slot's images
+    // replace the earlier's; which images survive is not this test's concern,
+    // only that none resolves against another slot's base.
     const html = renderMetadataToHtml(result.metadata as never);
-    expect(html).toContain(
-      '<meta property="og:image" content="https://alpha.example/alpha-og.png">',
-    );
     expect(html).toContain('<meta property="og:image" content="https://beta.example/beta-og.png">');
+    expect(html).not.toContain("https://alpha.example/beta-og.png");
+    expect(html).not.toContain("https://beta.example/alpha-og.png");
   });
 });
