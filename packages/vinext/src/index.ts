@@ -77,6 +77,7 @@ import {
   isAppInterceptRenderedDynamically,
   isAppPageRouteRenderedDynamically,
 } from "./build/app-page-static-eligibility.js";
+import { assertNoEdgeRuntimeWithGenerateStaticParams } from "./build/app-edge-static-params.js";
 import { rewriteOutputRootExternals } from "./build/output-root-externals.js";
 
 import { installSocketErrorBackstop } from "./server/socket-error-backstop.js";
@@ -5929,6 +5930,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             recordServerEntryLoad(this.environment?.name, id);
             const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
             const metaRoutes = scanMetadataFiles(appDir);
+            if (this.environment.config.command === "build") {
+              assertNoEdgeRuntimeWithGenerateStaticParams({
+                appDir,
+                fileMatcher,
+                metadataRoutes: metaRoutes,
+                readMdxEsm: pageExtensionsIncludeMdx(nextConfig?.pageExtensions ?? [])
+                  ? await loadMdxEsmReader(root)
+                  : null,
+                routes,
+              });
+            }
             const hasServerActions = await resolveHasServerActions(this.environment.config);
             // Check for global-error.tsx at app root
             const globalErrorPath = findFileWithExts(appDir, "global-error", fileMatcher);
