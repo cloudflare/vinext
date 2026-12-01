@@ -597,8 +597,14 @@ describe("handleMetadataRouteRequest", () => {
     // generateStaticParams (its own or the metadata loader's), before
     // buildAppStaticPaths runs it. Probed with webpack and Turbopack, below
     // `[lang]` and at `/products/sitemap`: the build fails, the generator
-    // never runs.
-    const discover = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+    // never runs. An edge `/gallery/icon` with its own generateStaticParams
+    // fails both builds too.
+    const discover = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+      enumerateDynamicPaths = true,
+    ) =>
       getWarmableMetadataRoutes(
         [
           {
@@ -615,39 +621,67 @@ describe("handleMetadataRouteRequest", () => {
               : {}),
           },
         ],
-        { enumerateDynamicPaths: true },
+        { enumerateDynamicPaths },
       );
     const image = async () => new Response("image");
     const message = "Edge runtime is not supported with `generateStaticParams`.";
 
-    for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
-      const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
-      await expect(
-        discover(servedUrl, "opengraph-image", { default: image, generateImageMetadata }),
-      ).rejects.toThrow(message);
-      expect(generateImageMetadata).not.toHaveBeenCalled();
+    // The check reads config only, so traffic-aware warming (no enumeration)
+    // rejects these routes too; `experimental-edge` is vinext's edge alias.
+    for (const enumerateDynamicPaths of [true, false]) {
+      for (const runtime of ["edge", "experimental-edge"]) {
+        for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
+          const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
+          await expect(
+            discover(
+              servedUrl,
+              "opengraph-image",
+              { runtime, default: image, generateImageMetadata },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateImageMetadata).not.toHaveBeenCalled();
+        }
+        for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
+          const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
+          await expect(
+            discover(
+              servedUrl,
+              "sitemap",
+              { runtime, default: () => [], generateSitemaps },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateSitemaps).not.toHaveBeenCalled();
+        }
+        // The route's own generateStaticParams, below `[lang]` or at a static
+        // prefix (the metadata loader re-exports it).
+        for (const servedUrl of ["/[lang]/icon", "/icon"]) {
+          const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
+          await expect(
+            discover(
+              servedUrl,
+              "icon",
+              { runtime, default: image, generateStaticParams },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateStaticParams).not.toHaveBeenCalled();
+        }
+      }
     }
-    for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
-      const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
-      await expect(
-        discover(servedUrl, "sitemap", { default: () => [], generateSitemaps }),
-      ).rejects.toThrow(message);
-      expect(generateSitemaps).not.toHaveBeenCalled();
-    }
-    const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
-    await expect(
-      discover("/[lang]/icon", "icon", { default: image, generateStaticParams }),
-    ).rejects.toThrow(message);
-    expect(generateStaticParams).not.toHaveBeenCalled();
 
     // The Node.js runtime still runs them.
+    const nodeIcon = { runtime: "nodejs", default: image, generateStaticParams: () => [] };
     await expect(
       discover("/[lang]/icon", "icon", {
-        runtime: "nodejs",
-        default: image,
+        ...nodeIcon,
         generateStaticParams: () => [{ lang: "en" }],
       }),
     ).resolves.toEqual([{ routePattern: "/:lang/icon", staticParams: [{ lang: "en" }] }]);
+    await expect(discover("/icon", "icon", nodeIcon)).resolves.toEqual([
+      { routePattern: "/icon", paths: ["/icon"] },
+    ]);
   });
 
   it("serves the sitemap children an iterable generateSitemaps result lists", async () => {
