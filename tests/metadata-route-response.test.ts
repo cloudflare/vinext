@@ -49,6 +49,7 @@ describe("handleMetadataRouteRequest", () => {
     // Ported from Next.js:
     // test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
+    const generateSitemaps = vi.fn(async () => [{ id: 0 }, { id: "one" }]);
     const routes = [
       {
         type: "sitemap",
@@ -69,7 +70,7 @@ describe("handleMetadataRouteRequest", () => {
         servedUrl: "/products/sitemap.xml",
         contentType: "application/xml",
         module: {
-          generateSitemaps: async () => [{ id: 0 }, { id: "one" }],
+          generateSitemaps,
           default: markUseCache(async () => []),
         },
       },
@@ -124,6 +125,8 @@ describe("handleMetadataRouteRequest", () => {
         routeSegments: [],
       },
     ]);
+    // Next.js' generated generateStaticParams calls generateSitemaps() with no arguments.
+    expect(generateSitemaps).toHaveBeenCalledWith();
   });
 
   it("lists the metadata routes a Next.js build prerenders for CDN warming", async () => {
@@ -221,9 +224,11 @@ describe("handleMetadataRouteRequest", () => {
       // Discovery reports that generateStaticParams must return an array.
       { routePattern: "/news/:slug/opengraph-image", staticParams: null },
     ]);
-    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+    // Next.js runs it for /shop/[id] too, but lists none of its ids.
+    expect(generateImageMetadata).toHaveBeenCalledTimes(2);
     expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
     expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
+    expect(generateSitemaps).toHaveBeenCalledWith();
 
     generateSitemaps.mockClear();
     generateImageMetadata.mockClear();
@@ -413,6 +418,290 @@ describe("handleMetadataRouteRequest", () => {
     ).resolves.toEqual([{ paths: ["/sitemap/a.xml"], routePattern: "/sitemap.xml" }]);
   });
 
+  it("runs generateSitemaps and generateImageMetadata below a dynamic segment", async () => {
+    // Next.js 16.2.7's metadata loader gives these routes a generateStaticParams
+    // that calls the generator (next-metadata-route-loader.ts), and
+    // buildAppStaticPaths calls it with `{}` when no parent provides params, so
+    // anything it throws fails `next build`, even below `[lang]`.
+    const route = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+      patternParts: string[],
+    ): MetadataFileRoute => ({
+      type,
+      isDynamic: true,
+      filePath: `/tmp/app${servedUrl}.tsx`,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl,
+      contentType: type === "sitemap" ? "application/xml" : "image/png",
+      module,
+      patternParts,
+    });
+    const image = async () => new Response("image");
+    const imageRoute = (generateImageMetadata: unknown) =>
+      route(
+        "/[lang]/opengraph-image",
+        "opengraph-image",
+        { default: image, generateImageMetadata },
+        [":lang", "opengraph-image"],
+      );
+    const sitemapRoute = (generateSitemaps: unknown) =>
+      route("/[lang]/sitemap.xml", "sitemap", { default: () => [], generateSitemaps }, [
+        ":lang",
+        "sitemap.xml",
+      ]);
+    const discover = (metadataRoute: MetadataFileRoute) =>
+      getWarmableMetadataRoutes([metadataRoute], { enumerateDynamicPaths: true });
+
+    const failingImageMetadata = vi.fn(() => {
+      throw new Error("generateImageMetadata failed");
+    });
+    await expect(discover(imageRoute(failingImageMetadata))).rejects.toThrow(
+      "generateImageMetadata failed",
+    );
+    expect(failingImageMetadata).toHaveBeenCalledWith({ params: {} });
+
+    const failingSitemaps = vi.fn(async () => {
+      throw new Error("generateSitemaps failed");
+    });
+    await expect(discover(sitemapRoute(failingSitemaps))).rejects.toThrow(
+      "generateSitemaps failed",
+    );
+    // Next.js' generated generateStaticParams calls it with no arguments.
+    expect(failingSitemaps).toHaveBeenCalledWith();
+
+    await expect(discover(imageRoute(() => undefined))).rejects.toThrow(
+      "generateImageMetadata() must return an array",
+    );
+    await expect(discover(sitemapRoute(async () => [{}]))).rejects.toThrow(
+      "id property is required for every item returned from generateSitemaps",
+    );
+
+    // A valid result still lists no paths: its ids lack the segment's params.
+    await expect(discover(imageRoute(() => [{ id: "small" }]))).resolves.toEqual([]);
+    await expect(discover(sitemapRoute(async () => [{ id: 0 }]))).resolves.toEqual([]);
+    // Next.js only checks and stringifies the ids here (buildAppStaticPaths
+    // builds no path), so an id no URL can encode doesn't fail discovery.
+    await expect(discover(sitemapRoute(async () => [{ id: "\uD800" }]))).resolves.toEqual([]);
+  });
+
+  it("runs metadata generators of routes with dynamic config", async () => {
+    // Probed on next@16.2.7 (webpack and Turbopack): `dynamic = "force-dynamic"`
+    // and `revalidate = 0` don't stop isPageStatic from calling
+    // buildAppStaticPaths, so a throwing generator still fails `next build`
+    // (`Failed to collect page data for /[lang]/opengraph-image/[__metadata_id__]`).
+    const discover = (servedUrl: string, type: string, module: Record<string, unknown>) =>
+      getWarmableMetadataRoutes(
+        [
+          {
+            type,
+            isDynamic: true,
+            filePath: `/tmp/app${servedUrl}.tsx`,
+            routePrefix: "",
+            routeSegments: [],
+            servedUrl,
+            contentType: type === "sitemap" ? "application/xml" : "image/png",
+            module,
+            ...(servedUrl.startsWith("/[lang]")
+              ? { patternParts: servedUrl.slice(1).replace("[lang]", ":lang").split("/") }
+              : {}),
+          },
+        ],
+        { enumerateDynamicPaths: true },
+      );
+    const image = async () => new Response("image");
+
+    for (const config of [{ dynamic: "force-dynamic" }, { revalidate: 0 }]) {
+      // The route's own generateStaticParams runs too (`Failed to collect page
+      // data for /[lang]/icon`), and the build checks its params without
+      // warming their paths.
+      const generateStaticParams = vi.fn(() => {
+        throw new Error("generateStaticParams failed");
+      });
+      await expect(
+        discover("/[lang]/icon", "icon", { ...config, default: image, generateStaticParams }),
+      ).rejects.toThrow("generateStaticParams failed");
+      expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
+      await expect(
+        discover("/[lang]/icon", "icon", {
+          ...config,
+          default: image,
+          generateStaticParams: () => [{ lang: "en" }],
+        }),
+      ).resolves.toEqual([
+        { routePattern: "/:lang/icon", staticParams: [{ lang: "en" }], validateOnly: true },
+      ]);
+
+      for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
+        const generateImageMetadata = vi.fn(() => {
+          throw new Error("generateImageMetadata failed");
+        });
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata,
+          }),
+        ).rejects.toThrow("generateImageMetadata failed");
+        expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata: () => [{}],
+          }),
+        ).rejects.toThrow(
+          "id property is required for every item returned from generateImageMetadata",
+        );
+        // A valid result is still not a warm target.
+        await expect(
+          discover(servedUrl, "opengraph-image", {
+            ...config,
+            default: image,
+            generateImageMetadata: () => [{ id: "small" }],
+          }),
+        ).resolves.toEqual([]);
+        // At a static prefix, buildAppStaticPaths encodes each id's path
+        // (encodeURIComponent) before the config drops it, so an id no URL
+        // can encode fails; below `[lang]` it builds no path.
+        const loneSurrogate = discover(servedUrl, "opengraph-image", {
+          ...config,
+          default: image,
+          generateImageMetadata: () => [{ id: "\uD800" }],
+        });
+        if (servedUrl.startsWith("/[lang]")) await expect(loneSurrogate).resolves.toEqual([]);
+        else await expect(loneSurrogate).rejects.toThrow("URI malformed");
+      }
+
+      for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
+        const generateSitemaps = vi.fn(async () => {
+          throw new Error("generateSitemaps failed");
+        });
+        await expect(
+          discover(servedUrl, "sitemap", { ...config, default: () => [], generateSitemaps }),
+        ).rejects.toThrow("generateSitemaps failed");
+        expect(generateSitemaps).toHaveBeenCalledWith();
+        await expect(
+          discover(servedUrl, "sitemap", {
+            ...config,
+            default: () => [],
+            generateSitemaps: async () => undefined,
+          }),
+        ).rejects.toThrow("generateSitemaps() must return an array");
+        await expect(
+          discover(servedUrl, "sitemap", {
+            ...config,
+            default: () => [],
+            generateSitemaps: async () => [{ id: 0 }],
+          }),
+        ).resolves.toEqual([]);
+        // The same holds for an id the served paths leave out (`/`).
+        const loneSurrogate = discover(servedUrl, "sitemap", {
+          ...config,
+          default: () => [],
+          generateSitemaps: async () => [{ id: "a/\uD800" }],
+        });
+        if (servedUrl.startsWith("/[lang]")) await expect(loneSurrogate).resolves.toEqual([]);
+        else await expect(loneSurrogate).rejects.toThrow("URI malformed");
+      }
+    }
+  });
+
+  it("rejects edge metadata routes with a generator before running it", async () => {
+    // Next.js 16.2.7's collectAppRouteSegments throws `Edge runtime is not
+    // supported with \`generateStaticParams\`` for a route module with a
+    // generateStaticParams (its own or the metadata loader's), before
+    // buildAppStaticPaths runs it. Probed with webpack and Turbopack, below
+    // `[lang]` and at `/products/sitemap`: the build fails, the generator
+    // never runs. An edge `/gallery/icon` with its own generateStaticParams
+    // fails both builds too.
+    const discover = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+      enumerateDynamicPaths = true,
+    ) =>
+      getWarmableMetadataRoutes(
+        [
+          {
+            type,
+            isDynamic: true,
+            filePath: `/tmp/app${servedUrl}.tsx`,
+            routePrefix: "",
+            routeSegments: [],
+            servedUrl,
+            contentType: type === "sitemap" ? "application/xml" : "image/png",
+            module: { runtime: "edge", ...module },
+            ...(servedUrl.startsWith("/[lang]")
+              ? { patternParts: servedUrl.slice(1).replace("[lang]", ":lang").split("/") }
+              : {}),
+          },
+        ],
+        { enumerateDynamicPaths },
+      );
+    const image = async () => new Response("image");
+    const message = "Edge runtime is not supported with `generateStaticParams`.";
+
+    // The check reads config only, so traffic-aware warming (no enumeration)
+    // rejects these routes too; `experimental-edge` is vinext's edge alias.
+    for (const enumerateDynamicPaths of [true, false]) {
+      for (const runtime of ["edge", "experimental-edge"]) {
+        for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
+          const generateImageMetadata = vi.fn(() => [{ id: "small" }]);
+          await expect(
+            discover(
+              servedUrl,
+              "opengraph-image",
+              { runtime, default: image, generateImageMetadata },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateImageMetadata).not.toHaveBeenCalled();
+        }
+        for (const servedUrl of ["/[lang]/sitemap.xml", "/products/sitemap.xml"]) {
+          const generateSitemaps = vi.fn(async () => [{ id: 0 }]);
+          await expect(
+            discover(
+              servedUrl,
+              "sitemap",
+              { runtime, default: () => [], generateSitemaps },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateSitemaps).not.toHaveBeenCalled();
+        }
+        // The route's own generateStaticParams, below `[lang]` or at a static
+        // prefix (the metadata loader re-exports it).
+        for (const servedUrl of ["/[lang]/icon", "/icon"]) {
+          const generateStaticParams = vi.fn(() => [{ lang: "en" }]);
+          await expect(
+            discover(
+              servedUrl,
+              "icon",
+              { runtime, default: image, generateStaticParams },
+              enumerateDynamicPaths,
+            ),
+          ).rejects.toThrow(message);
+          expect(generateStaticParams).not.toHaveBeenCalled();
+        }
+      }
+    }
+
+    // The Node.js runtime still runs them.
+    const nodeIcon = { runtime: "nodejs", default: image, generateStaticParams: () => [] };
+    await expect(
+      discover("/[lang]/icon", "icon", {
+        ...nodeIcon,
+        generateStaticParams: () => [{ lang: "en" }],
+      }),
+    ).resolves.toEqual([{ routePattern: "/:lang/icon", staticParams: [{ lang: "en" }] }]);
+    await expect(discover("/icon", "icon", nodeIcon)).resolves.toEqual([
+      { routePattern: "/icon", paths: ["/icon"] },
+    ]);
+  });
+
   it("serves the sitemap children an iterable generateSitemaps result lists", async () => {
     // Next.js' generated sitemap GET reads generateSitemaps() with for...of,
     // as its generateStaticParams does.
@@ -426,13 +715,15 @@ describe("handleMetadataRouteRequest", () => {
       contentType: "application/xml",
       module: {
         default: () => [{ url: "https://example.com/a" }],
-        generateSitemaps: async () => new Set([{ id: "a" }, { id: "b" }]),
+        generateSitemaps: vi.fn(async () => new Set([{ id: "a" }, { id: "b" }])),
       },
     } satisfies MetadataFileRoute;
     const request = (cleanPathname: string) =>
       handleMetadataRouteRequest({ cleanPathname, makeThenableParams, metadataRoutes: [route] });
 
     expect((await request("/sitemap/b.xml"))?.status).toBe(200);
+    // Next.js' generated GET calls generateSitemaps() with no arguments.
+    expect(route.module.generateSitemaps).toHaveBeenCalledWith();
     expect((await request("/sitemap/c.xml"))?.status).toBe(404);
     await expect(
       handleMetadataRouteRequest({

@@ -1,7 +1,9 @@
 import { ImageResponse } from "next/og";
 
 export async function generateImageMetadata({ params }: { params: Promise<{ slug: string[] }> }) {
-  const { slug } = await params;
+  // Build-time discovery runs this with no params, as `next build` does for a
+  // generator below a dynamic segment.
+  const { slug = [] } = await params;
   const prefix = slug.join("-");
 
   return [

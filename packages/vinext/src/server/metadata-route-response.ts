@@ -12,6 +12,7 @@ import {
   type SitemapEntry,
 } from "./metadata-routes.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import { isEdgeRuntime } from "./app-segment-config.js";
 import {
   closeAfterResponse,
   createRequestContext,
@@ -77,7 +78,7 @@ import { staticParamsToJson } from "./prerender-static-params-json.js";
 import { decodeMatchedParams, normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 type AppPageParams = Record<string, string | string[]>;
-type MetadataRouteFunction = (props: Record<string, unknown>) => unknown;
+type MetadataRouteFunction = (props?: Record<string, unknown>) => unknown;
 type MetadataRouteMakeThenableParams = (params: AppPageParams) => unknown;
 type MetadataRouteCacheGetter = (key: string) => Promise<ISRCacheEntry | null>;
 type MetadataRouteCacheSetter = (
@@ -144,7 +145,9 @@ export type PrerenderableMetadataRoute = {
  */
 export type WarmableMetadataRoute = { routePattern: string; search?: string } & (
   | { paths: string[] }
-  | { staticParams: unknown }
+  // validateOnly: the build checks the params as Next.js does, but warms none
+  // of their paths (a route with dynamic config).
+  | { staticParams: unknown; validateOnly?: true }
 );
 
 type RenderedMetadataRoute = {
@@ -182,7 +185,8 @@ function readFunction(
   if (typeof value !== "function") {
     return null;
   }
-  const fn: MetadataRouteFunction = (props) => Reflect.apply(value, module, [props]);
+  // Forward the arguments as given: Next.js calls generateSitemaps() with none.
+  const fn: MetadataRouteFunction = (...args) => Reflect.apply(value, module, args);
   if (Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true) {
     Reflect.set(fn, USE_CACHE_FUNCTION_SYMBOL, true);
   }
@@ -320,7 +324,7 @@ export async function getPrerenderableMetadataRoutePaths(
     }
 
     const generateSitemaps = functions.generateSitemaps;
-    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps({}), true);
+    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
     for (const path of generatedSitemapPaths(route, sitemaps)) {
       paths.push({
         path,
@@ -371,31 +375,52 @@ function generatorItems(result: unknown, generator: string): Iterable<unknown> {
   return result as Iterable<unknown>;
 }
 
+/**
+ * The ids a generator returned, checked as Next.js' generated
+ * generateStaticParams checks them. Below a dynamic segment, that is all
+ * Next.js does with them: buildAppStaticPaths builds no path, as the segment's
+ * param is missing.
+ */
+function generatedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids: string[] = [];
+  for (const item of generatorItems(result, generator)) {
+    if (!isObject(item) || Reflect.get(item, "id") == null) {
+      throw new Error(`id property is required for every item returned from ${generator}`);
+    }
+    ids.push(String(Reflect.get(item, "id")));
+  }
+  return ids;
+}
+
+/**
+ * The ids below a static prefix. buildAppStaticPaths encodes each one's path
+ * (encodeURIComponent), whichever are served and whatever the route's config,
+ * so an id no URL can encode fails the build.
+ */
+function prefixedGeneratedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids = generatedIds(result, generator);
+  for (const id of ids) encodeURIComponent(id);
+  return ids;
+}
+
 function generatedSitemapPaths(route: MetadataRuntimeRoute, entries: unknown): string[] {
   const sitemapPrefix = route.servedUrl.slice(0, -4);
-  const paths: string[] = [];
-  for (const entry of generatorItems(entries, "generateSitemaps")) {
-    if (!isObject(entry) || Reflect.get(entry, "id") == null) {
-      throw new Error("id property is required for every item returned from generateSitemaps");
-    }
-    const id = String(Reflect.get(entry, "id"));
-    if (!id || id.includes("/")) continue;
-    paths.push(`${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
-  }
-  return paths;
+  return prefixedGeneratedIds(entries, "generateSitemaps")
+    .filter((id) => id && !id.includes("/"))
+    .map((id) => `${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
 }
 
 function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown): string[] {
-  const paths: string[] = [];
-  for (const item of generatorItems(imageMetadata, "generateImageMetadata")) {
-    if (!isObject(item) || Reflect.get(item, "id") == null) {
-      throw new Error("id property is required for every item returned from generateImageMetadata");
-    }
-    // The request handler serves only valid ids (findGeneratedImageId).
-    const id = String(Reflect.get(item, "id"));
-    if (isValidMetadataImageId(id)) paths.push(`${route.servedUrl}/${id}`);
-  }
-  return paths;
+  // The request handler serves only valid ids (findGeneratedImageId).
+  return prefixedGeneratedIds(imageMetadata, "generateImageMetadata")
+    .filter(isValidMetadataImageId)
+    .map((id) => `${route.servedUrl}/${id}`);
 }
 
 /**
@@ -408,7 +433,8 @@ function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown
  * (collectAppRouteSegments reads no page or layout).
  * `generateSitemaps` and `generateImageMetadata` give the ids below a static
  * prefix; under a dynamic segment their ids lack the segment's params, so none
- * is prerendered. Probed on next@16.2.7 with webpack and Turbopack.
+ * is prerendered, but the generator still runs and its errors fail discovery.
+ * Probed on next@16.2.7 with webpack and Turbopack.
  *
  * Without `enumerateDynamicPaths` (traffic-aware warming), a route whose paths
  * need generating is skipped.
@@ -432,9 +458,31 @@ export async function getWarmableMetadataRoutes(
       routes.push({ ...base, paths: [route.servedUrl] });
       continue;
     }
-    if (route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0) continue;
     const functions = getMetadataRouteFunctions(route);
     if (!functions.defaultExport) continue;
+    // Dynamic config keeps a route from being prerendered, but Next.js still
+    // runs its generators below (isPageStatic calls buildAppStaticPaths for
+    // every dynamic route whatever its config).
+    const forceDynamic =
+      route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0;
+
+    // Next.js fails the build for an edge route whose module has a
+    // generateStaticParams, its own (re-exported by the metadata loader, at a
+    // static prefix too) or the one the loader adds for generateSitemaps /
+    // generateImageMetadata, before running it: collectAppRouteSegments'
+    // attach (build/segment-config/app/app-segments.ts). This reads config
+    // only, so it holds without enumeration too.
+    const hasStaticParamsGenerator =
+      (route.type === "sitemap" && functions.generateSitemaps) ||
+      functions.generateImageMetadata ||
+      functions.generateStaticParams;
+    const runtime = route.module?.runtime;
+    if (
+      hasStaticParamsGenerator &&
+      isEdgeRuntime(typeof runtime === "string" ? runtime : undefined)
+    ) {
+      throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+    }
 
     const generatesPaths =
       (route.type === "sitemap" && functions.generateSitemaps) ||
@@ -444,17 +492,21 @@ export async function getWarmableMetadataRoutes(
     // listed; generating the others' paths is left to request time.
     if (generatesPaths && !options.enumerateDynamicPaths) continue;
 
+    // Below a dynamic segment, Next.js still runs the generator through the
+    // generateStaticParams its metadata loader adds, with `{}` as no parent
+    // provides params (build/static-paths/app.ts buildAppStaticPaths), so its
+    // errors fail the build; its ids lack the segment's params, so no path is
+    // listed.
     if (route.type === "sitemap" && functions.generateSitemaps) {
-      if (route.patternParts) continue;
       const generateSitemaps = functions.generateSitemaps;
-      const sitemaps = await runMetadataRouteGenerator(
-        route,
-        async () => generateSitemaps({}),
-        true,
-      );
-      routes.push({ ...base, paths: generatedSitemapPaths(route, sitemaps) });
+      const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
+      if (route.patternParts) {
+        generatedIds(sitemaps, "generateSitemaps");
+      } else {
+        const paths = generatedSitemapPaths(route, sitemaps);
+        if (!forceDynamic) routes.push({ ...base, paths });
+      }
     } else if (functions.generateImageMetadata) {
-      if (route.patternParts) continue;
       // Next.js's generated generateStaticParams passes its plain params.
       const generateImageMetadata = functions.generateImageMetadata;
       const imageMetadata = await runMetadataRouteGenerator(
@@ -462,7 +514,12 @@ export async function getWarmableMetadataRoutes(
         async () => generateImageMetadata({ params: {} }),
         true,
       );
-      routes.push({ ...base, paths: generatedImagePaths(route, imageMetadata) });
+      if (route.patternParts) {
+        generatedIds(imageMetadata, "generateImageMetadata");
+      } else {
+        const paths = generatedImagePaths(route, imageMetadata);
+        if (!forceDynamic) routes.push({ ...base, paths });
+      }
     } else if (route.patternParts) {
       const generateStaticParams = functions.generateStaticParams;
       if (!generateStaticParams) continue;
@@ -471,8 +528,12 @@ export async function getWarmableMetadataRoutes(
       );
       // JSON drops an undefined value, so send null to keep the route named in
       // the discovery error, and mark a present undefined param.
-      routes.push({ ...base, staticParams: staticParamsToJson(staticParams) ?? null });
-    } else {
+      routes.push({
+        ...base,
+        staticParams: staticParamsToJson(staticParams) ?? null,
+        ...(forceDynamic ? { validateOnly: true as const } : {}),
+      });
+    } else if (!forceDynamic) {
       routes.push({ ...base, paths: [route.servedUrl] });
     }
   }
@@ -876,7 +937,7 @@ async function handleGeneratedSitemap(
     return null;
   }
 
-  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps({}), rawId);
+  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps(), rawId);
   if (!matchedId) {
     return notFoundResponse();
   }
