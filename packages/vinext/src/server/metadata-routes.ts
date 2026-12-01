@@ -651,11 +651,13 @@ export type MetadataFileMatch = {
  * builds every dynamic metadata pattern from `pageExtensions`, so a file whose
  * extension is not a page extension is no metadata route.
  *
- * A page extension wins over a static one (`robots.txt` with `txt`, or
- * `favicon.ico` with `ico`, is a route handler), as `isDynamicRouteExtension`
- * is `pageExtensions.includes(ext)` in Next.js `createAppRouteCode`
+ * A page extension wins over a static one (`robots.txt` with `txt` is a route
+ * handler), as `isDynamicRouteExtension` is `pageExtensions.includes(ext)` in
+ * Next.js `createAppRouteCode`
  * (packages/next/src/build/webpack/loaders/next-app-loader/create-app-route-code.ts).
- * `favicon` has no code-generated variant: only `favicon.ico` matches it.
+ * Known limitation: `favicon.ico` stays a static file even with `ico` as a
+ * page extension, because vinext has no dynamic favicon route (head links,
+ * image metadata) and Vite loads `.ico` imports as assets.
  */
 export function matchMetadataFile(
   metaType: string,
@@ -665,10 +667,9 @@ export function matchMetadataFile(
   const config = METADATA_FILE_MAP[metaType];
   if (!config) return null;
 
-  for (const extension of pageExtensions) {
+  for (const extension of config.canBeDynamic ? pageExtensions : []) {
     const ext = `.${extension}`;
     if (!fileName.endsWith(ext)) continue;
-    if (!config.canBeDynamic && !config.staticExtensions.includes(ext)) continue;
     const routeBaseName = matchMetadataFileBaseName(metaType, fileName.slice(0, -ext.length));
     if (routeBaseName) return { routeBaseName, ext, isDynamic: true };
   }

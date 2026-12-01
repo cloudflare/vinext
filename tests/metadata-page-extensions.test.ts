@@ -103,10 +103,12 @@ describe("scanMetadataFiles page extensions that are also static extensions", ()
       .map((route) => `${route.servedUrl} ${route.isDynamic ? "dynamic" : "static"}`)
       .sort();
 
-  it("treats robots.txt and favicon.ico as route handlers when txt and ico are page extensions", () => {
+  it("treats robots.txt as a route handler when txt is a page extension", () => {
     invalidateMetadataFileCache();
+    // favicon.ico stays static even with `ico`: vinext has no dynamic favicon
+    // route (a known limitation; Next.js would run it through its loader).
     expect(scan(["tsx", "txt", "ico"])).toEqual([
-      "/favicon.ico dynamic",
+      "/favicon.ico static",
       "/icon.png static",
       "/robots.txt dynamic",
     ]);
