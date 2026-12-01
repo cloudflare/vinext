@@ -580,6 +580,48 @@ describe("App prerender endpoint helpers", () => {
     expect(generateStaticParams.mock.calls[0]?.[0]).toHaveProperty("params.locale");
   });
 
+  // Next.js passes a layout's params to the child generateStaticParams as
+  // they are, valid or not (build/static-paths/app.ts
+  // generateRouteStaticParams), and validateParams then rejects the composed
+  // set. A value JSON can't carry reaches the child as one of the same type.
+  for (const [type, value] of [
+    ["function", () => "en"],
+    ["symbol", Symbol("en")],
+    ["bigint", 1n],
+    ["object", { lang: "en" }],
+  ] as const) {
+    it(`passes a parent's ${type} param to generateStaticParams`, async () => {
+      const generateStaticParams = vi.fn((_input: { params: Record<string, unknown> }) => [
+        { slug: "a" },
+      ]);
+      const parentParams = staticParamsFromJson(
+        JSON.parse(JSON.stringify(staticParamsToJson([{ lang: value }]))),
+      ) as [Record<string, unknown>];
+      const search = new URLSearchParams({
+        pattern: "/:lang/:slug",
+        parentParams: JSON.stringify(paramsToJson(parentParams[0])),
+      });
+      const response = await handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/static-params?${search}`),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/:lang/:slug": generateStaticParams },
+        },
+      );
+      expect(typeof generateStaticParams.mock.calls[0]?.[0].params.lang).toBe(type);
+      const childSets = staticParamsFromJson(JSON.parse(await response!.text())) as object[];
+      expect(() =>
+        routeStaticParamSets(
+          { pattern: "/:lang/:slug" },
+          childSets.map((childParams) => ({ ...parentParams[0], ...childParams })),
+        ),
+      ).toThrow(
+        `A required parameter (lang) was not provided as a string received ${type} in generateStaticParams for /[lang]/[slug]`,
+      );
+    });
+  }
+
   it("returns no content when the requested prerender function is absent", async () => {
     const staticParamsResponse = await handleAppPrerenderEndpoint(
       new Request("http://localhost/__vinext/prerender/static-params?pattern=/missing"),
