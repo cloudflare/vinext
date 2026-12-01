@@ -509,7 +509,8 @@ function getSocialImageMergePosition(
  * files show.
  *
  * `walked` are the files of every directory the walk steps through, at or
- * above a source's: collectStaticImagesFiles runs all of them before merging,
+ * above a source's or on the route's own path down to its leaf:
+ * collectStaticImagesFiles runs all of them before merging,
  * so each dynamic one's generateImageMetadata() runs even when replaced.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
@@ -536,10 +537,16 @@ function selectSocialRoutes(
     return { selected, walked: selected };
   }
 
-  const walked = routes.filter((route) =>
-    sources.some((source) =>
-      routeSegmentsApply(getSourceDirectory(source), route.routeSegments ?? []),
-    ),
+  // The route's own directories are walked down to its leaf even without a
+  // source there, as a fallback head's leaf can be (the error convention
+  // merges after them); a slot's only where it has a source.
+  const routeSegments = options?.routeSegments;
+  const walked = routes.filter(
+    (route) =>
+      (routeSegments && routeSegmentsApply(routeSegments, route.routeSegments ?? [])) ||
+      sources.some((source) =>
+        routeSegmentsApply(getSourceDirectory(source), route.routeSegments ?? []),
+      ),
   );
 
   const position = (route: MetadataFileRoute) =>
@@ -827,7 +834,8 @@ type SocialHeadData = {
  * a segment's resolveStaticMetadata() before it walks below it, so an earlier
  * segment's rejection is the one the head fails with, and stops the
  * generators after it. A directory's own files run together. A directory
- * steps in at the first source at or below it, the shallower first.
+ * steps in at the first source at or below it, the shallower first, and one
+ * with none, below the route's last source, after them all.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function resolveWalkedSocialFiles(
@@ -839,8 +847,13 @@ async function resolveWalkedSocialFiles(
   if (!sources) return;
   await resolveSocialFilesInOrder(
     routes,
-    (segments) =>
-      sources.findIndex((source) => routeSegmentsApply(getSourceDirectory(source), segments)),
+    (segments) => {
+      // A leaf directory with no source at or below it steps in last.
+      const step = sources.findIndex((source) =>
+        routeSegmentsApply(getSourceDirectory(source), segments),
+      );
+      return step === -1 ? sources.length : step;
+    },
     params,
     cache,
   );

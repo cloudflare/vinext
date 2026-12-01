@@ -464,6 +464,33 @@ it("the not-found head: the root not-found merges the root file again after a ne
   );
 });
 
+// Next.js's collectMetadata resolves every tree node's files down to the leaf
+// before it appends the error convention, so a leaf file with no source of its
+// own still runs, and rejects the head, though the not-found replaces it.
+it("the not-found head: a leaf file without a source still runs and rejects the head", async () => {
+  const error = new Error("leaf image metadata boom");
+  const generateImageMetadata = vi.fn(() => {
+    throw error;
+  });
+
+  await expect(
+    resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { openGraph: { title: "Not found" } } }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions: [0],
+      metadataRoutes: [dynamicOpenGraphFile(["a", "b"], generateImageMetadata)],
+      params: {},
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    }),
+  ).rejects.toBe(error);
+  expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+});
+
 // The error convention merges at the leaf, after the slot's own directory, and
 // carries only its own segment's files, so its `openGraph` replaces a slot file.
 it("the not-found head: the root not-found's openGraph replaces a slot root's file", async () => {
