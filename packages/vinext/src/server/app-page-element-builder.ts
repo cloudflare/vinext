@@ -18,6 +18,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
@@ -575,6 +576,7 @@ export async function buildPageElements<
           pageModule: effectivePageModule ?? null,
           params: effectiveParams,
           routeSegments: opts?.interceptSourcePageSegments ?? route.routeSegments ?? [],
+          slotSegments: resolveSiblingInterceptSlotSegments(opts?.interceptSourcePageSegments),
         },
         ...(opts?.interceptNotFound
           ? {

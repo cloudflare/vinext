@@ -35,6 +35,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   resolveAppPageHead,
   type ActiveParallelRouteHeadInput,
@@ -821,6 +822,9 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 pageModule: intercept?.interceptPage ?? null,
                 params: effectiveParams,
                 routeSegments: intercept?.interceptSourcePageSegments ?? segments,
+                slotSegments: resolveSiblingInterceptSlotSegments(
+                  intercept?.interceptSourcePageSegments,
+                ),
               },
               ...(intercept?.interceptNotFound
                 ? {

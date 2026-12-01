@@ -385,6 +385,21 @@ export function resolveInterceptLayoutsBesidePage(
   return (layoutSegments ?? []).map((segments) => segments.length === branchSegments?.length);
 }
 
+/**
+ * A sibling intercept branch's place in the app tree, for file-based metadata:
+ * the folder of its interception marker, like `feed/(.)photo`. Its sources
+ * report the intercepting page's segments, below the marker's own files, so
+ * the branch is placed at its root, as a slot is at its `@name` folder.
+ */
+export function resolveSiblingInterceptSlotSegments(
+  sourcePageSegments: readonly string[] | null | undefined,
+): readonly string[] | undefined {
+  const markerIndex = sourcePageSegments?.findIndex((segment) => /^\(\.{1,3}\)/.test(segment));
+  return sourcePageSegments && markerIndex !== undefined && markerIndex >= 0
+    ? sourcePageSegments.slice(0, markerIndex + 1)
+    : undefined;
+}
+
 export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHeadModule>(
   options: ResolveActiveParallelRouteHeadInputsOptions<TModule>,
 ): ActiveParallelRouteHeadInput<TModule>[] {

@@ -1184,6 +1184,65 @@ describe("buildPageElements", () => {
     expect((notFound.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
   });
 
+  // Next.js merges app/feed/(.)photo/opengraph-image.png with the (.)photo
+  // layout, after that layout's metadataBase, though the intercepting page is
+  // a segment below it.
+  it("resolves a sibling intercept's file images against the intercept layout's metadataBase", async () => {
+    const elements = await buildPageElements({
+      ...createBaseOptions({
+        route: createSyntheticRoute({
+          layouts: [
+            {
+              default: () => null,
+              metadata: { metadataBase: new URL("https://root.example") },
+            } as AppPageModule,
+          ],
+          layoutTreePositions: [0],
+          page: createSyntheticPageModule(() => null),
+          routeSegments: ["feed"],
+          pattern: "/feed",
+        }),
+        routePath: "/feed/photo/1",
+        opts: {
+          interceptBranchSegments: ["(.)photo", "[id]"],
+          interceptLayouts: [
+            {
+              default: () => null,
+              metadata: { metadataBase: new URL("https://photo.example") },
+            } as AppPageModule,
+          ],
+          interceptLayoutSegments: [["(.)photo"]],
+          interceptPage: {
+            default: () => null,
+            generateMetadata: () => ({ title: "Photo" }),
+          } as AppPageModule,
+          interceptParams: { id: "1" },
+          interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          interceptSourcePageSegments: ["feed", "(.)photo", "[id]"],
+        },
+      }),
+      applyFileBasedMetadata,
+      metadataRoutes: [
+        {
+          contentType: "image/png",
+          filePath: "/app/feed/(.)photo/opengraph-image.png",
+          headData: { href: "/feed/photo/opengraph-image.png", kind: "openGraph" },
+          isDynamic: false,
+          routePrefix: "/feed/photo",
+          routeSegments: ["feed", "(.)photo"],
+          servedUrl: "/feed/photo/opengraph-image.png",
+          type: "opengraph-image",
+        },
+      ],
+    } as Parameters<typeof buildPageElements>[0]);
+    const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
+      .metadata) as { openGraph?: { images?: readonly { url: unknown }[] } } | null;
+
+    expect(metadata?.openGraph?.images).toEqual([
+      expect.objectContaining({ url: "https://photo.example/feed/photo/opengraph-image.png" }),
+    ]);
+  });
+
   it("wraps a sibling intercepting page and its head's outlet in each of its own error boundaries", async () => {
     // Next.js renders app/feed/(.)photo/error.tsx inside the (.)photo layout,
     // and app/feed/(.)photo/[id]/error.tsx inside that, which also catches the
