@@ -95,25 +95,24 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundaryModule = options.boundaryModule;
   let activeBoundaryParams = options.boundaryParams;
   let activeBoundaryRouteSegments = options.boundaryRouteSegments ?? [];
+  // A slot's not-found convention sits in the slot's branch, so file-based
+  // metadata places it by the slot's own place in the tree, as its layouts.
+  let activeBoundarySlotSegments: readonly string[] | null | undefined;
+  const createBoundarySource = (module: TModule): OrderedAppPageMetadataSource<TModule> => ({
+    includeWhenEmpty: true,
+    module,
+    moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
+    params: activeBoundaryParams,
+    routeSegments: activeBoundaryRouteSegments,
+    ...(activeBoundarySlotSegments ? { slotSegments: activeBoundarySlotSegments } : {}),
+  });
   const appendFallbackLeaf = () => {
     if (fallbackLeafMode === "final") {
       plan.push({ kind: "fallback-leaf" });
       return;
     }
     if (!activeBoundaryModule) return;
-    plan.push({
-      kind: "source",
-      source: {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
-    });
+    plan.push({ kind: "source", source: createBoundarySource(activeBoundaryModule) });
   };
 
   if (!options.primaryParallelBranch) {
@@ -174,6 +173,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRoutePrefix,
         ...parallelModuleRouteSegments,
       ];
+      activeBoundarySlotSegments = parallelRoute.slotSegments;
     }
     appendFallbackLeaf();
   }
@@ -181,18 +181,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   return plan.flatMap((item) => {
     if (item.kind === "source") return [item.source];
     if (!activeBoundaryModule) return [];
-    return [
-      {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
-    ];
+    return [createBoundarySource(activeBoundaryModule)];
   });
 }
 

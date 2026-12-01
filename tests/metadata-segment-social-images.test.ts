@@ -223,6 +223,56 @@ describe("per-segment social image resolution", () => {
     },
   );
 
+  // A slot's own not-found convention, once it is the active boundary, is a
+  // source of the slot's branch: its metadataBase reaches the slot's file
+  // images and never the primary branch's.
+  it("resolves a slot's file images against the slot not-found's own metadataBase", async () => {
+    const routeSegments = ["dashboard", "photo"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: {
+          layoutIndex: 0,
+          notFound: { metadata: { metadataBase: new URL("https://modal-missing.example") } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Photo" } },
+          routeSegments: ["photo"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: routeSegments,
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [
+        socialFile("opengraph-image", ["dashboard", "@modal", "photo"]),
+        socialFile("twitter-image", ["dashboard", "photo"]),
+      ],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/photo",
+      routePath: "/dashboard/photo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://modal-missing.example/dashboard/photo/opengraph-image.png">',
+    );
+    expect(html).toContain(
+      '<meta name="twitter:image" content="https://dashboard.example/dashboard/photo/twitter-image.png">',
+    );
+  });
+
   it("keeps a slot page's metadataBase off the other branch's file images", async () => {
     const routeSegments = ["dashboard"];
     const layoutTreePositions = [1];
