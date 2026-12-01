@@ -514,6 +514,26 @@ describe("handleMetadataRouteRequest", () => {
     const image = async () => new Response("image");
 
     for (const config of [{ dynamic: "force-dynamic" }, { revalidate: 0 }]) {
+      // The route's own generateStaticParams runs too (`Failed to collect page
+      // data for /[lang]/icon`), and the build checks its params without
+      // warming their paths.
+      const generateStaticParams = vi.fn(() => {
+        throw new Error("generateStaticParams failed");
+      });
+      await expect(
+        discover("/[lang]/icon", "icon", { ...config, default: image, generateStaticParams }),
+      ).rejects.toThrow("generateStaticParams failed");
+      expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
+      await expect(
+        discover("/[lang]/icon", "icon", {
+          ...config,
+          default: image,
+          generateStaticParams: () => [{ lang: "en" }],
+        }),
+      ).resolves.toEqual([
+        { routePattern: "/:lang/icon", staticParams: [{ lang: "en" }], validateOnly: true },
+      ]);
+
       for (const servedUrl of ["/[lang]/opengraph-image", "/gallery/opengraph-image"]) {
         const generateImageMetadata = vi.fn(() => {
           throw new Error("generateImageMetadata failed");

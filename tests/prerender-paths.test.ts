@@ -1150,6 +1150,7 @@ describe("prerender path manifest", () => {
       "app/blog/[slug]/opengraph-image.tsx",
       "export function generateStaticParams() { return []; }\nexport default function Image() {}",
     );
+    let invalidValidateOnlyParams = false;
     const fetchMock = vi.mocked(fetch);
     const defaultFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input, init) => {
@@ -1182,6 +1183,12 @@ describe("prerender path manifest", () => {
           {
             routePattern: "/feed/(.):id/opengraph-image-abc",
             staticParams: [{ id: "7" }, { id: "a b" }],
+          },
+          // Dynamic config: its params are checked, but no path is warmed.
+          {
+            routePattern: "/tags/:tag/icon",
+            staticParams: invalidValidateOnlyParams ? [{ tag: 1 }] : [{ tag: "news" }],
+            validateOnly: true,
           },
         ]);
       }
@@ -1243,6 +1250,19 @@ describe("prerender path manifest", () => {
     );
     expect(new Headers(metadataRequest?.[1]?.headers).get("x-vinext-prerender-secret")).toBe(
       "staged-discovery-secret",
+    );
+
+    // Next.js' build (16.2.7, webpack and Turbopack) checks a force-dynamic
+    // route's params too: `A required parameter (tag) was not provided as a
+    // string received number in generateStaticParams for /[tag]/icon`.
+    invalidValidateOnlyParams = true;
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow(
+      "Failed to discover warmup path(s) for /tags/:tag/icon: A required parameter (tag) was not provided as a string received number",
     );
   });
 

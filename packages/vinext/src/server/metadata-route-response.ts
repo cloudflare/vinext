@@ -144,7 +144,9 @@ export type PrerenderableMetadataRoute = {
  */
 export type WarmableMetadataRoute = { routePattern: string; search?: string } & (
   | { paths: string[] }
-  | { staticParams: unknown }
+  // validateOnly: the build checks the params as Next.js does, but warms none
+  // of their paths (a route with dynamic config).
+  | { staticParams: unknown; validateOnly?: true }
 );
 
 type RenderedMetadataRoute = {
@@ -485,8 +487,6 @@ export async function getWarmableMetadataRoutes(
         const paths = generatedImagePaths(route, imageMetadata);
         if (!forceDynamic) routes.push({ ...base, paths });
       }
-    } else if (forceDynamic) {
-      continue;
     } else if (route.patternParts) {
       const generateStaticParams = functions.generateStaticParams;
       if (!generateStaticParams) continue;
@@ -495,8 +495,12 @@ export async function getWarmableMetadataRoutes(
       );
       // JSON drops an undefined value, so send null to keep the route named in
       // the discovery error, and mark a present undefined param.
-      routes.push({ ...base, staticParams: staticParamsToJson(staticParams) ?? null });
-    } else {
+      routes.push({
+        ...base,
+        staticParams: staticParamsToJson(staticParams) ?? null,
+        ...(forceDynamic ? { validateOnly: true as const } : {}),
+      });
+    } else if (!forceDynamic) {
       routes.push({ ...base, paths: [route.servedUrl] });
     }
   }

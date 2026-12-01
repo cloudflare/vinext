@@ -1191,7 +1191,11 @@ async function collectMetadataRoutePaths(options: {
           throw new Error(`generateStaticParams must return an array for ${routePattern}.`);
         }
         const staticParams = staticParamsFromJson(entry.staticParams) as unknown[];
-        for (const params of routeStaticParamSets({ pattern: routePattern }, staticParams)) {
+        const paramSets = routeStaticParamSets({ pattern: routePattern }, staticParams);
+        // A route with dynamic config: Next.js checks its params but
+        // prerenders none of its paths.
+        if (entry.validateOnly === true) continue;
+        for (const params of paramSets) {
           addMetadataPath(buildUrlFromParams(routePattern, params), route);
         }
         continue;
