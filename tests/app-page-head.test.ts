@@ -203,6 +203,7 @@ describe("app page head resolution", () => {
         description: "tag next,vinext",
         images: ["/root-og.png", "/nested-og.png"],
         title: "Post | Root",
+        url: null,
       },
       title: "Post | Root",
       twitter: {
@@ -501,6 +502,68 @@ describe("app page head resolution", () => {
       alternates: expect.objectContaining({ canonical: { url: "https://base.test/b#x/" } }),
       itunes: { appId: "1", appArgument: "https://base.test/a#?h" },
     });
+  });
+
+  it("gives parent a null openGraph url when the segment's openGraph has none", async () => {
+    // Next.js's resolveOpenGraph sets `url` to `null` when the value has none.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-opengraph.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [{ metadata: { openGraph: { siteName: "Site" } } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    expect(parentMetadata?.openGraph).toMatchObject({ siteName: "Site", url: null });
+  });
+
+  it("joins a protocol-relative metadata URL to the metadataBase path, as Next.js does", async () => {
+    // Next.js's resolveUrl tries `new URL(url)` without a base first; a
+    // protocol-relative string fails it, so it joins with metadataBase.pathname.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://base.test/base/"),
+            alternates: { canonical: "//cdn.test/path" },
+            openGraph: { url: "//cdn.test/og" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://base.test/base/cdn.test/path" },
+      }),
+      openGraph: expect.objectContaining({ url: "https://base.test/base/cdn.test/og" }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
   });
 
   it("resolves viewport descriptors with parent chaining", async () => {
@@ -903,6 +966,7 @@ describe("app page head resolution", () => {
       openGraph: {
         description: "Root description",
         title: "Slot OG title",
+        url: null,
       },
       title: "Page title",
       twitter: {
@@ -1429,6 +1493,7 @@ describe("app page head resolution", () => {
       openGraph: {
         description: "Primary page",
         title: "Slot OG title",
+        url: null,
       },
       title: "Slot page title",
       twitter: {
@@ -1799,7 +1864,7 @@ describe("app page head resolution", () => {
       "Child | TW",
     ]);
     expect(seenTitles.at(-1)).toEqual([
-      { title: { absolute: "OG Default", template: "%s | OG" } },
+      { title: { absolute: "OG Default", template: "%s | OG" }, url: null },
       { title: { absolute: "TW Default", template: "%s | TW" } },
     ]);
     // `/social/inherit`: a page without them shows the layout's defaults.

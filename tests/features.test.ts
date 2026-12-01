@@ -2495,7 +2495,7 @@ describe("metadata title templates", () => {
     // openGraph from layout should be inherited if page doesn't override it.
     // Next.js postProcessMetadata also fills openGraph.description from
     // metadata.description when absent.
-    expect(result.openGraph).toEqual({ title: "OG Layout", description: "From page" });
+    expect(result.openGraph).toEqual({ title: "OG Layout", description: "From page", url: null });
   });
 
   it("simple string title without template passes through", () => {
@@ -2606,7 +2606,7 @@ describe("metadata title templates", () => {
     // template does not wrap the later slot title.
     expect(result).toEqual({
       description: "Page",
-      openGraph: { title: "Slot OG title" },
+      openGraph: { title: "Slot OG title", url: null },
       title: "Slot | Root",
     });
   });
@@ -2634,6 +2634,7 @@ describe("metadata segment merge", () => {
     ]);
     expect(result.openGraph).toEqual({
       title: "Child Page",
+      url: null,
     });
     expect(result.twitter?.images).toBeUndefined();
   });
@@ -2726,7 +2727,7 @@ describe("metadata segment merge", () => {
       { openGraph: { title: "OG Layout", siteName: "Site" } },
       { keywords: ["page"] },
     ]);
-    expect(result.openGraph).toEqual({ title: "OG Layout", siteName: "Site" });
+    expect(result.openGraph).toEqual({ title: "OG Layout", siteName: "Site", url: null });
   });
 
   it("inherits openGraph.description from metadata.description when missing", () => {
@@ -2737,6 +2738,7 @@ describe("metadata segment merge", () => {
     expect(result.openGraph).toEqual({
       title: "OG Layout",
       description: "Page desc",
+      url: null,
     });
   });
 

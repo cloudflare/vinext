@@ -762,8 +762,11 @@ function mergeEntries(
     }
     // The URL of Next.js's resolveOpenGraph.
     const openGraph = merged.openGraph;
-    if (url && openGraph?.url && Object.hasOwn(meta, "openGraph")) {
-      merged.openGraph = { ...openGraph, url: resolveCanonicalUrl(openGraph.url, url) };
+    if (url && openGraph && Object.hasOwn(meta, "openGraph")) {
+      merged.openGraph = {
+        ...openGraph,
+        url: openGraph.url ? resolveCanonicalUrl(openGraph.url, url) : null,
+      };
     }
     if (!entry.isPage) stashedTemplates = { ...titleTemplates };
   }
@@ -965,6 +968,14 @@ function formatResolvedMetadataUrl(url: URL): string {
 const TRAILING_SLASH_FILE_REGEX =
   /^(?:\/((?!\.well-known(?:\/.*)?)((?:[^/]+\/)*)([^/]+\.\w+)))(\/?|$)/i;
 
+function parseAbsoluteUrl(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
 function resolveMetadataUrl(
   url: string | URL,
   metadataBase: URL | null | undefined,
@@ -976,11 +987,12 @@ function resolveMetadataUrl(
   }
 
   try {
-    const isAbsolute = isAbsoluteOrProtocolRelativeUrl(value);
-    const composed = isAbsolute
-      ? new URL(value, metadataBase)
-      : new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
-    if (isAbsolute && composed.origin !== metadataBase.origin) {
+    // Like Next.js's resolveUrl, a value is absolute only when it parses
+    // without a base: a protocol-relative `//host/path` joins the base path.
+    const absolute = parseAbsoluteUrl(value);
+    const composed =
+      absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
+    if (absolute && composed.origin !== metadataBase.origin) {
       return value;
     }
     const result = formatResolvedMetadataUrl(composed);
