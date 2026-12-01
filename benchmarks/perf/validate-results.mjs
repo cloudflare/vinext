@@ -365,9 +365,10 @@ if (sourceEvent === "pull_request") {
   );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
   // Bind the artifact's PR number and commit to the trusted source run before
-  // anything below can end validation early.
+  // anything below can end validation early. A deleted fork leaves a closed
+  // PR with no head repository, which can't be bound.
   assert(
-    sourcePullRequest.head.repo.full_name === sourceRun.head_repository?.full_name,
+    sourcePullRequest.head.repo?.full_name === sourceRun.head_repository?.full_name,
     "Source run repository does not match PR",
   );
   assert(
@@ -377,6 +378,16 @@ if (sourceEvent === "pull_request") {
   assert(
     payload.run.commitSha === sourceRun.head_sha,
     "Performance commit SHA does not match workflow run",
+  );
+  // The run's `pull_requests` association empties once a PR merges, so bind a
+  // reused branch name by time instead: the source run started while this PR
+  // was open, never for an older PR from the same branch.
+  const runStartedAt = Date.parse(sourceRun.created_at);
+  assert(
+    Date.parse(sourcePullRequest.created_at) <= runStartedAt &&
+      (sourcePullRequest.closed_at == null ||
+        runStartedAt < Date.parse(sourcePullRequest.closed_at)),
+    "Source run did not start while the PR was open",
   );
   // A PR can merge, close or get a new push while its benchmarks run or this
   // publish job waits for a runner. Those results describe nothing anyone will
