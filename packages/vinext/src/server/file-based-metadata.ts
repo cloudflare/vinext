@@ -938,14 +938,26 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   );
-  const iconRoutes = selectLastMergedImageRoutes(
-    selectApplicableRoutes(metadataRoutes, "icon", routePath, params, routeSegments),
-    options,
-  ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
-  const appleRoutes = selectLastMergedImageRoutes(
-    selectApplicableRoutes(metadataRoutes, "apple", routePath, params, routeSegments),
-    options,
-  ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
+  const applicableIconRoutes = selectApplicableRoutes(
+    metadataRoutes,
+    "icon",
+    routePath,
+    params,
+    routeSegments,
+  );
+  const applicableAppleRoutes = selectApplicableRoutes(
+    metadataRoutes,
+    "apple",
+    routePath,
+    params,
+    routeSegments,
+  );
+  const iconRoutes = selectLastMergedImageRoutes(applicableIconRoutes, options).filter(
+    (route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata),
+  );
+  const appleRoutes = selectLastMergedImageRoutes(applicableAppleRoutes, options).filter(
+    (route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata),
+  );
   const applicableOpenGraphRoutes = selectApplicableRoutes(
     metadataRoutes,
     "openGraph",
@@ -967,15 +979,20 @@ export async function applyFileBasedMetadata(
     (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
   );
   // Next.js's collectMetadata resolves each item's image files, in
-  // loader-tree order and its openGraph files before its twitter files,
-  // before mergeStaticMetadata replaces an earlier item's. So a replaced
-  // slot's generateImageMetadata() still runs, before a later item's, and its
-  // errors still surface. Start the deepest applicable files too, in that
-  // order, through the head's cache, so the kept ones run once.
+  // loader-tree order and its icon, apple, openGraph then twitter files
+  // (resolveStaticMetadata), before mergeStaticMetadata replaces an earlier
+  // item's. So a replaced slot's generateImageMetadata() still runs, before a
+  // later item's, and its errors still surface. Start the deepest applicable
+  // files too, in that order, through the head's cache, so the kept ones run
+  // once.
   const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
   const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
-  const socialRoutes = [
+  const imageRoutes = [
     ...new Set([
+      ...keepDeepestRoutes(applicableIconRoutes),
+      ...iconRoutes,
+      ...keepDeepestRoutes(applicableAppleRoutes),
+      ...appleRoutes,
       ...keepDeepestRoutes(applicableOpenGraphRoutes),
       ...openGraphRoutes,
       ...keepDeepestRoutes(applicableTwitterRoutes),
@@ -983,12 +1000,12 @@ export async function applyFileBasedMetadata(
     ]),
   ];
   const sources = options?.metadataSources;
-  const orderedSocialRoutes = sources
-    ? socialRoutes
+  const orderedImageRoutes = sources
+    ? imageRoutes
         .map((route) => ({ order: getSocialImageMergeOrder(route, sources), route }))
         .sort((left, right) => left.order - right.order)
         .map(({ route }) => route)
-    : socialRoutes;
+    : imageRoutes;
   const manifestRoutes = selectAppRootRoutes(
     metadataRoutes,
     "manifest",
@@ -1000,19 +1017,19 @@ export async function applyFileBasedMetadata(
   const basePath = options?.basePath ?? "";
 
   const [
+    // The image routes, started first in merge order and read through the lists.
+    ,
     rawFaviconHeadData,
     rawIconHeadData,
     rawAppleHeadData,
-    // The social routes, started in merge order and read through the lists.
-    ,
     rawOpenGraphHeadData,
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
+    resolveHeadDataList(orderedImageRoutes, params, headDataCache),
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
-    resolveHeadDataList(iconRoutes, params, options?.headDataCache),
-    resolveHeadDataList(appleRoutes, params, options?.headDataCache),
-    resolveHeadDataList(orderedSocialRoutes, params, headDataCache),
+    resolveHeadDataList(iconRoutes, params, headDataCache),
+    resolveHeadDataList(appleRoutes, params, headDataCache),
     resolveSocialHeadDataList(openGraphRoutes, params, socialOptions, metadata),
     resolveSocialHeadDataList(twitterRoutes, params, socialOptions, metadata),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),

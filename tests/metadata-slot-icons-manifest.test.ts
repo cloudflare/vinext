@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
@@ -29,6 +29,25 @@ function metadataFile(
       kind === "manifest"
         ? { kind, href: servedUrl }
         : { kind, href: servedUrl, type: "image/png", sizes },
+  };
+}
+
+/** A dynamic icon or apple-icon file of a slot, with its own generateImageMetadata. */
+function generatedIcon(
+  type: "icon" | "apple-icon",
+  routeSegments: string[],
+  generateImageMetadata: () => unknown,
+): MetadataFileRoute {
+  const visibleSegments = routeSegments.filter((segment) => !segment.startsWith("@"));
+  return {
+    type,
+    isDynamic: true,
+    filePath: `/app/${routeSegments.join("/")}/${type}.tsx`,
+    routePrefix: `/${visibleSegments.join("/")}`,
+    routeSegments,
+    servedUrl: `/${[...visibleSegments, type].join("/")}`,
+    contentType: "image/png",
+    module: { default: () => null, generateImageMetadata },
   };
 }
 
@@ -153,6 +172,49 @@ describe("icon files of several loader-tree items", () => {
 
     expect(html).toContain('<link rel="icon" href="/dashboard/alpha-icon.png"');
     expect(html).not.toContain('href="/dashboard/icon.png"');
+  });
+
+  // collectMetadata awaits every loader-tree item's resolveStaticMetadata
+  // before mergeStaticMetadata replaces leafSegmentStaticIcons, so an earlier
+  // slot's icon generator still runs, and its error still surfaces.
+  it.each(["icon", "apple-icon"] as const)(
+    "still runs an earlier slot's replaced %s generateImageMetadata",
+    async (type) => {
+      const generateImageMetadata = vi.fn(() => {
+        throw new Error(`alpha ${type} generateImageMetadata failed`);
+      });
+
+      await expect(
+        resolveHead({
+          ...dashboard,
+          layoutModules: [{ metadata: {} }, { metadata: {} }],
+          metadataRoutes: [
+            generatedIcon(type, ["dashboard", "@alpha"], generateImageMetadata),
+            metadataFile(type, ["dashboard", "@beta"], `/dashboard/beta-${type}.png`),
+          ],
+        }),
+      ).rejects.toThrow(`alpha ${type} generateImageMetadata failed`);
+      expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("runs replaced and kept icon generators once each, in loader-tree order", async () => {
+    const calls: string[] = [];
+    const icon = (slot: string) =>
+      generatedIcon("icon", ["dashboard", `@${slot}`], () => {
+        calls.push(slot);
+        return [{ id: slot, size: { width: 16, height: 16 } }];
+      });
+
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [icon("beta"), icon("alpha")],
+    });
+
+    expect(calls).toEqual(["alpha", "beta"]);
+    expect(html).toContain('<link rel="icon" href="/dashboard/icon/beta"');
+    expect(html).not.toContain("/dashboard/icon/alpha");
   });
 
   it("renders no icon file when a layout sets icons", async () => {
