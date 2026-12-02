@@ -387,6 +387,34 @@ describe("applyFileBasedMetadata", () => {
     ]);
   });
 
+  // Next.js's mergeMetadata replaces the whole openGraph with the blog page's
+  // own, merged after the root file: the file's images go with it.
+  it("drops an ancestor's file under a later openGraph without images", async () => {
+    const pageMetadata: Metadata = { openGraph: { title: "Blog" } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/opengraph-image.png",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image.png",
+        contentType: "image/png",
+        headData: ogHeadData,
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(pageMetadata, "/blog", {}, routes, {
+      routeSegments: ["blog"],
+      metadataSources: [
+        { routeSegments: [], metadata: { title: "Root" } },
+        { routeSegments: ["blog"], metadata: pageMetadata },
+      ],
+    });
+
+    expect(result?.openGraph).toEqual({ title: "Blog" });
+  });
+
   // Next.js merges a directory's image files with that segment's layout and
   // page, resolved against the segment's effective metadataBase, so a deeper
   // segment's metadataBase never moves an ancestor's file image
