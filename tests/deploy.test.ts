@@ -87,7 +87,6 @@ import {
   createStaticFileSignal,
   resolvePublicFileRoute,
 } from "../packages/vinext/src/server/request-pipeline.js";
-import { normalizePathnameForRouteMatchStrict } from "../packages/vinext/src/routing/utils.js";
 import { domainCandidates, parseWranglerConfig } from "../packages/cloudflare/src/tpr.js";
 import {
   parseCdnWarmupDeploymentUrl,
@@ -2701,7 +2700,7 @@ describe("readPagesRouterEntrySource", () => {
     const assetUrlFor = async (pathname: string) => {
       const request = new Request(`https://example.com${pathname}?x=1`);
       const signal = resolvePublicFileRoute({
-        cleanPathname: normalizePathnameForRouteMatchStrict(new URL(request.url).pathname),
+        pathname: new URL(request.url).pathname,
         middlewareContext: { headers: null, status: null },
         publicFiles,
         request,
@@ -2721,6 +2720,10 @@ describe("readPagesRouterEntrySource", () => {
     expect(await assetUrlFor("/a%2520b.txt")).toBe("https://example.com/a%2520b.txt");
     expect(await assetUrlFor("/a%23b.txt")).toBe("https://example.com/a%23b.txt");
     expect(await assetUrlFor("/a%2523b.txt")).toBe("https://example.com/a%2523b.txt");
+    // public/a%23b.txt shares its route key with a missing public/a%2523b.txt,
+    // so this alias asks for that missing file, never for public/a%23b.txt.
+    expect(await assetUrlFor("/a%252523b.txt")).toBe("https://example.com/a%252523b.txt");
+    expect(await assetUrlFor("/x/..//a%20b.txt")).toBe("https://example.com/a%20b.txt");
     expect(await assetUrlFor("/a%3Fb.txt")).toBe("https://example.com/a%3Fb.txt");
     expect(await assetUrlFor("/100%25.txt")).toBe("https://example.com/100%25.txt");
   });

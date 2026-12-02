@@ -15795,6 +15795,9 @@ describe("createAppRscHandler", () => {
     expect(await signalFor("/members%2520only/file.txt")).toBe("/members%2520only/file.txt");
     expect(await signalFor("/C%23-notes.txt")).toBe("/C%23-notes.txt");
     expect(await signalFor("/C%2523-notes.txt")).toBe("/C%2523-notes.txt");
+    // C%23-notes.txt keys as /C%2523-notes.txt, and so does this alias, which
+    // names a missing C%2523-notes.txt rather than C%23-notes.txt.
+    expect(await signalFor("/C%252523-notes.txt")).toBe("/C%252523-notes.txt");
     expect(await signalFor("/100%25.txt")).toBe("/100%25.txt");
   });
 

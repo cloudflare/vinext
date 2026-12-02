@@ -1,4 +1,4 @@
-import { decodePathDelimiters, normalizePathnameForRouteMatch } from "../routing/utils.js";
+import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 /**
  * Key a public file by the normalized pathname a request for it matches with.
@@ -19,14 +19,32 @@ export function publicFileRouteKey(pathname: string): string {
 }
 
 /**
- * The URL pathname of the public file a route key names, which an asset
- * server decodes exactly once to the file's name. A key's `%` is literal
- * unless it encodes a path delimiter, so `public/a%20b.txt`, keyed
- * `/a%20b.txt`, is `/a%2520b.txt` and never resolves to `public/a b.txt`.
+ * The public file a URL pathname names: its route key, and the URL pathname an
+ * asset server decodes once to the file's name. As in Next.js, each segment
+ * decoded once is part of the name, so `/a%2520b.txt` names `public/a%20b.txt`.
+ * Dot and empty segments resolve as request normalization resolves them.
+ *
+ * The URL comes from the pathname, not the key, because keys are not unique:
+ * `public/a%23.txt` and `public/a%2523.txt` share one.
  */
-export function publicFileUrlPath(routeKey: string): string {
-  return routeKey
-    .split("/")
-    .map((segment) => encodeURIComponent(decodePathDelimiters(segment)))
-    .join("/");
+export function resolvePublicFileUrlPathname(
+  pathname: string,
+): { routeKey: string; urlPathname: string } | null {
+  const names: string[] = [];
+  for (const segment of pathname.split("/")) {
+    let name: string;
+    try {
+      name = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (name === "" || name === ".") continue;
+    if (name === "..") names.pop();
+    else names.push(name);
+  }
+  const segments = names.map((name) => encodeURIComponent(name));
+  return {
+    routeKey: `/${segments.map((segment) => normalizePathnameForRouteMatch(segment)).join("/")}`,
+    urlPathname: `/${segments.join("/")}`,
+  };
 }

@@ -651,7 +651,7 @@ describe("applyConfigHeadersToHeaderRecord", () => {
 describe("resolvePublicFileRoute", () => {
   it("signals GET public files and preserves middleware headers/status", () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: {
         headers: new Headers({
           "content-encoding": "gzip",
@@ -679,7 +679,7 @@ describe("resolvePublicFileRoute", () => {
       headers: { accept: "*/*", cookie, "if-none-match": '"original"', range: "bytes=0-1" },
     });
     const response = resolvePublicFileRoute({
-      cleanPathname: "/video.mp4",
+      pathname: "/video.mp4",
       middlewareContext: {
         headers: new Headers({ "x-from-middleware": "1" }),
         // NextResponse.next({ request: { headers } }) with Range deleted.
@@ -740,7 +740,7 @@ describe("resolvePublicFileRoute", () => {
 
   it("leaves the asset request headers alone when middleware overrides none", async () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: { headers: null, requestHeaders: null, status: null },
       publicFiles: new Set(["/logo.svg"]),
       request: new Request("https://example.com/logo.svg"),
@@ -770,7 +770,7 @@ describe("resolvePublicFileRoute", () => {
     const middlewareContext = { headers: null, status: null };
 
     const mutationResponse = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: {
         headers: new Headers({ "x-from-middleware": "1" }),
         status: null,
@@ -789,7 +789,7 @@ describe("resolvePublicFileRoute", () => {
     // A `.rsc` public file is an ordinary static file.
     expect(
       resolvePublicFileRoute({
-        cleanPathname: "/about.rsc",
+        pathname: "/about.rsc",
         middlewareContext,
         publicFiles,
         request: new Request("https://example.com/about.rsc"),
@@ -797,7 +797,7 @@ describe("resolvePublicFileRoute", () => {
     ).not.toBeNull();
     expect(
       resolvePublicFileRoute({
-        cleanPathname: "/missing.svg",
+        pathname: "/missing.svg",
         middlewareContext,
         publicFiles,
         request: new Request("https://example.com/missing.svg"),
@@ -805,9 +805,9 @@ describe("resolvePublicFileRoute", () => {
     ).toBeNull();
   });
 
-  it("matches decoded request pathnames against decoded public-file keys", () => {
+  it("matches encoded request pathnames against decoded public-file keys", () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/hello copy.txt",
+      pathname: "/hello%20copy.txt",
       middlewareContext: { headers: null, status: null },
       publicFiles: new Set(["/hello copy.txt"]),
       request: new Request("https://example.com/hello%20copy.txt", { method: "POST" }),

@@ -12,7 +12,7 @@ import {
 } from "./http-error-responses.js";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
 import { createStaticFileSignal, type StaticFileSignalContext } from "./static-file-signal.js";
-import { publicFileUrlPath } from "../utils/public-file-path.js";
+import { resolvePublicFileUrlPathname } from "../utils/public-file-path.js";
 
 export {
   getRepeatedSlashRedirect,
@@ -133,7 +133,8 @@ export { hasBasePath, stripBasePath };
 export type HeaderRecord = Record<string, string | string[]>;
 
 type ResolvePublicFileRouteOptions = {
-  cleanPathname: string;
+  /** The URL pathname, still encoded: the request's own or a rewrite destination. */
+  pathname: string;
   /** `requestHeaders` holds middleware's request-header override instructions. */
   middlewareContext: StaticFileSignalContext & { requestHeaders?: Headers | null };
   publicFiles: ReadonlySet<string>;
@@ -159,7 +160,8 @@ function isWellKnownPathname(pathname: string): boolean {
  * static-file signaling. Missing mutation targets continue through routing.
  */
 export function resolvePublicFileRoute(options: ResolvePublicFileRouteOptions): Response | null {
-  if (!options.publicFiles.has(options.cleanPathname)) return null;
+  const file = resolvePublicFileUrlPathname(options.pathname);
+  if (file === null || !options.publicFiles.has(file.routeKey)) return null;
   if (options.request.method !== "GET" && options.request.method !== "HEAD") {
     return methodNotAllowedResponse("GET, HEAD", {
       headers: options.middlewareContext.headers ?? undefined,
@@ -167,7 +169,7 @@ export function resolvePublicFileRoute(options: ResolvePublicFileRouteOptions): 
   }
   const { requestHeaders } = options.middlewareContext;
   return createStaticFileSignal(
-    publicFileUrlPath(options.cleanPathname),
+    file.urlPathname,
     options.middlewareContext,
     requestHeaders
       ? buildRequestHeadersFromMiddlewareResponse(options.request.headers, requestHeaders)
