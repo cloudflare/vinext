@@ -267,19 +267,24 @@ const projectServers = {
           env: { VINEXT_RESPONSE_STORE_E2E: "1" },
         },
   },
+  // The Worker posts Sentry envelopes to its own server through the DSN, and
+  // @sentry/nextjs stops waiting for them after 2s. On Windows, `localhost` is
+  // both ::1 and 127.0.0.1, the server listens on only one of them, and workerd
+  // takes 2s to fail on the other. So the Sentry projects listen on 127.0.0.1
+  // and use it in the DSN, and in baseURL so browser envelopes stay same-origin.
   "cloudflare-sentry-app": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4193" },
+    use: { baseURL: "http://127.0.0.1:4193" },
     server: {
       // Exercise the built Worker through Miniflare without Wrangler's extra
       // development proxy, which can exit when a browser connection resets.
-      command: "npx vp build && npx vp preview --port 4193",
+      command: "npx vp build && npx vp preview --host 127.0.0.1 --port 4193",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4193,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
-      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4193/1" },
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4193/1" },
     },
   },
   "cloudflare-next-intl": cloudflareNextIntlProject("main", 4223),
@@ -311,35 +316,37 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-app-workers-cache": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
     grep: /cached RSC payload|response start for an App Page cache hit|trace metadata from static HTML/,
-    use: { baseURL: "http://localhost:4210" },
+    use: { baseURL: "http://127.0.0.1:4210" },
     server: {
       command:
-        "npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --port 4210",
+        "npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --ip 127.0.0.1 --port 4210",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4210,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
       env: {
         VINEXT_SENTRY_CACHE: "workers",
-        NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4210/1",
+        NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4210/1",
       },
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-pages": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-pages/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4194" },
+    use: { baseURL: "http://127.0.0.1:4194" },
     server: {
-      command: "npx vp build && npx wrangler dev --port 4194",
+      command: "npx vp build && npx wrangler dev --ip 127.0.0.1 --port 4194",
       cwd: "./tests/fixtures/cf-sentry-pages",
       port: 4194,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
-      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4194/1" },
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4194/1" },
     },
   },
   "sentry-nextjs-16-static": {
