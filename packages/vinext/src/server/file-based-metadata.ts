@@ -1067,10 +1067,12 @@ async function resolveSegmentFilesInOrder(
 const IMAGE_ROUTE_KIND_ORDER = ["icon", "apple-icon", "opengraph-image", "twitter-image"];
 
 /**
- * Resolve image routes' head data one loader-tree item at a time, in merge
- * order (getSocialImageMergeOrder): an item's files together, in Next.js's
- * kind order, and the next item's only once they all resolved. Without
- * sources, they all run together.
+ * Resolve image routes' head data one loader-tree item at a time, in walk
+ * order: by merge order (getSocialImageMergeOrder), then, as directories
+ * without a source merge at the source above them, by directory, the
+ * shallower first. An item's files run together, in Next.js's kind order,
+ * and the next item's only once they all resolved. Without sources, they all
+ * run together.
  */
 async function resolveImageRoutesInOrder(
   routes: readonly MetadataFileRoute[],
@@ -1083,14 +1085,20 @@ async function resolveImageRoutesInOrder(
     await Promise.all(routes.map((route) => resolveRouteHeadData(route, params, cache)));
     return;
   }
-  const items = new Map<number, MetadataFileRoute[]>();
+  const items = new Map<string, { depth: number; order: number; routes: MetadataFileRoute[] }>();
   for (const route of routes) {
     const order = getSocialImageMergeOrder(route, sources);
-    items.set(order, [...(items.get(order) ?? []), route]);
+    const segments = route.routeSegments ?? [];
+    const key = JSON.stringify([order, segments]);
+    const item = items.get(key) ?? { depth: segments.length, order, routes: [] };
+    item.routes.push(route);
+    items.set(key, item);
   }
-  for (const order of [...items.keys()].sort((left, right) => left - right)) {
-    const item = (items.get(order) ?? []).sort((left, right) => kindOrder(left) - kindOrder(right));
-    await Promise.all(item.map((route) => resolveRouteHeadData(route, params, cache)));
+  for (const item of [...items.values()].sort(
+    (left, right) => left.order - right.order || left.depth - right.depth,
+  )) {
+    const inKindOrder = item.routes.sort((left, right) => kindOrder(left) - kindOrder(right));
+    await Promise.all(inKindOrder.map((route) => resolveRouteHeadData(route, params, cache)));
   }
 }
 

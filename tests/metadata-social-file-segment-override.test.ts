@@ -912,6 +912,15 @@ function dynamicOpenGraphFile(
 it.each([
   { name: "without generateMetadata()", parent: [], routeSegments: ["a"], dynamic: false },
   { name: "with generateMetadata()", parent: [], routeSegments: ["a"], dynamic: true },
+  // app/a has no layout, so its file merges at the root layout's source with
+  // app's; it is still a loader-tree item of its own, walked after app's.
+  {
+    name: "without generateMetadata(), at one source",
+    parent: [],
+    child: ["a"],
+    routeSegments: ["a", "b"],
+    dynamic: false,
+  },
   // app/a has no layout, so its file and app/a/b's merge in one step.
   {
     name: "with generateMetadata(), in one segment's step",
@@ -921,7 +930,7 @@ it.each([
   },
 ])(
   "walked dynamic files run in loader-tree order $name: a parent rejection stops the child's",
-  async ({ parent, routeSegments, dynamic }) => {
+  async ({ parent, routeSegments, child = routeSegments, dynamic }) => {
     const error = new Error("parent image metadata boom");
     const childGenerateImageMetadata = vi.fn(async () => [{ id: "child" }]);
     const pageModule: Record<string, unknown> = dynamic
@@ -935,7 +944,7 @@ it.each([
         layoutTreePositions: [0],
         // Request-match order: the child's file comes before its parent's.
         metadataRoutes: [
-          dynamicOpenGraphFile(routeSegments, childGenerateImageMetadata),
+          dynamicOpenGraphFile(child, childGenerateImageMetadata),
           dynamicOpenGraphFile(parent, () => Promise.reject(error)),
         ],
         pageModule,
