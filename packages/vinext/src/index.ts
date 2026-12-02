@@ -3128,9 +3128,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
-    // Vite 8+ supports this natively via resolve.tsconfigPaths, reading the
-    // config vinext passes as Vite's `tsconfig`. This restarts dev when that
-    // config changes in a way vinext or Vite only reads at startup.
+    // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
+    // it reads the config vinext passes as Vite's `tsconfig`. This restarts
+    // dev when that config changes in a way vinext or Vite only reads at
+    // startup.
     createNextTsconfigWatchPlugin({
       current: () => nextTsconfig,
       load: () => loadNextTsconfigForRoot?.() ?? null,
