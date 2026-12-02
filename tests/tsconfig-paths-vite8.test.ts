@@ -305,7 +305,7 @@ describe("Vite tsconfig paths support", () => {
   // Vite discovers only tsconfig.json, so vinext passes the config Next.js
   // reads (build/load-jsconfig.ts) as Vite's top-level `tsconfig`.
   it("points native tsconfig resolution at a custom tsconfig path", async () => {
-    const root = setupProject({ name: "vite", version: "8.0.0" });
+    const root = setupProject({ name: "vite", version: "8.3.0" });
     process.chdir(root);
     fs.writeFileSync(
       path.join(root, "tsconfig.json"),
@@ -339,7 +339,7 @@ describe("Vite tsconfig paths support", () => {
   });
 
   it("leaves a user-set Vite tsconfig in place of a custom tsconfig path", async () => {
-    const root = setupProject({ name: "vite", version: "8.0.0" });
+    const root = setupProject({ name: "vite", version: "8.3.0" });
     process.chdir(root);
     fs.writeFileSync(path.join(root, "tsconfig.app.json"), JSON.stringify({ compilerOptions: {} }));
 
@@ -359,6 +359,36 @@ describe("Vite tsconfig paths support", () => {
     );
 
     expect(pluginConfig?.tsconfig).toBeUndefined();
+  });
+
+  // Vite before 8.3 ignores the top-level `tsconfig` option, so native
+  // discovery would read tsconfig.json in place of the custom path.
+  it("keeps native discovery off for a custom tsconfig path before Vite 8.3", async () => {
+    const root = setupProject({ name: "vite", version: "8.2.9" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.app.json"),
+      JSON.stringify({ compilerOptions: { paths: { "@/*": ["./custom/*"] } } }),
+    );
+
+    const plugins = vinext({
+      appDir: root,
+      nextConfig: { typescript: { tsconfigPath: "./tsconfig.app.json" } },
+    });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ resolve?: Record<string, unknown>; tsconfig?: string }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
+    expect(resolvedConfig?.resolve?.tsconfigPaths).toBeUndefined();
+    expect(resolvedConfig?.tsconfig).toBeUndefined();
   });
 
   it("preserves explicitly enabled native discovery with a custom tsconfig path", async () => {

@@ -138,6 +138,16 @@ export function supportsNativeCommandLock(viteVersion: string): boolean {
   return isVersionAtLeast(viteVersion, 8, 4, 0, true);
 }
 
+/**
+ * Vite 8.3 (from 8.3.0-beta.0, vitejs/vite#23310) adds the top-level
+ * `tsconfig` option, which points its native resolve.tsconfigPaths and
+ * transforms at a config other than tsconfig.json. Older Vite 8 releases
+ * accept the key but ignore it.
+ */
+export function supportsTopLevelTsconfig(viteVersion: string): boolean {
+  return isVersionAtLeast(viteVersion, 8, 3, 0, true);
+}
+
 function isVersionAtLeast(
   version: string,
   requiredMajor: number,
@@ -156,6 +166,7 @@ function isVersionAtLeast(
 
 export function assertSupportedViteVersion(): {
   supportsNativeTypeofWindowFolding: boolean;
+  supportsTopLevelTsconfig: boolean;
 } {
   const toolchainVersion = getViteToolchainVersion();
   const [major] = parseViteVersion(toolchainVersion.vite)!;
@@ -167,5 +178,6 @@ export function assertSupportedViteVersion(): {
       toolchainVersion.vite,
       toolchainVersion.rolldown,
     ),
+    supportsTopLevelTsconfig: supportsTopLevelTsconfig(toolchainVersion.vite),
   };
 }

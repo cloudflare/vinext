@@ -85,6 +85,13 @@ describe("jsconfig.json baseUrl", () => {
     expect(watchFiles).toContain(toSlash(path.join(FIXTURE, "config-dir/base.json")));
   });
 
+  // The dev watcher compares this baseUrl across edits, so `${configDir}` in
+  // an inherited baseUrl must expand to the root config directory there too.
+  it("expands ${configDir} in the baseUrl the dev watcher compares", () => {
+    const { baseUrl } = loadNextTsconfig(FIXTURE, "tsconfig.config-dir.json");
+    expect(baseUrl).toBe(toSlash(path.join(FIXTURE, "custom-base")));
+  });
+
   // The dev server restarts on a config edit, re-reading baseUrl.
   it("applies a jsconfig.json baseUrl edit in dev", async () => {
     const jsconfigPath = path.join(FIXTURE, "jsconfig.json");
@@ -215,6 +222,18 @@ describe("jsconfig.json baseUrl", () => {
   it("takes baseUrl from the later parent when extends parents share a base config", async () => {
     const entryPath = await buildPagesFixture(FIXTURE, {
       typescript: { tsconfigPath: "tsconfig.diamond.json" },
+    });
+    buildDirs.push(path.dirname(path.dirname(entryPath)));
+    const entry = fs.readFileSync(entryPath, "utf-8");
+    expect(entry).toContain("Tilde import");
+    expect(entry).not.toContain("Custom base world");
+  }, 120_000);
+
+  // The same applies to `paths`: the later parent restores the shared base
+  // config's alias after the earlier parent overrode it.
+  it("takes paths from the later parent when extends parents share a base config", async () => {
+    const entryPath = await buildPagesFixture(FIXTURE, {
+      typescript: { tsconfigPath: "tsconfig.diamond-paths.json" },
     });
     buildDirs.push(path.dirname(path.dirname(entryPath)));
     const entry = fs.readFileSync(entryPath, "utf-8");
