@@ -3399,10 +3399,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveProjectDir(earlyDotenv.dir, config.resolve?.preserveSymlinks))
         ) {
           // Values the early pass read from another directory must not shadow
-          // this envDir's. Variables set before vinext loaded stay.
-          for (const [key, value] of Object.entries(earlyDotenv.env)) {
-            if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
-          }
+          // this envDir's. Variables set before vinext loaded stay. Unloading
+          // also forgets them, so a later runtime assignment isn't taken for one.
+          unloadDotenv();
           earlyDotenv = undefined;
         }
         if (configHookLoadedDotenv && env.command === "serve" && !env.isPreview) {
