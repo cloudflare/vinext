@@ -654,9 +654,9 @@ function scopeRscPlugin(plugin: Plugin): Plugin {
 // previous CLI contract that project dotenv values are available while that
 // config is evaluated. The plugin hook loads again later for custom envDir.
 const earlyViteCliInvocation = getViteCliInvocation();
-// The values the early pass loaded, so the config hook can replace them when
-// Vite's resolved envDir is another directory.
-let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
+// The directory the early pass loaded, so the config hook can replace its
+// values when Vite's resolved envDir is another directory.
+let earlyDotenv: { dir: string } | undefined;
 // Whether a config hook has loaded dotenv in this process, so a dev server
 // restart replaces what was loaded.
 let configHookLoadedDotenv = false;
@@ -676,11 +676,8 @@ if (earlyViteCliInvocation) {
           : "development",
     );
   }
-  earlyDotenv = {
-    dir: path.resolve(earlyViteCliInvocation.root),
-    env: loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode })
-      .loadedEnv,
-  };
+  loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode });
+  earlyDotenv = { dir: path.resolve(earlyViteCliInvocation.root) };
 }
 
 // Install the process-level error backstop at module load.
