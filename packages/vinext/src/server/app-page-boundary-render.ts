@@ -1259,6 +1259,18 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
         layoutModules,
         layoutTreePositions: options.route?.layoutTreePositions,
         metadataRoutes: options.metadataRoutes,
+        // The route's slots head the error document as they head its page,
+        // a slot that renders its default without its directory's files.
+        parallelRoutes: resolveActiveParallelRouteHeadInputs({
+          layoutTreePositions: options.route?.layoutTreePositions,
+          params: matchedParams,
+          routeSegments: options.route?.routeSegments ?? [],
+          slotParams: resolveSlotParamOverrides(
+            { slots: options.route?.slots ?? null },
+            routePathname,
+          ),
+          slots: options.route?.slots ?? null,
+        }).map((input) => input.head),
         params: matchedParams,
         pathname: routePathname,
         routePath: options.route?.pattern ?? pathname,

@@ -2291,6 +2291,81 @@ describe("app page boundary render helpers", () => {
     });
   });
 
+  // Next.js puts a slot that matches nothing in the loader tree as a
+  // `__DEFAULT__` node holding the default page alone, so the error document's
+  // head never resolves the slot directory's image files, while a matched
+  // slot's still head it.
+  it("keeps an unmatched slot's image files out of the error-boundary head", async () => {
+    const generateImageMetadata = vi.fn(() => {
+      throw new Error("alpha opengraph-image generateImageMetadata failed");
+    });
+    const metadataRoutes: MetadataFileRoute[] = [
+      {
+        type: "icon",
+        isDynamic: false,
+        filePath: "/app/dashboard/@alpha/icon.png",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard", "@alpha"],
+        servedUrl: "/dashboard/alpha-icon.png",
+        contentType: "image/png",
+        headData: { kind: "icon", href: "/dashboard/alpha-icon.png", type: "image/png" },
+      },
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/app/dashboard/@alpha/opengraph-image.tsx",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard", "@alpha"],
+        servedUrl: "/dashboard/opengraph-image",
+        contentType: "image/png",
+        module: { default: () => null, generateImageMetadata },
+      },
+      {
+        type: "icon",
+        isDynamic: false,
+        filePath: "/app/dashboard/@beta/icon.png",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard", "@beta"],
+        servedUrl: "/dashboard/beta-icon.png",
+        contentType: "image/png",
+        headData: { kind: "icon", href: "/dashboard/beta-icon.png", type: "image/png" },
+      },
+    ];
+    const slot = (name: string, page: TestModule | null) => ({
+      layoutIndex: 1,
+      name,
+      page,
+      routeSegments: page ? [] : null,
+    });
+
+    const render = (slots: Record<string, ReturnType<typeof slot>>) =>
+      renderAppPageErrorBoundary<TestModule>({
+        ...createCommonOptions(),
+        error: new Error("boom"),
+        matchedParams: {},
+        metadataRoutes,
+        request: new Request("https://example.com/dashboard"),
+        requestUrl: "https://example.com/dashboard",
+        route: {
+          error: routeErrorModule,
+          layouts: [rootLayoutModule, { default: RootLayout, metadata: {} }],
+          layoutTreePositions: [0, 1],
+          params: {},
+          pattern: "/dashboard",
+          routeSegments: ["dashboard"],
+          slots,
+        },
+        sanitizeErrorForClient: (error: Error) => error,
+      });
+
+    const html = await (
+      await render({ alpha: slot("alpha", null), beta: slot("beta", { default: () => null }) })
+    )?.text();
+    expect(html).not.toContain("alpha-icon.png");
+    expect(html).toContain('href="/dashboard/beta-icon.png"');
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+  });
+
   it("streams a route error boundary's RSC payload with a 200", async () => {
     const common = createCommonOptions();
 
