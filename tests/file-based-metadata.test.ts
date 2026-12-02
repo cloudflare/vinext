@@ -345,6 +345,48 @@ describe("applyFileBasedMetadata", () => {
     expect(result?.openGraph?.images).toEqual(["/blog-layout-og.png"]);
   });
 
+  // A directory without a layout or page is still a loader-tree item,
+  // `[null, staticFiles]`, merged after the root layout: its file replaces the
+  // root's explicit images.
+  it("lets a file in a directory without a layout replace an ancestor's explicit images", async () => {
+    const rootMetadata: Metadata = { openGraph: { images: ["/root-og.png"] } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/blog/opengraph-image.png",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/opengraph-image.png",
+        contentType: "image/png",
+        headData: ogHeadData,
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(
+      { ...rootMetadata, title: "Post" },
+      "/blog/post",
+      {},
+      routes,
+      {
+        routeSegments: ["blog", "post"],
+        metadataSources: [
+          { routeSegments: [], metadata: rootMetadata },
+          { routeSegments: ["blog", "post"], metadata: { title: "Post" } },
+        ],
+      },
+    );
+
+    expect(result?.openGraph?.images).toEqual([
+      {
+        url: fallbackImageUrl("/blog/opengraph-image.png?hash"),
+        type: "image/png",
+        width: 1200,
+        height: 630,
+      },
+    ]);
+  });
+
   // Next.js merges a directory's image files with that segment's layout and
   // page, resolved against the segment's effective metadataBase, so a deeper
   // segment's metadataBase never moves an ancestor's file image

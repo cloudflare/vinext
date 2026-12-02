@@ -553,7 +553,18 @@ function socialRouteHasExplicitImagesAtSource(
   if (!sources) return hasImages(fallbackMetadata);
   if (!route.routeSegments) return false;
   const { index: mergeIndex } = getSocialImageMerge(route, sources);
-  for (let index = Math.max(mergeIndex, 0); index < sources.length; index++) {
+  // A directory without a layout or page is still a loader-tree item of its
+  // own, `[null, staticFiles]`, after the ancestor's: that ancestor's explicit
+  // images merge before the file. A slot's sources and a fallback leaf stand
+  // in for their branch's items, so they count.
+  const mergeSource = sources[mergeIndex];
+  const mergesAfterSource =
+    mergeSource !== undefined &&
+    !mergeSource.slotSegments &&
+    !mergeSource.fallbackLeaf &&
+    mergeSource.routeSegments.length < route.routeSegments.length;
+  const start = mergesAfterSource ? mergeIndex + 1 : Math.max(mergeIndex, 0);
+  for (let index = start; index < sources.length; index++) {
     if (hasImages(sources[index].metadata)) return true;
   }
   return false;
