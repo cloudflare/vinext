@@ -814,6 +814,55 @@ it("the not-found head: a slot not-found's directory files run after the route's
   expect(slotGenerateImageMetadata).not.toHaveBeenCalled();
 });
 
+// The root boundary's files merge again at the slot's leaf, after the slot's
+// own file, but they run at the root item, before the walk reaches the slot:
+// collectMetadata only reuses them for the later errorMetadataItem.
+it("the not-found head: a root boundary file runs at the root, before an active slot's", async () => {
+  const rootError = new Error("root image metadata boom");
+  const slotGenerateImageMetadata = vi.fn(() => {
+    throw new Error("slot image metadata boom");
+  });
+  const routeSegments = ["a"];
+  const layoutTreePositions = [0];
+  const parallelBranches = resolveActiveParallelRouteHeadInputs({
+    layoutTreePositions,
+    params: {},
+    routeSegments,
+    slots: {
+      modal: {
+        layoutIndex: 0,
+        page: { metadata: {} }, // app/@modal/page
+        routeSegments: [],
+      },
+    },
+  });
+
+  await expect(
+    resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: {} }, // app/not-found
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }], // app/layout
+      layoutTreePositions,
+      metadataRoutes: [
+        dynamicOpenGraphFile(["@modal"], slotGenerateImageMetadata),
+        dynamicOpenGraphFile([], async () => {
+          // Rejects after the slot's would have.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          throw rootError;
+        }),
+      ],
+      parallelBranches,
+      params: {},
+      routePath: "/a",
+      routeSegments,
+    }),
+  ).rejects.toBe(rootError);
+  expect(slotGenerateImageMetadata).not.toHaveBeenCalled();
+});
+
 // The error convention merges at the leaf, after the slot's own directory, and
 // carries only its own segment's files, so its `openGraph` replaces a slot file.
 it("the not-found head: the root not-found's openGraph replaces a slot root's file", async () => {
