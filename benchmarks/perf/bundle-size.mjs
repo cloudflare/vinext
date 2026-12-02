@@ -151,7 +151,8 @@ async function gzipStaticEntryClosure(entryPath) {
     if (visited.has(resolvedFilePath)) return;
     visited.add(resolvedFilePath);
 
-    gzipBytes += gzipSize(await readFile(resolvedFilePath, "utf8"));
+    const source = await readFile(resolvedFilePath, "utf8");
+    gzipBytes += gzipSize(source);
     const ast = parseAst(source);
     for (const statement of ast.body) {
       if (
