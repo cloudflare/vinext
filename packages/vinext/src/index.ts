@@ -657,8 +657,9 @@ const earlyViteCliInvocation = getViteCliInvocation();
 // The values the early pass loaded, so the config hook can replace them when
 // Vite's resolved envDir is another directory.
 let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
-// The envDirs the config hook has loaded, so a dev server restart reloads them.
-const configHookEnvDirs = new Set<string>();
+// The envDir the config hook last loaded for each project root (undefined for
+// `envDir: false`), so a dev server restart replaces what it loaded.
+const configHookEnvDirs = new Map<string, string | undefined>();
 const viteCliBuildConfigNodeEnv =
   earlyViteCliInvocation?.command === "build" && process.env.NODE_ENV === "test"
     ? "test"
@@ -3404,19 +3405,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           earlyDotenv = undefined;
         }
-        if (envDir) {
-          const preserveSymlinks = config.resolve?.preserveSymlinks;
-          const resolvedEnvDir = resolveProjectDir(envDir, preserveSymlinks);
-          if (configHookEnvDirs.has(resolvedEnvDir)) {
-            // Vite restarts the dev server when a .env file changes, running
-            // this hook again. Drop what an earlier load read from this envDir
-            // (here, the early pass or the CLI), or it would shadow the files'
-            // new values, as if set before vinext loaded.
-            unloadDotenv((dir) => resolveProjectDir(dir, preserveSymlinks) === resolvedEnvDir);
-          }
-          configHookEnvDirs.add(resolvedEnvDir);
-          loadDotenv({ root: envDir, mode });
+        const preserveSymlinks = config.resolve?.preserveSymlinks;
+        const resolvedEnvDir = envDir ? resolveProjectDir(envDir, preserveSymlinks) : undefined;
+        if (configHookEnvDirs.has(root)) {
+          // Vite restarts the dev server when a .env file or the envDir
+          // changes, running this hook again. Drop what earlier loads read from
+          // the previous and the current envDir (including the early pass's or
+          // the CLI's), or it would shadow the new values, as if set before
+          // vinext loaded.
+          const previousEnvDir = configHookEnvDirs.get(root);
+          unloadDotenv((dir) => {
+            const resolvedDir = resolveProjectDir(dir, preserveSymlinks);
+            return resolvedDir === resolvedEnvDir || resolvedDir === previousEnvDir;
+          });
         }
+        configHookEnvDirs.set(root, resolvedEnvDir);
+        if (envDir) loadDotenv({ root: envDir, mode });
         // Build output always receives production defines. Preserve the
         // explicit NODE_ENV=test config-time behavior supported by the previous
         // vinext CLI, independently of Vite's mode.
