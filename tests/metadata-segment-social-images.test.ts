@@ -2005,4 +2005,36 @@ describe("file images in generateMetadata's parent outside the route branch", ()
       "https://site.example/dashboard/opengraph-image.png",
     ]);
   });
+
+  // That leaf is Next.js's `__PAGE__` item: under an error convention
+  // collectMetadata reads only its layout, none, so it is `[null, files]`
+  // with the page folder's files (next-app-loader attaches them to the page
+  // segment too). mergeStaticMetadata merges them with no `images` of the
+  // item's own, so the file replaces the same folder's layout images, as it
+  // does with a convention or on the page itself.
+  it("lets the page folder's file replace its layout's explicit images in a fallback head with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const dashboardLayout = { metadata: { openGraph: { images: "/explicit.png" } } };
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, dashboardLayout],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard"])],
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(metadata as Record<string, any>)).toEqual([
+      "https://site.example/dashboard/opengraph-image.png",
+    ]);
+  });
 });
