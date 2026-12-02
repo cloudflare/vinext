@@ -38,6 +38,7 @@ for (const file of files) {
 const metrics = [
   { id: "value", label: (sample) => (sample.unit === "ms" ? "wall" : null) },
   { id: "cpuMs", label: () => "CPU" },
+  { id: "instructions", label: () => "instructions" },
 ];
 
 const comparisons = [];
@@ -54,7 +55,8 @@ for (const [benchmarkId, group] of Map.groupBy(samples, (sample) => sample.bench
       implementationLabel: first.implementationLabel,
       metric: metric.id,
       metricLabel: metric.label(first),
-      unit: metric.id === "cpuMs" ? "ms" : first.unit,
+      unit:
+        metric.id === "cpuMs" ? "ms" : metric.id === "instructions" ? "instructions" : first.unit,
       lowerIsBetter: first.lowerIsBetter,
       ...result,
     });
@@ -62,6 +64,7 @@ for (const [benchmarkId, group] of Map.groupBy(samples, (sample) => sample.bench
 }
 
 function formatValue(value, unit) {
+  if (unit === "instructions") return `${(value / 1e9).toFixed(2)} G`;
   if (unit === "ms")
     return value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s`;
   if (unit === "bytes") {

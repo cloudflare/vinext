@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { instructionCounter } from "./instruction-count.mjs";
 import { reapedChildrenCpuMs } from "./process-cpu.mjs";
 import { reportPerformanceSample } from "./report-sample.mjs";
 
@@ -99,7 +100,8 @@ async function stopProcessGroup(child) {
 
 async function main() {
   await cleanBuildOutput();
-  const { command, args } = buildCommand();
+  const counter = profiling ? null : instructionCounter();
+  const { command, args } = counter ? counter.wrap(buildCommand()) : buildCommand();
   if (profiling) {
     globalThis.process.chdir(projectDir);
     globalThis.process.execve(command, [command, ...args], targetEnvironment());
@@ -141,6 +143,7 @@ async function main() {
     const cpuAfter = reapedChildrenCpuMs();
     await reportPerformanceSample(durationMs, {
       cpuMs: cpuBefore === null || cpuAfter === null ? null : cpuAfter - cpuBefore,
+      instructions: counter?.read() ?? null,
     });
   } finally {
     clearTimeout(timeoutId);

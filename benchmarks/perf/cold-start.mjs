@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { instructionCounter } from "./instruction-count.mjs";
 import { processGroupCpuMs } from "./process-cpu.mjs";
 import { reportPerformanceSample } from "./report-sample.mjs";
 
@@ -130,6 +131,25 @@ async function waitForRoute(url, child, output, getSpawnError) {
   throw new Error(`Dev server did not serve ${url} within ${timeoutMs}ms\n${output.join("")}`);
 }
 
+function waitForExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return Promise.race([
+    new Promise((resolve) => child.once("exit", resolve)),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+// perf stat writes its counts only when its workload exits, and ignores SIGINT while
+// it waits for it; SIGTERM would kill it first. So interrupt the group before stopping it.
+async function interruptProcessGroup(child) {
+  try {
+    if (child.pid) globalThis.process.kill(-child.pid, "SIGINT");
+  } catch {
+    return;
+  }
+  await waitForExit(child, 5_000);
+}
+
 async function stopProcessGroup(child) {
   const processGroupId = child.pid;
   try {
@@ -142,10 +162,7 @@ async function stopProcessGroup(child) {
     }
   }
 
-  await Promise.race([
-    new Promise((resolve) => child.once("exit", resolve)),
-    new Promise((resolve) => setTimeout(resolve, 2_000)),
-  ]);
+  await waitForExit(child, 2_000);
 
   if (child.exitCode === null) {
     try {
@@ -162,7 +179,8 @@ async function stopProcessGroup(child) {
 async function main() {
   await cleanFrameworkCache();
   const port = await allocatePort();
-  const { command, args } = commandFor(port);
+  const counter = profiling ? null : instructionCounter();
+  const { command, args } = counter ? counter.wrap(commandFor(port)) : commandFor(port);
   const output = [];
   let spawnError = null;
   const startedAt = performance.now();
@@ -179,14 +197,22 @@ async function main() {
     spawnError = new Error(`Failed to start ${framework} dev server: ${error.message}`);
   });
 
+  let measured;
   try {
     await waitForRoute(`http://127.0.0.1:${port}${route}`, child, output, () => spawnError);
     const durationMs = performance.now() - startedAt;
     // The dev server is detached, so it leads its own process group.
-    await reportPerformanceSample(durationMs, { cpuMs: processGroupCpuMs(child.pid) });
+    const cpuMs = processGroupCpuMs(child.pid);
+    if (counter) await counter.stop();
+    measured = { durationMs, cpuMs };
   } finally {
+    if (counter) await interruptProcessGroup(child);
     await stopProcessGroup(child);
   }
+  await reportPerformanceSample(measured.durationMs, {
+    cpuMs: measured.cpuMs,
+    instructions: counter?.read() ?? null,
+  });
 }
 
 main().catch((error) => {

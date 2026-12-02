@@ -80,6 +80,10 @@ phase "diagnostics"
     echo
   done
 } > "$out/perf-probe.txt" 2>&1 || true
+perf_bin=""
+if grep -q "instructions:u" "$out/perf-probe.txt" && ! grep -q "not supported" "$out/perf-probe.txt"; then
+  perf_bin="$(command -v perf)"
+fi
 
 # The work below is setup; only the measure phase is timed against the CPU snapshot.
 for revision in base head; do
@@ -117,6 +121,7 @@ VINEXT_PERF_RUN_KIND=pull_request \
   VINEXT_PERF_SKIP_IMPLEMENTATIONS=nextjs \
   VINEXT_PERF_RESULTS_ROOT="$out" \
   VINEXT_PERF_SAMPLES="$out/samples.jsonl" \
+  VINEXT_PERF_PERF_BIN="$perf_bin" \
   CODSPEED_SKIP_UPLOAD=true \
   CODSPEED_WALLTIME_PROFILER=samply \
   node "$harness/benchmarks/perf/run-scenarios.mjs" \

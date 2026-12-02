@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 
-export async function reportPerformanceSample(value, { cpuMs = null } = {}) {
+export async function reportPerformanceSample(value, { cpuMs = null, instructions = null } = {}) {
   if (!Number.isFinite(value))
     throw new Error(`Performance sample must be finite, received ${value}`);
 
@@ -19,6 +19,7 @@ export async function reportPerformanceSample(value, { cpuMs = null } = {}) {
     revision: process.env.VINEXT_PERF_REVISION === "base" ? "base" : "head",
     value,
     cpuMs: Number.isFinite(cpuMs) ? cpuMs : null,
+    instructions: Number.isFinite(instructions) ? instructions : null,
     shard: optionalInteger("VINEXT_PERF_SHARD"),
     round: optionalInteger("VINEXT_PERF_ROUND"),
     measuredAt: new Date().toISOString(),

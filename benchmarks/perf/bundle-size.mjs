@@ -37,6 +37,16 @@ const outputPath =
         ? join(benchmarkDir, "vinext", "dist", "server", "index.js")
         : join(benchmarkDir, "vinext", "dist", "server");
 
+// Server output embeds the checkout's absolute path, so a base and a head checkout
+// of the same commit at different paths would differ by a few bytes. Measure the
+// output as if it had been built at one fixed root.
+const checkoutRoot = await realpath(repositoryRoot);
+
+function gzipSize(contents) {
+  const text = typeof contents === "string" ? contents : contents.toString("utf8");
+  return gzipSync(text.replaceAll(checkoutRoot, "/vinext-benchmark-root")).length;
+}
+
 async function gzipBundleSize(directory) {
   let gzipBytes = 0;
   let fileCount = 0;
@@ -49,8 +59,7 @@ async function gzipBundleSize(directory) {
       gzipBytes += nested.gzipBytes;
       fileCount += nested.fileCount;
     } else if (/\.(?:js|css|mjs)$/.test(entry.name)) {
-      const file = await readFile(path);
-      gzipBytes += gzipSync(file).length;
+      gzipBytes += gzipSize(await readFile(path));
       fileCount += 1;
     }
   }
@@ -109,7 +118,7 @@ async function gzipClientEntryClosure(clientOutputPath) {
     if (resolvedRelativePath.startsWith("..") || isAbsolute(resolvedRelativePath)) {
       throw new Error(`Client entry output escapes the output directory: ${chunk.file}`);
     }
-    gzipBytes += gzipSync(await readFile(resolvedFilePath)).length;
+    gzipBytes += gzipSize(await readFile(resolvedFilePath));
 
     for (const importedKey of chunk.imports ?? []) {
       await visit(importedKey);
@@ -142,8 +151,7 @@ async function gzipStaticEntryClosure(entryPath) {
     if (visited.has(resolvedFilePath)) return;
     visited.add(resolvedFilePath);
 
-    const source = await readFile(resolvedFilePath, "utf8");
-    gzipBytes += gzipSync(source).length;
+    gzipBytes += gzipSize(await readFile(resolvedFilePath, "utf8"));
     const ast = parseAst(source);
     for (const statement of ast.body) {
       if (
