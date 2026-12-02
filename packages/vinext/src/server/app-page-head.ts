@@ -169,12 +169,40 @@ type AppPageHeadSlot<TModule extends AppPageHeadModule = AppPageHeadModule> = {
   ownerTreePosition?: number | null;
   page?: TModule | null;
   /**
+   * The folders from the slot's directory to its page, as named on disk, for
+   * file-based metadata: `routeSegments` report an `@children` folder as
+   * `(__SLOT__)`, as a route group really named so, and drop the route groups
+   * above a slot page at its owner's URL.
+   */
+  pageDirectorySegments?: readonly string[] | null;
+  /**
    * The active page's tree position below the slot root, route groups
    * included, in the coordinates of `configLayoutTreePositions`.
    */
   pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
+
+/** A route group whose name a slot's segments don't report. */
+const UNNAMED_ROUTE_GROUP = "()";
+
+/**
+ * A slot folder's segments below the slot's directory down to `treePosition`,
+ * as named on disk: the page's own folders when the manifest gives them, or
+ * else the slot's segments, padded with unnamed route groups, which the tree
+ * positions count but a slot page at its owner's URL doesn't report.
+ */
+function slotDirectorySegments(
+  slot: Pick<AppPageHeadSlot, "pageDirectorySegments">,
+  moduleRouteSegments: readonly string[],
+  treePosition: number,
+): string[] {
+  const segments = (slot.pageDirectorySegments ?? moduleRouteSegments).slice(0, treePosition);
+  return [
+    ...segments,
+    ...Array.from({ length: treePosition - segments.length }, () => UNNAMED_ROUTE_GROUP),
+  ];
+}
 
 type ResolveActiveParallelRouteHeadInputsOptions<
   TModule extends AppPageHeadModule = AppPageHeadModule,
@@ -640,9 +668,11 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               ...ownerRouteSegments,
               ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
             ],
+            // Its own directory on disk: an `@children` folder by its name,
+            // and route groups above it counted.
             notFoundSegments: [
               ...slotSegments,
-              ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
+              ...slotDirectorySegments(slot, moduleRouteSegments, slot.notFoundTreePosition ?? 0),
             ],
             notFoundParams,
           }
@@ -901,10 +931,15 @@ async function finalizeAppPageMetadata(
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
+  segmentFileError?: { error: unknown } | null,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
+      // The walk's own rejection, the first of a segment's files to fail: the
+      // walk started that segment's icon, apple and social image files
+      // together, and ran no later segment's.
+      if (segmentFileError) throw segmentFileError.error;
       resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
@@ -1009,6 +1044,18 @@ function createRouteHeadBranch<TModule extends AppPageHeadModule>(
   }
   return { routeSegments, segments };
 }
+
+/**
+ * The files Next.js's resolveStaticMetadata starts together for a segment, in
+ * one Promise.all, so the first of them to reject is the segment's error.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+const SEGMENT_STEP_FILE_TYPES: ReadonlySet<string> = new Set([
+  "icon",
+  "apple-icon",
+  "opengraph-image",
+  "twitter-image",
+]);
 
 /**
  * Place a route branch's opengraph-image and twitter-image files where
@@ -1466,13 +1513,13 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
+  // The first rejection of a segment's files in the walk (see `mergeFiles`).
+  let segmentFileError: { error: unknown } | null = null;
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
       layoutInputs,
-      options.metadataRoutes.filter(
-        (file) => file.type === "opengraph-image" || file.type === "twitter-image",
-      ),
+      options.metadataRoutes.filter((file) => SEGMENT_STEP_FILE_TYPES.has(file.type)),
     );
   }
   const slots = parallelRoutes.map((parallelRoute) =>
@@ -1516,8 +1563,11 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       // A file that fails here leaves `parent` as it was; the head fails with
       // the same cached rejection where it applies the file, at the end.
+      // A file that fails here leaves `parent` as it was; the head fails with
+      // this rejection where it applies the files, at the end. No later
+      // segment's files run after it, as Next.js's walk stops there.
       mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata
+        applyFileBasedMetadata && !segmentFileError
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
@@ -1530,7 +1580,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               },
             ).then(
               (merged) => merged ?? resolved,
-              () => resolved,
+              (error: unknown) => {
+                segmentFileError = { error };
+                return resolved;
+              },
             )
           : Promise.resolve(resolved),
       resolve: (segment, parent) =>
@@ -1620,6 +1673,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataSources,
       options,
       headDataCache,
+      segmentFileError,
     );
   });
   const viewport = viewportWalk.resolved;

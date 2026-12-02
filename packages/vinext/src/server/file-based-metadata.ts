@@ -997,6 +997,11 @@ async function mergeSegmentSocialImages(
       route.routeSegments.length > segment.afterDepth &&
       routeSegmentsApply(segment.routeSegments, route.routeSegments),
   );
+  // Each directory of the range is a segment of its own, walked from the top,
+  // and all of its icon, apple and social image files run, shown or not, as
+  // Next.js's resolveStaticMetadata starts them in one Promise.all: the first
+  // of them to reject is the segment's error, and no deeper directory's run.
+  await resolveSegmentFilesInOrder(routes, params, options.headDataCache ?? new Map());
   const kinds = [
     ["openGraph", hasOpenGraphImages(segment.metadata)],
     ["twitter", hasTwitterImages(segment.metadata)],
@@ -1032,6 +1037,61 @@ async function mergeSegmentSocialImages(
     nextMetadata.twitter = withTwitterCard({ ...nextMetadata.twitter, images: twitterImages });
   }
   return nextMetadata;
+}
+
+/** A segment range's files, one directory at a time, the shallower first. */
+async function resolveSegmentFilesInOrder(
+  routes: readonly MetadataFileRoute[],
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
+  const kindOrder = (route: MetadataFileRoute) => IMAGE_ROUTE_KIND_ORDER.indexOf(route.type);
+  const directories = new Map<string, { depth: number; routes: MetadataFileRoute[] }>();
+  for (const route of routes) {
+    if (kindOrder(route) === -1) continue;
+    const segments = route.routeSegments ?? [];
+    const key = JSON.stringify(segments);
+    const directory = directories.get(key) ?? { depth: segments.length, routes: [] };
+    directory.routes.push(route);
+    directories.set(key, directory);
+  }
+  for (const directory of [...directories.values()].sort(
+    (left, right) => left.depth - right.depth,
+  )) {
+    const inKindOrder = directory.routes.sort((left, right) => kindOrder(left) - kindOrder(right));
+    await Promise.all(inKindOrder.map((route) => resolveRouteHeadData(route, params, cache)));
+  }
+}
+
+/** The order Next.js's resolveStaticMetadata starts an item's files in. */
+const IMAGE_ROUTE_KIND_ORDER = ["icon", "apple-icon", "opengraph-image", "twitter-image"];
+
+/**
+ * Resolve image routes' head data one loader-tree item at a time, in merge
+ * order (getSocialImageMergeOrder): an item's files together, in Next.js's
+ * kind order, and the next item's only once they all resolved. Without
+ * sources, they all run together.
+ */
+async function resolveImageRoutesInOrder(
+  routes: readonly MetadataFileRoute[],
+  sources: readonly FileBasedMetadataSource[] | null | undefined,
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
+  const kindOrder = (route: MetadataFileRoute) => IMAGE_ROUTE_KIND_ORDER.indexOf(route.type);
+  if (!sources) {
+    await Promise.all(routes.map((route) => resolveRouteHeadData(route, params, cache)));
+    return;
+  }
+  const items = new Map<number, MetadataFileRoute[]>();
+  for (const route of routes) {
+    const order = getSocialImageMergeOrder(route, sources);
+    items.set(order, [...(items.get(order) ?? []), route]);
+  }
+  for (const order of [...items.keys()].sort((left, right) => left - right)) {
+    const item = (items.get(order) ?? []).sort((left, right) => kindOrder(left) - kindOrder(right));
+    await Promise.all(item.map((route) => resolveRouteHeadData(route, params, cache)));
+  }
 }
 
 export async function applyFileBasedMetadata(
@@ -1130,11 +1190,25 @@ export async function applyFileBasedMetadata(
       ...twitterRoutes,
     ]),
   ];
-  const orderedImageRoutes = sources
-    ? imageRoutes
-        .map((route) => ({ order: getSocialImageMergeOrder(route, sources), route }))
-        .sort((left, right) => left.order - right.order)
-        .map(({ route }) => route)
+  // Every image file the walk visits runs, shown or not, as
+  // collectStaticImagesFiles runs each item's: those of an item the head
+  // merges at, outside an inactive slot.
+  const walkedImageRoutes = sources
+    ? [
+        ...new Set([
+          ...imageRoutes,
+          ...[
+            ...applicableIconRoutes,
+            ...applicableAppleRoutes,
+            ...applicableOpenGraphRoutes,
+            ...applicableTwitterRoutes,
+          ].filter(
+            (route) =>
+              !isInactiveSlotRoute(route, sources) &&
+              getSocialImageMerge(route, sources).index >= 0,
+          ),
+        ]),
+      ].filter((route) => !isInactiveSlotRoute(route, sources))
     : imageRoutes;
   const manifestRoutes = selectAppRootRoutes(
     metadataRoutes,
@@ -1146,9 +1220,13 @@ export async function applyFileBasedMetadata(
 
   const basePath = options?.basePath ?? "";
 
+  // The walked image routes first, one loader-tree item at a time: Next.js's
+  // collectMetadata awaits each item's resolveStaticMetadata() before it walks
+  // on, so an earlier item's rejection is the one the head fails with, and
+  // no later item's generator runs after it. The lists below read them back.
+  await resolveImageRoutesInOrder(walkedImageRoutes, sources, params, headDataCache);
+
   const [
-    // The image routes, started first in merge order and read through the lists.
-    ,
     rawFaviconHeadData,
     rawIconHeadData,
     rawAppleHeadData,
@@ -1156,7 +1234,6 @@ export async function applyFileBasedMetadata(
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
-    resolveHeadDataList(orderedImageRoutes, params, headDataCache),
     resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
     resolveHeadDataList(iconRoutes, params, headDataCache),
     resolveHeadDataList(appleRoutes, params, headDataCache),
