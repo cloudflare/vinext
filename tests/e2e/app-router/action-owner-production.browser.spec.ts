@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { createBuilder } from "vite";
+import { toSlash } from "pathslash";
 import {
   startChildProductionServer,
   stopChildProductionServer,
@@ -155,7 +156,7 @@ async function buildAndServeFixture(): Promise<ProductionApp> {
     deleteAccountIds: findActionIds(builtSource, "$$hoist_0_deleteAccount"),
     fixtureRoot,
     offlineProtectedActionId: `${createHash("sha256")
-      .update(path.relative(fixtureRoot, protectedActionPath))
+      .update(toSlash(path.relative(fixtureRoot, protectedActionPath)))
       .digest("hex")
       .slice(0, 12)}#protectedAction`,
     server,
