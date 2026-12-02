@@ -500,11 +500,13 @@ function getSocialImageMerge(
  * Whether a file sits in a parallel slot that renders here only through its
  * default, or not at all: no matched source's slot directory reaches its
  * innermost `@name` folder. Next.js's `__DEFAULT__` loader-tree node carries
- * none of the slot directory's files, so it never resolves them.
+ * none of the slot directory's files, so it never resolves them. A slot on
+ * the head's own branch (`routeSegments`, an intercepting page's) is active.
  */
 function isInactiveSlotRoute(
   route: MetadataFileRoute,
   sources: readonly FileBasedMetadataSource[],
+  routeSegments: readonly string[] | null,
 ): boolean {
   const segments = route.routeSegments;
   if (!segments) return false;
@@ -517,6 +519,9 @@ function isInactiveSlotRoute(
     }
   }
   if (slotIndex === -1) return false;
+  if (routeSegments && routeSegmentsApply(routeSegments, segments.slice(0, slotIndex + 1))) {
+    return false;
+  }
   return !sources.some((source) => {
     // An HTTP-access fallback leaf closing a slot stands in for its page, so
     // its branch is the slot's directory.
@@ -1012,7 +1017,9 @@ export async function applyFileBasedMetadata(
   const sources = options?.metadataSources;
   const selectActiveImageRoutes = (kind: MetadataRouteHeadData["kind"]) => {
     const routes = selectApplicableRoutes(metadataRoutes, kind, routePath, params, routeSegments);
-    return sources ? routes.filter((route) => !isInactiveSlotRoute(route, sources)) : routes;
+    return sources
+      ? routes.filter((route) => !isInactiveSlotRoute(route, sources, routeSegments))
+      : routes;
   };
   const applicableIconRoutes = selectActiveImageRoutes("icon");
   const applicableAppleRoutes = selectActiveImageRoutes("apple");
