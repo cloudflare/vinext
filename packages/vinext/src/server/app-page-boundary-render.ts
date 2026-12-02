@@ -1259,8 +1259,10 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
         layoutModules,
         layoutTreePositions: options.route?.layoutTreePositions,
         metadataRoutes: options.metadataRoutes,
-        // The route's slots head the error document as they head its page,
-        // a slot that renders its default without its directory's files.
+        // The route's slots head the error document as they head its page.
+        // A slot that renders its default is Next.js's `__DEFAULT__` node,
+        // which holds the default page alone: none of its directory's files,
+        // nor its layouts.
         parallelRoutes: resolveActiveParallelRouteHeadInputs({
           layoutTreePositions: options.route?.layoutTreePositions,
           params: matchedParams,
@@ -1270,7 +1272,9 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
             routePathname,
           ),
           slots: options.route?.slots ?? null,
-        }).map((input) => input.head),
+        }).map(({ head }) =>
+          head.pageModule ? head : { ...head, layoutModule: null, layoutModules: [] },
+        ),
         params: matchedParams,
         pathname: routePathname,
         routePath: options.route?.pattern ?? pathname,

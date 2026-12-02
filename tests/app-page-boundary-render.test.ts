@@ -2295,7 +2295,7 @@ describe("app page boundary render helpers", () => {
   // `__DEFAULT__` node holding the default page alone, so the error document's
   // head never resolves the slot directory's image files, while a matched
   // slot's still head it.
-  it("keeps an unmatched slot's image files out of the error-boundary head", async () => {
+  it("keeps an unmatched slot's image files and layouts out of the error-boundary head", async () => {
     const generateImageMetadata = vi.fn(() => {
       throw new Error("alpha opengraph-image generateImageMetadata failed");
     });
@@ -2331,7 +2331,12 @@ describe("app page boundary render helpers", () => {
         headData: { kind: "icon", href: "/dashboard/beta-icon.png", type: "image/png" },
       },
     ];
+    const alphaLayoutMetadata = vi.fn(() => {
+      throw new Error("alpha layout generateMetadata failed");
+    });
     const slot = (name: string, page: TestModule | null) => ({
+      // A default-only slot's layout is no item of Next.js's `__DEFAULT__` node.
+      ...(page ? {} : { layout: { default: RootLayout, generateMetadata: alphaLayoutMetadata } }),
       layoutIndex: 1,
       name,
       page,
@@ -2364,6 +2369,7 @@ describe("app page boundary render helpers", () => {
     expect(html).not.toContain("alpha-icon.png");
     expect(html).toContain('href="/dashboard/beta-icon.png"');
     expect(generateImageMetadata).not.toHaveBeenCalled();
+    expect(alphaLayoutMetadata).not.toHaveBeenCalled();
   });
 
   it("streams a route error boundary's RSC payload with a 200", async () => {
