@@ -925,7 +925,12 @@ function startBranchImageFiles(
     (file) =>
       file.isDynamic &&
       DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
-      (!file.routeSegments || routeSegmentsApplyThroughChildren(fileSegments, file.routeSegments)),
+      (!file.routeSegments ||
+        routeSegmentsApplyThroughChildren(
+          fileSegments,
+          file.routeSegments,
+          file.childrenFolderHasPage,
+        )),
   );
   if (!hasDynamicImageFile) return null;
   const branchFiles = applyFileBasedMetadata(

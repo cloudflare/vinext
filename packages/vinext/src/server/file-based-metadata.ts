@@ -201,7 +201,11 @@ function selectBranchImageRoutes(
   return metadataRoutes.filter((route) => {
     if (!BRANCH_IMAGE_KINDS.includes(routeKindOf(route))) return false;
     if (routeSegments && route.routeSegments) {
-      return routeSegmentsApplyThroughChildren(routeSegments, route.routeSegments);
+      return routeSegmentsApplyThroughChildren(
+        routeSegments,
+        route.routeSegments,
+        route.childrenFolderHasPage,
+      );
     }
     return metadataRouteApplies(route, routePath, params, routeSegments);
   });

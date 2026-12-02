@@ -1184,6 +1184,7 @@ describe("applyFileBasedMetadata", () => {
         filePath: "/tmp/app/@children/opengraph-image.tsx",
         routePrefix: "",
         routeSegments: ["@children"],
+        childrenFolderHasPage: true,
         servedUrl: "/opengraph-image",
         contentType: "image/png",
         module: { generateImageMetadata },
@@ -1204,6 +1205,34 @@ describe("applyFileBasedMetadata", () => {
         metadataSources: [{ routeSegments: [], metadata: null }],
       }),
     ).rejects.toThrow("children boom");
+  });
+
+  // app/page.tsx and app/@children/page.tsx both give the route [], but only
+  // the second renders the @children folder: next-app-loader skips an
+  // @children folder once the directory's own page fills `children`.
+  it("doesn't run a page-less @children folder's file for its parent's page", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("children boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/@children/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: ["@children"],
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    await applyFileBasedMetadata(null, "/", {}, routes, {
+      branchFiles: true,
+      routeSegments: [],
+      metadataSources: [{ routeSegments: [], metadata: null }],
+    });
+    expect(generateImageMetadata).not.toHaveBeenCalled();
   });
 
   it("runs a shown file's generateImageMetadata once", async () => {

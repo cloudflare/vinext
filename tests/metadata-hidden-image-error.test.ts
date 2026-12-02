@@ -73,6 +73,18 @@ describe("a hidden metadata image file that fails", () => {
     expect(await res.text()).toContain("<title>hidden-image-error-children-branch</title>");
   }, 120_000);
 
+  // next-app-loader fills `children` from the folder's own page and then
+  // skips an adjacent `@children` folder, so a page-less `@children` folder
+  // beside a page isn't on that page's branch.
+  it("doesn't run a page-less @children folder's file before the direct page's generateMetadata", async () => {
+    const res = await fetch(`${baseUrl}/metadata-hidden-image-error/slot-boom/children-direct`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("hidden image error children direct");
+    expect(html).toContain("children-direct page generateMetadata boom");
+    expect(html).not.toContain("children-direct og generateImageMetadata boom");
+  }, 120_000);
+
   it("runs generateMetadata once the files resolve", async () => {
     const res = await fetch(`${baseUrl}/metadata-hidden-image-error/fine/dynamic`);
     expect(res.status).toBe(200);
