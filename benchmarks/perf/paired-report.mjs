@@ -102,8 +102,21 @@ const sorted = comparisons.toSorted(
     left.implementationLabel.localeCompare(right.implementationLabel) ||
     left.metric.localeCompare(right.metric),
 );
-const timing = sorted.filter((comparison) => !comparison.deterministic);
-const sizes = sorted.filter((comparison) => comparison.deterministic);
+const timing = sorted.filter((comparison) => comparison.unit !== "bytes");
+const sizes = sorted.filter((comparison) => comparison.unit === "bytes");
+// Server output embeds per-build random values (build ID, action encryption key,
+// draft/prerender secrets), so two builds of one commit differ by a few gzip bytes.
+const SIZE_TOLERANCE_BYTES = 64;
+
+function sizeCell(comparison) {
+  const difference = comparison.head - comparison.base;
+  if (difference === 0) return "⚫ no change";
+  if (!comparison.deterministic && Math.abs(difference) <= SIZE_TOLERANCE_BYTES) {
+    return `⚫ ${difference > 0 ? "+" : ""}${Math.round(difference)} B (build noise)`;
+  }
+  const indicator = difference > 0 === comparison.lowerIsBetter ? "🔴" : "🟢";
+  return `${indicator} ${difference > 0 ? "+" : "-"}${formatValue(Math.abs(difference), "bytes")} (${signed(comparison.change, 2)})`;
+}
 const pairsPerShard = Math.max(
   ...timing.map((comparison) => comparison.pairs / comparison.shards),
   0,
@@ -114,7 +127,7 @@ const lines = [
   "<!-- vinext-performance-benchmarks -->",
   "## Performance",
   "",
-  `Paired base/head rounds on ${shardCount} machine${shardCount === 1 ? "" : "s"} (about ${Math.round(pairsPerShard)} rounds each). Each change is a robust average of the per-round head/base ratios with its 95% confidence interval. 🔴/🟢 only when the whole interval is on one side of zero and the change is at least ${threshold}%; ⚪ means the interval is too wide to tell.`,
+  `Paired base/head rounds on ${shardCount} machine${shardCount === 1 ? "" : "s"} (about ${Math.round(pairsPerShard)} rounds each). Each change is the Hodges–Lehmann average of the per-round head/base ratios with its 95% signed-rank confidence interval. 🔴/🟢 only when the whole interval is on one side of zero and the change is at least ${threshold}%; ⚪ means the interval is too wide to tell.`,
   "",
   "| Benchmark | Base | Head | Change (95% CI) | Noise per round |",
   "| --- | ---: | ---: | --- | ---: |",
@@ -130,7 +143,7 @@ if (sizes.length > 0) {
     "| --- | ---: | ---: | --- |",
     ...sizes.map(
       (comparison) =>
-        `| ${comparison.label} (${comparison.implementationLabel}) | ${formatValue(comparison.base, comparison.unit)} | ${formatValue(comparison.head, comparison.unit)} | ${changeCell(comparison)} |`,
+        `| ${comparison.label} (${comparison.implementationLabel}) | ${formatValue(comparison.base, comparison.unit)} | ${formatValue(comparison.head, comparison.unit)} | ${sizeCell(comparison)} |`,
     ),
   );
 }

@@ -14,32 +14,11 @@ export type Sample = {
 
 export type Pair = { shard: number; round: number; base: number; head: number };
 
-type Random = () => number;
-
-/** Deterministic PRNG so a report re-rendered from the same samples is identical. */
-export function seededRandom(seed = 0x5eed): Random {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let value = state;
-    value = Math.imul(value ^ (value >>> 15), value | 1);
-    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 export function median(values: ArrayLike<number>): number {
   if (values.length === 0) return Number.NaN;
   const sorted = Float64Array.from(values).sort();
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-function quantile(sorted: Float64Array, percentile: number): number {
-  const index = (sorted.length - 1) * percentile;
-  const lower = Math.floor(index);
-  const upper = Math.ceil(index);
-  return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
 }
 
 /**
@@ -64,28 +43,50 @@ export function robustStandardDeviation(values: ArrayLike<number>): number {
   return 1.4826 * median(Array.from(values, (value) => Math.abs(value - center)));
 }
 
-/** Percentile bootstrap interval of `estimator` over `values`. */
-export function bootstrapInterval(
+/**
+ * Distribution-free confidence interval for the Hodges–Lehmann estimate (the
+ * Wilcoxon signed-rank interval): order statistics of the pairwise averages, cut
+ * where the exact signed-rank null distribution leaves (1 - confidence) / 2 in
+ * each tail. Unlike a bootstrap it keeps its coverage with few rounds, and it
+ * reports no interval at all when there are too few rounds to reach the level
+ * (fewer than 6 pairs at 95%).
+ */
+export function signedRankInterval(
   values: ArrayLike<number>,
-  estimator: (values: ArrayLike<number>) => number,
-  {
-    iterations = 2000,
-    confidence = 0.95,
-    random = seededRandom(),
-  }: { iterations?: number; confidence?: number; random?: Random } = {},
+  confidence = 0.95,
 ): [number, number] | null {
-  if (values.length < 2) return null;
-  const estimates = new Float64Array(iterations);
-  const resample = new Float64Array(values.length);
-  for (let iteration = 0; iteration < iterations; iteration++) {
-    for (let index = 0; index < values.length; index++) {
-      resample[index] = values[Math.floor(random() * values.length)];
+  const count = values.length;
+  const maximum = (count * (count + 1)) / 2;
+  // Probability of each signed-rank sum under the null, built one rank at a time.
+  let distribution = new Float64Array(maximum + 1);
+  distribution[0] = 1;
+  for (let rank = 1; rank <= count; rank++) {
+    const next = new Float64Array(maximum + 1);
+    for (let sum = 0; sum <= maximum; sum++) {
+      if (distribution[sum] === 0) continue;
+      next[sum] += distribution[sum] / 2;
+      next[sum + rank] += distribution[sum] / 2;
     }
-    estimates[iteration] = estimator(resample);
+    distribution = next;
   }
-  estimates.sort();
   const tail = (1 - confidence) / 2;
-  return [quantile(estimates, tail), quantile(estimates, 1 - tail)];
+  let cumulative = 0;
+  let critical = -1;
+  for (let sum = 0; sum <= maximum; sum++) {
+    cumulative += distribution[sum];
+    if (cumulative > tail) break;
+    critical = sum;
+  }
+  if (critical < 0) return null;
+  const averages = new Float64Array(maximum);
+  let index = 0;
+  for (let left = 0; left < count; left++) {
+    for (let right = left; right < count; right++) {
+      averages[index++] = (values[left] + values[right]) / 2;
+    }
+  }
+  averages.sort();
+  return [averages[critical], averages[maximum - 1 - critical]];
 }
 
 /**
@@ -149,11 +150,7 @@ export type Comparison = {
  */
 export function comparePairs(
   pairs: Pair[],
-  {
-    threshold = 1,
-    lowerIsBetter = true,
-    random,
-  }: { threshold?: number; lowerIsBetter?: boolean; random?: Random } = {},
+  { threshold = 1, lowerIsBetter = true }: { threshold?: number; lowerIsBetter?: boolean } = {},
 ): Comparison | null {
   if (pairs.length === 0) return null;
   const baseValues = pairs.map((pair) => pair.base);
@@ -165,7 +162,7 @@ export function comparePairs(
   const estimate = deterministic ? logRatios[0] : hodgesLehmann(logRatios);
   const logInterval = deterministic
     ? ([estimate, estimate] as [number, number])
-    : bootstrapInterval(logRatios, hodgesLehmann, { random });
+    : signedRankInterval(logRatios);
   const change = percent(estimate);
   const interval = logInterval
     ? ([percent(logInterval[0]), percent(logInterval[1])] as [number, number])
