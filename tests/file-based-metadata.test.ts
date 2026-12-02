@@ -1139,6 +1139,73 @@ describe("applyFileBasedMetadata", () => {
     }
   });
 
+  // createStaticMetadataFromRoute sorts each kind's files with localeCompare,
+  // so `icon.tsx` starts before `icon1.tsx` whatever the scanner's order.
+  it("starts a kind's files in path order", async () => {
+    const iconRoute = (name: string): MetadataFileRoute => ({
+      type: "icon",
+      isDynamic: true,
+      filePath: `/tmp/app/blog/${name}.tsx`,
+      routePrefix: "/blog",
+      routeSegments: ["blog"],
+      servedUrl: `/blog/${name}`,
+      contentType: "image/png",
+      module: {
+        generateImageMetadata: async () => {
+          throw new Error(`${name} boom`);
+        },
+      },
+    });
+
+    for (const routes of [
+      [iconRoute("icon1"), iconRoute("icon")],
+      [iconRoute("icon"), iconRoute("icon1")],
+    ]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog", {}, routes, {
+          branchFiles: true,
+          routeSegments: ["blog"],
+          metadataSources: [{ routeSegments: ["blog"], metadata: null }],
+        }),
+      ).rejects.toThrow("icon boom");
+    }
+  });
+
+  // `app/@children/page.tsx` renders `/`; a sibling `app/[...rest]/page.tsx`
+  // renders `/foo`, whose loader tree has no `@children` node.
+  it("runs an @children folder's file only for the route of its own page", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("children boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/@children/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: ["@children"],
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    await applyFileBasedMetadata(null, "/foo", { rest: ["foo"] }, routes, {
+      branchFiles: true,
+      routeSegments: ["[...rest]"],
+      metadataSources: [{ routeSegments: ["[...rest]"], metadata: null }],
+    });
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+
+    await expect(
+      applyFileBasedMetadata(null, "/", {}, routes, {
+        branchFiles: true,
+        routeSegments: [],
+        metadataSources: [{ routeSegments: [], metadata: null }],
+      }),
+    ).rejects.toThrow("children boom");
+  });
+
   it("runs a shown file's generateImageMetadata once", async () => {
     const generateImageMetadata = vi.fn(async () => [{ id: "a" }]);
     const routes: MetadataFileRoute[] = [

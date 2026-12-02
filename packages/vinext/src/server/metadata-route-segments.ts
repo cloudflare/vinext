@@ -18,21 +18,23 @@ export function routeSegmentsApply(
 }
 
 /**
- * Whether a file's directory is on the rendered branch, with `@children`
- * folders transparent: one is its parent's `children` branch, which a page
- * route's segments leave out. Named slots still don't apply.
+ * Whether a file's directory is on the rendered branch, including the
+ * `@children` folder whose `page` the route renders: a page route's segments
+ * leave out a trailing `@children` (`app/foo/@children/page.tsx` is `["foo"]`),
+ * so that folder is on the branch only when the route ends at its parent. A
+ * sibling route below the parent (`app/foo/[...rest]`) doesn't render it.
+ * Named slots still don't apply.
  */
 export function routeSegmentsApplyThroughChildren(
   routeSegments: readonly string[],
   routePrefixSegments: readonly string[],
 ): boolean {
-  const isChildrenFolder = (segment: string) => segment === "@children";
-  if (!routePrefixSegments.some(isChildrenFolder) && !routeSegments.some(isChildrenFolder)) {
-    return routeSegmentsApply(routeSegments, routePrefixSegments);
-  }
-  return routeSegmentsApply(
-    routeSegments.filter((segment) => !isChildrenFolder(segment)),
-    routePrefixSegments.filter((segment) => !isChildrenFolder(segment)),
+  if (routeSegmentsApply(routeSegments, routePrefixSegments)) return true;
+  const parentLength = routePrefixSegments.length - 1;
+  return (
+    routePrefixSegments[parentLength] === "@children" &&
+    routeSegments.length === parentLength &&
+    routeSegmentsApply(routeSegments, routePrefixSegments.slice(0, parentLength))
   );
 }
 
