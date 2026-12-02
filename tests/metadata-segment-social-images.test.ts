@@ -491,7 +491,10 @@ function slotImage(
 async function resolveDashboardHead(options: {
   metadataRoutes: MetadataFileRoute[];
   routeSegments?: string[];
-  slots: Record<string, { page: Record<string, unknown> }>;
+  slots: Record<
+    string,
+    { layout?: Record<string, unknown>; page: Record<string, unknown>; pageTreePosition?: number }
+  >;
 }): Promise<string> {
   const routeSegments = options.routeSegments ?? ["dashboard"];
   const layoutTreePositions = [1];
@@ -499,7 +502,13 @@ async function resolveDashboardHead(options: {
   const slots = Object.fromEntries(
     Object.entries(options.slots).map(([name, slot]) => [
       name,
-      { layoutIndex: 0, page: slot.page, routeSegments: routeSegments.slice(1) },
+      {
+        layout: slot.layout,
+        layoutIndex: 0,
+        page: slot.page,
+        pageTreePosition: slot.pageTreePosition,
+        routeSegments: routeSegments.slice(1),
+      },
     ]),
   );
   const parallelRoutes = resolveActiveParallelRouteHeadInputs({
@@ -727,6 +736,195 @@ describe("file images of several loader-tree items", () => {
     );
     expect(html).not.toContain("settings-og.png");
   });
+
+  // Next.js collects the slot root as [layout metadata, static files], so
+  // mergeStaticMetadata skips the file for the layout's own images; the
+  // inherited boundary's leaf merges after it without an openGraph.
+  it("keeps a slot-root layout's file out under a deeper slot page in a not-found fallback", async () => {
+    const routeSegments = ["dashboard", "foo"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layout: { metadata: { openGraph: { images: "/alpha-layout.png" } } },
+          layoutIndex: 0,
+          page: { metadata: { title: "Foo" } },
+          pageTreePosition: 1,
+          routeSegments: ["foo"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: ["dashboard"],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/foo",
+      routePath: "/dashboard/foo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-layout.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+});
+
+// Next.js's mergeStaticMetadata (lib/metadata/resolve-metadata.ts) skips an
+// item's file images when that item's own metadata sets openGraph.images /
+// twitter.images, and a later item's explicit images replace what merged
+// before them.
+describe("a slot's explicit social images", () => {
+  it("keep that slot's opengraph-image file out", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { openGraph: { images: "/beta-explicit.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-explicit.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("keep that slot's twitter-image file out", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [
+        slotImage("twitter-image", ["dashboard", "@alpha"], "/alpha-tw.png"),
+        slotImage("twitter-image", ["dashboard", "@beta"], "/beta-tw.png"),
+      ],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { twitter: { images: "/beta-explicit-tw.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta name="twitter:image" content="https://dashboard.example/beta-explicit-tw.png">',
+    );
+    expect(html).not.toContain("beta-tw.png");
+    expect(html).not.toContain("alpha-tw.png");
+  });
+
+  it("replace an earlier slot's file images", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { openGraph: { images: "/beta-explicit.png" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-explicit.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("give way to a later slot's file images", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png")],
+      slots: {
+        alpha: { page: { metadata: { openGraph: { images: "/alpha-explicit.png" } } } },
+        beta: { page: { metadata: { title: "Beta" } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-og.png">',
+    );
+    expect(html).not.toContain("alpha-explicit.png");
+  });
+
+  // The file merges with the slot-root layout's item, which sets its own
+  // images; the deeper slot page merges after it without an openGraph.
+  it("keep a slot-root layout's file out under a deeper slot page", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      routeSegments: ["dashboard", "foo"],
+      slots: {
+        alpha: {
+          layout: { metadata: { openGraph: { images: "/alpha-layout.png" } } },
+          page: { metadata: { title: "Foo" } },
+          pageTreePosition: 1,
+        },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-layout.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
+});
+
+// Next.js's mergeMetadata replaces the whole openGraph / twitter object with a
+// later item's own value, so one without `images` still drops the file images
+// merged before it.
+describe("a later slot's social metadata without images", () => {
+  it.each([
+    ["a title-only openGraph", { openGraph: { title: "Beta" } }],
+    ["a null openGraph", { openGraph: null }],
+  ])("drops an earlier slot's opengraph-image file for %s", async (_, metadata) => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata } },
+      },
+    });
+
+    expect(html).not.toContain("og:image");
+    expect(html).not.toContain("alpha-og.png");
+  });
+
+  it("drops an earlier slot's twitter-image file for a title-only twitter", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("twitter-image", ["dashboard", "@alpha"], "/alpha-tw.png")],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { twitter: { title: "Beta" } } } },
+      },
+    });
+
+    expect(html).toContain('<meta name="twitter:title" content="Beta">');
+    expect(html).not.toContain("twitter:image");
+    expect(html).not.toContain("alpha-tw.png");
+  });
+
+  it("keeps a slot's own file over its own title-only openGraph", async () => {
+    const html = await resolveDashboardHead({
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png")],
+      slots: {
+        alpha: { page: { metadata: { title: "Alpha" } } },
+        beta: { page: { metadata: { openGraph: { title: "Beta" } } } },
+      },
+    });
+
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/beta-og.png">',
+    );
+  });
 });
 
 function emptyGeneratedImage(
@@ -809,8 +1007,9 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(generateImageMetadata).toHaveBeenCalledTimes(1);
   });
 
-  // collectMetadata runs in loader-tree order, so @alpha's generator starts
-  // before @beta's, and the earlier branch's failure is the one reported.
+  // collectMetadata awaits each item in loader-tree order, so @alpha's
+  // generator runs first, its failure is the one reported, and @beta's never
+  // starts.
   it("runs replaced and kept generateImageMetadata in loader-tree order", async () => {
     const calls: string[] = [];
     const failingImage = (slot: string): MetadataFileRoute => ({
@@ -833,7 +1032,7 @@ describe("file images of several loader-tree items, edge cases", () => {
         },
       }),
     ).rejects.toThrow("alpha generateImageMetadata failed");
-    expect(calls).toEqual(["alpha", "beta"]);
+    expect(calls).toEqual(["alpha"]);
   });
 
   // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
@@ -923,6 +1122,42 @@ describe("file images of several loader-tree items, edge cases", () => {
       '<meta property="og:image" content="https://dashboard.example/settings-og.png">',
     );
     expect(html).not.toContain("alpha-og.png");
+  });
+
+  // With no other image to replace them, an unmatched slot's files are still
+  // neither run nor kept: the `__DEFAULT__` node carries none of them.
+  it("never runs or keeps an unmatched slot's only file images", async () => {
+    const generateImageMetadata = vi.fn(() => [{ id: "alpha" }]);
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions: [1],
+      params: {},
+      routeSegments: ["dashboard"],
+      slots: { alpha: { layoutIndex: 0, page: null, routeSegments: null } },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }],
+      layoutTreePositions: [1],
+      metadataRoutes: [
+        {
+          ...emptyGeneratedImage("opengraph-image", ["dashboard", "@alpha"]),
+          module: { default: () => null, generateImageMetadata },
+        },
+        slotImage("twitter-image", ["dashboard", "@alpha"], "/alpha-twitter.png"),
+      ],
+      pageModule: { metadata: { title: "Dashboard" } },
+      parallelRoutes,
+      params: {},
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments: ["dashboard"],
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).not.toContain("og:image");
+    expect(html).not.toContain("twitter:image");
+    expect(generateImageMetadata).not.toHaveBeenCalled();
   });
 
   // @alpha's not-found fills every leaf. @beta's file image merges at @beta's

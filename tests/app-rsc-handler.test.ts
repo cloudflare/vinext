@@ -5746,7 +5746,7 @@ describe("createAppRscHandler", () => {
         null,
       );
 
-      expect(readStaticFileSignal(getResponse)).toBe("%2Flogo.svg");
+      expect(readStaticFileSignal(getResponse)).toBe("/logo.svg");
       expect(postResponse.status).toBe(405);
       expect(postResponse.headers.get("allow")).toBe("GET, HEAD");
       expect(handleProgressiveActionRequest).not.toHaveBeenCalled();
@@ -15736,7 +15736,7 @@ describe("createAppRscHandler", () => {
     const response = await handler(new Request("https://example.test/docs/logo.svg"), null);
 
     expect(response.status).toBe(200);
-    expect(readStaticFileSignal(response)).toBe("%2Flogo.svg");
+    expect(readStaticFileSignal(response)).toBe("/logo.svg");
     expect(response.headers.get("x-vinext-static-file")).toBeNull();
     expect(response.headers.get("vary")).toBeNull();
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
@@ -15758,17 +15758,47 @@ describe("createAppRscHandler", () => {
     });
     const signalFor = async (path: string) => {
       const response = await handler(new Request(`https://example.test/docs${path}`), null);
-      const signal = readStaticFileSignal(response);
-      return signal === null ? null : decodeURIComponent(signal);
+      return readStaticFileSignal(response);
     };
 
-    expect(await signalFor("/members%20only/file.txt")).toBe("/members only/file.txt");
+    // The signal is the file's URL pathname, which hosts decode once.
+    expect(await signalFor("/members%20only/file.txt")).toBe("/members%20only/file.txt");
     expect(await signalFor("/C%23-notes.txt")).toBe("/C%23-notes.txt");
     // Rewrite destinations are still URL-encoded when public files are checked.
-    expect(await signalFor("/files/hello%20copy.txt")).toBe("/hello copy.txt");
+    expect(await signalFor("/files/hello%20copy.txt")).toBe("/hello%20copy.txt");
     // Middleware matchers see this alias as /members%20only/file.txt, so it
     // must not reach public/members only/file.txt.
     expect(await signalFor("/members%2520only/file.txt")).toBeNull();
+  });
+
+  // Verified against Next.js 16.2.7 `next start` (webpack and Turbopack): a
+  // request decoded once names the file, so /a%2520b.txt serves public/a%20b.txt
+  // even when public/a b.txt exists too.
+  it("signals a public file whose name holds a literal percent escape", async () => {
+    const handler = createHandler({
+      configHeaders: [],
+      matchRoute: () => null,
+      publicFiles: new Set(
+        [
+          "/members only/file.txt",
+          "/members%20only/file.txt",
+          "/C#-notes.txt",
+          "/C%23-notes.txt",
+          "/100%.txt",
+        ].map(publicFileRouteKey),
+      ),
+    });
+    const signalFor = async (path: string) =>
+      readStaticFileSignal(await handler(new Request(`https://example.test/docs${path}`), null));
+
+    expect(await signalFor("/members%20only/file.txt")).toBe("/members%20only/file.txt");
+    expect(await signalFor("/members%2520only/file.txt")).toBe("/members%2520only/file.txt");
+    expect(await signalFor("/C%23-notes.txt")).toBe("/C%23-notes.txt");
+    expect(await signalFor("/C%2523-notes.txt")).toBe("/C%2523-notes.txt");
+    // C%23-notes.txt keys as /C%2523-notes.txt, and so does this alias, which
+    // names a missing C%2523-notes.txt rather than C%23-notes.txt.
+    expect(await signalFor("/C%252523-notes.txt")).toBe("/C%252523-notes.txt");
+    expect(await signalFor("/100%25.txt")).toBe("/100%25.txt");
   });
 
   it.each([
