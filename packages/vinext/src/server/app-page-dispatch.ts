@@ -1091,9 +1091,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       !isNeverStoredPath;
     // A render that can never be stored and, in production, is never sent
     // with static cache headers. Only it may skip the layouts a navigation's
-    // client holds.
+    // client holds. A path the Workers Cache manifest gives no state is never
+    // stored either.
     const isUncacheableRender =
-      !(isCacheEligibleRender && isRenderStaticEligible) && routeTreeOnlyPrefetchShell;
+      (isNeverStoredPath || !(isCacheEligibleRender && isRenderStaticEligible)) &&
+      routeTreeOnlyPrefetchShell;
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that

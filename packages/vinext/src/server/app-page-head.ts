@@ -65,6 +65,7 @@ type AppPageHeadSource = {
   unmatchedSlot?: boolean;
   fallbackLeaf?: "children" | "default" | "slot";
   leafSegments?: readonly string[] | null;
+  leafBranchSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -89,13 +90,15 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   unmatchedSlot?: boolean;
   /**
    * An HTTP-access convention appended at a leaf, as Next.js's
-   * errorMetadataItem, and the kind of branch it closes. It merges after the
-   * walk, not at its own directory, orders that branch's file images (see
-   * `leafSegments`) and never gives them its metadataBase. Like
-   * errorMetadataItem, it also carries the image files of its own directory,
-   * `boundarySegments`.
+   * errorMetadataItem, and the branch it closes, whose place in the tree is
+   * `leafBranchSegments`: the page's directory for `children`, the slot's for
+   * a slot. It merges after the walk, not at its own directory, orders that
+   * branch's file images (see `leafSegments`) and never gives them its
+   * metadataBase. Like errorMetadataItem, it also carries the image files of
+   * its own directory, `boundarySegments`.
    */
   fallbackLeaf?: "children" | "default" | "slot";
+  leafBranchSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -1452,6 +1455,9 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
               ...(source.unmatchedSlot ? { unmatchedSlot: true } : {}),
               ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
+              ...(source.leafBranchSegments
+                ? { leafBranchSegments: source.leafBranchSegments }
+                : {}),
               ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
             },
           ]

@@ -53,10 +53,13 @@ type ResolveHttpAccessFallbackMetadataOptions<
 };
 
 /**
- * The kind of branch a fallback leaf closes: `children`, a slot, or a slot
- * showing its default, whose branch has no files.
+ * The branch a fallback leaf closes: `children`, with its page's directory,
+ * a slot, with its slotSegments, or a slot showing its default, whose
+ * branch has no files.
  */
-type FallbackLeafBranch = "children" | "default" | "slot";
+type FallbackLeafBranch =
+  | { kind: "children" | "slot"; segments: readonly string[] }
+  | { kind: "default" };
 
 function isPresent<T>(value: T | null | undefined): value is T {
   return value !== null && value !== undefined;
@@ -123,7 +126,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     branch: FallbackLeafBranch,
     leafSegments: readonly string[] | null | undefined,
   ): OrderedAppPageMetadataSource<TModule> => ({
-    fallbackLeaf: branch,
+    fallbackLeaf: branch.kind,
     includeWhenEmpty: true,
     ...(leafSegments !== undefined ? { leafSegments } : {}),
     module,
@@ -131,6 +134,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     params: activeBoundaryParams,
     routeSegments: activeBoundaryRouteSegments,
     boundarySegments: activeBoundarySegments,
+    ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
   });
   const appendFallbackLeaf = (
     branch: FallbackLeafBranch,
@@ -148,7 +152,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   };
 
   if (!options.primaryParallelBranch) {
-    appendFallbackLeaf("children", routeSegments);
+    appendFallbackLeaf({ kind: "children", segments: routeSegments }, routeSegments);
   }
 
   const parallelBranches = [
@@ -231,12 +235,12 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     // and walks none. A sibling intercept stands in for `children`.
     appendFallbackLeaf(
       !parallelRoute.pageModule
-        ? "default"
+        ? { kind: "default" }
         : parallelRoute.slotSegments
-          ? "slot"
+          ? { kind: "slot", segments: parallelRoute.slotSegments }
           : branch === options.primaryParallelBranch
-            ? "children"
-            : "default",
+            ? { kind: "children", segments: routeSegments }
+            : { kind: "default" },
       parallelRoute.pageModule
         ? resolveParallelRouteSourceDirectory(
             parallelRoute,

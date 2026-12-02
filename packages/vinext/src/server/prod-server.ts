@@ -2105,18 +2105,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
       if (sourceSignal !== null) {
-        let sourcePath = sourceSignal;
-        try {
-          sourcePath = decodeURIComponent(sourceSignal);
-        } catch {
-          // Serve the encoded form, as the static-file signal branch does.
-        }
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(sourcePath)) {
+        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();
           return;
         }
-        if (await serveSource(sourcePath, sourceResponse.headers.get("Cache-Control"))) return;
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
     }
     sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
@@ -2260,13 +2255,6 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
       const staticFileSignal = readStaticFileSignal(response);
       if (staticFileSignal) {
-        let staticFilePath = "/";
-        try {
-          staticFilePath = decodeURIComponent(staticFileSignal);
-        } catch {
-          staticFilePath = staticFileSignal;
-        }
-
         const staticResponseHeaders = omitHeadersCaseInsensitive(
           mergeResponseHeaders({}, response),
           OMIT_STATIC_RESPONSE_HEADERS,
@@ -2276,7 +2264,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           req,
           res,
           clientDir,
-          staticFilePath,
+          // The signal is the file's URL pathname, which tryServeStatic decodes.
+          staticFileSignal,
           compress,
           staticCache,
           staticResponseHeaders,
