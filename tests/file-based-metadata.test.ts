@@ -538,7 +538,11 @@ describe("applyFileBasedMetadata", () => {
 
     const result = await applyFileBasedMetadata(null, "/parallel", {}, routes, {
       routeSegments: ["parallel"],
-      metadataSources: [{ routeSegments: ["parallel"], metadata: null }],
+      metadataSources: [
+        { routeSegments: ["parallel"], metadata: null },
+        // The matched slot page's source, as resolveAppPageHead places it.
+        { routeSegments: [], slotSegments: ["parallel", "@parallel"], metadata: null },
+      ],
     });
 
     expect(result?.openGraph?.images).toEqual([

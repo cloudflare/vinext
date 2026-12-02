@@ -390,3 +390,79 @@ describe("favicon and manifest files outside the app directory itself", () => {
     expect(html).not.toContain("alpha-favicon.ico");
   });
 });
+
+// Next.js 16.2.7 (`next build --webpack` and Turbopack), for app/dashboard
+// with an @alpha slot that has only default.js, renders no link for
+// @alpha/icon.png and never calls @alpha/opengraph-image's
+// generateImageMetadata: the unmatched slot is a `__DEFAULT__` loader-tree
+// node holding the default page alone, so collectMetadata never resolves the
+// slot directory's files. With @alpha/page.js it renders both.
+describe("an unmatched slot's image files", () => {
+  const dashboard = {
+    routeSegments: ["dashboard"],
+    layoutTreePositions: [0, 1],
+    slots: ["alpha"],
+    unmatchedSlots: ["alpha"],
+  };
+
+  it.each(["icon", "apple-icon"] as const)("renders no %s file of the slot", async (type) => {
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [metadataFile(type, ["dashboard", "@alpha"], `/dashboard/alpha-${type}.png`)],
+    });
+
+    expect(html).not.toContain(`alpha-${type}.png`);
+  });
+
+  it.each([
+    [
+      "opengraph-image",
+      "openGraph",
+      '<meta property="og:image" content="https://example.com/og.png">',
+    ],
+    [
+      "twitter-image",
+      "twitter",
+      '<meta name="twitter:image" content="https://example.com/og.png">',
+    ],
+  ] as const)("never runs the slot's %s generateImageMetadata", async (type, key, expected) => {
+    const generateImageMetadata = vi.fn(() => {
+      throw new Error(`alpha ${type} generateImageMetadata failed`);
+    });
+
+    const html = await resolveHead({
+      ...dashboard,
+      layoutModules: [
+        { metadata: {} },
+        { metadata: { [key]: { images: "https://example.com/og.png" } } },
+      ],
+      metadataRoutes: [
+        {
+          type,
+          isDynamic: true,
+          filePath: `/app/dashboard/@alpha/${type}.tsx`,
+          routePrefix: "/dashboard",
+          routeSegments: ["dashboard", "@alpha"],
+          servedUrl: `/dashboard/${type}`,
+          contentType: "image/png",
+          module: { default: () => null, generateImageMetadata },
+        },
+      ],
+    });
+
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+    expect(html).toContain(expected);
+  });
+
+  it("renders the slot's icon once the slot matches", async () => {
+    const html = await resolveHead({
+      ...dashboard,
+      unmatchedSlots: [],
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      metadataRoutes: [metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png")],
+    });
+
+    expect(html).toContain('<link rel="icon" href="/dashboard/alpha-icon.png"');
+  });
+});

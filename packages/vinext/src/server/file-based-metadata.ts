@@ -969,6 +969,13 @@ export async function applyFileBasedMetadata(
   }
 
   const routeSegments = options?.routeSegments ?? null;
+  const sources = options?.metadataSources;
+  // An inactive slot's files never reach the head, nor run: Next.js's
+  // `__DEFAULT__` loader-tree node carries none of them (isInactiveSlotRoute).
+  const selectActiveRoutes = (kind: "icon" | "apple" | "openGraph" | "twitter") => {
+    const routes = selectApplicableRoutes(metadataRoutes, kind, routePath, params, routeSegments);
+    return sources ? routes.filter((route) => !isInactiveSlotRoute(route, sources)) : routes;
+  };
   const faviconRoutes = selectAppRootRoutes(
     metadataRoutes,
     "favicon",
@@ -976,40 +983,16 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   );
-  const applicableIconRoutes = selectApplicableRoutes(
-    metadataRoutes,
-    "icon",
-    routePath,
-    params,
-    routeSegments,
-  );
-  const applicableAppleRoutes = selectApplicableRoutes(
-    metadataRoutes,
-    "apple",
-    routePath,
-    params,
-    routeSegments,
-  );
+  const applicableIconRoutes = selectActiveRoutes("icon");
+  const applicableAppleRoutes = selectActiveRoutes("apple");
   const iconRoutes = selectLastMergedImageRoutes(applicableIconRoutes, options).filter(
     (route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata),
   );
   const appleRoutes = selectLastMergedImageRoutes(applicableAppleRoutes, options).filter(
     (route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata),
   );
-  const applicableOpenGraphRoutes = selectApplicableRoutes(
-    metadataRoutes,
-    "openGraph",
-    routePath,
-    params,
-    routeSegments,
-  );
-  const applicableTwitterRoutes = selectApplicableRoutes(
-    metadataRoutes,
-    "twitter",
-    routePath,
-    params,
-    routeSegments,
-  );
+  const applicableOpenGraphRoutes = selectActiveRoutes("openGraph");
+  const applicableTwitterRoutes = selectActiveRoutes("twitter");
   const openGraphRoutes = selectLastMergedImageRoutes(applicableOpenGraphRoutes, options).filter(
     (route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata),
   );
@@ -1022,20 +1005,14 @@ export async function applyFileBasedMetadata(
   // item's. So a replaced slot's generateImageMetadata() still runs, before a
   // later item's, and its errors still surface. Start the deepest applicable
   // files too, in that order, through the head's cache, so the kept ones run
-  // once. An inactive slot's icon files stay out of that start: Next.js never
-  // resolves them.
+  // once.
   const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
   const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
-  const sources = options?.metadataSources;
-  const keepDeepestActiveRoutes = (routes: readonly MetadataFileRoute[]) =>
-    keepDeepestRoutes(
-      sources ? routes.filter((route) => !isInactiveSlotRoute(route, sources)) : routes,
-    );
   const imageRoutes = [
     ...new Set([
-      ...keepDeepestActiveRoutes(applicableIconRoutes),
+      ...keepDeepestRoutes(applicableIconRoutes),
       ...iconRoutes,
-      ...keepDeepestActiveRoutes(applicableAppleRoutes),
+      ...keepDeepestRoutes(applicableAppleRoutes),
       ...appleRoutes,
       ...keepDeepestRoutes(applicableOpenGraphRoutes),
       ...openGraphRoutes,
