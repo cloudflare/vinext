@@ -1971,4 +1971,38 @@ describe("file images in generateMetadata's parent outside the route branch", ()
       "https://site.example/dashboard/photo/opengraph-image.png",
     ]);
   });
+
+  // That leaf still closes its branch in the final head, so an active slot
+  // with no layout keeps its folder's files there.
+  it("keeps an active layout-less slot's files in a fallback head with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: { modal: { layoutIndex: 1, page: {}, routeSegments: [] } },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "@modal"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(metadata as Record<string, any>)).toEqual([
+      "https://site.example/dashboard/opengraph-image.png",
+    ]);
+  });
 });

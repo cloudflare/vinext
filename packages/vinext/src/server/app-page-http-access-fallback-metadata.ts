@@ -307,9 +307,13 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       // Without a convention, Next.js's walk still merges the leaf's
       // directories (collectMetadata pushes every segment's files), so a
       // later source's `parent` sees them: a source with no metadata of its
-      // own carries them, as the page's segment would.
+      // own carries them, as the page's segment would. It still closes its
+      // branch in the final head, so an active slot's files stay in it.
       run.push({
         source: {
+          fallbackLeaf: item.branch.kind,
+          includeWhenEmpty: true,
+          ...(item.branch.kind === "default" ? {} : { leafBranchSegments: item.branch.segments }),
           module: {} as TModule,
           moduleRoute: createAppMetadataModuleRoute(item.leafDirectory, options.errorConvention),
           params: runParams ?? options.params,
