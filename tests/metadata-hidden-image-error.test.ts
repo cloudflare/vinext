@@ -55,6 +55,24 @@ describe("a hidden metadata image file that fails", () => {
     expect(html).not.toContain("hidden-image-error page generateMetadata boom");
   }, 120_000);
 
+  // An `@children` folder is its parent's `children` branch, and its own
+  // loader-tree node: next-app-loader collects its metadata files
+  // (createStaticMetadataFromRoute) like any other directory's.
+  it("fails with an @children file's error before the page's generateMetadata runs", async () => {
+    const res = await fetch(`${baseUrl}/metadata-hidden-image-error/slot-boom/children-branch`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("hidden image error children branch");
+    expect(html).toContain("children-branch og generateImageMetadata boom");
+    expect(html).not.toContain("children-branch page generateMetadata boom");
+  }, 120_000);
+
+  it("renders the @children page's metadata when its file resolves", async () => {
+    const res = await fetch(`${baseUrl}/metadata-hidden-image-error/fine/children-branch`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<title>hidden-image-error-children-branch</title>");
+  }, 120_000);
+
   it("runs generateMetadata once the files resolve", async () => {
     const res = await fetch(`${baseUrl}/metadata-hidden-image-error/fine/dynamic`);
     expect(res.status).toBe(200);

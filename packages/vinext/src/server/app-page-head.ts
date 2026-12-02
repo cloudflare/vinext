@@ -18,7 +18,11 @@ import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metad
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
-import { filterMetadataRoutesForSegments, routeSegmentsApply } from "./metadata-route-segments.js";
+import {
+  filterMetadataRoutesForSegments,
+  routeSegmentsApply,
+  routeSegmentsApplyThroughChildren,
+} from "./metadata-route-segments.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { extractRawRoutePatternParams, routePatternParts } from "../routing/route-pattern.js";
 import { isInvisibleSegment, splitPathSegments } from "../routing/utils.js";
@@ -909,7 +913,7 @@ function startBranchImageFiles(
     (file) =>
       file.isDynamic &&
       DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
-      (!file.routeSegments || routeSegmentsApply(fileSegments, file.routeSegments)),
+      (!file.routeSegments || routeSegmentsApplyThroughChildren(fileSegments, file.routeSegments)),
   );
   if (!hasDynamicImageFile) return null;
   const branchFiles = applyFileBasedMetadata(

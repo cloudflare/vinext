@@ -8,6 +8,7 @@ import {
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import {
   routeSegmentsApply,
+  routeSegmentsApplyThroughChildren,
   routeSegmentsApplyWithParallelSlots,
 } from "./metadata-route-segments.js";
 import {
@@ -188,7 +189,9 @@ function metadataRouteApplies(
  * directories on the route's own branch, which Next.js's collectMetadata
  * resolves (resolveStaticMetadata) whether or not they reach the head.
  * Parallel slot files stay out: an unmatched slot renders its default as a
- * `__DEFAULT__` segment, which carries none of its directory's files.
+ * `__DEFAULT__` segment, which carries none of its directory's files. An
+ * `@children` folder isn't a slot but the `children` branch, so its files
+ * are in.
  */
 function selectBranchImageRoutes(
   metadataRoutes: readonly MetadataFileRoute[],
@@ -199,7 +202,7 @@ function selectBranchImageRoutes(
   return metadataRoutes.filter((route) => {
     if (!BRANCH_IMAGE_KINDS.includes(routeKindOf(route))) return false;
     if (routeSegments && route.routeSegments) {
-      return routeSegmentsApply(routeSegments, route.routeSegments);
+      return routeSegmentsApplyThroughChildren(routeSegments, route.routeSegments);
     }
     return metadataRouteApplies(route, routePath, params, routeSegments);
   });

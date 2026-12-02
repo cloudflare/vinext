@@ -17,6 +17,25 @@ export function routeSegmentsApply(
   return true;
 }
 
+/**
+ * Whether a file's directory is on the rendered branch, with `@children`
+ * folders transparent: one is its parent's `children` branch, which a page
+ * route's segments leave out. Named slots still don't apply.
+ */
+export function routeSegmentsApplyThroughChildren(
+  routeSegments: readonly string[],
+  routePrefixSegments: readonly string[],
+): boolean {
+  const isChildrenFolder = (segment: string) => segment === "@children";
+  if (!routePrefixSegments.some(isChildrenFolder) && !routeSegments.some(isChildrenFolder)) {
+    return routeSegmentsApply(routeSegments, routePrefixSegments);
+  }
+  return routeSegmentsApply(
+    routeSegments.filter((segment) => !isChildrenFolder(segment)),
+    routePrefixSegments.filter((segment) => !isChildrenFolder(segment)),
+  );
+}
+
 function removeParallelRouteSegments(routeSegments: readonly string[]): string[] {
   return routeSegments.filter((segment) => !segment.startsWith("@"));
 }
