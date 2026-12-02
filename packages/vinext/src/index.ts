@@ -149,7 +149,7 @@ import {
   type NextConfigInput,
   type ResolvedNextConfig,
 } from "./config/next-config.js";
-import { loadDotenv } from "./config/dotenv.js";
+import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
@@ -654,9 +654,12 @@ function scopeRscPlugin(plugin: Plugin): Plugin {
 // previous CLI contract that project dotenv values are available while that
 // config is evaluated. The plugin hook loads again later for custom envDir.
 const earlyViteCliInvocation = getViteCliInvocation();
-// The values the early pass loaded, so the config hook can replace them when
-// Vite's resolved envDir is another directory.
-let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
+// The directory the early pass loaded, so the config hook can replace its
+// values when Vite's resolved envDir is another directory.
+let earlyDotenv: { dir: string } | undefined;
+// Whether a config hook has loaded dotenv in this process, so a dev server
+// restart replaces what was loaded.
+let configHookLoadedDotenv = false;
 const viteCliBuildConfigNodeEnv =
   earlyViteCliInvocation?.command === "build" && process.env.NODE_ENV === "test"
     ? "test"
@@ -673,11 +676,8 @@ if (earlyViteCliInvocation) {
           : "development",
     );
   }
-  earlyDotenv = {
-    dir: path.resolve(earlyViteCliInvocation.root),
-    env: loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode })
-      .loadedEnv,
-  };
+  loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode });
+  earlyDotenv = { dir: path.resolve(earlyViteCliInvocation.root) };
 }
 
 // Install the process-level error backstop at module load.
@@ -3396,12 +3396,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveProjectDir(earlyDotenv.dir, config.resolve?.preserveSymlinks))
         ) {
           // Values the early pass read from another directory must not shadow
-          // this envDir's. Variables set before vinext loaded stay.
-          for (const [key, value] of Object.entries(earlyDotenv.env)) {
-            if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
-          }
+          // this envDir's. Variables set before vinext loaded stay. Unloading
+          // also forgets them, so a later runtime assignment isn't taken for one.
+          unloadDotenv();
           earlyDotenv = undefined;
         }
+        if (configHookLoadedDotenv && env.command === "serve" && !env.isPreview) {
+          // Vite restarts the dev server when a .env file or the envDir
+          // changes, running this hook again. Like @next/env on a reload, drop
+          // everything loaded from dotenv files so far (including the early
+          // pass's and the CLI's), or it would shadow the new values as if set
+          // before vinext loaded. Dotenv is process-global: other dev servers
+          // in this process share what this one loads.
+          unloadDotenv();
+        }
+        configHookLoadedDotenv = true;
         if (envDir) loadDotenv({ root: envDir, mode });
         // Build output always receives production defines. Preserve the
         // explicit NODE_ENV=test config-time behavior supported by the previous
