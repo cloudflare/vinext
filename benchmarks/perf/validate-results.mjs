@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -30,6 +31,13 @@ function requiredEnvironment(name) {
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function skipStaleSource(reason) {
+  console.log(`::notice::Skipping performance publish: ${reason}`);
+  const outputPath = requiredEnvironment("GITHUB_OUTPUT");
+  appendFileSync(outputPath, "skip=true\n");
+  process.exit(0);
 }
 
 function isSha(value) {
@@ -356,18 +364,41 @@ if (sourceEvent === "pull_request") {
     "Invalid PR number",
   );
   sourcePullRequest = githubApi(`repos/${repository}/pulls/${payload.run.pullRequest}`);
-  assert(sourcePullRequest.state === "open", "Source pull request is not open");
+  // A deleted fork leaves a closed PR with no head repository, which can't be
+  // bound to the run.
   assert(
-    sourcePullRequest.head.sha === sourceRun.head_sha,
-    "Source run head SHA does not match PR",
-  );
-  assert(
-    sourcePullRequest.head.repo.full_name === sourceRun.head_repository?.full_name,
+    sourcePullRequest.head.repo?.full_name === sourceRun.head_repository?.full_name,
     "Source run repository does not match PR",
   );
   assert(
     sourcePullRequest.head.ref === sourceRun.head_branch,
     "Source run branch does not match PR",
+  );
+  assert(
+    payload.run.commitSha === sourceRun.head_sha,
+    "Performance commit SHA does not match workflow run",
+  );
+  // A PR can merge, close or get a new push while its benchmarks run or this
+  // publish job waits for a runner. Those results describe nothing anyone will
+  // look at again (main benchmarks its merge commit, a new push benchmarks its
+  // own head), so skip publishing instead of failing the run. A skip publishes
+  // nothing, so it never depends on which PR an unbound artifact names.
+  if (sourcePullRequest.state !== "open") {
+    skipStaleSource(`pull request #${payload.run.pullRequest} is ${sourcePullRequest.state}`);
+  }
+  if (sourcePullRequest.head.sha !== sourceRun.head_sha) {
+    skipStaleSource(
+      `pull request #${payload.run.pullRequest} moved from ${sourceRun.head_sha} to ${sourcePullRequest.head.sha}`,
+    );
+  }
+  // Publishing: bind the PR number to the PRs GitHub lists for the run, which
+  // tells apart sibling PRs sharing a branch and commit. GitHub recomputes that
+  // list from the branch's current open PRs (and never fills it in for a fork's
+  // PR), so it's only meaningful here, for a still-open PR at the run's head.
+  const associatedPullRequests = (sourceRun.pull_requests ?? []).map(({ number }) => number);
+  assert(
+    associatedPullRequests.length === 0 || associatedPullRequests.includes(payload.run.pullRequest),
+    "Pull request number does not match workflow run",
   );
 } else if (sourceEvent === "workflow_dispatch" && payload.run.kind === "pull_request") {
   assert(

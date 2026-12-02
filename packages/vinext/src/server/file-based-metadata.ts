@@ -1,8 +1,15 @@
-import type { Metadata } from "vinext/shims/metadata";
+import { resolveSocialImages, withTwitterCard, type Metadata } from "vinext/shims/metadata";
 import { makeThenableParams } from "vinext/shims/thenable-params";
-import { fillRoutePatternSegments, routePattern } from "../routing/route-pattern.js";
+import {
+  fillRoutePatternSegments,
+  routePattern,
+  routePatternParamNames,
+} from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
-import { routeSegmentsApplyWithParallelSlots } from "./metadata-route-segments.js";
+import {
+  routeSegmentsApply,
+  routeSegmentsApplyWithParallelSlots,
+} from "./metadata-route-segments.js";
 import {
   getMetadataImageRouteKind,
   getMetadataRouteKind,
@@ -32,7 +39,6 @@ type SocialImageEntry = {
   height?: number;
   alt?: string;
   type?: string;
-  metadataRoute?: true;
 };
 
 type DynamicImageSize = {
@@ -50,6 +56,27 @@ type DynamicImageMetadataSource = {
 type FileBasedMetadataSource = {
   routeSegments: readonly string[];
   metadata: Metadata | null;
+  /**
+   * A parallel slot's source: the slot directory's segments in the app tree,
+   * its owner's and its `@name`. Its `routeSegments` are relative to the slot.
+   */
+  slotSegments?: readonly string[];
+  /**
+   * A layout of a slot that renders its default.tsx. Next.js's `__DEFAULT__`
+   * loader-tree node holds the default page alone, so no file image merges
+   * at it.
+   */
+  unmatchedSlot?: boolean;
+  /**
+   * An HTTP-access convention appended at a leaf, placed at the boundary's
+   * directory (`boundarySegments`), and the branch it closes: `children` or a
+   * slot, at `leafBranchSegments`, or a slot's default, which has no files.
+   */
+  fallbackLeaf?: "children" | "default" | "slot";
+  /** The page's directory for a `children` leaf, the slot's for a slot's. */
+  leafBranchSegments?: readonly string[];
+  /** A fallback leaf's boundary directory in the app tree, `@name` included. */
+  boundarySegments?: readonly string[];
 };
 
 type FileBasedMetadataOptions = {
@@ -68,6 +95,28 @@ type FileBasedMetadataOptions = {
    * @see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/metadata/discover.ts#L88
    */
   basePath?: string;
+  /** Shares file head data between the steps of one head (see {@link FileMetadataHeadDataCache}). */
+  headDataCache?: FileMetadataHeadDataCache;
+  /**
+   * Merge only the opengraph-image and twitter-image files of some directories
+   * into `metadata`, the metadata resolved so far, as Next.js's
+   * mergeStaticMetadata does for each loader-tree segment, so a later
+   * segment's `parent` sees them.
+   */
+  segment?: AppPageSegmentFileRange & {
+    /** The own metadata of the segment at `routeSegments`; its explicit images keep its files out. */
+    metadata: Metadata | null;
+  };
+};
+
+/**
+ * The directories along a branch whose files merge at one step of the
+ * metadata walk: `routeSegments` and the directories above it that are deeper
+ * than `afterDepth` segments.
+ */
+export type AppPageSegmentFileRange = {
+  afterDepth: number;
+  routeSegments: readonly string[];
 };
 
 type IconMap = {
@@ -92,7 +141,7 @@ function routeSpecificity(route: MetadataFileRoute): number {
   return route.routeSegments?.length ?? routeScore(route.routePrefix);
 }
 
-function selectDeepestRoutes(
+function selectApplicableRoutes(
   metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
   kind: MetadataRouteHeadData["kind"],
   routePath: string,
@@ -103,61 +152,58 @@ function selectDeepestRoutes(
     return [];
   }
 
-  let selectedScore = -1;
-  const selectedRoutes: MetadataFileRoute[] = [];
-
-  for (const route of metadataRoutes) {
+  return metadataRoutes.filter((route) => {
     const routeKind = route.headData?.kind ?? getMetadataRouteKind(route);
 
     if (routeKind !== kind) {
-      continue;
+      return false;
     }
 
     if (routeSegments && route.routeSegments) {
       // Raw app-tree segments are authoritative when present. Falling back to
       // visible URL prefixes here would reintroduce route-group collisions.
-      if (!routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments)) {
-        continue;
-      }
-      const currentScore = routeSpecificity(route);
-      if (currentScore > selectedScore) {
-        selectedScore = currentScore;
-        selectedRoutes.length = 0;
-        selectedRoutes.push(route);
-        continue;
-      }
-
-      if (currentScore === selectedScore) {
-        selectedRoutes.push(route);
-      }
-      continue;
+      return routeSegmentsApplyWithParallelSlots(routeSegments, route.routeSegments);
     }
 
     const routePrefix = route.routePrefix;
     const resolvedRoutePrefix = fillRoutePatternSegments(routePrefix, params);
     const normalizedRoutePrefix = routePattern(routePrefix);
-    if (
-      !routeApplies(routePath, routePrefix) &&
-      !routeApplies(routePath, normalizedRoutePrefix) &&
-      (!resolvedRoutePrefix || !routeApplies(routePath, resolvedRoutePrefix))
-    ) {
-      continue;
-    }
+    return (
+      routeApplies(routePath, routePrefix) ||
+      routeApplies(routePath, normalizedRoutePrefix) ||
+      Boolean(resolvedRoutePrefix && routeApplies(routePath, resolvedRoutePrefix))
+    );
+  });
+}
 
+function keepDeepestRoutes(routes: readonly MetadataFileRoute[]): MetadataFileRoute[] {
+  let selectedScore = -1;
+  const selectedRoutes: MetadataFileRoute[] = [];
+
+  for (const route of routes) {
     const currentScore = routeSpecificity(route);
     if (currentScore > selectedScore) {
       selectedScore = currentScore;
       selectedRoutes.length = 0;
-      selectedRoutes.push(route);
-      continue;
     }
-
     if (currentScore === selectedScore) {
       selectedRoutes.push(route);
     }
   }
 
   return selectedRoutes;
+}
+
+function selectDeepestRoutes(
+  metadataRoutes: readonly MetadataFileRoute[] | null | undefined,
+  kind: MetadataRouteHeadData["kind"],
+  routePath: string,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+): MetadataFileRoute[] {
+  return keepDeepestRoutes(
+    selectApplicableRoutes(metadataRoutes, kind, routePath, params, routeSegments),
+  );
 }
 
 function isStringOrUrl(value: unknown): value is string | URL {
@@ -301,15 +347,6 @@ function normalizeAppleEntry(value: string | URL | AppleIconEntry): AppleIconEnt
   return { ...value };
 }
 
-function markMetadataRouteSocialImage(entry: SocialImageEntry): SocialImageEntry {
-  Object.defineProperty(entry, "metadataRoute", {
-    configurable: true,
-    enumerable: false,
-    value: true,
-  });
-  return entry;
-}
-
 function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | null {
   if (headData.kind !== "openGraph" && headData.kind !== "twitter") {
     return null;
@@ -330,7 +367,7 @@ function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | n
   if (headData.type) {
     socialEntry.type = headData.type;
   }
-  return markMetadataRouteSocialImage(socialEntry);
+  return socialEntry;
 }
 
 function normalizeMetadataImageId(route: MetadataFileRoute, id: string | number): string | null {
@@ -388,6 +425,113 @@ function getMetadataSourceForRoute(
   }
 
   return null;
+}
+
+/**
+ * The index of the source a file image route merges with. Next.js merges a
+ * directory's image files with its layout and its page (next-app-loader
+ * attaches them to both), in loader-tree order: `children` before the named
+ * slots. So the file merges with the last source at or above its segment, a
+ * slot's sources placed at their slot's directory. -1 when none applies.
+ * A convention appended at a leaf counts as part of the branch it closes: it
+ * orders that branch's items, but their images merge before it.
+ *
+ * Next.js's errorMetadataItem, appended at every leaf, carries the static
+ * files of the boundary's own directory (collectMetadata), so those files
+ * merge again with each leaf: `atLeaf`, after anything else merged there.
+ */
+function getSocialImageMerge(
+  route: MetadataFileRoute,
+  sources: readonly FileBasedMetadataSource[],
+): { atLeaf: boolean; index: number } {
+  const imageSegments = route.routeSegments;
+  if (!imageSegments) return { atLeaf: false, index: -1 };
+  for (let index = sources.length - 1; index >= 0; index--) {
+    const source = sources[index];
+    if (source.unmatchedSlot) continue;
+    if (source.fallbackLeaf) {
+      const boundarySegments = source.boundarySegments ?? source.routeSegments;
+      if (
+        boundarySegments.length === imageSegments.length &&
+        routeSegmentsApply(imageSegments, boundarySegments)
+      ) {
+        return { atLeaf: true, index };
+      }
+      // Any other image merges at its own item, before the leaf. The head has
+      // no page items, so the leaf stands in for its branch's: the images of
+      // the children page's directory, or a slot's. A default has none.
+      const branchSegments = source.leafBranchSegments;
+      const inBranch =
+        branchSegments !== undefined &&
+        routeSegmentsApply(imageSegments, branchSegments) &&
+        (source.fallbackLeaf === "slot" || imageSegments.length === branchSegments.length);
+      if (inBranch) return { atLeaf: false, index };
+      continue;
+    }
+    if (routeSegmentsApply(imageSegments, source.slotSegments ?? source.routeSegments)) {
+      return { atLeaf: false, index };
+    }
+  }
+  return { atLeaf: false, index: -1 };
+}
+
+/** Where a file image route merges in loader-tree order (getSocialImageMerge). */
+function getSocialImageMergeOrder(
+  route: MetadataFileRoute,
+  sources: readonly FileBasedMetadataSource[],
+): number {
+  const merge = getSocialImageMerge(route, sources);
+  return merge.index * 2 + (merge.atLeaf ? 1 : 0);
+}
+
+/**
+ * The file image routes Next.js keeps: those of the last loader-tree item
+ * they merge with, then the deepest within it. Next.js walks the tree
+ * depth-first, the whole `children` branch before the named slots, and its
+ * mergeStaticMetadata assigns target.openGraph / target.twitter with each
+ * item's own image list. So a later item's files, like a parallel slot's,
+ * replace an earlier one's whatever their depth, while one directory's files
+ * combine. This runs before the explicit-images filter: a later item with
+ * its own `images` keeps them over an earlier item's files.
+ */
+function selectLastMergedSocialRoutes(
+  routes: MetadataFileRoute[],
+  options: FileBasedMetadataOptions | undefined,
+): MetadataFileRoute[] {
+  const sources = options?.metadataSources;
+  if (!sources || routes.length < 2) return keepDeepestRoutes(routes);
+  const mergeOrders = routes.map((route) => getSocialImageMergeOrder(route, sources));
+  const lastOrder = Math.max(...mergeOrders);
+  return keepDeepestRoutes(routes.filter((_, index) => mergeOrders[index] === lastOrder));
+}
+
+/**
+ * The metadataBase a file image route resolves with. mergeStaticMetadata
+ * takes the metadataBase resolved so far, so the file takes the last
+ * metadataBase set up to the source it merges with. When that is a
+ * convention appended at the leaf of the image's branch, the image merges
+ * just before it: the sources before the leaf apply, its own metadata doesn't.
+ * A boundary's own file merges with the leaf, so the leaf's applies too.
+ * Without sources, it is the merged metadata's.
+ */
+function getSocialImageMetadataBase(
+  route: MetadataFileRoute,
+  options: FileBasedMetadataOptions | undefined,
+  fallbackMetadata: Metadata | null,
+): Metadata["metadataBase"] {
+  const sources = options?.metadataSources;
+  if (!sources || !route.routeSegments) {
+    return fallbackMetadata?.metadataBase;
+  }
+
+  const { atLeaf, index: mergeIndex } = getSocialImageMerge(route, sources);
+  const lastIndex = !atLeaf && sources[mergeIndex]?.fallbackLeaf ? mergeIndex - 1 : mergeIndex;
+  for (let index = lastIndex; index >= 0; index--) {
+    const metadataBase = sources[index].metadata?.metadataBase;
+    if (metadataBase !== undefined) return metadataBase;
+  }
+
+  return undefined;
 }
 
 function socialRouteHasExplicitImagesAtSource(
@@ -488,7 +632,37 @@ async function resolveDynamicImageMetadataSources(
   return sources;
 }
 
-async function resolveRouteHeadData(
+/**
+ * One head's resolved file head data, so each dynamic file's
+ * generateImageMetadata() runs once for it, whichever steps read it.
+ */
+export type FileMetadataHeadDataCache = Map<MetadataFileRoute, Promise<MetadataRouteHeadData[]>>;
+
+/**
+ * A file's head data, with the params of its own segments only, the ones its
+ * served URL is filled with: Next.js passes each loader-tree segment's static
+ * metadata the params known down to that segment (`currentParams` in
+ * collectMetadata), never a deeper one's.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function resolveRouteHeadData(
+  route: MetadataFileRoute,
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache | undefined,
+): Promise<MetadataRouteHeadData[]> {
+  const cached = cache?.get(route);
+  if (cached) return cached;
+  // Null-prototype, so a param named `__proto__` is kept as a param.
+  const segmentParams: AppPageParams = Object.create(null);
+  for (const name of routePatternParamNames(route.servedUrl)) {
+    if (params[name] !== undefined) segmentParams[name] = params[name];
+  }
+  const headData = resolveRouteHeadDataForParams(route, segmentParams);
+  cache?.set(route, headData);
+  return headData;
+}
+
+async function resolveRouteHeadDataForParams(
   route: MetadataFileRoute,
   params: AppPageParams,
 ): Promise<MetadataRouteHeadData[]> {
@@ -556,9 +730,10 @@ async function resolveRouteHeadData(
 async function resolveHeadDataList(
   routes: MetadataFileRoute[],
   params: AppPageParams,
+  cache: FileMetadataHeadDataCache | undefined,
 ): Promise<MetadataRouteHeadData[]> {
   const headDataList = await Promise.all(
-    routes.map((route) => resolveRouteHeadData(route, params)),
+    routes.map((route) => resolveRouteHeadData(route, params, cache)),
   );
   return headDataList.flat();
 }
@@ -607,6 +782,113 @@ function applyBasePathToHeadDataList(
   }));
 }
 
+/** A file image's head data, with the metadataBase of the route it comes from. */
+type SocialHeadData = {
+  headData: MetadataRouteHeadData;
+  metadataBase: Metadata["metadataBase"];
+};
+
+async function resolveSocialHeadDataList(
+  routes: MetadataFileRoute[],
+  params: AppPageParams,
+  options: FileBasedMetadataOptions | undefined,
+  metadata: Metadata | null,
+): Promise<SocialHeadData[]> {
+  const lists = await Promise.all(
+    routes.map(async (route) => {
+      const metadataBase = getSocialImageMetadataBase(route, options, metadata);
+      const headDataList = await resolveRouteHeadData(route, params, options?.headDataCache);
+      return headDataList.map((headData) => ({ headData, metadataBase }));
+    }),
+  );
+  return lists.flat();
+}
+
+function applyBasePathToSocialHeadDataList(
+  list: SocialHeadData[],
+  basePath: string,
+): SocialHeadData[] {
+  if (!basePath) return list;
+  return list.map((entry) => ({
+    ...entry,
+    headData: {
+      ...entry.headData,
+      href: prefixMetadataHrefWithBasePath(entry.headData.href, basePath),
+    },
+  }));
+}
+
+/** Each file image, resolved against its own route's metadataBase (Next.js's resolveImages). */
+function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] {
+  const images: SocialImageEntry[] = [];
+  for (const { headData, metadataBase } of list) {
+    const socialEntry = buildSocialEntry(headData);
+    if (socialEntry) {
+      images.push(...(resolveSocialImages(socialEntry, metadataBase, true) ?? []));
+    }
+  }
+  return images;
+}
+
+/**
+ * Next.js's mergeStaticMetadata for the opengraph-image and twitter-image
+ * files of the directories in `segment`: each directory's files replace the
+ * images resolved so far, so the deepest one in the range wins, unless the
+ * segment's own metadata sets that kind's `images`. They resolve against the
+ * metadataBase resolved so far, which already holds the segment's own.
+ * Parallel slot files stay out: their directories are no step of this branch.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+async function mergeSegmentSocialImages(
+  metadata: Metadata,
+  params: AppPageParams,
+  metadataRoutes: readonly MetadataFileRoute[],
+  segment: NonNullable<FileBasedMetadataOptions["segment"]>,
+  options: FileBasedMetadataOptions,
+): Promise<Metadata> {
+  const routes = metadataRoutes.filter(
+    (route) =>
+      route.routeSegments &&
+      route.routeSegments.length > segment.afterDepth &&
+      routeSegmentsApply(segment.routeSegments, route.routeSegments),
+  );
+  const kinds = [
+    ["openGraph", hasOpenGraphImages(segment.metadata)],
+    ["twitter", hasTwitterImages(segment.metadata)],
+  ] as const;
+  const merged = await Promise.all(
+    kinds.map(async ([kind, explicit]) => {
+      if (explicit) return null;
+      const selected = selectDeepestRoutes(routes, kind, "", params, segment.routeSegments);
+      if (selected.length === 0) return null;
+      // Without sources, each file resolves against the metadataBase so far.
+      const headData = await resolveSocialHeadDataList(
+        selected,
+        params,
+        { headDataCache: options.headDataCache },
+        metadata,
+      );
+      const images = buildSocialImages(
+        applyBasePathToSocialHeadDataList(headData, options.basePath ?? ""),
+      );
+      // Like Next.js's collectStaticImagesFiles, a directory's files that
+      // generate no images still replace the images so far, with none.
+      return images;
+    }),
+  );
+  const [openGraphImages, twitterImages] = merged;
+  if (!openGraphImages && !twitterImages) return metadata;
+
+  const nextMetadata: Metadata = { ...metadata };
+  if (openGraphImages) {
+    nextMetadata.openGraph = { ...nextMetadata.openGraph, images: openGraphImages };
+  }
+  if (twitterImages) {
+    nextMetadata.twitter = withTwitterCard({ ...nextMetadata.twitter, images: twitterImages });
+  }
+  return nextMetadata;
+}
+
 export async function applyFileBasedMetadata(
   metadata: Metadata | null,
   routePath: string,
@@ -616,6 +898,16 @@ export async function applyFileBasedMetadata(
 ): Promise<Metadata | null> {
   if (!metadataRoutes || metadataRoutes.length === 0) {
     return metadata;
+  }
+
+  if (options?.segment) {
+    return mergeSegmentSocialImages(
+      metadata ?? {},
+      params,
+      metadataRoutes,
+      options.segment,
+      options,
+    );
   }
 
   const routeSegments = options?.routeSegments ?? null;
@@ -640,20 +932,49 @@ export async function applyFileBasedMetadata(
     params,
     routeSegments,
   ).filter((route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata));
-  const openGraphRoutes = selectDeepestRoutes(
+  const applicableOpenGraphRoutes = selectApplicableRoutes(
     metadataRoutes,
     "openGraph",
     routePath,
     params,
     routeSegments,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata));
-  const twitterRoutes = selectDeepestRoutes(
+  );
+  const applicableTwitterRoutes = selectApplicableRoutes(
     metadataRoutes,
     "twitter",
     routePath,
     params,
     routeSegments,
-  ).filter((route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata));
+  );
+  const openGraphRoutes = selectLastMergedSocialRoutes(applicableOpenGraphRoutes, options).filter(
+    (route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata),
+  );
+  const twitterRoutes = selectLastMergedSocialRoutes(applicableTwitterRoutes, options).filter(
+    (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
+  );
+  // Next.js's collectMetadata resolves each item's image files, in
+  // loader-tree order and its openGraph files before its twitter files,
+  // before mergeStaticMetadata replaces an earlier item's. So a replaced
+  // slot's generateImageMetadata() still runs, before a later item's, and its
+  // errors still surface. Start the deepest applicable files too, in that
+  // order, through the head's cache, so the kept ones run once.
+  const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
+  const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
+  const socialRoutes = [
+    ...new Set([
+      ...keepDeepestRoutes(applicableOpenGraphRoutes),
+      ...openGraphRoutes,
+      ...keepDeepestRoutes(applicableTwitterRoutes),
+      ...twitterRoutes,
+    ]),
+  ];
+  const sources = options?.metadataSources;
+  const orderedSocialRoutes = sources
+    ? socialRoutes
+        .map((route) => ({ order: getSocialImageMergeOrder(route, sources), route }))
+        .sort((left, right) => left.order - right.order)
+        .map(({ route }) => route)
+    : socialRoutes;
   const manifestRoutes = selectDeepestRoutes(
     metadataRoutes,
     "manifest",
@@ -668,16 +989,19 @@ export async function applyFileBasedMetadata(
     rawFaviconHeadData,
     rawIconHeadData,
     rawAppleHeadData,
+    // The social routes, started in merge order and read through the lists.
+    ,
     rawOpenGraphHeadData,
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
-    resolveHeadDataList(faviconRoutes, params),
-    resolveHeadDataList(iconRoutes, params),
-    resolveHeadDataList(appleRoutes, params),
-    resolveHeadDataList(openGraphRoutes, params),
-    resolveHeadDataList(twitterRoutes, params),
-    resolveHeadDataList(manifestRoutes, params),
+    resolveHeadDataList(faviconRoutes, params, options?.headDataCache),
+    resolveHeadDataList(iconRoutes, params, options?.headDataCache),
+    resolveHeadDataList(appleRoutes, params, options?.headDataCache),
+    resolveHeadDataList(orderedSocialRoutes, params, headDataCache),
+    resolveSocialHeadDataList(openGraphRoutes, params, socialOptions, metadata),
+    resolveSocialHeadDataList(twitterRoutes, params, socialOptions, metadata),
+    resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
   ]);
 
   // Prefix every file-based metadata href with the configured basePath.
@@ -688,8 +1012,8 @@ export async function applyFileBasedMetadata(
   const faviconHeadData = applyBasePathToHeadDataList(rawFaviconHeadData, basePath);
   const iconHeadData = applyBasePathToHeadDataList(rawIconHeadData, basePath);
   const appleHeadData = applyBasePathToHeadDataList(rawAppleHeadData, basePath);
-  const openGraphHeadData = applyBasePathToHeadDataList(rawOpenGraphHeadData, basePath);
-  const twitterHeadData = applyBasePathToHeadDataList(rawTwitterHeadData, basePath);
+  const openGraphHeadData = applyBasePathToSocialHeadDataList(rawOpenGraphHeadData, basePath);
+  const twitterHeadData = applyBasePathToSocialHeadDataList(rawTwitterHeadData, basePath);
   const manifestHeadData = applyBasePathToHeadDataList(rawManifestHeadData, basePath);
 
   if (
@@ -760,38 +1084,24 @@ export async function applyFileBasedMetadata(
     }
   }
 
-  if (openGraphHeadData.length > 0) {
-    const socialEntries: SocialImageEntry[] = [];
-    for (const headData of openGraphHeadData) {
-      const socialEntry = buildSocialEntry(headData);
-      if (socialEntry) {
-        socialEntries.push(socialEntry);
-      }
-    }
-    if (socialEntries.length > 0) {
-      const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
-        ? { ...nextMetadata.openGraph }
-        : {};
-      nextOpenGraph.images = socialEntries;
-      nextMetadata.openGraph = nextOpenGraph;
-    }
+  // Like Next.js's collectStaticImagesFiles and mergeStaticMetadata, the
+  // selected files replace the images so far, even when they generate none.
+  if (openGraphRoutes.length > 0) {
+    const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
+      ? { ...nextMetadata.openGraph }
+      : {};
+    nextOpenGraph.images = buildSocialImages(openGraphHeadData);
+    nextMetadata.openGraph = nextOpenGraph;
   }
 
-  if (twitterHeadData.length > 0) {
-    const socialEntries: SocialImageEntry[] = [];
-    for (const headData of twitterHeadData) {
-      const socialEntry = buildSocialEntry(headData);
-      if (socialEntry) {
-        socialEntries.push(socialEntry);
-      }
-    }
-    if (socialEntries.length > 0) {
-      const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
-        ? { ...nextMetadata.twitter }
-        : {};
-      nextTwitter.images = socialEntries;
-      nextMetadata.twitter = nextTwitter;
-    }
+  if (twitterRoutes.length > 0) {
+    const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
+      ? { ...nextMetadata.twitter }
+      : {};
+    nextTwitter.images = buildSocialImages(twitterHeadData);
+    // Like Next.js's mergeStaticMetadata, which re-resolves
+    // `{ ...target.twitter, images }`: a card already picked stays.
+    nextMetadata.twitter = withTwitterCard(nextTwitter);
   }
 
   if (manifestHeadData.length > 0 && manifestHeadData[0].kind === "manifest") {

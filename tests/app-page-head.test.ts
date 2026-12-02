@@ -197,18 +197,26 @@ describe("app page head resolution", () => {
       searchParams: new URLSearchParams("tag=next&tag=vinext"),
     });
 
+    // Like Next.js's resolveImages, each segment's images resolve as it
+    // merges, here against the social-image fallback base, so `parent` gets
+    // resolved descriptors.
+    const resolvedImages = [
+      { url: `http://localhost:${process.env.PORT || 3000}/root-og.png` },
+      { url: `http://localhost:${process.env.PORT || 3000}/nested-og.png` },
+    ];
     expect(result.metadata).toEqual({
       description: "tag next,vinext",
       openGraph: {
         description: "tag next,vinext",
-        images: ["/root-og.png", "/nested-og.png"],
+        images: resolvedImages,
         title: "Post | Root",
+        url: null,
       },
       title: "Post | Root",
       twitter: {
         card: "summary_large_image",
         description: "tag next,vinext",
-        images: ["/root-og.png", "/nested-og.png"],
+        images: resolvedImages,
         title: "Post | Root",
       },
     });
@@ -222,7 +230,386 @@ describe("app page head resolution", () => {
     expect(result.hasSearchParams).toBe(true);
     expect(layoutSearchParamsSeen).toEqual([undefined]);
     expect(layoutParamsSeen).toEqual([{}]);
-    expect(pageParentImages).toEqual(["/root-og.png", "/nested-og.png"]);
+    expect(pageParentImages).toEqual(resolvedImages);
+  });
+
+  it("normalizes `./` metadata URLs against the pathname without a metadataBase", async () => {
+    // Next.js's resolveRelativeUrl resolves `./` URLs with
+    // `path.posix.resolve(pathname, url)`, so `parent` gets a normalized path.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            alternates: { canonical: "./../feed" },
+            pagination: { next: "./c/./../d/" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/a/b",
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    });
+
+    const resolvedUrls = {
+      alternates: { canonical: { url: "/a/feed" } },
+      pagination: { previous: null, next: "/a/b/d" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("resolves each segment's metadata URLs against its own metadataBase", async () => {
+    // Next.js's mergeMetadata resolves alternates, openGraph.url, pagination
+    // and itunes per segment, so `parent` gets the layout's absolute URLs and a
+    // later metadataBase leaves them alone.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolve-metadata.ts
+    const layout = {
+      metadata: {
+        metadataBase: new URL("https://parent.example"),
+        alternates: { canonical: "./", languages: { de: "/de" } },
+        openGraph: { url: "/og-items" },
+        pagination: { previous: "/items?page=1" },
+        itunes: { appId: "1", appArgument: "./app" },
+      },
+    };
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [layout],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://child.example") };
+        },
+      },
+      params: {},
+      pathname: "/items",
+      routePath: "/items",
+      routeSegments: ["items"],
+      trailingSlash: true,
+    });
+
+    const resolvedUrls = {
+      alternates: {
+        canonical: { url: "https://parent.example/items/" },
+        languages: { de: [{ url: "https://parent.example/de/" }] },
+        media: null,
+        types: null,
+      },
+      openGraph: expect.objectContaining({ url: "https://parent.example/og-items/" }),
+      pagination: { previous: "https://parent.example/items?page=1", next: null },
+      itunes: { appId: "1", appArgument: "https://parent.example/items/app/" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject({
+      ...resolvedUrls,
+      metadataBase: new URL("https://child.example"),
+    });
+  });
+
+  it("keeps a URL's trailing slash when joining it to a metadataBase path", async () => {
+    // Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`,
+    // which keeps the URL's terminal slash.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com/base/"),
+            alternates: { canonical: "/docs/", languages: { de: "/" } },
+            openGraph: { url: "/og/" },
+            pagination: { next: "/page/2/" },
+            itunes: { appId: "1", appArgument: "/app/" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://example.com/base/docs/" },
+        languages: { de: [{ url: "https://example.com/base/" }] },
+      }),
+      openGraph: expect.objectContaining({ url: "https://example.com/base/og/" }),
+      pagination: { previous: null, next: "https://example.com/base/page/2/" },
+      itunes: { appId: "1", appArgument: "https://example.com/base/app/" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("normalizes a URL joined to a metadataBase path as path.posix.join does", async () => {
+    // Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`,
+    // which collapses repeated separators and `.`/`..` segments.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com/base/"),
+            alternates: { canonical: "/a//b/", languages: { de: "/de//x" } },
+            openGraph: { url: "/x/../og//" },
+            pagination: { previous: "/page/./1" },
+            itunes: { appId: "1", appArgument: "/app//deep/" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/a/b",
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://example.com/base/a/b/" },
+        languages: { de: [{ url: "https://example.com/base/de/x" }] },
+      }),
+      openGraph: expect.objectContaining({ url: "https://example.com/base/og/" }),
+      pagination: { previous: "https://example.com/base/page/1", next: null },
+      itunes: { appId: "1", appArgument: "https://example.com/base/app/deep/" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("resolves a bare `.` metadata URL against the metadataBase path, not the pathname", async () => {
+    // Next.js's resolveRelativeUrl only rewrites URLs starting with `./`, so
+    // `.` reaches resolveUrl's `path.posix.join(metadataBase.pathname, ".")`.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://example.com/base/"),
+            alternates: { canonical: "." },
+            openGraph: { url: "." },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({ canonical: { url: "https://example.com/base" } }),
+      openGraph: expect.objectContaining({ url: "https://example.com/base" }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("resolves metadata URLs against a string metadataBase as a URL", async () => {
+    // Next.js's mergeMetadata normalizes a string metadataBase with `new URL()`
+    // (normalizeMetadataBase) before resolving the segment's URLs.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolve-metadata.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: "https://example.com/base/",
+            alternates: { canonical: "/docs" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://example.com/base/") };
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://example.com/base/docs" },
+      }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("skips the trailing slash for any resolved URL containing `?`, as Next.js does", async () => {
+    // Next.js's resolveAbsoluteUrlWithPathname checks the whole resolved string
+    // for `?` and appends the slash to its end.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://base.test"),
+            alternates: { canonical: "/b#x" },
+            itunes: { appId: "1", appArgument: "https://base.test/a#?h" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: { metadata: {} },
+      params: {},
+      pathname: "/b",
+      routePath: "/b",
+      routeSegments: ["b"],
+      trailingSlash: true,
+    });
+
+    expect(result.metadata).toMatchObject({
+      alternates: expect.objectContaining({ canonical: { url: "https://base.test/b#x/" } }),
+      itunes: { appId: "1", appArgument: "https://base.test/a#?h" },
+    });
+  });
+
+  it("gives parent a null openGraph url when the segment's openGraph has none", async () => {
+    // Next.js's resolveOpenGraph sets `url` to `null` when the value has none.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-opengraph.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [{ metadata: { openGraph: { siteName: "Site" } } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    expect(parentMetadata?.openGraph).toMatchObject({ siteName: "Site", url: null });
+  });
+
+  it("joins a protocol-relative metadata URL to the metadataBase path, as Next.js does", async () => {
+    // Next.js's resolveUrl tries `new URL(url)` without a base first; a
+    // protocol-relative string fails it, so it joins with metadataBase.pathname.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            metadataBase: new URL("https://base.test/base/"),
+            alternates: { canonical: "//cdn.test/path" },
+            openGraph: { url: "//cdn.test/og" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return {};
+        },
+      },
+      params: {},
+      pathname: "/docs",
+      routePath: "/docs",
+      routeSegments: ["docs"],
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({
+        canonical: { url: "https://base.test/base/cdn.test/path" },
+      }),
+      openGraph: expect.objectContaining({ url: "https://base.test/base/cdn.test/og" }),
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
+  });
+
+  it("adds the trailing slash to an absolute metadata URL without a metadataBase", async () => {
+    // Next.js's resolveAbsoluteUrlWithPathname keeps the URL as written without
+    // a metadataBase, but still applies trailingSlash to a parseable absolute URL.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/lib/metadata/resolvers/resolve-url.ts
+    let parentMetadata: Record<string, unknown> | undefined;
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      layoutModules: [
+        {
+          metadata: {
+            alternates: { canonical: "https://same.test/post" },
+            openGraph: { url: "https://same.test/og" },
+            pagination: { next: "/relative" },
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {
+        async generateMetadata(_props: unknown, parent: Promise<Record<string, unknown>>) {
+          parentMetadata = await parent;
+          return { metadataBase: new URL("https://same.test") };
+        },
+      },
+      params: {},
+      pathname: "/post",
+      routePath: "/post",
+      routeSegments: ["post"],
+      trailingSlash: true,
+    });
+
+    const resolvedUrls = {
+      alternates: expect.objectContaining({ canonical: { url: "https://same.test/post/" } }),
+      openGraph: expect.objectContaining({ url: "https://same.test/og/" }),
+      pagination: { previous: null, next: "/relative" },
+    };
+    expect(parentMetadata).toMatchObject(resolvedUrls);
+    expect(result.metadata).toMatchObject(resolvedUrls);
   });
 
   it("resolves viewport descriptors with parent chaining", async () => {
@@ -625,6 +1012,7 @@ describe("app page head resolution", () => {
       openGraph: {
         description: "Root description",
         title: "Slot OG title",
+        url: null,
       },
       title: "Page title",
       twitter: {
@@ -679,6 +1067,7 @@ describe("app page head resolution", () => {
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
+          slotSegments: ["@sidebar"],
         },
         ownerTreePosition: 0,
         slotKey: "sidebar",
@@ -874,9 +1263,11 @@ describe("app page head resolution", () => {
           pageModule: interceptPage,
           params: { locale: "en", photo: "42", comment: "7" },
           routeSegments: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
+          slotSegments: ["[locale]", "@modal"],
         },
         notFoundModule: interceptNotFound,
         notFoundModuleRouteSegments: ["[locale]", "@modal"],
+        notFoundSegments: ["[locale]", "@modal", "(.)photos", "[photo]"],
         notFoundParams: { locale: "en", photo: "42", comment: "7" },
         ownerTreePosition: 1,
         slotKey: "modal",
@@ -1151,6 +1542,7 @@ describe("app page head resolution", () => {
       openGraph: {
         description: "Primary page",
         title: "Slot OG title",
+        url: null,
       },
       title: "Slot page title",
       twitter: {
@@ -1515,14 +1907,14 @@ describe("app page head resolution", () => {
       "Beside",
     ]);
     // `/social/child`: they wrap a deeper page's titles, and `parent` holds
-    // each title as `{ absolute, template }`.
+    // each title as `{ absolute, template }`, and twitter its resolved card.
     expect(await resolveSocialTitles(["social", "child"], [[1, social]], titled("Child"))).toEqual([
       "Child | OG",
       "Child | TW",
     ]);
     expect(seenTitles.at(-1)).toEqual([
-      { title: { absolute: "OG Default", template: "%s | OG" } },
-      { title: { absolute: "TW Default", template: "%s | TW" } },
+      { title: { absolute: "OG Default", template: "%s | OG" }, url: null },
+      { card: "summary", title: { absolute: "TW Default", template: "%s | TW" } },
     ]);
     // `/social/inherit`: a page without them shows the layout's defaults.
     expect(await resolveSocialTitles(["social", "inherit"], [[1, social]], {})).toEqual([

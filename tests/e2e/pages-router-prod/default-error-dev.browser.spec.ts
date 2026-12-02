@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import type { ViteDevServer } from "vite";
 import { test as base, expect } from "../fixtures";
 import { waitForHydration } from "../helpers";
+import { symlinkDir } from "../../symlink-dir";
 
 type DevelopmentApp = {
   baseUrl: string;
@@ -18,10 +19,9 @@ async function createDevelopmentFixture(): Promise<{
   const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-default-error-dev-"));
   const pagesDir = path.join(fixtureRoot, "pages");
 
-  await fs.symlink(
+  symlinkDir(
     path.resolve(process.cwd(), "tests/fixtures/pages-basic/node_modules"),
     path.join(fixtureRoot, "node_modules"),
-    "junction",
   );
   await fs.mkdir(pagesDir, { recursive: true });
   await fs.writeFile(path.join(fixtureRoot, "package.json"), '{"type":"module"}\n');

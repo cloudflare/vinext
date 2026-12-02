@@ -4,7 +4,9 @@
  * Used by hand-written example worker entries and by the generated Pages
  * Router worker entry through "vinext/server/worker-utils".
  */
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { resolveMiddlewareResponseStatus } from "./middleware-response-headers.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
@@ -71,8 +73,11 @@ export function mergeHeaders(
   // A Workers WebSocket upgrade cannot be rebuilt with merged headers.
   if (isWebSocketUpgradeResponse(response)) return response;
   // As in Next.js, which sets a 304 after middleware's status, a 304 answers
-  // the request's own validator.
-  const status = response.status === 304 ? 304 : (statusOverride ?? response.status);
+  // the request's own validator, and a redirect keeps its own status.
+  const status =
+    response.status === 304
+      ? 304
+      : resolveMiddlewareResponseStatus(response, statusOverride ?? null);
   const merged = new Headers();
   for (const [k, v] of Object.entries(extraHeaders)) {
     if (isContentLengthHeader(k)) continue;
@@ -119,11 +124,15 @@ export function mergeHeaders(
     merged.delete("content-length");
   }
 
-  return new Response(response.body, {
-    status,
-    statusText: status === response.status ? response.statusText : undefined,
-    headers: merged,
-  });
+  // The body is the same, so it keeps its fully buffered marker.
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      status,
+      statusText: status === response.status ? response.statusText : undefined,
+      headers: merged,
+    }),
+  );
 }
 
 /**

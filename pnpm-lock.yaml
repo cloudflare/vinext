@@ -1575,6 +1575,8 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-public-basepath: {}
+
   tests/fixtures/app-root-params-export: {}
 
   tests/fixtures/app-root-params-unstable-cache: {}
@@ -1605,6 +1607,8 @@ importers:
         version: 1.7.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.0(vitest@5.1.0))(@vitest/ui@5.1.0(vitest@5.1.0))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/app-ssr-collection: {}
+
+  tests/fixtures/app-strict-execution-order: {}
 
   tests/fixtures/app-trailing-slash-isr: {}
 
@@ -1850,6 +1854,8 @@ importers:
   tests/fixtures/cf-static-export: {}
 
   tests/fixtures/cf-static-export-trailing-slash: {}
+
+  tests/fixtures/cjs-config-require-expression: {}
 
   tests/fixtures/css-url-assets-app: {}
 
@@ -2206,6 +2212,8 @@ importers:
 
   tests/fixtures/hybrid-dynamic-root-404: {}
 
+  tests/fixtures/hybrid-fallback-false-next-route: {}
+
   tests/fixtures/hybrid-i18n-api-handoff: {}
 
   tests/fixtures/init-css-modules:
@@ -2313,6 +2321,8 @@ importers:
 
   tests/fixtures/og-font-package: {}
 
+  tests/fixtures/optimize-imports-node-cjs: {}
+
   tests/fixtures/pages-app-props: {}
 
   tests/fixtures/pages-basepath-trailing-slash:
@@ -2357,7 +2367,11 @@ importers:
 
   tests/fixtures/pages-cjs-package-scope: {}
 
+  tests/fixtures/pages-declaration-special-files: {}
+
   tests/fixtures/pages-isr-query-context: {}
+
+  tests/fixtures/pages-route-url-query: {}
 
   tests/fixtures/pages-router-nitro:
     dependencies:
@@ -2524,6 +2538,12 @@ importers:
       vite:
         specifier: 'catalog:'
         version: '@voidzero-dev/vite-plus-core@8.3.8000(@types/node@25.9.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)'
+
+  tests/fixtures/tsconfig-paths-declaration-only: {}
+
+  tests/fixtures/tsconfig-paths-fallbacks: {}
+
+  tests/fixtures/tsconfig-paths-windows-separators: {}
 
   tests/fixtures/use-params-app-pages:
     dependencies:

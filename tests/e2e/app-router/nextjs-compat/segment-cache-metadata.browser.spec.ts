@@ -5,6 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import { waitForAppRouterHydration } from "../../helpers";
+import { symlinkDir } from "../../../symlink-dir";
 
 const ROOT = "/nextjs-compat/segment-cache-metadata";
 
@@ -39,7 +40,7 @@ async function copyFixture(): Promise<string> {
     filter: (source) =>
       source !== sourceNodeModules && !source.startsWith(`${sourceNodeModules}${path.sep}`),
   });
-  await fs.symlink(sourceNodeModules, path.join(fixtureRoot, "node_modules"), "junction");
+  symlinkDir(sourceNodeModules, path.join(fixtureRoot, "node_modules"));
   return fixtureRoot;
 }
 
