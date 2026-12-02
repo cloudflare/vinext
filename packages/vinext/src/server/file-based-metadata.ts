@@ -507,7 +507,8 @@ function isInactiveSlotRoute(
   if (!segments) return false;
   let slotIndex = -1;
   for (let index = segments.length - 1; index >= 0; index--) {
-    if (segments[index].startsWith("@")) {
+    // `@children` is the layout's `children` branch, not a named slot.
+    if (segments[index].startsWith("@") && segments[index] !== "@children") {
       slotIndex = index;
       break;
     }

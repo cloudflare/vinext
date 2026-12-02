@@ -247,6 +247,31 @@ describe("icon files of several loader-tree items", () => {
     expect(html).not.toContain("/dashboard/icon/alpha");
   });
 
+  // `@children` is the layout's `children` branch, not a named slot, so its
+  // files resolve before the slots' even when a slot's replace them.
+  it.each(["icon", "apple-icon"] as const)(
+    "still runs a replaced @children %s generateImageMetadata first",
+    async (type) => {
+      const calls: string[] = [];
+      const generated = (folder: string) =>
+        generatedIcon(type, ["dashboard", `@${folder}`], () => {
+          calls.push(folder);
+          return [{ id: folder, size: { width: 16, height: 16 } }];
+        });
+
+      const html = await resolveHead({
+        ...dashboard,
+        layoutModules: [{ metadata: {} }, { metadata: {} }],
+        metadataRoutes: [generated("beta"), generated("children")],
+        slots: ["beta"],
+      });
+
+      expect(calls).toEqual(["children", "beta"]);
+      expect(html).toContain(`href="/dashboard/${type}/beta"`);
+      expect(html).not.toContain(`/dashboard/${type}/children`);
+    },
+  );
+
   // A not-found head has no page items: each active slot's branch is closed by
   // the fallback leaf, which still resolves that slot's files.
   it("runs every active slot's icon generator in a not-found head", async () => {
