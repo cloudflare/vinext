@@ -62,6 +62,11 @@ type FileBasedMetadataSource = {
    */
   slotSegments?: readonly string[];
   /**
+   * A slot source's directory depth below the slot root, route groups
+   * included. Unset when unknown, as for an intercept's.
+   */
+  slotTreePosition?: number;
+  /**
    * A layout of a slot that renders its default.tsx. Next.js's `__DEFAULT__`
    * loader-tree node holds the default page alone, so no file image merges
    * at it.
@@ -592,16 +597,98 @@ function getSocialImageMetadataBase(
   return undefined;
 }
 
+/**
+ * Where a file image route sits among the sources in loader-tree order: the
+ * last source of the loader-tree item it merges with (`own`, -1 when its
+ * directory has no layout or page of its own), and the first source merged
+ * after it (`next`).
+ */
+function getSocialImageItem(
+  route: MetadataFileRoute,
+  imageSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): { own: number; next: number } {
+  const { atLeaf, index: mergeIndex } = getSocialImageMerge(route, sources);
+  const mergeSource = sources[mergeIndex];
+  if (!mergeSource) return { own: -1, next: 0 };
+  // A boundary's own files merge with its leaf. Any other image merges at
+  // its own item, before the leaf that stands in for its branch's. In a
+  // slot's branch, that item is among the slot's layouts just before it.
+  if (mergeSource.fallbackLeaf) {
+    if (atLeaf) return { own: mergeIndex, next: mergeIndex + 1 };
+    const previous = sources[mergeIndex - 1];
+    const inSlotLayouts =
+      mergeSource.fallbackLeaf === "slot" &&
+      previous?.slotSegments !== undefined &&
+      !previous.fallbackLeaf &&
+      !previous.unmatchedSlot &&
+      routeSegmentsApply(imageSegments, previous.slotSegments);
+    return inSlotLayouts
+      ? getSocialImageItemAt(mergeIndex - 1, imageSegments, sources)
+      : { own: -1, next: mergeIndex };
+  }
+  return getSocialImageItemAt(mergeIndex, imageSegments, sources);
+}
+
+/** getSocialImageItem for a file that merges at or after `mergeIndex`'s source. */
+function getSocialImageItemAt(
+  mergeIndex: number,
+  imageSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): { own: number; next: number } {
+  const mergeSource = sources[mergeIndex];
+  const slotSegments = mergeSource.slotSegments;
+  if (slotSegments) {
+    // A slot's sources all sit at its directory: place them by their depth
+    // below it. The source sharing the file's directory is its item; those
+    // deeper merge after it. Without the depths, the matched source stands
+    // in for the item.
+    const depth = imageSegments.length - slotSegments.length;
+    let own = -1;
+    let next = mergeIndex + 1;
+    for (let index = mergeIndex; index >= 0; index--) {
+      const source = sources[index];
+      const sameSlot =
+        source.slotSegments?.length === slotSegments.length &&
+        !source.fallbackLeaf &&
+        routeSegmentsApply(source.slotSegments, slotSegments);
+      if (!sameSlot) break;
+      if (source.slotTreePosition === undefined) return { own: mergeIndex, next: mergeIndex + 1 };
+      if (source.slotTreePosition > depth) next = index;
+      else if (source.slotTreePosition === depth && own < 0) own = index;
+    }
+    return { own, next };
+  }
+  // A directory without a layout or page is still a loader-tree item of its
+  // own, `[null, staticFiles]`, after the ancestor's.
+  const own = mergeSource.routeSegments.length < imageSegments.length ? -1 : mergeIndex;
+  return { own, next: mergeIndex + 1 };
+}
+
+/**
+ * Whether a file image route's images give way to explicit ones. Next.js's
+ * mergeStaticMetadata adds an item's files unless that item's own metadata
+ * sets the kind's `images`, and mergeMetadata replaces the whole `openGraph`
+ * or `twitter` object with any later item's own value, `images` or not. So
+ * the file gives way when the source of its own item sets the kind's
+ * `images`, or any source after it sets the kind at all.
+ */
 function socialRouteHasExplicitImagesAtSource(
   route: MetadataFileRoute,
   kind: "openGraph" | "twitter",
   options: FileBasedMetadataOptions | undefined,
   fallbackMetadata: Metadata | null,
 ): boolean {
-  const sourceMetadata = getMetadataSourceForRoute(route, options, fallbackMetadata);
-  return kind === "openGraph"
-    ? hasOpenGraphImages(sourceMetadata)
-    : hasTwitterImages(sourceMetadata);
+  const hasImages = kind === "openGraph" ? hasOpenGraphImages : hasTwitterImages;
+  const sources = options?.metadataSources;
+  if (!sources) return hasImages(fallbackMetadata);
+  if (!route.routeSegments) return false;
+  const { own, next } = getSocialImageItem(route, route.routeSegments, sources);
+  if (own >= 0 && hasImages(sources[own].metadata)) return true;
+  for (let index = next; index < sources.length; index++) {
+    if (hasOwnProperty(sources[index].metadata, kind)) return true;
+  }
+  return false;
 }
 
 function iconRouteHasExplicitIconsAtSource(

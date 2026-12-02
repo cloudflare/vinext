@@ -1068,6 +1068,7 @@ describe("app page head resolution", () => {
           params: { member: "alice" },
           routeSegments: ["[member]"],
           slotSegments: ["@sidebar"],
+          slotTreePositions: [1],
         },
         ownerTreePosition: 0,
         slotKey: "sidebar",
