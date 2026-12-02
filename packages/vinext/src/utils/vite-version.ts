@@ -144,7 +144,7 @@ export function supportsNativeCommandLock(viteVersion: string): boolean {
  * transforms at a config other than tsconfig.json. Older Vite 8 releases
  * accept the key but ignore it.
  */
-export function supportsTopLevelTsconfig(viteVersion: string): boolean {
+function supportsTopLevelTsconfig(viteVersion: string): boolean {
   return isVersionAtLeast(viteVersion, 8, 3, 0, true);
 }
 
