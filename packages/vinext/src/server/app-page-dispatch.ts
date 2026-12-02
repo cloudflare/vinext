@@ -738,6 +738,39 @@ function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boole
   return pages.some((page) => isUnknownRecord(page) && !page.default);
 }
 
+const MAX_RUNTIME_DYNAMIC_PATHNAMES_PER_ROUTE = 256;
+
+/**
+ * Query-free pathnames of static-eligible routes that have already triggered a
+ * dynamic API during a production render. Keyed by the route object (stable per
+ * server build, fresh per unit test) so subsequent RSC navigations/prefetches
+ * can skip already-mounted layouts instead of re-running them on every cache
+ * miss. Cleared if a later full render stores into cache.
+ */
+const runtimeDynamicPathnamesByRoute = new WeakMap<AppPageDispatchRoute, Set<string>>();
+
+function hasRuntimeDynamicRoutePathname(route: AppPageDispatchRoute, pathname: string): boolean {
+  return runtimeDynamicPathnamesByRoute.get(route)?.has(pathname) === true;
+}
+
+function markRoutePathnameRuntimeDynamic(route: AppPageDispatchRoute, pathname: string): void {
+  let pathnames = runtimeDynamicPathnamesByRoute.get(route);
+  if (!pathnames) {
+    pathnames = new Set<string>();
+    runtimeDynamicPathnamesByRoute.set(route, pathnames);
+  }
+  if (pathnames.has(pathname)) return;
+  if (pathnames.size >= MAX_RUNTIME_DYNAMIC_PATHNAMES_PER_ROUTE) {
+    const oldest = pathnames.values().next().value;
+    if (oldest !== undefined) pathnames.delete(oldest);
+  }
+  pathnames.add(pathname);
+}
+
+function clearRoutePathnameRuntimeDynamic(route: AppPageDispatchRoute, pathname: string): void {
+  runtimeDynamicPathnamesByRoute.get(route)?.delete(pathname);
+}
+
 /**
  * Workers Cache never admits a path its deploy manifest gives no state: a
  * listed path that used a dynamic API, or an unlisted path of a route without
@@ -1067,6 +1100,20 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // fallback shells follow cacheComponents' model instead.
   const isNeverStoredPath =
     options.pprRuntime === undefined && hasNoManifestAdmissionState(route.pattern);
+  const canTrackRuntimeDynamicPath =
+    options.isProduction &&
+    !isPrerender &&
+    !isRouteCacheabilityProbe() &&
+    options.pprRuntime === undefined &&
+    options.pprFallbackShell === undefined &&
+    options.interceptionContext === null &&
+    !isDraftMode &&
+    options.isProgressiveActionRender !== true &&
+    !isForceStatic &&
+    !isDynamicError &&
+    (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION;
+  const isRuntimeDynamicPath =
+    canTrackRuntimeDynamicPath && hasRuntimeDynamicRoutePathname(route, options.cleanPathname);
   const isStoredRender = !isRouteCacheabilityProbe() && isCacheEligibleRender && !isNeverStoredPath;
   // Like Next.js's ResponseCache, an authorized on-demand revalidation never
   // serves the stored entry: it renders in the foreground and stores that.
@@ -1089,26 +1136,39 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isRenderStaticEligible &&
       options.pprFallbackShell === undefined &&
       !isNeverStoredPath;
-    // A render that can never be stored and, in production, is never sent
-    // with static cache headers. Only it may skip the layouts a navigation's
-    // client holds.
-    const isUncacheableRender =
-      !(isCacheEligibleRender && isRenderStaticEligible) && routeTreeOnlyPrefetchShell;
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that
     // reads it.
-    const mountedLayouts =
-      isUncacheableRender &&
+    const parsedMountedLayouts =
       options.isRscRequest &&
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
       options.isProgressiveActionRender !== true
         ? parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER))
         : null;
-    return { isCacheCandidate, isUncacheableRender, mountedLayouts };
+    const isRuntimeDynamicMountedLayoutRender =
+      isRuntimeDynamicPath && parsedMountedLayouts !== null;
+    // A render that can never be stored and, in production, is never sent
+    // with static cache headers. Only it may skip the layouts a navigation's
+    // client holds. Includes manifest-excluded paths (`isNeverStoredPath`) and
+    // paths already observed to use dynamic APIs at runtime when skipping
+    // mounted layouts (which always bypasses shared caching as a partial
+    // payload).
+    const isUncacheableRender =
+      (!(isCacheEligibleRender && isRenderStaticEligible) ||
+        isNeverStoredPath ||
+        isRuntimeDynamicMountedLayoutRender) &&
+      routeTreeOnlyPrefetchShell;
+    const mountedLayouts = isUncacheableRender ? parsedMountedLayouts : null;
+    return {
+      isCacheCandidate,
+      isKnownRuntimeDynamic: isRuntimeDynamicMountedLayoutRender,
+      isUncacheableRender,
+      mountedLayouts,
+    };
   };
-  let { isCacheCandidate, isUncacheableRender, mountedLayouts } =
+  let { isCacheCandidate, isKnownRuntimeDynamic, isUncacheableRender, mountedLayouts } =
     resolveRenderCacheability(isStaticEligible);
   if (shouldReadCache && (isStaticEligible || isEveryParamCacheCandidate)) {
     traceOperation = resolveAppPageTraceOperation({
@@ -1531,7 +1591,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (isEveryParamCacheCandidate) {
       if (staticParamsCheck.generatesEveryParam) {
         isStaticEligible = true;
-        ({ isCacheCandidate, isUncacheableRender, mountedLayouts } =
+        ({ isCacheCandidate, isKnownRuntimeDynamic, isUncacheableRender, mountedLayouts } =
           resolveRenderCacheability(true));
       } else if (isRouteCacheabilityProbe()) {
         markRouteCacheabilityPatternDynamic("route is not statically generated");
@@ -1869,6 +1929,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isEdgeRuntime: options.isEdgeRuntime === true,
     isStaticEligible,
     isCacheCandidate,
+    isKnownRuntimeDynamic,
+    onCacheStored: canTrackRuntimeDynamicPath
+      ? () => {
+          clearRoutePathnameRuntimeDynamic(route, options.cleanPathname);
+        }
+      : undefined,
+    onDynamicUsageObserved:
+      canTrackRuntimeDynamicPath && !hasRequestSearchParams && isCacheCandidate
+        ? () => {
+            markRoutePathnameRuntimeDynamic(route, options.cleanPathname);
+          }
+        : undefined,
     isPrerender,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,

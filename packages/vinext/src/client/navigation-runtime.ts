@@ -94,7 +94,9 @@ export type NavigationRuntimeFunctions = {
     historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
   ) => Promise<void>;
   navigate?: NavigationRuntimeNavigate;
+  getMountedLayoutsHeader?: () => string | null;
   getPrefetchRouterState?: () => NavigationRuntimePrefetchRouterState | null;
+  holdsSkippedLayouts?: (elements: unknown) => boolean;
   /**
    * Called at the start of every App Router navigation so the <Link> shim can
    * reset any link that is still showing a `useLinkStatus()` pending state but
@@ -189,7 +191,9 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "commitHashNavigation")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "navigateExternal")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "navigate")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "getMountedLayoutsHeader")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "getPrefetchRouterState")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "holdsSkippedLayouts")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "notifyLinkNavigationStart")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "pingVisibleLinks")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "preparePrefetchResponse")) &&

@@ -474,6 +474,7 @@ function prefetchUrl(
           getPrefetchInterceptionContext,
           getPrefetchCache,
           getPrefetchedUrls,
+          getMountedLayoutsHeader,
           getMountedSlotsHeader,
           createAppPrefetchRequestHeaders,
           discardLearningOnlyPrefetchCacheEntry,
@@ -540,9 +541,14 @@ function prefetchUrl(
             interceptionContext,
             mountedSlotsHeader,
           );
+        const mountedLayoutsHeader =
+          interceptionContext === null && autoPrefetch.cacheForNavigation
+            ? getMountedLayoutsHeader()
+            : null;
         const headers = createAppPrefetchRequestHeaders({
           interceptionContext,
           fetchPriority: priority,
+          mountedLayoutsHeader,
           // The hover upgrade's payload request is a full prefetch too; only
           // its first, loading-shell request is not.
           prefetchKind: mode === "full" || mode === "full-after-shell" ? "full" : "auto",
@@ -797,6 +803,7 @@ function prefetchUrl(
                 ? DYNAMIC_NAVIGATION_CACHE_TTL
                 : PREFETCH_CACHE_TTL,
             dynamicStaleTime: autoPrefetch.dynamicStaleTime,
+            mountedLayoutsHeader,
             optimisticRouteShell: isOptimisticRouteShellPrefetch,
             prefetchKind: isOptimisticRouteShellPrefetch ? "loading-shell" : "navigation",
             prepareSnapshot: autoPrefetch.cacheForNavigation

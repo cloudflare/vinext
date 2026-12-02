@@ -197,6 +197,13 @@ type RenderAppPageLifecycleOptionsBase = {
    * bails out to client rendering otherwise.
    */
   isCacheCandidate?: boolean;
+  /**
+   * True when this partial RSC render skipped layouts because the route/path
+   * was already observed to use dynamic APIs at runtime. Keeps the client's
+   * dynamic stale-time signal intact even when the dynamic API lived only in a
+   * skipped parent layout.
+   */
+  isKnownRuntimeDynamic?: boolean;
   isProgressiveActionRender?: boolean;
   isPrerender?: boolean;
   /** PPR routes send every RSC response as a 200. */
@@ -208,6 +215,8 @@ type RenderAppPageLifecycleOptionsBase = {
   omitPendingDynamicCacheState?: boolean;
   isRscRequest: boolean;
   traceOperation?: "prerender" | "render";
+  onCacheStored?: () => void;
+  onDynamicUsageObserved?: () => void;
   onRenderComplete?: (completion: Promise<void>) => void;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey: (pathname: string) => string;
@@ -658,7 +667,14 @@ async function renderAppPageLifecycleImpl(
   // cannot hide it from the other. A negative answer is never kept: the
   // client's branch can end before the render does, as when the client
   // disconnects, and the capture's render may still turn dynamic after that.
+  // A payload that leaves out the layouts its client holds is that client's
+  // alone, so it's never stored or sent with shared cache headers.
+  const isPartialPayload =
+    options.isRscRequest &&
+    isAppElementsRecord(options.element) &&
+    Object.hasOwn(options.element, AppElementsWire.keys.skippedLayoutIds);
   let dynamicUsageObserved = false;
+  let notifiedDynamicUsage = false;
   const isCacheCandidateHtmlRender =
     options.isCacheCandidate === true && options.isPrerender !== true && !options.isRscRequest;
   // HTML renders that decide whether the page is static also read the
@@ -690,6 +706,10 @@ async function renderAppPageLifecycleImpl(
     (readsRenderDynamicLatch && isRenderDynamicLatched());
   const consumeRenderDynamicUsage = (): boolean => {
     if (!dynamicUsageObserved) dynamicUsageObserved = readDynamicUsage();
+    if (dynamicUsageObserved && !isPartialPayload && !notifiedDynamicUsage) {
+      notifiedDynamicUsage = true;
+      options.onDynamicUsageObserved?.();
+    }
     return dynamicUsageObserved;
   };
   const artifactCompatibility = createAppPageArtifactCompatibility(
@@ -711,12 +731,6 @@ async function renderAppPageLifecycleImpl(
     rootBoundaryId,
     routePattern: options.routePattern,
   });
-  // A payload that leaves out the layouts its client holds is that client's
-  // alone, so it's never stored or sent with shared cache headers.
-  const isPartialPayload =
-    options.isRscRequest &&
-    isAppElementsRecord(options.element) &&
-    Object.hasOwn(options.element, AppElementsWire.keys.skippedLayoutIds);
   const shouldBypassRscCache = options.bypassInterceptionContextCache === true || isPartialPayload;
   const dynamicStaleTimeSeconds =
     options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
@@ -1026,7 +1040,9 @@ async function renderAppPageLifecycleImpl(
       dynamicStaleTimeSeconds !== undefined &&
       options.isPrerender !== true &&
       !options.isForceStatic &&
-      (dynamicUsedDuringBuild || options.isForceDynamic);
+      (dynamicUsedDuringBuild ||
+        options.isForceDynamic ||
+        (isPartialPayload && options.isKnownRuntimeDynamic === true));
     // The response streams before the captured render resolves its cacheLife
     // (#961) — mark the claim pending so the client bounds reuse. This is also
     // the conservative dev transport: dev does not persist ISR artifacts, but
@@ -1165,6 +1181,7 @@ async function renderAppPageLifecycleImpl(
       preserveClientResponseHeaders: rscResponsePolicy.cacheState !== "MISS",
       expireSeconds,
       isStaticEligible: options.isStaticEligible,
+      onCacheStored: isPartialPayload ? undefined : options.onCacheStored,
       revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
         isDynamicError: options.isDynamicError,
         isForceStatic: options.isForceStatic,
@@ -1298,6 +1315,7 @@ async function renderAppPageLifecycleImpl(
       preserveClientResponseHeaders: !write.htmlResponsePolicy.shouldWriteToCache,
       expireSeconds,
       isStaticEligible: options.isStaticEligible,
+      onCacheStored: isPartialPayload ? undefined : options.onCacheStored,
       revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
         isDynamicError: options.isDynamicError,
         isForceStatic: options.isForceStatic,
@@ -1847,6 +1865,7 @@ async function renderAppPageLifecycleImpl(
     },
     expireSeconds,
     isStaticEligible: options.isStaticEligible,
+    onCacheStored: options.onCacheStored,
     resolveStoredStatus: resolveStaticGenerationStatus,
     revalidateSeconds: resolveAppPageCacheWriteRevalidateSeconds({
       isDynamicError: options.isDynamicError,

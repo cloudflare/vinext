@@ -1481,6 +1481,210 @@ describe("app page dispatch", () => {
     );
   });
 
+  it("passes the client's layouts when the cacheability manifest excludes a production static route", async () => {
+    const manifest = parseCacheabilityManifest(
+      JSON.stringify({
+        buildId: "build-mounted-layouts",
+        routes: {},
+        version: 1,
+      }),
+      "build-mounted-layouts",
+    );
+    const context: ExecutionContextLike = { waitUntil() {} };
+    const state: RouteCacheabilityState = {
+      admission: {
+        manifest,
+        policy: "manifest",
+        representation: "rsc-full",
+        routePathname: "/dashboard",
+      },
+      captureDeadlineAt: Date.now() + 10_000,
+      mode: "admit",
+    };
+    Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+
+    const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "page"),
+    );
+    const { options } = createDispatchOptions({
+      cleanPathname: "/dashboard",
+      isProduction: true,
+      isRscRequest: true,
+      buildPageElement,
+      request: new Request("https://example.com/dashboard", {
+        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+      }),
+      route: createRoute({ isDynamic: false, params: [], pattern: "/dashboard" }),
+    });
+
+    const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
+    await response.text();
+
+    const buildOptions = buildPageElement.mock.calls[0]?.[4];
+    expect(buildOptions?.isUncacheableRender).toBe(true);
+    expect(buildOptions?.mountedLayouts ? [...buildOptions.mountedLayouts] : null).toEqual(
+      MOUNTED_LAYOUTS.split(","),
+    );
+  });
+
+  it("passes the client's layouts on subsequent production navigations after a static route renders dynamically", async () => {
+    const route = createRoute({
+      isDynamic: false,
+      params: [],
+      pattern: "/orders",
+      routeSegments: ["orders"],
+    });
+
+    // Reset per-request header/dynamic context between requests.
+    const resetRequestContext = () => {
+      consumeDynamicUsage();
+      consumeRenderRequestApiUsage();
+      setHeadersContext(headersContextFromRequest(new Request("https://example.com/orders")));
+      setHeadersContext(null);
+    };
+    const dispatchAndDrain = async (options: DispatchOptions) => {
+      const waitUntilPromises: Promise<unknown>[] = [];
+      const response = await runWithExecutionContext(
+        {
+          waitUntil(promise) {
+            waitUntilPromises.push(promise);
+          },
+        },
+        () => dispatchAppPage(options),
+      );
+      await response.text();
+      await Promise.all(waitUntilPromises);
+      return { response };
+    };
+
+    // 1. First query-free render discovers dynamic API usage (e.g. cookies() in a shared layout).
+    const firstBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () => {
+      markDynamicUsage();
+      return React.createElement("main", null, "orders-1");
+    });
+    const first = createDispatchOptions({
+      cleanPathname: "/orders",
+      isProduction: true,
+      isRscRequest: true,
+      buildPageElement: firstBuild,
+      request: new Request("https://example.com/orders", {
+        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+      }),
+      route,
+    });
+    await dispatchAndDrain(first.options);
+    expect(firstBuild.mock.calls[0]?.[4]?.mountedLayouts).toBeNull();
+
+    resetRequestContext();
+
+    // 2. Subsequent RSC navigation with mounted layouts skips them even when the
+    //    partial render itself does not call a dynamic API (it lived in the skipped layout).
+    const secondBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () => ({
+      __route: "route:/orders",
+      __skippedLayoutIds: ["layout:/", "layout:/(commonLayout)"],
+      "page:/orders": React.createElement("main", null, "orders-2"),
+    }));
+    const secondIsrSet = vi.fn(async () => {});
+    const second = createDispatchOptions({
+      cleanPathname: "/orders",
+      isProduction: true,
+      isRscRequest: true,
+      isrSet: secondIsrSet,
+      buildPageElement: secondBuild,
+      request: new Request("https://example.com/orders", {
+        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+      }),
+      route,
+    });
+    second.options.dynamicStaleTimeSeconds = 0;
+    const { response: secondResponse } = await dispatchAndDrain(second.options);
+
+    const secondBuildOptions = secondBuild.mock.calls[0]?.[4];
+    expect(secondBuildOptions?.isUncacheableRender).toBe(true);
+    expect(
+      secondBuildOptions?.mountedLayouts ? [...secondBuildOptions.mountedLayouts] : null,
+    ).toEqual(MOUNTED_LAYOUTS.split(","));
+    expect(secondResponse.headers.get("cache-control")).toContain("no-store");
+    expect(secondResponse.headers.get("x-vinext-dynamic-stale-time")).toBe("0");
+    expect(secondIsrSet).not.toHaveBeenCalled();
+
+    resetRequestContext();
+
+    // 3. A later whole render (no mounted layouts) that succeeds statically and writes
+    //    to ISR cache clears the runtime-dynamic mark.
+    const thirdBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "orders-static"),
+    );
+    const thirdIsrSet = vi.fn(async () => {});
+    const third = createDispatchOptions({
+      cleanPathname: "/orders",
+      isProduction: true,
+      isRscRequest: true,
+      isrSet: thirdIsrSet,
+      buildPageElement: thirdBuild,
+      request: new Request("https://example.com/orders"),
+      route,
+    });
+    await dispatchAndDrain(third.options);
+    expect(thirdIsrSet).toHaveBeenCalled();
+
+    resetRequestContext();
+
+    // 4. After clearing, a fresh cache-miss navigation stays whole to populate cache.
+    const fourthBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "orders-4"),
+    );
+    const fourth = createDispatchOptions({
+      cleanPathname: "/orders",
+      isProduction: true,
+      isRscRequest: true,
+      buildPageElement: fourthBuild,
+      request: new Request("https://example.com/orders", {
+        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+      }),
+      route,
+    });
+    await dispatchAndDrain(fourth.options);
+    expect(fourthBuild.mock.calls[0]?.[4]?.mountedLayouts).toBeNull();
+  });
+
+  it("does not mark a query-free static route runtime-dynamic from a query-param dynamic render", async () => {
+    const route = createRoute({ isDynamic: false, params: [], pattern: "/catalog" });
+
+    const queryBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () => {
+      markDynamicUsage();
+      return React.createElement("main", null, "catalog-filtered");
+    });
+    const first = createDispatchOptions({
+      cleanPathname: "/catalog",
+      isProduction: true,
+      isRscRequest: true,
+      buildPageElement: queryBuild,
+      request: new Request("https://example.com/catalog?sort=price"),
+      route,
+      searchParams: new URLSearchParams("sort=price"),
+    });
+    const firstResponse = await dispatchAppPage(first.options);
+    await firstResponse.text();
+
+    const secondBuild = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "catalog-clean"),
+    );
+    const second = createDispatchOptions({
+      cleanPathname: "/catalog",
+      isProduction: true,
+      isRscRequest: true,
+      buildPageElement: secondBuild,
+      request: new Request("https://example.com/catalog", {
+        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+      }),
+      route,
+    });
+    const secondResponse = await dispatchAppPage(second.options);
+    await secondResponse.text();
+    expect(secondBuild.mock.calls[0]?.[4]?.mountedLayouts).toBeNull();
+  });
+
   afterEach(() => {
     consumeDynamicUsage();
     consumeRenderRequestApiUsage();

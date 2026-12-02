@@ -65,6 +65,7 @@ import {
   NEXT_ROUTER_STALE_TIME_HEADER,
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
+  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_MOUNTED_SLOTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
@@ -252,6 +253,7 @@ export type PrefetchCacheEntry = {
   expiresAt?: number;
   fallbackTtlMs?: number;
   invalidationTimer?: ReturnType<typeof setTimeout>;
+  mountedLayoutsHeader?: string | null;
   mountedSlotsHeader?: string | null;
   onInvalidateCallbacks?: Set<() => void>;
   optimisticRouteShell?: boolean;
@@ -360,9 +362,15 @@ export function getCurrentNextUrl(): string {
   return window.location.pathname + window.location.search;
 }
 
+export function getMountedLayoutsHeader(): string | null {
+  if (isServer) return null;
+  return getNavigationRuntime()?.functions.getMountedLayoutsHeader?.() ?? null;
+}
+
 export function createAppPrefetchRequestHeaders(options: {
   fetchPriority: "auto" | "high" | "low";
   interceptionContext?: string | null;
+  mountedLayoutsHeader?: string | null;
   mountedSlotsHeader?: string | null;
   prefetchKind?: "auto" | "full";
   renderMode?: AppRscRenderMode;
@@ -370,6 +378,7 @@ export function createAppPrefetchRequestHeaders(options: {
   const routerState = getNavigationRuntime()?.functions.getPrefetchRouterState?.() ?? null;
   return createRscRequestHeaders({
     ...options,
+    mountedLayoutsHeader: options.interceptionContext ? null : options.mountedLayoutsHeader,
     nextUrl: getCurrentNextUrl(),
     includePrefetchHeader: options.prefetchKind !== "full",
     // The source fields only steer the interception context.
@@ -578,6 +587,28 @@ function isPrefetchCacheEntryCompatibleWithMountedSlots(
   return (entry.snapshot?.mountedSlotsHeader ?? null) === mountedSlotsHeader;
 }
 
+/**
+ * Whether a prefetch cache entry whose request sent `X-Vinext-Mounted-Layouts`
+ * is still valid for the layouts the client currently holds. Once decoded, we
+ * check the exact `skippedLayoutIds` against the live router state (so a whole
+ * payload fits every state, and a partial payload fits any state still holding
+ * every skipped layout). While in flight or un-prepared, every layout hash sent
+ * on the request must still be held.
+ */
+function isPrefetchCacheEntryCompatibleWithMountedLayouts(entry: PrefetchCacheEntry): boolean {
+  if (entry.preparedElements !== undefined) {
+    const skippedLayoutIds = entry.preparedElements[AppElementsWire.keys.skippedLayoutIds];
+    if (!Array.isArray(skippedLayoutIds) || skippedLayoutIds.length === 0) return true;
+    return getNavigationRuntime()?.functions.holdsSkippedLayouts?.(entry.preparedElements) === true;
+  }
+  if (entry.mountedLayoutsHeader == null) return true;
+  const currentHeader = getMountedLayoutsHeader();
+  if (!currentHeader) return false;
+  if (currentHeader === entry.mountedLayoutsHeader) return true;
+  const currentHashes = new Set(currentHeader.split(","));
+  return entry.mountedLayoutsHeader.split(",").every((hash) => currentHashes.has(hash));
+}
+
 function findPrefetchCacheEntryForNavigation(
   rscUrl: string,
   interceptionContext: string | null,
@@ -593,7 +624,8 @@ function findPrefetchCacheEntryForNavigation(
     if (
       exactEntry &&
       exactEntry.cacheForNavigation !== false &&
-      isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader)
+      isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader) &&
+      isPrefetchCacheEntryCompatibleWithMountedLayouts(exactEntry)
     ) {
       return { cacheKey: exactCacheKey, entry: exactEntry };
     }
@@ -614,6 +646,7 @@ function findPrefetchCacheEntryForNavigation(
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
     if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
     if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedLayouts(entry)) continue;
 
     return { cacheKey, entry };
   }
@@ -1481,6 +1514,7 @@ export async function fetchRouteTreeGatedPrefetch(options: {
     mountedSlotsHeader,
   } = options;
   const routeTreeHeaders = new Headers(headers);
+  routeTreeHeaders.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
   routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
   const routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
@@ -1558,6 +1592,7 @@ export function prefetchRscResponse(
     cacheForNavigation?: boolean;
     dynamicStaleTime?: AppRoutePrefetchPolicy["dynamicStaleTime"];
     fallbackTtlMs?: number;
+    mountedLayoutsHeader?: string | null;
     optimisticRouteShell?: boolean;
     prefetchKind?: PrefetchCacheKind;
     prepareSnapshot?: (snapshot: CachedRscResponse) => Promise<AppElements>;
@@ -1577,6 +1612,9 @@ export function prefetchRscResponse(
   const entry: PrefetchCacheEntry = {
     cacheForNavigation,
     cacheKeys: new Set([cacheKey]),
+    ...(behavior.mountedLayoutsHeader !== undefined
+      ? { mountedLayoutsHeader: behavior.mountedLayoutsHeader }
+      : {}),
     mountedSlotsHeader,
     optimisticRouteShell: behavior.optimisticRouteShell === true,
     outcome: "pending",
@@ -1753,7 +1791,8 @@ export function consumePrefetchResponse(
   if (
     exactEntry &&
     exactEntry.cacheForNavigation !== false &&
-    !isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader)
+    (!isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader) ||
+      !isPrefetchCacheEntryCompatibleWithMountedLayouts(exactEntry))
   ) {
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), exactCacheKey, exactEntry, false);
   }
@@ -1783,9 +1822,12 @@ function consumeMatchedPrefetchResponse(
   if (entry.cacheForNavigation === false) return null;
 
   if (entry.snapshot) {
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) {
-      // Slot mismatch means the prefetch used stale slot context and cannot
-      // be safely reused.
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader) ||
+      !isPrefetchCacheEntryCompatibleWithMountedLayouts(entry)
+    ) {
+      // Slot or mounted-layout mismatch means the prefetch used stale context
+      // and cannot be safely reused.
       return null;
     }
     if (!allowExpiredInFlightHandoff && resolvePrefetchCacheEntryExpiresAt(entry) <= Date.now()) {
@@ -2590,6 +2632,7 @@ const _appRouter: AppRouterInstance = {
     const interceptionSource = getPrefetchInterceptionSource();
     let interceptionContext = getPrefetchInterceptionContext(fullHref, interceptionSource);
     const mountedSlotsHeader = getMountedSlotsHeader();
+    const capturedMountedLayoutsHeader = getMountedLayoutsHeader();
     const headers = createAppPrefetchRequestHeaders({
       fetchPriority: "low",
       interceptionContext,
@@ -2665,6 +2708,13 @@ const _appRouter: AppRouterInstance = {
           ? resolveFullAppRoutePrefetch()
           : resolveAutoAppRoutePrefetch(rewrittenPrefetchHref ?? fullHref, interceptionContext);
       const reusable = policy.shouldPrefetch && policy.cacheForNavigation;
+      const mountedLayoutsHeader =
+        reusable && interceptionContext === null ? capturedMountedLayoutsHeader : null;
+      if (mountedLayoutsHeader !== null) {
+        headers.set(VINEXT_MOUNTED_LAYOUTS_HEADER, mountedLayoutsHeader);
+      } else {
+        headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+      }
       const requiresRouteTreePrefetch = policy.requiresRouteTreePrefetch === true;
       // The call-time header snapshot defaults to AUTO/learning semantics.
       // A full reusable prefetch is the one policy that suppresses this header.
@@ -2818,6 +2868,7 @@ const _appRouter: AppRouterInstance = {
           ? {
               ...sharedBehavior,
               cacheForNavigation: true,
+              mountedLayoutsHeader,
               optimisticRouteShell: false,
               prepareSnapshot: prepareNavigationPrefetchSnapshot,
             }

@@ -78,6 +78,8 @@ type FinalizeAppPageCacheabilityEvaluationOptions = {
   revalidateSeconds: number | null;
   /** Hands the CDN adapter the page's document to store beside the response. */
   captureAdmittedDocument?: (document: CdnAppPageDocument | null) => void;
+  /** Called when a full render is admitted as cacheable. */
+  onCacheStored?: () => void;
 };
 
 type FinalizeAppPageHtmlCacheResponseOptions = {
@@ -113,6 +115,7 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   headers?: Record<string, string>;
   /** See FinalizeAppPageCacheabilityEvaluationOptions. Wins over `status`. */
   resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
+  onCacheStored?: () => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
@@ -148,6 +151,7 @@ type ScheduleAppPageRscCacheWriteOptions = {
   expireSeconds?: number;
   isStaticEligible: boolean;
   revalidateSeconds: number | null;
+  onCacheStored?: () => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
@@ -311,6 +315,9 @@ function finalizeEvaluatedAppPageResponse(
         ? (renderStatus.document ?? null)
         : null,
     );
+    if (admitted.cacheable) {
+      options.onCacheStored?.();
+    }
     complete(admitted);
   };
 
@@ -510,6 +517,7 @@ export function finalizeAppPageHtmlCacheResponse(
       }
 
       await Promise.all(writes);
+      options.onCacheStored?.();
       options.isrDebug?.("HTML cache written", htmlKey);
     } catch (cacheError) {
       console.error("[vinext] ISR cache write error:", cacheError);
@@ -644,6 +652,7 @@ export function scheduleAppPageRscCacheWrite(
           : buildAppPageCacheValue("", rscData, 200, rscRenderObservation),
         { cacheControl, tags: pageTags },
       );
+      options.onCacheStored?.();
       options.isrDebug?.("RSC cache written", rscKey);
 
       // Next.js keeps a page's document and RSC payload in one entry, so an

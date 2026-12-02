@@ -3775,4 +3775,128 @@ describe("prefetch cache eviction", () => {
     expect(cache.has("/new.rsc")).toBe(true);
     expect(getPrefetchedUrls().size).toBe(3);
   });
+
+  it("router.prefetch kind full sends X-Vinext-Mounted-Layouts and omits it on loading-shell prefetches", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: true,
+        patternParts: ["orders"],
+        isDynamic: false,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    const mountedLayouts = "0123456789abcdef,fedcba9876543210";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {
+        getMountedLayoutsHeader: () => mountedLayouts,
+        holdsSkippedLayouts: () => true,
+        navigate: vi.fn(),
+      },
+    };
+
+    // Automatic loading-shell prefetch must NOT send mounted layouts.
+    navigation.appRouterInstance.prefetch("/orders");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const shellHeaders = new Headers(fetch.mock.calls[0]![1]?.headers);
+    expect(shellHeaders.get("x-vinext-rsc-render-mode")).toBe("prefetch-loading-shell");
+    expect(shellHeaders.get("x-vinext-mounted-layouts")).toBeNull();
+
+    // Full prefetch MUST send mounted layouts so shared layouts are skipped server-side.
+    navigation.appRouterInstance.prefetch("/orders", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    const fullHeaders = new Headers(fetch.mock.calls[1]![1]?.headers);
+    expect(fullHeaders.get("next-router-prefetch")).toBeNull();
+    expect(fullHeaders.get("x-vinext-mounted-layouts")).toBe(mountedLayouts);
+  });
+
+  it("checks holdsSkippedLayouts before reusing or consuming a partial prefetched payload", async () => {
+    let currentlyHoldsSkipped = true;
+    let currentMountedLayouts = "0123456789abcdef,fedcba9876543210";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {
+        getMountedLayoutsHeader: () => currentMountedLayouts,
+        holdsSkippedLayouts: () => currentlyHoldsSkipped,
+        navigate: vi.fn(),
+      },
+    };
+
+    const rscUrl = "/orders?_rsc=abc";
+    const snapshot = {
+      buffer: new TextEncoder().encode("partial-flight").buffer,
+      contentType: "text/x-component",
+      mountedSlotsHeader: null,
+      paramsHeader: null,
+      renderedPathAndSearch: null,
+      url: rscUrl,
+    };
+    const cache = getPrefetchCache();
+    cache.set(rscUrl, {
+      cacheForNavigation: true,
+      mountedLayoutsHeader: currentMountedLayouts,
+      mountedSlotsHeader: null,
+      outcome: "cache-seeded",
+      preparedElements: {
+        __route: "route:/orders",
+        __skippedLayoutIds: ["layout:/", "layout:/(commonLayout)"],
+      } as any,
+      snapshot,
+      timestamp: Date.now(),
+    });
+
+    // Compatible while the client still holds the skipped layouts.
+    expect(hasPrefetchCacheEntryForNavigation(rscUrl, null, null)).toBe(true);
+
+    // Incompatible once the client navigates to a branch that no longer holds them.
+    currentlyHoldsSkipped = false;
+    currentMountedLayouts = "0123456789abcdef";
+    expect(hasPrefetchCacheEntryForNavigation(rscUrl, null, null)).toBe(false);
+    expect(consumePrefetchResponse(rscUrl, null, null)).toBeNull();
+    // Exact incompatible entry was evicted on consume.
+    expect(cache.has(rscUrl)).toBe(false);
+  });
+
+  it("reuses a prepared complete prefetch even after mounted layouts change", () => {
+    let currentMountedLayouts = "0123456789abcdef";
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {
+        getMountedLayoutsHeader: () => currentMountedLayouts,
+        holdsSkippedLayouts: () => false,
+        navigate: vi.fn(),
+      },
+    };
+
+    const rscUrl = "/about?_rsc=abc";
+    const snapshot = {
+      buffer: new TextEncoder().encode("complete-flight").buffer,
+      contentType: "text/x-component",
+      mountedSlotsHeader: null,
+      paramsHeader: null,
+      renderedPathAndSearch: null,
+      url: rscUrl,
+    };
+    getPrefetchCache().set(rscUrl, {
+      cacheForNavigation: true,
+      mountedLayoutsHeader: "0123456789abcdef,fedcba9876543210",
+      mountedSlotsHeader: null,
+      outcome: "cache-seeded",
+      preparedElements: {
+        __route: "route:/about",
+      } as any,
+      snapshot,
+      timestamp: Date.now(),
+    });
+
+    // Complete payload (no __skippedLayoutIds) remains reusable across branches.
+    expect(hasPrefetchCacheEntryForNavigation(rscUrl, null, null)).toBe(true);
+    expect(consumePrefetchResponse(rscUrl, null, null)).not.toBeNull();
+  });
 });

@@ -4664,4 +4664,50 @@ describe("Link prefetch scheduling", () => {
       }
     });
   }
+
+  it("sends X-Vinext-Mounted-Layouts on <Link prefetch={true}> full requests without sending it on loading-shell requests", async () => {
+    const observer = stubIntersectionObserver();
+    const mountedLayouts = "0123456789abcdef,fedcba9876543210";
+    const result = await renderIsolatedLink({
+      href: "/orders",
+      nodeEnv: "production",
+      props: { prefetch: true },
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            isDynamic: false,
+            patternParts: ["orders"],
+            rendersDynamically: true,
+          },
+        ],
+      },
+    });
+
+    try {
+      const runtime = Reflect.get(globalThis.window, Symbol.for("vinext.navigationRuntime")) as {
+        functions: Record<string, unknown>;
+      };
+      runtime.functions.getMountedLayoutsHeader = () => mountedLayouts;
+      runtime.functions.holdsSkippedLayouts = () => true;
+
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+
+      const headersList = result.fetch.mock.calls.map((call) => new Headers(call[1]?.headers));
+      const fullHeaders = headersList.find(
+        (headers) => headers.get(VINEXT_RSC_RENDER_MODE_HEADER) === null,
+      );
+      const shellHeaders = headersList.find(
+        (headers) => headers.get(VINEXT_RSC_RENDER_MODE_HEADER) === "prefetch-loading-shell",
+      );
+
+      expect(fullHeaders).toBeDefined();
+      expect(fullHeaders?.get("x-vinext-mounted-layouts")).toBe(mountedLayouts);
+      expect(shellHeaders).toBeDefined();
+      expect(shellHeaders?.get("x-vinext-mounted-layouts")).toBeNull();
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
 });

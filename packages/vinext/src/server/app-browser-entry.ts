@@ -483,6 +483,10 @@ let initialPrefetchRouterState: {
   sourceInterceptionContext: null;
   sourcePathname: null;
 } | null = null;
+let initialMountedLayoutsState: {
+  elements: AppElements;
+  layoutIds: readonly string[];
+} | null = null;
 const mpaNavigationScheduler = new AppBrowserMpaNavigationScheduler();
 const unresolvedMpaNavigation = new Promise<never>(() => {});
 // Next.js loads every hard navigation through the router's MPA state, which
@@ -2171,14 +2175,20 @@ function bootstrapHydration(
         AppElementsWire.readMetadata(elements).artifactCompatibility.deploymentVersion;
     }
     bindAppElementsRenderedSearch(elements, initialNavigationSnapshot);
-    // Set before hydration commits, so router.prefetch calls from hydration
-    // effects send the initial route's router state.
+    // Set before hydration commits, so router.prefetch and visible <Link>
+    // prefetches from hydration effects send the initial route's router state
+    // and mounted layouts.
+    const initialMetadata = AppElementsWire.readMetadata(elements);
     initialPrefetchRouterState = {
       pathAndSearch: initialPathAndSearch,
-      routeId: AppElementsWire.readMetadata(elements).routeId,
+      routeId: initialMetadata.routeId,
       routeMiss: isRouteMissRender(elements),
       sourceInterceptionContext: null,
       sourcePathname: null,
+    };
+    initialMountedLayoutsState = {
+      elements,
+      layoutIds: initialMetadata.layoutIds,
     };
     return elements;
   });
@@ -2471,6 +2481,7 @@ function bootstrapHydration(
               navigationInitiationState.layoutIds,
             )
           : null;
+      let forceBypassNavigationCache = false;
 
       while (true) {
         const url = new URL(currentHref, window.location.origin);
@@ -2556,10 +2567,12 @@ function bootstrapHydration(
                 targetHref: url.href,
               })
             : null;
-        const shouldBypassNavigationCache = usesInitialNavigationCachePolicy
-          ? initialBypassNavigationCache
-          : earlyIntentDecision?.kind === "flightNavigation" &&
-            earlyIntentDecision.bypassNavigationCache;
+        const shouldBypassNavigationCache =
+          forceBypassNavigationCache ||
+          (usesInitialNavigationCachePolicy
+            ? initialBypassNavigationCache
+            : earlyIntentDecision?.kind === "flightNavigation" &&
+              earlyIntentDecision.bypassNavigationCache);
         const requestHeaders = createRscRequestHeaders({
           fetchPriority: "auto",
           interceptionContext: requestInterceptionContext,
@@ -3125,8 +3138,9 @@ function bootstrapHydration(
         }
 
         // A payload that left out a layout this navigation no longer holds, as
-        // when another commit replaced it, is fetched again whole.
-        if (sentMountedLayouts) {
+        // when another commit replaced it (either from a live fetch or a
+        // consumed partial prefetch), is fetched again whole.
+        if (sentMountedLayouts || consumedPrefetchSnapshot !== undefined) {
           const elements = await rscPayload;
           if (!browserNavigationController.isCurrentNavigation(navId)) return;
           if (
@@ -3134,6 +3148,7 @@ function bootstrapHydration(
             !holdsSkippedLayouts(getBrowserRouterState(), elements)
           ) {
             mountedLayoutsHeader = null;
+            forceBypassNavigationCache = true;
             continue;
           }
           rscPayload = Promise.resolve(elements);
@@ -3382,6 +3397,31 @@ function bootstrapHydration(
     clearNavigationCaches: clearClientNavigationCaches,
     commitHashNavigation: (href, historyUpdateMode, scroll) =>
       historyController.commitHashOnlyNavigation(href, historyUpdateMode, scroll),
+    getMountedLayoutsHeader: () => {
+      if (browserNavigationController.hasBrowserRouterState()) {
+        initialMountedLayoutsState = null;
+        const state = browserNavigationController.getBrowserRouterState();
+        return createMountedLayoutsHeader(state.elements, state.layoutIds);
+      }
+      return initialMountedLayoutsState
+        ? createMountedLayoutsHeader(
+            initialMountedLayoutsState.elements,
+            initialMountedLayoutsState.layoutIds,
+          )
+        : null;
+    },
+    holdsSkippedLayouts: (elements) => {
+      if (browserNavigationController.hasBrowserRouterState()) {
+        initialMountedLayoutsState = null;
+        return holdsSkippedLayouts(
+          browserNavigationController.getBrowserRouterState(),
+          elements as AppElements,
+        );
+      }
+      return initialMountedLayoutsState
+        ? holdsSkippedLayouts(initialMountedLayoutsState, elements as AppElements)
+        : false;
+    },
     getPrefetchRouterState: () => {
       if (!browserNavigationController.hasBrowserRouterState()) {
         return initialPrefetchRouterState;
