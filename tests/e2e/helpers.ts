@@ -6,6 +6,15 @@ import type { APIRequestContext, Page, Request, Response } from "@playwright/tes
 import { expect } from "@playwright/test";
 import { symlinkDir } from "../symlink-dir";
 
+/** Links `target` to `source` unless `target` exists, as another worker may have linked it. */
+export function linkIfMissing(source: string, target: string): void {
+  try {
+    symlinkDir(source, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
+
 /** Links app-basic's dependencies into `fixtureRoot`, but not its Vite caches. */
 export async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
   const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");

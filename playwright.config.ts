@@ -67,6 +67,17 @@ const projectServers = {
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
     },
+    // The i18n specs share this server, as vinext refuses a second dev server in one directory.
+    additionalServers: [
+      {
+        command:
+          "node --no-warnings ../../e2e/link-node-modules.mts ../pages-basic/node_modules && npx vp dev --port 4224",
+        cwd: "./tests/fixtures/pages-i18n-public-rewrite",
+        port: 4224,
+        reuseExistingServer: !process.env.CI,
+        timeout: 30_000,
+      },
+    ],
   },
   "app-router": {
     testDir: "./tests/e2e",
