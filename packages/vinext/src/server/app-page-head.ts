@@ -1573,24 +1573,30 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
         }
       },
       // A file that fails here leaves `parent` as it was; the head fails with
-      // the same cached rejection where it applies the file, at the end.
-      mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata
-          ? applyFileBasedMetadata(
-              resolved,
-              options.routePath,
-              options.fileMetadataParams ?? options.params,
-              options.metadataRoutes,
-              {
-                basePath: options.basePath ?? "",
-                headDataCache,
-                segment: { ...range, metadata: own },
-              },
-            ).then(
-              (merged) => merged ?? resolved,
-              () => resolved,
-            )
-          : Promise.resolve(resolved),
+      // the same cached rejection where it applies the file, at the end. A
+      // range can span several directories, so it waits for the branch's
+      // files too: none of them runs after an ancestor's rejects.
+      mergeFiles: (resolved, range, own) => {
+        if (!applyFileBasedMetadata) return Promise.resolve(resolved);
+        const mergeSegmentFiles = () =>
+          applyFileBasedMetadata(
+            resolved,
+            options.routePath,
+            options.fileMetadataParams ?? options.params,
+            options.metadataRoutes,
+            {
+              basePath: options.basePath ?? "",
+              headDataCache,
+              segment: { ...range, metadata: own },
+            },
+          ).then(
+            (merged) => merged ?? resolved,
+            () => resolved,
+          );
+        return branchFiles
+          ? branchFiles.then(mergeSegmentFiles, () => resolved)
+          : mergeSegmentFiles();
+      },
       resolve: (segment, parent) => {
         const resolveSegment = () =>
           resolveModuleMetadata(

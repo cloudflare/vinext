@@ -3028,4 +3028,42 @@ describe("app page head resolution", () => {
     await expect(metadata).rejects.toThrow("file failed");
     expect(generateMetadata).not.toHaveBeenCalled();
   });
+
+  // resolveMetadataItems awaits each loader-tree node's resolveStaticMetadata
+  // before it descends, so a deeper file never runs after an ancestor's
+  // rejects (next/dist/lib/metadata/resolve-metadata.js, 16.2.7).
+  it("never runs a nested route group's image file after an ancestor's rejects", async () => {
+    const groupImageMetadata = vi.fn(() => [{ id: "group" }]);
+    const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+      type: "opengraph-image" as const,
+      isDynamic: true,
+      filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+      routePrefix: routeSegments.length > 0 ? `/${routeSegments.join("/")}` : "",
+      routeSegments,
+      servedUrl: `${routeSegments.length > 0 ? `/${routeSegments.join("/")}` : ""}/opengraph-image`,
+      contentType: "image/png",
+      module: { generateImageMetadata },
+    });
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      // The first layout is app/(a)/(b)/layout.tsx, so the root's and (a)'s
+      // files both merge before it.
+      layoutModules: [{ generateMetadata: async () => ({ title: "layout" }) }],
+      layoutTreePositions: [2],
+      metadataRoutes: [
+        imageFile(
+          [],
+          () => new Promise((_, reject) => setTimeout(() => reject(new Error("root failed")), 10)),
+        ),
+        imageFile(["(a)"], groupImageMetadata),
+      ],
+      pageModule: { metadata: { title: "page" } },
+      params: {},
+      routePath: "/page",
+      routeSegments: ["(a)", "(b)", "page"],
+    });
+
+    await expect(prepared.metadata).rejects.toThrow("root failed");
+    expect(groupImageMetadata).not.toHaveBeenCalled();
+  });
 });
