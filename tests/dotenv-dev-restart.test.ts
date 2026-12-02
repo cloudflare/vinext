@@ -93,4 +93,24 @@ describe("vite dev restart after a .env change", () => {
 
     expect(process.env.VITE_DEMO_LABEL).toBe("shared");
   }, 60_000);
+
+  it("drops a shared envDir's values once the other project's server closes", async () => {
+    delete process.env.VITE_DEMO_LABEL;
+    fs.mkdirSync(OTHER_ENV_DIR, { recursive: true });
+    fs.writeFileSync(path.join(OTHER_ENV_DIR, ".env.development"), "VITE_DEMO_LABEL=shared\n");
+
+    ({ server } = await startFixtureServer(FIXTURE_DIR, { appDir: null }));
+    server.config.inlineConfig.envDir = "other-env";
+    await server.restart();
+    ({ server: otherServer } = await startFixtureServer(OTHER_ENV_DIR, { appDir: null }));
+    expect(process.env.VITE_DEMO_LABEL).toBe("shared");
+
+    await otherServer.close();
+    otherServer = undefined;
+    fs.writeFileSync(ENV_FILE, "VITE_DEMO_LABEL=root\n");
+    delete server.config.inlineConfig.envDir;
+    await server.restart();
+
+    expect(process.env.VITE_DEMO_LABEL).toBe("root");
+  }, 60_000);
 });
