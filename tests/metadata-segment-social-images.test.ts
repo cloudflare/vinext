@@ -1972,6 +1972,42 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     ]);
   });
 
+  // The leaf is Next.js's `__PAGE__` item, `[null, pageFolderFiles]` under an
+  // error convention, pushed before the `[null, null]` error item. Its file
+  // replaces the same folder's layout images before a later slot reads them.
+  it("gives a later slot the page folder's file over its layout's explicit images in a fallback with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: { layout: readParent(seen), layoutIndex: 1, page: {}, routeSegments: [] },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, { metadata: { openGraph: { images: "/explicit.png" } } }],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/opengraph-image.png"]);
+  });
+
   // That leaf still closes its branch in the final head, so an active slot
   // with no layout keeps its folder's files there.
   it("keeps an active layout-less slot's files in a fallback head with no convention", async () => {
