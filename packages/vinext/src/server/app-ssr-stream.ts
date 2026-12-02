@@ -763,13 +763,30 @@ const STYLESHEET_PRECEDENCE_ANCHOR_HTML = `<link rel="stylesheet" href="${STYLES
 // still pending.
 const STYLESHEET_PRECEDENCE_ANCHOR_LINK = `<${STYLESHEET_PRECEDENCE_ANCHOR.href}>; rel=preload; as="style"`;
 
-/** Drop STYLESHEET_PRECEDENCE_ANCHOR's preload from Fizz's Link header. */
-export function removeStylesheetPrecedenceAnchorLink(link: string): string {
-  if (!link.includes(STYLESHEET_PRECEDENCE_ANCHOR_LINK)) return link;
-  return link
-    .replace(`${STYLESHEET_PRECEDENCE_ANCHOR_LINK}, `, "")
-    .replace(`, ${STYLESHEET_PRECEDENCE_ANCHOR_LINK}`, "")
-    .replace(STYLESHEET_PRECEDENCE_ANCHOR_LINK, "");
+/**
+ * The room the anchor's preload takes in Fizz's Link header, with its
+ * separator. A render gives Fizz this much more than its `maxHeadersLength`,
+ * so the anchor leaves the real preloads all of theirs.
+ */
+export const STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH =
+  STYLESHEET_PRECEDENCE_ANCHOR_LINK.length + 2;
+
+/**
+ * Fizz's Link header without STYLESHEET_PRECEDENCE_ANCHOR's preload, cut to
+ * `maxHeadersLength` by whole entries, as Fizz cuts it.
+ */
+export function removeStylesheetPrecedenceAnchorLink(
+  link: string,
+  maxHeadersLength: number,
+): string {
+  let header = "";
+  for (const entry of link.split(", ")) {
+    if (entry.length === 0 || entry === STYLESHEET_PRECEDENCE_ANCHOR_LINK) continue;
+    const next = header.length === 0 ? entry : `${header}, ${entry}`;
+    if (next.length > maxHeadersLength) break;
+    header = next;
+  }
+  return header;
 }
 
 /**

@@ -112,12 +112,15 @@ describe.each([
     });
   }
 
+  // The fixture's reactMaxHeadersLength leaves room for the root layout's
+  // stylesheet preload alone, which the anchor's must not take.
   it("leaves the stylesheet that orders the precedences out of the early Link header", async () => {
     const response = await fetch(`${baseUrl}/slow`);
     expect(response.status).toBe(200);
     const link = response.headers.get("link") ?? "";
     expect(link).toContain(cssHref("--root-layout-css-global"));
     expect(link).not.toContain("vinext-stylesheet-precedence");
+    expect(link.length).toBeLessThanOrEqual(100);
     expect(await response.text()).not.toContain("vinext-stylesheet-precedence");
   });
 });
