@@ -80,8 +80,6 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   slotSegments?: readonly string[];
   /** Its directory depth below the slot root (see AppPageHeadParallelRoute). */
   slotTreePosition?: number;
-  /** A layout of a slot that renders its default.tsx (see file-based-metadata). */
-  unmatchedSlot?: boolean;
   /**
    * An HTTP-access convention appended at a leaf, and the branch it closes,
    * whose place in the tree is `leafBranchSegments`: the page's directory for
@@ -351,8 +349,6 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   segments: AppPageHeadSegment<TModule>[];
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
-  /** A slot without a page, which renders its default.tsx. */
-  unmatchedSlot?: boolean;
 };
 
 /**
@@ -968,9 +964,17 @@ function toShownMetadata(accumulated: Metadata): Metadata {
   return result;
 }
 
-function getParallelRouteModules<TModule extends AppPageHeadModule>(
+/**
+ * The layouts a slot branch puts in the head. An unmatched slot renders its
+ * default.tsx as Next.js's bare `['__DEFAULT__', {}, { defaultPage }]` node,
+ * which carries none of the slot directory's modules, so its layouts take no
+ * part in metadata or viewport.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/next-app-loader/index.ts (adjacentParallelSegments)
+ */
+export function getParallelRouteModules<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
 ): TModule[] {
+  if (!parallelRoute.pageModule) return [];
   return [...(parallelRoute.layoutModules ?? []), parallelRoute.layoutModule].filter(isPresent);
 }
 
@@ -1104,7 +1108,6 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
-    ...(parallelRoute.pageModule ? {} : { unmatchedSlot: true }),
   };
 }
 
@@ -1379,7 +1382,6 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               ...(source.slotTreePosition === undefined
                 ? {}
                 : { slotTreePosition: source.slotTreePosition }),
-              ...(source.unmatchedSlot ? { unmatchedSlot: true } : {}),
               ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
               ...(source.leafBranchSegments
                 ? { leafBranchSegments: source.leafBranchSegments }
@@ -1602,7 +1604,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     // own place in the tree comes with them.
     metadataSources.push(
       ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments, unmatchedSlot } = slots[index];
+        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
         return results.map((entry, segmentIndex) => {
           const slotTreePosition = slots[index].segments[segmentIndex]?.slotTreePosition;
           return {
@@ -1610,7 +1612,6 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
             routeSegments: slotRouteSegments,
             ...(slotSegments ? { slotSegments } : {}),
             ...(slotTreePosition === undefined ? {} : { slotTreePosition }),
-            ...(unmatchedSlot ? { unmatchedSlot } : {}),
           };
         });
       }),

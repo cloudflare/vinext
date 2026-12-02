@@ -67,12 +67,6 @@ type FileBasedMetadataSource = {
    */
   slotTreePosition?: number;
   /**
-   * A layout of a slot that renders its default.tsx. Next.js's `__DEFAULT__`
-   * loader-tree node holds the default page alone, so no file image merges
-   * at it.
-   */
-  unmatchedSlot?: boolean;
-  /**
    * An HTTP-access convention appended at a leaf, placed at the boundary's
    * directory (`boundarySegments`), and the branch it closes: `children` or a
    * slot, at `leafBranchSegments`, or a slot's default, which has no files.
@@ -473,7 +467,6 @@ function getSocialImageMerge(
   if (!imageSegments) return { atLeaf: false, index: -1 };
   for (let index = sources.length - 1; index >= 0; index--) {
     const source = sources[index];
-    if (source.unmatchedSlot) continue;
     if (source.fallbackLeaf) {
       const boundarySegments = source.boundarySegments ?? source.routeSegments;
       if (
@@ -533,7 +526,7 @@ function isInactiveSlotRoute(
     const activeSlotSegments =
       source.fallbackLeaf === "slot"
         ? source.leafBranchSegments
-        : source.unmatchedSlot || source.fallbackLeaf
+        : source.fallbackLeaf
           ? undefined
           : source.slotSegments;
     return (
@@ -657,7 +650,6 @@ function getSocialImageItem(
       mergeSource.fallbackLeaf === "slot" &&
       previous?.slotSegments !== undefined &&
       !previous.fallbackLeaf &&
-      !previous.unmatchedSlot &&
       routeSegmentsApply(imageSegments, previous.slotSegments);
     return inSlotLayouts
       ? getSocialImageItemAt(mergeIndex - 1, imageSegments, sources)
