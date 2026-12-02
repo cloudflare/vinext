@@ -2000,11 +2000,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const servePublicFileIfMatched = (): Response | null => {
     if (!filesystemRouteEligible) return null;
     const publicFileResponse = resolvePublicFileRoute({
-      // A direct request pathname is already normalized; a rewrite
-      // destination is still URL-encoded.
-      cleanPathname: cleanPathnameIsRequestPathname
-        ? cleanPathname
-        : normalizePathnameForRouteMatch(cleanPathname),
+      // A rewrite destination is still URL-encoded, like the request pathname.
+      pathname: cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
       middlewareContext,
       publicFiles: options.publicFiles,
       request,
