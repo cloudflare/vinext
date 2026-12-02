@@ -805,6 +805,20 @@ describe("resolvePublicFileRoute", () => {
     ).toBeNull();
   });
 
+  // Next.js drops one trailing slash before it looks a public file up
+  // (packages/next/src/server/lib/router-utils/filesystem.ts), which a
+  // request reaches with skipTrailingSlashRedirect.
+  it("signals a public file for a pathname with a trailing slash", () => {
+    const response = resolvePublicFileRoute({
+      pathname: "/logo.svg/",
+      middlewareContext: { headers: null, status: null },
+      publicFiles: new Set(["/logo.svg"]),
+      request: new Request("https://example.com/logo.svg/"),
+    });
+
+    expect(readStaticFileSignal(response!)).toBe("/logo.svg");
+  });
+
   it("matches encoded request pathnames against decoded public-file keys", () => {
     const response = resolvePublicFileRoute({
       pathname: "/hello%20copy.txt",
