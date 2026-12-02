@@ -84,7 +84,7 @@ export type ClientServerActionDeps = {
 // blocked. Resolving it has no side effects; the caller applies it.
 type ActionRedirect =
   | { kind: "app"; target: ActionRedirectTarget }
-  | { kind: "document"; href: string; target: Pick<ActionRedirectTarget, "href" | "type"> }
+  | { kind: "document"; target: Pick<ActionRedirectTarget, "href" | "type"> }
   | { kind: "blocked" };
 
 // Relative targets resolve against the URL the action was posted from, as
@@ -115,14 +115,16 @@ function resolveActionRedirect(
       redirectUrl = new URL(actionRedirect, `${baseParsed.origin}${baseDir}${baseParsed.search}`);
     }
   } catch {
-    return { kind: "document", href: actionRedirect, target: { href: actionRedirect, type } };
+    return { kind: "document", target: { href: actionRedirect, type } };
   }
 
   if (
     redirectUrl.origin !== window.location.origin ||
     (basePath !== "" && !hasBasePath(redirectUrl.pathname, basePath))
   ) {
-    return { kind: "document", href: actionRedirect, target: { href: redirectUrl.href, type } };
+    // The document loads the resolved URL: the browser would resolve a
+    // relative header against the visible URL, not the one the action used.
+    return { kind: "document", target: { href: redirectUrl.href, type } };
   }
   return {
     kind: "app",
@@ -235,7 +237,7 @@ export async function invokeClientServerAction(
   if (actionRedirect?.kind === "document") {
     // As in Next.js, the caller's promise rejects with the redirect error
     // while the document navigates.
-    deps.performHardNavigation(actionRedirect.href);
+    deps.performHardNavigation(actionRedirect.target.href);
     throw new ServerActionRedirectError(actionRedirect.target, deps.basePath);
   }
   const actionRedirectTarget = actionRedirect?.target ?? null;
@@ -282,7 +284,14 @@ export async function invokeClientServerAction(
         { temporaryReferences },
       );
     } finally {
-      applyHardNavigationDecision();
+      // A navigation that started while the body decoded owns the page now:
+      // the reload is skipped, and what the action revalidated is refreshed
+      // once navigations settle.
+      if (isSupersededByNavigation()) {
+        evictClientNavigationCachesForRevalidation(revalidation, deps);
+      } else {
+        applyHardNavigationDecision();
+      }
     }
     return readServerActionReturnValue(skewedResult, fetchResponse.status);
   }

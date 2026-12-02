@@ -459,6 +459,9 @@ function holdRefreshesForRedirectRender(): () => void {
   heldRedirectRenderRefreshSettlements.add(release);
   return release;
 }
+function releaseHeldRedirectRenderRefreshSettlements(): void {
+  for (const release of heldRedirectRenderRefreshSettlements) release();
+}
 // A discarded or tree-less revalidation's refresh would reload this URL over a
 // pending document load, so it waits until bfcache restores this document, or
 // until a later navigation or document load shows this one was abandoned (a
@@ -468,7 +471,7 @@ function holdRefreshesForDocumentLoad(): Promise<void> {
   discardedServerActionRefreshScheduler.markNavigationStart();
   // The load's MPA state replaces every action redirect render dispatched
   // before it, which can then never commit: the load holds refreshes instead.
-  for (const releaseRender of heldRedirectRenderRefreshSettlements) releaseRender();
+  releaseHeldRedirectRenderRefreshSettlements();
   const release = holdMpaNavigationRefreshSettlement();
   const restored = waitForMpaNavigationRestore();
   void restored.then(release);
@@ -2440,6 +2443,10 @@ function bootstrapHydration(
     // 204 response) has no event, so a new navigation ends its hold.
     releaseHeldMpaNavigationRefreshSettlements();
     discardedServerActionRefreshScheduler.markNavigationStart();
+    // The navigation supersedes every action redirect render dispatched before
+    // it, which can then never commit, even when the navigation renders
+    // nothing (a blocked redirect): it holds refreshes itself until it settles.
+    releaseHeldRedirectRenderRefreshSettlements();
 
     // Loop variables for inline redirect following. On a redirect, these are
     // updated and the loop continues without returning or re-entering navigateRsc,

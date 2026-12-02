@@ -210,6 +210,54 @@ describe("app browser server action client", () => {
     );
   });
 
+  // The browser would resolve the raw header against the visible URL.
+  it("loads a relative document redirect at the URL it resolved against the action's URL", async () => {
+    vi.stubGlobal("window", {
+      location: {
+        href: "https://example.com/app/deep/deeper/source",
+        origin: "https://example.com",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(null, {
+          status: 303,
+          headers: { [ACTION_REDIRECT_HEADER]: "../../outside", "content-type": "text/plain" },
+        }),
+      ),
+    );
+    const performHardNavigation = vi.fn();
+
+    await expect(
+      invokeClientServerAction(
+        "action-id",
+        [],
+        createServerActionInitiationSnapshot({
+          href: "https://example.com/app/dest",
+          navigationId: 1,
+          routerState: createActionTestRouterState(),
+        }),
+        {
+          basePath: "/app",
+          clearClientNavigationCaches: vi.fn(),
+          clearDynamicClientNavigationCaches: vi.fn(),
+          clientRscCompatibilityId: null,
+          commitSameUrlNavigatePayload: vi.fn(),
+          navigationPlanner,
+          notifyDiscardedServerActionRevalidation: vi.fn(),
+          ownsRouterForServerAction: () => true,
+          performHardNavigation,
+          renderRedirectPayload: vi.fn(),
+          syncCurrentHistoryState: vi.fn(),
+          syncServerActionHttpFallbackHead: vi.fn(),
+        },
+      ),
+    ).rejects.toMatchObject({ digest: "NEXT_REDIRECT;push;/outside;307;", handled: true });
+
+    expect(performHardNavigation).toHaveBeenCalledWith("https://example.com/outside");
+  });
+
   it("uses action state captured before the lazy client loads", async () => {
     const elements = normalizeAppElements(
       AppElementsWire.createMetadataEntries({
@@ -794,6 +842,31 @@ describe("app browser server action client", () => {
       expect(createFromFetch).toHaveBeenCalledTimes(1);
       expect(deps.commitSameUrlNavigatePayload).not.toHaveBeenCalled();
       expect(deps.notifyDiscardedServerActionRevalidation).not.toHaveBeenCalled();
+    });
+
+    it("does not reload the page when a navigation supersedes the action while its body decodes", async () => {
+      const { actionInitiation, deps } = setUpIncompatibleResponse({
+        [ACTION_REVALIDATED_HEADER]: "1",
+      });
+      deps.ownsRouterForServerAction.mockReturnValue(true);
+      let finishDecode: (value: unknown) => void = () => {};
+      vi.mocked(createFromFetch).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishDecode = resolve;
+        }) as ReturnType<typeof createFromFetch>,
+      );
+
+      const result = invokeClientServerAction("action-id", [], actionInitiation, deps);
+      await vi.waitFor(() => expect(createFromFetch).toHaveBeenCalledTimes(1));
+      // A navigation starts while a Flight chunk is still pending.
+      deps.ownsRouterForServerAction.mockReturnValue(false);
+      finishDecode({ returnValue: { ok: true, data: "saved" } });
+
+      await expect(result).resolves.toBe("saved");
+      expect(deps.performHardNavigation).not.toHaveBeenCalled();
+      expect(deps.commitSameUrlNavigatePayload).not.toHaveBeenCalled();
+      expect(deps.clearClientNavigationCaches).toHaveBeenCalledTimes(1);
+      expect(deps.notifyDiscardedServerActionRevalidation).toHaveBeenCalledWith("staticAndDynamic");
     });
   });
 

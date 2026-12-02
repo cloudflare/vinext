@@ -920,6 +920,107 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     await expect.poll(() => sourceRscReads, { timeout: 10_000 }).toBeGreaterThan(0);
   });
 
+  test("held refresh runs after a navigation whose blocked redirect superseded a suspended action redirect", async ({
+    page,
+  }) => {
+    const sourcePath = "/nextjs-compat/action-discarding";
+    const redirectPath = "/client-nav-test";
+    const blockedPath = "/about";
+
+    // The redirect destination's real Flight payload, served as the redirect's tree.
+    let redirectFlight: { body: Buffer; headers: Record<string, string> } | null = null;
+    await page.route(
+      (url) => url.pathname === redirectPath && url.searchParams.has("_rsc"),
+      async (route) => {
+        const response = await route.fetch();
+        redirectFlight = { body: await response.body(), headers: response.headers() };
+        await route.fulfill({ response });
+      },
+    );
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+    await page.evaluate((href) => {
+      (window as unknown as { next: { router: { push(href: string): void } } }).next.router.push(
+        href,
+      );
+    }, redirectPath);
+    await expect(page.getByTestId("client-nav-info")).toBeVisible();
+    await page.unrouteAll();
+    if (redirectFlight === null) throw new Error("Expected the redirect's Flight payload");
+    const flight: { body: Buffer; headers: Record<string, string> } = redirectFlight;
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+
+    let actionRequests = 0;
+    let clientModuleRequested = () => {};
+    const clientModuleRequest = new Promise<void>((resolve) => {
+      clientModuleRequested = resolve;
+    });
+    let blockedRscReads = 0;
+    let sourceRscReads = 0;
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (isAppRouterServerActionRequestForPath(request, sourcePath)) {
+        actionRequests += 1;
+        const response = await route.fetch();
+        if (actionRequests === 1) {
+          return route.fulfill({
+            status: 303,
+            headers: {
+              ...response.headers(),
+              "content-type": flight.headers["content-type"] ?? "text/x-component",
+              "x-action-redirect": redirectPath,
+            },
+            body: flight.body,
+          });
+        }
+        // Keep the real headers (revalidated, compatibility id) but drop the tree.
+        return route.fulfill({
+          status: 200,
+          headers: response.headers(),
+          body: '0:{"returnValue":{"ok":true,"data":1}}\n',
+        });
+      }
+      // The redirect's client component never loads, so its render stays suspended.
+      if (url.pathname.includes("client-nav-test/client-component")) {
+        clientModuleRequested();
+        return;
+      }
+      // The navigation's response redirects to a blocked scheme: it renders nothing.
+      if (url.pathname === blockedPath && url.searchParams.has("_rsc")) {
+        blockedRscReads += 1;
+        return route.fulfill({
+          status: 200,
+          headers: {
+            "content-type": flight.headers["content-type"] ?? "text/x-component",
+            "x-vinext-rsc-redirect": "javascript:alert(1)",
+          },
+          body: "",
+        });
+      }
+      if (url.pathname === sourcePath && url.searchParams.has("_rsc")) sourceRscReads += 1;
+      return route.continue();
+    });
+
+    await page.click("#slow-action");
+    await clientModuleRequest;
+    await page.evaluate((href) => {
+      (window as unknown as { next: { router: { push(href: string): void } } }).next.router.push(
+        href,
+      );
+    }, blockedPath);
+    await expect.poll(() => blockedRscReads).toBe(1);
+    expect(new URL(page.url()).pathname).toBe(sourcePath);
+
+    // The redirect's render can never commit once the navigation superseded
+    // it, so what this action revalidated is refreshed once it settles.
+    const actionResponse = waitForActionDiscardingResponse(page);
+    await page.click("#slow-action-refresh");
+    await actionResponse;
+    await expect.poll(() => sourceRscReads, { timeout: 10_000 }).toBeGreaterThan(0);
+  });
+
   test("discarded server action refreshes after a document load that left the page alive", async ({
     page,
   }) => {
