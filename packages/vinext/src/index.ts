@@ -3413,7 +3413,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // the previous and the current envDir (including the early pass's or
           // the CLI's), or it would shadow the new values, as if set before
           // vinext loaded.
-          const previousEnvDir = configHookEnvDirs.get(root);
+          // Keep the previous envDir's values while another project root's
+          // server still uses that directory.
+          let previousEnvDir = configHookEnvDirs.get(root);
+          for (const [otherRoot, otherEnvDir] of configHookEnvDirs) {
+            if (otherRoot !== root && otherEnvDir === previousEnvDir) previousEnvDir = undefined;
+          }
           unloadDotenv((dir) => {
             const resolvedDir = resolveProjectDir(dir, preserveSymlinks);
             return resolvedDir === resolvedEnvDir || resolvedDir === previousEnvDir;
