@@ -3332,6 +3332,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       >),
 
       async config(config, env) {
+        // POC ONLY, never merge: a fixed amount of CPU work (~30 ms) to test whether
+        // benchmark comparisons detect a ~1% regression.
+        let injected = 0;
+        for (let index = 0; index < 9_000_000; index++) injected += index % 7;
+        if (injected < 0) console.log(injected);
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
         buildEmptyOutDir =
