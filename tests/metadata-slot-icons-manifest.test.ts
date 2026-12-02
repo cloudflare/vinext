@@ -61,6 +61,8 @@ async function resolveHead(options: {
   layoutModules: Record<string, unknown>[];
   metadataRoutes: MetadataFileRoute[];
   slots?: string[];
+  /** Slots that match nothing here and render their default. */
+  unmatchedSlots?: string[];
 }): Promise<string> {
   const { routeSegments, layoutTreePositions } = options;
   const params = {};
@@ -72,7 +74,11 @@ async function resolveHead(options: {
     slots: Object.fromEntries(
       slotNames.map((name) => [
         name,
-        { layoutIndex: layoutTreePositions.length - 1, page: { metadata: {} }, routeSegments: [] },
+        {
+          layoutIndex: layoutTreePositions.length - 1,
+          page: options.unmatchedSlots?.includes(name) ? null : { metadata: {} },
+          routeSegments: options.unmatchedSlots?.includes(name) ? null : [],
+        },
       ]),
     ),
   }).map((input) => input.head);
@@ -195,6 +201,29 @@ describe("icon files of several loader-tree items", () => {
         }),
       ).rejects.toThrow(`alpha ${type} generateImageMetadata failed`);
       expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // An unmatched slot renders its default as Next.js's `__DEFAULT__` node,
+  // which carries none of the slot directory's files, so its generators never
+  // run, here with a layout's own icons keeping every icon file out.
+  it.each(["icon", "apple-icon"] as const)(
+    "never runs an unmatched slot's %s generateImageMetadata",
+    async (type) => {
+      const generateImageMetadata = vi.fn(() => {
+        throw new Error(`alpha ${type} generateImageMetadata failed`);
+      });
+
+      const html = await resolveHead({
+        ...dashboard,
+        layoutModules: [{ metadata: {} }, { metadata: { icons: "/explicit.png" } }],
+        metadataRoutes: [generatedIcon(type, ["dashboard", "@alpha"], generateImageMetadata)],
+        slots: ["alpha"],
+        unmatchedSlots: ["alpha"],
+      });
+
+      expect(html).toContain('<link rel="icon" href="/explicit.png">');
+      expect(generateImageMetadata).not.toHaveBeenCalled();
     },
   );
 

@@ -493,6 +493,35 @@ function getSocialImageMerge(
   return { atLeaf: false, index: -1 };
 }
 
+/**
+ * Whether a file sits in a parallel slot that renders here only through its
+ * default, or not at all: no matched source's slot directory reaches its
+ * innermost `@name` folder. Next.js's `__DEFAULT__` loader-tree node carries
+ * none of the slot directory's files, so it never resolves them.
+ */
+function isInactiveSlotRoute(
+  route: MetadataFileRoute,
+  sources: readonly FileBasedMetadataSource[],
+): boolean {
+  const segments = route.routeSegments;
+  if (!segments) return false;
+  let slotIndex = -1;
+  for (let index = segments.length - 1; index >= 0; index--) {
+    if (segments[index].startsWith("@")) {
+      slotIndex = index;
+      break;
+    }
+  }
+  if (slotIndex === -1) return false;
+  return !sources.some(
+    (source) =>
+      !source.unmatchedSlot &&
+      source.slotSegments !== undefined &&
+      source.slotSegments.length > slotIndex &&
+      routeSegmentsApply(segments, source.slotSegments),
+  );
+}
+
 /** Where a file image route merges in loader-tree order (getSocialImageMerge). */
 function getSocialImageMergeOrder(
   route: MetadataFileRoute,
@@ -984,14 +1013,20 @@ export async function applyFileBasedMetadata(
   // item's. So a replaced slot's generateImageMetadata() still runs, before a
   // later item's, and its errors still surface. Start the deepest applicable
   // files too, in that order, through the head's cache, so the kept ones run
-  // once.
+  // once. An inactive slot's icon files stay out of that start: Next.js never
+  // resolves them.
   const headDataCache: FileMetadataHeadDataCache = options?.headDataCache ?? new Map();
   const socialOptions: FileBasedMetadataOptions = { ...options, headDataCache };
+  const sources = options?.metadataSources;
+  const keepDeepestActiveRoutes = (routes: readonly MetadataFileRoute[]) =>
+    keepDeepestRoutes(
+      sources ? routes.filter((route) => !isInactiveSlotRoute(route, sources)) : routes,
+    );
   const imageRoutes = [
     ...new Set([
-      ...keepDeepestRoutes(applicableIconRoutes),
+      ...keepDeepestActiveRoutes(applicableIconRoutes),
       ...iconRoutes,
-      ...keepDeepestRoutes(applicableAppleRoutes),
+      ...keepDeepestActiveRoutes(applicableAppleRoutes),
       ...appleRoutes,
       ...keepDeepestRoutes(applicableOpenGraphRoutes),
       ...openGraphRoutes,
@@ -999,7 +1034,6 @@ export async function applyFileBasedMetadata(
       ...twitterRoutes,
     ]),
   ];
-  const sources = options?.metadataSources;
   const orderedImageRoutes = sources
     ? imageRoutes
         .map((route) => ({ order: getSocialImageMergeOrder(route, sources), route }))
