@@ -19,6 +19,8 @@ rounds="${ROUNDS:-6}"
 profile="${PROFILE:-0}"
 scenarios="${SCENARIOS:-}"
 mkdir -p "$out"
+# The CodSpeed runner installs its exec harness under ~/.local/bin or ~/.cargo/bin.
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 phase() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" | tee -a "$out/phases.log"
@@ -65,6 +67,19 @@ phase "diagnostics"
   echo "pmu=$(ls /sys/bus/event_source/devices 2>/dev/null | tr '\n' ' ')"
   echo "loadavg=$(cat /proc/loadavg)"
 } > "$out/env.txt" 2>&1
+
+# Whether the VM exposes hardware counters: instruction counts would be a far less
+# noisy metric than wall time. Best-effort; never fails the run.
+{
+  if ! command -v perf >/dev/null; then
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq --no-install-recommends linux-perf >/dev/null 2>&1
+  fi
+  sysctl -w kernel.perf_event_paranoid=-1 >/dev/null 2>&1 || true
+  for attempt in 1 2 3; do
+    perf stat -x, -e instructions:u,cycles:u,task-clock -- node -e "let x=0;for(let i=0;i<5e7;i++)x+=i%7" 2>&1 | tr '\n' ' '
+    echo
+  done
+} > "$out/perf-probe.txt" 2>&1 || true
 
 # The work below is setup; only the measure phase is timed against the CPU snapshot.
 for revision in base head; do
