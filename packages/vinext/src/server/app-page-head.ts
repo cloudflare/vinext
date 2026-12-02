@@ -1134,6 +1134,22 @@ export function placeAppPageSegmentFiles(
   });
 }
 
+/**
+ * The params a segment's metadata files fill their URLs with: the head's,
+ * with its branch's own over them, as a slot's hold values the route's don't.
+ * An intercepted render's file params are already the intercepting tree's,
+ * their segments above the marker taken from the source URL, so they win.
+ */
+function resolveSegmentFileParams(
+  options: Pick<AppPageMetadataOutputOptions, "fileMetadataParams" | "params">,
+  params: AppPageParams | undefined,
+): AppPageParams {
+  if (!params) return options.fileMetadataParams ?? options.params;
+  return options.fileMetadataParams
+    ? { ...params, ...options.fileMetadataParams }
+    : { ...options.params, ...params };
+}
+
 function isSocialImageFile(file: MetadataFileRoute): boolean {
   return file.type === "opengraph-image" || file.type === "twitter-image";
 }
@@ -1516,11 +1532,10 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
   ): Promise<MetadataMergeEntry[]> => {
     if (!applyFileBasedMetadata) return Promise.resolve(entries);
     const parent = entries.length > 0 ? mergeParentMetadataEntries(entries, urlOptions) : {};
-    const headParams = options.fileMetadataParams ?? options.params;
     return applyFileBasedMetadata(
       parent,
       options.routePath,
-      params ? { ...headParams, ...params } : headParams,
+      resolveSegmentFileParams(options, params),
       options.metadataRoutes,
       { basePath: options.basePath ?? "", headDataCache, segment: { ...range, metadata: own } },
     ).then(
@@ -1737,13 +1752,12 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       // A file that fails here leaves `parent` as it was; the head fails with
       // the same cached rejection where it applies the file, at the end.
-      mergeFiles: (resolved, range, own, params) => {
-        const headParams = options.fileMetadataParams ?? options.params;
-        return applyFileBasedMetadata
+      mergeFiles: (resolved, range, own, params) =>
+        applyFileBasedMetadata
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
-              params ? { ...headParams, ...params } : headParams,
+              resolveSegmentFileParams(options, params),
               options.metadataRoutes,
               {
                 basePath: options.basePath ?? "",
@@ -1754,8 +1768,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               (merged) => merged ?? resolved,
               () => resolved,
             )
-          : Promise.resolve(resolved);
-      },
+          : Promise.resolve(resolved),
       resolve: (segment, parent) =>
         resolveModuleMetadata(
           segment.moduleRoute,
