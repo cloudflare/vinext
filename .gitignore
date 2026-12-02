@@ -11,9 +11,11 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/**
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
+!tests/fixtures/optimize-imports-node-cjs/node_modules/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
+!tests/fixtures/optimize-imports-node-cjs/node_modules/*/dist/
 out/
 *.tsbuildinfo
 .vite/
@@ -59,13 +61,6 @@ reports/
 !/.claude/skills/
 .codex/
 
-# Nix
-result
-result-*
-# The Nix `result` pattern above also matches Next.js compat fixture routes
-# named `result`; re-include them so they don't silently fall out of tracking.
-!tests/fixtures/root-layout-redirect/app/result/
-.direnv/
 .corepack/
 
 .vinext

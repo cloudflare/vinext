@@ -376,7 +376,9 @@ describe("App Worker response stage", () => {
     expect(isAppWorkerResponseStageProps(withoutInterceptionId)).toBe(false);
   });
 
-  it("rejects response-stage payloads from the previous protocol", async () => {
+  // A Response Store data entry replays the stored props of the build that
+  // wrote it; one from an older protocol is incompatible, not invalid.
+  it("rejects response-stage payloads from the previous protocol as incompatible", async () => {
     const response = await handleResponseStage(
       new Request("https://example.com/missing"),
       undefined,
@@ -386,7 +388,7 @@ describe("App Worker response stage", () => {
       { cache: "shared" },
     );
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(409);
     expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
     expect(stages.renderResponse).not.toHaveBeenCalled();
   });

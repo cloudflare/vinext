@@ -14,6 +14,7 @@
  */
 
 import * as React from "react";
+import { addNavigationTransitionTypes } from "./internal/navigation-transition-types.js";
 import {
   __basePath,
   commitClientNavigationState,
@@ -37,7 +38,11 @@ import {
 } from "../client/app-nav-failure-handler.js";
 import { INITIAL_BFCACHE_ID } from "../server/app-bfcache-id.js";
 import { AppElementsWire, type AppElements } from "../server/app-elements.js";
-import { resolveManifestNavigationInterceptionContext } from "../server/app-browser-interception-context.js";
+import {
+  ROUTE_MISS_DOCUMENT_NAVIGATION,
+  canInterceptNavigationTarget,
+  resolveManifestNavigationInterceptionContext,
+} from "../server/app-browser-interception-context.js";
 import {
   createExternalHistoryStatePreservingMetadata,
   createHashOnlyHistoryStatePreservingNavigationMetadata,
@@ -86,7 +91,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   type AppRscRenderMode,
 } from "../server/app-rsc-render-mode.js";
-import type { AppRouterInstance } from "./internal/app-router-context.js";
+import type { AppRouterInstance, NavigateOptions } from "./internal/app-router-context.js";
 import {
   resolveDirectHybridClientRouteOwner,
   type HybridClientOwner,
@@ -272,9 +277,34 @@ export function getCurrentInterceptionContext(): string | null {
   return stripBasePath(window.location.pathname, __basePath);
 }
 
+type PrefetchInterceptionSource = {
+  pathname: string;
+  resolvesFromTreePath: boolean;
+  routeMiss: boolean;
+  sourceInterceptionContext: string | null;
+};
+
+/**
+ * The page a prefetch originates from, as its navigations see it: the path
+ * that decides whether they intercept, whether that is an intercepting route's
+ * tree path, whether the committed render is an unmatched URL's not-found
+ * page, and the context its entry keeps from the source an intercept was
+ * opened from.
+ */
+export function getPrefetchInterceptionSource(): PrefetchInterceptionSource {
+  const routerState = getNavigationRuntime()?.functions.getPrefetchRouterState?.() ?? null;
+  const treePath = routerState?.sourcePathname ?? null;
+  return {
+    pathname: treePath ?? window.location.pathname,
+    resolvesFromTreePath: treePath !== null,
+    routeMiss: routerState?.routeMiss === true,
+    sourceInterceptionContext: routerState?.sourceInterceptionContext ?? null,
+  };
+}
+
 export function getPrefetchInterceptionContext(
   targetHref: string,
-  currentPathname?: string,
+  source?: PrefetchInterceptionSource,
 ): string | null {
   if (isServer) {
     return null;
@@ -287,12 +317,39 @@ export function getPrefetchInterceptionContext(
     return null;
   }
 
-  return resolveManifestNavigationInterceptionContext({
+  const currentSource = source ?? getPrefetchInterceptionSource();
+  const routeManifest = getNavigationRuntime()?.bootstrap.routeManifest ?? null;
+  // An entry that keeps its source sends it on its navigations, so its
+  // prefetches to a target an intercept can match do too, as Next.js
+  // prefetches with the `Next-Url` it navigates with. Next.js's server drops
+  // that header on a request to any other path, so a prefetch there stays a
+  // plain one that shared caches answer. Its navigation still sends the
+  // source, since a redirect or middleware rewrite can still reach an
+  // intercept, so it renders without this prefetch. One that renders an
+  // intercepting route's own tree sends it only to the targets its tree path
+  // intercepts.
+  if (currentSource.sourceInterceptionContext !== null && !currentSource.resolvesFromTreePath) {
+    return canInterceptNavigationTarget({
+      basePath: __basePath,
+      routeManifest,
+      targetPathname: targetUrl.pathname,
+    })
+      ? currentSource.sourceInterceptionContext
+      : null;
+  }
+  const interceptionContext = resolveManifestNavigationInterceptionContext({
     basePath: __basePath,
-    currentPathname: currentPathname ?? window.location.pathname,
-    routeManifest: getNavigationRuntime()?.bootstrap.routeManifest ?? null,
+    currentPathname: currentSource.pathname,
+    currentRenderIsRouteMiss: currentSource.routeMiss,
+    routeManifest,
     targetPathname: targetUrl.pathname,
   });
+  // A navigation to that target loads its document, so it never uses this
+  // prefetch, which stays a plain one without a context.
+  if (interceptionContext === null || interceptionContext === ROUTE_MISS_DOCUMENT_NAVIGATION) {
+    return null;
+  }
+  return currentSource.sourceInterceptionContext ?? interceptionContext;
 }
 
 export function getCurrentNextUrl(): string {
@@ -310,12 +367,16 @@ export function createAppPrefetchRequestHeaders(options: {
   prefetchKind?: "auto" | "full";
   renderMode?: AppRscRenderMode;
 }): Headers {
-  const prefetchRouterState = getNavigationRuntime()?.functions.getPrefetchRouterState?.() ?? null;
+  const routerState = getNavigationRuntime()?.functions.getPrefetchRouterState?.() ?? null;
   return createRscRequestHeaders({
     ...options,
     nextUrl: getCurrentNextUrl(),
     includePrefetchHeader: options.prefetchKind !== "full",
-    prefetchRouterState,
+    // The source fields only steer the interception context.
+    prefetchRouterState: routerState && {
+      pathAndSearch: routerState.pathAndSearch,
+      routeId: routerState.routeId,
+    },
   });
 }
 
@@ -2166,7 +2227,11 @@ export async function navigateClientSide(
   scroll: boolean,
   programmaticTransition = false,
   visibleCommitMode: NavigationRuntimeVisibleCommitMode = "transition",
+  callerTransitionTypes?: readonly string[],
 ): Promise<void> {
+  // Like Next.js, read the caller's array once, at call time: the commit
+  // transitions that re-tag this navigation run after the fetch.
+  const transitionTypes = callerTransitionTypes ? [...callerTransitionTypes] : undefined;
   notifyAppNavigationStart(href);
 
   // Normalize same-origin absolute URLs to local paths for SPA navigation
@@ -2305,6 +2370,7 @@ export async function navigateClientSide(
         scrollIntent,
         visibleCommitMode,
         earlyIntent.bypassNavigationCache,
+        transitionTypes,
       );
     } else {
       if (mode === "replace") {
@@ -2402,7 +2468,7 @@ function pingVisibleLinksOnceNavigationsSettle(): void {
  */
 const _appRouter: AppRouterInstance = {
   bfcacheId: INITIAL_BFCACHE_ID,
-  push(href: string, options?: { scroll?: boolean }): void {
+  push(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     // An imperative navigation supersedes any <Link>-owned pending state.
@@ -2412,7 +2478,16 @@ const _appRouter: AppRouterInstance = {
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
       React.startTransition(() => {
-        void navigateClientSide(href, "push", options?.scroll !== false, true);
+        // Next.js adds the types inside the navigation's transition.
+        addNavigationTransitionTypes(options?.transitionTypes);
+        void navigateClientSide(
+          href,
+          "push",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
@@ -2420,14 +2495,22 @@ const _appRouter: AppRouterInstance = {
     }
     releaseScheduledAppRouterNavigationAfterCurrentTask(releaseNavigation);
   },
-  replace(href: string, options?: { scroll?: boolean }): void {
+  replace(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     notifyAppNavigationStart(href);
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
       React.startTransition(() => {
-        void navigateClientSide(href, "replace", options?.scroll !== false, true);
+        addNavigationTransitionTypes(options?.transitionTypes);
+        void navigateClientSide(
+          href,
+          "replace",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
@@ -2504,8 +2587,8 @@ const _appRouter: AppRouterInstance = {
     // must not make this prefetch look as though it originated from the target
     // route, and an intervening route change must not change its interception
     // or mounted-slot key.
-    const currentPathname = window.location.pathname;
-    let interceptionContext = getPrefetchInterceptionContext(fullHref, currentPathname);
+    const interceptionSource = getPrefetchInterceptionSource();
+    let interceptionContext = getPrefetchInterceptionContext(fullHref, interceptionSource);
     const mountedSlotsHeader = getMountedSlotsHeader();
     const headers = createAppPrefetchRequestHeaders({
       fetchPriority: "low",
@@ -2521,9 +2604,11 @@ const _appRouter: AppRouterInstance = {
       if (routeManifestLoad !== null) {
         // Without the manifest the prefetch would miss its interception context.
         if (!(await routeManifestLoad) || setup.cancelled) return;
-        interceptionContext = getPrefetchInterceptionContext(fullHref, currentPathname);
+        interceptionContext = getPrefetchInterceptionContext(fullHref, interceptionSource);
         if (interceptionContext !== null) {
           headers.set(VINEXT_INTERCEPTION_CONTEXT_HEADER, interceptionContext);
+        } else {
+          headers.delete(VINEXT_INTERCEPTION_CONTEXT_HEADER);
         }
       }
       // Hybrid ownership: when a Pages route owns the URL, the App Router

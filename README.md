@@ -118,16 +118,16 @@ Your existing `pages/`, `app/`, `next.config.js`, and `public/` directories work
 
 ### CLI reference
 
-| Command                            | Description                                                             |
-| ---------------------------------- | ----------------------------------------------------------------------- |
-| `vite dev`                         | Start dev server with HMR                                               |
-| `vite build`                       | Production build (multi-environment for App Router: RSC + SSR + client) |
-| `vinext start`                     | Start local production server for testing                               |
-| `npx @vinext/cloudflare deploy`    | Build and deploy to Cloudflare Workers                                  |
-| `vp exec vinext-cloudflare deploy` | Build and deploy to Cloudflare Workers with Vite+                       |
-| `vinext init`                      | Migrate a Next.js project to run under vinext                           |
-| `vinext check`                     | Scan your Next.js app for compatibility issues before migrating         |
-| `vinext lint`                      | Delegate to eslint or oxlint                                            |
+| Command                            | Description                                                                                        |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `vite dev`                         | Start dev server with HMR                                                                          |
+| `vite build`                       | Production build (multi-environment for App Router: RSC + SSR + client)                            |
+| `vinext start`                     | Start local production server for testing. Pass `--outDir <dir>` when Vite's `build.outDir` is set |
+| `npx @vinext/cloudflare deploy`    | Build and deploy to Cloudflare Workers                                                             |
+| `vp exec vinext-cloudflare deploy` | Build and deploy to Cloudflare Workers with Vite+                                                  |
+| `vinext init`                      | Migrate a Next.js project to run under vinext                                                      |
+| `vinext check`                     | Scan your Next.js app for compatibility issues before migrating                                    |
+| `vinext lint`                      | Delegate to eslint or oxlint                                                                       |
 
 `vinext dev` and `vinext build` remain as thin aliases for the project-local Vite commands.
 They require a Vite config; if one is missing, run `vinext init`. Vite owns their options,
@@ -832,6 +832,11 @@ upload and makes one final cache-fill request per admitted identity by default.
 Add `--warm-cache-certify` only to opt into a second, header-only request that
 must prove every planned entry reusable before promotion.
 
+For a site behind Cloudflare Access or another auth proxy, set
+`VINEXT_WARM_CACHE_HEADERS` to the headers it accepts, one `Name: value` per
+line (or pass `--warm-cache-header "Name: value"`). See
+[Sites behind an auth proxy](https://vinext.dev/docs/guides/caching#sites-behind-an-auth-proxy).
+
 While the data adapter can store entries and serve HIT/STALE itself, the CDN adapter delegates serving to Cloudflare's edge: the origin renders fresh responses and tags them with `Cache-Tag`, and `revalidateTag()` / `revalidatePath()` purge the edge through `ctx.cache.purge({ tags })`. See [examples/response-store-demo](examples/response-store-demo) for the Workers Response Store adapter.
 
 The response entrypoint adds a transport-only digest of the complete stage
@@ -1009,7 +1014,7 @@ tests/
   *.test.ts               # Vitest unit + integration tests
   nextjs-compat/          # Tests ported from Next.js test suite
   fixtures/               # Test apps (pages-basic, app-basic, ecosystem libs)
-  e2e/                    # Playwright E2E tests (5 projects)
+  e2e/                    # Playwright E2E tests
 
 examples/                 # Deployed demo apps (see Live Examples above)
 ```
@@ -1018,14 +1023,14 @@ examples/                 # Deployed demo apps (see Live Examples above)
 
 ```bash
 pnpm test             # Vitest unit + integration tests
-pnpm run test:e2e     # Playwright E2E tests (5 projects)
+pnpm run test:e2e     # Playwright E2E tests
 pnpm run check        # Format, lint, and type checks
 pnpm run lint         # Lint only (type-aware oxlint)
 pnpm run fmt          # Formatting (oxfmt)
 pnpm run fmt:check    # Check formatting without writing
 ```
 
-E2E tests cover Pages Router (dev + production), App Router (dev), and both routers on Cloudflare Workers via `wrangler dev`.
+E2E tests cover Pages Router, App Router, Cloudflare Workers, and additional deployment and ecosystem scenarios. See [`playwright.config.ts`](playwright.config.ts) for the current project list. To run one project locally, use `PLAYWRIGHT_PROJECT=pages-router pnpm run test:e2e`.
 
 The [Vercel App Router Playground](https://github.com/vercel/next-app-router-playground) runs on vinext as an integration test — see it live at [app-router-playground.vinext.workers.dev](https://app-router-playground.vinext.workers.dev).
 
@@ -1059,7 +1064,7 @@ Or add it to your `package.json` as a file dependency:
 }
 ```
 
-vinext has peer dependencies on `react ^19.3.1`, `react-dom ^19.3.1`, `react-server-dom-webpack ^19.3.1`, and `vite ^8.0.0`. Then replace `next` with `vinext` in your scripts and run as normal.
+The required peer dependencies are `react ^19.3.1`, `react-dom ^19.3.1`, `vite ^8.0.0`, and `@vitejs/plugin-react ^5.1.4 || ^6.0.0`. For App Router projects, also install `@vitejs/plugin-rsc ^0.5.37` and `react-server-dom-webpack ^19.3.1`; these are optional for Pages Router-only projects. If you use MDX, install `@mdx-js/rollup ^3.0.0`. See the [package manifest](packages/vinext/package.json) for current peer version ranges. Then replace `next` with `vinext` in your scripts and run as normal.
 
 ## Contributing
 

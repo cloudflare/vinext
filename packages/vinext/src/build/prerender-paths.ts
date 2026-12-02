@@ -11,7 +11,9 @@ import {
   appRouter,
   matchAppRoute,
 } from "../routing/app-router.js";
-import { apiRouter, matchRoute, pagesRouter } from "../routing/pages-router.js";
+import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
+import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
+import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import {
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
@@ -41,13 +43,23 @@ import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-
 import { loadMdxEsmReader } from "../utils/mdx-scan.js";
 import { findDir } from "../utils/project.js";
 import { BLOCKED_PAGES, PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
-import { VINEXT_PRERENDER_SECRET_HEADER } from "../server/headers.js";
+import {
+  VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_SECRET_HEADER,
+} from "../server/headers.js";
+import { metadataRouteLinkSearch, scanMetadataFiles } from "../server/metadata-routes.js";
+import { createMetadataRouteContentHash } from "../server/metadata-route-build-data.js";
 import type { VinextRouteRootConfig } from "../config/prerender.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import type { CdnCacheAdapterCapabilities } from "../cache/cache-adapters-virtual.js";
 import { isExternalUrl, matchHeaders, matchesRewriteSource } from "../config/config-matchers.js";
 import { pagesRouteHasPriorityOverAppRoute } from "../server/hybrid-route-priority.js";
 import { resolveAppPageDynamicConfig } from "../server/app-segment-config.js";
+import {
+  paramsToJson,
+  staticParamsFromJson,
+  staticPathsFromJson,
+} from "../server/prerender-static-params-json.js";
 import {
   normalizeNextDataPagePathname,
   shouldAddTrailingSlashToPagesDataPath,
@@ -57,6 +69,7 @@ import {
   normalizeDefaultLocalePathname,
   shouldRestoreLocaleRootTrailingSlash,
 } from "../server/pages-i18n.js";
+import { detectDomainLocale } from "../utils/domain-locale.js";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
 import { buildPagesDataHref } from "vinext/shims/internal/pages-data-url";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
@@ -68,6 +81,13 @@ import {
 
 export type PrerenderRoutePattern = {
   kind: "app-page" | "app-route" | "pages-page";
+  /** A file-based metadata route, which Next.js serves as a Route Handler. */
+  metadataRoute?: true;
+  /**
+   * The query a page links this metadata route with (`?<contentHash>`), which
+   * its warm request carries so a cache keyed by query holds the linked URL.
+   */
+  metadataSearch?: string;
   pattern: string;
   /** Closed-world safety facts for probe coordinator optimizations. */
   cacheabilityProbe?: {
@@ -150,6 +170,14 @@ function readDiscoveryUserFailure(response: Response, text: string): string | nu
   } catch {
     return null;
   }
+}
+
+/** Framework manifests live in `<outDir>/server`, `dist/server` by default. */
+function resolveManifestDir(
+  root: string,
+  routeRootConfig: VinextRouteRootConfig | null | undefined,
+): string {
+  return path.resolve(root, routeRootConfig?.outDir ?? "dist", "server");
 }
 
 type PrerenderPathDiscoveryOptions = {
@@ -474,6 +502,12 @@ async function shouldStartPathDiscoveryServer(options: {
   if (options.appDir) {
     const routes = await appRouter(options.appDir, options.pageExtensions);
     if (routes.some((route) => route.isDynamic)) return true;
+    // Code-generated metadata routes are classified by their loaded modules.
+    if (
+      scanMetadataFiles(options.appDir, options.pageExtensions).some((route) => route.isDynamic)
+    ) {
+      return true;
+    }
   }
 
   if (options.pagesDir) {
@@ -508,6 +542,8 @@ async function collectPagesPaths(options: {
 }): Promise<{
   dataPaths: string[];
   fallbackRoutePatterns: PrerenderRoutePattern[];
+  /** Paths each `fallback: false` route lists, by route pattern. */
+  noFallbackListings: Map<string, Set<string>>;
   nonDynamicPaths: string[];
   paths: string[];
 }> {
@@ -521,6 +557,7 @@ async function collectPagesPaths(options: {
   const dataPaths: string[] = [];
   const seenDataPaths = new Set<string>();
   const fallbackRoutePatterns: PrerenderRoutePattern[] = [];
+  const noFallbackListings = new Map<string, Set<string>>();
   const nonDynamicPaths: string[] = [];
   const seenNonDynamicPaths = new Set<string>();
 
@@ -575,9 +612,16 @@ async function collectPagesPaths(options: {
         continue;
       }
 
-      const pathsResult = validatePagesStaticPathsResult(JSON.parse(text), route.pattern);
+      const pathsResult = validatePagesStaticPathsResult(
+        staticPathsFromJson(JSON.parse(text)),
+        route.pattern,
+      );
+      let listing: Set<string> | undefined;
       if (pathsResult.fallback !== false) {
         fallbackRoutePatterns.push({ kind: "pages-page", pattern: route.pattern });
+      } else {
+        listing = new Set();
+        noFallbackListings.set(route.pattern, listing);
       }
       for (const item of pathsResult.paths) {
         const validatedItem = validatePagesStaticPathsEntry(item, route.pattern);
@@ -613,6 +657,7 @@ async function collectPagesPaths(options: {
                 options.i18n,
               );
         addPath(paths, seen, pathname);
+        listing?.add(pagesListingKey(pathname, options.i18n));
         if (hasStaticProps) addPath(dataPaths, seenDataPaths, pathname);
       }
     } catch (error) {
@@ -620,7 +665,25 @@ async function collectPagesPaths(options: {
     }
   }
 
-  return { dataPaths, fallbackRoutePatterns, nonDynamicPaths, paths };
+  return { dataPaths, fallbackRoutePatterns, noFallbackListings, nonDynamicPaths, paths };
+}
+
+/**
+ * @internal A path in the space `matchesPagesStaticPath()` compares at
+ * runtime: the locale plus the locale-stripped, segment-normalized pathname,
+ * so `/en/foo` and `/foo` (default locale `en`) or `/foo/a` and `/foo/%61`
+ * agree. A listed path without a locale is in the global default locale; a
+ * request path without one is in its host's (`defaultLocale`).
+ */
+export function pagesListingKey(
+  pathname: string,
+  i18n: ResolvedNextConfig["i18n"],
+  defaultLocale = i18n?.defaultLocale,
+): string {
+  const { locale, url } = i18n
+    ? extractLocaleFromUrl(pathname, i18n, defaultLocale)
+    : { locale: "", url: pathname };
+  return `${locale}\0${normalizePathnameForRouteMatch(normalizeStaticPathname(url))}`;
 }
 
 async function excludePagesApiWarmPaths(options: {
@@ -639,35 +702,126 @@ async function excludePagesApiWarmPaths(options: {
   });
 }
 
-async function resolvePagesWarmRouteMetadata(options: {
+/**
+ * The Pages route a path reaches past the `fallback: false` routes that do
+ * not list it, as at runtime (Next.js `NoFallbackError`). `exhausted` means
+ * every matching route rejects it; `match` is then the last rejecting route.
+ */
+function resolvePagesNoFallbackOwner(options: {
+  pathname: string;
+  pagesPathname: string;
+  firstMatch: { route: Route };
+  pageRoutes: readonly Route[];
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
   i18n: ResolvedNextConfig["i18n"];
+  defaultLocale: string | undefined;
+}): { exhausted: boolean; match: { route: Route } } {
+  let match = options.firstMatch;
+  const excluded = new Set<string>();
+  for (
+    let listing = options.noFallbackListings.get(match.route.pattern);
+    listing && !listing.has(pagesListingKey(options.pathname, options.i18n, options.defaultLocale));
+    listing = options.noFallbackListings.get(match.route.pattern)
+  ) {
+    excluded.add(match.route.pattern);
+    const next = matchRouteWithTrieRawPathnameExcluding(
+      options.pagesPathname,
+      options.pageRoutes,
+      excluded,
+    );
+    if (!next) return { exhausted: true, match };
+    match = next;
+  }
+  return { exhausted: false, match };
+}
+
+/** @internal */
+export async function resolvePagesWarmRouteMetadata(options: {
+  i18n: ResolvedNextConfig["i18n"];
+  /** Host warm-up requests go to, whose i18n domain sets the default locale. */
+  requestHostname?: string;
   pagesDir: string;
   pageExtensions: readonly string[];
   paths: readonly string[];
+  /** Paths each `fallback: false` route lists, by route pattern. */
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
 }): Promise<{
   dataPaths: string[];
+  /**
+   * Paths every matching route rejects, in either representation, which
+   * runtime hands to fallback rewrites.
+   */
+  exhaustedPaths: Set<string>;
+  /**
+   * Unprefixed paths whose owner on the warm-up host differs from their data
+   * target's (route or exhaustion), which carries the global default locale.
+   */
+  localeDependentPaths: Set<string>;
+  /**
+   * The data target's owner for a locale-dependent path whose data target
+   * reaches another route, so its probe classifies that route.
+   */
+  dataRoutePatterns: Record<string, PrerenderRoutePattern>;
   routePatterns: Record<string, PrerenderRoutePattern>;
 }> {
   const pageRoutes = await pagesRouter(options.pagesDir, options.pageExtensions);
+  const exhaustedPaths = new Set<string>();
+  const localeDependentPaths = new Set<string>();
   const classifications = new Map<string, ReturnType<typeof classifyPagesRoute>>();
   const dataPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
+  const dataRoutePatterns: Record<string, PrerenderRoutePattern> = {};
+  const requestDefaultLocale =
+    detectDomainLocale(options.i18n?.domains, options.requestHostname)?.defaultLocale ??
+    options.i18n?.defaultLocale;
   for (const pathname of options.paths) {
     const pagesPathname = options.i18n
       ? extractLocaleFromUrl(pathname, options.i18n).url
       : pathname;
-    const match = matchRoute(pagesPathname, pageRoutes);
-    if (!match) continue;
-    routePatterns[pathname] = { kind: "pages-page", pattern: match.route.pattern };
-    let classification = classifications.get(match.route.filePath);
+    const firstMatch = matchRoute(pagesPathname, pageRoutes);
+    if (!firstMatch) continue;
+    // A `fallback: false` route that does not list the path hands it to the
+    // next matching route at runtime, as in Next.js (NoFallbackError), so that
+    // route owns the warm path. With none left, the last rejecting route's 404 stays.
+    const resolveOwner = (defaultLocale: string | undefined) =>
+      resolvePagesNoFallbackOwner({
+        pathname,
+        pagesPathname,
+        firstMatch,
+        pageRoutes,
+        noFallbackListings: options.noFallbackListings,
+        i18n: options.i18n,
+        defaultLocale,
+      });
+    const html = resolveOwner(requestDefaultLocale);
+    // The data target carries the global default locale.
+    const data =
+      requestDefaultLocale === options.i18n?.defaultLocale
+        ? html
+        : resolveOwner(options.i18n?.defaultLocale);
+    if (html.exhausted || data.exhausted) exhaustedPaths.add(pathname);
+    if (html.exhausted !== data.exhausted || html.match.route !== data.match.route) {
+      localeDependentPaths.add(pathname);
+    }
+    routePatterns[pathname] = { kind: "pages-page", pattern: html.match.route.pattern };
+    if (data.match.route !== html.match.route) {
+      dataRoutePatterns[pathname] = { kind: "pages-page", pattern: data.match.route.pattern };
+    }
+    let classification = classifications.get(data.match.route.filePath);
     if (!classification) {
-      classification = classifyPagesRoute(match.route.filePath);
-      classifications.set(match.route.filePath, classification);
+      classification = classifyPagesRoute(data.match.route.filePath);
+      classifications.set(data.match.route.filePath, classification);
     }
     const { hasServerSideProps, hasStaticProps } = classification;
     if (hasServerSideProps || hasStaticProps) dataPaths.push(pathname);
   }
-  return { dataPaths, routePatterns };
+  return {
+    dataPaths,
+    dataRoutePatterns,
+    exhaustedPaths,
+    localeDependentPaths,
+    routePatterns,
+  };
 }
 
 /**
@@ -738,19 +892,30 @@ async function collectAppPaths(options: {
   let requireNonEmptyStaticParams = false;
   const staticParamsMap = new Proxy({} as StaticParamsMap, {
     get(_target, pattern: string) {
-      return async ({ params }: { params: Record<string, string | string[]> }) => {
+      return async ({
+        params,
+        route,
+      }: {
+        params: Record<string, string | string[]>;
+        route?: string;
+      }) => {
         if (!options.baseUrl) return null;
         // Under Cache Components every empty result is rejected below, so a
         // composed resolver must not pass parents through one.
         const rejectEmptyResults = requireNonEmptyStaticParams;
-        const cacheKey = `${pattern}\0${JSON.stringify(params)}\0${rejectEmptyResults}`;
+        // Keeps a parent's own undefined param, which Next.js passes through.
+        const parentParamsJson = JSON.stringify(paramsToJson(params));
+        const cacheKey = `${pattern}\0${parentParamsJson}\0${rejectEmptyResults}`;
         let request = staticParamsCache.get(cacheKey);
         if (request === undefined) {
           request = (async () => {
             const search = new URLSearchParams({ pattern });
             if (Object.keys(params).length > 0) {
-              search.set("parentParams", JSON.stringify(params));
+              search.set("parentParams", parentParamsJson);
             }
+            // A shared layout's results serve every route under it, so its
+            // root param errors name the first route that asks.
+            if (route !== undefined) search.set("route", route);
             if (rejectEmptyResults) search.set("rejectEmptyResults", "1");
             const text = await fetchDiscoveryEndpoint(
               `${options.baseUrl}/__vinext/prerender/static-params?${search}`,
@@ -758,21 +923,22 @@ async function collectAppPaths(options: {
               options.retryOptions,
             );
             if (text === null) return null;
-            const value = JSON.parse(text) as unknown;
+            const value = staticParamsFromJson(JSON.parse(text));
             if (!Array.isArray(value)) {
               throw new Error(`generateStaticParams must return an array for ${pattern}.`);
             }
+            // Each set is checked against its route only once composed, by
+            // routeStaticParamSets below, as Next.js validates the composed
+            // route params (build/static-paths/app.ts validateParams). A set
+            // missing a param (here or from a layout) leaves the route
+            // unprerendered instead of failing the build.
             return value.map((entry) => {
               if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
                 throw new Error(
                   `generateStaticParams must return parameter objects for ${pattern}.`,
                 );
               }
-              return validateDiscoveredParams(
-                { ...params, ...(entry as Record<string, unknown>) },
-                pattern,
-                "generateStaticParams",
-              );
+              return entry as Record<string, string | string[]>;
             });
           })();
           void request.catch(() => staticParamsCache.delete(cacheKey));
@@ -866,13 +1032,19 @@ async function collectAppPaths(options: {
             }
           }
         }
-        if (paramSets !== null) paramSets = routeStaticParamSets(route, paramSets);
+        if (paramSets !== null) {
+          paramSets = routeStaticParamSets(route, paramSets, {
+            partialPrerender: options.cacheComponents && !isRouteHandler,
+          });
+        }
       } else {
         const results = await generateStaticParams({ params: {} });
         paramSets =
           results === null
             ? null
-            : routeStaticParamSets(route, Array.isArray(results) ? results : []);
+            : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
+                partialPrerender: options.cacheComponents && !isRouteHandler,
+              });
       }
 
       if (!paramSets?.length) {
@@ -942,10 +1114,127 @@ async function collectAppPaths(options: {
   };
 }
 
+/** A metadata route warm target: its Route Handler pattern and link query. */
+type MetadataWarmRoute = { pattern: string; search?: string };
+
+/**
+ * The config a warm path's routing rules see. A metadata route never takes a
+ * trailingSlash redirect, so its rules match its served, unslashed pathname.
+ */
+function warmPathMatchConfig<T extends { trailingSlash: boolean }>(
+  config: T,
+  metadataRoute: boolean,
+): T {
+  return metadataRoute && config.trailingSlash ? { ...config, trailingSlash: false } : config;
+}
+
+/**
+ * Collect the file-based metadata routes Next.js prerenders, keyed by path to
+ * the Route Handler pattern their responses record. Every static file is
+ * static, at one URL even under a dynamic segment (`/shop/-/icon.png`). The
+ * server lists them all (getWarmableMetadataRoutes): static files with the
+ * hash the deployed build links them with, which `--skip-build` keeps even
+ * after the source changes, and code-generated ones from their modules.
+ * Without `enumerateDynamicPaths`, it skips the ones whose paths need
+ * generating.
+ */
+async function collectMetadataRoutePaths(options: {
+  appDir: string;
+  baseUrl: string | null;
+  enumerateDynamicPaths: boolean;
+  pageExtensions: readonly string[];
+  retryOptions?: PathDiscoveryRetryOptions;
+  secretHeaders: Record<string, string>;
+}): Promise<Map<string, MetadataWarmRoute>> {
+  const metadataRoutes = scanMetadataFiles(options.appDir, options.pageExtensions);
+  const routes = new Map<string, MetadataWarmRoute>();
+  // The server lists routes in the runtime's match order, and the runtime
+  // serves a path with the first route that lists it.
+  const addMetadataPath = (pathname: string, route: MetadataWarmRoute): void => {
+    if (!routes.has(pathname)) routes.set(pathname, route);
+  };
+  if (!options.baseUrl || !options.secretHeaders[VINEXT_PRERENDER_SECRET_HEADER]) {
+    // No server to ask: the build embeds these files and links each with this
+    // hash. With a server, it lists the deployed build's routes, which
+    // `--skip-build` keeps even after the source drops them.
+    for (const route of metadataRoutes) {
+      if (route.isDynamic) continue;
+      const search = metadataRouteLinkSearch({
+        contentHash: createMetadataRouteContentHash(route),
+        type: route.type,
+      });
+      addMetadataPath(route.servedUrl, { pattern: route.servedUrl, ...(search ? { search } : {}) });
+    }
+    return routes;
+  }
+
+  const query = new URLSearchParams({ warm: "1" });
+  if (!options.enumerateDynamicPaths) query.set("dynamicPaths", "0");
+  const text = await fetchDiscoveryEndpoint(
+    `${options.baseUrl}${VINEXT_PRERENDER_METADATA_ROUTES_PATH}?${query}`,
+    options.secretHeaders,
+    options.retryOptions,
+  );
+  const entries = text === null ? [] : (JSON.parse(text) as unknown);
+  if (!Array.isArray(entries)) {
+    throw new Error("[vinext] Invalid metadata route warmup discovery response");
+  }
+  for (const entry of entries) {
+    const routePattern: unknown = entry?.routePattern;
+    const search: unknown = entry?.search;
+    if (
+      typeof routePattern !== "string" ||
+      !routePattern.startsWith("/") ||
+      (search !== undefined && (typeof search !== "string" || !/^\?[^#]+$/.test(search)))
+    ) {
+      throw new Error("[vinext] Invalid metadata route warmup discovery response");
+    }
+    const route: MetadataWarmRoute = { pattern: routePattern, ...(search ? { search } : {}) };
+    try {
+      if ("staticParams" in entry) {
+        if (!Array.isArray(entry.staticParams)) {
+          throw new Error(`generateStaticParams must return an array for ${routePattern}.`);
+        }
+        const staticParams = staticParamsFromJson(entry.staticParams) as unknown[];
+        for (const params of routeStaticParamSets({ pattern: routePattern }, staticParams)) {
+          // A route with dynamic config: Next.js checks its params and builds
+          // their paths (encodeURIComponent in buildAppStaticPaths), but
+          // prerenders none of them.
+          const pathname = buildUrlFromParams(routePattern, params);
+          if (entry.validateOnly !== true) addMetadataPath(pathname, route);
+        }
+        continue;
+      }
+      const paths: unknown = entry.paths;
+      if (
+        !Array.isArray(paths) ||
+        !paths.every((pathname) => typeof pathname === "string" && pathname.startsWith("/"))
+      ) {
+        throw new Error("[vinext] Invalid metadata route warmup discovery response");
+      }
+      for (const pathname of paths) addMetadataPath(pathname, route);
+    } catch (error) {
+      throwDiscoveryFailure(routePattern, error);
+    }
+  }
+  return routes;
+}
+
 async function resolveAppWarmPaths(options: {
   appDir: string;
   i18n: ResolvedNextConfig["i18n"];
+  metadataRoutes: ReadonlyMap<string, MetadataWarmRoute>;
   pagesDir: string | null;
+  /** Paths each `fallback: false` route lists, by route pattern. */
+  noFallbackListings: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Default locale of the host warm-up requests go to. */
+  requestDefaultLocale: string | undefined;
+  /**
+   * Whether a path every matching Pages route rejects, and no App route
+   * answers, stays under the last rejecting route because a fallback rewrite
+   * may answer it.
+   */
+  keepsRejectedPath: (pathname: string) => boolean;
   pageExtensions: readonly string[];
   paths: readonly string[];
 }): Promise<{
@@ -990,6 +1279,18 @@ async function resolveAppWarmPaths(options: {
   const pagesPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
   for (const pathname of options.paths) {
+    // A metadata route is served before App and Pages routes are matched.
+    const metadataRoute = options.metadataRoutes.get(pathname);
+    if (metadataRoute !== undefined) {
+      appRoutePaths.push(pathname);
+      routePatterns[pathname] = {
+        kind: "app-route",
+        metadataRoute: true,
+        ...(metadataRoute.search ? { metadataSearch: metadataRoute.search } : {}),
+        pattern: metadataRoute.pattern,
+      };
+      continue;
+    }
     const appMatch = matchAppRoute(pathname, appRoutes);
     // Pages Router i18n prefixes are routing metadata rather than part of the
     // filesystem route. Production strips them before matching Pages/API
@@ -1002,7 +1303,28 @@ async function resolveAppWarmPaths(options: {
     // locale-prefixed `/fr/api/*` path therefore remains a page candidate,
     // rather than becoming a Pages API request after normalization.
     const isPagesApiRequest = pathname === "/api" || pathname.startsWith("/api/");
-    const pagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    // A rejected path goes on to the next matching route of either router, as
+    // in Next.js (`NoFallbackError`), so the App route can own it.
+    const firstPagesMatch = matchRoute(pagesPathname, isPagesApiRequest ? apiRoutes : pageRoutes);
+    const pagesOwner =
+      firstPagesMatch && !isPagesApiRequest
+        ? resolvePagesNoFallbackOwner({
+            pathname,
+            pagesPathname,
+            firstMatch: firstPagesMatch,
+            pageRoutes,
+            noFallbackListings: options.noFallbackListings,
+            i18n: options.i18n,
+            defaultLocale: options.requestDefaultLocale,
+          })
+        : undefined;
+    const pagesMatch = pagesOwner
+      ? pagesOwner.exhausted
+        ? !appMatch && options.keepsRejectedPath(pathname)
+          ? pagesOwner.match
+          : null
+        : pagesOwner.match
+      : firstPagesMatch;
     if (
       pagesMatch &&
       (!appMatch || pagesRouteHasPriorityOverAppRoute(pagesMatch.route, appMatch.route))
@@ -1155,7 +1477,13 @@ function annotateCacheabilityProbeSafety(
     Object.keys(routePatterns).map((pathname) => [
       pathname,
       new Set(
-        cachePolicyRules.filter((rule) => cachePolicyRuleMatchesWarmPath(pathname, rule, config)),
+        cachePolicyRules.filter((rule) =>
+          cachePolicyRuleMatchesWarmPath(
+            pathname,
+            rule,
+            warmPathMatchConfig(config, routePatterns[pathname].metadataRoute === true),
+          ),
+        ),
       ),
     ]),
   );
@@ -1171,8 +1499,13 @@ function annotateCacheabilityProbeSafety(
     const routePattern = routePatterns[patternPaths[0]].pattern;
     const relevantRules = cachePolicyRules.filter(
       (rule) =>
-        patternPaths.some((path) => cachePolicyRuleSourceMatchesWarmPath(path, rule, config)) ||
-        routePatternCouldIntersectCachePolicyRule(routePattern, rule, config.basePath),
+        patternPaths.some((path) =>
+          cachePolicyRuleSourceMatchesWarmPath(
+            path,
+            rule,
+            warmPathMatchConfig(config, routePatterns[path].metadataRoute === true),
+          ),
+        ) || routePatternCouldIntersectCachePolicyRule(routePattern, rule, config.basePath),
     );
     canPrunePatterns.set(
       patternKey,
@@ -1382,9 +1715,10 @@ export async function discoverPrerenderPathManifest(
 
   if (!appDir && !pagesDir) return null;
 
+  const manifestDir = resolveManifestDir(root, options.routeRootConfig);
   const configuredRscServerDir = options.routeRootConfig?.rscOutDir
     ? path.resolve(root, options.routeRootConfig.rscOutDir)
-    : path.join(root, "dist", "server");
+    : manifestDir;
   const defaultRscBundlePath = resolveBuiltRscEntryPath(configuredRscServerDir);
   const rscBundlePath = options.rscBundlePath ?? defaultRscBundlePath;
   const relativeRscEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
@@ -1395,12 +1729,11 @@ export async function discoverPrerenderPathManifest(
   const pagesBundlePath =
     options.pagesBundlePath ??
     resolveBuiltPagesEntryPath(
-      path.resolve(root, options.routeRootConfig?.ssrOutDir ?? path.join("dist", "server")),
+      path.resolve(root, options.routeRootConfig?.ssrOutDir ?? manifestDir),
     );
   const bundleServerDir = fs.existsSync(rscBundlePath)
     ? rscServerDir
     : path.dirname(pagesBundlePath);
-  const manifestDir = path.join(root, "dist", "server");
   const config = options.nextConfig
     ? { ...options.nextConfig }
     : { ...(await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root)) };
@@ -1421,7 +1754,10 @@ export async function discoverPrerenderPathManifest(
   const discoveredNonDynamicPathSet = new Set<string>();
   const appListedRoutePaths = new Set<string>();
   const candidateOnlyPathSet = new Set<string>();
+  // Paths each Pages `fallback: false` route lists, from path discovery.
+  let pagesNoFallbackListings: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   const fallbackRoutePatterns: PrerenderRoutePattern[] = [];
+  let metadataRoutes = new Map<string, MetadataWarmRoute>();
   await withPrerenderEndpoints(async () => {
     let prodServer: PrerenderProdServer | null = null;
     const needsServer = await shouldStartPathDiscoveryServer({
@@ -1453,7 +1789,7 @@ export async function discoverPrerenderPathManifest(
       readPrerenderSecret(bundleServerDir) ?? readPrerenderSecret(manifestDir);
     if (needsServer && options.pathDiscoveryTarget && !prerenderSecret) {
       throw new Error(
-        "Cannot discover warmup paths from the staged Worker because dist/server/vinext-server.json does not contain a prerender secret. Rebuild the app before deploying.",
+        `Cannot discover warmup paths from the staged Worker because ${path.relative(root, path.join(manifestDir, "vinext-server.json"))} does not contain a prerender secret. Rebuild the app before deploying.`,
       );
     }
     const secretHeaders: Record<string, string> = Object.fromEntries(
@@ -1500,6 +1836,20 @@ export async function discoverPrerenderPathManifest(
         }
         fallbackRoutePatterns.push(...appPathResult.fallbackRoutePatterns);
         for (const key of appPathResult.listedRoutePaths) appListedRoutePaths.add(key);
+
+        metadataRoutes = await collectMetadataRoutePaths({
+          appDir,
+          baseUrl,
+          enumerateDynamicPaths: options.candidatePathsOnly !== true,
+          pageExtensions: config.pageExtensions,
+          retryOptions: pathDiscoveryRetryOptions,
+          secretHeaders,
+        });
+        // The runtime serves every metadata path before afterFiles rewrites.
+        for (const pathname of metadataRoutes.keys()) {
+          addPath(discoveredRouteHandlerPaths, seenRouteHandlerPaths, pathname);
+          discoveredNonDynamicPathSet.add(pathname);
+        }
       }
 
       if (pagesDir) {
@@ -1523,8 +1873,16 @@ export async function discoverPrerenderPathManifest(
           discoveredNonDynamicPathSet.add(pathname);
         }
         fallbackRoutePatterns.push(...pagesPathResult.fallbackRoutePatterns);
+        pagesNoFallbackListings = pagesPathResult.noFallbackListings;
       }
-      prodServer?.assertHealthy();
+      // Close the server before checking it, so one that exited on its own
+      // after the last response still fails the build.
+      if (prodServer) {
+        const server = prodServer;
+        prodServer = null;
+        await server.close();
+        server.assertHealthy();
+      }
     } finally {
       if (prodServer) await prodServer.close();
     }
@@ -1541,6 +1899,8 @@ export async function discoverPrerenderPathManifest(
         pathname = pathname.slice(config.basePath.length);
       else continue;
     }
+    // A listed metadata path is already a Route Handler warm target.
+    if (metadataRoutes.has(pathname)) continue;
     if (!seen.has(pathname)) candidateOnlyPathSet.add(pathname);
     addPath(paths, seen, pathname);
     if (pagesDir) addPath(discoveredPagesPaths, seenPagesPaths, pathname);
@@ -1557,17 +1917,19 @@ export async function discoverPrerenderPathManifest(
   const routedWarmPaths = [...paths, ...discoveredRouteHandlerPaths];
   const excludedWarmPathSet = new Set(
     options.responseVary && !hasStagedRequestRouting
-      ? routedWarmPaths.filter(
-          (pathname) =>
-            configuredRulesAffectWarmPath(pathname, config.redirects, config) ||
+      ? routedWarmPaths.filter((pathname) => {
+          const pathConfig = warmPathMatchConfig(config, metadataRoutes.has(pathname));
+          return (
+            configuredRulesAffectWarmPath(pathname, config.redirects, pathConfig) ||
             configuredRewritesCanReplaceWarmPath(
               pathname,
               config.rewrites,
               discoveredNonDynamicPathSet.has(pathname),
-              config,
+              pathConfig,
               () => true,
-            ),
-        )
+            )
+          );
+        })
       : [],
   );
   const configuredPagesWarmPaths = discoveredPagesPaths.filter(
@@ -1591,10 +1953,45 @@ export async function discoverPrerenderPathManifest(
         i18n: config.i18n,
         pagesDir,
         pageExtensions: config.pageExtensions,
-        paths: resolvedPagesWarmPaths,
+        // A hybrid app can hand any path, App-listed ones too, to a Pages route.
+        paths: appDir
+          ? [...configuredCandidatePaths, ...configuredRouteHandlerPaths]
+          : resolvedPagesWarmPaths,
+        noFallbackListings: pagesNoFallbackListings,
+        requestHostname: options.pathDiscoveryTarget?.baseUrl
+          ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
+          : undefined,
       })
-    : { dataPaths: [], routePatterns: {} };
+    : {
+        dataPaths: [],
+        dataRoutePatterns: {},
+        exhaustedPaths: new Set<string>(),
+        localeDependentPaths: new Set<string>(),
+        routePatterns: {},
+      };
+  // Discovered paths win dynamic matching before `fallback` rewrites, except
+  // a path every matching `fallback: false` route rejects and no App route
+  // answers: runtime then goes on to the fallback rewrites (Next.js
+  // `NoFallbackError`).
+  const fallbackRewritesAffectWarmPath = (
+    pathname: string,
+    include: (rewrite: NextRewrite) => boolean,
+  ): boolean =>
+    configuredRulesAffectWarmPath(
+      pathname,
+      config.rewrites.fallback.filter(include),
+      warmPathMatchConfig(config, metadataRoutes.has(pathname)),
+    );
+  const dropsFallbackRewrittenWarmPaths = options.responseVary && !hasStagedRequestRouting;
+  if (!appDir && dropsFallbackRewrittenWarmPaths) {
+    for (const pathname of pagesWarmMetadata.exhaustedPaths) {
+      if (fallbackRewritesAffectWarmPath(pathname, () => true)) {
+        delete pagesWarmMetadata.routePatterns[pathname];
+      }
+    }
+  }
   for (const pathname of pagesWarmMetadata.dataPaths) {
+    if (pagesWarmMetadata.routePatterns[pathname] === undefined) continue;
     addPath(discoveredPagesDataPaths, seenPagesDataPaths, pathname);
   }
   const discoveredPagesDataPathSet = new Set(discoveredPagesDataPaths);
@@ -1605,7 +2002,18 @@ export async function discoverPrerenderPathManifest(
     ? await resolveAppWarmPaths({
         appDir,
         i18n: config.i18n,
+        metadataRoutes,
         pagesDir,
+        noFallbackListings: pagesNoFallbackListings,
+        keepsRejectedPath: (pathname) =>
+          !dropsFallbackRewrittenWarmPaths && fallbackRewritesAffectWarmPath(pathname, () => true),
+        requestDefaultLocale:
+          detectDomainLocale(
+            config.i18n?.domains,
+            options.pathDiscoveryTarget?.baseUrl
+              ? new URL(options.pathDiscoveryTarget.baseUrl).hostname
+              : undefined,
+          )?.defaultLocale ?? config.i18n?.defaultLocale,
         pageExtensions: config.pageExtensions,
         paths: [...configuredCandidatePaths, ...configuredRouteHandlerPaths],
       })
@@ -1619,6 +2027,18 @@ export async function discoverPrerenderPathManifest(
         routePatterns: pagesWarmMetadata.routePatterns,
         rscPaths: [],
       };
+  const fallbackRewriteCanReplaceWarmPath = (
+    pathname: string,
+    include: (rewrite: NextRewrite) => boolean,
+  ): boolean => {
+    const kind = appOwnedWarmPaths.routePatterns[pathname]?.kind;
+    return (
+      pagesWarmMetadata.exhaustedPaths.has(pathname) &&
+      kind !== "app-page" &&
+      kind !== "app-route" &&
+      fallbackRewritesAffectWarmPath(pathname, include)
+    );
+  };
   const pagesDataRequestsGetTrailingSlash = shouldAddTrailingSlashToPagesDataPath(
     true,
     config.trailingSlash,
@@ -1636,7 +2056,7 @@ export async function discoverPrerenderPathManifest(
           ? pagesDataRequestsGetTrailingSlash
           : undefined,
       skipProxyUrlNormalize: config.skipProxyUrlNormalize,
-      trailingSlash: config.trailingSlash,
+      trailingSlash: warmPathMatchConfig(config, metadataRoutes.has(pathname)).trailingSlash,
     });
   const routeMayResolveWarmPathSet = new Set(
     hasStagedRequestRouting
@@ -1647,26 +2067,41 @@ export async function discoverPrerenderPathManifest(
               pathname,
               config.rewrites,
               discoveredNonDynamicPathSet.has(pathname),
-              config,
+              warmPathMatchConfig(config, metadataRoutes.has(pathname)),
               (rewrite) => !isExternalUrl(rewrite.destination),
-            ),
+            ) ||
+            fallbackRewriteCanReplaceWarmPath(
+              pathname,
+              (rewrite) => !isExternalUrl(rewrite.destination),
+            ) ||
+            // The HTML path and its data target can reach different routes.
+            (!appDir && pagesWarmMetadata.localeDependentPaths.has(pathname)),
         )
       : [],
   );
+  // A rewritten path a `fallback: false` page rejects goes on to the fallback
+  // rewrites, which can end in request routing, so any rewrite may then do so.
+  const rewritesMayReachFallbackRewrites =
+    pagesNoFallbackListings.size > 0 && config.rewrites.fallback.length > 0;
   const requestStageMayTerminateWarmPathSet = new Set(
     hasStagedRequestRouting
-      ? routedWarmPaths.filter(
-          (pathname) =>
+      ? routedWarmPaths.filter((pathname) => {
+          const pathConfig = warmPathMatchConfig(config, metadataRoutes.has(pathname));
+          return (
             middlewareMatchesWarmPath(pathname) ||
-            configuredRulesAffectWarmPath(pathname, config.redirects, config) ||
+            configuredRulesAffectWarmPath(pathname, config.redirects, pathConfig) ||
             configuredRewritesCanReplaceWarmPath(
               pathname,
               config.rewrites,
               discoveredNonDynamicPathSet.has(pathname),
-              config,
-              (rewrite) => isExternalUrl(rewrite.destination),
-            ),
-        )
+              pathConfig,
+              (rewrite) => rewritesMayReachFallbackRewrites || isExternalUrl(rewrite.destination),
+            ) ||
+            // Even an internal fallback rewrite can end in request routing,
+            // on a public file or a missing build asset's 404.
+            fallbackRewriteCanReplaceWarmPath(pathname, () => true)
+          );
+        })
       : [],
   );
   for (const pathname of configuredCandidatePaths) {
@@ -1729,12 +2164,18 @@ export async function discoverPrerenderPathManifest(
   for (let index = 0; index < resolvedPagesDataWarmPaths.length; index++) {
     const route = routePatterns[resolvedPagesDataWarmPaths[index]];
     if (route) {
+      const dataRoute =
+        route.kind === "pages-page"
+          ? pagesWarmMetadata.dataRoutePatterns[resolvedPagesDataWarmPaths[index]]
+          : undefined;
       const htmlPathname =
         resolvedPagesDataWarmPaths[index] === "/"
           ? config.basePath || "/"
           : `${config.basePath}${resolvedPagesDataWarmPaths[index]}`;
+      // A data target another route owns is probed in that route's group.
       routePatterns[pagesDataPaths[index]] = {
         ...route,
+        ...(dataRoute ? { pattern: dataRoute.pattern } : {}),
         cacheabilityProbe: {
           ...route.cacheabilityProbe!,
           concretePathname: htmlPathname,
@@ -1788,7 +2229,7 @@ export async function emitPrerenderPathManifest(
   const manifest = await discoverPrerenderPathManifest(options);
   if (!manifest) return null;
 
-  const manifestDir = path.join(options.root, "dist", "server");
+  const manifestDir = resolveManifestDir(options.root, options.routeRootConfig);
   fs.mkdirSync(manifestDir, { recursive: true });
   fs.writeFileSync(
     path.join(manifestDir, PRERENDER_PATHS_MANIFEST),

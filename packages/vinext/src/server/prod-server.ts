@@ -134,6 +134,7 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -1484,9 +1485,9 @@ export async function startProdServer(options: ProdServerOptions = {}) {
   // Symbol.for guard inside installSocketErrorBackstop, so index.ts may
   // already have installed it. A real production server opts into
   // Next.js's log-and-keep-serving handling of uncaught errors
-  // (router-server.ts); build-time prerender servers keep the re-throw
-  // semantics, and must not set the sticky flag when they run inside
-  // the build process.
+  // (router-server.ts). Build-time prerender servers get the prerender
+  // handling, which `VINEXT_PRERENDER` selects, and must not set the
+  // sticky flag when they run inside the build process.
   installSocketErrorBackstop({ runningServer: options.purpose !== "prerender" });
 
   // Like `vinext start` and `next start`, default to production so React and
@@ -1525,9 +1526,13 @@ export async function startProdServer(options: ProdServerOptions = {}) {
     : path.join(resolvedOutDir, "server");
 
   // Detect build type
+  // A host-owned Worker entry (Cloudflare) is index.mjs when the project's
+  // package.json isn't `"type": "module"`.
   const rscEntryPath = explicitRscEntryPath
     ? path.resolve(explicitRscEntryPath)
-    : path.join(serverDir, "index.js");
+    : (["index.js", "index.mjs"]
+        .map((name) => path.join(serverDir, name))
+        .find((entryPath) => fs.existsSync(entryPath)) ?? path.join(serverDir, "index.js"));
   const serverEntryPath = explicitServerEntryPath
     ? path.resolve(explicitServerEntryPath)
     : path.join(serverDir, "entry.js");
@@ -2100,18 +2105,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
       if (sourceSignal !== null) {
-        let sourcePath = sourceSignal;
-        try {
-          sourcePath = decodeURIComponent(sourceSignal);
-        } catch {
-          // Serve the encoded form, as the static-file signal branch does.
-        }
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(sourcePath)) {
+        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();
           return;
         }
-        if (await serveSource(sourcePath, sourceResponse.headers.get("Cache-Control"))) return;
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
     }
     sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
@@ -2255,13 +2255,6 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
       const staticFileSignal = readStaticFileSignal(response);
       if (staticFileSignal) {
-        let staticFilePath = "/";
-        try {
-          staticFilePath = decodeURIComponent(staticFileSignal);
-        } catch {
-          staticFilePath = staticFileSignal;
-        }
-
         const staticResponseHeaders = omitHeadersCaseInsensitive(
           mergeResponseHeaders({}, response),
           OMIT_STATIC_RESPONSE_HEADERS,
@@ -2271,7 +2264,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           req,
           res,
           clientDir,
-          staticFilePath,
+          // The signal is the file's URL pathname, which tryServeStatic decodes.
+          staticFileSignal,
           compress,
           staticCache,
           staticResponseHeaders,
@@ -2625,7 +2619,7 @@ async function createPagesRouterRequestHandler(
       try {
         const result = await fn({ locales, defaultLocale });
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
         res.writeHead(500);
         res.end((e as Error).message);

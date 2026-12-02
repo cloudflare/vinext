@@ -1,6 +1,7 @@
 import type { ResolvedConfig, Rollup } from "vite";
 import { toManifestModuleId } from "../plugins/dynamic-preload-metadata.js";
 import {
+  getClientReferenceHostModuleIds,
   RESOLVED_CLIENT_REFERENCE_CHUNKS_ID,
   RESOLVED_CLIENT_REFERENCE_MODULE_PREFIX,
 } from "../plugins/rsc-client-reference-loaders.js";
@@ -18,6 +19,12 @@ function isStylesheet(file: string): boolean {
  * that chunk needs, as Vite's preload helper would load them for a dynamic
  * import. JS chunks the App browser entry imports statically have loaded
  * before any Flight row decodes, so they are left out.
+ *
+ * Importing a chunk runs only its facade module for sure. With Rolldown's
+ * `strictExecutionOrder`, a chunk that holds a registering module other
+ * chunks import from wraps that module in an init function only the bundler's
+ * own import call sites run. A registering module that isn't its chunk's
+ * facade therefore loads through the host chunk's import of it.
  *
  * @param moduleKeys Client reference modules by resolved id, with the keys of
  *   the references each registers.
@@ -56,10 +63,29 @@ export function collectClientReferenceChunks(
     appBrowserEntry ? staticImports(appBrowserEntry).map((chunk) => chunk.fileName) : [],
   );
 
+  const hostIndices = new Map(
+    getClientReferenceHostModuleIds(moduleKeys).map((moduleId, index) => [moduleId, index]),
+  );
+  // The host's own imports load before it runs the import of a module.
+  const hostImports = host ? staticImports(host).map((chunk) => chunk.fileName) : [];
+
   const result: ClientReferenceChunks = { references: {}, modules: [] };
   for (const chunk of chunks.values()) {
-    const keys = chunk.moduleIds.flatMap((moduleId) => moduleKeys.get(moduleId) ?? []);
-    if (keys.length === 0) continue;
+    // The keys the chunk registers as it loads, then each module it holds
+    // without running it.
+    const keys: string[] = [];
+    const hosted: { keys: readonly string[]; index: number }[] = [];
+    for (const moduleId of chunk.moduleIds) {
+      const moduleKeysOf = moduleKeys.get(moduleId);
+      if (!moduleKeysOf) continue;
+      const index = hostIndices.get(moduleId);
+      if (host && moduleId !== chunk.facadeModuleId && index !== undefined) {
+        hosted.push({ keys: moduleKeysOf, index });
+      } else {
+        keys.push(...moduleKeysOf);
+      }
+    }
+    if (keys.length === 0 && hosted.length === 0) continue;
     const imports: string[] = [];
     const css = new Set<string>();
     // As in Vite's preload helper, a chunk's imports come before its own
@@ -94,12 +120,41 @@ export function collectClientReferenceChunks(
     // The browser entry's static imports have loaded before any Flight row
     // decodes. The loader imports the chunk once its stylesheets load, so
     // preloading it only helps while it waits for them.
-    preloads = [...new Set(preloads)].filter(
-      (file) => !eager.has(file) && (file !== chunk.fileName || stylesheets.length > 0),
-    );
-    const index =
-      result.modules.push({ file: chunk.fileName, imports: preloads, css: stylesheets }) - 1;
-    for (const key of keys) result.references[key] = index;
+    const notEager = (file: string) => !eager.has(file);
+    if (keys.length > 0) {
+      const index =
+        result.modules.push({
+          file: chunk.fileName,
+          imports: [...new Set(preloads)].filter(
+            (file) => notEager(file) && (file !== chunk.fileName || stylesheets.length > 0),
+          ),
+          css: stylesheets,
+        }) - 1;
+      for (const key of keys) result.references[key] = index;
+    }
+    // A hosted module's chunk loads only once the host has, so the chunk
+    // preloads with the host's imports, unless `resolveDependencies` left it
+    // out. As with a module chunk, the host preloads while stylesheets load.
+    const hostedPreloads =
+      modulePreload === false
+        ? []
+        : [
+            ...new Set([
+              ...hostImports.filter((file) => file !== host!.fileName || stylesheets.length > 0),
+              ...(modulePreload?.resolveDependencies ? [] : [chunk.fileName]),
+              ...preloads,
+            ]),
+          ].filter(notEager);
+    for (const { keys: hostedKeys, index: hostIndex } of hosted) {
+      const index =
+        result.modules.push({
+          file: chunk.fileName,
+          imports: hostedPreloads,
+          css: stylesheets,
+          host: { file: host!.fileName, index: hostIndex },
+        }) - 1;
+      for (const key of hostedKeys) result.references[key] = index;
+    }
   }
   return result.modules.length > 0 ? result : undefined;
 }
