@@ -374,10 +374,7 @@ describe("unloadDotenv", () => {
     process.env.VINEXT_UNLOAD_CHANGED = "set-at-runtime";
 
     writeFile(".env", "VINEXT_UNLOAD_PRESET=second\nVINEXT_UNLOAD_CHANGED=second\n");
-    unloadDotenv((root) => root !== tmpDir);
-    expect(process.env.VINEXT_UNLOAD_LOADED).toBe("first");
-
-    unloadDotenv((root) => root === path.resolve(tmpDir));
+    unloadDotenv();
     expect(process.env.VINEXT_UNLOAD_LOADED).toBeUndefined();
     loadDotenv({ root: tmpDir, mode: "development" });
 

@@ -45,24 +45,21 @@ type LoadDotenvResult = {
   loadedEnv: Record<string, string>;
 };
 
-// The values loadDotenv() wrote into process.env, by the directory it read
-// them from, so a reload can tell them from variables set before vinext loaded.
-const processEnvLoads = new Map<string, Map<string, string>>();
+// The values loadDotenv() wrote into process.env, so a reload can tell them
+// from variables set before vinext loaded.
+const processEnvLoaded = new Map<string, string>();
 
 /**
- * Remove the values loadDotenv() wrote into process.env from the directories
- * `matchesRoot` accepts, so loading them again reads the files' current values
- * instead of keeping the old ones, as @next/env does when it reloads. A value
- * changed since it was loaded stays.
+ * Remove every value loadDotenv() wrote into process.env, so loading again
+ * reads the files' current values instead of keeping the old ones, as
+ * @next/env does when it restores its snapshot and reloads. A value changed
+ * since it was loaded stays.
  */
-export function unloadDotenv(matchesRoot: (root: string) => boolean): void {
-  for (const [root, loaded] of processEnvLoads) {
-    if (!matchesRoot(root)) continue;
-    for (const [key, value] of loaded) {
-      if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
-    }
-    processEnvLoads.delete(root);
+export function unloadDotenv(): void {
+  for (const [key, value] of processEnvLoaded) {
+    if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
   }
+  processEnvLoaded.clear();
 }
 
 /**
@@ -102,12 +99,6 @@ export function loadDotenv({
 }: LoadDotenvOptions): LoadDotenvResult {
   const loadedFiles: string[] = [];
   const loadedEnv: Record<string, string> = {};
-  let processEnvLoad: Map<string, string> | undefined;
-  if (processEnv === process.env) {
-    const resolvedRoot = path.resolve(root);
-    processEnvLoad = processEnvLoads.get(resolvedRoot) ?? new Map();
-    processEnvLoads.set(resolvedRoot, processEnvLoad);
-  }
 
   for (const relativeFile of getDotenvFiles(mode)) {
     const filePath = path.join(root, relativeFile);
@@ -121,7 +112,7 @@ export function loadDotenv({
       if (processEnv[key] !== undefined) continue;
       processEnv[key] = value;
       loadedEnv[key] = value;
-      processEnvLoad?.set(key, value);
+      if (processEnv === process.env) processEnvLoaded.set(key, value);
     }
 
     loadedFiles.push(relativeFile);

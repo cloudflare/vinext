@@ -657,10 +657,9 @@ const earlyViteCliInvocation = getViteCliInvocation();
 // The values the early pass loaded, so the config hook can replace them when
 // Vite's resolved envDir is another directory.
 let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
-// The envDir the config hook last loaded for each project root (undefined for
-// `envDir: false`), and the vinext() instance whose server loaded it, so a dev
-// server restart replaces what it loaded.
-const configHookEnvDirs = new Map<string, { envDir: string | undefined; owner: object }>();
+// Whether a config hook has loaded dotenv in this process, so a dev server
+// restart replaces what was loaded.
+let configHookLoadedDotenv = false;
 const viteCliBuildConfigNodeEnv =
   earlyViteCliInvocation?.command === "build" && process.env.NODE_ENV === "test"
     ? "test"
@@ -2212,8 +2211,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     (output) => output !== undefined,
   );
   let root: string;
-  // Identifies this vinext() instance's entry in configHookEnvDirs.
-  const dotenvOwner = {};
   const projectReactViewTransitionExports = new Map<
     "default" | "react-server",
     ReadonlySet<ViewTransitionApiName>
@@ -3337,14 +3334,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         unknown
       >),
 
-      closeServer({ reason }) {
-        // A closed server no longer uses its envDir, so another project's
-        // restart may drop its values. A restarting server still does.
-        if (reason === "close" && configHookEnvDirs.get(root)?.owner === dotenvOwner) {
-          configHookEnvDirs.delete(root);
-        }
-      },
-
       async config(config, env) {
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
@@ -3416,26 +3405,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           earlyDotenv = undefined;
         }
-        const preserveSymlinks = config.resolve?.preserveSymlinks;
-        const resolvedEnvDir = envDir ? resolveProjectDir(envDir, preserveSymlinks) : undefined;
-        if (configHookEnvDirs.has(root)) {
+        if (configHookLoadedDotenv && env.command === "serve" && !env.isPreview) {
           // Vite restarts the dev server when a .env file or the envDir
-          // changes, running this hook again. Drop what earlier loads read from
-          // the previous and the current envDir (including the early pass's or
-          // the CLI's), or it would shadow the new values, as if set before
-          // vinext loaded.
-          // Keep the previous envDir's values while another project root's
-          // open server still uses that directory.
-          let previousEnvDir = configHookEnvDirs.get(root)?.envDir;
-          for (const [otherRoot, other] of configHookEnvDirs) {
-            if (otherRoot !== root && other.envDir === previousEnvDir) previousEnvDir = undefined;
-          }
-          unloadDotenv((dir) => {
-            const resolvedDir = resolveProjectDir(dir, preserveSymlinks);
-            return resolvedDir === resolvedEnvDir || resolvedDir === previousEnvDir;
-          });
+          // changes, running this hook again. Like @next/env on a reload, drop
+          // everything loaded from dotenv files so far (including the early
+          // pass's and the CLI's), or it would shadow the new values as if set
+          // before vinext loaded. Dotenv is process-global: other dev servers
+          // in this process share what this one loads.
+          unloadDotenv();
         }
-        configHookEnvDirs.set(root, { envDir: resolvedEnvDir, owner: dotenvOwner });
+        configHookLoadedDotenv = true;
         if (envDir) loadDotenv({ root: envDir, mode });
         // Build output always receives production defines. Preserve the
         // explicit NODE_ENV=test config-time behavior supported by the previous
