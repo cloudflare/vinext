@@ -1861,6 +1861,8 @@ importers:
 
   tests/fixtures/css-url-assets-pages: {}
 
+  tests/fixtures/dotenv-dev-restart: {}
+
   tests/fixtures/ecosystem/better-auth:
     dependencies:
       '@opentelemetry/api':

@@ -187,6 +187,9 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           // A slot's routeSegments are relative to it, so file-based metadata
           // places its sources by the slot's own place in the tree.
           ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+          ...(parallelRoute.slotTreePositions?.[index] === undefined
+            ? {}
+            : { slotTreePosition: parallelRoute.slotTreePositions[index] }),
         },
       });
     }

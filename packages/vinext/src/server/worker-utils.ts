@@ -166,15 +166,9 @@ export async function resolveStaticAssetSignal(
     fetchAsset(path: string, requestHeaders: Headers | null): Promise<Response>;
   },
 ): Promise<Response | null> {
-  const signal = readStaticFileSignal(signalResponse);
-  if (!signal) return null;
-
-  let assetPath = "/";
-  try {
-    assetPath = decodeURIComponent(signal);
-  } catch {
-    assetPath = signal;
-  }
+  // The signal is the file's URL pathname, which the asset fetch sends as is.
+  const assetPath = readStaticFileSignal(signalResponse);
+  if (!assetPath) return null;
 
   const extraHeaders = buildHeaderRecord(signalResponse, [
     "content-encoding",
@@ -199,20 +193,17 @@ export async function resolveStaticAssetSignal(
 
 /**
  * Retarget a Worker asset request without dropping its conditional/range
- * fields. `headers` replaces the source request's headers with middleware's
- * overrides, so a removed `Range` or replaced validator reaches the asset fetch.
+ * fields. `assetPath` is a URL pathname, which the asset server decodes once
+ * to the file's name. `headers` replaces the source request's headers with
+ * middleware's overrides, so a removed `Range` or replaced validator reaches
+ * the asset fetch.
  */
 export function createStaticAssetRequest(
   assetPath: string,
   sourceRequest: Request,
   headers: Headers | null = null,
 ): Request {
-  // A `?` or `#` in a public file's name would otherwise start the query or
-  // fragment.
-  const assetUrl = new URL(
-    assetPath.replace(/[?#]/g, (character) => encodeURIComponent(character)),
-    sourceRequest.url,
-  );
+  const assetUrl = new URL(assetPath, sourceRequest.url);
   if (sourceRequest.method === "GET" || sourceRequest.method === "HEAD") {
     return headers
       ? new Request(new Request(assetUrl, sourceRequest), { headers })
