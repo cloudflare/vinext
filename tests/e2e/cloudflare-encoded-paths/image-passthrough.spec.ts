@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import path from "node:path";
 
 // This App Router Worker configures no image optimizer. Like the Pages Router
 // Worker and the Node server, it serves an admitted source unoptimized with
@@ -20,6 +22,32 @@ test.describe("/_next/image without an image optimizer", () => {
       "script-src 'none'; frame-src 'none'; sandbox;",
     );
     expect(response.headers()["x-nextjs-cache"]).toBe("MISS");
+  });
+
+  // The source pathname decoded once names the file, as for a direct request,
+  // so this source is public/members%20only/private.png, which middleware
+  // doesn't protect, and never public/members only/private.png.
+  test("serves a source whose name holds a literal percent escape", async ({ request }) => {
+    const publicDir = path.resolve(process.cwd(), "tests/fixtures/cf-app-basic/public");
+    const literalPng = fs.readFileSync(path.join(publicDir, "members%20only/private.png"));
+    expect(
+      literalPng.equals(fs.readFileSync(path.join(publicDir, "members only/private.png"))),
+    ).toBe(false);
+    const direct = await request.get("/members%2520only/private.png");
+    expect(direct.status()).toBe(200);
+    expect(Buffer.from(await direct.body()).equals(literalPng)).toBe(true);
+    const response = await request.get(
+      `/_next/image?url=${encodeURIComponent("/members%2520only/private.png")}&w=64&q=75`,
+      { maxRedirects: 0 },
+    );
+    expect(response.status()).toBe(200);
+    expect(Buffer.from(await response.body()).equals(literalPng)).toBe(true);
+
+    const protectedSource = await request.get(
+      `/_next/image?url=${encodeURIComponent("/members only/private.png")}&w=64&q=75`,
+      { maxRedirects: 0 },
+    );
+    expect(protectedSource.status()).toBe(400);
   });
 
   test("rejects a missing source", async ({ request }) => {

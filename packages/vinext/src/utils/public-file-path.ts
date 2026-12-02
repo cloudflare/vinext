@@ -1,4 +1,4 @@
-import { normalizePathnameForRouteMatch } from "../routing/utils.js";
+import { decodePathDelimiters, normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 /**
  * Key a public file by the normalized pathname a request for it matches with.
@@ -16,4 +16,17 @@ export function publicFileRouteKey(pathname: string): string {
       .map((segment) => encodeURIComponent(segment))
       .join("/"),
   );
+}
+
+/**
+ * The URL pathname of the public file a route key names, which an asset
+ * server decodes exactly once to the file's name. A key's `%` is literal
+ * unless it encodes a path delimiter, so `public/a%20b.txt`, keyed
+ * `/a%20b.txt`, is `/a%2520b.txt` and never resolves to `public/a b.txt`.
+ */
+export function publicFileUrlPath(routeKey: string): string {
+  return routeKey
+    .split("/")
+    .map((segment) => encodeURIComponent(decodePathDelimiters(segment)))
+    .join("/");
 }

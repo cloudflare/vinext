@@ -172,6 +172,20 @@ function encodePathDelimiters(segment: string): string {
   return segment.replace(PATH_DELIMITER_REGEX, (char) => encodeURIComponent(char));
 }
 
+// What encodePathDelimiters produces: an encoded delimiter, or `%25` plus the
+// hex of an escape that was already literal in the segment.
+const ENCODED_PATH_DELIMITER_REGEX = /%(25)?(2f|23|3f|5c)/gi;
+
+/**
+ * Undo encodePathDelimiters, so a decoded route segment yields the literal
+ * text it came from: `C%23.txt` is `C#.txt`, and `a%2523.txt` is `a%23.txt`.
+ */
+export function decodePathDelimiters(segment: string): string {
+  return segment.replace(ENCODED_PATH_DELIMITER_REGEX, (_, literal: string | undefined, hex) =>
+    literal ? `%${hex}` : decodeURIComponent(`%${hex}`),
+  );
+}
+
 /**
  * Decode a filesystem or URL path segment while preserving encoded path delimiters.
  * Mirrors Next.js segment-wise decoding so "%5F" becomes "_" but "%2F" stays "%2F".

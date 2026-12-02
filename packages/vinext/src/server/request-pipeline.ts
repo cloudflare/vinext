@@ -12,6 +12,7 @@ import {
 } from "./http-error-responses.js";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
 import { createStaticFileSignal, type StaticFileSignalContext } from "./static-file-signal.js";
+import { publicFileUrlPath } from "../utils/public-file-path.js";
 
 export {
   getRepeatedSlashRedirect,
@@ -166,7 +167,7 @@ export function resolvePublicFileRoute(options: ResolvePublicFileRouteOptions): 
   }
   const { requestHeaders } = options.middlewareContext;
   return createStaticFileSignal(
-    options.cleanPathname,
+    publicFileUrlPath(options.cleanPathname),
     options.middlewareContext,
     requestHeaders
       ? buildRequestHeadersFromMiddlewareResponse(options.request.headers, requestHeaders)
