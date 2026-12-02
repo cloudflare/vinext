@@ -924,6 +924,42 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(html).not.toContain("alpha-og.png");
   });
 
+  // With no other image to replace them, an unmatched slot's files are still
+  // neither run nor kept: the `__DEFAULT__` node carries none of them.
+  it("never runs or keeps an unmatched slot's only file images", async () => {
+    const generateImageMetadata = vi.fn(() => [{ id: "alpha" }]);
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions: [1],
+      params: {},
+      routeSegments: ["dashboard"],
+      slots: { alpha: { layoutIndex: 0, page: null, routeSegments: null } },
+    }).map((input) => input.head);
+
+    const result = await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: {} }],
+      layoutTreePositions: [1],
+      metadataRoutes: [
+        {
+          ...emptyGeneratedImage("opengraph-image", ["dashboard", "@alpha"]),
+          module: { default: () => null, generateImageMetadata },
+        },
+        slotImage("twitter-image", ["dashboard", "@alpha"], "/alpha-twitter.png"),
+      ],
+      pageModule: { metadata: { title: "Dashboard" } },
+      parallelRoutes,
+      params: {},
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments: ["dashboard"],
+    });
+
+    const html = renderMetadataToHtml(result.metadata as never);
+    expect(html).not.toContain("og:image");
+    expect(html).not.toContain("twitter:image");
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+  });
+
   // @alpha's not-found fills every leaf. @beta's file image merges at @beta's
   // item, after @alpha's leaf and before @beta's own, so it takes the base of
   // @alpha's boundary, not the root's or its own leaf's.
