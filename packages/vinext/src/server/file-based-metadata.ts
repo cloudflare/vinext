@@ -554,10 +554,31 @@ function getSocialImageItem(
   const mergeSource = sources[mergeIndex];
   if (!mergeSource) return { own: -1, next: 0 };
   // A boundary's own files merge with its leaf. Any other image merges at
-  // its own item, before the leaf that stands in for its branch's.
+  // its own item, before the leaf that stands in for its branch's. In a
+  // slot's branch, that item is among the slot's layouts just before it.
   if (mergeSource.fallbackLeaf) {
-    return atLeaf ? { own: mergeIndex, next: mergeIndex + 1 } : { own: -1, next: mergeIndex };
+    if (atLeaf) return { own: mergeIndex, next: mergeIndex + 1 };
+    const previous = sources[mergeIndex - 1];
+    const inSlotLayouts =
+      mergeSource.fallbackLeaf === "slot" &&
+      previous?.slotSegments !== undefined &&
+      !previous.fallbackLeaf &&
+      !previous.unmatchedSlot &&
+      routeSegmentsApply(imageSegments, previous.slotSegments);
+    return inSlotLayouts
+      ? getSocialImageItemAt(mergeIndex - 1, imageSegments, sources)
+      : { own: -1, next: mergeIndex };
   }
+  return getSocialImageItemAt(mergeIndex, imageSegments, sources);
+}
+
+/** getSocialImageItem for a file that merges at or after `mergeIndex`'s source. */
+function getSocialImageItemAt(
+  mergeIndex: number,
+  imageSegments: readonly string[],
+  sources: readonly FileBasedMetadataSource[],
+): { own: number; next: number } {
+  const mergeSource = sources[mergeIndex];
   const slotSegments = mergeSource.slotSegments;
   if (slotSegments) {
     // A slot's sources all sit at its directory: place them by their depth

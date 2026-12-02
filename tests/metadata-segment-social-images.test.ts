@@ -734,6 +734,51 @@ describe("file images of several loader-tree items", () => {
     );
     expect(html).not.toContain("settings-og.png");
   });
+
+  // Next.js collects the slot root as [layout metadata, static files], so
+  // mergeStaticMetadata skips the file for the layout's own images; the
+  // inherited boundary's leaf merges after it without an openGraph.
+  it("keeps a slot-root layout's file out under a deeper slot page in a not-found fallback", async () => {
+    const routeSegments = ["dashboard", "foo"];
+    const layoutTreePositions = [1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        alpha: {
+          layout: { metadata: { openGraph: { images: "/alpha-layout.png" } } },
+          layoutIndex: 0,
+          page: { metadata: { title: "Foo" } },
+          pageTreePosition: 1,
+          routeSegments: ["foo"],
+        },
+      },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Missing" } },
+      boundaryParams: params,
+      boundaryRouteSegments: ["dashboard"],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: { metadataBase: new URL("https://dashboard.example") } }],
+      layoutTreePositions,
+      metadataRoutes: [slotImage("opengraph-image", ["dashboard", "@alpha"], "/alpha-og.png")],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/foo",
+      routePath: "/dashboard/foo",
+      routeSegments,
+    });
+
+    const html = renderMetadataToHtml(metadata as never);
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-layout.png">',
+    );
+    expect(html).not.toContain("alpha-og.png");
+  });
 });
 
 // Next.js's mergeStaticMetadata (lib/metadata/resolve-metadata.ts) skips an
