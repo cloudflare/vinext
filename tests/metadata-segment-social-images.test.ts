@@ -807,8 +807,9 @@ describe("file images of several loader-tree items, edge cases", () => {
     expect(generateImageMetadata).toHaveBeenCalledTimes(1);
   });
 
-  // collectMetadata runs in loader-tree order, so @alpha's generator starts
-  // before @beta's, and the earlier branch's failure is the one reported.
+  // collectMetadata awaits each item in loader-tree order, so @alpha's
+  // generator runs first, its failure is the one reported, and @beta's never
+  // starts.
   it("runs replaced and kept generateImageMetadata in loader-tree order", async () => {
     const calls: string[] = [];
     const failingImage = (slot: string): MetadataFileRoute => ({
@@ -831,7 +832,7 @@ describe("file images of several loader-tree items, edge cases", () => {
         },
       }),
     ).rejects.toThrow("alpha generateImageMetadata failed");
-    expect(calls).toEqual(["alpha", "beta"]);
+    expect(calls).toEqual(["alpha"]);
   });
 
   // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
