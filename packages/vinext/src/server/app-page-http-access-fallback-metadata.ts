@@ -246,6 +246,10 @@ export function resolveHttpAccessFallbackMetadata<TModule extends AppPageHeadMod
     routeSegments: options.routeSegments,
     sources: createHttpAccessFallbackMetadataPlan(options),
     trailingSlash: options.trailingSlash,
+    unmatchedSlotSegments: [
+      ...(options.primaryParallelBranch ? [options.primaryParallelBranch] : []),
+      ...(options.parallelBranches ?? []),
+    ].flatMap(({ head }) => (!head.pageModule && head.slotSegments ? [head.slotSegments] : [])),
   });
 }
 

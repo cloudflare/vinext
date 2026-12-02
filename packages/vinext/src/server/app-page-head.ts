@@ -253,6 +253,8 @@ export type ResolveOrderedAppPageMetadataOptions<
   TModule extends AppPageHeadModule = AppPageHeadModule,
 > = AppPageMetadataOutputOptions & {
   sources: readonly OrderedAppPageMetadataSource<TModule>[];
+  /** The directories of the slots rendering their default (see file-based-metadata). */
+  unmatchedSlotSegments?: readonly (readonly string[])[];
 };
 
 export type ResolveAppPageHeadResult = {
@@ -885,6 +887,7 @@ async function finalizeAppPageMetadata(
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
+  unmatchedSlotSegments?: readonly (readonly string[])[],
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
@@ -899,6 +902,7 @@ async function finalizeAppPageMetadata(
           metadataSources,
           basePath: options.basePath ?? "",
           headDataCache,
+          unmatchedSlotSegments,
         },
       );
     } catch (error) {
@@ -1365,6 +1369,8 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
       metadataSources,
       options,
+      undefined,
+      options.unmatchedSlotSegments,
     );
   });
 }
@@ -1587,6 +1593,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataSources,
       options,
       headDataCache,
+      slots.flatMap((slot) => (slot.unmatchedSlot && slot.slotSegments ? [slot.slotSegments] : [])),
     );
   });
   const viewport = viewportWalk.resolved;

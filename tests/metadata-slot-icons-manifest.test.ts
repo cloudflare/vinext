@@ -455,6 +455,36 @@ describe("an unmatched slot's image files", () => {
     expect(html).toContain(expected);
   });
 
+  it("renders no icon file of the slot in a not-found head", async () => {
+    const params = {};
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: { alpha: { layoutIndex: 1, page: null, routeSegments: null } },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } },
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      layoutTreePositions,
+      metadataRoutes: [metadataFile("icon", ["dashboard", "@alpha"], "/dashboard/alpha-icon.png")],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(renderMetadataToHtml(metadata as never)).not.toContain("alpha-icon.png");
+  });
+
   it("renders the slot's icon once the slot matches", async () => {
     const html = await resolveHead({
       ...dashboard,
