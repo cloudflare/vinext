@@ -149,7 +149,7 @@ import {
   type NextConfigInput,
   type ResolvedNextConfig,
 } from "./config/next-config.js";
-import { loadDotenv } from "./config/dotenv.js";
+import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
@@ -657,6 +657,8 @@ const earlyViteCliInvocation = getViteCliInvocation();
 // The values the early pass loaded, so the config hook can replace them when
 // Vite's resolved envDir is another directory.
 let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
+// The envDirs the config hook has loaded, so a dev server restart reloads them.
+const configHookEnvDirs = new Set<string>();
 const viteCliBuildConfigNodeEnv =
   earlyViteCliInvocation?.command === "build" && process.env.NODE_ENV === "test"
     ? "test"
@@ -3402,7 +3404,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           earlyDotenv = undefined;
         }
-        if (envDir) loadDotenv({ root: envDir, mode });
+        if (envDir) {
+          const preserveSymlinks = config.resolve?.preserveSymlinks;
+          const resolvedEnvDir = resolveProjectDir(envDir, preserveSymlinks);
+          if (configHookEnvDirs.has(resolvedEnvDir)) {
+            // Vite restarts the dev server when a .env file changes, running
+            // this hook again. Drop what an earlier load read from this envDir
+            // (here, the early pass or the CLI), or it would shadow the files'
+            // new values, as if set before vinext loaded.
+            unloadDotenv((dir) => resolveProjectDir(dir, preserveSymlinks) === resolvedEnvDir);
+          }
+          configHookEnvDirs.add(resolvedEnvDir);
+          loadDotenv({ root: envDir, mode });
+        }
         // Build output always receives production defines. Preserve the
         // explicit NODE_ENV=test config-time behavior supported by the previous
         // vinext CLI, independently of Vite's mode.
