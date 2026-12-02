@@ -513,13 +513,21 @@ function isInactiveSlotRoute(
     }
   }
   if (slotIndex === -1) return false;
-  return !sources.some(
-    (source) =>
-      !source.unmatchedSlot &&
-      source.slotSegments !== undefined &&
-      source.slotSegments.length > slotIndex &&
-      routeSegmentsApply(segments, source.slotSegments),
-  );
+  return !sources.some((source) => {
+    // An HTTP-access fallback leaf closing a slot stands in for its page, so
+    // its branch is the slot's directory.
+    const activeSlotSegments =
+      source.fallbackLeaf === "slot"
+        ? source.leafBranchSegments
+        : source.unmatchedSlot || source.fallbackLeaf
+          ? undefined
+          : source.slotSegments;
+    return (
+      activeSlotSegments !== undefined &&
+      activeSlotSegments.length > slotIndex &&
+      routeSegmentsApply(segments, activeSlotSegments)
+    );
+  });
 }
 
 /** Where a file image route merges in loader-tree order (getSocialImageMerge). */

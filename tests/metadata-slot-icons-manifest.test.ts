@@ -3,6 +3,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
 } from "../packages/vinext/src/server/app-page-head.js";
+import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
 import { renderMetadataToHtml } from "../packages/vinext/src/shims/metadata.js";
@@ -240,6 +241,52 @@ describe("icon files of several loader-tree items", () => {
       layoutModules: [{ metadata: {} }, { metadata: {} }],
       metadataRoutes: [icon("beta"), icon("alpha")],
     });
+
+    expect(calls).toEqual(["alpha", "beta"]);
+    expect(html).toContain('<link rel="icon" href="/dashboard/icon/beta"');
+    expect(html).not.toContain("/dashboard/icon/alpha");
+  });
+
+  // A not-found head has no page items: each active slot's branch is closed by
+  // the fallback leaf, which still resolves that slot's files.
+  it("runs every active slot's icon generator in a not-found head", async () => {
+    const calls: string[] = [];
+    const icon = (slot: string) =>
+      generatedIcon("icon", ["dashboard", `@${slot}`], () => {
+        calls.push(slot);
+        return [{ id: slot, size: { width: 16, height: 16 } }];
+      });
+    const params = {};
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: Object.fromEntries(
+        ["alpha", "beta"].map((name) => [
+          name,
+          { layoutIndex: 1, page: { metadata: {} }, routeSegments: [] },
+        ]),
+      ),
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } },
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [{ metadata: {} }, { metadata: {} }],
+      layoutTreePositions,
+      metadataRoutes: [icon("beta"), icon("alpha")],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+    const html = renderMetadataToHtml(metadata as never);
 
     expect(calls).toEqual(["alpha", "beta"]);
     expect(html).toContain('<link rel="icon" href="/dashboard/icon/beta"');
