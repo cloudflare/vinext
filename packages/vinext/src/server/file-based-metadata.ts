@@ -221,11 +221,13 @@ async function resolveBranchImageRoutes(
   cache: FileMetadataHeadDataCache,
 ): Promise<void> {
   const kindOrder = (route: MetadataFileRoute) => BRANCH_IMAGE_KINDS.indexOf(routeKindOf(route));
-  // Within a kind, by path: createStaticMetadataFromRoute sorts each kind's
-  // files with localeCompare, whatever order the scanner found them in.
+  // Within a kind, by name: createStaticMetadataFromRoute sorts each kind's
+  // file paths with localeCompare, whatever order the scanner found them in.
+  // The runtime manifest has no filePath, but in one directory each file's
+  // servedUrl is the same prefix and its name, so it sorts the same way.
   const byKind = [...routes].sort(
     (left, right) =>
-      kindOrder(left) - kindOrder(right) || left.filePath.localeCompare(right.filePath),
+      kindOrder(left) - kindOrder(right) || left.servedUrl.localeCompare(right.servedUrl),
   );
   const directories = new Map<number, MetadataFileRoute[]>();
   for (const route of byKind) {
