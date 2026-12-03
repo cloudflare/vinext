@@ -33,6 +33,8 @@ import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cachea
 import { hasCdnResponsePolicy } from "./cache-control.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { shareIsolatePromise } from "./isolate-shared-promise.js";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 
 type PagesApiRouteConfig = {
   runtime?: string;
@@ -89,12 +91,52 @@ function resolveModuleRuntime(module: PagesApiRouteModule): string | undefined {
   return module.runtime ?? module.config?.runtime;
 }
 
+type PagesApiRouteModuleLoader = () => Promise<PagesApiRouteModule>;
+
 export type PagesApiRouteMatch = {
   params: PagesRequestQuery;
   route: Pick<Route, "pattern"> & {
-    module: PagesApiRouteModule;
+    /** Set once the module has loaded. `null` until then for a lazy route. */
+    module: PagesApiRouteModule | null;
+    loadModule?: PagesApiRouteModuleLoader;
+    /** In-flight load, shared by concurrent first requests. */
+    loading?: Promise<PagesApiRouteModule> | null;
   };
 };
+
+/**
+ * Next.js bundles each API route on its own and loads it on the route's first
+ * request (`requirePage`), so an API module never runs at server startup next
+ * to `_document`, `_app` and the pages. Load the module the same way.
+ *
+ * The import runs outside the request's AsyncLocalStorage scopes: the module
+ * evaluates once per isolate, so module-scope `headers()` or `cookies()` must
+ * not bind to whichever request came first. The in-flight promise is shared
+ * through `shareIsolatePromise` so a cancelled first request on Workers cannot
+ * strand the load for every later request, and a failed load is retried on
+ * the next request.
+ */
+function loadPagesApiRouteModule(
+  route: PagesApiRouteMatch["route"],
+): PagesApiRouteModule | Promise<PagesApiRouteModule> {
+  if (route.module) return route.module;
+  const loadModule = route.loadModule;
+  if (!loadModule) throw new Error(`API route ${route.pattern} has no module`);
+  route.loading ??= shareIsolatePromise(
+    runOutsideRequestScopes(loadModule).then(
+      (module) => {
+        route.module = module;
+        route.loading = null;
+        return module;
+      },
+      (error: unknown) => {
+        route.loading = null;
+        throw error;
+      },
+    ),
+  );
+  return route.loading;
+}
 
 type HandlePagesApiRouteOptions = {
   /**
@@ -186,8 +228,11 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
   const { route, params } = options.match;
 
   try {
-    if (isEdgeApiRouteModule(route.module)) {
-      const handler = route.module.default;
+    // Load inside the error boundary so a module that throws while it
+    // evaluates is reported and answered like a handler error.
+    const module = await loadPagesApiRouteModule(route);
+    if (isEdgeApiRouteModule(module)) {
+      const handler = module.default;
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
@@ -217,13 +262,13 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
 
     // This is redundant at runtime after the edge branch for function exports, but it
     // keeps the Node handler ABI narrowed without a production type assertion.
-    if (!isNodeApiRouteModule(route.module)) {
+    if (!isNodeApiRouteModule(module)) {
       return withInitialResponseHeaders(
         new Response("API route does not export a default function", { status: 500 }),
         options.initialResponseHeaders,
       );
     }
-    const handler = route.module.default;
+    const handler = module.default;
 
     const query = buildPagesApiQuery(options.url, params);
 
@@ -234,7 +279,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // `IncomingMessage` contract. User code can drain them with
     // `for await (const chunk of req)` or stream them with `req.pipe(...)`.
     // See issue #1479.
-    const bodyParserConfig = resolveBodyParserConfig(route.module.config);
+    const bodyParserConfig = resolveBodyParserConfig(module.config);
 
     const body = bodyParserConfig.enabled
       ? await parsePagesApiBody(options.request, bodyParserConfig.sizeLimit)
@@ -264,7 +309,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // never auto-ends — when this flag is set it only suppresses the dev
     // warning and the response is delivered whenever the external resolver
     // (e.g. proxy middleware that attaches its pipe asynchronously) sends it.
-    const externalResolver = route.module.config?.api?.externalResolver || false;
+    const externalResolver = module.config?.api?.externalResolver || false;
 
     const completeHandler = () => {
       // Auto-end if no stream is in progress. Without this guard a handler

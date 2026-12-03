@@ -365,8 +365,8 @@ export async function generateServerEntry(
   );
 
   // Next.js bundles each API route on its own and loads it on its first
-  // request, so API modules never share module-scope state with _document,
-  // _app or the pages. Load them lazily for the same isolation.
+  // request. handlePagesApiRoute loads `loadModule` the same way, so API
+  // modules stay off server startup (server/pages-api-route.ts).
   const apiRouteEntries = apiRoutes.map(
     (r: Route) =>
       `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: null, loadModule: () => import(${JSON.stringify(r.filePath)}) }`,
@@ -848,7 +848,6 @@ export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin,
   ${instrumentationPath ? "await __ensureInstrumentation(ctx);" : ""}
   __registerConfiguredCacheAdapters();
   const match = matchRoute(url, apiRoutes);
-  if (match && match.route.module === null) match.route.module = await match.route.loadModule();
   return __handlePagesApiRoute({
     ctx,
     edgeRuntime,

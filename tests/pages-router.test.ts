@@ -4630,6 +4630,12 @@ describe("Pages Router root component import order", () => {
     return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
   }
 
+  async function liveSideEffectCalls(baseUrl: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/live`);
+    expect(res.status).toBe(200);
+    return /<p id="live-calls">([^<]*)<\/p>/.exec(await res.text())?.[1] ?? "";
+  }
+
   async function requestApiRoute(baseUrl: string): Promise<void> {
     const res = await fetch(`${baseUrl}/api/side-effects`);
     expect(res.status).toBe(200);
@@ -4661,9 +4667,11 @@ describe("Pages Router root component import order", () => {
         throw new Error("Expected production server port");
       }
       const baseUrl = `http://127.0.0.1:${address.port}`;
-      // The API route loads on its first request, so its side effect never
-      // reaches the page even when the API route is requested first.
+      // The API route module loads on its first request, not at startup, so
+      // its side effect never reaches the page's module scope.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page");
       await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,api");
       expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
     } finally {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));

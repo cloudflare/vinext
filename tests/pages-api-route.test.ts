@@ -11,7 +11,10 @@ import {
   type PagesApiRouteMatch,
 } from "../packages/vinext/src/server/pages-api-route.js";
 import { isVinextStreamedApiResponse } from "../packages/vinext/src/server/pages-node-compat.js";
-import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  getRequestExecutionContext,
+  runWithExecutionContext,
+} from "../packages/vinext/src/shims/request-context.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
   FrameworkTracingBackendSpan,
@@ -42,7 +45,7 @@ registerFrameworkTracingIntegration({
   },
 });
 
-type PagesApiRouteModule = PagesApiRouteMatch["route"]["module"];
+type PagesApiRouteModule = NonNullable<PagesApiRouteMatch["route"]["module"]>;
 
 function createMatch(
   handler: PagesApiRouteModule["default"],
@@ -62,6 +65,77 @@ function createMatch(
 }
 
 describe("pages api route", () => {
+  describe("lazy API route modules", () => {
+    function createLazyMatch(loadModule: () => Promise<PagesApiRouteModule>): PagesApiRouteMatch {
+      return { params: {}, route: { pattern: "/api/lazy", module: null, loadModule } };
+    }
+
+    it("loads the module once for concurrent first requests, outside the request context", async () => {
+      const contextsAtLoad: unknown[] = [];
+      let releaseLoad!: () => void;
+      const loadStarted = new Promise<void>((resolve) => {
+        releaseLoad = resolve;
+      });
+      const loadModule = vi.fn(async (): Promise<PagesApiRouteModule> => {
+        contextsAtLoad.push(getRequestExecutionContext());
+        await loadStarted;
+        return { default: (_req, res) => res.json({ ok: true }) };
+      });
+      const match = createLazyMatch(loadModule);
+      const waitUntil = vi.fn();
+      const ctx = { waitUntil, passThroughOnException() {} };
+      const request = () =>
+        handlePagesApiRoute({
+          ctx,
+          match,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
+
+      const responses = [request(), request()];
+      releaseLoad();
+      for (const response of await Promise.all(responses)) {
+        expect(await response.json()).toEqual({ ok: true });
+      }
+      expect(await (await request()).json()).toEqual({ ok: true });
+
+      expect(loadModule).toHaveBeenCalledTimes(1);
+      expect(contextsAtLoad).toEqual([null]);
+      // The shared load is kept alive past a cancelled first request on Workers.
+      expect(waitUntil).toHaveBeenCalled();
+      expect(match.route.loading).toBeNull();
+    });
+
+    it("reports a module that throws while loading and retries it on the next request", async () => {
+      const loadError = new Error("module evaluation failed");
+      const loadModule = vi
+        .fn<() => Promise<PagesApiRouteModule>>()
+        .mockRejectedValueOnce(loadError)
+        .mockResolvedValueOnce({ default: (_req, res) => res.json({ ok: true }) });
+      const match = createLazyMatch(loadModule);
+      const reportRequestError = vi.fn();
+
+      const failed = await handlePagesApiRoute({
+        initialResponseHeaders: new Headers({ "x-from-middleware": "present" }),
+        match,
+        reportRequestError,
+        request: new Request("https://example.com/api/lazy"),
+        url: "/api/lazy",
+      });
+      expect(failed.status).toBe(500);
+      expect(failed.headers.get("x-from-middleware")).toBe("present");
+      expect(reportRequestError).toHaveBeenCalledWith(loadError, "/api/lazy");
+
+      const retried = await handlePagesApiRoute({
+        match,
+        request: new Request("https://example.com/api/lazy"),
+        url: "/api/lazy",
+      });
+      expect(await retried.json()).toEqual({ ok: true });
+      expect(loadModule).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("lets a handler override response headers installed before user code", async () => {
     const response = await handlePagesApiRoute({
       initialResponseHeaders: new Headers({
