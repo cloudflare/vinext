@@ -512,6 +512,26 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/modal"]).toEqual({ __appRouter: true });
   });
 
+  it("marks a Pages route at the static prefix of a dynamic route handler", async () => {
+    const fakeWindow = installModalApp();
+    const { hashRoutePatternParts } =
+      await import("../packages/vinext/src/routing/hashed-route-patterns.js");
+    // app/modal/[id]/route.ts only: no App pages
+    fakeWindow.__VINEXT_LINK_PREFETCH_ROUTES__ = [];
+    (fakeWindow as FakeWindow & Record<string, unknown>).__VINEXT_APP_ROUTE_HANDLERS__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: hashRoutePatternParts(["modal", ":id"]),
+        isDynamic: true,
+      },
+    ];
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/modal");
+
+    expect(Router.components["/modal"]).toEqual({ __appRouter: true });
+  });
+
   it("marks the `as` path when a config rewrite resolves it to a flagged route", async () => {
     installModalApp();
     const Router = (await import("../packages/vinext/src/shims/router.js")).default;

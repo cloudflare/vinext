@@ -182,8 +182,8 @@ async function matchesClientRouterFilter(
  * Record `components[key] = { __appRouter: true }` on the shared Pages Router
  * map when the prefetched `as` URL is an App Router route, or matches Next.js's
  * client router filter (see `client-router-filter.ts`), directly or after a
- * config rewrite. `href` is the browser URL, with the basePath. No-op when the
- * manifest is absent or the URL is external.
+ * config rewrite. `href` is the browser URL, with the basePath. No-op without
+ * App routes or when the URL is external.
  *
  * As in Next.js, an existing entry under the key is never replaced. Next.js
  * keeps the route info of every rendered Pages route under its route, so the
@@ -197,7 +197,14 @@ export async function markAppRouteDetectedOnPrefetch(
   locale?: string | false,
 ): Promise<void> {
   if (typeof window === "undefined") return;
-  if (!window.__VINEXT_LINK_PREFETCH_ROUTES__?.length) return;
+  // Route handlers are App routes too: Next.js builds the filter from every
+  // App path, `route.ts` included.
+  if (
+    !window.__VINEXT_LINK_PREFETCH_ROUTES__?.length &&
+    !window.__VINEXT_APP_ROUTE_HANDLERS__?.length
+  ) {
+    return;
+  }
   const pathname = resolveSameOriginPathname(href, basePath);
   if (pathname === null) return;
 
