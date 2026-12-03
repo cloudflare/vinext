@@ -466,3 +466,94 @@ describe("Pages Router keys the App Router prefetch marker by the `as` path", ()
     expect(getPagesRouterComponentsMap()["/dashboard"]).toBe(loaded);
   });
 });
+
+// Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route/pages-prefetch-as-app-route.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route/pages-prefetch-as-app-route.test.ts
+// The client router filter holds the static prefix of every dynamic App
+// route (packages/next/src/lib/create-client-router-filter.ts), so a Pages
+// route at that prefix matches it too.
+describe("Pages Router prefetch marker follows Next.js's client router filter", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  function installModalApp(): FakeWindow {
+    const fakeWindow = installFakeBrowserGlobals([
+      // app/modal/[id]/page.js
+      { canPrefetchLoadingShell: false, patternParts: ["modal", ":id"], isDynamic: true },
+    ]);
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: [], isDynamic: false },
+      { canPrefetchLoadingShell: false, patternParts: ["modal"], isDynamic: false },
+    ];
+    pagesWindow.__VINEXT_PAGE_LOADERS__ = {
+      "/": () => Promise.resolve({}),
+      "/modal": () => Promise.resolve({}),
+    };
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = ["/", "/modal"];
+    pagesWindow.__VINEXT_PAGES_SSG_PATTERNS__ = [];
+    pagesWindow.__VINEXT_PAGES_SSP_PATTERNS__ = ["/modal"];
+    pagesWindow.__NEXT_DATA__ = { buildId: "test-build", page: "/", props: {}, query: {} };
+    pagesWindow.__VINEXT_CLIENT_REWRITES__ = {
+      afterFiles: [{ source: "/pretty", destination: "/modal" }],
+      beforeFiles: [],
+      fallback: [],
+    };
+    return fakeWindow;
+  }
+
+  it("marks a Pages route at the static prefix of a dynamic App route", async () => {
+    installModalApp();
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/modal");
+
+    expect(Router.components["/modal"]).toEqual({ __appRouter: true });
+  });
+
+  it("marks the `as` path when a config rewrite resolves it to a flagged route", async () => {
+    installModalApp();
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/pretty");
+
+    expect(Router.components["/pretty"]).toEqual({ __appRouter: true });
+  });
+
+  it("does not mark the route of the current page", async () => {
+    const fakeWindow = installModalApp();
+    // loaded at /pretty through the rewrite: the route is /modal
+    fakeWindow.location.pathname = "/pretty";
+    fakeWindow.location.href = "http://localhost/pretty";
+    (fakeWindow as FakeWindow & Record<string, unknown>).__NEXT_DATA__ = {
+      buildId: "test-build",
+      page: "/modal",
+      props: {},
+      query: {},
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/modal");
+
+    expect(Router.components["/modal"]).toBeUndefined();
+  });
+
+  it("hard-navigates when the flagged `href` route is pushed with another `as`", async () => {
+    const fakeWindow = installModalApp();
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/modal");
+
+    void Router.push("/modal", "/pretty");
+    await vi.waitFor(() => expect(fakeWindow.location.assign).toHaveBeenCalledWith("/pretty"));
+  });
+
+  it("hard-navigates when a config rewrite resolves the `as` to the flagged route", async () => {
+    const fakeWindow = installModalApp();
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/modal");
+
+    void Router.push("/pretty");
+    await vi.waitFor(() => expect(fakeWindow.location.assign).toHaveBeenCalledWith("/pretty"));
+  });
+});

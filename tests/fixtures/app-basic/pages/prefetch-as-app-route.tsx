@@ -20,6 +20,22 @@ export default function PrefetchAsAppRoutePage() {
       <Link id="app-link" href="/prefetch-as-app-route?modal=1" as="/about" shallow>
         to app route
       </Link>
+      {/*
+        A Pages route that is the static prefix of the App route
+        app/prefetch-flagged-prefix/[id], so the client router filter flags it.
+      */}
+      <Link id="flagged-link" href="/prefetch-flagged-prefix">
+        to flagged pages route
+      </Link>
+      <button
+        id="push-pretty"
+        onClick={() => void router.push("/prefetch-flagged-prefix", "/prefetch-flagged-pretty")}
+      >
+        push the flagged route as a pretty URL
+      </button>
+      <button id="push-pretty-rewrite" onClick={() => void router.push("/prefetch-flagged-pretty")}>
+        push the rewrite onto the flagged route
+      </button>
     </>
   );
 }

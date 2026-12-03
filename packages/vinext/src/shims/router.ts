@@ -46,6 +46,7 @@ import {
   getAppRouterMarkerKey,
   getPagesRouterComponentsMap,
   hasAppRouterMarker,
+  hasAppRouterMarkers,
   markAppRouteDetectedOnPrefetch,
 } from "./internal/app-route-detection.js";
 import type { PagesRouterComponentsMap } from "./internal/pages-router-components.js";
@@ -100,6 +101,7 @@ import { interpolateDynamicRouteHref, resolveDynamicRouteHref } from "./internal
 import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
 import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
 import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-warning.js";
+import { matchPagesPattern } from "./internal/pages-data-url.js";
 import { getCurrentBrowserLocale } from "./client-locale.js";
 import { getDeploymentId, NEXT_DEPLOYMENT_ID_HEADER } from "../utils/deployment-id.js";
 import type { RequestContext } from "../config/config-matchers.js";
@@ -3789,26 +3791,44 @@ async function performNavigation(
     ? getLocalPathname(resolved)
     : getRelativeUrlPathname(resolved);
   //
-  // A marker can also sit under the `href` route, when an earlier prefetch of
-  // that route marked it (`push("/app-target", "/pretty")` after prefetching
-  // `/app-target`). Next.js checks `this.components[route]` too before
-  // reading its route cache.
-  const hrefRoutePathname = getRelativeUrlPathname(removeNavigationLocalePrefix(resolvedRoute));
-  const hasAppRouteMarker =
-    (markerPathname !== null &&
-      hasAppRouterMarker(getAppRouterMarkerKey(markerPathname, navigationLocale))) ||
-    (hrefRoutePathname !== null && hasAppRouterMarker(removeTrailingSlash(hrefRoutePathname)));
-  if (hasAppRouteMarker) {
-    if (mode === "push") window.location.assign(redirectBrowserHref ?? full);
-    else window.location.replace(redirectBrowserHref ?? full);
-    return new Promise<boolean>(() => {});
-  }
+  // A marker can also sit under the `href` route, when that Pages route
+  // matches the client router filter (`pages/modal.js` next to
+  // `app/modal/[id]/page.js`), and under the Pages route a config rewrite
+  // resolves `as` to. Next.js checks both before reading its route cache.
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
   const hasClientRewrites =
     rewrites &&
     (rewrites.beforeFiles.length > 0 ||
       rewrites.afterFiles.length > 0 ||
       rewrites.fallback.length > 0);
+  let hasAppRouteMarker = false;
+  if (hasAppRouterMarkers()) {
+    const hrefRoutePathname = getRelativeUrlPathname(removeNavigationLocalePrefix(resolvedRoute));
+    hasAppRouteMarker =
+      (markerPathname !== null &&
+        hasAppRouterMarker(getAppRouterMarkerKey(markerPathname, navigationLocale))) ||
+      (hrefRoutePathname !== null && hasAppRouterMarker(removeTrailingSlash(hrefRoutePathname)));
+    if (!hasAppRouteMarker && hasClientRewrites) {
+      const rewrittenHref = (
+        await import("./internal/hybrid-client-route-owner.js")
+      ).resolveHybridClientRewriteHref(full, __basePath);
+      const rewrittenPathname = rewrittenHref === null ? null : getLocalPathname(rewrittenHref);
+      const rewrittenRoute =
+        rewrittenPathname === null
+          ? null
+          : matchPagesPattern(
+              removeNavigationLocalePrefix(rewrittenPathname),
+              window.__VINEXT_PAGE_PATTERNS__ ?? [],
+            );
+      hasAppRouteMarker =
+        rewrittenRoute !== null && hasAppRouterMarker(removeTrailingSlash(rewrittenRoute.pattern));
+    }
+  }
+  if (hasAppRouteMarker) {
+    if (mode === "push") window.location.assign(redirectBrowserHref ?? full);
+    else window.location.replace(redirectBrowserHref ?? full);
+    return new Promise<boolean>(() => {});
+  }
   const hybridOwner =
     hasClientRewrites && hasClientAppRouteManifest()
       ? (await import("./internal/hybrid-client-route-owner.js")).resolveHybridClientRouteOwner(
