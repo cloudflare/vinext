@@ -1357,6 +1357,21 @@ export function buildAppPageElements<
       skippedLayoutIds.add(layoutEntry.id);
     }
   }
+  // Whether a navigation's client holds the layout without `children`, so
+  // that Next.js would render from below it.
+  const omittedChildrenOwnerIdentity =
+    omittedChildrenTreePosition === null
+      ? undefined
+      : segmentPlan.bfcacheSegmentIdentities[
+          layoutEntries.find((entry) => entry.treePosition === omittedChildrenTreePosition)?.id ??
+            ""
+        ];
+  const holdsOmittedChildrenOwner =
+    omittedChildrenOwnerIdentity !== undefined &&
+    options.isRscRequest === true &&
+    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
+    interception === null &&
+    options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) === true;
   const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   const retainedElementIds = new Set<string>();
   const interceptionSourceRetention = options.interceptionSourceRetention ?? null;
@@ -1912,6 +1927,16 @@ export function buildAppPageElements<
             return <SlotComponent {...slotProps} />;
           })();
       if (overrideOrPageComponent) {
+        // Next.js hands its MetadataOutlet to `children` alone, so a layout
+        // without `children` loses the route's metadata errors and redirects
+        // on a full render. A navigation that keeps that layout renders from
+        // below it instead, where each slot it renders gets the outlet.
+        // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/walk-tree-with-flight-router-state.tsx
+        const slotMetadataOutlet =
+          holdsOmittedChildrenOwner &&
+          layoutEntries[targetIndex]?.treePosition === omittedChildrenTreePosition
+            ? streamingMetadataOutlet
+            : null;
         // Named parallel-slot entries flatten the slot page and its layout
         // chain into one wire element. Key only the page leaf so dynamic
         // siblings reset page-local client state while the surrounding slot
@@ -1920,6 +1945,7 @@ export function buildAppPageElements<
           <Fragment key={slotResetKey}>
             {slotElement}
             {slotOverride?.metadataOutlet}
+            {slotMetadataOutlet}
           </Fragment>
         );
       }
@@ -2192,7 +2218,7 @@ export function buildAppPageElements<
       >
         <Slot id={pageElementId} page />
       </LayoutSegmentProvider>
-      {renderElementWithMetadataOutlet ? null : streamingMetadataOutlet}
+      {renderElementWithMetadataOutlet || omittedChildrenSlot ? null : streamingMetadataOutlet}
     </>
   );
 

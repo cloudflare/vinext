@@ -1100,9 +1100,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that
-    // reads it.
+    // reads it. Below a held layout without `children`, a slot also gets the
+    // metadata outlet Next.js hands to the render's first segments, which
+    // only surfaces a head error, so such a route reads them in either case.
     const mountedLayouts =
-      isUncacheableRender &&
+      (isUncacheableRender || route.childrenSlot?.omitted === true) &&
       options.isRscRequest &&
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
