@@ -1206,7 +1206,7 @@ function validatePageRouteConflicts(routes: readonly AppRoute[], appDir: string)
  * keep the generic duplicate-pattern error.
  */
 function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): void {
-  const pagesByPattern = new Map<string, Map<string, string[]>>();
+  const pagesByAppPath = new Map<string, Map<string, string[]>>();
   for (const route of routes) {
     // Match `page.<ext>` rather than the parsed name, so compound
     // pageExtensions such as `page.tsx` (`page.page.tsx`) count too.
@@ -1219,15 +1219,22 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
     if (segments.some((segment) => segment.startsWith("@") || CATCH_ALL_SEGMENT_RE.test(segment))) {
       continue;
     }
-    let pages = pagesByPattern.get(route.pattern);
-    if (!pages) pagesByPattern.set(route.pattern, (pages = new Map()));
+    // Key by Turbopack's AppPath, not the decoded URL pattern: route groups
+    // drop out and `%5F` reads as `_`, but a static `%3Aid` folder stays
+    // distinct from a dynamic `[id]` one.
+    const appPath = segments
+      .filter((segment) => !isRouteGroupName(segment))
+      .map((segment) => segment.replaceAll("%5F", "_"))
+      .join("/");
+    let pages = pagesByAppPath.get(appPath);
+    if (!pages) pagesByAppPath.set(appPath, (pages = new Map()));
     pages.set(route.pagePath, segments);
   }
 
   // Turbopack walks each folder's subfolders in code point order and names
   // the first page it reached and the next one at the same path.
   let conflict: string[][] | null = null;
-  for (const pages of pagesByPattern.values()) {
+  for (const pages of pagesByAppPath.values()) {
     if (pages.size < 2) continue;
     const [first, second] = [...pages.values()].sort(compareSegmentPaths);
     if (!conflict || compareSegmentPaths(first, conflict[0]) < 0) conflict = [first, second];

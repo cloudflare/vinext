@@ -592,6 +592,22 @@ describe("appRouter - route discovery", () => {
     );
   });
 
+  it("doesn't report a static %3Aid folder and a dynamic [id] folder as duplicate pages", async () => {
+    // Turbopack keys its duplicate check by AppPath, where `%3Aid` is a
+    // static segment and `[id]` a dynamic one, so they aren't the same page.
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-conflicting-page-segments-static-dynamic/app",
+      ),
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).not.toContain("two parallel pages");
+  });
+
   it("names the first two of several conflicting pages in code point order", async () => {
     // Turbopack walks folders in code point order, which puts `～` (U+FF5E)
     // before `😀` (U+1F600) even though UTF-16 order doesn't.
