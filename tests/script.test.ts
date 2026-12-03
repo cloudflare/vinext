@@ -384,6 +384,45 @@ describe("Script SSR rendering", () => {
     expect(appendedScripts[0]!.async).toBe(false);
     expect(appendedScripts[0]!.attrs).not.toHaveProperty("async");
   });
+
+  // Ported from Next.js: packages/next/src/client/script.tsx loadScript, which
+  // marks every script it appends with `data-nscript` set to its strategy.
+  it("marks client-loaded scripts with their strategy", () => {
+    const appendedScripts: { attrs: Record<string, string> }[] = [];
+    class MockHTMLElement {}
+    const createScript = () => ({
+      attrs: {} as Record<string, string>,
+      setAttribute(name: string, value: string) {
+        this.attrs[name] = value;
+      },
+      getAttribute(name: string): string | null {
+        return this.attrs[name] ?? null;
+      },
+      addEventListener() {},
+    });
+
+    setGlobalValue("HTMLElement", MockHTMLElement);
+    setGlobalValue("window", {});
+    setGlobalValue("document", {
+      querySelector() {
+        return null;
+      },
+      createElement: createScript,
+      body: {
+        appendChild(element: unknown) {
+          appendedScripts.push(element as { attrs: Record<string, string> });
+        },
+      },
+    });
+
+    handleClientScriptLoad({ src: "/after-interactive.js" });
+    handleClientScriptLoad({ src: "/worker.js", strategy: "worker" });
+
+    expect(appendedScripts.map((script) => script.attrs["data-nscript"])).toEqual([
+      "afterInteractive",
+      "worker",
+    ]);
+  });
 });
 
 // ─── nonce resolution ───────────────────────────────────────────────────
