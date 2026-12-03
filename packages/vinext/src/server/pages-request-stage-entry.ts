@@ -25,7 +25,9 @@ import {
   filterInternalHeaders,
   guardProtocolRelativeUrl,
   haveSameHeaders,
+  canonicalizeRequestPathname,
   canonicalizeRequestUrl,
+  stripRequestUrlFragment,
   withRequestHeaders,
 } from "./request-pipeline.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
@@ -292,9 +294,11 @@ function handleRequest(
   defaultHostRuntime: "node" | "worker",
   assets: VinextAssetFetcher | undefined,
 ): Promise<Response> {
-  // Multi-stage Node adapters can keep a `#fragment` sent on the request line,
-  // and `/%61dmin` must reach middleware and config rules as `/admin`.
-  request = canonicalizeRequestUrl(request);
+  // Multi-stage Node adapters can keep a `#fragment` sent on the request line.
+  // CDN validation receives the request as sent, while middleware, config
+  // rules, and routing see `/%61dmin` as `/admin`.
+  const cdnValidationRequest = stripRequestUrlFragment(request);
+  request = canonicalizeRequestUrl(cdnValidationRequest);
   const url = new URL(request.url);
   const trace = async () => {
     await pagesEntry.__ensureInstrumentation?.(platformCtx);
@@ -302,6 +306,7 @@ function handleRequest(
       callback: () =>
         handleRequestImpl(
           request,
+          cdnValidationRequest,
           env,
           platformCtx,
           dispatchResponseStage,
@@ -324,6 +329,7 @@ function handleRequest(
 
 async function handleRequestImpl(
   request: Request,
+  cdnValidationRequest: Request,
   env: PagesWorkerEnv | undefined,
   platformCtx: PagesWorkerExecutionContext | ExecutionContextLike | undefined,
   dispatchResponseStage: PagesStageRuntimeDispatch,
@@ -366,7 +372,7 @@ async function handleRequestImpl(
     const readinessResponse = createWorkerPrerenderReadinessResponse(ctx, request);
     let didValidateCdnRequest = false;
     if (readinessResponse) {
-      const validationResponse = await validateCdnRequest(request);
+      const validationResponse = await validateCdnRequest(cdnValidationRequest);
       if (validationResponse) return validationResponse;
       didValidateCdnRequest = true;
       // Keep authenticated readiness on the response-stage transport so a
@@ -410,7 +416,7 @@ async function handleRequestImpl(
     };
 
     if (!didValidateCdnRequest) {
-      const cdnValidationResponse = await validateCdnRequest(request);
+      const cdnValidationResponse = await validateCdnRequest(cdnValidationRequest);
       if (cdnValidationResponse) return cdnValidationResponse;
     }
 
@@ -833,6 +839,9 @@ async function handleRequestImpl(
     ): Promise<Response | null> => {
       const sourceUrl = new URL(sourceRequest.url);
       if (guardProtocolRelativeUrl(sourceUrl.pathname, sourceUrl.search)) return null;
+      // Canonicalized like a direct request, so the pipeline's middleware and
+      // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+      sourceUrl.pathname = canonicalizeRequestPathname(sourceUrl.pathname);
       const sourceHadBasePath = !basePath || hasBasePath(sourceUrl.pathname, basePath);
       const sourcePathname = stripBasePath(sourceUrl.pathname, basePath);
       if (isNextDataPathname(sourcePathname)) return null;

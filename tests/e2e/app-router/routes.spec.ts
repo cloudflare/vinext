@@ -242,6 +242,22 @@ test.describe('"use client" page component with usePathname (issue #688)', () =>
     expect(errors.filter((e) => /hydrat/i.test(e))).toEqual([]);
   });
 
+  test("soft-navigates to an unreserved alias with the canonical pathname", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForAppRouterHydration(page);
+
+    await page.evaluate(() => {
+      const router = (window as unknown as { next?: { router?: { push(href: string): void } } })
+        .next?.router;
+      if (!router) throw new Error("window.next App Router is not installed");
+      router.push("/%75se-client-page-pathname?q=soft");
+    });
+
+    await expect(page.locator("#client-page-pathname")).toHaveText("/use-client-page-pathname");
+    await expect(page.locator("#client-page-search-q")).toHaveText("soft");
+    expect(new URL(page.url()).pathname).toBe("/use-client-page-pathname");
+  });
+
   test("useSearchParams works on use client page with query string", async ({ page }) => {
     await page.goto(`${BASE}/use-client-page-pathname?q=test`);
     await waitForAppRouterHydration(page);

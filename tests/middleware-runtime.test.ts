@@ -1240,6 +1240,24 @@ describe("middleware matching for raw data requests", () => {
   });
 });
 
+describe("middleware rewrite to an unreserved-escaped pathname", () => {
+  it("routes the rewrite like a request to its canonical pathname", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await executeMiddleware({
+      isProxy: false,
+      module: {
+        default(request: Request) {
+          return NextResponse.rewrite(new URL("/%61bout/caf%C3%A9?x=%61", request.url));
+        },
+      },
+      request: new Request("http://localhost:3000/start"),
+    });
+
+    expect(result.continue).toBe(true);
+    expect(result.rewriteUrl).toBe("/about/caf%C3%A9?x=%61");
+  });
+});
+
 describe("middleware rewrite carrying x-middleware-next", () => {
   // next-intl's App Router playground proxy builds a rewrite from the headers
   // of the `NextResponse.next()` its i18n middleware returned, so the response

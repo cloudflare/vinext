@@ -77,6 +77,29 @@ test.describe("window.next.router (Pages Router)", () => {
   // Mirrors the access pattern used throughout the Next.js deploy suite,
   // e.g. test/e2e/middleware-general/test/index.test.ts which calls
   // `browser.eval('next.router.push(...)')` to drive client navigations.
+  // `%6E` is an unreserved `n`, so the push routes and commits the static
+  // `/encoded-ssr/new` page rather than its `[slug]` sibling.
+  test("window.next.router.push canonicalizes an unreserved escape", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: string) => Promise<boolean> } };
+      };
+      return w.next.router.push("/encoded-ssr/%6Eew?q=soft");
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    await expect(page.locator("body")).not.toContainText("request-time encoded-ssr");
+    expect(new URL(page.url()).pathname).toBe("/encoded-ssr/new");
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { next: { router: { asPath: string } } }).next.router.asPath,
+      ),
+    ).toBe("/encoded-ssr/new?q=soft");
+  });
+
   test("window.next.router.push triggers a client-side navigation", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);

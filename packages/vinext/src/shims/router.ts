@@ -60,6 +60,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
+  canonicalizeHrefPathname,
   isAbsoluteUrl,
   isAbsoluteOrProtocolRelativeUrl,
   isHashOnlyBrowserUrlChange,
@@ -541,6 +542,13 @@ function resolvePagesUrlPath(formatted: string): string {
 
 function hasUrlObjectAuthority(url: UrlObject): boolean {
   return Boolean(url.host || url.hostname || url.slashes);
+}
+
+function canonicalizeNavigationUrl(url: Url): Url {
+  if (typeof url === "string") return canonicalizeHrefPathname(url);
+  if (!url.pathname || url.protocol || hasUrlObjectAuthority(url)) return url;
+  const pathname = canonicalizeHrefPathname(url.pathname);
+  return pathname === url.pathname ? url : { ...url, pathname };
 }
 
 function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
@@ -3362,6 +3370,9 @@ async function performNavigation(
   // it follows keeps that href, since history moves before the target commits.
   const hydrationHref =
     options?._h === 1 ? (options._vinextHydrationHref ?? window.location.href) : undefined;
+  // Route and display the canonical pathname, as the server does.
+  url = canonicalizeNavigationUrl(url);
+  if (as) as = canonicalizeNavigationUrl(as);
   const inputHref = resolveUrl(url);
   const sameOriginPath = isAbsoluteUrl(inputHref) ? toSameOriginPath(inputHref) : null;
   const origin = getWindowOrigin();
@@ -3422,9 +3433,10 @@ async function performNavigation(
 
   const isHydrationQueryUpdate = options?._h === 1;
   const navigationLocale = resolveTransitionLocale(options?.locale);
-  const urlForResolution = isQueryOnlyString
-    ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
-    : url;
+  const urlForResolution =
+    isQueryOnlyString && typeof url === "string"
+      ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
+      : url;
   const unlocalizedRouteHref = resolveRelativeRoutePath(resolveUrl(urlForResolution));
   const localRouteHref = isExternalUrl(unlocalizedRouteHref)
     ? toSameOriginAppPath(unlocalizedRouteHref, __basePath)

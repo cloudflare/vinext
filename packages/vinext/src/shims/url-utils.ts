@@ -4,6 +4,7 @@
  * Used by link.tsx, app-router-navigation.ts, and router.ts to normalize
  * same-origin absolute URLs to local paths for client-side navigation.
  */
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { hasBasePath, stripBasePath } from "../utils/base-path.js";
 
 // Mirrors Next.js's absolute URL classification:
@@ -204,12 +205,35 @@ export function resolveRelativeHref(href: string, currentUrl?: string, basePath 
   }
 }
 
+const URL_ORIGIN_RE = /^[a-z][a-z\d+\-.]*:\/\/[^/?#]*/i;
+
+/**
+ * Decode percent-encoded unreserved characters in the pathname of a local or
+ * same-origin href, as the server does for every request, so
+ * `router.push("/%61bout")` routes and commits `/about` like a document
+ * request to it would. Other hrefs are returned unchanged.
+ */
+export function canonicalizeHrefPathname(href: string): string {
+  if (!href.includes("%") || href.startsWith("//")) return href;
+  let start = 0;
+  if (isAbsoluteUrl(href)) {
+    const origin = URL_ORIGIN_RE.exec(href);
+    if (!origin || toSameOriginPath(href) === null) return href;
+    start = origin[0].length;
+  }
+  const queryOrHash = href.slice(start).search(/[?#]/);
+  const end = queryOrHash === -1 ? href.length : start + queryOrHash;
+  const pathname = href.slice(start, end);
+  const canonical = decodePercentEncodedUnreserved(pathname);
+  return canonical === pathname ? href : href.slice(0, start) + canonical + href.slice(end);
+}
+
 /**
  * Convert a local navigation target into the browser URL that should be used
  * for history entries, fetches, and onNavigate callbacks.
  */
 export function toBrowserNavigationHref(href: string, currentUrl?: string, basePath = ""): string {
-  const resolved = resolveRelativeHref(href, currentUrl, basePath);
+  const resolved = canonicalizeHrefPathname(resolveRelativeHref(href, currentUrl, basePath));
 
   if (!basePath) {
     return withBasePath(resolved, basePath);

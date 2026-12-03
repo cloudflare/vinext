@@ -44,6 +44,7 @@ export function __ensureInstrumentation() {
 export const pageRoutes = [];
 export const getRuntimePageDataKind = () => "static";
 export async function renderPage(request, _resolvedUrl, _route, ctx) {
+  (globalThis.__vinextRenderedUrls ??= []).push(request.url);
   const state = ctx[CACHEABILITY_REQUEST_STATE];
   if (state) {
     state.route = { kind: "pages-page", pattern: "/page" };
@@ -68,6 +69,10 @@ export function registerConfiguredCacheAdapters() {
     async get() { return null; },
     async revalidateTag() {},
     async set() {},
+    validateRequest(request) {
+      (globalThis.__vinextValidatedUrls ??= []).push(request.url);
+      return null;
+    },
   });
 }
 `,
@@ -197,6 +202,24 @@ describe("Pages Router production Worker readiness", () => {
       );
       expect(dynamic.headers.get("cache-control")).toContain("no-store");
       await expect(dynamic.text()).resolves.toBe("page");
+
+      // CDN validation receives the request as sent, while the pipeline
+      // renders the canonical pathname of an unreserved escape.
+      const globals = globalThis as {
+        __vinextRenderedUrls?: string[];
+        __vinextValidatedUrls?: string[];
+      };
+      globals.__vinextRenderedUrls = [];
+      globals.__vinextValidatedUrls = [];
+      const encoded = await entry.default.fetch(
+        new Request("https://example.com/%70age", { headers: { Accept: "text/html" } }),
+        undefined,
+        { waitUntil() {} },
+      );
+      expect(encoded.headers.get("cache-control")).toBe("s-maxage=60");
+      await expect(encoded.text()).resolves.toBe("page");
+      expect(globals.__vinextValidatedUrls).toEqual(["https://example.com/%70age"]);
+      expect(globals.__vinextRenderedUrls).toEqual(["https://example.com/page"]);
 
       // Without an ASSETS binding a client build file falls through to
       // routing, so its response still passes through admission.

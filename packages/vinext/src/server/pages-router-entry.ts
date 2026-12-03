@@ -23,6 +23,7 @@ import {
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
   canonicalizeRequestUrl,
+  stripRequestUrlFragment,
 } from "./request-pipeline.js";
 import { validateCdnRequest } from "./cache-control.js";
 import { notFoundResponse } from "./http-error-responses.js";
@@ -106,7 +107,8 @@ async function handleSingleStageRequest(
     const cacheability = await import("./cacheability-request.js");
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
-      request,
+      // Admit the pathname the request stage routes, so `/%61bout` is `/about`.
+      canonicalizeRequestUrl(request),
       __cacheabilityManifest,
       pagesRequestStageBuildId,
       requiresCompletedResponseAdmission,
@@ -137,9 +139,10 @@ export default {
     // Nitro's Node server takes request.url's origin from an absolute-form
     // request target, which `vinext start` 404s before routing.
     if (isSrvxAbsoluteFormTarget(request)) return Promise.resolve(notFoundResponse());
-    // Node hosts such as srvx keep a fragment sent on the request line, and
-    // `/%61dmin` must reach middleware and config rules as `/admin`.
-    const strippedRequest = canonicalizeRequestUrl(request);
+    // Node hosts such as srvx keep a fragment sent on the request line. The
+    // request stage canonicalizes the pathname after CDN validation, which
+    // receives the request as sent.
+    const strippedRequest = stripRequestUrlFragment(request);
     const handle = () => handleSingleStageRequest(strippedRequest, env, ctx);
     return ctx && typeof ctx.waitUntil === "function"
       ? runWithExecutionContext(ctx as ExecutionContextLike, handle)

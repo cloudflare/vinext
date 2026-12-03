@@ -1,7 +1,10 @@
 import "./server-globals.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { normalizeHost } from "../config/request-context.js";
-import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import {
+  canonicalizeLocalDestination,
+  normalizePathnameForRouteMatchStrict,
+} from "../routing/utils.js";
 import path from "pathslash";
 import {
   getRequestExecutionContext,
@@ -802,7 +805,9 @@ async function executeMiddlewareModule(
         const rewritePathname = options.basePath
           ? stripBasePath(rewriteParsed.pathname, options.basePath)
           : rewriteParsed.pathname;
-        rewritePath = rewritePathname + rewriteParsed.search;
+        // Routed like a request to it, whose unreserved escapes are decoded
+        // at the request boundary, so a rewrite to `/%61bout` is `/about`.
+        rewritePath = canonicalizeLocalDestination(rewritePathname) + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params
         // into the upstream URL.

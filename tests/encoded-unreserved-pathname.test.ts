@@ -94,6 +94,24 @@ function defineCanonicalPathnameTests(target: Target): void {
     }
   });
 
+  it.runIf(target.mode === "production")(
+    "runs middleware on the canonical pathname of an image source",
+    async () => {
+      const image = (source: string) =>
+        get(`/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+
+      const allowed = await image("/%75ser-content/pixel.png");
+      expect(allowed.status).toBe(200);
+      expect(allowed.headers.get("content-type")).toBe("image/png");
+
+      for (const source of ["/members/photo.png", "/%6Dembers/photo.png", "/members/photo%2Epng"]) {
+        expect((await get(source)).status).toBe(403);
+        const response = await image(source);
+        expect({ source, status: response.status }).toEqual({ source, status: 400 });
+      }
+    },
+  );
+
   it("still resolves other catch-all paths and keeps their params", async () => {
     const response = await get("/%70ublic/caf%C3%A9");
     expect(response.status).toBe(200);
