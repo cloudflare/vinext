@@ -1089,6 +1089,91 @@ describe("App Router Production server (startProdServer)", () => {
     await fullPrefetch.body?.cancel();
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-validation/validation.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/app-validation/validation.test.ts
+  describe("Next.js RSC request validation", () => {
+    // Next.js's own `_rsc` hashes (packages/next/src/shared/lib/router/utils/
+    // cache-busting-search-param.ts) for a request that sends only a state tree.
+    const nextCacheBustingInput = (stateTree: string) => `0,0,${stateTree},0`;
+    const nextSha256Hash = (stateTree: string) =>
+      createHash("sha256")
+        .update(nextCacheBustingInput(stateTree))
+        .digest()
+        .subarray(0, 12)
+        .toString("base64url");
+    const nextLegacyHash = (stateTree: string) => {
+      let hash = 5381;
+      for (const char of nextCacheBustingInput(stateTree)) {
+        hash = ((hash << 5) + hash + char.charCodeAt(0)) & 0xffffffff;
+      }
+      return (hash >>> 0).toString(36).slice(0, 5);
+    };
+
+    it("fails an RSC render whose router state tree is invalid", async () => {
+      for (const [stateTree, status] of [
+        [JSON.stringify(["", ""]), 500],
+        [JSON.stringify(["", {}]), 200],
+        [encodeURIComponent(JSON.stringify(["", { children: ["__PAGE__", {}] }])), 200],
+        ["not json", 500],
+        [encodeURIComponent(JSON.stringify(["", {}, null, null, null, "", "extra"])), 500],
+      ] as const) {
+        const headers = new Headers({ RSC: "1", "Next-Router-State-Tree": stateTree });
+        const url = await createRscRequestUrl("/dynamic-test", headers);
+        const res = await fetch(`${baseUrl}${url}`, { headers, redirect: "manual" });
+        expect({ stateTree, status: res.status }).toEqual({ stateTree, status });
+        await res.body?.cancel();
+      }
+
+      // vinext's client sends its own prefetch state in the same header.
+      const prefetchHeaders = createRscRequestHeaders({
+        includePrefetchHeader: false,
+        prefetchRouterState: { pathAndSearch: "/", routeId: "route:/" },
+      });
+      const prefetchUrl = await createRscRequestUrl("/dynamic-test", prefetchHeaders);
+      const prefetch = await fetch(`${baseUrl}${prefetchUrl}`, {
+        headers: prefetchHeaders,
+        redirect: "manual",
+      });
+      expect(prefetch.status).toBe(200);
+      await prefetch.body?.cancel();
+    });
+
+    it("accepts the _rsc hashes a Next.js client computes", async () => {
+      const stateTree = "%5B%22%22%2C%7B%7D%5D";
+      for (const hash of [nextLegacyHash(stateTree), nextSha256Hash(stateTree)]) {
+        const res = await fetch(`${baseUrl}/dynamic-test?_rsc=${hash}`, {
+          headers: { RSC: "1", "Next-Router-State-Tree": stateTree },
+          redirect: "manual",
+        });
+        expect(res.status).toBe(200);
+        await res.body?.cancel();
+
+        // Next.js's layout leaves out vinext's own selector headers, so it
+        // doesn't cover a request that sends one.
+        const withSlots = await fetch(`${baseUrl}/dynamic-test?_rsc=${hash}`, {
+          headers: {
+            RSC: "1",
+            "Next-Router-State-Tree": stateTree,
+            "X-Vinext-Mounted-Slots": "slot:modal:/",
+          },
+          redirect: "manual",
+        });
+        expect(withSlots.status).toBe(307);
+        await withSlots.body?.cancel();
+      }
+
+      // A value with a `,` could be read in another position of Next.js's
+      // layout, so its hash names more than one header set.
+      const ambiguousTree = JSON.stringify(["", {}]);
+      const ambiguous = await fetch(
+        `${baseUrl}/dynamic-test?_rsc=${nextSha256Hash(ambiguousTree)}`,
+        { headers: { RSC: "1", "Next-Router-State-Tree": ambiguousTree }, redirect: "manual" },
+      );
+      expect(ambiguous.status).toBe(307);
+      await ambiguous.body?.cancel();
+    });
+  });
+
   it("does not reuse cached HTML across requests with different CSP nonces", async () => {
     const firstRes = await fetch(`${baseUrl}/revalidate-test?csp-nonce=first`);
     expect(firstRes.status).toBe(200);
