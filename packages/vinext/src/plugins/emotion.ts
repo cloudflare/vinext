@@ -220,7 +220,7 @@ function createOptimizeDepsPlugin(
         JSON.stringify([
           transpilePackages,
           options.getEmotion(),
-          options.loader.getCompilerOptions().jsxImportSource,
+          options.loader.getCompilerOptions(),
         ]),
       )
       .digest("hex")
@@ -254,13 +254,18 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
     },
     configResolved(config) {
       configureContext(context, config);
-      const clientOptimizeDeps = config.environments.client?.optimizeDeps;
-      if (!context.development || !clientOptimizeDeps || !options.getEmotion()) return;
-      // The browser imports the JSX runtime the pragma selects (tsconfig's
+      if (!context.development || !options.getEmotion()) return;
+      // Modules import the JSX runtime the pragma selects (tsconfig's
       // `jsxImportSource`, else emotion's), which the dependency scan never
       // sees: it compiles JSX with the default runtime and does not read a
       // custom `typescript.tsconfigPath`. Without these includes the first
-      // page load would find it and re-optimize, reloading the page.
+      // request would find it and re-optimize, reloading the page. Only
+      // optimizers that discover dependencies get them (the browser's, a
+      // Worker's), not Node SSR's, which loads dependencies as externals.
+      const optimizers = Object.entries(config.environments)
+        .filter(([name, environment]) => name !== "rsc" && !environment.optimizeDeps.noDiscovery)
+        .map(([, environment]) => environment.optimizeDeps);
+      if (optimizers.length === 0) return;
       options.loader.setProjectRoot(context.root);
       const importSource =
         options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
@@ -268,9 +273,11 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
       // Node's CommonJS conditions, which an ESM-only runtime does not export.
       const runtimePackage = packageNameFromSpecifier(importSource);
       if (!runtimePackage || !isPackageInstalled(context.root, runtimePackage)) return;
-      for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
-        if (clientOptimizeDeps.include?.includes(id)) continue;
-        (clientOptimizeDeps.include ??= []).push(id);
+      for (const optimizeDeps of optimizers) {
+        for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
+          if (optimizeDeps.include?.includes(id)) continue;
+          (optimizeDeps.include ??= []).push(id);
+        }
       }
     },
     configEnvironment(name, config) {

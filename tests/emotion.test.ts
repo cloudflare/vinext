@@ -438,19 +438,20 @@ describe("vinext:emotion", () => {
 
     // The name reads the tsconfig of Vite's `root`, which `configEnvironment`
     // sees before `configResolved`.
-    const rootName = (jsxImportSource: string) => {
+    const rootName = (compilerOptions: Record<string, unknown>) => {
       const root = createProjectRoot();
-      fs.writeFileSync(
-        path.join(root, "tsconfig.json"),
-        JSON.stringify({ compilerOptions: { jsxImportSource } }),
-      );
+      fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions }));
       const plugin = createEmotionPlugin(pluginOptions(["@acme/ui"]));
       (plugin.config as (config: unknown) => void)({ root });
       const config = { optimizeDeps: { rolldownOptions: { plugins: [] as { name: string }[] } } };
       (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
       return config.optimizeDeps.rolldownOptions.plugins[0].name;
     };
-    expect(rootName("preact")).not.toBe(rootName("theme-ui"));
+    expect(rootName({ jsxImportSource: "preact" })).not.toBe(
+      rootName({ jsxImportSource: "theme-ui" }),
+    );
+    // Every tsconfig option the transform reads changes its output.
+    expect(rootName({ experimentalDecorators: true })).not.toBe(rootName({}));
 
     const { filter, handler } = optimizer.transform;
     expect(filter.id.test("/app/node_modules/@acme/ui/dist/index.jsx")).toBe(true);
@@ -529,17 +530,29 @@ describe("vinext:emotion", () => {
       command: "serve" | "build",
       tsconfigPath?: string,
     ) => {
+      type OptimizeDeps = { include?: string[]; noDiscovery?: boolean };
       const config = {
         root,
         command,
-        environments: { client: { optimizeDeps: {} as { include?: string[] } } },
+        environments: {
+          client: { optimizeDeps: {} as OptimizeDeps },
+          rsc: { optimizeDeps: {} as OptimizeDeps },
+          ssr: { optimizeDeps: { noDiscovery: true } as OptimizeDeps },
+          worker: { optimizeDeps: {} as OptimizeDeps },
+        },
       };
       const plugin = createEmotionPlugin({
         loader: createNextSwcLoader(root, { getTsconfigPath: () => tsconfigPath }),
         getEmotion: () => emotion,
       });
       (plugin.configResolved as (config: unknown) => void)(config);
-      return config.environments.client.optimizeDeps.include;
+      const { client, rsc, ssr, worker } = config.environments;
+      // A Worker's optimizer discovers dependencies like the browser's; Node
+      // SSR's does not, and the RSC layer never uses the runtime.
+      expect(worker.optimizeDeps.include).toEqual(client.optimizeDeps.include);
+      expect(ssr.optimizeDeps.include).toBeUndefined();
+      expect(rsc.optimizeDeps.include).toBeUndefined();
+      return client.optimizeDeps.include;
     };
 
     expect(configure(true, "serve")).toEqual([
