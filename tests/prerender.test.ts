@@ -1542,8 +1542,8 @@ describe("prerenderApp — default mode (app-basic)", () => {
     expect(html).not.toContain('id="search-params-value"');
   });
 
-  it("renders revalidate=Infinity page as static", () => {
-    const r = findRoute(results, "/revalidate-infinity-test");
+  it("renders revalidate=false page as static", () => {
+    const r = findRoute(results, "/revalidate-false-test");
     expect(r).toMatchObject({ status: "rendered", revalidate: false });
   });
 

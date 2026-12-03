@@ -1703,20 +1703,20 @@ describe("App Router Production server (startProdServer)", () => {
     expect(ts2).toBe(ts1);
   });
 
-  // Regression test for issue 1487 — App Router page-segment `revalidate = Infinity`
-  // (and `revalidate = false`) should produce a stable cached response. Two
+  // Regression test for issue 1487 — an indefinite App Router page-segment
+  // `revalidate` should produce a stable cached response. Two
   // requests must return identical HTML bytes; the first MISS render writes
   // to the cache and the second is a HIT. This was historically broken
   // because `resolveAppPageCacheControl` rejected non-finite revalidate
   // intervals, so indefinite-cache pages re-rendered on every request.
-  it("export const revalidate = Infinity: second request is a HIT with identical HTML", async () => {
-    const res1 = await fetch(`${baseUrl}/revalidate-infinity-test`);
+  it("export const revalidate = false: second request is a HIT with identical HTML", async () => {
+    const res1 = await fetch(`${baseUrl}/revalidate-false-test`);
     expect(res1.status).toBe(200);
     const html1 = await res1.text();
     const ts1 = html1.match(/data-testid="timestamp">(?:<!--[^>]*-->)*\s*(\d+)\s*</)?.[1];
     expect(ts1).toBeTruthy();
 
-    const res2 = await fetch(`${baseUrl}/revalidate-infinity-test`);
+    const res2 = await fetch(`${baseUrl}/revalidate-false-test`);
     expect(res2.status).toBe(200);
     const html2 = await res2.text();
     const ts2 = html2.match(/data-testid="timestamp">(?:<!--[^>]*-->)*\s*(\d+)\s*</)?.[1];
