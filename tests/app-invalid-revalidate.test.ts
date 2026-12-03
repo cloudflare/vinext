@@ -161,11 +161,23 @@ describe("app segment revalidate validation", () => {
     );
   });
 
-  it("adds the owner default of a slot intercept, but not the other slots' matched defaults", () => {
+  it("adds a slot intercept's owner default, but not matched slots' or route handlers' defaults", () => {
     const defaults = collectAppDefaultSegmentPaths(
       [
         {
+          pagePath: null,
+          routePath: "/root/app/api/route.ts",
+          parallelSlots: [
+            {
+              pagePath: null,
+              defaultPath: "/root/app/api/@modal/default.tsx",
+              interceptingRoutes: [],
+            },
+          ],
+        },
+        {
           pagePath: "/root/app/feed/page.tsx",
+          routePath: null,
           parallelSlots: [
             {
               pagePath: null,
@@ -185,7 +197,9 @@ describe("app segment revalidate validation", () => {
     expect([...defaults]).toEqual(["/root/app/feed/default.tsx"]);
   });
 
-  it("builds when only unrendered default files have an invalid revalidate", async () => {
+  // Also a route handler's slot default, and `robots`/`manifest` files inside
+  // a route group or slot, none of which Next checks.
+  it("builds when only files Next doesn't check have an invalid revalidate", async () => {
     await expect(
       buildAppFixture(fixtureDir("app-revalidate-imported-default")),
     ).resolves.toBeTypeOf("string");

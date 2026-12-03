@@ -226,7 +226,11 @@ import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-co
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
-import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
+import {
+  invalidateMetadataFileCache,
+  METADATA_FILE_MAP,
+  scanMetadataFiles,
+} from "./server/metadata-routes.js";
 
 import {
   runPagesRequest,
@@ -2454,8 +2458,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     }
     // Next re-exports a dynamic metadata route's config (sitemap.ts,
     // robots.ts, icon.tsx, ...) into an App Route, so it's checked too.
+    // `robots` and `manifest` are metadata routes only directly under `app/`,
+    // as in Next's isMetadataRouteFile(), not inside a route group or slot.
     const metadataRoute = scanMetadataFiles(appDir, fileMatcher.extensions).find(
-      (route) => route.isDynamic && route.filePath === modulePath,
+      (route) =>
+        route.isDynamic &&
+        route.filePath === modulePath &&
+        (METADATA_FILE_MAP[route.type]?.nestable !== false || path.dirname(modulePath) === appDir),
     );
     if (metadataRoute) {
       validateAppSegmentRevalidate(code, appDir, modulePath, check, metadataRoute.servedUrl);

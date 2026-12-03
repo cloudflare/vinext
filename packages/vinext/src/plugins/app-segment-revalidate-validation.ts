@@ -296,6 +296,7 @@ export function isAppSegmentConfigFile(
 
 type AppDefaultRoute = {
   pagePath: string | null;
+  routePath: string | null;
   parallelSlots: readonly {
     pagePath: string | null;
     defaultPath: string | null;
@@ -312,6 +313,9 @@ type AppDefaultRoute = {
  *   default, or the children default of a slot sub-route);
  * - the default of a slot the route doesn't match;
  * - the owner's default, which a slot intercept renders in its children.
+ *
+ * A route handler's record is skipped: Next's collectAppRouteSegments()
+ * checks only the handler module, not the slots around it.
  */
 export function collectAppDefaultSegmentPaths(
   routes: readonly AppDefaultRoute[],
@@ -319,6 +323,7 @@ export function collectAppDefaultSegmentPaths(
 ): Set<string> {
   const paths = new Set<string>();
   for (const route of routes) {
+    if (route.routePath) continue;
     if (route.pagePath && isDefaultFile(route.pagePath)) paths.add(route.pagePath);
     for (const slot of route.parallelSlots) {
       if (slot.defaultPath && !slot.pagePath) paths.add(slot.defaultPath);
