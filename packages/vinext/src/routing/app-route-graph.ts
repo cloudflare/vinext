@@ -212,12 +212,6 @@ export type AppRoute = {
     declared?: true;
   };
   /**
-   * Set on a layout-only route (a layout whose slot page matches its own URL,
-   * with no page or default of its own) whose directory declares ordinary
-   * route content, as `childrenSlot.declared` does for a slot sub-route.
-   */
-  childrenDeclared?: true;
-  /**
    * Interception markers not wrapped in an `@slot` directory.
    * On soft-nav, the intercepting page replaces the entire page response.
    * Empty array when there are no sibling-style interception markers.
@@ -1126,13 +1120,6 @@ export async function buildAppRouteGraph(
       continue;
     }
 
-    if (
-      route.pagePath === null &&
-      route.parallelSlots.some((slot) => slot.pagePath) &&
-      hasDeclaredChildrenSlot(routeDir, scanMatcher)
-    ) {
-      route.childrenDeclared = true;
-    }
     routes.push(route);
     routePatterns.add(route.pattern);
   }
@@ -1348,7 +1335,16 @@ function discoverSlotSubRoutes(
       }
     }
 
-    if (subPathMap.size === 0) continue;
+    // A layout-only route whose own slot page matches its URL is a slot route
+    // of the family too: its `children` is unmatched there, as on a slot
+    // sub-route, while its ordinary pages hold the same children slot.
+    const ownsSlotRootPage =
+      !parentRoute.pagePath &&
+      !ghostParents.includes(parentRoute) &&
+      parentRoute.parallelSlots.some(
+        (slot) => path.dirname(slot.ownerDir) === parentPageDir && slot.pagePath,
+      );
+    if (subPathMap.size === 0 && !ownsSlotRootPage) continue;
 
     const childrenOwnerTreePath = parentRoute.parallelSlots.find(
       (slot) => path.dirname(slot.ownerDir) === parentPageDir,
@@ -1420,6 +1416,15 @@ function discoverSlotSubRoutes(
     const childrenFallback = childrenDefault ?? childrenCatchAll;
     const childrenDeclared =
       childrenFallback === null && hasDeclaredChildrenSlot(parentPageDir, matcher);
+    if (ownsSlotRootPage) {
+      parentRoute.childrenSlot = {
+        id: childrenSlotId,
+        ownerTreePath: childrenOwnerTreePath,
+        state: "unmatched",
+        synthetic: true,
+        ...(hasDeclaredChildrenSlot(parentPageDir, matcher) ? { declared: true as const } : {}),
+      };
+    }
 
     for (const { rawSegments, converted: convertedSubRoute, slotPages } of subPathMap.values()) {
       const {
