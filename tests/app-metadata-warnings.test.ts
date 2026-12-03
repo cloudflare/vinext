@@ -200,6 +200,7 @@ describe("createAppMetadataWarnings", () => {
     // the fork, and logs the selected branch's once it resolves.
     // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
     try {
       const prepared = prepareAppPageHead<Record<string, unknown>>({
         layoutModules: [{ metadata: { title: "Root" } }],
@@ -232,6 +233,7 @@ describe("createAppMetadataWarnings", () => {
         expect.stringContaining("Unsupported metadata themeColor"),
       ]);
     } finally {
+      vi.unstubAllEnvs();
       warn.mockRestore();
     }
   });

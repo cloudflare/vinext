@@ -2232,6 +2232,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   const segmentSearchParamsObserver = (segment: AppPageHeadSegment<AppPageHeadModule>) =>
     segment.page && !segment.defaultPage ? options.searchParamsObserver : undefined;
   const usesParallelPlan =
+    // A build-time define, so a build without the flag drops the per-branch
+    // head code below.
+    Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA) &&
     options.parallelRouteMetadata &&
     slots.length > 0 &&
     hiddenBranches.length === 0 &&

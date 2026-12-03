@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   collectAppPageSearchParams,
   prepareAppPageHead,
@@ -3000,6 +3000,13 @@ describe("app page head resolution", () => {
 // branch on its own and shows one branch's head.
 // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
 describe("app page head resolution with parallelRouteMetadata", () => {
+  // The build-time define a `parallelRouteMetadata: true` build sets.
+  beforeEach(() => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
   type HeadModule = Record<string, unknown>;
   type SlotOptions = {
     configLayouts?: HeadModule[];
