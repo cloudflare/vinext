@@ -2131,6 +2131,24 @@ export function buildAppPageElements<
       );
     }
 
+    // Next.js passes a segment's error.tsx to the LayoutRouter of every
+    // parallel route of that segment, not only `children`, so the owning
+    // segment's error boundary catches a named slot's errors inside the
+    // layout rendering it. Only its not-found, forbidden and unauthorized
+    // files are reserved for `children`.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+    const ownerErrorComponent = getErrorBoundaryExport(
+      errorEntriesByTreePosition.get(ownerTreePosition)?.errorModule ??
+        layoutEntriesByTreePosition.get(ownerTreePosition)?.errorModule,
+    );
+    if (ownerErrorComponent) {
+      slotElement = (
+        <ErrorBoundary resetKey={slotResetKey} fallback={ownerErrorComponent}>
+          {slotElement}
+        </ErrorBoundary>
+      );
+    }
+
     elements[slotId] = renderAfterAppDependencies(slotElement, [
       ...(pageRenderDependency ? [pageRenderDependency] : []),
       ...(targetIndex >= 0 ? (slotDependenciesByLayoutIndex[targetIndex] ?? []) : []),
