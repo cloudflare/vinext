@@ -549,6 +549,22 @@ describe("appRouter - route discovery", () => {
     );
   });
 
+  it("doesn't report an @children page as a duplicate ordinary page", async () => {
+    // Turbopack's page_path_except_parallel skips parallel segments, and
+    // webpack ignores duplicate app paths containing `@`.
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-conflicting-page-segments-children-slot/app",
+      ),
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).not.toContain("two parallel pages");
+  });
+
   it("treats a static folder ending in + as a page segment, not a catch-all", async () => {
     invalidateAppRouteCache();
     await expect(

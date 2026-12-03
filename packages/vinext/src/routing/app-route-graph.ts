@@ -1212,6 +1212,17 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
     // Match `page.<ext>` rather than the parsed name, so compound
     // pageExtensions such as `page.tsx` (`page.page.tsx`) count too.
     if (!route.pagePath || !path.basename(route.pagePath).startsWith("page.")) continue;
+    // Like Turbopack's page_path_except_parallel (and webpack, which ignores
+    // duplicate app paths containing `@`), pages under a parallel directory,
+    // including `@children`, aren't ordinary duplicate pages.
+    if (
+      path
+        .relative(appDir, path.dirname(route.pagePath))
+        .split("/")
+        .some((segment) => segment.startsWith("@"))
+    ) {
+      continue;
+    }
     // Catch-alls are `:name+` / `:name*`; a static folder like `foo+` isn't one.
     if (
       route.patternParts.some(
