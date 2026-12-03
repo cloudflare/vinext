@@ -1614,7 +1614,8 @@ describe("App Router Production server (startProdServer)", () => {
           expect(tag).toContain(`crossorigin="${expectedCrossOrigin}"`);
         }
 
-        const bootstrapSrc = /\bsrc="([^"]+)"/.exec(cdnAssetScripts[0])?.[1];
+        const bootstrapScript = cdnAssetScripts.find((tag) => tag.includes('id="_R_"'));
+        const bootstrapSrc = bootstrapScript && /\bsrc="([^"]+)"/.exec(bootstrapScript)?.[1];
         expect(bootstrapSrc).toBeTruthy();
         const bootstrapPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
           (tag) =>
