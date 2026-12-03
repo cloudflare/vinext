@@ -8614,6 +8614,7 @@ export const loadServerActionClient = ${
             modulePath,
             middlewarePath,
             isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
           );
           return null;
         },

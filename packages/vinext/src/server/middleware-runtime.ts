@@ -169,24 +169,46 @@ function middlewareDisplayPath(filePath: string): string {
   return path.basename(path.dirname(filePath)) === "src" ? `./src/${fileName}` : `./${fileName}`;
 }
 
+function middlewareMissingExportDescription(isProxy: boolean): string {
+  const expectedExport = middlewareExpectedExport(isProxy);
+  const migrationReason = isProxy
+    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
+    : "";
+  return (
+    `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
+    `Why this happens:\n` +
+    migrationReason +
+    `- The file exists but doesn't export a function.\n` +
+    `- The export is not a function (e.g., an object or constant).\n` +
+    `- There's a syntax error preventing the export from being recognized.\n\n` +
+    `To fix it:\n` +
+    `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
+    `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`
+  );
+}
+
 export function createMiddlewareMissingExportError(filePath: string | undefined, isProxy: boolean) {
   const expectedExport = middlewareExpectedExport(isProxy);
   const displayPath = filePath ? middlewareDisplayPath(filePath) : undefined;
   const resolvedPath = displayPath ? ` "${displayPath}"` : "";
-  const migrationReason = isProxy
-    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
-    : "";
   return new Error(
     `The file${resolvedPath} must export a function, either as a default export or as a named "${expectedExport}" export.\n` +
-      `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
-      `Why this happens:\n` +
-      migrationReason +
-      `- The file exists but doesn't export a function.\n` +
-      `- The export is not a function (e.g., an object or constant).\n` +
-      `- There's a syntax error preventing the export from being recognized.\n\n` +
-      `To fix it:\n` +
-      `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
-      `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`,
+      middlewareMissingExportDescription(isProxy),
+  );
+}
+
+/**
+ * The missing-export error `next build` reports. Turbopack, the default
+ * bundler, raises it as a build issue (`MiddlewareMissingExportIssue` in
+ * crates/next-core/src/middleware.rs) printed as the file, then the severity
+ * and title, then the description. Dev and runtime keep the
+ * get-page-static-info.ts wording above, which Next uses there.
+ */
+export function createMiddlewareMissingExportBuildError(filePath: string, isProxy: boolean) {
+  return new Error(
+    `${middlewareDisplayPath(filePath)}\n` +
+      `Error: ${isProxy ? "Proxy" : "Middleware"} is missing expected function export name\n` +
+      middlewareMissingExportDescription(isProxy),
   );
 }
 
