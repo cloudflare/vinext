@@ -1645,11 +1645,13 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       options,
       headDataCache,
     );
-    metadataWarnings.log();
-    // A hidden branch's metadata merges too; log its warnings once it has.
-    if (metadataWalk.hidden.length > 0) {
-      void Promise.allSettled(metadataWalk.hidden).then(() => metadataWarnings.log());
-    }
+    // Like Next's accumulateMetadata(), log once every item has merged, and
+    // nothing if one fails. Hidden branches merge too, but the head doesn't
+    // wait for them.
+    void Promise.all(metadataWalk.hidden).then(
+      () => metadataWarnings.log(),
+      () => {},
+    );
     return finalized;
   });
   const viewport = viewportWalk.resolved;

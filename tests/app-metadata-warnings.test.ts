@@ -152,4 +152,43 @@ describe("createAppMetadataWarnings", () => {
       warn.mockRestore();
     }
   });
+
+  it("logs nothing when a hidden branch's metadata fails, like Next", async () => {
+    // Next's accumulateMetadata() logs after its whole merge loop, so a
+    // failing metadata item drops the route's warnings.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const prepared = prepareAppPageHead<Record<string, unknown>>({
+        hiddenParallelRoutes: [
+          {
+            parallelRouteIndex: 0,
+            route: {
+              layoutModules: [{ metadata: { colorScheme: "dark" } }],
+              layoutParams: [{}],
+              pageModule: {
+                generateMetadata: async () => {
+                  throw new Error("hidden metadata failed");
+                },
+              },
+            },
+            sharedLayoutCount: 0,
+          },
+        ],
+        layoutModules: [{ metadata: { title: "Root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes: [],
+        pageModule: { metadata: { themeColor: "red" } },
+        parallelRoutes: [{ layoutModules: [], layoutParams: [], pageModule: {} }],
+        params: {},
+        routePath: "/feed",
+        routeSegments: ["feed"],
+      });
+      await prepared.metadata;
+      await prepared.hiddenErrors.catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(warn.mock.calls).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
