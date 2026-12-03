@@ -90,7 +90,7 @@ export function createNextSwcLoader(
   return loader;
 }
 
-export function swcParserOptions(id: string): Record<string, unknown> {
+function swcParserOptions(id: string): Record<string, unknown> {
   const extension = path.extname(stripViteModuleQuery(id));
   if (extension === ".ts" || extension === ".tsx") {
     return { syntax: "typescript", tsx: extension === ".tsx", decorators: true };
