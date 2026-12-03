@@ -732,6 +732,18 @@ function isExcludedRelativePath(relativePath: string, prefixes: string[]): boole
   );
 }
 
+// Turbopack's `encode_path` (turbopack-ecmascript/src/references/esm/meta.rs)
+// escapes these before its runtime encodes each segment, so they end up
+// encoded twice: `100%.ts` becomes `100%2525.ts`.
+const TURBOPACK_PATH_ESCAPES: Record<string, string> = {
+  "%": "%25",
+  "\\": "%5C",
+  "\n": "%0A",
+  "\r": "%0D",
+  "\t": "%09",
+};
+const TURBOPACK_PATH_ESCAPE_PATTERN = /[%\\\n\r\t]/g;
+
 function importMetaUrlValue(
   canonicalId: string,
   rootPaths: RootPaths,
@@ -741,7 +753,9 @@ function importMetaUrlValue(
     // Turbopack doesn't expose build-machine paths to the browser: it names
     // the module from its root under a placeholder `ROOT` directory and
     // percent-encodes each segment (`placeholderFileUrl` in its runtime).
-    const relativePath = path.relative(rootPaths.canonicalClientUrlRoot(), canonicalId);
+    const relativePath = path
+      .relative(rootPaths.canonicalClientUrlRoot(), canonicalId)
+      .replace(TURBOPACK_PATH_ESCAPE_PATTERN, (char) => TURBOPACK_PATH_ESCAPES[char]);
     return `file:///ROOT/${relativePath.split("/").map(encodeURIComponent).join("/")}`;
   }
 

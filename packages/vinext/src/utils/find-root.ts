@@ -101,10 +101,18 @@ function hasWorkspacesField(packageJson: string): boolean {
   }
 }
 
+// Next's `find-up` only accepts a file (`locate-path`'s default type), so a
+// directory with a marker or lockfile name doesn't count.
+function isFile(target: string): boolean {
+  return fs.statSync(target, { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
 function findWorkspaceMarker(dir: string): string | undefined {
   for (const name of WORKSPACE_MARKERS) {
     const markerPath = path.join(dir, name);
-    if (fs.existsSync(markerPath)) return markerPath;
+    // The first existing marker name decides, as in Next's callback: when it
+    // isn't a file, `find-up` moves on to the parent directory.
+    if (fs.existsSync(markerPath)) return isFile(markerPath) ? markerPath : undefined;
   }
   const packageJson = path.join(dir, "package.json");
   return hasWorkspacesField(packageJson) ? packageJson : undefined;
@@ -113,7 +121,7 @@ function findWorkspaceMarker(dir: string): string | undefined {
 function findLockFile(dir: string): string | undefined {
   for (const name of LOCK_FILES) {
     const lockFile = path.join(dir, name);
-    if (fs.existsSync(lockFile)) return lockFile;
+    if (isFile(lockFile)) return lockFile;
   }
   return undefined;
 }

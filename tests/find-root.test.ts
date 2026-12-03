@@ -93,6 +93,17 @@ describe("findWorkspaceRoot", () => {
     expect(findWorkspaceRoot(app)).toBe(canonical(workspace));
   });
 
+  // Next's compiled find-up only accepts files (locate-path's default type).
+  it("ignores directories named like a workspace marker or lockfile", async () => {
+    const workspace = path.join(await temporaryDirectory(), "workspace");
+    const app = path.join(workspace, "apps", "web");
+    await writePackageLock(app);
+    await fsp.mkdir(path.join(workspace, "pnpm-workspace.yaml"));
+    await fsp.mkdir(path.join(workspace, "package-lock.json"));
+
+    expect(findWorkspaceRoot(app)).toBe(canonical(app));
+  });
+
   it("reads a package.json workspaces field as a marker", async () => {
     const workspace = path.join(await temporaryDirectory(), "workspace");
     const app = path.join(workspace, "apps", "web");

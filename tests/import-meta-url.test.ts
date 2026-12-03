@@ -209,6 +209,13 @@ describe("vinext:import-meta-url plugin", () => {
     expect(rewriteImportMetaUrl(source, encodedPath, realRoot, "client")?.code).toContain(
       `"file:///ROOT/app/%5Bslug%5D/with%20space.ts"`,
     );
+    // Turbopack's encode_path escapes `%` before its runtime encodes the
+    // segment, so the client value encodes it twice.
+    const percentPath = path.join(realRoot, "app", "100%.ts");
+    await fsp.writeFile(percentPath, source);
+    expect(rewriteImportMetaUrl(source, percentPath, realRoot, "client")?.code).toContain(
+      `"file:///ROOT/app/100%2525.ts"`,
+    );
     // The server keeps the real file URL, which pathToFileURL encodes.
     expect(rewriteImportMetaUrl(source, encodedPath, realRoot, "server")?.code).toContain(
       JSON.stringify(pathToFileURL(fs.realpathSync.native(encodedPath)).href),
