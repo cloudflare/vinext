@@ -140,6 +140,8 @@ type ProbeTarget = {
   override: boolean;
   /** Whether the handler receives the request body. */
   upload: boolean;
+  /** Whether a HEAD request runs the handler's GET export (no HEAD export). */
+  autoHead?: boolean;
 };
 
 type ExternalRewrite = {
@@ -243,6 +245,7 @@ const APP_ROUTE_PROBE: ProbeTarget = {
   body: "streamed",
   override: true,
   upload: true,
+  autoHead: true,
 };
 const PAGES_EDGE_API_PROBE: ProbeTarget = {
   name: "edge API route",
@@ -470,7 +473,7 @@ describe.each(targets)(
       );
     });
 
-    describe.each(probes)("$name", ({ path: probePath, body, override, upload }) => {
+    describe.each(probes)("$name", ({ path: probePath, body, override, upload, autoHead }) => {
       it("aborts when the client disconnects before the response is sent", async () => {
         const id = randomUUID();
         await disconnectMidRequest(baseUrl, probePath, id, {
@@ -533,6 +536,24 @@ describe.each(targets)(
           await expect
             .poll(() => readProbe(baseUrl, probePath, id), { timeout: 3_000 })
             .toMatchObject({ ...aborted, abortedWhileUploading: true });
+        },
+        30_000,
+      );
+
+      it.runIf(autoHead)(
+        "cancels the GET body it does not send for a HEAD request",
+        async () => {
+          const id = randomUUID();
+          const response = await fetch(`${baseUrl}${probePath}?mode=stream&id=${id}`, {
+            method: "HEAD",
+          });
+          expect(response.status).toBe(200);
+          expect(response.headers.get("content-type")).toBe("text/event-stream");
+          // The HEAD response completed normally, so only the unsent body is
+          // cancelled; the request signal stays unaborted.
+          await expect
+            .poll(() => readProbe(baseUrl, probePath, id), { timeout: 3_000 })
+            .toMatchObject({ aborted: false, cancelled: true });
         },
         30_000,
       );
