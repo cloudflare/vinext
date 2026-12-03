@@ -99,7 +99,7 @@ export type PagesApiRouteMatch = {
     /** Set once the module has loaded. `null` until then for a lazy route. */
     module: PagesApiRouteModule | null;
     loadModule?: PagesApiRouteModuleLoader;
-    /** In-flight load, shared by concurrent first requests. */
+    /** The load, shared by concurrent first requests; kept if it fails. */
     loading?: Promise<PagesApiRouteModule> | null;
   };
 };
@@ -111,10 +111,11 @@ export type PagesApiRouteMatch = {
  *
  * The import runs outside the request's AsyncLocalStorage scopes: the module
  * evaluates once per isolate, so module-scope `headers()` or `cookies()` must
- * not bind to whichever request came first. The in-flight promise is shared
- * through `shareIsolatePromise` so a cancelled first request on Workers cannot
- * strand the load for every later request, and a failed load is retried on
- * the next request.
+ * not bind to whichever request came first. The load promise is shared through
+ * `shareIsolatePromise` so a cancelled first request on Workers cannot strand
+ * it for every later request. An ES module that throws while evaluating stays
+ * errored for the isolate, so a failed load is kept, not retried: every
+ * request to the route reports the same error.
  */
 function loadPagesApiRouteModule(
   route: PagesApiRouteMatch["route"],
@@ -123,17 +124,11 @@ function loadPagesApiRouteModule(
   const loadModule = route.loadModule;
   if (!loadModule) throw new Error(`API route ${route.pattern} has no module`);
   route.loading ??= shareIsolatePromise(
-    runOutsideRequestScopes(loadModule).then(
-      (module) => {
-        route.module = module;
-        route.loading = null;
-        return module;
-      },
-      (error: unknown) => {
-        route.loading = null;
-        throw error;
-      },
-    ),
+    runOutsideRequestScopes(loadModule).then((module) => {
+      route.module = module;
+      route.loading = null;
+      return module;
+    }),
   );
   return route.loading;
 }

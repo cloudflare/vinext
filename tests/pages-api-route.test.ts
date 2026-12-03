@@ -106,33 +106,29 @@ describe("pages api route", () => {
       expect(match.route.loading).toBeNull();
     });
 
-    it("reports a module that throws while loading and retries it on the next request", async () => {
+    // An ES module that throws while evaluating stays errored, so the failed
+    // load is kept and every request reports it instead of re-importing.
+    it("reports a module that throws while loading on every request", async () => {
       const loadError = new Error("module evaluation failed");
-      const loadModule = vi
-        .fn<() => Promise<PagesApiRouteModule>>()
-        .mockRejectedValueOnce(loadError)
-        .mockResolvedValueOnce({ default: (_req, res) => res.json({ ok: true }) });
+      const loadModule = vi.fn<() => Promise<PagesApiRouteModule>>().mockRejectedValue(loadError);
       const match = createLazyMatch(loadModule);
       const reportRequestError = vi.fn();
+      const request = () =>
+        handlePagesApiRoute({
+          initialResponseHeaders: new Headers({ "x-from-middleware": "present" }),
+          match,
+          reportRequestError,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
 
-      const failed = await handlePagesApiRoute({
-        initialResponseHeaders: new Headers({ "x-from-middleware": "present" }),
-        match,
-        reportRequestError,
-        request: new Request("https://example.com/api/lazy"),
-        url: "/api/lazy",
-      });
-      expect(failed.status).toBe(500);
-      expect(failed.headers.get("x-from-middleware")).toBe("present");
+      for (const response of [await request(), await request()]) {
+        expect(response.status).toBe(500);
+        expect(response.headers.get("x-from-middleware")).toBe("present");
+      }
+      expect(reportRequestError).toHaveBeenCalledTimes(2);
       expect(reportRequestError).toHaveBeenCalledWith(loadError, "/api/lazy");
-
-      const retried = await handlePagesApiRoute({
-        match,
-        request: new Request("https://example.com/api/lazy"),
-        url: "/api/lazy",
-      });
-      expect(await retried.json()).toEqual({ ok: true });
-      expect(loadModule).toHaveBeenCalledTimes(2);
+      expect(loadModule).toHaveBeenCalledTimes(1);
     });
   });
 
