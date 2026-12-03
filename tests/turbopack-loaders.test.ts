@@ -52,6 +52,8 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "stub")).toBe(mode === "development" ? "stubbed on dev" : "stubbed on prod");
   expect(textOf(html, "svg")).toBe("The svg rendered");
   expect(textOf(html, "mdx")).toBe("# A note");
+  expect(textOf(html, "raw-query")).toBe("HELLO WORLD");
+  expect(textOf(html, "dotfile")).toBe("hidden brace");
 }
 
 describe("turbopack.rules loaders in production", () => {

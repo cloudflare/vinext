@@ -23,6 +23,10 @@ import fsRead from "./data.fs-test";
 // @ts-expect-error -- module made by a loader
 import stub from "./stub.js?test=hi";
 import "./styles.tint.css";
+// @ts-expect-error -- module made by a loader
+import rawWords from "./data.words?raw";
+// @ts-expect-error -- module made by a loader
+import hidden from "./.hidden.brace";
 import Logo from "./logo.svg";
 // @ts-expect-error -- module made by a loader
 import note from "./note.mdx";
@@ -48,6 +52,8 @@ export default function Page() {
         <Logo />
       </p>
       <p id="mdx">{note}</p>
+      <p id="raw-query">{rawWords}</p>
+      <p id="dotfile">{hidden}</p>
       <p className="tinted">tinted</p>
     </main>
   );

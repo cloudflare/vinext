@@ -43,8 +43,10 @@ const BUILTIN_CONDITIONS = new Set([
   "edge-light",
 ]);
 
-// Vite resolves these queries itself. Like vite:json, leave them to Vite.
-const VITE_SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url)\b/;
+// Vite's asset URL and worker wrappers, which vinext's own static image URLs
+// use too. `?raw` goes through the rules: Turbopack has no built-in `?raw`, so
+// rules match it like any other query.
+const VITE_SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|url)\b/;
 // Query parameters Vite adds to module ids. They are not part of the request.
 const VITE_INTERNAL_QUERY_PARAMS = new Set(["import", "direct", "used", "t", "v"]);
 
@@ -108,9 +110,6 @@ function createLoadPlugin(
   transpiledPackages: readonly string[],
   retypedModules: Set<string>,
 ): Plugin {
-  if (typeof path.matchesGlob !== "function") {
-    throw new Error("[vinext] turbopack.rules needs Node.js 22.5 or later (path.matchesGlob)");
-  }
   const requireFromRoot = createRequire(path.join(root, "package.json"));
   const loaders = new Map<string, Promise<LoadedLoader>>();
 
@@ -252,6 +251,13 @@ export function turbopackRuleApplies(
   return rules.some((rule) => rule.loaders.length > 0 && matchesRule(rule, input));
 }
 
+/** loader-runner's `request` for a loader given `{ loader, options }`. */
+function loaderRequest(entry: LoaderEntry): string {
+  const ident = entry.options.ident;
+  const query = typeof ident === "string" ? `??${ident}` : `?${JSON.stringify(entry.options)}`;
+  return `${entry.path}${query}`;
+}
+
 function isJsLike(extension: string): boolean {
   return (
     extension === ".js" || extension === ".jsx" || extension === ".mjs" || extension === ".cjs"
@@ -291,11 +297,74 @@ function matchesRule(rule: TurbopackRule, input: MatchInput): boolean {
 // `./`-prefixed relative requests, so `./app/**` and `**/x` both work), any
 // other glob the basename.
 function matchesGlob(glob: string, relativePath: string): boolean {
-  if (!glob.includes("/")) return path.matchesGlob(path.basename(relativePath), glob);
+  let regExp = GLOB_CACHE.get(glob);
+  if (!regExp) {
+    regExp = new RegExp(`^${globToRegExpSource(glob)}$`);
+    GLOB_CACHE.set(glob, regExp);
+  }
+  if (!glob.includes("/")) return regExp.test(path.basename(relativePath));
   const request = relativePath.startsWith("../") ? relativePath : `./${relativePath}`;
-  return glob.startsWith("./") || glob.startsWith("../")
-    ? path.matchesGlob(request, glob)
-    : path.matchesGlob(relativePath, glob);
+  return regExp.test(glob.startsWith("./") || glob.startsWith("../") ? request : relativePath);
+}
+
+const GLOB_CACHE = new Map<string, RegExp>();
+
+/**
+ * Turbopack's glob syntax (turbo-tasks-fs globset.rs) as a regular
+ * expression: `*` is `[^/]*` (dotfiles included), `?` is `[^/]`, `**` spans
+ * directories, `[…]`/`[!…]` are classes and `{a,b}` alternatives.
+ */
+function globToRegExpSource(glob: string): string {
+  let index = 0;
+  const parse = (inAlternative: boolean): string => {
+    let source = "";
+    while (index < glob.length) {
+      const char = glob[index]!;
+      if (inAlternative && (char === "," || char === "}")) return source;
+      if (char === "*" && glob[index + 1] === "*") {
+        const atStart = index === 0 || glob[index - 1] === "/";
+        const atEnd = index + 2 === glob.length || glob[index + 2] === "/";
+        if (atStart && atEnd) {
+          const hasPrefix = index > 0;
+          const hasSuffix = index + 2 < glob.length;
+          index += hasSuffix ? 3 : 2;
+          if (hasPrefix) source = source.slice(0, -1);
+          source += hasPrefix
+            ? hasSuffix
+              ? "(?:/|/.*/)"
+              : "/.*"
+            : hasSuffix
+              ? "(?:/?|.*/)"
+              : ".*";
+          continue;
+        }
+      }
+      index++;
+      if (char === "*") source += "[^/]*";
+      else if (char === "?") source += "[^/]";
+      else if (char === "\\" && index < glob.length) source += escapeRegExp(glob[index++]!);
+      else if (char === "[") {
+        const end = glob.indexOf("]", index + 1);
+        if (end === -1) {
+          source += "\\[";
+          continue;
+        }
+        const body = glob.slice(index, end).replace(/^!/, "^").replaceAll("\\", "\\\\");
+        source += `[${body}]`;
+        index = end + 1;
+      } else if (char === "{") {
+        const alternatives = [parse(true)];
+        while (glob[index] === ",") {
+          index++;
+          alternatives.push(parse(true));
+        }
+        index++;
+        source += `(?:${alternatives.join("|")})`;
+      } else source += escapeRegExp(char);
+    }
+    return source;
+  };
+  return parse(false);
 }
 
 function testRegExp(regExp: RegExp, value: string): boolean {
@@ -423,8 +492,9 @@ async function runLoaders(
 ): Promise<{ content: Buffer; map: Rollup.SourceMapInput | null }> {
   const { loaders, resourcePath, query } = options;
   const resource = resourcePath + query;
+  // loader-runner's request: the loader path and its options as a query.
   const requestOf = (entries: LoaderEntry[], withResource: boolean) =>
-    [...entries.map((entry) => entry.path), ...(withResource ? [resource] : [])].join("!");
+    [...entries.map(loaderRequest), ...(withResource ? [resource] : [])].join("!");
   const errors: unknown[] = [];
 
   const context: LoaderContext = {
@@ -475,7 +545,9 @@ async function runLoaders(
     addMissingDependency(file: string) {
       plugin.addWatchFile(file);
     },
-    addBuildDependency() {},
+    addBuildDependency(file: string) {
+      plugin.addWatchFile(file);
+    },
     getDependencies: () => [],
     getContextDependencies: () => [],
     getMissingDependencies: () => [],

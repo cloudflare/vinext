@@ -31,6 +31,8 @@ export default {
       "*.words": [
         { condition: { query: "?reverse" }, loaders: ["./loaders/reverse.cjs"], as: "*.js" },
         { condition: { query: /\?upper/ }, loaders: ["./loaders/upper.cjs"], as: "*.js" },
+        // Turbopack has no built-in `?raw`: a rule can match it.
+        { condition: { query: "?raw" }, loaders: ["./loaders/upper.cjs"], as: "*.js" },
       ],
       // this.resourceQuery, this.getResolve() and this.resolve() (webpack-loader-resolve).
       "*.resolve-test.js": { loaders: ["./loaders/resolve.cjs"] },
@@ -63,6 +65,8 @@ export default {
       "*.svg": { as: "*.js", loaders: [path.join(import.meta.dirname, "loaders/svg.cjs")] },
       // A rule that makes MDX a script takes it from the MDX compiler.
       "*.mdx": { loaders: ["./loaders/text.cjs"], as: "*.js" },
+      // Turbopack globs: `*` matches dotfiles, `{a,b}` alternatives.
+      "{*.brace,unused-rule}": { loaders: ["./loaders/text.cjs"], as: "*.js" },
       // A CSS loader runs ahead of Vite's CSS pipeline.
       "*.tint.css": ["./loaders/tint.cjs"],
     },
