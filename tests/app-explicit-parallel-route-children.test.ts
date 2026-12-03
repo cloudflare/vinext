@@ -40,6 +40,25 @@ describe("explicitParallelRouteChildren (default)", () => {
     expect(html).not.toContain('id="children-not-found"');
   });
 
+  // Next.js gives a segment's not-found, forbidden and unauthorized files to
+  // its `children` alone, so a layout without `children` renders none of them.
+  // Ported from Next.js:
+  // test/e2e/app-dir/explicit-parallel-route-children-known-limitations/explicit-parallel-route-children-known-limitations.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/explicit-parallel-route-children-known-limitations/explicit-parallel-route-children-known-limitations.test.ts
+  it("leaves a named-only segment's access files out of its document and payload", async () => {
+    const html = await (await fetch(`${baseUrl}/named-access/anything`)).text();
+    const rsc = await (
+      await fetch(`${baseUrl}/named-access/anything.rsc`, { headers: { RSC: "1" } })
+    ).text();
+
+    expect(html).toContain('id="panel"');
+    expect(rsc).toContain("panel");
+    for (const text of ["named-access not found", "named-access forbidden"]) {
+      expect(html).not.toContain(text);
+      expect(rsc).not.toContain(text);
+    }
+  });
+
   it("renders not-found for a declared children slot that nothing matches", async () => {
     const res = await fetch(`${baseUrl}/declared/anything`);
     const html = await res.text();

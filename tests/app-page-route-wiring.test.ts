@@ -1681,6 +1681,67 @@ describe("app page route wiring helpers", () => {
     expect(spine).toEqual(["OwnerError", "entry"]);
   });
 
+  it("renders no access fallbacks under a layout without a children slot", () => {
+    // With experimental.explicitParallelRouteChildren, Next.js leaves
+    // `children` out of a named-only layout's loader tree, and a segment's
+    // not-found, forbidden and unauthorized files go to its `children` alone
+    // (create-component-tree.tsx), so none of them renders.
+    function RootNotFound() {
+      return createElement("p", null, "root not found");
+    }
+    function RootForbidden() {
+      return createElement("p", null, "root forbidden");
+    }
+    const buildFallbackIds = (omitted: boolean) =>
+      Object.keys(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { case: "missing" },
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: RootLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["[case]"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["[case]"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/[case]",
+          rootForbiddenModule: { default: RootForbidden },
+          rootNotFoundModule: { default: RootNotFound },
+        }),
+      ).filter((id) => id.startsWith("__vinext_route_fallback:"));
+
+    expect(buildFallbackIds(false)).not.toEqual([]);
+    expect(buildFallbackIds(true)).toEqual([]);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),

@@ -74,7 +74,8 @@ type BuildAppRscManifestCodeOptions = {
  * built-in parallel route default, which calls notFound(), when that layout
  * has a `children` slot: always without
  * `experimental.explicitParallelRouteChildren`, and with it only when ordinary
- * route content declares `children`. Otherwise its children render nothing.
+ * route content declares `children`. Otherwise the layout has no `children`
+ * slot at all, which the route marks as `omitted`.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
  */
 function withParallelRouteDefaultChildren(
@@ -82,13 +83,11 @@ function withParallelRouteDefaultChildren(
   explicitParallelRouteChildren: boolean,
 ): AppRoute {
   const childrenSlot = route.childrenSlot;
-  if (
-    route.pagePath ||
-    !childrenSlot?.synthetic ||
-    childrenSlot.state !== "unmatched" ||
-    (explicitParallelRouteChildren && !childrenSlot.declared)
-  ) {
+  if (route.pagePath || !childrenSlot?.synthetic || childrenSlot.state !== "unmatched") {
     return route;
+  }
+  if (explicitParallelRouteChildren && !childrenSlot.declared) {
+    return { ...route, childrenSlot: { ...childrenSlot, omitted: true } };
   }
   return { ...route, pagePath: resolveShimRuntimeModule("parallel-route-default") };
 }
