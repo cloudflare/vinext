@@ -494,9 +494,9 @@ import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_i
 async function __initializeApplication() {
   await __ensureInstrumentationRegistered(_instrumentation, ${JSON.stringify(instrumentationPath)});
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
+  ${apiImportInitializers.join("\n  ")}
   ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
-  ${apiImportInitializers.join("\n  ")}
   ${errorModuleInitializer}
   ${pageRoutes.map((_, index) => `pageRoutes[${index}].module = page_${index};`).join("\n  ")}
   ${apiRoutes.map((_, index) => `apiRoutes[${index}].module = api_${index};`).join("\n  ")}
@@ -664,12 +664,13 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: vinextConfig.cacheMaxMemoryS
 // by _app are included in every page's <link rel="stylesheet"> set.
 const _appAssetPath = ${appAssetPathJson};
 
-// Next.js evaluates the root components before the page, _document first,
-// then _app, so their module side effects run in that order.
+// Next.js bundles API routes without the root components, so API modules
+// load first and never see _document or _app side effects. Pages load after
+// the root components, _document first, then _app, as in Next.js.
+${apiImports.join("\n")}
 ${docImportCode}
 ${appImportCode}
 ${pageImports.join("\n")}
-${apiImports.join("\n")}
 ${errorImportCode}
 
 export const pageRoutes = [

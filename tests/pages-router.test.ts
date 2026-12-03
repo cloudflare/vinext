@@ -4630,16 +4630,25 @@ describe("Pages Router root component import order", () => {
     return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
   }
 
-  it("imports _document, then _app, then the page in dev", async () => {
+  async function apiSideEffectsAtImport(baseUrl: string): Promise<string[]> {
+    const res = await fetch(`${baseUrl}/api/side-effects`);
+    expect(res.status).toBe(200);
+    return res.json();
+  }
+
+  it("imports _document, then _app, then the page, and API routes without them, in dev", async () => {
     const { server, baseUrl } = await startFixtureServer(fixtureDir);
     try {
+      // Dev loads modules on demand and shares one module graph, so request the
+      // API route first: loading it must not load _document or _app.
+      expect(await apiSideEffectsAtImport(baseUrl)).toEqual([]);
       expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
     } finally {
       await server.close();
     }
   });
 
-  it("imports _document, then _app, then the page in production", async () => {
+  it("imports _document, then _app, then the page, and API routes without them, in production", async () => {
     await buildPagesFixtureToOutDir(fixtureDir, outDir);
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     const prodServer = unwrapStartedProdServer(
@@ -4650,11 +4659,9 @@ describe("Pages Router root component import order", () => {
       if (typeof address === "string" || address === null) {
         throw new Error("Expected production server port");
       }
-      expect(await sideEffectCalls(`http://127.0.0.1:${address.port}`)).toEqual([
-        "_document",
-        "_app",
-        "page",
-      ]);
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      expect(await apiSideEffectsAtImport(baseUrl)).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
