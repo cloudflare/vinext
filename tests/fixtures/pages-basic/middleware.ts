@@ -1,12 +1,32 @@
 import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
+import type { NextFetchEvent, NextRequest } from "next/server";
 import {
   handleRequestSignalProbe,
   REQUEST_SIGNAL_OVERRIDE_HEADER,
 } from "./lib/request-signal-probe";
 
-export function middleware(request: NextRequest) {
+// Body lengths middleware `waitUntil()` work read, by request id.
+const waitUntilBodyLengths = new Map<string, number>();
+
+export function middleware(request: NextRequest, event: NextFetchEvent) {
   const url = new URL(request.url);
+
+  // Coverage: tests/pages-router.test.ts ("keeps an unread body readable by
+  // middleware waitUntil work after a 413")
+  if (url.pathname === "/mw-wait-until-body") {
+    const length = waitUntilBodyLengths.get(url.searchParams.get("id") ?? "");
+    return Response.json({ length: length ?? null });
+  }
+  const waitUntilBodyId = request.headers.get("x-wait-until-body");
+  if (url.pathname === "/api/middleware-body-limit" && waitUntilBodyId) {
+    event.waitUntil(
+      request.text().then(
+        (text) => void waitUntilBodyLengths.set(waitUntilBodyId, text.length),
+        () => void waitUntilBodyLengths.set(waitUntilBodyId, -1),
+      ),
+    );
+    return NextResponse.next();
+  }
 
   // Coverage: tests/pages-router.test.ts ("drops a request-line fragment")
   if (url.pathname === "/mw-request-url") {

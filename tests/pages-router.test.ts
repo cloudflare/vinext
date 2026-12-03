@@ -9207,6 +9207,45 @@ describe("Production server middleware (Pages Router)", () => {
     }
   });
 
+  it("keeps an unread body readable by middleware waitUntil work after a 413 in production", async () => {
+    const id = crypto.randomUUID();
+    const head = "h".repeat(1024);
+    const rest = "r".repeat(1024 * 1024);
+    // Send the rest of the body only after the 413, so the response finishes
+    // while middleware's waitUntil() work is still reading its copy.
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        `${prodUrl}/api/middleware-body-limit`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "text/plain",
+            "content-length": head.length + rest.length,
+            "x-wait-until-body": id,
+          },
+          timeout: 3000,
+        },
+        (res) => {
+          res.resume();
+          req.end(rest);
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("timeout", () => req.destroy(new Error("request timed out")));
+      req.on("error", reject);
+      req.write(head);
+    });
+    expect(status).toBe(413);
+
+    await vi.waitFor(
+      async () => {
+        const res = await fetch(`${prodUrl}/mw-wait-until-body?id=${id}`);
+        expect(await res.json()).toEqual({ length: head.length + rest.length });
+      },
+      { timeout: 5000 },
+    );
+  });
+
   it("returns 400 for malformed JSON API bodies in production", async () => {
     const res = await fetch(`${prodUrl}/api/echo-body`, {
       method: "POST",

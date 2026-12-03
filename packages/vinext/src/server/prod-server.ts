@@ -266,6 +266,7 @@ export function readNodeStream(
   res?: ServerResponse,
 ): ReadableStream<Uint8Array> {
   let cancelled = false;
+  let responseFinished = false;
   let cleanup = () => {};
 
   const stream = new ReadableStream<Uint8Array>({
@@ -279,7 +280,7 @@ export function readNodeStream(
       const onData = (chunk: Buffer) => {
         if (cancelled) return;
         controller.enqueue(new Uint8Array(chunk));
-        if ((controller.desiredSize ?? 0) <= 0) req.pause();
+        if (!responseFinished && (controller.desiredSize ?? 0) <= 0) req.pause();
       };
       const onEnd = () => {
         cleanup();
@@ -290,14 +291,15 @@ export function readNodeStream(
         if (!cancelled) controller.error(error);
       };
       // Node discards a body nothing consumed once the response finishes
-      // (`req._dump()`), but these listeners count as a consumer. Discard the
-      // rest the same way, or the paused request holds back the next request
-      // on a keep-alive connection.
+      // (`req._dump()`), but these listeners count as a consumer, so a body
+      // still paused for backpressure would hold back the next request on a
+      // keep-alive connection. Like Next.js, which copies the body into its
+      // middleware clone without backpressure, read the rest in flowing mode:
+      // whoever still holds a branch (middleware `waitUntil()` work) gets it,
+      // and a cancelled stream drops it.
       const onResponseFinish = () => {
         if (cancelled || req.readableEnded) return;
-        cancelled = true;
-        cleanup();
-        controller.error(new Error("The request body was discarded after the response finished"));
+        responseFinished = true;
         req.resume();
       };
 
