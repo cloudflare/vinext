@@ -316,9 +316,9 @@ export function imageOptimizationUrl(src: string, width: number, quality: number
   // Next.js's default loader (shared/lib/image-loader.ts) throws, in every
   // mode, for a local source with a query string when images.localPatterns
   // is unset, which Next.js resolves to `[{ pathname: "**", search: "" }]`.
-  // vinext ignores images.loaderFile and images.loader: "custom", so their
-  // apps reach this loader where Next.js never runs it; the define skips the
-  // check for them.
+  // vinext ignores images.loaderFile and images.loader, so their apps reach
+  // this loader where Next.js may not run it; the define skips the check for
+  // them (see index.ts).
   if (!__allowLocalQuery && source.src.startsWith("/") && source.src.includes("?")) {
     throw new Error(
       `Image with src "${source.src}" is using a query string which is not configured in images.localPatterns.` +

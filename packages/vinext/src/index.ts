@@ -3835,14 +3835,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
         // Next.js's default loader rejects a local source with a query string
         // unless images.localPatterns is set. A loader file or the "custom"
-        // loader replaces the default loader, so the check never runs.
+        // loader replaces the default loader, so the check never runs, and
+        // next/legacy/image builds "imgix", "cloudinary" and "akamai" URLs
+        // with its own loaders. vinext ignores images.loader and loaderFile,
+        // so it skips the check for any loader but the default one. With a
+        // built-in loader that lets next/image render where Next.js throws,
+        // rather than throw for next/legacy/image where Next.js renders.
         {
           const images = nextConfig.images ?? {};
+          const loader: unknown = Reflect.get(images, "loader");
           defines["process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY"] = JSON.stringify(
             String(
               images.localPatterns !== undefined ||
                 Boolean(Reflect.get(images, "loaderFile")) ||
-                Reflect.get(images, "loader") === "custom",
+                (loader !== undefined && loader !== "default"),
             ),
           );
         }

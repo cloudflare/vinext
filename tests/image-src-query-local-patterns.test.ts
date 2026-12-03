@@ -133,15 +133,20 @@ describe("next/image source with a query string, images.localPatterns set (dev)"
 });
 
 // A loader file replaces Next.js's default loader, so its check never runs.
-describe("next/image source with a query string, images.loaderFile set (dev)", () => {
+// next/legacy/image builds a built-in loader's URLs with its own loaders;
+// vinext ignores images.loader, so next/image skips the check there too.
+describe.each([
+  ["images.loaderFile", { images: { loaderFile: "./image-loader.js" } }],
+  ['images.loader "imgix"', { images: { loader: "imgix", path: "https://example.imgix.net/" } }],
+])("next/image source with a query string, %s set (dev)", (_setting, nextConfig) => {
   let server: ViteDevServer;
   let baseUrl: string;
 
   beforeAll(async () => {
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
       appRouter: true,
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- vinext does not type images.loaderFile yet
-      nextConfig: { images: { loaderFile: "./image-loader.js" } } as NextConfigInput,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- vinext does not type images.loader or loaderFile yet
+      nextConfig: nextConfig as NextConfigInput,
     }));
   }, 60_000);
 

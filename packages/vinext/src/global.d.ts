@@ -489,7 +489,8 @@ declare global {
       /**
        * `"true"` or `"false"` — whether next/image may build a default-loader
        * URL for a local source with a query string: `next.config.js` sets
-       * `images.localPatterns`, `images.loaderFile` or `images.loader: "custom"`.
+       * `images.localPatterns`, `images.loaderFile` or an `images.loader` other
+       * than `"default"`.
        */
       __VINEXT_IMAGE_ALLOW_LOCAL_QUERY?: string;
 
