@@ -5961,6 +5961,69 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("keeps a committing action render and retires a suspended one on a raw history write", async () => {
+    // Two concurrent actions: one's redirect render is committing and writes
+    // history from a layout effect, while the other's same-URL tree is still
+    // suspended. The write keeps the committing tree and replaces the other.
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, setBrowserRouterState, stateRef } =
+      createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+    const commitEffect = createCommitEffectMock();
+
+    try {
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: () => commitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target", "/")),
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/target"));
+      const redirectState = stateRef.current;
+
+      const targetState = createState({
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        routeId: "route:/target",
+      });
+      await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/target/action", "/")),
+        targetState.navigationSnapshot,
+        { data: "saved", ok: true },
+        redirectState,
+        {
+          revalidation: "none",
+          startedNavigationId: controller.getActiveNavigationId(),
+          targetHref: "https://example.com/target",
+        },
+      );
+      expect(stateRef.current.routeId).toBe("route:/target/action");
+
+      // React commits the redirect's render; its layout effect writes history.
+      controller.beginNavigationRenderCommit(redirectState.renderId);
+      controller.flushCommittingNavigationUrl();
+      expect(commitEffect.writeHistory).toHaveBeenCalledTimes(1);
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+      expect(setBrowserRouterState).toHaveBeenLastCalledWith(redirectState);
+      expect(controller.getBrowserRouterState()).toBe(redirectState);
+
+      controller.commitNavigationRender(redirectState.renderId);
+      await expect(rendered).resolves.toBe("committed");
+    } finally {
+      detach();
+    }
+  });
+
   it("leaves a committed same-URL action tree alone on a raw history write", async () => {
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),

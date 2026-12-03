@@ -17,6 +17,7 @@ import {
   claimAppRouterScrollIntentForCommit,
   clearAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
+  getPendingAppRouterScrollIntent,
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
 import { withBasePath } from "vinext/shims/url-utils";
@@ -381,7 +382,7 @@ export function createAppBrowserNavigationController(
   let pendingUserNavigationDispatch: { href: string; state: AppRouterState } | null = null;
   // The latest same-URL server action tree handed to React, until a render at
   // or after it commits. It is not in pendingNavigationCommits.
-  let pendingSameUrlActionRenderId: number | null = null;
+  let pendingSameUrlActionRender: { renderId: number; state: AppRouterState } | null = null;
   let latestHmrUpdateId = 0;
   const pendingNavigationCommits = new Map<
     number,
@@ -638,13 +639,20 @@ export function createAppBrowserNavigationController(
     if (pendingUserNavigationId === null) {
       // Like Next.js's ACTION_RESTORE, the write still discards server actions
       // in flight: their trees and redirects must not land over its URL.
-      const retiresActionRender = hasUncommittedActionRender();
+      // An action render React is committing right now (the write comes from
+      // its layout effects) is already visible, so it stays, and the restore
+      // sets its tree, not the previous one.
+      const committing = readCommittingActionRender();
+      const keptRenderId = committing?.renderId ?? null;
+      const retiresActionRender = hasUncommittedActionRender(keptRenderId);
       activeNavigationId += 1;
       latestActionDiscardingNavigationId = activeNavigationId;
-      // An internal redirect's render or a same-URL tree React already has
-      // (suspended) would still commit: the restore replaces it, as it does a
-      // pending navigation's render below.
-      if (retiresActionRender) retireDispatchedRenders(visibleState);
+      // Any other internal redirect's render or same-URL tree React already
+      // has (suspended) would still commit: the restore replaces it, as it
+      // does a pending navigation's render below.
+      if (retiresActionRender) {
+        retireDispatchedRenders(committing ? committing.state : visibleState, keptRenderId);
+      }
       return false;
     }
     // Once a render of the navigation starts committing, the destination is
@@ -678,41 +686,81 @@ export function createAppBrowserNavigationController(
   }
 
   /**
-   * Whether an internal action redirect's render or a same-URL action tree
-   * has been dispatched (or, for a redirect, is preparing) and has not started
-   * committing. One that is committing is already visible.
+   * The internal action redirect's render or same-URL action tree that React
+   * is committing right now (between its insertion and layout effects), with
+   * the state it commits.
    */
-  function hasUncommittedActionRender(): boolean {
-    if (
-      committingNavigationRenderId !== null &&
-      (pendingNavigationCommits.has(committingNavigationRenderId) ||
-        committingNavigationRenderId === pendingSameUrlActionRenderId)
-    ) {
-      return false;
+  function readCommittingActionRender(): {
+    renderId: number;
+    state: AppRouterState | null;
+  } | null {
+    const renderId = committingNavigationRenderId;
+    if (renderId === null) return null;
+    const pendingCommit = pendingNavigationCommits.get(renderId);
+    if (pendingCommit) return { renderId, state: pendingCommit.committedState };
+    if (pendingSameUrlActionRender?.renderId === renderId) {
+      return { renderId, state: pendingSameUrlActionRender.state };
     }
-    return pendingNavigationCommits.size > 0 || pendingSameUrlActionRenderId !== null;
+    return null;
+  }
+
+  /**
+   * Whether an internal action redirect's render or a same-URL action tree,
+   * other than `keptRenderId`, has been dispatched (or, for a redirect, is
+   * preparing) and has not committed.
+   */
+  function hasUncommittedActionRender(keptRenderId: number | null): boolean {
+    for (const renderId of pendingNavigationCommits.keys()) {
+      if (renderId !== keptRenderId) return true;
+    }
+    return (
+      pendingSameUrlActionRender !== null && pendingSameUrlActionRender.renderId !== keptRenderId
+    );
   }
 
   /**
    * Replace every dispatched, uncommitted render with `visibleState` (the
-   * committed tree), after the navigation id moved on.
+   * committed tree, or the one committing), after the navigation id moved on.
+   * `keptRenderId` is a render React is committing right now: it stays.
    */
-  function retireDispatchedRenders(visibleState: AppRouterState | null): void {
+  function retireDispatchedRenders(
+    visibleState: AppRouterState | null,
+    keptRenderId: number | null = null,
+  ): void {
     // The discarded destination never shows, so neither its hash target nor
     // the top-of-page fallback that navigateClientSide schedules may scroll.
-    clearAppRouterScrollIntent();
+    // A committing render's own scroll still runs.
+    if (keptRenderId === null) {
+      clearAppRouterScrollIntent();
+    } else {
+      const pendingScrollIntent = getPendingAppRouterScrollIntent();
+      if (pendingScrollIntent !== null && pendingScrollIntent.commitId !== keptRenderId) {
+        clearAppRouterScrollIntent();
+      }
+    }
 
     // These renders will never mount their NavigationCommitSignal, so release
     // their render snapshots here; hooks then read the URL the history write
     // just committed. Their commit effects would only do the same, since the
     // navigation id above is no longer current.
     for (const renderId of pendingNavigationPrePaintEffects.keys()) {
+      if (renderId === keptRenderId) continue;
       pendingNavigationPrePaintEffects.delete(renderId);
       releaseRenderSnapshot(renderId);
     }
     clearCommittedNavigationFailureTargets(nextNavigationRenderId);
-    settleNavigationCommits(nextNavigationRenderId, false);
-    pendingSameUrlActionRenderId = null;
+    if (keptRenderId === null) {
+      settleNavigationCommits(nextNavigationRenderId, false);
+    } else {
+      for (const [renderId, pendingCommit] of pendingNavigationCommits) {
+        if (renderId === keptRenderId) continue;
+        pendingNavigationCommits.delete(renderId);
+        pendingCommit.resolve(false);
+      }
+    }
+    if (pendingSameUrlActionRender?.renderId !== keptRenderId) {
+      pendingSameUrlActionRender = null;
+    }
 
     if (visibleState && setBrowserRouterState) {
       const setter = setBrowserRouterState;
@@ -868,8 +916,8 @@ export function createAppBrowserNavigationController(
 
   function commitNavigationRender(renderId: number): void {
     committingNavigationRenderId = null;
-    if (pendingSameUrlActionRenderId !== null && renderId >= pendingSameUrlActionRenderId) {
-      pendingSameUrlActionRenderId = null;
+    if (pendingSameUrlActionRender !== null && renderId >= pendingSameUrlActionRender.renderId) {
+      pendingSameUrlActionRender = null;
     }
     drainPrePaintEffects(renderId);
     settleNavigationCommits(renderId, true);
@@ -1502,9 +1550,16 @@ export function createAppBrowserNavigationController(
       if (latestApproval.approvedCommit) {
         const approvedRevalidationCommit = latestApproval.approvedCommit;
         startTransition(() => {
-          dispatchVisibleCommit(approvedRevalidationCommit);
+          const state = applyApprovedVisibleCommit(
+            getBrowserRouterState(),
+            approvedRevalidationCommit,
+          );
+          pendingSameUrlActionRender = {
+            renderId: approvedRevalidationCommit.action.renderId,
+            state,
+          };
+          getBrowserRouterStateSetter()(state);
         });
-        pendingSameUrlActionRenderId = approvedRevalidationCommit.action.renderId;
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
           approvedRevalidationCommit.action.bfcacheIds,
