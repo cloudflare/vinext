@@ -371,6 +371,7 @@ import {
   withBuildBundlerOptions,
 } from "./build/client-build-config.js";
 import { assertOutputDirIsSafe, resolveEnvironmentOutputDirs } from "./build/clean-output.js";
+import { extendFsDeny, getBuildOutputFsDeny } from "./build/fs-deny.js";
 import {
   collectClientReferenceChunks,
   collectClientReferenceSources,
@@ -3093,6 +3094,47 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             assertOutputDirIsSafe(`${name} output directory`, outputDir, safety);
           }
         }
+      },
+    },
+    {
+      // Vite's dev server serves the files under the project root, so it
+      // would serve a previous build's output, such as /dist/server/index.js.
+      // Next's dev server serves nothing from a build: only /_next/static/*
+      // comes from its distDir, which is .next/dev in dev. Deny the output
+      // directories, after every other config hook, which may set one.
+      name: "vinext:dev-deny-build-output",
+      apply: (_config, env) => env.command === "serve" && env.isPreview !== true,
+      enforce: "post",
+      config: {
+        order: "post",
+        handler(config) {
+          const outputDirs = [options.clientOutDir, options.rscOutDir, options.ssrOutDir].filter(
+            (dir): dir is string => dir !== undefined,
+          );
+          const builds = [
+            config.build,
+            ...Object.values(config.environments ?? {}).map((environment) => environment?.build),
+          ];
+          for (const build of builds) {
+            outputDirs.push(
+              ...resolveEnvironmentOutputDirs(root, {
+                outDir: build?.outDir ?? config.build?.outDir ?? "dist",
+                rolldownOptions: build?.rolldownOptions ?? config.build?.rolldownOptions,
+              }),
+            );
+          }
+          // Nitro writes its build to its preset's output directory, `.output`
+          // by default, which its dev preset replaces.
+          if (nitroOptions) outputDirs.push(path.join(root, ".output"));
+          const deny = getBuildOutputFsDeny({
+            root,
+            outputDirs,
+            protectedDirs: { app: appDir, pages: pagesDir, public: config.publicDir ?? "public" },
+          });
+          if (deny.length === 0) return;
+          // mergeConfig appends this to a configured deny list.
+          return { server: { fs: { deny: extendFsDeny(config.server?.fs?.deny, deny) } } };
+        },
       },
     },
     {
