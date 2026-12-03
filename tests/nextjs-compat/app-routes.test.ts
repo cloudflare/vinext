@@ -246,6 +246,12 @@ describe("Next.js compat: app-routes", () => {
     expect(res.status).toBe(307);
   });
 
+  it("gives a Pages API route the real TRACE method", async () => {
+    const res = await rawHttpRequest(baseUrl, "/api/pages-method", "TRACE");
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ method: "TRACE" });
+  });
+
   // Next.js: 'responds with 400 (Bad Request) when the requested method is not a valid HTTP method'
   // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts
   it("responds with 400 when the method is not a valid HTTP method", async () => {

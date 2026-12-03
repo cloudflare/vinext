@@ -221,7 +221,7 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
-import { toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
+import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
@@ -8062,7 +8062,7 @@ export const loadServerActionClient = ${
               // SSR read req directly). The pipeline only needs the body when
               // proxying external rewrites; that case is handled via
               // proxyNodeReqExternal in pipelineDeps below.
-              const method = req.method ?? "GET";
+              const method = toFetchRequestMethod(req.method) ?? "GET";
               const webRequest = new Request(new URL(routeUrl, requestOrigin), {
                 method,
                 headers: nodeRequestHeaders,
@@ -8112,7 +8112,7 @@ export const loadServerActionClient = ${
                         );
                       }
                       const middlewareRequest = new Request(middlewareRequestUrl, {
-                        method: req.method,
+                        method: toFetchRequestMethod(req.method),
                         headers: nodeRequestHeaders,
                         signal: webRequest.signal,
                       });
@@ -8669,6 +8669,11 @@ export const loadServerActionClient = ${
               traceHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
             }
 
+            // The Pages handler reads the Node request itself: give it the real
+            // method back, and the Fetch stand-in if the request falls through.
+            const fetchMethod = req.method;
+            if (fetchMethod) req.method = fromFetchRequestMethod(fetchMethod);
+
             const continueRequest = (error?: unknown): Promise<void> =>
               new Promise((resolve, reject) => {
                 const finish = () => {
@@ -8687,6 +8692,7 @@ export const loadServerActionClient = ${
                 res.once("close", finish);
                 res.once("error", fail);
                 try {
+                  req.method = fetchMethod;
                   next(error);
                   if (res.writableFinished || res.destroyed) finish();
                 } catch (nextError) {

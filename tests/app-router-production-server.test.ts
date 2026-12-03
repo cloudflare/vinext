@@ -2766,6 +2766,13 @@ describe("App Router Production server (startProdServer)", () => {
       method: "TRACE",
     });
     expect(middleware.status).toBe(307);
+
+    // A Pages API route sees the real method.
+    const pagesApi = await rawHttpRequest(new URL("/api/pages-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(pagesApi.status).toBe(200);
+    expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
   });
 
   it("returns 405 for unsupported methods on existing public files", async () => {
