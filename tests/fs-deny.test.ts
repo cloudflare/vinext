@@ -58,6 +58,23 @@ describe("getBuildOutputFsDeny", () => {
     ).toEqual([]);
   });
 
+  it("skips a directory whose glob would match a path differing from it only in case", () => {
+    fs.mkdirSync(path.join(root, "lib"));
+    const deny = getBuildOutputFsDeny({ root, outputDirs: ["LIB", "LIB/out"], protectedDirs: {} });
+    // Where the file system ignores case, LIB is lib, so its real path is denied.
+    expect(deny.filter((glob) => glob.includes("/LIB/"))).toEqual([]);
+  });
+
+  it("compares paths ignoring case the way Vite matches deny globs", () => {
+    // Lowercasing folds the Kelvin sign to k; Vite's match ignoring case doesn't.
+    const deny = getBuildOutputFsDeny({
+      root,
+      outputDirs: ["Kbuild"],
+      protectedDirs: { app: "\u212Abuild" },
+    });
+    expect(deny).toContain(`${toSlash(root)}/Kbuild/**`);
+  });
+
   it("keeps a directory beside the sources", () => {
     const deny = getBuildOutputFsDeny({
       root,

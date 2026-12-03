@@ -50,6 +50,16 @@ afterAll(() => {
   for (const dir of temporaryDirs) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+function tmpTellsCaseApart(): boolean {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-case-"));
+  try {
+    fs.mkdirSync(path.join(dir, "a"));
+    return !fs.existsSync(path.join(dir, "A"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function isolatedFixture(sourceDir: string, nodeModulesDir?: string): Promise<string> {
   const fixtureDir = await createIsolatedFixture(
     sourceDir,
@@ -810,6 +820,34 @@ describe("build.outDir", () => {
       await server.close();
     }
   }, 180_000);
+
+  // A file system that ignores case can't hold both lib/ and LIB/.
+  it.runIf(tmpTellsCaseApart())(
+    "still serves the sources beside an output dir differing from them only in case",
+    async () => {
+      const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+      // Vite matches deny globs ignoring case, so a glob for LIB would match lib/.
+      const platform: Plugin = {
+        name: "test:outdir",
+        config: () => ({ build: { outDir: "LIB" } }),
+      };
+      const server = await buildThenServe(fixtureDir, () => [
+        vinext({ appDir: fixtureDir }),
+        platform,
+      ]);
+      try {
+        const baseUrl = await listen(server);
+        expect(listFiles(path.join(fixtureDir, "LIB"))).toContain("server/BUILD_ID");
+        expect((await fetch(`${baseUrl}/lib/heading.ts`)).status).toBe(200);
+        const page = await fetch(`${baseUrl}/`);
+        expect(page.status).toBe(200);
+        expect(await page.text()).toContain("Build outDir App");
+      } finally {
+        await server.close();
+      }
+    },
+    180_000,
+  );
 
   it("keeps the output dirs denied when a later config hook sets server.fs.deny", async () => {
     const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
