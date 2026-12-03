@@ -171,7 +171,7 @@ describe("vinext:optimize-imports plugin", () => {
 
   it("picks up optimizePackageImports from vinext({ nextConfig })", async () => {
     const tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-inline-optimize-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-inline-optimize-"))),
     );
 
     fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ name: "test-app" }));
@@ -658,7 +658,7 @@ describe("vinext:optimize-imports transform", () => {
     // The package name must be in DEFAULT_OPTIMIZE_PACKAGES (or configured via
     // next.config.js) for the plugin's buildStart to include it.
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -783,7 +783,7 @@ describe("vinext:optimize-imports transform", () => {
 
   it("skips transform on client environment", async () => {
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -845,7 +845,7 @@ describe("vinext:optimize-imports transform", () => {
 
   it("only registers the packages this environment imports for resolveId", async () => {
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -979,7 +979,7 @@ describe("vinext:optimize-imports transform", () => {
 
   it("rewrites same-file alias exports from wildcard re-exports", async () => {
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -1023,7 +1023,7 @@ describe("vinext:optimize-imports transform", () => {
     // Barrel uses `export * from "./button"` — the plugin should recurse and resolve
     // `Button` via the sub-module.
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -1072,7 +1072,7 @@ describe("vinext:optimize-imports transform", () => {
     // After the fix, each environment maintains its own registeredBarrels key so both RSC and SSR
     // independently populate their own subpkgOrigin maps.
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -1124,7 +1124,7 @@ describe("vinext:optimize-imports transform", () => {
     // In the RSC environment the plugin should pick the react-server entry;
     // in SSR it must use the standard import entry (SSR uses the full React runtime).
     tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),
@@ -1202,7 +1202,7 @@ describe("vinext:optimize-imports subpath imports", () => {
    */
   async function setup(toastEntry?: string) {
     const tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-subpath-"))),
+      fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-subpath-"))),
     );
     tmpDirs.push(tmpDir);
     fs.writeFileSync(
