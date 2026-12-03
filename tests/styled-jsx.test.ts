@@ -70,11 +70,40 @@ describe("styled-jsx compatibility plugin", () => {
   it("resolves styled-jsx subpaths from Next's dependency graph", async () => {
     const { root, styledJsxRoot } = createPnpmStyleFixture();
     const plugin = createStyledJsxPlugin(root);
-    const resolveId = plugin.resolveId as { handler(source: string): Promise<string | null> };
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string): Promise<string | null>;
+    };
+    const resolveIn = (name: string, consumer: string, source: string) =>
+      resolveId.handler.call({ environment: { name, config: { consumer } } }, source);
 
-    expect(fs.realpathSync((await resolveId.handler("styled-jsx/css"))!)).toBe(
+    expect(fs.realpathSync((await resolveIn("client", "client", "styled-jsx/css"))!)).toBe(
       fs.realpathSync(path.join(styledJsxRoot, "css.js")),
     );
+    expect(fs.realpathSync((await resolveIn("client", "client", "styled-jsx/style"))!)).toBe(
+      fs.realpathSync(path.join(styledJsxRoot, "style.js")),
+    );
+    expect(fs.realpathSync((await resolveIn("rsc", "server", "styled-jsx/style"))!)).toBe(
+      fs.realpathSync(path.join(styledJsxRoot, "style.js")),
+    );
+  });
+
+  it("renders styled-jsx styles through the Pages collector in server environments", async () => {
+    const { root } = createPnpmStyleFixture();
+    const plugin = createStyledJsxPlugin(root);
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string): Promise<string | null>;
+    };
+    const load = plugin.load as { handler(id: string): string | null };
+
+    const id = await resolveId.handler.call(
+      { environment: { name: "ssr", config: { consumer: "server" } } },
+      "styled-jsx/style",
+    );
+
+    expect(id).toBe("\0vinext:styled-jsx-server-style");
+    const code = load.handler(id!);
+    expect(code).toContain("useStyledJsxCollector");
+    expect(code).toContain("ServerJSXStyle.dynamic = JSXStyle.dynamic");
   });
 
   it("prebundles Next's styled-jsx runtime for the dev client from the resolved root", () => {
@@ -84,12 +113,24 @@ describe("styled-jsx compatibility plugin", () => {
     type TestConfig = {
       root: string;
       command: "serve" | "build";
-      environments: Record<string, { optimizeDeps: { include?: string[] } }>;
+      environments: Record<
+        string,
+        {
+          consumer: "client" | "server";
+          resolve: { external: true | string[] };
+          optimizeDeps: { include?: string[] };
+        }
+      >;
     };
     const createConfig = (command: TestConfig["command"]): TestConfig => ({
       root,
       command,
-      environments: { client: { optimizeDeps: {} }, ssr: { optimizeDeps: {} } },
+      environments: {
+        client: { consumer: "client", resolve: { external: [] }, optimizeDeps: {} },
+        ssr: { consumer: "server", resolve: { external: ["react"] }, optimizeDeps: {} },
+        // A server environment that prebundles React (e.g. a Workers runtime).
+        worker: { consumer: "server", resolve: { external: [] }, optimizeDeps: {} },
+      },
     });
 
     const devConfig = createConfig("serve");
@@ -104,7 +145,42 @@ describe("styled-jsx compatibility plugin", () => {
       "next > styled-jsx/style",
     ]);
     expect(devConfig.environments.ssr.optimizeDeps.include).toBeUndefined();
+    // Server environments load styled-jsx through the runtime facade, so no
+    // app pays for prebundling it at startup.
+    expect(devConfig.environments.worker.optimizeDeps.include).toBeUndefined();
     expect(buildConfig.environments.client.optimizeDeps.include).toBeUndefined();
+  });
+
+  it("runs styled-jsx's runtime through a facade in dev server environments", async () => {
+    const { root, styledJsxRoot } = createPnpmStyleFixture();
+    fs.mkdirSync(path.join(styledJsxRoot, "dist", "index"), { recursive: true });
+    fs.writeFileSync(
+      path.join(styledJsxRoot, "dist", "index", "index.js"),
+      "require('client-only'); var React = require('react'); exports.style = React;",
+    );
+    const plugin = createStyledJsxPlugin(root);
+    (plugin.configResolved as (config: unknown) => void)({
+      root,
+      command: "serve",
+      environments: {},
+    });
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string): Promise<string | null>;
+    };
+    const load = plugin.load as { handler(id: string): string | null };
+    const resolveIn = (name: string, consumer: string, source: string) =>
+      resolveId.handler.call({ environment: { name, config: { consumer } } }, source);
+
+    const id = await resolveIn("ssr", "server", "styled-jsx");
+
+    expect(id).toBe("\0vinext:styled-jsx-server-runtime");
+    expect(await resolveIn("rsc", "server", "styled-jsx")).not.toBe(id);
+    const code = load.handler(id!)!;
+    expect(code).toContain('import React from "react";');
+    expect(code).toContain("exports.style = React;");
+    expect(code).toContain(
+      "export const { StyleRegistry, createStyleRegistry, style, useStyleRegistry } = module.exports;",
+    );
   });
 
   it("leaves ordinary style tags untouched when Next is not installed", async () => {
@@ -166,6 +242,7 @@ describe("styled-jsx compatibility plugin", () => {
       expect.objectContaining({
         filename: "/app/component.js",
         styledJsx: { useLightningcss: false },
+        disableNextSsg: true,
         jsc: expect.objectContaining({ parser: { syntax: "ecmascript", jsx: true } }),
       }),
     );

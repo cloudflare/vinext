@@ -380,9 +380,17 @@ async function streamPageToResponseImpl(
   // streaming path stays as the default for the common case. The contract
   // (including `withScriptNonce` and `styles` rendering) lives in the shared
   // helper so dev and prod stay in lockstep.
+  // Like Next.js, every Pages render collects its styled-jsx styles. The
+  // collector's context must come from the module runner, like the server
+  // `styled-jsx/style` wrapper that reads it.
+  const { createStyledJsxCollector } = (await runner.import(
+    "vinext/shims/internal/styled-jsx-collector",
+  )) as typeof import("vinext/shims/internal/styled-jsx-collector");
+  const styledJsx = createStyledJsxCollector();
   const renderDocument = async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
+      styledJsx,
       enhancePageElement,
       renderToReadableStream,
       renderStylesToString: renderToStringAsync,
@@ -403,7 +411,7 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await renderToReadableStream(element);
+      bodyStream = await renderToReadableStream(styledJsx.wrap(element));
     }
 
     if (documentRenderPage.status === "skipped") {
@@ -438,9 +446,16 @@ async function streamPageToResponseImpl(
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  // Without that hook, Next.js renders the styled-jsx styles as the Document
+  // `styles`. Styles that streamed Suspense boundaries register after the
+  // shell end the body below.
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : styledJsx.takeStylesHTML();
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
 
   // Build the document shell with a placeholder for the body
@@ -587,7 +602,7 @@ async function streamPageToResponseImpl(
   res.write(prefix);
 
   if (bufferedBody !== null) {
-    res.end(bufferedBody + suffix);
+    res.end(bufferedBody + styledJsx.takeStylesHTML() + suffix);
     return;
   }
 
@@ -604,7 +619,7 @@ async function streamPageToResponseImpl(
   }
 
   // Write the document suffix (closing tags, scripts)
-  res.end(suffix);
+  res.end(styledJsx.takeStylesHTML() + suffix);
 }
 
 async function streamPageToResponse(
