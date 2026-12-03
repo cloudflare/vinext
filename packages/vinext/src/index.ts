@@ -389,6 +389,12 @@ import {
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
+  CODEMOD_COMMENT_EXCLUDED_ID_RE,
+  CODEMOD_COMMENT_MODULE_ID_RE,
+  CODEMOD_ERROR_COMMENT_RE,
+  findCodemodCommentError,
+} from "./plugins/codemod-comments.js";
+import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
@@ -8743,6 +8749,25 @@ export const loadServerActionClient = ${
           throw new Error(
             `You're importing a module that depends on "server-only". This API is only available in Server Components in the App Router, but this module is reachable from a client bundle.`,
           );
+        },
+      },
+    },
+    // Like Next's SWC lint_codemod_comments transform (webpack and Turbopack),
+    // an unresolved `@next-codemod-error` comment in first-party code fails
+    // the build and shows as an error in dev. Runs before other transforms so
+    // it sees the original comments.
+    {
+      name: "vinext:lint-codemod-comments",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { include: CODEMOD_COMMENT_MODULE_ID_RE, exclude: CODEMOD_COMMENT_EXCLUDED_ID_RE },
+          code: CODEMOD_ERROR_COMMENT_RE,
+        },
+        handler(code, id) {
+          const error = findCodemodCommentError(code, id);
+          if (error) this.error(error.message, error.start);
+          return null;
         },
       },
     },
