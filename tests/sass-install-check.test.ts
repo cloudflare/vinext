@@ -61,6 +61,28 @@ describe("Sass install check", () => {
     expect(check).toHaveBeenCalledTimes(2);
   });
 
+  it("fails a Sass build with Next's message when no Sass is available", async () => {
+    // The repo installs `sass`, so the check's answer is mocked; the build
+    // runs the real plugin and its error.
+    vi.resetModules();
+    vi.doMock("../packages/vinext/src/plugins/sass-install-check.js", async (importOriginal) => {
+      const actual =
+        await importOriginal<
+          typeof import("../packages/vinext/src/plugins/sass-install-check.js")
+        >();
+      return { ...actual, isSassInstalled: async () => false };
+    });
+    try {
+      const helpers = await import("./helpers.js");
+      await expect(helpers.buildPagesFixture(FIXTURE_DIR)).rejects.toThrow(
+        "To use Next.js' built-in Sass support, you first need to install `sass`.",
+      );
+    } finally {
+      vi.doUnmock("../packages/vinext/src/plugins/sass-install-check.js");
+      vi.resetModules();
+    }
+  }, 60_000);
+
   it("finds the installed sass and still builds Sass", async () => {
     await expect(isSassInstalled(FIXTURE_DIR)).resolves.toBe(true);
     await expect(buildPagesFixture(FIXTURE_DIR)).resolves.toBeTruthy();
