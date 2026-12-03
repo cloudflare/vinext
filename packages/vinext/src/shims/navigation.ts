@@ -230,6 +230,8 @@ export type RouterHistoryWriteLanding = (data: unknown) => {
 
 type CommitClientNavigationStateOptions = {
   releaseSnapshot?: boolean;
+  /** The commit of a history write render, which publishes its URL. */
+  publishHistoryUrl?: boolean;
 };
 
 type ClientNavigationGlobal = typeof globalThis & {
@@ -504,13 +506,18 @@ export function isHistoryUrlRenderPending(snapshot: ClientNavigationRenderSnapsh
 }
 
 /**
- * Whether the browser's pathname and query are still those of the latest
- * history write rendering in a Transition. A change that leaves them (a
- * state-only write, a hash-only navigation or traversal) must not publish the
- * URL urgently: that render publishes it when it commits.
+ * Whether any history write's URL is still rendering.
  * @internal
  */
-export function isRenderingBrowserHistoryUrl(): boolean {
+export function hasPendingHistoryUrlRender(): boolean {
+  return (getClientNavigationState()?.pendingHistoryUrlSnapshots.size ?? 0) > 0;
+}
+
+/**
+ * Whether the browser's pathname and query are still those of the latest
+ * history write rendering in a Transition.
+ */
+function isRenderingBrowserHistoryUrl(): boolean {
   const pending = getClientNavigationState()?.pendingHistoryUrlSnapshots;
   if (!pending || pending.size === 0) return false;
   let latest: ClientNavigationRenderSnapshot | undefined;
@@ -530,7 +537,7 @@ export function isRenderingBrowserHistoryUrl(): boolean {
  */
 export function abandonHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot): void {
   if (getClientNavigationState()?.pendingHistoryUrlSnapshots.has(snapshot)) {
-    commitClientNavigationState();
+    commitClientNavigationState(undefined, { publishHistoryUrl: true });
   }
 }
 
@@ -569,7 +576,7 @@ export function commitHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot)
     state.cachedSearch = snapshot.search;
     state.cachedReadonlySearchParams = snapshot.searchParams;
   }
-  commitClientNavigationState();
+  commitClientNavigationState(undefined, { publishHistoryUrl: true });
 }
 
 // Track client-side params (set during RSC hydration/navigation)
@@ -890,10 +897,16 @@ export function commitClientNavigationState(
     state.navigationSnapshotActiveCount -= 1;
   }
 
-  // The URL state now comes from the browser, which already shows any URL a
-  // pending history write render is still rendering.
-  state.pendingHistoryUrlSnapshots.clear();
-  const urlChanged = syncCommittedUrlStateFromLocation();
+  // While the browser still shows the URL a history write is rendering in a
+  // Transition, only that render publishes it: anything else that commits
+  // without changing it (a state-only write, a hash-only navigation, the
+  // release of a navigation the write discarded) would show it urgently,
+  // fallback and all. Any other URL supersedes those renders.
+  let urlChanged = false;
+  if (options?.publishHistoryUrl === true || !isRenderingBrowserHistoryUrl()) {
+    state.pendingHistoryUrlSnapshots.clear();
+    urlChanged = syncCommittedUrlStateFromLocation();
+  }
   let paramsChanged = false;
   if (state.pendingClientParams !== null && state.pendingClientParamsJson !== null) {
     state.clientParams = state.pendingClientParams;

@@ -18,7 +18,6 @@ import { addNavigationTransitionTypes } from "./internal/navigation-transition-t
 import {
   __basePath,
   commitClientNavigationState,
-  isRenderingBrowserHistoryUrl,
   getClientNavigationState,
   type ClientNavigationState,
   type RouterHistoryWrite,
@@ -2187,15 +2186,21 @@ function resetStaleLinkStatus(): void {
 }
 
 /**
- * Show the URL a raw history.pushState/replaceState left in the browser in a
- * Transition, like Next.js' ACTION_RESTORE. Returns false when the caller must
- * publish it synchronously instead (no router to render it yet). A state-only
- * write changes no URL, so a URL still rendering from an earlier write keeps
- * rendering: publishing it now would show it urgently, fallback and all.
+ * Finish a raw history.pushState/replaceState that left `url` in the browser.
+ * Like Next.js' ACTION_RESTORE, the URL shows in a Transition over the visible
+ * tree, so a component that suspends on it keeps showing its current content,
+ * and a navigation still rendering must not commit over it later. Next only
+ * restores when a URL is given; a state-only write keeps everything.
  */
-function showHistoryUrl(url: string | URL | null | undefined): boolean {
-  if (!url) return isRenderingBrowserHistoryUrl();
-  return getNavigationRuntime()?.functions.restoreHistoryUrl?.() === true;
+function finishRawHistoryWrite(url: string | URL | null | undefined): void {
+  const functions = getNavigationRuntime()?.functions;
+  // Start the render first: discarding the navigation releases its render
+  // snapshots, and that must not publish the new URL urgently.
+  const restored = url ? functions?.restoreHistoryUrl?.() === true : false;
+  if (url) functions?.discardPendingNavigation?.();
+  // A state-only write, or a write before the router attaches. While an
+  // earlier write's URL is rendering, this leaves it to that render.
+  if (!restored) commitClientNavigationState();
 }
 
 /**
@@ -2331,9 +2336,9 @@ export async function navigateClientSide(
     clearAppRouterScrollIntent();
     commitHashOnlyHistoryState(fullHref, earlyIntent.mode, earlyIntent.scroll);
     clearAppNavigationFailureTarget(fullHref);
-    // Only the hash changed, so a URL still rendering from a raw history
-    // write keeps rendering in its Transition, as for a state-only write.
-    if (!isRenderingBrowserHistoryUrl()) commitClientNavigationState();
+    // Only the hash changed: a URL still rendering from a raw history write
+    // keeps rendering in its Transition (see commitClientNavigationState).
+    commitClientNavigationState();
     if (earlyIntent.scroll) {
       scrollToHashTarget(earlyIntent.hash);
     }
@@ -2982,13 +2987,7 @@ if (!isServer) {
         // but changes browser state only — it issues no RSC request, so it must
         // not cancel prefetch setup for the URL it moves to.
         resetStaleLinkStatus();
-        // Like Next.js' ACTION_RESTORE, the shallow URL keeps the visible tree,
-        // so a navigation still rendering must not commit over it later. Next
-        // only restores when a URL is given; a state-only write keeps it. The
-        // restore shows the URL in a Transition, so a component that suspends
-        // on it keeps showing its current content.
-        if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        if (!showHistoryUrl(url)) commitClientNavigationState();
+        finishRawHistoryWrite(url);
       }
     };
 
@@ -3023,8 +3022,7 @@ if (!isServer) {
       );
       if (state.suppressUrlNotifyCount === 0) {
         resetStaleLinkStatus();
-        if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        if (!showHistoryUrl(url)) commitClientNavigationState();
+        finishRawHistoryWrite(url);
       }
     };
   }

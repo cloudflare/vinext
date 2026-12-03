@@ -29,8 +29,8 @@ import {
   beginHistoryUrlRender,
   commitClientNavigationState,
   commitHistoryUrlRender,
+  hasPendingHistoryUrlRender,
   isHistoryUrlRenderPending,
-  isRenderingBrowserHistoryUrl,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -3544,9 +3544,18 @@ function bootstrapHydration(
     ) {
       notifyAppRouterTransitionStart(href, "traverse");
       historyController.commitTraversalIndexFromHistoryState(event.state);
-      // A traversal that only changes the hash leaves a raw history write's
-      // URL rendering in its Transition, as the hash-only navigation it undoes.
-      if (!isRenderingBrowserHistoryUrl()) commitClientNavigationState();
+      // While a raw history write's URL is rendering in a Transition, render
+      // this entry's URL the same way, as Next.js' traverse() restores it in
+      // a Transition: the traversal may land on that URL (only the hash
+      // differs) or on an earlier write's. React renders a Transition started
+      // during popstate synchronously, so a URL whose data isn't loaded still
+      // shows its fallback, as in Next.js.
+      if (
+        !hasPendingHistoryUrlRender() ||
+        getNavigationRuntime()?.functions.restoreHistoryUrl?.() !== true
+      ) {
+        commitClientNavigationState();
+      }
       restorePopstateScrollPosition(event.state);
       return;
     }
