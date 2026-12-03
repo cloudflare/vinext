@@ -614,6 +614,8 @@ describe("appRouter - route discovery", () => {
     ["a page and a route-group page below it", "direct-group", undefined],
     // `page.tsx` and `page.page.tsx` in one folder are one page, not two.
     ["overlapping pageExtensions in one folder", "overlapping-extensions", ["tsx", "page.tsx"]],
+    // Turbopack reads `%5F` as `_`, so these folders name the same AppPage.
+    ["%5F and _ spellings of one folder", "escaped-underscore", undefined],
   ])("doesn't report %s as two parallel pages", async (_name, fixture, pageExtensions) => {
     invalidateAppRouteCache();
     const error = await appRouter(

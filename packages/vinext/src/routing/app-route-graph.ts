@@ -1228,9 +1228,10 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
       .join("/");
     let pages = pagesByAppPath.get(appPath);
     if (!pages) pagesByAppPath.set(appPath, (pages = new Map()));
-    // Keyed by folder, so overlapping pageExtensions (`page.tsx` and
-    // `page.page.tsx` in one folder) count as one page.
-    pages.set(segments.join("/"), segments);
+    // Keyed by the normalized folder path, so overlapping pageExtensions
+    // (`page.tsx` and `page.page.tsx`) or `%5F`/`_` spellings that Turbopack
+    // reads as the same AppPage count as one page.
+    pages.set(segments.map((segment) => segment.replaceAll("%5F", "_")).join("/"), segments);
   }
 
   // Turbopack walks each folder's subfolders in code point order and names
