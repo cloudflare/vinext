@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useState } from "react";
 
 /**
  * Records the query each commit renders, next to the browser's, so a test can
@@ -10,6 +10,7 @@ import { useLayoutEffect } from "react";
  */
 export default function ShallowTraversalLogPage() {
   const search = useSearchParams().toString();
+  const [renders, setRenders] = useState(0);
 
   useLayoutEffect(() => {
     const log = window as Window & { __shallowTraversalLog?: string[] };
@@ -30,6 +31,12 @@ export default function ShallowTraversalLogPage() {
       <Link href="/shallow-test" data-testid="traversal-away">
         away
       </Link>
+      <Link href="/shallow-test/params/slow" data-testid="traversal-slow">
+        slow
+      </Link>
+      <button data-testid="traversal-rerender" onClick={() => setRenders(renders + 1)}>
+        rerender {renders}
+      </button>
     </>
   );
 }

@@ -6,6 +6,7 @@ import {
   startTransition,
   use,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -28,6 +29,7 @@ import {
   beginHistoryUrlRender,
   commitClientNavigationState,
   commitHistoryUrlRender,
+  isHistoryUrlRenderPending,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -1543,23 +1545,18 @@ function BrowserRoot({
   }
   const treeState = isRouterStatePromise(treeStateValue) ? use(treeStateValue) : treeStateValue;
   // The URL of a raw history.pushState/replaceState over the tree it was
-  // written on, set in a Transition like Next.js' ACTION_RESTORE. A render of
-  // another tree (a navigation, a refresh) retires it for good, so a later
-  // restore of the tree it was written on (a traversal back to an entry that
-  // shares it) doesn't show it again.
+  // written on, set in a Transition like Next.js' ACTION_RESTORE. It applies
+  // only until it commits or another tree renders: after that the committed
+  // URL state shows the URL, and a later render of the same tree (a traversal
+  // back to an entry that shares it) must not show this one again.
   const [historyUrl, setHistoryUrl] = useState<{
     bases: readonly ClientNavigationRenderSnapshot[];
-    retired: boolean;
     snapshot: ClientNavigationRenderSnapshot;
   } | null>(null);
-  const showsHistoryUrl =
-    historyUrl !== null &&
-    !historyUrl.retired &&
-    historyUrl.bases.includes(treeState.navigationSnapshot);
-  if (historyUrl !== null && !historyUrl.retired && !showsHistoryUrl) {
-    setHistoryUrl({ ...historyUrl, retired: true });
-  }
-  const navigationSnapshot = showsHistoryUrl ? historyUrl.snapshot : treeState.navigationSnapshot;
+  const navigationSnapshot =
+    historyUrl !== null && historyUrl.bases.includes(treeState.navigationSnapshot)
+      ? historyUrl.snapshot
+      : treeState.navigationSnapshot;
   useLayoutEffect(() => {
     if (historyUrl === null) return;
     if (navigationSnapshot === historyUrl.snapshot) {
@@ -1567,6 +1564,10 @@ function BrowserRoot({
     } else {
       abandonHistoryUrlRender(historyUrl.snapshot);
     }
+    // A later write still rendering keeps this one's URL on screen until then.
+    if (isHistoryUrlRenderPending(historyUrl.snapshot)) return;
+    // oxlint-disable-next-line react/set-state-in-effect -- retires the overlay once the committed URL state shows its URL; this render changes no output
+    setHistoryUrl((current) => (current === historyUrl ? null : current));
   }, [historyUrl, navigationSnapshot]);
   // Keep the latest router state in a ref so external callers (navigate(),
   // server actions, HMR) always read the current state. Safe: those readers
@@ -1580,8 +1581,15 @@ function BrowserRoot({
   // Written on commit only, so a bfcache restore never shows a render React
   // discarded.
   const committedStateRef = useRef(treeState);
+  // The tree React is committing, from before any layout effect of that commit
+  // runs until this component's own layout effect publishes it as committed.
+  const committingStateRef = useRef<AppRouterState | null>(null);
+  useInsertionEffect(() => {
+    committingStateRef.current = treeState;
+  }, [treeState]);
   useLayoutEffect(() => {
     committedStateRef.current = treeState;
+    committingStateRef.current = null;
   }, [treeState]);
 
   // Publish the stable ref object and dispatch during layout commit. This keeps
@@ -1626,18 +1634,23 @@ function BrowserRoot({
       restoreHistoryUrl: () => {
         // The tree stays; only its URL changes. Its params come from the tree,
         // and a client page that mounts under it still reads the query the
-        // server rendered it with. The URL applies over the committed tree, or
-        // over the tree React is committing when the write comes from one of
-        // its layout effects.
-        const base = stateRef.current.navigationSnapshot;
+        // server rendered it with. The URL applies over the visible tree: the
+        // committed one, or the one React is committing when the write comes
+        // from one of its layout effects. Never a render that hasn't started
+        // committing, such as the navigation the write just discarded.
+        const base = (committingStateRef.current ?? committedStateRef.current).navigationSnapshot;
         const snapshot: ClientNavigationRenderSnapshot = {
           ...createClientNavigationRenderSnapshot(window.location.href, base.params),
           renderedSearch: base.renderedSearch ?? base.search,
         };
-        const bases = [base, committedStateRef.current.navigationSnapshot];
+        // A discarded navigation restores the history controller's copy of
+        // the visible tree.
+        const bases = [base];
+        const visibleSnapshot = historyController.readCurrentTreeSnapshot()?.navigationSnapshot;
+        if (visibleSnapshot && visibleSnapshot !== base) bases.push(visibleSnapshot);
         beginHistoryUrlRender(snapshot);
         startTransition(() => {
-          setHistoryUrl({ bases, retired: false, snapshot });
+          setHistoryUrl({ bases, snapshot });
         });
         return true;
       },

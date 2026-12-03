@@ -1253,6 +1253,53 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
     });
   });
 
+  test("a shallow replaceState that discards a pending navigation keeps the visible params", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/params/a`);
+    await waitForAppRouterHydration(page);
+    // The navigation's render suspends for 3s on the destination's content.
+    await page.getByTestId("params-slow").click();
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      window.history.replaceState(null, "", "?x=1");
+    });
+    await expect(page).toHaveURL(`${BASE}/shallow-test/params/a?x=1`);
+    // Past the point the discarded navigation would have committed.
+    await page.waitForTimeout(3500);
+    await expect(page.getByTestId("params-id")).toHaveText("id: a");
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowParamsLog?: string[] }).__shallowParamsLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(1);
+    for (const entry of log) expect(entry).toBe("a");
+  });
+
+  test("a page re-rendered during a navigation after a traversal back past a shallow pushState reads its own URL", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    // Both entries show the same tree, so the traversal only changes the URL.
+    await page.goBack();
+    await expect(page).toHaveURL(`${BASE}/shallow-test/traversal-log`);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: ");
+    await page.evaluate(() => {
+      (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog = [];
+    });
+    // A navigation still rendering, then an urgent re-render of this page.
+    await page.getByTestId("traversal-slow").click();
+    await page.getByTestId("traversal-rerender").click();
+    await expect(page.getByTestId("traversal-rerender")).toHaveText("rerender 1");
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(0);
+    for (const entry of log) expect(entry).toBe("|");
+  });
+
   test("a traversal back past a shallow pushState renders the entry's own URL", async ({
     page,
   }) => {
