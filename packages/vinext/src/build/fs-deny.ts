@@ -15,6 +15,14 @@ const VITE_DEFAULT_FS_DENY = [
 ];
 
 /**
+ * A copy of the configured `server.fs.deny` list, or of Vite's defaults when
+ * none is configured, for a config hook to set and extend in place.
+ */
+export function copyFsDeny(configuredDeny: string[] | undefined): string[] {
+  return [...(configuredDeny ?? VITE_DEFAULT_FS_DENY)];
+}
+
+/**
  * The `server.fs.deny` value a config hook returns to add `entries`:
  * mergeConfig appends it to a configured list, and Vite's defaults are
  * restated when none is configured.

@@ -370,8 +370,12 @@ import {
   getBuildBundlerOptions,
   withBuildBundlerOptions,
 } from "./build/client-build-config.js";
-import { assertOutputDirIsSafe, resolveEnvironmentOutputDirs } from "./build/clean-output.js";
-import { extendFsDeny, getBuildOutputFsDeny } from "./build/fs-deny.js";
+import {
+  assertOutputDirIsSafe,
+  resolveEnvironmentOutputDirs,
+  type ProtectedSourceDirs,
+} from "./build/clean-output.js";
+import { copyFsDeny, getBuildOutputFsDeny } from "./build/fs-deny.js";
 import {
   collectClientReferenceChunks,
   collectClientReferenceSources,
@@ -2243,6 +2247,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nextConfig: ResolvedNextConfig;
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
+  // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
+  // sets in its config hook and extends in its configEnvironment hook.
+  let devFsDeny: string[] | undefined;
+  let devFsDenyProtectedDirs: ProtectedSourceDirs = {};
+  function addDevFsDeny(outputDirs: string[]): void {
+    if (!devFsDeny) return;
+    const globs = getBuildOutputFsDeny({ root, outputDirs, protectedDirs: devFsDenyProtectedDirs });
+    for (const glob of globs) if (!devFsDeny.includes(glob)) devFsDeny.push(glob);
+  }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
   let middlewarePath: string | null = null;
   let canonicalMiddlewarePath: string | null = null;
@@ -3101,39 +3114,46 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // would serve a previous build's output, such as /dist/server/index.js.
       // Next's dev server serves nothing from a build: only /_next/static/*
       // comes from its distDir, which is .next/dev in dev. Deny the output
-      // directories, after every other config hook, which may set one.
+      // directories. Vite runs every configEnvironment hook after the config
+      // hooks and before it resolves the server options, so the post-ordered
+      // configEnvironment hook sees each environment's final output
+      // directories (with build.outDir inherited) and adds them to the list
+      // the config hook set.
       name: "vinext:dev-deny-build-output",
       apply: (_config, env) => env.command === "serve" && env.isPreview !== true,
       enforce: "post",
       config: {
         order: "post",
         handler(config) {
-          const outputDirs = [options.clientOutDir, options.rscOutDir, options.ssrOutDir].filter(
-            (dir): dir is string => dir !== undefined,
+          devFsDenyProtectedDirs = {
+            app: appDir,
+            pages: pagesDir,
+            public: config.publicDir ?? "public",
+          };
+          const outputDirs = [
+            config.build?.outDir ?? "dist",
+            options.clientOutDir,
+            options.rscOutDir,
+            options.ssrOutDir,
+            // Nitro writes its build to its preset's output directory,
+            // `.output` by default, which its dev preset replaces.
+            nitroOptions ? path.join(root, ".output") : undefined,
+          ].filter((dir): dir is string => dir !== undefined);
+          config.server ??= {};
+          config.server.fs ??= {};
+          devFsDeny = config.server.fs.deny = copyFsDeny(config.server.fs.deny);
+          addDevFsDeny(outputDirs);
+        },
+      },
+      configEnvironment: {
+        order: "post",
+        handler(_name, environment) {
+          addDevFsDeny(
+            resolveEnvironmentOutputDirs(root, {
+              outDir: environment.build?.outDir ?? "dist",
+              rolldownOptions: environment.build?.rolldownOptions,
+            }),
           );
-          const builds = [
-            config.build,
-            ...Object.values(config.environments ?? {}).map((environment) => environment?.build),
-          ];
-          for (const build of builds) {
-            outputDirs.push(
-              ...resolveEnvironmentOutputDirs(root, {
-                outDir: build?.outDir ?? config.build?.outDir ?? "dist",
-                rolldownOptions: build?.rolldownOptions ?? config.build?.rolldownOptions,
-              }),
-            );
-          }
-          // Nitro writes its build to its preset's output directory, `.output`
-          // by default, which its dev preset replaces.
-          if (nitroOptions) outputDirs.push(path.join(root, ".output"));
-          const deny = getBuildOutputFsDeny({
-            root,
-            outputDirs,
-            protectedDirs: { app: appDir, pages: pagesDir, public: config.publicDir ?? "public" },
-          });
-          if (deny.length === 0) return;
-          // mergeConfig appends this to a configured deny list.
-          return { server: { fs: { deny: extendFsDeny(config.server?.fs?.deny, deny) } } };
         },
       },
     },

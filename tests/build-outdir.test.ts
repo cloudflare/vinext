@@ -756,15 +756,12 @@ describe("build.outDir", () => {
   it("doesn't serve output dirs outside build.outDir from the dev server", async () => {
     const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
     // A platform plugin may move build.outDir and give a server environment
-    // its own outDir, as the Cloudflare plugin does for its Worker.
+    // its own outDir, as the Cloudflare plugin does for its Worker, from a
+    // configEnvironment hook, which runs after every config hook.
     const platform: Plugin = {
       name: "test:platform-outdirs",
-      config: () => ({
-        build: { outDir: "out" },
-        environments: {
-          rsc: { build: { outDir: "worker" } },
-        },
-      }),
+      config: () => ({ build: { outDir: "out" } }),
+      configEnvironment: (name) => (name === "rsc" ? { build: { outDir: "worker" } } : undefined),
     };
     const server = await buildThenServe(fixtureDir, () => [
       vinext({ appDir: fixtureDir, clientOutDir: "assets" }),
