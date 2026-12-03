@@ -7,10 +7,11 @@
  * (shared/lib/turbopack/utils.ts) both report Next's install message.
  *
  * The repo installs `sass`, so the missing case is covered by the deploy
- * suite; these tests pin the message and the installed path.
+ * suite; these tests pin the message, the installed path and Vite's
+ * `sass-embedded` fallback.
  */
 import path from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   SASS_MODULE_ID_RE,
   isSassInstalled,
@@ -37,7 +38,43 @@ describe("Sass install check", () => {
   });
 
   it("finds the installed sass and still builds Sass", async () => {
-    expect(isSassInstalled(FIXTURE_DIR)).toBe(true);
+    await expect(isSassInstalled(FIXTURE_DIR)).resolves.toBe(true);
     await expect(buildPagesFixture(FIXTURE_DIR)).resolves.toBeTruthy();
   }, 60_000);
+
+  // This fixture's sass-embedded throws for its missing platform package, so
+  // Vite's Sass worker uses `sass` instead.
+  const EMBEDDED_FIXTURE_DIR = path.resolve(
+    import.meta.dirname,
+    "fixtures/sass-embedded-missing-platform",
+  );
+
+  it("falls back to sass when sass-embedded can't load its platform package", async () => {
+    await expect(isSassInstalled(EMBEDDED_FIXTURE_DIR)).resolves.toBe(true);
+  });
+
+  it("isn't installed when sass-embedded can't load and sass is missing", async () => {
+    vi.resetModules();
+    vi.doMock("node:module", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:module")>();
+      // The check only uses createRequire.
+      return {
+        createRequire(from: string | URL) {
+          const require = actual.createRequire(from);
+          const resolve = (specifier: string) => {
+            if (specifier === "sass") throw new Error("Cannot find module 'sass'");
+            return require.resolve(specifier);
+          };
+          return Object.assign(resolve.bind(null), require, { resolve });
+        },
+      };
+    });
+    try {
+      const check = await import("../packages/vinext/src/plugins/sass-install-check.js");
+      await expect(check.isSassInstalled(EMBEDDED_FIXTURE_DIR)).resolves.toBe(false);
+    } finally {
+      vi.doUnmock("node:module");
+      vi.resetModules();
+    }
+  });
 });

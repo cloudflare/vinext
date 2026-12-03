@@ -8753,28 +8753,18 @@ export const loadServerActionClient = ${
     },
     // Like next build and next dev (webpack and Turbopack), a Sass file
     // compiled without `sass` installed fails with Next's install message
-    // rather than Vite's preprocessor error. Skipped when a Sass
-    // `implementation` is configured, since Vite then loads that instead.
+    // rather than Vite's preprocessor error.
     (() => {
-      let sassCheck: "skip" | "unchecked" | "installed" = "unchecked";
+      // Checked once, on the first Sass module.
+      let sassInstalled: Promise<boolean> | null = null;
       return {
         name: "vinext:sass-install-check",
         enforce: "pre",
-        configResolved(config) {
-          const options = config.css?.preprocessorOptions as
-            | Record<string, { implementation?: unknown } | undefined>
-            | undefined;
-          sassCheck =
-            options?.scss?.implementation || options?.sass?.implementation ? "skip" : "unchecked";
-        },
         transform: {
           filter: { id: { include: SASS_MODULE_ID_RE, exclude: /^\0/ } },
-          handler(_code, id) {
-            if (sassCheck !== "unchecked") return null;
-            if (isSassInstalled(root)) {
-              sassCheck = "installed";
-              return null;
-            }
+          async handler(_code, id) {
+            sassInstalled ??= isSassInstalled(root);
+            if (await sassInstalled) return null;
             this.error(sassNotInstalledMessage(root, stripViteModuleQuery(id)));
           },
         },

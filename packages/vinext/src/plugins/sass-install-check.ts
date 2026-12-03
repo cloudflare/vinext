@@ -8,37 +8,51 @@
  * first and reports Next's text instead.
  */
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import path from "pathslash";
 
 /** Native `id` filter for the Sass modules Vite compiles. */
 export const SASS_MODULE_ID_RE = /\.s[ac]ss(?:$|\?)/;
 
-function canResolve(from: string, specifier: string): boolean {
+function resolveFrom(from: string, specifier: string): string | null {
   try {
-    createRequire(from).resolve(specifier);
-    return true;
+    return createRequire(from).resolve(specifier);
   } catch {
-    return false;
+    return null;
   }
 }
 
+// The error sass-embedded throws when its platform package (for example
+// `sass-embedded-darwin-arm64`) is missing, after which Vite uses `sass`.
+const SASS_EMBEDDED_PLATFORM_ERROR_RE = /sass-embedded-[a-z0-9]+-[a-z0-9]+/i;
+
 /**
- * Whether Vite can load a Sass implementation. Vite tries `sass-embedded`,
- * then `sass`, each from the project root and then from Vite's own location
- * (loadSassPackage). When Vite's location isn't known this answers yes, so
- * Vite reports whatever it finds.
+ * Whether Vite can load a Sass implementation. Like Vite's loadSassPackage
+ * and its Sass worker, this tries `sass-embedded`, then `sass`, each from
+ * the project root and then from Vite's own location, and falls back to
+ * `sass` when `sass-embedded` resolves but can't load its platform package.
+ * Vite has no option for another implementation. When Vite's location isn't
+ * known this answers yes, so Vite reports whatever it finds.
  */
-export function isSassInstalled(root: string): boolean {
+export async function isSassInstalled(root: string): Promise<boolean> {
   const fromRoot = path.join(root, "package.json");
-  let fromVite: string | null = null;
-  try {
-    fromVite = createRequire(fromRoot).resolve("vite");
-  } catch {
-    return true;
+  const fromVite = resolveFrom(fromRoot, "vite");
+  if (!fromVite) return true;
+  const resolve = (specifier: string) =>
+    resolveFrom(fromRoot, specifier) ?? resolveFrom(fromVite, specifier);
+
+  const embedded = resolve("sass-embedded");
+  if (embedded) {
+    try {
+      await import(pathToFileURL(embedded).href);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // Any other failure is Vite's to report, as it keeps sass-embedded.
+      if (!SASS_EMBEDDED_PLATFORM_ERROR_RE.test(message)) return true;
+    }
   }
-  return ["sass-embedded", "sass"].some(
-    (specifier) => canResolve(fromRoot, specifier) || canResolve(fromVite, specifier),
-  );
+  return resolve("sass") !== null;
 }
 
 /** Next's message, naming the Sass file as `./<path from the root>`. */
