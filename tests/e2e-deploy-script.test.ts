@@ -1,7 +1,12 @@
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vite-plus/test";
+
+const execFileAsync = promisify(execFile);
 
 describe("Next.js deploy harness", () => {
   it("initializes cloned ecosystem repos before invoking Vite", () => {
@@ -286,6 +291,43 @@ describe("Next.js deploy harness", () => {
     expect(script).toContain('"${VITE_BIN}" build');
     expect(script).toContain('"${VINEXT_BIN}" start --port "${PORT}" --hostname 127.0.0.1');
     expect(script).not.toContain("run_pnpm exec vinext");
+  });
+
+  // Ported expectation from Next.js: test/e2e/app-dir/root-layout-render-once/index.test.ts
+  // The Next.js harness waits for `next start`'s ready log (test/lib/next-modes/next-start.ts)
+  // and sends no request, so the first request a test makes is the first one the app renders.
+  it("waits for the started server without sending it a request", async () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+    const waitFunctions = script.match(/\nwait_for_\w+\(\) \{[\s\S]*?\n\}\n/g);
+    const readinessCheck = script.match(/\nif ! wait_for_\w+ [^\n]*; then\n[\s\S]*?\nfi\n/)?.[0];
+    expect(waitFunctions).not.toBeNull();
+    expect(readinessCheck).toBeDefined();
+
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests++;
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      await execFileAsync(
+        "bash",
+        ["-c", [...waitFunctions!, readinessCheck!, "echo ready"].join("\n")],
+        {
+          env: {
+            ...process.env,
+            PORT: String(port),
+            DEPLOYMENT_URL: `http://127.0.0.1:${port}`,
+          },
+          timeout: 10_000,
+        },
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    expect(requests).toBe(0);
   });
 
   it("falls back to the historical commit when old bundles have no build ID", () => {
