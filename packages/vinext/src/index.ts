@@ -3838,9 +3838,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // loader replaces the default loader, so the check never runs, and
         // next/legacy/image builds "imgix", "cloudinary" and "akamai" URLs
         // with its own loaders. vinext ignores images.loader and loaderFile,
-        // so it skips the check for any loader but the default one. With a
-        // built-in loader that lets next/image render where Next.js throws,
-        // rather than throw for next/legacy/image where Next.js renders.
+        // and renders next/legacy/image through next/image, so it skips the
+        // check for either. That lets next/image with a built-in loader, and
+        // next/legacy/image with a loader file, render where Next.js throws,
+        // rather than throw where it renders.
         {
           const images = nextConfig.images ?? {};
           const loader: unknown = Reflect.get(images, "loader");

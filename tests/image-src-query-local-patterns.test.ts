@@ -149,13 +149,19 @@ describe("next/image source with a query string, images.localPatterns set (dev)"
   });
 });
 
-// A loader file replaces Next.js's default loader, so its check never runs.
-// next/legacy/image builds a built-in loader's URLs with its own loaders;
-// vinext ignores images.loader, so next/image skips the check there too.
+// A loader file replaces next/image's default loader, and next/legacy/image
+// builds a built-in loader's URLs with its own loaders, so Next.js's check
+// never runs. Only those combinations are asserted: vinext ignores
+// images.loader and loaderFile, and on main renders next/legacy/image through
+// next/image, so it skips the check for the other two as well.
 describe.each([
-  ["images.loaderFile", { images: { loaderFile: "./image-loader.js" } }],
-  ['images.loader "imgix"', { images: { loader: "imgix", path: "https://example.imgix.net/" } }],
-])("next/image source with a query string, %s set (dev)", (_setting, nextConfig) => {
+  ["next/image", "images.loaderFile", { images: { loaderFile: "./image-loader.js" } }],
+  [
+    "next/legacy/image",
+    'images.loader "imgix"',
+    { images: { loader: "imgix", path: "https://example.imgix.net/" } },
+  ],
+] as const)("%s source with a query string, %s set (dev)", (module, _setting, nextConfig) => {
   let server: ViteDevServer;
   let baseUrl: string;
 
@@ -171,9 +177,12 @@ describe.each([
     await server?.close();
   }, 30_000);
 
-  it.each(PAGES)("%s in the %s renders the image", async (_module, _router, pathname) => {
-    const { status, logged } = await fetchLoggingErrors(`${baseUrl}${pathname}`);
-    expect(status).toBe(200);
-    expect(logged).not.toContain(ERROR_MESSAGE);
-  });
+  it.each(PAGES.filter(([pageModule]) => pageModule === module))(
+    "%s in the %s renders the image",
+    async (_module, _router, pathname) => {
+      const { status, logged } = await fetchLoggingErrors(`${baseUrl}${pathname}`);
+      expect(status).toBe(200);
+      expect(logged).not.toContain(ERROR_MESSAGE);
+    },
+  );
 });
