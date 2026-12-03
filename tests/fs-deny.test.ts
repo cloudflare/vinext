@@ -54,7 +54,7 @@ describe("getBuildOutputFsDeny", () => {
     expect(
       getBuildOutputFsDeny({
         root,
-        // Vite matches deny globs case-insensitively, and `@` matches any one
+        // Vite matches deny globs ignoring case, and `@` matches any one
         // character, so APP and ap@ would match app/ too.
         outputDirs: [".", "..", "app", "public/build", "APP", "ap@", "ap@/build"],
         protectedDirs: { app: "app", public: "public" },

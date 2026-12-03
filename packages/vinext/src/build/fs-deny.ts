@@ -43,7 +43,7 @@ function pathForms(dir: string): string[] {
 }
 
 // Whether a pattern segment matches a path segment as Vite matches deny globs:
-// case-insensitively, with `?` matching any one character.
+// ignoring case, with `?` matching any one character.
 function matchesSegment(pattern: string, segment: string): boolean {
   if (pattern.length !== segment.length) return false;
   for (let index = 0; index < pattern.length; index++) {
