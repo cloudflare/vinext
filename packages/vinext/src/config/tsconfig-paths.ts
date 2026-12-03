@@ -33,6 +33,8 @@ const TSCONFIG_FILES = ["tsconfig.json", "jsconfig.json"];
 type TsconfigPathResolution = {
   aliases: Record<string, string>;
   baseUrl: string | null;
+  /** `compilerOptions.jsxImportSource`, which Next.js passes to SWC. */
+  jsxImportSource: string | null;
 };
 
 function resolveTsconfigPathCandidate(candidate: string): string | null {
@@ -119,7 +121,7 @@ function materializeAliases(
 }
 
 function emptyResolution(): TsconfigPathResolution {
-  return { aliases: {}, baseUrl: null };
+  return { aliases: {}, baseUrl: null, jsxImportSource: null };
 }
 
 function loadResolutionFromTsconfigFile(
@@ -149,6 +151,7 @@ function loadResolutionFromTsconfigFile(
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
+        jsxImportSource: parent.jsxImportSource ?? resolution.jsxImportSource,
       };
     }
   }
@@ -159,6 +162,10 @@ function loadResolutionFromTsconfigFile(
       ? path.resolve(path.dirname(configPath), compilerOptions.baseUrl)
       : null;
   const baseUrl = ownBaseUrl ?? resolution.baseUrl;
+  const jsxImportSource =
+    compilerOptions && typeof compilerOptions.jsxImportSource === "string"
+      ? compilerOptions.jsxImportSource
+      : resolution.jsxImportSource;
 
   const pathsConfig =
     compilerOptions && isRecord(compilerOptions.paths) ? compilerOptions.paths : null;
@@ -166,6 +173,7 @@ function loadResolutionFromTsconfigFile(
     return {
       aliases: resolution.aliases,
       baseUrl,
+      jsxImportSource,
     };
   }
 
@@ -177,6 +185,7 @@ function loadResolutionFromTsconfigFile(
       ...materializeAliases(pathsConfig, pathsBaseUrl),
     },
     baseUrl,
+    jsxImportSource,
   };
 }
 
@@ -203,6 +212,7 @@ export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPath
         Object.entries(resolution.aliases).sort((a, b) => b[0].length - a[0].length),
       ),
       baseUrl: resolution.baseUrl,
+      jsxImportSource: resolution.jsxImportSource,
     };
   }
   return emptyResolution();

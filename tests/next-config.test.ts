@@ -2616,6 +2616,47 @@ describe("resolveNextConfig clientTraceMetadata", () => {
   });
 });
 
+describe("resolveNextConfig compiler.emotion", () => {
+  it("resolves a missing option to `false`", async () => {
+    expect((await resolveNextConfig({})).emotion).toBe(false);
+    expect((await resolveNextConfig({ compiler: { emotion: false } })).emotion).toBe(false);
+  });
+
+  it("resolves `true` to `true`", async () => {
+    expect((await resolveNextConfig({ compiler: { emotion: true } })).emotion).toBe(true);
+  });
+
+  it("keeps the options Next.js reads and drops invalid ones", async () => {
+    const resolved = await resolveNextConfig({
+      compiler: {
+        emotion: {
+          autoLabel: "always",
+          labelFormat: "[local]",
+          importMap: {
+            "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+          },
+          sourceMap: false,
+          // @ts-expect-error invalid on purpose
+          extra: true,
+        },
+      },
+    });
+    expect(resolved.emotion).toEqual({
+      autoLabel: "always",
+      labelFormat: "[local]",
+      importMap: {
+        "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+      },
+      sourceMap: false,
+    });
+    const invalid = await resolveNextConfig({
+      // @ts-expect-error invalid on purpose
+      compiler: { emotion: { autoLabel: "sometimes", labelFormat: 1 } },
+    });
+    expect(invalid.emotion).toEqual({});
+  });
+});
+
 describe("resolveNextConfig removeConsole", () => {
   it("resolves `compiler: { removeConsole: true }` to `true`", async () => {
     const resolved = await resolveNextConfig({ compiler: { removeConsole: true } });
@@ -2875,6 +2916,7 @@ describe("detectNextIntlConfig", () => {
       deploymentId: undefined,
       sassOptions: null,
       removeConsole: false,
+      emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
       reactStrictMode: null,

@@ -284,6 +284,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createEmotionPlugin } from "./plugins/emotion.js";
+import { createNextSwcLoader } from "./plugins/next-swc.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -2530,6 +2532,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const autoRsc = options.rsc !== false;
   const earlyRoot = earlyViteCliInvocation?.root ?? process.cwd();
   const earlyBaseDir = path.resolve(earlyRoot, options.appDir ?? ".");
+  const nextSwcLoader = createNextSwcLoader(earlyBaseDir);
   const earlyAppDirExists =
     !options.disableAppRouter &&
     (fs.existsSync(path.join(earlyBaseDir, "app")) ||
@@ -3105,7 +3108,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths.
-    createStyledJsxPlugin(earlyBaseDir),
+    // `compiler.emotion` runs before styled-jsx: a module that uses both goes
+    // through Next.js's SWC transform once, with both transforms.
+    createEmotionPlugin({ loader: nextSwcLoader, getEmotion: () => nextConfig?.emotion }),
+    createStyledJsxPlugin(earlyBaseDir, { loader: nextSwcLoader }),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,

@@ -337,9 +337,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; styled-components still work at runtime, without displayName or css prop support",
   },
   "compiler.emotion": {
-    status: "partial",
-    detail:
-      "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
+    status: "supported",
+    detail: "Next.js's emotion SWC transform and the @emotion/react JSX runtime outside RSC",
   },
   "compiler.relay": {
     status: "unsupported",
