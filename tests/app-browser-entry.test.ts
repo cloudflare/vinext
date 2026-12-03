@@ -5820,6 +5820,76 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("discards a same-URL server action tree waiting on a navigation that a later one superseded", async () => {
+    const initialState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot(
+        "https://example.com/settings?tab=profile",
+        {},
+      ),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, stateRef } = createControllerHarness(initialState);
+    stubWindow("https://example.com/settings?tab=profile");
+    const onDiscardedRevalidation = vi.fn();
+
+    try {
+      const navId = controller.beginNavigation();
+      void renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/settings?tab=billing",
+          {},
+        ),
+        navId,
+        nextElements: Promise.resolve(createResolvedElements("route:/settings/billing", "/")),
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/settings?tab=billing",
+      });
+      await vi.waitFor(() => expect(controller.getUncommittedUserNavigationState()).not.toBeNull());
+      const uncommitted = controller.getUncommittedUserNavigationState()!;
+
+      // The action started on navigation A's state; its tree waits for A.
+      const action = controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/action", "/")),
+        uncommitted.state.navigationSnapshot,
+        { data: "saved", ok: true },
+        uncommitted.state,
+        {
+          onDiscardedRevalidation,
+          revalidation: "staticAndDynamic",
+          startedNavigationId: navId,
+          targetHref: uncommitted.href,
+        },
+      );
+      // Navigation B starts and never renders: the action settles anyway.
+      controller.beginNavigation();
+
+      await expect(action).resolves.toBe("saved");
+      expect(onDiscardedRevalidation).toHaveBeenCalledTimes(1);
+      expect(stateRef.current.routeId).not.toBe("route:/settings/action");
+    } finally {
+      detach();
+    }
+  });
+
+  // Like Next.js's ACTION_RESTORE for a raw History API write with a URL.
+  it("discards server actions in flight on a raw history write with no navigation pending", () => {
+    const controller = createAppBrowserNavigationController();
+    const actionNavigationId = controller.getActiveNavigationId();
+
+    expect(controller.discardPendingNavigation(null)).toBe(false);
+    expect(controller.isCurrentNavigation(actionNavigationId)).toBe(false);
+    expect(controller.ownsRouterForServerAction(actionNavigationId)).toBe(false);
+    // An action posted after the write owns the router.
+    expect(controller.ownsRouterForServerAction(controller.getActiveNavigationId())).toBe(true);
+  });
+
   it("resumes a queued server action when the dev recovery boundary replaces the navigation's render", async () => {
     const initialState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),

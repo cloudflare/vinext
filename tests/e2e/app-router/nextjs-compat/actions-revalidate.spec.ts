@@ -618,6 +618,59 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     await expect(page.locator("#discard-destination")).toBeVisible();
   });
 
+  // A raw History API write with a URL is Next.js's ACTION_RESTORE, which
+  // discards the action in flight: its redirect does not load over the URL.
+  test("raw history.pushState discards an in-flight server action's external redirect", async ({
+    page,
+  }) => {
+    const sourcePath = "/nextjs-compat/action-discarding";
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+
+    let releaseAction = () => {};
+    const actionGate = new Promise<void>((resolve) => {
+      releaseAction = resolve;
+    });
+    let externalLoads = 0;
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      if (isAppRouterServerActionRequestForPath(request, sourcePath)) {
+        const response = await route.fetch();
+        await actionGate;
+        return route.fulfill({
+          status: 303,
+          headers: {
+            ...response.headers(),
+            "x-action-redirect": "http://external.example/landing",
+          },
+          body: "",
+        });
+      }
+      if (request.isNavigationRequest() && new URL(request.url()).host === "external.example") {
+        externalLoads += 1;
+        return route.fulfill({
+          contentType: "text/html",
+          body: '<p id="external-landing">External</p>',
+        });
+      }
+      return route.continue();
+    });
+
+    const actionRequest = page.waitForRequest((request) =>
+      isAppRouterServerActionRequestForPath(request, sourcePath),
+    );
+    await page.click("#slow-action");
+    await actionRequest;
+    await page.evaluate(() => window.history.pushState(null, "", "?shallow=1"));
+
+    const actionResponse = waitForActionDiscardingResponse(page);
+    releaseAction();
+    await actionResponse;
+    await page.waitForTimeout(500);
+    expect(externalLoads).toBe(0);
+    expect(new URL(page.url()).search).toBe("?shallow=1");
+  });
+
   // Next.js discards a pending action only for a navigation or a history
   // restore; a refresh queues behind it, so the action's redirect still loads.
   test("server action's external redirect still loads after router.refresh() starts", async ({

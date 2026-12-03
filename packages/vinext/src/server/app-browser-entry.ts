@@ -3541,6 +3541,7 @@ function bootstrapHydration(
     discardPendingNavigation: () => {
       // A raw history write likewise ends an abandoned document load's hold.
       releaseHeldMpaNavigationRefreshSettlements();
+      const navigationId = browserNavigationController.getActiveNavigationId();
       if (
         browserNavigationController.discardPendingNavigation(
           historyController.readCurrentTreeSnapshot(),
@@ -3549,6 +3550,11 @@ function bootstrapHydration(
         // Only cancels a request still waiting for its response; a Flight body
         // React is already decoding has released its abort handle.
         navigationAbortCoordinator.abortActive();
+      }
+      // When the write discards what is in flight, an action redirect render
+      // dispatched before it can never commit, so it no longer holds refreshes.
+      if (browserNavigationController.getActiveNavigationId() !== navigationId) {
+        releaseHeldRedirectRenderRefreshSettlements();
       }
     },
     flushCommittingNavigationUrl: () => {

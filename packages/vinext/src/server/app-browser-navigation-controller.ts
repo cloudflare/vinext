@@ -461,6 +461,9 @@ export function createAppBrowserNavigationController(
     pendingUserNavigationDispatch = null;
     pendingUserNavigationShellHref = null;
     retiredNavigationUrl = null;
+    // A same-URL action tree waiting for the superseded navigation's commit
+    // stops waiting: the new navigation discards it.
+    notifyUserNavigationCommitWaiters();
     return activeNavigationId;
   }
 
@@ -629,12 +632,17 @@ export function createAppBrowserNavigationController(
    * Returns whether a navigation was discarded.
    */
   function discardPendingNavigation(visibleState: AppRouterState | null): boolean {
+    if (pendingUserNavigationId === null) {
+      // Like Next.js's ACTION_RESTORE, the write still discards server actions
+      // in flight: their trees and redirects must not land over its URL.
+      activeNavigationId += 1;
+      latestActionDiscardingNavigationId = activeNavigationId;
+      return false;
+    }
     // Once a render of the navigation starts committing, the destination is
     // visible and later history writes (including from its own layout
     // effects) land on top of it, so there is nothing left to discard.
-    if (pendingUserNavigationId === null || pendingUserNavigationCommitStarted) {
-      return false;
-    }
+    if (pendingUserNavigationCommitStarted) return false;
 
     if (pendingUserNavigationShellHref !== null) {
       // The optimistic shell is already visible. Next.js treats its commit as
@@ -652,6 +660,7 @@ export function createAppBrowserNavigationController(
     }
 
     activeNavigationId += 1;
+    latestActionDiscardingNavigationId = activeNavigationId;
     pendingUserNavigationId = null;
     pendingUserNavigationLane = null;
     pendingUserNavigationDispatch = null;
@@ -1375,12 +1384,13 @@ export function createAppBrowserNavigationController(
     // An action that started on a navigation's uncommitted state applies its
     // tree once that navigation commits, on top of it, as Next.js applies the
     // action's state after the navigation's.
-    if (
-      startedNavigationId === pendingUserNavigationId &&
-      getUncommittedUserNavigationState() !== null
-    ) {
-      await waitForUserNavigationCommit();
-    }
+    // It waits for that navigation only: once a later one supersedes it, the
+    // tree is discarded below instead of waiting behind the later one.
+    await waitWhile(
+      () =>
+        startedNavigationId === pendingUserNavigationId &&
+        getUncommittedUserNavigationState() !== null,
+    );
     const routeManifestLoad = loadRouteManifest();
     if (routeManifestLoad !== null && !(await routeManifestLoad)) {
       // The commit cannot be classified without the RouteManifest. An action
