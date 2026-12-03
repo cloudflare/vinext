@@ -262,6 +262,7 @@ import {
 } from "./utils/asset-prefix.js";
 import {
   assertNoPublicDirAssetConflict,
+  assertNoPublicPageConflicts,
   assertNoPublicNextRequestConflict,
 } from "./build/public-dir-conflict.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
@@ -5516,6 +5517,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveAssetsDir(nextConfig.assetPrefix ?? ""),
           };
           assertNoPublicDirAssetConflict(publicDirConflictOptions);
+
+          if (hasPagesDir) {
+            const [pageRoutes, apiRoutes] = await Promise.all([
+              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+            ]);
+            assertNoPublicPageConflicts({
+              publicDir: config.publicDir === "" ? null : config.publicDir,
+              pagesDir,
+              pageFiles: [
+                ...[...pageRoutes, ...apiRoutes].map((route) => route.filePath),
+                ...["_app", "_document", "_error"].flatMap(
+                  (name) => findRouteFileWithExts(pagesDir, name, fileMatcher) ?? [],
+                ),
+              ],
+              stripExtension: (file) => fileMatcher.stripExtension(file),
+            });
+          }
         }
 
         // When the user sets `ssr.external: true`, strip React entries from
