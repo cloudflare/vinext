@@ -124,6 +124,24 @@ test.describe("window.next.router (Pages Router)", () => {
     ).toBe("/encoded-ssr/new");
   });
 
+  test("window.next.router.push canonicalizes a same-origin WHATWG URL", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: URL) => Promise<boolean> } };
+      };
+      return w.next.router.push(new URL("/encoded-ssr/%6Eew?q=url#top", location.origin));
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    const committed = new URL(page.url());
+    expect(committed.pathname).toBe("/encoded-ssr/new");
+    expect(committed.search).toBe("?q=url");
+    expect(committed.hash).toBe("#top");
+  });
+
   test("window.next.router.prefetch warms the canonical route", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);

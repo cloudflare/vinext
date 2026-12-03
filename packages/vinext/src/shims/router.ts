@@ -554,7 +554,14 @@ function canonicalizeNavigationUrl(url: Url): Url {
     return url;
   }
   const pathname = decodePercentEncodedUnreserved(url.pathname);
-  return pathname === url.pathname ? url : { ...url, pathname };
+  if (pathname === url.pathname) return url;
+  // A WHATWG URL keeps its fields on prototype accessors, which a spread drops.
+  if (url instanceof URL) {
+    const canonical = new URL(url.href);
+    canonical.pathname = pathname;
+    return canonical;
+  }
+  return { ...url, pathname };
 }
 
 function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
