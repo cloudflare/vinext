@@ -1081,6 +1081,80 @@ describe("next/navigation shim", () => {
     }
   });
 
+  it("publishes a raw write's landed URL when an earlier wrapper throws after it lands", async () => {
+    const previousWindow = (globalThis as any).window;
+    const win = {
+      location: {
+        pathname: "/a",
+        search: "",
+        hash: "",
+        href: "http://localhost/a",
+        origin: "http://localhost",
+      },
+      history: {
+        state: null as unknown,
+        pushState(data: unknown, _unused: string, url?: string | URL | null) {
+          this.state = data;
+          if (!url) return;
+          const parsed = new URL(url, win.location.href);
+          if (parsed.origin !== win.location.origin) throw new Error("SecurityError");
+          win.location.search = parsed.search;
+          win.location.href = parsed.href;
+        },
+        replaceState(data: unknown) {
+          this.state = data;
+        },
+      },
+      addEventListener: vi.fn(),
+    };
+    // A wrapper installed before the router boots, which throws after the
+    // browser accepted (or refused) the write.
+    const nativePushState = win.history.pushState.bind(win.history);
+    win.history.pushState = (data, unused, url) => {
+      nativePushState(data, unused, url);
+      throw new Error("wrapper failed");
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const navigation = await import("../packages/vinext/src/shims/navigation.js");
+      navigation.getClientNavigationState();
+      const { registerNavigationRuntimeFunctions } =
+        await import("../packages/vinext/src/client/navigation-runtime.js");
+      const restoredHrefs: string[] = [];
+      const discardPendingNavigation = vi.fn();
+      registerNavigationRuntimeFunctions({
+        claimCurrentHistoryTreeSnapshot: vi.fn(),
+        discardPendingNavigation,
+        flushCommittingNavigationUrl: vi.fn(),
+        restoreHistoryUrl: () => {
+          restoredHrefs.push(win.location.href);
+          return true;
+        },
+      });
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+      expect(() => win.history.pushState(null, "", "/a?q=1")).toThrow("wrapper failed");
+      expect(restoredHrefs).toEqual(["http://localhost/a?q=1"]);
+      expect(discardPendingNavigation).toHaveBeenCalledTimes(1);
+
+      // The browser refused this one, so nothing changed.
+      expect(() => win.history.pushState(null, "", "https://other.example/")).toThrow(
+        "SecurityError",
+      );
+      expect(restoredHrefs).toEqual(["http://localhost/a?q=1"]);
+      expect(discardPendingNavigation).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   it("preserves App Router history metadata when external history calls provide caller state", async () => {
     // Matches Next.js' external History API wrapper behavior:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/app-router.tsx#L114-L127

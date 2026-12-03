@@ -2186,25 +2186,44 @@ function resetStaleLinkStatus(): void {
 }
 
 /**
+ * Land a raw history write through the method captured before the router. A
+ * wrapper captured there can make its own raw writes while this one lands
+ * (a state-only `replaceState` after the URL changed). Next.js starts the
+ * restore before calling the captured method, so those see the write's URL
+ * already rendering; here they leave publishing it to this write, which
+ * renders the URL the browser ends up on. If the captured method throws after
+ * a URL landed, publish that URL before rethrowing, as the nested write would
+ * have; a write that throws before landing (a cross-origin URL) publishes
+ * nothing.
+ */
+function writeRawHistoryEntry(
+  state: ClientNavigationState,
+  url: string | URL | null | undefined,
+  write: () => void,
+): void {
+  if (!url) {
+    write();
+    return;
+  }
+  const href = window.location.href;
+  try {
+    withSuppressedUrlNotifications(write);
+  } catch (error) {
+    if (state.suppressUrlNotifyCount === 0 && window.location.href !== href) {
+      resetStaleLinkStatus();
+      finishRawHistoryWrite(url);
+    }
+    throw error;
+  }
+}
+
+/**
  * Finish a raw history.pushState/replaceState that left `url` in the browser.
  * Like Next.js' ACTION_RESTORE, the URL shows in a Transition over the visible
  * tree, so a component that suspends on it keeps showing its current content,
  * and a navigation still rendering must not commit over it later. Next only
  * restores when a URL is given; a state-only write keeps everything.
  */
-/**
- * Land a raw history write through the method captured before the router. A
- * wrapper captured there can make its own raw writes while this one lands
- * (a state-only `replaceState` after the URL changed). Next.js starts the
- * restore before calling the captured method, so those see the write's URL
- * already rendering; here they leave publishing it to this write, which
- * renders the URL the browser ends up on.
- */
-function writeRawHistoryEntry(url: string | URL | null | undefined, write: () => void): void {
-  if (url) withSuppressedUrlNotifications(write);
-  else write();
-}
-
 function finishRawHistoryWrite(url: string | URL | null | undefined): void {
   const functions = getNavigationRuntime()?.functions;
   // Start the render first: discarding the navigation releases its render
@@ -2985,7 +3004,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      writeRawHistoryEntry(url, () =>
+      writeRawHistoryEntry(state, url, () =>
         state.originalPushState.call(
           window.history,
           createExternalHistoryStatePreservingMetadata(data, window.history.state),
@@ -3025,7 +3044,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      writeRawHistoryEntry(url, () =>
+      writeRawHistoryEntry(state, url, () =>
         state.originalReplaceState.call(
           window.history,
           createExternalHistoryStatePreservingMetadata(data, window.history.state),
