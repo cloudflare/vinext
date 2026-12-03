@@ -791,11 +791,18 @@ if [ ! -f "package.json" ]; then
 fi
 # The harness dependencies were installed at the root above, and Node resolves
 # them from the project directory through its parents. vinext init only checks
-# the project's own package.json, so keep it from installing published vinext
-# packages there.
-INIT_INSTALL_ARGS=""
+# the project's own package.json, so it would install published vinext
+# packages there. Historical backfills run CLIs that predate --no-install, so
+# put no-op package managers first on init's PATH instead.
+INIT_PATH="${PATH}"
 if [ "${PROJECT_DIR}" != "." ]; then
-  INIT_INSTALL_ARGS="--no-install"
+  INIT_STUB_DIR="${TEST_APP_DIR}/.vinext-init-bin"
+  mkdir -p "${INIT_STUB_DIR}"
+  for pm in npm pnpm yarn bun; do
+    printf '#!/bin/sh\nexit 0\n' > "${INIT_STUB_DIR}/${pm}"
+    chmod +x "${INIT_STUB_DIR}/${pm}"
+  done
+  INIT_PATH="${INIT_STUB_DIR}:${PATH}"
 fi
 
 # Run vinext init to set up the project for vinext: adds "type": "module",
@@ -810,7 +817,7 @@ fi
 # .cjs sibling (see config/next-config.ts), so we don't rewrite the user's
 # config file here.
 if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then
-  "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force ${INIT_INSTALL_ARGS} >> "${BUILD_LOG}" 2>&1
+  PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1
   "${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1
 else
   VITE_BIN="${TEST_APP_DIR}/node_modules/.bin/vite"
@@ -818,7 +825,7 @@ else
     echo "pnpm install failed: ${VITE_BIN} not found or not executable" >&2
     exit 1
   fi
-  "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force --prerender ${INIT_INSTALL_ARGS} >> "${BUILD_LOG}" 2>&1
+  PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force --prerender >> "${BUILD_LOG}" 2>&1
   "${VITE_BIN}" build >> "${BUILD_LOG}" 2>&1
 fi
 

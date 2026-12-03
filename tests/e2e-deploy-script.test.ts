@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -269,7 +270,7 @@ describe("Next.js deploy harness", () => {
 
     expect(script).toContain('if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then');
     expect(script).toContain(
-      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force ${INIT_INSTALL_ARGS} >> "${BUILD_LOG}" 2>&1',
+      'PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1',
     );
     expect(script).toContain('"${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1');
     expect(script).toContain(
@@ -316,10 +317,31 @@ describe("Next.js deploy harness", () => {
     expect(script).toContain('BUILD_LOG="${TEST_APP_DIR}/.vinext-deploy-build.log"');
     expect(script).toContain('PID_FILE="${TEST_APP_DIR}/.vinext-deploy-server.pid"');
     // vinext init must not install published packages over the harness's.
-    expect(script).toMatch(
-      /if \[ "\$\{PROJECT_DIR\}" != "\." \]; then\n\s+INIT_INSTALL_ARGS="--no-install"/,
-    );
-    expect(script).toContain("--force --prerender ${INIT_INSTALL_ARGS} >>");
+    // Historical CLIs have no --no-install, so both init calls run with no-op
+    // package managers first on PATH.
+    expect(script.match(/PATH="\$\{INIT_PATH\}" "\$\{VINEXT_BIN\}" init /g)).toHaveLength(2);
+    const stubPath = script.match(/\nINIT_PATH="\$\{PATH\}"\n[\s\S]*?\nfi\n/)?.[0];
+    expect(stubPath).toBeDefined();
+    const testAppDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-init-path-"));
+    try {
+      const runInit = (projectDir: string) =>
+        execFileSync(
+          "bash",
+          [
+            "-c",
+            `${stubPath}PATH="\${INIT_PATH}" command -v pnpm; PATH="\${INIT_PATH}" pnpm add -D vinext`,
+          ],
+          {
+            cwd: testAppDir,
+            env: { ...process.env, TEST_APP_DIR: testAppDir, PROJECT_DIR: projectDir },
+            encoding: "utf8",
+          },
+        ).trim();
+      expect(runInit("apps/web")).toBe(path.join(testAppDir, ".vinext-init-bin", "pnpm"));
+      expect(fs.existsSync(path.join(testAppDir, "package.json"))).toBe(false);
+    } finally {
+      fs.rmSync(testAppDir, { recursive: true, force: true });
+    }
   });
 
   it("falls back to the historical commit when old bundles have no build ID", () => {
