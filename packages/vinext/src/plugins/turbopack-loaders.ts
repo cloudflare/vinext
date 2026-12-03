@@ -208,7 +208,7 @@ function createLoadPlugin(
         }
         if (extension === ".json") {
           retypedModules.add(retypedKey);
-          return { code, moduleType: "json" };
+          return jsonModule(code, relativePath);
         }
         return { code, map };
       },
@@ -256,6 +256,22 @@ function loaderRequest(entry: LoaderEntry): string {
   const ident = entry.options.ident;
   const query = typeof ident === "string" ? `??${ident}` : `?${JSON.stringify(entry.options)}`;
   return `${entry.path}${query}`;
+}
+
+/**
+ * A JSON source as a script exporting the parsed value. Vite's dev pipeline
+ * keys its JSON transform on the id, not on a `moduleType: "json"` result.
+ */
+function jsonModule(code: string, name: string): { code: string; moduleType: "js" } {
+  let value: unknown;
+  try {
+    value = JSON.parse(code);
+  } catch (error) {
+    throw new Error(`[vinext] ${name} is not valid JSON: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
+  return { code: `export default ${JSON.stringify(value)};`, moduleType: "js" };
 }
 
 function isJsLike(extension: string): boolean {
