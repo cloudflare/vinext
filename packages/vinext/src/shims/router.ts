@@ -3928,12 +3928,13 @@ async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions):
       __basePath,
       options?.locale,
     );
-  const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);
+  const localeOptions = { locale: options?.locale };
+  const dataTarget = resolvePagesDataNavigationTarget(url, __basePath, localeOptions);
   if (dataTarget) {
     const middlewareDataHref =
       displayUrl === url
         ? dataTarget.middlewareDataHref
-        : (getPagesMiddlewareDataHref(displayUrl, __basePath, {}, url) ?? undefined);
+        : (getPagesMiddlewareDataHref(displayUrl, __basePath, localeOptions, url) ?? undefined);
     prefetchPagesData({ ...dataTarget, middlewareDataHref });
     await markAppRoute();
     return;
