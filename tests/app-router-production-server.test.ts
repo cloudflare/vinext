@@ -1126,13 +1126,30 @@ describe("App Router Production server (startProdServer)", () => {
     const html = await res.text();
     const dynamicScriptPreloads =
       html.match(
-        /<link\b(?=[^>]*\brel="modulepreload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
+        /<link\b(?=[^>]*\brel="preload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
       ) ?? [];
 
     expect(dynamicScriptPreloads.length).toBeGreaterThan(0);
     for (const tag of dynamicScriptPreloads) {
       expect(tag).toContain('nonce="vinext-test-nonce"');
     }
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/dynamic-css/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/dynamic-css/index.test.ts
+  // ("should preload all chunks of dynamic component during SSR"). Next.js
+  // hints the chunks with ReactDOM.preload() (lazy-dynamic/preload-chunks.tsx).
+  // vinext's chunks are ES modules, so the hint is CORS-mode
+  // (crossorigin="") for the module import to reuse it.
+  it("hints a rendered next/dynamic component's chunks as low-priority script preloads", async () => {
+    const html = await (await fetch(`${baseUrl}/nextjs-compat/dynamic`)).text();
+    const preloads = (html.match(/<link\b[^>]*>/g) ?? []).filter((tag) =>
+      /\brel="preload"/.test(tag),
+    );
+    expect(preloads.length).toBeGreaterThan(0);
+    expect(preloads[0]).toMatch(/\bas="script"/);
+    expect(preloads[0]).toMatch(/\bfetchpriority="low"/i);
+    expect(preloads[0]).toMatch(/\bcrossorigin=""/i);
   });
 
   // Edge case: the next/dynamic() CALL SITE is a Server Component (no
@@ -1165,7 +1182,7 @@ describe("App Router Production server (startProdServer)", () => {
 
     const dynamicScriptPreloads =
       html.match(
-        /<link\b(?=[^>]*\brel="modulepreload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
+        /<link\b(?=[^>]*\brel="preload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
       ) ?? [];
 
     // Parity expectation: a Server-Component call site must still emit a
@@ -1244,7 +1261,7 @@ describe("App Router Production server (startProdServer)", () => {
       expect(dynamicStylesheetHrefs).toContain(`/${cssFile}`);
     }
     const dynamicScriptPreloadHrefs = linkTags
-      .filter((tag) => /\brel="modulepreload"/.test(tag) && /\bfetchpriority="low"/i.test(tag))
+      .filter((tag) => /\brel="preload"/.test(tag) && /\bfetchpriority="low"/i.test(tag))
       .map(hrefOf);
     expect(dynamicScriptPreloadHrefs).toContain(`/${bannerEntry.file}`);
   });
@@ -1286,8 +1303,8 @@ describe("App Router Production server (startProdServer)", () => {
 
     const html = await res.text();
     // Text right before the component, whose chunk is JS-only. With no boundary
-    // of its own, its script preload links must not follow the text, or React
-    // leaves a `<!-- -->` separator in their place, which Next.js doesn't emit.
+    // of its own, a script preload link rendered after the text would make React
+    // leave a `<!-- -->` separator in its place, which Next.js doesn't emit.
     expect(html).toMatch(/<div>Index<p id="dynamic-use-id">/);
     // The component's script preload is still rendered (and hoisted). Client
     // file names are hash-only, so find the chunk through the build manifest.
@@ -1298,7 +1315,7 @@ describe("App Router Production server (startProdServer)", () => {
     expect(useIdKey).toBeDefined();
     const dynamicScriptPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
       (tag) =>
-        /\brel="modulepreload"/.test(tag) &&
+        /\brel="preload"/.test(tag) &&
         /\bfetchpriority="low"/i.test(tag) &&
         tag.includes(`href="/${clientManifest[useIdKey!].file}"`),
     );
@@ -1316,7 +1333,7 @@ describe("App Router Production server (startProdServer)", () => {
     const html = await res.text();
     const dynamicScriptPreloads =
       html.match(
-        /<link\b(?=[^>]*\brel="modulepreload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
+        /<link\b(?=[^>]*\brel="preload")(?=[^>]*\bas="script")(?=[^>]*\bfetchpriority="low")(?=[^>]*\bhref="[^"]*\/_next\/static\/chunks\/[^"]*\.js")[^>]*>/gi,
       ) ?? [];
 
     expect(dynamicScriptPreloads.length).toBeGreaterThan(0);
@@ -1358,8 +1375,8 @@ describe("App Router Production server (startProdServer)", () => {
     // empty render.
     expect(html).toContain("This is static content");
 
-    // The DynamicPreloadChunks signature is rel="modulepreload" as="script"
-    // fetchPriority="low" — route bootstrap uses modulepreload instead, so this
+    // The DynamicPreloadChunks signature is rel="preload" as="script"
+    // fetchPriority="low" — route bootstrap uses modulepreload, so this
     // matches only dynamic-boundary preloads. Match the attribute name
     // case-INSENSITIVELY: React currently serializes the `fetchPriority` prop
     // verbatim (camelCase), but if it ever lowercased it to `fetchpriority` a
@@ -1367,7 +1384,7 @@ describe("App Router Production server (startProdServer)", () => {
     // would pass vacuously even if a preload leaked.
     const dynamicScriptPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
       (tag) =>
-        /\brel="modulepreload"/i.test(tag) &&
+        /\brel="preload"/i.test(tag) &&
         /\bas="script"/i.test(tag) &&
         /\bfetchpriority="low"/i.test(tag),
     );
@@ -1447,7 +1464,7 @@ describe("App Router Production server (startProdServer)", () => {
       );
 
       const html = await res.text();
-      // DynamicPreloadChunks marks its modulepreload with fetchPriority="low";
+      // DynamicPreloadChunks marks its script preload with fetchPriority="low";
       // use that signal to avoid matching route bootstrap modulepreload links.
       const dynamicScriptPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
         (tag) =>
