@@ -9,7 +9,9 @@
 import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { addAppMetadataWarnings } from "../packages/vinext/src/server/app-metadata-warnings.js";
+import { createAppMetadataWarnings } from "../packages/vinext/src/server/app-metadata-warnings.js";
+import { prepareAppPageHead } from "../packages/vinext/src/server/app-page-head.js";
+import { mergeMetadataEntries } from "../packages/vinext/src/shims/metadata.js";
 import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-metadata-warnings");
@@ -68,25 +70,86 @@ describe("App Router metadata warnings", () => {
   });
 });
 
-describe("addAppMetadataWarnings", () => {
+describe("createAppMetadataWarnings", () => {
+  const viewportWarning = (route: string) =>
+    `Unsupported metadata colorScheme is configured in metadata export in ${route}. Please move it to viewport export instead.\nRead more: https://nextjs.org/docs/app/api-reference/functions/generate-viewport`;
+
   it("names the route in Next's format and logs each warning once", () => {
-    const warnings = new Set<string>();
-    addAppMetadataWarnings(warnings, { colorScheme: "dark" } as never, "/blog/:slug");
-    addAppMetadataWarnings(warnings, { colorScheme: "dark" } as never, "/blog/:slug");
-    expect([...warnings]).toEqual([
-      "Unsupported metadata colorScheme is configured in metadata export in /blog/[slug]. Please move it to viewport export instead.\nRead more: https://nextjs.org/docs/app/api-reference/functions/generate-viewport",
-    ]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const warnings = createAppMetadataWarnings("/blog/:slug");
+      warnings.collect("colorScheme", "dark");
+      warnings.collect("colorScheme", "dark");
+      warnings.log();
+      warnings.collect("themeColor", null);
+      warnings.collect("apple-touch-fullscreen", "yes");
+      warnings.log();
+      expect(warn.mock.calls.map((call) => call[0])).toEqual([
+        `[vinext] ${viewportWarning("/blog/[slug]")}`,
+        "[vinext] Use appleWebApp instead\nRead more: https://nextjs.org/docs/app/api-reference/functions/generate-metadata",
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
-  it("ignores null viewport fields and warns for top-level apple-touch keys", () => {
-    const warnings = new Set<string>();
-    addAppMetadataWarnings(
-      warnings,
-      { themeColor: null, viewport: undefined, "apple-touch-fullscreen": "yes" } as never,
-      "/",
+  it("collects from the values the merge reads, once each", () => {
+    // Next collects its warnings inside mergeMetadata's own pass over each
+    // segment's keys, so a getter is read once.
+    let reads = 0;
+    const metadata = {
+      get colorScheme() {
+        reads++;
+        if (reads > 1) throw new Error("read twice");
+        return "dark";
+      },
+    };
+    const keys: string[] = [];
+    mergeMetadataEntries(
+      [
+        { metadata: { colorScheme: "light" } as never, resolved: true },
+        { metadata: metadata as never },
+      ],
+      {},
+      (key) => keys.push(key),
     );
-    expect([...warnings]).toEqual([
-      "Use appleWebApp instead\nRead more: https://nextjs.org/docs/app/api-reference/functions/generate-metadata",
-    ]);
+    expect(reads).toBe(1);
+    // An already-resolved entry isn't the user's metadata, so it isn't reported.
+    expect(keys).toEqual(["colorScheme"]);
+  });
+
+  it("warns for a hidden branch's metadata", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const prepared = prepareAppPageHead<Record<string, unknown>>({
+        hiddenParallelRoutes: [
+          {
+            parallelRouteIndex: 0,
+            route: {
+              layoutModules: [],
+              layoutParams: [],
+              pageModule: { generateMetadata: async () => ({ colorScheme: "dark" }) },
+            },
+            sharedLayoutCount: 0,
+          },
+        ],
+        layoutModules: [{ metadata: { title: "Root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes: [],
+        pageModule: { metadata: { title: "Feed" } },
+        parallelRoutes: [{ layoutModules: [], layoutParams: [], pageModule: {} }],
+        params: {},
+        routePath: "/feed",
+        routeSegments: ["feed"],
+      });
+      await prepared.metadata;
+      await expect(prepared.hiddenErrors).resolves.toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(warn.mock.calls.map((call) => call[0])).toEqual([
+        `[vinext] ${viewportWarning("/feed")}`,
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

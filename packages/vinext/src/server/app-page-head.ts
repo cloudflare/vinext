@@ -15,7 +15,7 @@ import type { ThenableParamsObserver } from "vinext/shims/thenable-params";
 import type { AppPageParams } from "./app-page-boundary.js";
 import { tagAppPageMetadataError } from "./app-page-execution.js";
 import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metadata-tracing.js";
-import { warnAppMetadata } from "./app-metadata-warnings.js";
+import { createAppMetadataWarnings } from "./app-metadata-warnings.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
@@ -422,6 +422,8 @@ type AppPageHeadWalk<TResolved, TValue> = {
   route: Promise<TValue | null>[];
   /** Each value of each slot's segments. */
   slots: Promise<TValue | null>[][];
+  /** Each hidden branch's last item's `resolved`, which the head doesn't wait for. */
+  hidden: Promise<TResolved>[];
 };
 
 /** Whether each intercepting layout is in its intercepting page's own directory. */
@@ -1293,6 +1295,7 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
     }
     return item.result;
   };
+  const hiddenResolved: Promise<TResolved>[] = [];
   const startHidden = (parallelRouteIndex: number, sharedLayoutCount: number) => {
     for (const hidden of hiddenBranches) {
       if (
@@ -1305,6 +1308,7 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
       slotBranchParent = resolved;
       let parent = resolved;
       for (const segment of hidden.segments) parent = start(segment, parent).resolved;
+      hiddenResolved.push(parent);
       slotBranchParent = shownBranchParent;
     }
   };
@@ -1325,7 +1329,14 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   });
   startHidden(-1, 0);
 
-  return { deferredErrors, errors, resolved, route: routeResults, slots: slotResults };
+  return {
+    deferredErrors,
+    errors,
+    hidden: hiddenResolved,
+    resolved,
+    route: routeResults,
+    slots: slotResults,
+  };
 }
 
 /**
@@ -1393,12 +1404,17 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         : [];
     });
 
+    // Each segment's metadata merges once here, so its warnings are
+    // collected as it does.
+    const warnings = createAppMetadataWarnings(options.routePath);
     const finalized = await finalizeAppPageMetadata(
-      metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
+      metadataEntries.length > 0
+        ? mergeMetadataEntries(metadataEntries, urlOptions, warnings.collect)
+        : null,
       metadataSources,
       options,
     );
-    warnAppMetadata(metadataResults, options.routePath);
+    warnings.log();
     return finalized;
   });
 }
@@ -1494,6 +1510,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     segment.page ? pageSearchParams : undefined;
   const segmentSearchParamsObserver = (segment: AppPageHeadSegment<AppPageHeadModule>) =>
     segment.page ? options.searchParamsObserver : undefined;
+  // Every item's metadata, hidden branches' included, merges once in
+  // `merge`, so its warnings are collected as it does.
+  const metadataWarnings = createAppMetadataWarnings(options.routePath);
   const metadataWalk = walkAppPageHead<TModule, Metadata, Metadata>(
     {
       initial: {},
@@ -1514,6 +1533,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
                   { metadata },
                 ],
             { pathname: options.pathname, trailingSlash: options.trailingSlash },
+            metadataWarnings.collect,
           );
         } catch (error) {
           throw tagAppPageMetadataError(error);
@@ -1625,7 +1645,11 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       options,
       headDataCache,
     );
-    warnAppMetadata([...routeResults, ...slotResults.flat()], options.routePath);
+    metadataWarnings.log();
+    // A hidden branch's metadata merges too; log its warnings once it has.
+    if (metadataWalk.hidden.length > 0) {
+      void Promise.allSettled(metadataWalk.hidden).then(() => metadataWarnings.log());
+    }
     return finalized;
   });
   const viewport = viewportWalk.resolved;
