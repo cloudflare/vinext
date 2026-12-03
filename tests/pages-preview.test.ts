@@ -89,19 +89,41 @@ describe("Pages preview tokens", () => {
     expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
   });
 
-  it("rejects preview data that expired with a maxAge of 0", () => {
+  it("rejects preview data with padding or stray characters in the signature", () => {
     const response = createResponse();
-    setPagesPreviewData(response, { secret: "draft" }, { maxAge: 0 });
-    expect(getPagesPreviewState(cookieHeader(response)).data).toBe(false);
+    setPagesPreviewData(response, { secret: "draft" });
+    for (const suffix of ["=", "!"]) {
+      const header = cookieHeader(response).replace(
+        /(__next_preview_data=)([^;]*)/,
+        (_match, prefix: string, value: string) =>
+          prefix + encodeURIComponent(decodeURIComponent(value) + suffix),
+      );
+      expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
+    }
   });
 
-  it("rejects expired preview data", () => {
+  it("rejects preview data that expired with a maxAge of 0", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.500Z"));
+      const response = createResponse();
+      setPagesPreviewData(response, { secret: "draft" }, { maxAge: 0 });
+      expect(getPagesPreviewState(cookieHeader(response)).data).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Next.js's fast-jwt verifier accepts a token until now > exp * 1000.
+  it("accepts preview data until the millisecond after it expires", () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
       const response = createResponse();
       setPagesPreviewData(response, { secret: "draft" }, { maxAge: 1 });
       vi.advanceTimersByTime(1000);
+      expect(getPagesPreviewState(cookieHeader(response)).data).toEqual({ secret: "draft" });
+      vi.advanceTimersByTime(1);
       expect(getPagesPreviewState(cookieHeader(response))).toEqual({
         data: false,
         shouldClear: true,

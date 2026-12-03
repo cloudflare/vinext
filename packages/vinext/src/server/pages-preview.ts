@@ -138,10 +138,17 @@ function encodePayload(data: PagesPreviewData, maxAge?: number): string {
   return `${signingInput}.${signature}`;
 }
 
+const BASE64URL = /^[A-Za-z0-9_-]*$/;
+
 function decodePayload(payload: string): PagesPreviewData | false {
   try {
     const [headerValue, claimsValue, signatureValue, ...extra] = payload.split(".");
     if (!headerValue || !claimsValue || !signatureValue || extra.length > 0) return false;
+    // Buffer's base64url decoder skips padding and stray characters, so check
+    // each segment like Next.js's fast-jwt verifier does before decoding it.
+    if (![headerValue, claimsValue, signatureValue].every((segment) => BASE64URL.test(segment))) {
+      return false;
+    }
     const credentials = getPagesPreviewCredentials();
     const expected = signPreviewToken(`${headerValue}.${claimsValue}`, credentials.signingKey);
     const signature = Buffer.from(signatureValue, "base64url");
@@ -153,7 +160,7 @@ function decodePayload(payload: string): PagesPreviewData | false {
     const claims: unknown = JSON.parse(Buffer.from(claimsValue, "base64url").toString("utf8"));
     if (typeof claims !== "object" || claims === null || !("data" in claims)) return false;
     if ("exp" in claims) {
-      if (typeof claims.exp !== "number" || claims.exp * 1000 <= Date.now()) return false;
+      if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now()) return false;
     }
     if (typeof claims.data !== "string") return false;
 
