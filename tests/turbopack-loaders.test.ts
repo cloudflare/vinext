@@ -55,6 +55,8 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "raw-query")).toBe("HELLO WORLD");
   expect(textOf(html, "dotfile")).toBe("hidden brace");
   expect(textOf(html, "json")).toBe('{"name":"vinext","kind":"loader"}');
+  // Turbopack's JSON modules are webpack-compatible CommonJS: keys are named exports.
+  expect(textOf(html, "json-named")).toBe("vinext");
 }
 
 describe("turbopack.rules loaders in production", () => {

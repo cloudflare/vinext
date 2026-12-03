@@ -258,9 +258,13 @@ function loaderRequest(entry: LoaderEntry): string {
   return `${entry.path}${query}`;
 }
 
+const EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;
+
 /**
  * A JSON source as a script exporting the parsed value. Vite's dev pipeline
  * keys its JSON transform on the id, not on a `moduleType: "json"` result.
+ * Like Turbopack's webpack-compatible `module.exports = <json>`, an object's
+ * top-level keys are also named exports.
  */
 function jsonModule(code: string, name: string): { code: string; moduleType: "js" } {
   let value: unknown;
@@ -271,7 +275,17 @@ function jsonModule(code: string, name: string): { code: string; moduleType: "js
       cause: error,
     });
   }
-  return { code: `export default ${JSON.stringify(value)};`, moduleType: "js" };
+  let output = `const json = ${JSON.stringify(value)};\nexport default json;\n`;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const keys = Object.keys(value).filter((key) => key !== "default" && EXPORT_NAME_RE.test(key));
+    for (const [index, key] of keys.entries()) {
+      output += `const _${index} = json[${JSON.stringify(key)}];\n`;
+    }
+    if (keys.length > 0) {
+      output += `export { ${keys.map((key, index) => `_${index} as ${key}`).join(", ")} };\n`;
+    }
+  }
+  return { code: output, moduleType: "js" };
 }
 
 function isJsLike(extension: string): boolean {
