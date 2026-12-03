@@ -102,7 +102,7 @@ describe.each([
   ["without _document.getInitialProps", FIXTURE, expectPageStyles],
   ["with _document.getInitialProps", DOCUMENT_FIXTURE, expectDocumentStyles],
 ] as const)("Pages Router styled-jsx SSR %s", (_name, fixture, expectStyles) => {
-  // The pages that only the fixture without `_document` has.
+  // Only the fixture without `_document` has the nested-registry page.
   const checkNestedRegistry = fixture === FIXTURE;
 
   describe("dev", () => {
@@ -132,11 +132,30 @@ describe.each([
       expectNestedRegistryStyles(await response.text());
     });
 
-    it.runIf(checkNestedRegistry)("renders the styles of a custom 404 page", async () => {
+    it("renders the styles of a custom 404 page", async () => {
       const response = await fetch(`${baseUrl}/missing`);
       expect(response.status).toBe(404);
       expectNotFoundStyles(await response.text());
     });
+
+    it.runIf(!checkNestedRegistry)(
+      "gives Document.getInitialProps() styles the request nonce",
+      async () => {
+        // Next.js: `defaultGetInitialProps` renders `styles({ nonce })` with the
+        // request's CSP nonce; its other style flushes carry none.
+        const headers = { "Content-Security-Policy": "script-src 'nonce-styled-jsx'" };
+        for (const [pathname, status] of [
+          ["/", 200],
+          ["/missing", 404],
+        ] as const) {
+          const response = await fetch(`${baseUrl}${pathname}`, { headers });
+          expect(response.status).toBe(status);
+          expect(headOf(await response.text())).toMatch(
+            /<style id="__jsx-[0-9a-f]+" nonce="styled-jsx">/,
+          );
+        }
+      },
+    );
   });
 
   describe("production", () => {
@@ -178,10 +197,29 @@ describe.each([
       expectNestedRegistryStyles(await response.text());
     });
 
-    it.runIf(checkNestedRegistry)("renders the styles of a custom 404 page", async () => {
+    it("renders the styles of a custom 404 page", async () => {
       const response = await fetch(`${baseUrl}/missing`);
       expect(response.status).toBe(404);
       expectNotFoundStyles(await response.text());
     });
+
+    it.runIf(!checkNestedRegistry)(
+      "gives Document.getInitialProps() styles the request nonce",
+      async () => {
+        // Next.js: `defaultGetInitialProps` renders `styles({ nonce })` with the
+        // request's CSP nonce; its other style flushes carry none.
+        const headers = { "Content-Security-Policy": "script-src 'nonce-styled-jsx'" };
+        for (const [pathname, status] of [
+          ["/", 200],
+          ["/missing", 404],
+        ] as const) {
+          const response = await fetch(`${baseUrl}${pathname}`, { headers });
+          expect(response.status).toBe(status);
+          expect(headOf(await response.text())).toMatch(
+            /<style id="__jsx-[0-9a-f]+" nonce="styled-jsx">/,
+          );
+        }
+      },
+    );
   });
 });

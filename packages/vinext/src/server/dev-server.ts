@@ -2202,6 +2202,8 @@ async function renderErrorPage(
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
+          // Like the page render: `Document.getInitialProps()` styles carry it.
+          scriptNonce,
           DocumentComponent,
           statusCode,
           documentContext: {
