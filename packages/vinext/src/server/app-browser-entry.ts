@@ -24,7 +24,10 @@ import { notifyAppRouterTransitionStart } from "../client/instrumentation-client
 import {
   __basePath,
   activateNavigationSnapshot,
+  abandonHistoryUrlRender,
+  beginHistoryUrlRender,
   commitClientNavigationState,
+  commitHistoryUrlRender,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -1539,6 +1542,25 @@ function BrowserRoot({
     throw unresolvedMpaNavigation;
   }
   const treeState = isRouterStatePromise(treeStateValue) ? use(treeStateValue) : treeStateValue;
+  // The URL of a raw history.pushState/replaceState over the tree it was
+  // written on, set in a Transition like Next.js' ACTION_RESTORE. A render of
+  // another tree (a navigation, a refresh) supersedes it.
+  const [historyUrl, setHistoryUrl] = useState<{
+    bases: readonly ClientNavigationRenderSnapshot[];
+    snapshot: ClientNavigationRenderSnapshot;
+  } | null>(null);
+  const navigationSnapshot =
+    historyUrl !== null && historyUrl.bases.includes(treeState.navigationSnapshot)
+      ? historyUrl.snapshot
+      : treeState.navigationSnapshot;
+  useLayoutEffect(() => {
+    if (historyUrl === null) return;
+    if (navigationSnapshot === historyUrl.snapshot) {
+      commitHistoryUrlRender(historyUrl.snapshot);
+    } else {
+      abandonHistoryUrlRender(historyUrl.snapshot);
+    }
+  }, [historyUrl, navigationSnapshot]);
   // Keep the latest router state in a ref so external callers (navigate(),
   // server actions, HMR) always read the current state. Safe: those readers
   // run from events/effects, never from React render itself.
@@ -1594,6 +1616,24 @@ function BrowserRoot({
         setMpaNavigationState(href, historyUpdateMode);
         return waitForMpaNavigationRestore();
       },
+      restoreHistoryUrl: () => {
+        // The tree stays; only its URL changes. Its params come from the tree,
+        // and a client page that mounts under it still reads the query the
+        // server rendered it with. The URL applies over the committed tree, or
+        // over the tree React is committing when the write comes from one of
+        // its layout effects.
+        const base = stateRef.current.navigationSnapshot;
+        const snapshot: ClientNavigationRenderSnapshot = {
+          ...createClientNavigationRenderSnapshot(window.location.href, base.params),
+          renderedSearch: base.renderedSearch ?? base.search,
+        };
+        const bases = [base, committedStateRef.current.navigationSnapshot];
+        beginHistoryUrlRender(snapshot);
+        startTransition(() => {
+          setHistoryUrl({ bases, snapshot });
+        });
+        return true;
+      },
     });
     browserRouterStateHasEverCommitted = true;
     hydrationCachePublication.commit();
@@ -1602,7 +1642,10 @@ function BrowserRoot({
       if (mpaNavigationTree === currentMpaNavigationTree) {
         mpaNavigationTree = null;
       }
-      registerNavigationRuntimeFunctions({ navigateExternal: undefined });
+      registerNavigationRuntimeFunctions({
+        navigateExternal: undefined,
+        restoreHistoryUrl: undefined,
+      });
       detach();
       setMountedSlotsHeader(null);
     };
@@ -1742,7 +1785,7 @@ function BrowserRoot({
 
   return createElement(
     ClientNavigationRenderContext.Provider,
-    { value: treeState.navigationSnapshot },
+    { value: navigationSnapshot },
     rootErrorTree,
   );
 }

@@ -111,19 +111,24 @@ function useBrowserSearchParams(
   pageProps: Readonly<Record<string, unknown>>,
   emptySearchParams: boolean,
 ): Promise<ClientPageSearchParams> {
+  // Read on every render, not only on a miss. React propagates a context
+  // change lazily: once it re-renders a consumer, it relies on that consumer
+  // reading a context again to carry the change on to the consumers below it.
+  // A render that reads none (a hit) would leave the page's own hooks on the
+  // old URL, as when a raw history write changes only the render snapshot.
+  const context = getClientNavigationRenderContext();
+  const snapshot = context ? use(context) : null;
+  const renderedSearch = use(RenderedSearchContext);
   const cached = browserSearchParams.get(pageProps);
   if (cached) return cached;
 
   // The first render of this server output is the render of the navigation
   // that delivered it, and the router provides that navigation's snapshot.
-  // Only a miss reads it, so a kept page doesn't re-render on later
-  // navigations.
+  // Only a miss uses it, so a kept page keeps its props on later navigations.
   let search: string | null = null;
   if (!emptySearchParams) {
-    const context = getClientNavigationRenderContext();
-    const snapshot = context ? use(context) : null;
     search =
-      use(RenderedSearchContext) ??
+      renderedSearch ??
       (snapshot ? (snapshot.renderedSearch ?? snapshot.search) : window.location.search);
   }
   const searchParams = createClientPageSearchParams(

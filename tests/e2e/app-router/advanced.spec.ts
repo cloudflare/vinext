@@ -1198,6 +1198,38 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
     await page.routeWebSocket("**", () => {});
   });
 
+  // Ported from Next.js: test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
+  // ("a component that suspends on data for the new URL", vercel/next.js#99612)
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
+  // The router applies the URL as a Transition, so React keeps showing the
+  // current content until the new content is ready. If it showed the Suspense
+  // fallback instead, the input would be hidden and lose focus.
+  test.describe("a component that suspends on data for the new URL", () => {
+    async function expectInputToKeepFocus(page: Page, value: string) {
+      await expect(page.locator("#input")).toHaveValue(value);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("input");
+    }
+
+    test("keeps showing the current content on replaceState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      // Each keystroke writes the URL with replaceState.
+      await page.locator("#input").pressSequentially("abc");
+      await expect(page.locator("#loaded")).toHaveText("abc");
+      await expectInputToKeepFocus(page, "abc");
+    });
+
+    test("keeps showing the current content on pushState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // Enter writes the URL with pushState.
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#loaded")).toHaveText("pushed");
+      await expectInputToKeepFocus(page, "");
+    });
+  });
+
   test("pushState updates useSearchParams", async ({ page }) => {
     await page.goto(`${BASE}/shallow-test`);
 

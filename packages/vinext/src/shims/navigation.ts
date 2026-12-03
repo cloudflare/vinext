@@ -193,6 +193,12 @@ export type ClientNavigationState = {
   hasPendingNavigationUpdate: boolean;
   suppressUrlNotifyCount: number;
   navigationSnapshotActiveCount: number;
+  /**
+   * Render snapshots for URLs written by a raw history.pushState/replaceState,
+   * in write order, from the write until the render showing them commits.
+   * Hooks read such a snapshot from the render context, like a navigation's.
+   */
+  pendingHistoryUrlSnapshots: Set<ClientNavigationRenderSnapshot>;
 };
 
 /** @internal */
@@ -261,6 +267,7 @@ export function getClientNavigationState(): ClientNavigationState | null {
     hasPendingNavigationUpdate: false,
     suppressUrlNotifyCount: 0,
     navigationSnapshotActiveCount: 0,
+    pendingHistoryUrlSnapshots: new Set(),
   };
 
   return globalState[_CLIENT_NAV_STATE_KEY]!;
@@ -459,6 +466,83 @@ function getServerSearchParamsSnapshot(): ReadonlyURLSearchParams {
 export function activateNavigationSnapshot(): void {
   const state = getClientNavigationState();
   if (state) state.navigationSnapshotActiveCount++;
+}
+
+/**
+ * Whether hooks read the render context's snapshot instead of the committed
+ * URL state: during a navigation, or while the snapshot holds a URL from a raw
+ * history write that hasn't committed yet.
+ * @internal
+ */
+export function readsClientNavigationRenderSnapshot(
+  snapshot: ClientNavigationRenderSnapshot | null,
+): snapshot is ClientNavigationRenderSnapshot {
+  if (!snapshot) return false;
+  const state = getClientNavigationState();
+  if (!state) return false;
+  return state.navigationSnapshotActiveCount > 0 || state.pendingHistoryUrlSnapshots.has(snapshot);
+}
+
+/**
+ * Start rendering the URL a raw history.pushState/replaceState wrote. Like
+ * Next.js' ACTION_RESTORE, the router shows it in a Transition: hooks read it
+ * from `snapshot` in that render, and keep the committed URL everywhere else,
+ * so a component that suspends on the new URL keeps showing its current
+ * content instead of the nearest Suspense fallback.
+ * @internal
+ */
+export function beginHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot): void {
+  getClientNavigationState()?.pendingHistoryUrlSnapshots.add(snapshot);
+}
+
+/**
+ * A render committed a history write without showing its URL, because it
+ * rendered a newer tree. Publish the browser URL now, as before the write
+ * rendered in a Transition, unless something already did.
+ * @internal
+ */
+export function abandonHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot): void {
+  if (getClientNavigationState()?.pendingHistoryUrlSnapshots.has(snapshot)) {
+    commitClientNavigationState();
+  }
+}
+
+/**
+ * Publish the URL of a history write render once React commits it. A render
+ * of an earlier write that commits while a later one is pending keeps its
+ * snapshot, so hooks keep the URL it shows until the later one commits.
+ * @internal
+ */
+export function commitHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot): void {
+  const state = getClientNavigationState();
+  if (!state) return;
+  const pending = state.pendingHistoryUrlSnapshots;
+  if (!pending.has(snapshot)) return;
+  let latest: ClientNavigationRenderSnapshot | undefined;
+  for (const pendingSnapshot of pending) latest = pendingSnapshot;
+  if (latest !== snapshot) {
+    for (const pendingSnapshot of pending) {
+      if (pendingSnapshot === snapshot) break;
+      pending.delete(pendingSnapshot);
+    }
+    return;
+  }
+  // Hand the rendered values to the committed URL state, so hooks return the
+  // same objects after the snapshot stops applying.
+  if (
+    stripBasePath(window.location.pathname, __basePath) === snapshot.pathname &&
+    window.location.search === snapshot.search
+  ) {
+    if (state.cachedPathname !== snapshot.pathname || state.cachedSearch !== snapshot.search) {
+      state.hasPendingNavigationUpdate = true;
+      // What syncCommittedUrlStateFromLocation does when the URL changes.
+      clearClientHydrationContext();
+    }
+    state.cachedPathname = snapshot.pathname;
+    state.cachedSearch = snapshot.search;
+    state.cachedReadonlySearchParams = snapshot.searchParams;
+  }
+  commitClientNavigationState();
 }
 
 // Track client-side params (set during RSC hydration/navigation)
@@ -678,7 +762,7 @@ export function usePathname(): string {
   // hooks return the pending URL, not the stale committed one. After commit,
   // fall through to useSyncExternalStore so user pushState/replaceState
   // calls are immediately reflected.
-  if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
+  if (readsClientNavigationRenderSnapshot(renderSnapshot)) {
     return renderSnapshot.pathname as string;
   }
   return pathname as string;
@@ -724,7 +808,7 @@ export function useSearchParams(): ReadonlyURLSearchParams {
     getSearchParamsSnapshot,
     getServerSearchParamsSnapshot,
   );
-  if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
+  if (readsClientNavigationRenderSnapshot(renderSnapshot)) {
     return renderSnapshot.searchParams;
   }
   return searchParams;
@@ -748,7 +832,7 @@ export function useParams<T extends Params = Params>(): T | null {
     getClientParamsSnapshot as () => T | null,
     getServerParamsSnapshot as () => T | null,
   );
-  if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
+  if (readsClientNavigationRenderSnapshot(renderSnapshot)) {
     return renderSnapshot.params as T;
   }
   return params;
@@ -779,6 +863,9 @@ export function commitClientNavigationState(
     state.navigationSnapshotActiveCount -= 1;
   }
 
+  // The URL state now comes from the browser, which already shows any URL a
+  // pending history write render is still rendering.
+  state.pendingHistoryUrlSnapshots.clear();
   const urlChanged = syncCommittedUrlStateFromLocation();
   let paramsChanged = false;
   if (state.pendingClientParams !== null && state.pendingClientParamsJson !== null) {

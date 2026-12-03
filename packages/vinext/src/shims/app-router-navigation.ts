@@ -2969,9 +2969,13 @@ if (!isServer) {
         resetStaleLinkStatus();
         // Like Next.js' ACTION_RESTORE, the shallow URL keeps the visible tree,
         // so a navigation still rendering must not commit over it later. Next
-        // only restores when a URL is given; a state-only write keeps it.
+        // only restores when a URL is given; a state-only write keeps it. The
+        // restore shows the URL in a Transition, so a component that suspends
+        // on it keeps showing its current content.
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        if (!url || !getNavigationRuntime()?.functions.restoreHistoryUrl?.()) {
+          commitClientNavigationState();
+        }
       }
     };
 
@@ -3007,7 +3011,9 @@ if (!isServer) {
       if (state.suppressUrlNotifyCount === 0) {
         resetStaleLinkStatus();
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        if (!url || !getNavigationRuntime()?.functions.restoreHistoryUrl?.()) {
+          commitClientNavigationState();
+        }
       }
     };
   }
