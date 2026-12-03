@@ -124,6 +124,55 @@ describe("@next/codemod comments", () => {
     ["tsCatch", "try {} catch (e: unknown /* @next-codemod-error x */) {}\n", "tsx", false],
     ["jsxSelfClose", "const e = <div /> // @next-codemod-error x\n;\n", "jsx", false],
     ["jsxSelfCloseBlock", "const e = <div /> /* @next-codemod-error x */;\n", "jsx", true],
+    // SWC's module span runs from the first token to the last.
+    ["commentOnly", "// @next-codemod-error x\n", "tsx", true],
+    ["moduleStartType", "/* @next-codemod-error x */ type A = 1;\n", "tsx", true],
+    ["moduleEndType", "foo();\ntype A = 1; // @next-codemod-error x\n", "tsx", true],
+    ["afterModuleEnd", "foo();\ntype A = 1;\n// @next-codemod-error x\n", "tsx", true],
+    ["midType", "foo();\n/* @next-codemod-error x */ type A = 1;\n", "tsx", false],
+    // TypeScript that compiles to runtime code keeps its span; erased syntax doesn't.
+    ["tsEnum", "foo();\n/* @next-codemod-error x */ enum A { X }\n", "tsx", true],
+    ["tsConstEnum", "foo();\n/* @next-codemod-error x */ const enum A { X }\n", "tsx", false],
+    ["tsDeclareEnum", "foo();\n/* @next-codemod-error x */ declare enum A { X }\n", "tsx", false],
+    ["tsEnumMember", "enum A { /* @next-codemod-error x */ X }\n", "tsx", false],
+    [
+      "tsNamespace",
+      "foo();\n/* @next-codemod-error x */ namespace N { export const a = 1; }\n",
+      "tsx",
+      true,
+    ],
+    [
+      "tsTypeNamespace",
+      "foo();\n/* @next-codemod-error x */ namespace T { export type A = 1; }\n",
+      "tsx",
+      false,
+    ],
+    [
+      "tsExportNamespace",
+      "foo();\n/* @next-codemod-error x */ export namespace N { export const a = 1; }\n",
+      "tsx",
+      false,
+    ],
+    [
+      "tsImportEquals",
+      "foo();\n/* @next-codemod-error x */ import x = require('x');\n",
+      "tsx",
+      true,
+    ],
+    ["tsExportAssign", "foo();\n/* @next-codemod-error x */ export = foo;\n", "tsx", true],
+    ["tsExportType", "foo();\n/* @next-codemod-error x */ export type A = 1;\n", "tsx", false],
+    [
+      "tsImportType",
+      "foo();\n/* @next-codemod-error x */ import type { A } from 'a';\n",
+      "tsx",
+      false,
+    ],
+    [
+      "tsDeclareConst",
+      "foo();\n/* @next-codemod-error x */ declare const a: number;\n",
+      "tsx",
+      false,
+    ],
   ])("matches Next's SWC for %s", (_name, code, extension, reported) => {
     expect(findCodemodCommentError(code, `/app/page.${extension}`) !== null).toBe(reported);
   });
@@ -164,6 +213,7 @@ describe("@next/codemod comments", () => {
       CODEMOD_COMMENT_MODULE_ID_RE.test(id) && !CODEMOD_COMMENT_EXCLUDED_ID_RE.test(id);
     expect(checked("/app/page.tsx")).toBe(true);
     expect(checked("/lib/util.mjs?v=123")).toBe(true);
+    expect(checked("/app/page.js#fragment")).toBe(true);
     expect(checked("\0virtual:vinext-rsc-entry.js")).toBe(false);
     expect(checked("/app/styles.css")).toBe(false);
   });

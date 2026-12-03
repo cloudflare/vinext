@@ -10,7 +10,7 @@
  */
 import { parseSync, type ESTree } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
-import { scriptParserLanguage, walkAst } from "./ast-utils.js";
+import { SCRIPT_MODULE_ID_RE, scriptParserLanguage, walkAst } from "./ast-utils.js";
 
 const COMMENT_ERROR_PREFIX = "@next-codemod-error";
 const COMMENT_BYPASS_PREFIX = "@next-codemod-ignore";
@@ -21,7 +21,7 @@ export const CODEMOD_ERROR_COMMENT_RE = /@next-codemod-error/;
  * Native `id` filters: JavaScript and TypeScript modules that aren't virtual.
  * The handler skips `node_modules` packages not listed in `transpilePackages`.
  */
-export const CODEMOD_COMMENT_MODULE_ID_RE = /\.[cm]?[jt]sx?(?:$|\?)/;
+export const CODEMOD_COMMENT_MODULE_ID_RE = SCRIPT_MODULE_ID_RE;
 export const CODEMOD_COMMENT_EXCLUDED_ID_RE = /^\0/;
 
 export type CodemodCommentError = { message: string; start: number };
@@ -177,6 +177,52 @@ const TS_EXPRESSION_WRAPPERS = new Set([
 ]);
 
 /**
+ * TypeScript statements that compile to runtime code. SWC lints their own
+ * span but rebuilds what's inside, so their contents aren't walked.
+ */
+function isRuntimeTypeScriptStatement(node: ESTree.Node): boolean {
+  if (node.type === "TSEnumDeclaration") return !node.declare && !node.const;
+  if (node.type === "TSModuleDeclaration") return !node.declare && isInstantiatedNamespace(node);
+  if (node.type === "TSImportEqualsDeclaration") return node.importKind !== "type";
+  return node.type === "TSExportAssignment";
+}
+
+/** Whether a namespace holds values, so TypeScript emits it (not just types). */
+function isInstantiatedNamespace(
+  node: ESTree.TSModuleDeclaration | ESTree.TSGlobalDeclaration,
+): boolean {
+  return (node.body?.body ?? []).some((statement) => !isTypeOnlyStatement(statement));
+}
+
+function isTypeOnlyStatement(node: ESTree.Node): boolean {
+  if ("declare" in node && node.declare) return true;
+  if (node.type === "TSModuleDeclaration") return !isInstantiatedNamespace(node);
+  if (node.type === "ExportNamedDeclaration") {
+    return (
+      node.exportKind === "type" ||
+      (node.declaration !== null && isTypeOnlyStatement(node.declaration))
+    );
+  }
+  return (
+    node.type === "TSInterfaceDeclaration" ||
+    node.type === "TSTypeAliasDeclaration" ||
+    node.type === "TSDeclareFunction"
+  );
+}
+
+/**
+ * Statements SWC strips or rebuilds without their span: type-only exports
+ * and imports, `declare` forms, and an exported namespace.
+ */
+function isErasedStatement(node: ESTree.Node): boolean {
+  if (node.type === "ImportDeclaration") return node.importKind === "type";
+  if (node.type === "ExportNamedDeclaration" && node.declaration?.type === "TSModuleDeclaration") {
+    return true;
+  }
+  return isTypeOnlyStatement(node);
+}
+
+/**
  * Next's lint visits every AST node's span and checks the comments SWC
  * attached to its start (leading) and end (trailing), so a comment attached
  * to a token where no node starts or ends, like one alone in a JSX
@@ -192,6 +238,8 @@ function isAttachedToNode(
   const comment = comments[index];
   const previousEnd = previousTokenEnd(code, comments, index);
   const nextStart = nextTokenStart(code, comments, index);
+  // A module with no tokens: SWC attaches its comments to the module's span.
+  if (previousEnd === null && nextStart === null) return true;
   const isTrailing =
     previousEnd !== null &&
     (nextStart === null ||
@@ -241,8 +289,21 @@ export function findCodemodCommentError(code: string, id: string): CodemodCommen
   const starts = new Set<number>();
   const ends = new Set<number>();
   const declaredIds = new Set<ESTree.Node>();
+  // SWC's module span runs from the first token to the last, even when the
+  // statement there is stripped type syntax.
+  const body = parsed.program.body;
+  if (body.length > 0) {
+    starts.add(body[0].start);
+    ends.add(body[body.length - 1].end);
+  }
   walkAst(parsed.program as ESTree.Node, (node) => {
     if (node.type === "Program") return;
+    if (isRuntimeTypeScriptStatement(node)) {
+      starts.add(node.start);
+      ends.add(node.end);
+      return false;
+    }
+    if (isErasedStatement(node)) return false;
     if (node.type.startsWith("TS")) return TS_EXPRESSION_WRAPPERS.has(node.type);
     if (node.type === "VariableDeclarator") declaredIds.add(node.id);
     if (node.type === "CatchClause" && node.param) declaredIds.add(node.param);
