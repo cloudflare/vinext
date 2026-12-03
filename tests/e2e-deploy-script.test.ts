@@ -320,7 +320,7 @@ describe("Next.js deploy harness", () => {
     );
     let stdout = "";
     wait.stdout.on("data", (chunk) => (stdout += chunk));
-    const exited = new Promise<number | null>((resolve) => wait.on("exit", resolve));
+    const closed = new Promise<number | null>((resolve) => wait.on("close", resolve));
     try {
       // Nothing listens yet, so the wait must still be pending.
       await new Promise((resolve) => setTimeout(resolve, 1_500));
@@ -328,7 +328,7 @@ describe("Next.js deploy harness", () => {
       expect(stdout).toBe("");
 
       await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
-      expect(await exited).toBe(0);
+      expect(await closed).toBe(0);
       expect(stdout).toBe("ready\n");
     } finally {
       wait.kill();
