@@ -152,7 +152,7 @@ describe("foreign TypeScript", () => {
     ).not.toThrow();
   });
 
-  it.each([["*.ts"], ["*.tsx"], ["**/*"], ["*.{js,ts}"]])(
+  it.each([["*.ts"], ["*.tsx"], ["*.worker.ts"], ["**/*"], ["*.{js,ts}"]])(
     "accepts foreign TypeScript when turbopack.rules has %s",
     (glob) => {
       expect(() =>

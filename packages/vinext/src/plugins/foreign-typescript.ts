@@ -14,7 +14,8 @@ const NODE_MODULES_PACKAGE_RE = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*\/no
 /** Whether a `turbopack.rules` glob can match a TypeScript file. */
 function mayMatchTypeScript(glob: string): boolean {
   const extension = /^\*\.([^*/{}[\]?]+)$/.exec(glob)?.[1];
-  return extension === undefined || /^(?:[cm]?ts|tsx)$/.test(extension);
+  // `*.worker.ts` has the extension `worker.ts`, which ends in `.ts`.
+  return extension === undefined || /(?:^|\.)(?:[cm]?ts|tsx)$/.test(extension);
 }
 
 function isInNodeModules(filePath: string): boolean {
