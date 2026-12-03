@@ -65,6 +65,8 @@ const __imageQualities: number[] | null = (() => {
     return null;
   }
 })();
+// Whether `images.localPatterns` is set (see imageOptimizationUrl).
+const __hasLocalPatterns = process.env.__VINEXT_IMAGE_LOCAL_PATTERNS === "true";
 /**
  * Whether dangerouslyAllowSVG is enabled in next.config.js.
  * When false (default), .svg sources auto-skip the optimization endpoint
@@ -311,6 +313,15 @@ function findClosestQuality(quality: number): number {
 export function imageOptimizationUrl(src: string, width: number, quality: number = 75): string {
   const q = findClosestQuality(quality);
   const source = extractLocalDeploymentId(src);
+  // Next.js's default loader (shared/lib/image-loader.ts) throws, in every
+  // mode, for a local source with a query string when images.localPatterns
+  // is unset, which Next.js resolves to `[{ pathname: "**", search: "" }]`.
+  if (!__hasLocalPatterns && source.src.startsWith("/") && source.src.includes("?")) {
+    throw new Error(
+      `Image with src "${source.src}" is using a query string which is not configured in images.localPatterns.` +
+        `\nRead more: https://nextjs.org/docs/messages/next-image-unconfigured-localpatterns`,
+    );
+  }
   const deploymentQuery =
     source.src.startsWith("/") && source.deploymentId ? `&dpl=${source.deploymentId}` : "";
   return `${__imageEndpoint}?url=${encodeURIComponent(source.src)}&w=${width}&q=${q}${deploymentQuery}`;

@@ -57,6 +57,15 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
+  // Next.js's default loader removes `dpl` before it rejects a query string
+  // that images.localPatterns (unset here) does not allow.
+  it("rejects the query left once the deployment ID is removed", async () => {
+    const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image.js");
+    expect(() => imageOptimizationUrl("/test.png?dpl=deploy-1&v=1", 828)).toThrow(
+      'Image with src "/test.png?v=1" is using a query string which is not configured in images.localPatterns.',
+    );
+  });
+
   async function importWithRouterEnv(basePath: string, trailingSlash: boolean) {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
     vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));

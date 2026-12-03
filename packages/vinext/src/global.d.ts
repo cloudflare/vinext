@@ -487,6 +487,12 @@ declare global {
       __VINEXT_IMAGE_DANGEROUSLY_ALLOW_LOCAL_IP?: string;
 
       /**
+       * `"true"` or `"false"` — whether `next.config.js` sets
+       * `images.localPatterns`.
+       */
+      __VINEXT_IMAGE_LOCAL_PATTERNS?: string;
+
+      /**
        * Next.js-compatible version string. vinext mirrors Next.js's
        * `process.env.__NEXT_VERSION` define (from
        * `packages/next/src/client/next.ts` line 5) so library code that
