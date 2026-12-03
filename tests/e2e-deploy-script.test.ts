@@ -280,12 +280,41 @@ describe("Next.js deploy harness", () => {
   it("runs the installed vinext binary directly after pnpm install", () => {
     const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
 
-    expect(script).toContain('VINEXT_BIN="./node_modules/.bin/vinext"');
+    expect(script).toContain('VINEXT_BIN="${TEST_APP_DIR}/node_modules/.bin/vinext"');
     expect(script).toContain('if [ ! -x "${VINEXT_BIN}" ]; then');
-    expect(script).toContain('VITE_BIN="./node_modules/.bin/vite"');
+    expect(script).toContain('VITE_BIN="${TEST_APP_DIR}/node_modules/.bin/vite"');
     expect(script).toContain('"${VITE_BIN}" build');
     expect(script).toContain('"${VINEXT_BIN}" start --port "${PORT}" --hostname 127.0.0.1');
     expect(script).not.toContain("run_pnpm exec vinext");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+  // (and upward-distdir, import-meta-glob-monorepo, nx-handling), whose
+  // Next.js project lives below the workspace root the harness deploys from.
+  it("builds a monorepo fixture from its Next.js project directory", () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+    const findProjectDir = script.match(/PROJECT_DIR="\$\(node <<'EOF'\n([\s\S]*?)\nEOF\n\)"/)?.[1];
+    expect(findProjectDir).toBeDefined();
+    const projectDirOf = (fixture: string) =>
+      execFileSync(process.execPath, ["-e", findProjectDir!], {
+        cwd: path.resolve("tests/fixtures", fixture),
+        encoding: "utf8",
+      }).trim();
+
+    expect(projectDirOf("deploy-harness-monorepo")).toBe("apps/web");
+    // A root with its own app directory is the project.
+    expect(projectDirOf("app-basic")).toBe(".");
+
+    // Dependencies install at the root, where the logs and cleanup scripts
+    // also read their files; vinext runs in the project directory.
+    const install = script.indexOf("run_pnpm install");
+    const enterProject = script.indexOf('cd "${PROJECT_DIR}"');
+    expect(install).toBeGreaterThan(-1);
+    expect(enterProject).toBeGreaterThan(install);
+    expect(enterProject).toBeLessThan(script.indexOf('"${VINEXT_BIN}" init'));
+    expect(script).toContain('BUILD_LOG="${TEST_APP_DIR}/.vinext-deploy-build.log"');
+    expect(script).toContain('PID_FILE="${TEST_APP_DIR}/.vinext-deploy-server.pid"');
   });
 
   it("falls back to the historical commit when old bundles have no build ID", () => {
