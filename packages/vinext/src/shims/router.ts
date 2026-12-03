@@ -3794,7 +3794,9 @@ async function performNavigation(
   // A marker can also sit under the `href` route, when that Pages route
   // matches the client router filter (`pages/modal.js` next to
   // `app/modal/[id]/page.js`), and under the Pages route a config rewrite
-  // resolves `as` to. Next.js checks both before reading its route cache.
+  // resolves `as` to. Next.js checks both before reading its route cache. It
+  // resolves config rewrites only when `href` and `as` share a pathname
+  // (`shouldResolveHref`), so a masked navigation checks its `href` route only.
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
   const hasClientRewrites =
     rewrites &&
@@ -3808,7 +3810,7 @@ async function performNavigation(
       (markerPathname !== null &&
         hasAppRouterMarker(getAppRouterMarkerKey(markerPathname, navigationLocale))) ||
       (hrefRoutePathname !== null && hasAppRouterMarker(removeTrailingSlash(hrefRoutePathname)));
-    if (!hasAppRouteMarker && hasClientRewrites) {
+    if (!hasAppRouteMarker && hasClientRewrites && !routeMasked) {
       const rewrittenHref = (
         await import("./internal/hybrid-client-route-owner.js")
       ).resolveHybridClientRewriteHref(full, __basePath);

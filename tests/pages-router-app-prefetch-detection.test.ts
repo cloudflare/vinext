@@ -568,6 +568,27 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     await vi.waitFor(() => expect(fakeWindow.location.assign).toHaveBeenCalledWith("/pretty"));
   });
 
+  it("keeps a masked navigation whose `as` rewrites to the flagged route client-side", async () => {
+    const fakeWindow = installModalApp();
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      ...(fakeWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ ?? []),
+      { canPrefetchLoadingShell: false, patternParts: ["other"], isDynamic: false },
+    ];
+    (pagesWindow.__VINEXT_PAGE_LOADERS__ as Record<string, unknown>)["/other"] = () =>
+      Promise.resolve({});
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = ["/", "/modal", "/other"];
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/modal");
+    expect(Router.components["/modal"]).toEqual({ __appRouter: true });
+
+    // Next.js resolves rewrites only when `href` and `as` share a pathname, so
+    // the `href` route `/other` decides: it is not flagged.
+    void Router.push("/other", "/pretty");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fakeWindow.location.assign).not.toHaveBeenCalled();
+  });
+
   it("hard-navigates when a config rewrite resolves the `as` to the flagged route", async () => {
     const fakeWindow = installModalApp();
     const Router = (await import("../packages/vinext/src/shims/router.js")).default;
