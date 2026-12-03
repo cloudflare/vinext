@@ -265,6 +265,11 @@ import {
   assertNoPublicPageConflicts,
   assertNoPublicNextRequestConflict,
 } from "./build/public-dir-conflict.js";
+import {
+  getTypeScriptVersionWarning,
+  isTypeScriptIntentFile,
+  type TypeScriptVersionCheck,
+} from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
@@ -2243,6 +2248,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
+  // Set while the TypeScript version warning may still apply: Next's dev
+  // server checks again when the first TypeScript file or tsconfig appears.
+  let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
   let middlewarePath: string | null = null;
   let canonicalMiddlewarePath: string | null = null;
   let instrumentationPath: string | null = null;
@@ -3561,6 +3569,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const sharedBuildId = process.env.__VINEXT_SHARED_BUILD_ID;
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
+          }
+          if (env?.isPreview !== true && !internalOptions.__skipBuildLifecycle) {
+            // Like next build and next dev (not next start, so `vite preview`
+            // skips it). The nested hybrid Pages build skips it too, since the
+            // main build already printed it.
+            const pageFileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+            typeScriptVersionCheck = {
+              root,
+              tsconfigPath: nextConfig.typescript.tsconfigPath,
+              intentDirs: [hasPagesDir ? pagesDir : null, hasAppDir ? appDir : null].filter(
+                (dir): dir is string => dir !== null,
+              ),
+              isPageFile: (filePath) => pageFileMatcher.isPageFile(filePath),
+            };
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
           }
         }
         if (rscPluginPromise) {
@@ -7341,6 +7368,13 @@ export const loadServerActionClient = ${
         }
 
         server.watcher.on("add", (filePath: string) => {
+          if (typeScriptVersionCheck && isTypeScriptIntentFile(filePath, typeScriptVersionCheck)) {
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
+          }
           invalidatePagesModuleDependencies(filePath, "create");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, true);
