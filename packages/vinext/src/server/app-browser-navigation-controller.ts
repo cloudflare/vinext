@@ -380,9 +380,12 @@ export function createAppBrowserNavigationController(
   // Like the state Next.js's navigate reducer returns, server actions
   // dispatched from then on run on it.
   let pendingUserNavigationDispatch: { href: string; state: AppRouterState } | null = null;
-  // The latest same-URL server action tree handed to React, until a render at
-  // or after it commits. It is not in pendingNavigationCommits.
-  let pendingSameUrlActionRender: { renderId: number; state: AppRouterState } | null = null;
+  // Same-URL server action trees handed to React, by render id, until a render
+  // at or after one commits. They are not in pendingNavigationCommits.
+  const pendingSameUrlActionRenders = new Map<
+    number,
+    { notifyDiscarded: () => void; state: AppRouterState }
+  >();
   let latestHmrUpdateId = 0;
   const pendingNavigationCommits = new Map<
     number,
@@ -698,9 +701,8 @@ export function createAppBrowserNavigationController(
     if (renderId === null) return null;
     const pendingCommit = pendingNavigationCommits.get(renderId);
     if (pendingCommit) return { renderId, state: pendingCommit.committedState };
-    if (pendingSameUrlActionRender?.renderId === renderId) {
-      return { renderId, state: pendingSameUrlActionRender.state };
-    }
+    const sameUrlActionRender = pendingSameUrlActionRenders.get(renderId);
+    if (sameUrlActionRender) return { renderId, state: sameUrlActionRender.state };
     return null;
   }
 
@@ -713,9 +715,10 @@ export function createAppBrowserNavigationController(
     for (const renderId of pendingNavigationCommits.keys()) {
       if (renderId !== keptRenderId) return true;
     }
-    return (
-      pendingSameUrlActionRender !== null && pendingSameUrlActionRender.renderId !== keptRenderId
-    );
+    for (const renderId of pendingSameUrlActionRenders.keys()) {
+      if (renderId !== keptRenderId) return true;
+    }
+    return false;
   }
 
   /**
@@ -758,8 +761,14 @@ export function createAppBrowserNavigationController(
         pendingCommit.resolve(false);
       }
     }
-    if (pendingSameUrlActionRender?.renderId !== keptRenderId) {
-      pendingSameUrlActionRender = null;
+    // A retired same-URL tree drops what its action revalidated, so the
+    // action's discarded revalidation refreshes once navigations settle, as
+    // for an action discarded before its tree was dispatched.
+    const discardedSameUrlActionRenders: Array<() => void> = [];
+    for (const [renderId, sameUrlActionRender] of pendingSameUrlActionRenders) {
+      if (renderId === keptRenderId) continue;
+      pendingSameUrlActionRenders.delete(renderId);
+      discardedSameUrlActionRenders.push(sameUrlActionRender.notifyDiscarded);
     }
 
     if (visibleState && setBrowserRouterState) {
@@ -772,6 +781,7 @@ export function createAppBrowserNavigationController(
       // the navigation start from the restored state.
       if (browserRouterStateRef) browserRouterStateRef.current = visibleState;
     }
+    for (const notifyDiscarded of discardedSameUrlActionRenders) notifyDiscarded();
   }
 
   /**
@@ -916,8 +926,9 @@ export function createAppBrowserNavigationController(
 
   function commitNavigationRender(renderId: number): void {
     committingNavigationRenderId = null;
-    if (pendingSameUrlActionRender !== null && renderId >= pendingSameUrlActionRender.renderId) {
-      pendingSameUrlActionRender = null;
+    for (const sameUrlActionRenderId of pendingSameUrlActionRenders.keys()) {
+      if (sameUrlActionRenderId <= renderId)
+        pendingSameUrlActionRenders.delete(sameUrlActionRenderId);
     }
     drainPrePaintEffects(renderId);
     settleNavigationCommits(renderId, true);
@@ -1554,10 +1565,10 @@ export function createAppBrowserNavigationController(
             getBrowserRouterState(),
             approvedRevalidationCommit,
           );
-          pendingSameUrlActionRender = {
-            renderId: approvedRevalidationCommit.action.renderId,
+          pendingSameUrlActionRenders.set(approvedRevalidationCommit.action.renderId, {
+            notifyDiscarded: () => notifyDiscardedServerActionRevalidation(lifecycleOptions),
             state,
-          };
+          });
           getBrowserRouterStateSetter()(state);
         });
         syncHistoryStatePreviousNextUrl(

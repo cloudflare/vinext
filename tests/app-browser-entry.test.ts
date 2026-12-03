@@ -5940,6 +5940,7 @@ describe("app browser navigation controller", () => {
     const { controller, detach, setBrowserRouterState, stateRef } =
       createControllerHarness(visibleState);
     stubWindow("https://example.com/settings");
+    const onDiscardedRevalidation = vi.fn();
 
     try {
       await expect(
@@ -5948,14 +5949,67 @@ describe("app browser navigation controller", () => {
           visibleState.navigationSnapshot,
           { data: "saved", ok: true },
           visibleState,
+          {
+            onDiscardedRevalidation,
+            revalidation: "staticAndDynamic",
+            startedNavigationId: controller.getActiveNavigationId(),
+          },
         ),
       ).resolves.toBe("saved");
       // Handed to React, not committed yet.
       expect(stateRef.current.routeId).toBe("route:/settings/action");
+      expect(onDiscardedRevalidation).not.toHaveBeenCalled();
 
       expect(controller.discardPendingNavigation(visibleState)).toBe(false);
       expect(setBrowserRouterState).toHaveBeenLastCalledWith(visibleState);
       expect(controller.getBrowserRouterState()).toBe(visibleState);
+      // The retired tree held what the action revalidated: it is refreshed.
+      expect(onDiscardedRevalidation).toHaveBeenCalledTimes(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it("keeps the committing one of two same-URL action trees on a raw history write", async () => {
+    // Two concurrent actions both hand their trees to React. The first one
+    // commits and a layout effect writes history while the second is still
+    // suspended: the write keeps the first tree and retires the second.
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, setBrowserRouterState, stateRef } =
+      createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+    const firstDiscarded = vi.fn();
+    const secondDiscarded = vi.fn();
+    const commitTree = (routeId: string, onDiscardedRevalidation: () => void) =>
+      controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements(routeId, "/")),
+        visibleState.navigationSnapshot,
+        { data: routeId, ok: true },
+        stateRef.current,
+        {
+          onDiscardedRevalidation,
+          revalidation: "staticAndDynamic",
+          startedNavigationId: controller.getActiveNavigationId(),
+        },
+      );
+
+    try {
+      await commitTree("route:/settings/first", firstDiscarded);
+      const firstState = stateRef.current;
+      expect(firstState.routeId).toBe("route:/settings/first");
+      await commitTree("route:/settings/second", secondDiscarded);
+      expect(stateRef.current.routeId).toBe("route:/settings/second");
+
+      controller.beginNavigationRenderCommit(firstState.renderId);
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+      expect(setBrowserRouterState).toHaveBeenLastCalledWith(firstState);
+      expect(controller.getBrowserRouterState()).toBe(firstState);
+      expect(firstDiscarded).not.toHaveBeenCalled();
+      expect(secondDiscarded).toHaveBeenCalledTimes(1);
+      controller.commitNavigationRender(firstState.renderId);
     } finally {
       detach();
     }
