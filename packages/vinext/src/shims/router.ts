@@ -3917,6 +3917,9 @@ async function performNavigation(
  */
 async function prefetchUrl(url: string, as?: string): Promise<void> {
   if (typeof document === "undefined") return;
+  // Prefetch the route a navigation to the canonical pathname loads.
+  url = canonicalizeHrefPathname(url);
+  if (as !== undefined) as = canonicalizeHrefPathname(as);
 
   const displayUrl = as ?? url;
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);

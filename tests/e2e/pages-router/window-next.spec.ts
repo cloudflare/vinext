@@ -124,6 +124,25 @@ test.describe("window.next.router (Pages Router)", () => {
     ).toBe("/encoded-ssr/new");
   });
 
+  test("window.next.router.prefetch warms the canonical route", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+    const requests: string[] = [];
+    page.on("request", (request) => requests.push(decodeURIComponent(request.url())));
+
+    const staticData = page.waitForRequest((request) =>
+      request.url().endsWith("/encoded-ssr/new.json"),
+    );
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { prefetch: (url: string) => Promise<void> } };
+      };
+      return w.next.router.prefetch("/encoded-ssr/%6Eew");
+    });
+    await staticData;
+    expect(requests.filter((url) => url.includes("[slug]"))).toEqual([]);
+  });
+
   test("window.next.router.push triggers a client-side navigation", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);

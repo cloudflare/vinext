@@ -18,6 +18,7 @@ import { parseCookies, type RequestContext } from "../../config/config-matchers.
 import { matchClientRewrite } from "../../client/client-rewrite-matcher.js";
 import type { ClientRewrite } from "../../client/client-rewrites.js";
 import { mergeRewriteQuery } from "../../utils/query.js";
+import { canonicalizeHrefPathname } from "../url-utils.js";
 import {
   matchDirectHybridClientRoutes,
   resolveSameOriginAppPathname,
@@ -66,6 +67,7 @@ function resolveClientRewrite(
 }
 
 export function resolveHybridClientRewriteHref(href: string, basePath: string): string | null {
+  href = canonicalizeHrefPathname(href);
   if (typeof window === "undefined") return null;
 
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
@@ -138,6 +140,8 @@ export function resolveHybridClientRouteOwner(
   basePath: string,
 ): HybridClientOwner | null {
   if (typeof window === "undefined") return null;
+  // Rewrites and routes match the canonical pathname, as on the server.
+  href = canonicalizeHrefPathname(href);
 
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
 
