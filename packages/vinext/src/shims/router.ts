@@ -2361,8 +2361,10 @@ async function renderPagesNavigationTarget(
 
   const nextData = buildPagesNavigationNextData(target, props);
   options.beforeHistoryChange?.();
-  // The route being left stays rendered, as far as App Router markers go.
+  // Both the route being left and the one being rendered count as loaded
+  // for App Router markers, as their route info does in Next.js.
   recordRenderedPagesRoute(window.__NEXT_DATA__?.page);
+  recordRenderedPagesRoute(nextData.page);
   window.__NEXT_DATA__ = nextData;
   applyVinextLocaleGlobals(window, nextData);
   await renderPagesRouterElement(element, options.scroll);
@@ -2880,8 +2882,10 @@ async function navigateClientHtml(
   // Next.js's client Root callback without remounting the page tree.
   options.beforeHistoryChange?.();
   const committedNextData = nextDataRouteState ? { ...nextData, ...nextDataRouteState } : nextData;
-  // The route being left stays rendered, as far as App Router markers go.
+  // Both the route being left and the one being rendered count as loaded
+  // for App Router markers, as their route info does in Next.js.
   recordRenderedPagesRoute(window.__NEXT_DATA__?.page);
+  recordRenderedPagesRoute(committedNextData.page);
   window.__NEXT_DATA__ = committedNextData;
   applyVinextLocaleGlobals(window, committedNextData);
   await renderPagesRouterElement(element, options.scroll);

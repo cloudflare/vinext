@@ -36,11 +36,16 @@ function getRenderedPagesRoutes(): Set<string> {
 /**
  * Remember a Pages route (`__NEXT_DATA__.page`) the router has rendered.
  * Next.js keeps the route info of every rendered route in `components`, so a
- * prefetch never replaces it with the App Router marker. vinext's
+ * prefetch never replaces it with the App Router marker, and storing it
+ * replaces a marker a prefetch wrote while the route was loading. vinext's
  * `components` only holds markers, so it tracks those routes here.
  */
 export function recordRenderedPagesRoute(route: string | undefined): void {
-  if (route !== undefined) getRenderedPagesRoutes().add(route);
+  if (route === undefined) return;
+  getRenderedPagesRoutes().add(route);
+  const components = getPagesRouterComponentsMap();
+  const entry = components[route];
+  if (entry !== undefined && "__appRouter" in entry) delete components[route];
 }
 
 /** Whether the router has rendered the Pages route `route`. */

@@ -597,6 +597,51 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/modal"]).toBeUndefined();
   });
 
+  it("does not mark a route that a config rewrite sends to an external URL", async () => {
+    const fakeWindow = installModalApp();
+    // `/modal -> https://example.com/modal`: the client sees only that the
+    // server evaluates it.
+    (fakeWindow as FakeWindow & Record<string, unknown>).__VINEXT_CLIENT_REWRITES__ = {
+      afterFiles: [],
+      beforeFiles: [{ source: "/modal", requiresServerEvaluation: true }],
+      fallback: [],
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/modal");
+
+    // Next.js's `prefetch()` returns on the external destination before `_bfl`.
+    expect(Router.components["/modal"]).toBeUndefined();
+  });
+
+  it("drops a marker that a prefetch writes while its route is loading", async () => {
+    const fakeWindow = installModalApp();
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_SSP_PATTERNS__ = [];
+    let loadModal!: (pageModule: unknown) => void;
+    const modalModule = new Promise((resolve) => {
+      loadModal = resolve;
+    });
+    (pagesWindow.__VINEXT_PAGE_LOADERS__ as Record<string, unknown>)["/modal"] = () => modalModule;
+    pagesWindow.__VINEXT_ROOT__ = { render: vi.fn() };
+    fakeWindow.history.pushState = (_state: unknown, _title: string, url: string) => {
+      fakeWindow.location.pathname = new URL(url, "http://localhost").pathname;
+      fakeWindow.location.href = new URL(url, "http://localhost").href;
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    void Router.push("/modal");
+    await Router.prefetch("/modal");
+    expect(Router.components["/modal"]).toEqual({ __appRouter: true });
+    loadModal({ default: () => null });
+    await vi.waitFor(() =>
+      expect((pagesWindow.__NEXT_DATA__ as { page: string }).page).toBe("/modal"),
+    );
+
+    // Next.js stores the loaded route info over the marker.
+    expect(Router.components["/modal"]).toBeUndefined();
+  });
+
   it("hard-navigates when the flagged `href` route is pushed with another `as`", async () => {
     const fakeWindow = installModalApp();
     const Router = (await import("../packages/vinext/src/shims/router.js")).default;

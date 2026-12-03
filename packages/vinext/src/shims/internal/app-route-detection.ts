@@ -208,12 +208,16 @@ export async function markAppRouteDetectedOnPrefetch(
   const pathname = resolveSameOriginPathname(href, basePath);
   if (pathname === null) return;
 
-  const { resolveHybridClientRewriteHref, resolveHybridClientRouteOwner } =
+  const { resolveHybridClientRewrite, resolveHybridClientRouteOwner } =
     await import("./hybrid-client-route-owner.js");
   if (resolveHybridClientRouteOwner(href, basePath) !== "app") {
-    const rewrittenHref = resolveHybridClientRewriteHref(href, basePath);
+    const rewrite = resolveHybridClientRewrite(href, basePath);
+    // Next.js's `prefetch()` returns before `_bfl` when a rewrite sends `as`
+    // to an external URL. The client can't tell those apart from rewrites
+    // with server-only conditions, so it skips both.
+    if (rewrite?.kind === "document") return;
     const resolvedPathname =
-      rewrittenHref === null ? null : resolveSameOriginPathname(rewrittenHref, basePath);
+      rewrite === null ? null : resolveSameOriginPathname(rewrite.href, basePath);
     if (!(await matchesClientRouterFilter([pathname, resolvedPathname], locale, basePath))) {
       return;
     }
