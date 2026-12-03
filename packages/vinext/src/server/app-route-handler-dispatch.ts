@@ -364,8 +364,8 @@ async function dispatchAppRouteHandlerImpl(
 
   // Fetch forbids TRACE, TRACK and CONNECT, so Next.js answers them with 405
   // before it constructs a NextRequest, but after its dynamicParams 404.
-  // Runtimes that can carry them in a Request (workerd accepts TRACE) get the
-  // same answer here; Node boundaries reject them before building a Request.
+  // Runtimes that can carry them in a Request (workerd delivers TRACE) get
+  // the same answer here.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/app-route.ts
   if (isFetchForbiddenMethod(method)) {
     return (

@@ -221,7 +221,6 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
-import { isFetchForbiddenMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
@@ -3125,22 +3124,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return;
           }
           next();
-        });
-      },
-    },
-    {
-      // Fetch forbids TRACE, TRACK and CONNECT, so the App Router's dev
-      // handlers (and the Pages handler in front of them) throw while building
-      // their Request. Answer 405 first, as Next.js route handlers do.
-      name: "vinext:dev-fetch-forbidden-method",
-      apply: "serve",
-      enforce: "pre",
-      configureServer(server) {
-        if (!hasAppDir) return;
-        server.middlewares.use((req, res, next) => {
-          if (!isFetchForbiddenMethod(req.method)) return next();
-          res.statusCode = 405;
-          res.end();
         });
       },
     },
