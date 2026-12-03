@@ -143,13 +143,25 @@ describe("app segment revalidate validation", () => {
   // (collectAppPageSegments), so a component named `default` isn't a segment.
   it("treats only the route graph's fallback defaults as segments", async () => {
     const appDir = path.join(fixtureDir("app-revalidate-imported-default"), "app");
-    const defaults = collectAppDefaultSegmentPaths(await appRouter(appDir));
+    const matcher = createValidFileMatcher();
+    const defaults = collectAppDefaultSegmentPaths(await appRouter(appDir), (file) =>
+      matcher.isAppDefaultFile(file),
+    );
+    // The `modal` slot's default (unmatched on `/`), the children default of
+    // the `/photo` slot sub-route and the default children of the layout-only
+    // `/settings` route.
+    // `components/default.tsx` is an imported component, and every route
+    // matches `@side`'s page, so neither is rendered as a fallback.
     expect([...defaults].sort()).toEqual(
-      [path.join(appDir, "@modal", "default.tsx"), path.join(appDir, "default.tsx")].map(toSlash),
+      [
+        path.join(appDir, "@modal", "default.tsx"),
+        path.join(appDir, "default.tsx"),
+        path.join(appDir, "settings", "default.tsx"),
+      ].map(toSlash),
     );
   });
 
-  it("builds when a page imports a component named default with an invalid revalidate", async () => {
+  it("builds when only unrendered default files have an invalid revalidate", async () => {
     await expect(
       buildAppFixture(fixtureDir("app-revalidate-imported-default")),
     ).resolves.toBeTypeOf("string");

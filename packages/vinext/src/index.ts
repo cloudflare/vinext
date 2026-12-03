@@ -2443,7 +2443,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // a fallback, as on Next's `__DEFAULT__` branches.
     if (fileMatcher.isAppDefaultFile(modulePath)) {
       const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
-      if (collectAppDefaultSegmentPaths(routes).has(modulePath)) {
+      if (
+        collectAppDefaultSegmentPaths(routes, (filePath) =>
+          fileMatcher.isAppDefaultFile(filePath),
+        ).has(modulePath)
+      ) {
         validateAppSegmentRevalidate(code, appDir, modulePath, check);
       }
       return;

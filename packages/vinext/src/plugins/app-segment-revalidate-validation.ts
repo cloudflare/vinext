@@ -296,28 +296,39 @@ export function isAppSegmentConfigFile(
 
 type AppDefaultRoute = {
   pagePath: string | null;
-  childrenSlot?: { synthetic?: true };
   parallelSlots: readonly {
+    pagePath: string | null;
     defaultPath: string | null;
     interceptingRoutes: readonly { ownerDefaultPath?: string | null }[];
   }[];
 };
 
 /**
- * The `default` files the route graph renders as a fallback: a parallel
- * slot's default, the children default of a slot sub-route, and the owner
- * default beside a slot intercept. Next's collectAppPageSegments() loads a
- * `default` only on such a `__DEFAULT__` branch, so any other file named
- * `default` (a component a page imports, say) isn't a segment.
+ * The `default` files a route renders as a fallback. Next's
+ * collectAppPageSegments() loads a `default` only on a `__DEFAULT__` branch of
+ * the loader tree, so any other file named `default` (a component a page
+ * imports, say) isn't a segment. The fallbacks are:
+ * - a route's own page when it's a `default` (a layout-only directory's
+ *   default, or the children default of a slot sub-route);
+ * - the default of a slot the route doesn't match;
+ * - while a slot intercepts, the owner's default in its children and the
+ *   other slots' defaults.
  */
-export function collectAppDefaultSegmentPaths(routes: readonly AppDefaultRoute[]): Set<string> {
+export function collectAppDefaultSegmentPaths(
+  routes: readonly AppDefaultRoute[],
+  isDefaultFile: (filePath: string) => boolean,
+): Set<string> {
   const paths = new Set<string>();
   for (const route of routes) {
-    if (route.childrenSlot?.synthetic && route.pagePath) paths.add(route.pagePath);
+    if (route.pagePath && isDefaultFile(route.pagePath)) paths.add(route.pagePath);
     for (const slot of route.parallelSlots) {
-      if (slot.defaultPath) paths.add(slot.defaultPath);
+      if (slot.defaultPath && !slot.pagePath) paths.add(slot.defaultPath);
+      if (slot.interceptingRoutes.length === 0) continue;
       for (const intercept of slot.interceptingRoutes) {
         if (intercept.ownerDefaultPath) paths.add(intercept.ownerDefaultPath);
+      }
+      for (const other of route.parallelSlots) {
+        if (other !== slot && other.defaultPath) paths.add(other.defaultPath);
       }
     }
   }
