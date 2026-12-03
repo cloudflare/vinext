@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   fromFetchRequestMethod,
   isFetchForbiddenMethod,
+  isFetchForbiddenStandIn,
   toFetchRequestMethod,
 } from "../packages/vinext/src/server/fetch-forbidden-method.js";
 
@@ -11,6 +12,8 @@ describe("Fetch-forbidden method stand-ins", () => {
       const standIn = toFetchRequestMethod(method)!;
       expect(new Request("http://localhost/", { method: standIn }).method).toBe(standIn);
       expect(isFetchForbiddenMethod(standIn)).toBe(true);
+      expect(isFetchForbiddenStandIn(standIn)).toBe(true);
+      expect(isFetchForbiddenStandIn(method)).toBe(false);
       expect(fromFetchRequestMethod(standIn)).toBe(method);
     }
   });
@@ -20,6 +23,7 @@ describe("Fetch-forbidden method stand-ins", () => {
       expect(toFetchRequestMethod(method)).toBe(method);
       expect(fromFetchRequestMethod(method)).toBe(method);
       expect(isFetchForbiddenMethod(method)).toBe(false);
+      expect(isFetchForbiddenStandIn(method)).toBe(false);
     }
   });
 });

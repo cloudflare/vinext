@@ -804,6 +804,43 @@ export const EXTERNAL_REWRITE_PATHS = ["before-files", "after-files", "fallback"
 );
 
 /**
+ * Send an /external-headers/* request with a raw method (fetch() refuses
+ * TRACE) and return its status and the methods the upstream received.
+ */
+export async function requestExternalRewriteWithMethod(
+  baseUrl: string,
+  requestPath: string,
+  method: string,
+): Promise<{ status: number; upstreamMethods: string[] }> {
+  const upstreamMethods: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamMethods.push(req.method ?? "");
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(new URL(requestPath, baseUrl), {
+        agent: false,
+        method,
+        headers: { "x-test-upstream-port": String(port) },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return { status, upstreamMethods };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
+
+/**
  * Request an /external-headers/* path with middleware's `x-mw-request-header`
  * override and a client `Connection` header naming it, a client header and an
  * invalid token. Uses node:http because fetch() rejects such a header.

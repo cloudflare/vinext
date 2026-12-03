@@ -26,6 +26,14 @@ export function isFetchForbiddenMethod(method: string | undefined): boolean {
   return FETCH_FORBIDDEN_STAND_INS.has(normalized) || FETCH_FORBIDDEN_ORIGINALS.has(normalized);
 }
 
+/**
+ * Whether a Fetch Request carries a stand-in, so the real method can't be
+ * sent on with fetch() or handed to Fetch-based user code.
+ */
+export function isFetchForbiddenStandIn(method: string): boolean {
+  return FETCH_FORBIDDEN_ORIGINALS.has(method);
+}
+
 /** The method to build a Fetch Request with for an incoming Node request. */
 export function toFetchRequestMethod(method: string | undefined): string | undefined {
   return FETCH_FORBIDDEN_STAND_INS.get(method?.toUpperCase() ?? "") ?? method;

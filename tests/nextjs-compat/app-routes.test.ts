@@ -27,7 +27,12 @@
 import http from "node:http";
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
-import { APP_FIXTURE_DIR, startFixtureServer } from "../helpers.js";
+import {
+  APP_FIXTURE_DIR,
+  EXTERNAL_REWRITE_PATHS,
+  requestExternalRewriteWithMethod,
+  startFixtureServer,
+} from "../helpers.js";
 
 // fetch() refuses some methods (TRACE) and normalizes others, so send them raw.
 function rawHttpRequest(
@@ -251,6 +256,24 @@ describe("Next.js compat: app-routes", () => {
     expect(res.status).toBe(200);
     expect(JSON.parse(res.body)).toEqual({ method: "TRACE" });
   });
+
+  // fetch() can't send TRACE on Node, so neither an edge API route nor an
+  // external rewrite gets a stand-in method: both answer 405.
+  it("answers TRACE to an edge Pages API route with 405", async () => {
+    const res = await rawHttpRequest(baseUrl, "/api/pages-edge-method", "TRACE");
+    expect(res.status).toBe(405);
+    expect(res.body).toBe("");
+  });
+
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "answers TRACE to the external rewrite %s with 405",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithMethod(baseUrl, requestPath, "TRACE")).toEqual({
+        status: 405,
+        upstreamMethods: [],
+      });
+    },
+  );
 
   // Next.js: 'responds with 400 (Bad Request) when the requested method is not a valid HTTP method'
   // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts

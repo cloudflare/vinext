@@ -28,6 +28,7 @@ import {
   getUnconsumedMiddlewareRequestHeaders,
 } from "../utils/middleware-request-headers.js";
 import type { PathKey } from "../utils/path-to-regexp.js";
+import { isFetchForbiddenStandIn } from "../server/fetch-forbidden-method.js";
 import { compileConfigSource, execConfigSource, matchConfigPattern } from "./config-source.js";
 import { requestContextFromRequest, type RequestContext } from "./request-context.js";
 import { isExternalUrl } from "../utils/external-url.js";
@@ -1195,6 +1196,13 @@ export async function proxyExternalRequest(
   request: Request,
   externalUrl: string,
 ): Promise<Response> {
+  // On Node a TRACE, TRACK or CONNECT request is carried under a stand-in
+  // method, since fetch() can't send the real one. Answer it with the same
+  // 405 a route handler gives rather than forward the stand-in upstream.
+  if (isFetchForbiddenStandIn(request.method)) {
+    return new Response(null, { status: 405 });
+  }
+
   // Build the full external URL, preserving query parameters from the original request
   const originalUrl = new URL(request.url);
   // A param substituted into the destination host can make it invalid (see

@@ -23,6 +23,7 @@ import {
   createIsolatedFixture,
   EXTERNAL_REWRITE_HEADER_CASES,
   EXTERNAL_REWRITE_PATHS,
+  requestExternalRewriteWithMethod,
   expectRepeatedSlashRedirects,
   fetchRsc,
   requestExternalRewriteHeaders,
@@ -2773,7 +2774,25 @@ describe("App Router Production server (startProdServer)", () => {
     });
     expect(pagesApi.status).toBe(200);
     expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
+
+    // An edge API route gets a Fetch Request, which can't carry TRACE on Node.
+    const edgeApi = await rawHttpRequest(new URL("/api/pages-edge-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(edgeApi.status).toBe(405);
+    expect(edgeApi.body.toString()).toBe("");
   });
+
+  // fetch() can't send TRACE on Node, so the stand-in method isn't forwarded.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "answers TRACE to the external rewrite %s with 405",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithMethod(baseUrl, requestPath, "TRACE")).toEqual({
+        status: 405,
+        upstreamMethods: [],
+      });
+    },
+  );
 
   it("returns 405 for unsupported methods on existing public files", async () => {
     const res = await fetch(`${baseUrl}/logo/logo.svg`, { method: "POST" });

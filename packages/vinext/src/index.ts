@@ -8257,7 +8257,9 @@ export const loadServerActionClient = ${
                 // body-less; this override builds a proper request using the
                 // pipeline's current headers (post-middleware) + Node req body.
                 proxyExternal: async (currentRequest: Request, externalUrl: string) => {
-                  const externalMethod = req.method ?? "GET";
+                  // fetch() can't send TRACE; proxyExternalRequest answers
+                  // its stand-in with 405.
+                  const externalMethod = toFetchRequestMethod(req.method) ?? "GET";
                   const hasBody = externalMethod !== "GET" && externalMethod !== "HEAD";
                   const externalInit: RequestInit & { duplex?: string } = {
                     method: externalMethod,
