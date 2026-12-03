@@ -1329,12 +1329,51 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
       routeSegments: ["dashboard"],
       slots: {
         alpha: {
+          folderSegments: ["@children"],
           layoutIndex: 0,
           // app/dashboard/@alpha/@children/not-found.js
           notFound: { metadata: { title: "Alpha missing" } },
           notFoundTreePosition: 1,
           page: { metadata: { title: "Alpha" } },
           routeSegments: ["(__SLOT__)"],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Beta" } },
+          routeSegments: [],
+        },
+      },
+    });
+
+    expect(html).toContain("<title>Alpha missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+  });
+
+  // A route group literally named `(__SLOT__)` has no `@children` folder to
+  // name, so its boundary's directory keeps the group's own name.
+  it("keeps a literal (__SLOT__) route group boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha", "(__SLOT__)"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      // The synthetic route of the slot's sub-page keeps its route group.
+      routeSegments: ["dashboard", "(__SLOT__)", "settings"],
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          // app/dashboard/@alpha/(__SLOT__)/not-found.js beside
+          // app/dashboard/@alpha/(__SLOT__)/settings/page.js
+          notFound: { metadata: { title: "Alpha missing" } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["(__SLOT__)", "settings"],
         },
         beta: {
           layoutIndex: 0,

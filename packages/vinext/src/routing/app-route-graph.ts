@@ -162,6 +162,13 @@ type ParallelSlot = {
    */
   routeSegments: string[] | null;
   /**
+   * `routeSegments` as the filesystem names them, for file-based metadata
+   * directories: an `@children` folder stays `@children` rather than the
+   * virtual `(__SLOT__)` segment. Set only when they differ, so a route group
+   * literally named `(__SLOT__)` keeps its own name.
+   */
+  folderSegments?: string[] | null;
+  /**
    * Full URL pattern parts for the slot's active page (owner prefix +
    * slot-relative pattern). Set when an inherited slot mirrors a sub-page
    * whose param names may differ from the route's. The runtime matches the
@@ -1239,7 +1246,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: toSlotRouteSegments(slotPage.rawSegments),
+            ...toSlotSegmentFields(slotPage.rawSegments),
           },
           subPage,
           matcher,
@@ -1463,7 +1470,7 @@ function discoverSlotSubRoutes(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
+            ...toSlotSegmentFields(slotPage?.rawSegments ?? null),
           },
           subPage ?? null,
           matcher,
@@ -1661,6 +1668,16 @@ function isNestedSlotSubPage({ relativePath }: SlotSubPageEntry): boolean {
  */
 function toSlotRouteSegments(rawSegments: readonly string[]): string[] {
   return rawSegments.map((segment) => (segment === "@children" ? "(__SLOT__)" : segment));
+}
+
+/** A slot's `routeSegments` and `folderSegments` from its page's raw segments. */
+function toSlotSegmentFields(
+  rawSegments: readonly string[] | null,
+): Pick<ParallelSlot, "folderSegments" | "routeSegments"> {
+  return {
+    folderSegments: rawSegments?.includes("@children") ? [...rawSegments] : null,
+    routeSegments: rawSegments ? toSlotRouteSegments(rawSegments) : null,
+  };
 }
 
 function findSlotConfigLayoutPaths(
@@ -2411,7 +2428,7 @@ function discoverInheritedParallelSlots(
               configLayoutPaths,
             ),
             layoutIndex: slotLayoutIdx,
-            routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
+            ...toSlotSegmentFields(mirror?.segments ?? null),
             slotPatternParts,
             slotParamNames,
             // defaultPath, loadingPath, errorPath, interceptingRoutes remain
@@ -2634,14 +2651,15 @@ function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | 
 }
 
 /**
- * The segments of a slot's root page. A root page inside an `@children`
- * folder keeps that level as its `(__SLOT__)` segment, as for sub-pages. Route
- * groups alone stay out, so useSelectedLayoutSegment() returns null for them.
+ * The raw segments of a slot's root page. A root page inside an `@children`
+ * folder keeps that level, which becomes its `(__SLOT__)` segment, as for
+ * sub-pages. Route groups alone stay out, so useSelectedLayoutSegment()
+ * returns null for them.
  */
 function findSlotRootPageSegments(slotDir: string, pagePath: string): string[] {
   const relativeDir = path.relative(slotDir, path.dirname(pagePath));
   const segments = relativeDir ? relativeDir.split(path.sep) : [];
-  return segments.includes("@children") ? toSlotRouteSegments(segments) : [];
+  return segments.includes("@children") ? segments : [];
 }
 
 function isRouteGroupName(name: string): boolean {
@@ -2720,7 +2738,7 @@ function discoverParallelSlots(
       ...findSlotNotFoundFields(slotDir, pagePath, matcher),
       interceptingRoutes,
       layoutIndex: -1, // Will be set by discoverInheritedParallelSlots
-      routeSegments: pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null,
+      ...toSlotSegmentFields(pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null),
     });
   }
 
