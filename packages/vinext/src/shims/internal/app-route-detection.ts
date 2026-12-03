@@ -2,19 +2,24 @@
  * Shared helper for marking an App Router route as "detected" on the Pages
  * Router singleton when a `<Link>` or `Router.prefetch` targets it.
  *
- * Ported from Next.js: `packages/next/src/shared/lib/router/router.ts:2525`
+ * Ported from Next.js 16.4 `prefetch()`
+ * (`packages/next/src/shared/lib/router/router.ts`):
  *
  *     if (await this._bfl(asPath, resolvedAs, options.locale, true)) {
- *       this.components[urlPathname] = { __appRouter: true } as any
+ *       const appRouterMarkerKey = getAppRouterMarkerKey(this, asPath, options.locale)
+ *       if (appRouterMarkerKey !== null && this.components[appRouterMarkerKey] === undefined) {
+ *         this.components[appRouterMarkerKey] = { __appRouter: true } as any
+ *       }
  *     }
  *
  * Next.js uses a bloom filter (`_bfl`) of App Router routes that the Pages
- * Router cannot handle. When the prefetch target matches the filter, the
- * Pages Router records the route on `this.components` with
- * `{ __appRouter: true }`. The Next.js deploy test
+ * Router cannot handle. When the prefetched `as` path matches the filter,
+ * whether or not `href` is a Pages route, the Pages Router records it on
+ * `this.components` with `{ __appRouter: true }`. The Next.js deploy tests
  *   test/e2e/app-dir/app/index.test.ts → "should successfully detect app
  *   route during prefetch"
- * reads this through `window.next.router.components["/dashboard"]`.
+ *   test/e2e/app-dir/pages-prefetch-as-app-route*
+ * read this through `window.next.router.components[<key>]`.
  *
  * Vinext does not need a bloom filter — the App Router prefetch route
  * manifest (`__VINEXT_LINK_PREFETCH_ROUTES__`) already lives on the client
@@ -49,10 +54,9 @@ declare global {
 export { getPagesRouterComponentsMap } from "./pages-router-components.js";
 
 /**
- * Resolve a prefetch href to a same-origin pathname (basePath-stripped),
- * suitable as the key used by Next.js for `router.components[urlPathname]`.
- *
- * Returns null for external URLs, malformed URLs, or non-browser contexts.
+ * Resolve a prefetch href to its same-origin pathname with the basePath
+ * stripped once. Returns null for external or malformed URLs and outside the
+ * browser.
  */
 function resolveSameOriginPathname(href: string, basePath: string): string | null {
   if (typeof window === "undefined") return null;
@@ -63,40 +67,81 @@ function resolveSameOriginPathname(href: string, basePath: string): string | nul
     return null;
   }
   if (url.origin !== window.location.origin) return null;
-  const pathname = stripBasePath(url.pathname, basePath);
-  const locale = getLocalePathPrefix(pathname, window.__VINEXT_LOCALES__);
-  if (!locale) return pathname;
-
-  const localePrefixLength = locale.length + 1;
-  return pathname.length === localePrefixLength ? "/" : pathname.slice(localePrefixLength);
+  return stripBasePath(url.pathname, basePath);
 }
 
 /**
- * Record `components[pathname] = { __appRouter: true }` on the shared
- * Pages Router map when the href matches an App Router route. No-op when the
- * manifest is absent, the URL is external, or no app route matches.
+ * Port of Next.js's `addLocale` (`shared/lib/router/utils/add-locale.ts`),
+ * called without a default locale as `getAppRouterMarkerKey` calls it.
+ */
+function addMarkerLocale(path: string, locale: string | undefined): string {
+  if (!locale) return path;
+  const lower = path.toLowerCase();
+  const hasPrefix = (prefix: string) => lower === prefix || lower.startsWith(`${prefix}/`);
+  if (hasPrefix("/api") || hasPrefix(`/${locale.toLowerCase()}`)) return path;
+  return `/${locale}${path}`;
+}
+
+/**
+ * Key under which a prefetch stores the `{ __appRouter: true }` marker, and
+ * under which a navigation looks it up again.
  *
- * `pathname` is the basePath-stripped, trailing-slash-stripped path —
- * matching Next.js's `removeTrailingSlash(removeBasePath(pathname))` key used
- * at read time (router.ts:1442). Stripping here ensures the write and read
- * keys agree regardless of whether the caller normalised trailing slashes
- * first (e.g. `link.tsx` normalises to match `trailingSlash` config before
- * calling, while `router.prefetch()` passes the raw user-supplied URL).
+ * Ported from Next.js `getAppRouterMarkerKey`
+ * (`packages/next/src/shared/lib/router/router.ts`, v16.4, vercel/next.js#98182):
+ * the marker is keyed by the `as` path the filter matched, not by the `href`
+ * route, so a "route as modal" link (`href` on the current page, `as` an App
+ * route) does not mark the Pages route behind `href`. With i18n the key
+ * carries the effective locale: a locale prefix in the path wins, then the
+ * requested locale, then the current one. `locale: false` falls back to the
+ * default locale, as `prefetch()` does before computing the key.
+ *
+ * `pathname` is the basePath-free pathname: stripping the basePath again
+ * would turn an App route that starts with it (`/docs` under basePath
+ * `/docs`) into `/`.
+ */
+export function getAppRouterMarkerKey(
+  pathname: string,
+  locale: string | false | undefined,
+): string {
+  const locales = typeof window === "undefined" ? undefined : window.__VINEXT_LOCALES__;
+  let path = pathname;
+  let effectiveLocale: string | undefined;
+  if (locales?.length) {
+    const detectedLocale = getLocalePathPrefix(path, locales);
+    if (detectedLocale) {
+      path = path.slice(detectedLocale.length + 1) || "/";
+    }
+    effectiveLocale =
+      detectedLocale ??
+      (locale === false
+        ? window.__VINEXT_DEFAULT_LOCALE__
+        : locale || window.__VINEXT_LOCALE__ || undefined);
+  }
+  return removeTrailingSlash(addMarkerLocale(removeTrailingSlash(path), effectiveLocale));
+}
+
+/**
+ * Record `components[key] = { __appRouter: true }` on the shared Pages Router
+ * map when the prefetched `as` URL matches an App Router route. `href` is the
+ * browser URL, with the basePath. No-op when the manifest is absent, the URL
+ * is external, or no App route matches.
+ *
+ * As in Next.js, an existing entry under the key is never replaced.
  */
 export async function markAppRouteDetectedOnPrefetch(
   href: string,
   basePath: string,
+  locale?: string | false,
 ): Promise<void> {
   if (typeof window === "undefined") return;
   if (!window.__VINEXT_LINK_PREFETCH_ROUTES__?.length) return;
   const { resolveHybridClientRouteOwner } = await import("./hybrid-client-route-owner.js");
   if (resolveHybridClientRouteOwner(href, basePath) !== "app") return;
 
-  const rawPathname = resolveSameOriginPathname(href, basePath);
-  if (rawPathname === null) return;
+  const pathname = resolveSameOriginPathname(href, basePath);
+  if (pathname === null) return;
 
-  // Normalise to stripped form so the key agrees with the read-side lookup in
-  // performNavigation, which also strips trailing slashes before checking.
-  const pathname = removeTrailingSlash(rawPathname);
-  getPagesRouterComponentsMap()[pathname] = { __appRouter: true };
+  const key = getAppRouterMarkerKey(pathname, locale);
+  const components = getPagesRouterComponentsMap();
+  if (components[key] === undefined) components[key] = { __appRouter: true };
 }

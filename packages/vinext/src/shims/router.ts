@@ -43,6 +43,7 @@ import {
   type PagesDataTarget,
 } from "./internal/pages-data-target.js";
 import {
+  getAppRouterMarkerKey,
   getPagesRouterComponentsMap,
   markAppRouteDetectedOnPrefetch,
 } from "./internal/app-route-detection.js";
@@ -381,11 +382,16 @@ export type NextRouter = {
   /** Reload the page */
   reload(): void;
   /** Prefetch a page (injects <link rel="prefetch">) */
-  prefetch(url: string, as?: string): Promise<void>;
+  prefetch(url: string, as?: string, options?: PrefetchOptions): Promise<void>;
   /** Register a callback to run before popstate navigation */
   beforePopState(cb: BeforePopStateCallback): void;
   /** Listen for route changes */
   events: RouterEvents;
+};
+
+/** Subset of Next.js's `PrefetchOptions` that vinext reads. */
+type PrefetchOptions = {
+  locale?: string | false;
 };
 
 type TransitionOptions = {
@@ -732,6 +738,14 @@ function getCurrentUrlLocale(): string | undefined {
     domainLocales: getDomainLocales(),
     hostname: getCurrentHostname(),
   });
+}
+
+function getRelativeUrlPathname(url: string): string | null {
+  try {
+    return new URL(url, "http://n").pathname;
+  } catch {
+    return null;
+  }
 }
 
 function getLocalPathname(url: string): string | null {
@@ -3761,20 +3775,22 @@ async function performNavigation(
   // The Pages Router client-side stack cannot render App Router pages; a hard
   // navigation lets the browser bootstrap the App Router runtime from scratch.
   //
-  // Mirrors Next.js: packages/next/src/shared/lib/router/router.ts:1448-1453
-  //   if ((this.components[pathname] as any)?.__appRouter) {
+  // Mirrors Next.js 16.4 `change()`: the marker is keyed by the `as` path and
+  // the navigation's locale (`getAppRouterMarkerKey(this, cleanedAs,
+  // nextState.locale)`), the key `prefetch()` wrote it under.
+  //   if (this.components[appRouterMarkerKey]?.__appRouter) {
   //     handleHardNavigation({ url: as, router: this })
   //     return new Promise(() => {})
   //   }
-  //
-  // Key normalisation: strip trailing slash so the lookup always matches the
-  // canonical key written by markAppRouteDetectedOnPrefetch, regardless of
-  // whether trailingSlash:true added a slash to `resolved` above (line 1797).
-  // Mirrors Next.js: removeTrailingSlash(removeBasePath(pathname)) at line 1442.
-  const appPath = getLocalPathname(resolved);
-  const appPathNorm = appPath !== null ? removeTrailingSlash(appPath) : null;
+  // `resolved` is already basePath-free, so only an absolute URL has its
+  // basePath stripped here.
+  const markerPathname = isAbsoluteOrProtocolRelativeUrl(resolved)
+    ? getLocalPathname(resolved)
+    : getRelativeUrlPathname(resolved);
   const appPathEntry =
-    appPathNorm !== null ? getPagesRouterComponentsMap()[appPathNorm] : undefined;
+    markerPathname !== null
+      ? getPagesRouterComponentsMap()[getAppRouterMarkerKey(markerPathname, navigationLocale)]
+      : undefined;
   const hasAppRouteMarker =
     appPathEntry !== undefined && "__appRouter" in appPathEntry && appPathEntry.__appRouter;
   if (hasAppRouteMarker) {
@@ -3897,10 +3913,21 @@ async function performNavigation(
  * Ported from Next.js: `packages/next/src/client/page-loader.ts` `prefetch`
  * (the data + chunk parallel prefetch shape).
  */
-async function prefetchUrl(url: string, as?: string): Promise<void> {
+async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions): Promise<void> {
   if (typeof document === "undefined") return;
 
   const displayUrl = as ?? url;
+  // Mark the `as` URL on `components` when the App Router prefetch manifest
+  // recognises it, even when `url` is a Pages route ("route as modal").
+  // Mirrors Next.js's `_bfl` marker write in `prefetch()`; the Next.js deploy
+  // tests read `window.next.router.components[<as path>]`. See issue #1526.
+  // `as` comes without the basePath, as in Next.js.
+  const markAppRoute = () =>
+    markAppRouteDetectedOnPrefetch(
+      withBasePath(displayUrl, __basePath),
+      __basePath,
+      options?.locale,
+    );
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);
   if (dataTarget) {
     const middlewareDataHref =
@@ -3908,15 +3935,11 @@ async function prefetchUrl(url: string, as?: string): Promise<void> {
         ? dataTarget.middlewareDataHref
         : (getPagesMiddlewareDataHref(displayUrl, __basePath, {}, url) ?? undefined);
     prefetchPagesData({ ...dataTarget, middlewareDataHref });
+    await markAppRoute();
     return;
   }
 
-  // The target is not a Pages Router route — mark it on `components` if the
-  // App Router prefetch manifest recognises it. Mirrors Next.js's `_bfl`
-  // marker write at `packages/next/src/shared/lib/router/router.ts:2525`;
-  // the Next.js deploy test reads `window.next.router.components[<path>]` to
-  // assert prefetch detection. See issue #1526.
-  await markAppRouteDetectedOnPrefetch(displayUrl, __basePath);
+  await markAppRoute();
 
   // Legacy fallback for routes without a registered loader (e.g. dev).
   // Hints the browser to preload the HTML document so the next click feels
@@ -4635,9 +4658,9 @@ const RouterMethods = {
     if (typeof window === "undefined") throwNoRouterInstance();
     window.location.reload();
   },
-  prefetch: (url: string, as?: string) => {
+  prefetch: (url: string, as?: string, options?: PrefetchOptions) => {
     if (typeof window === "undefined") throwNoRouterInstance();
-    return prefetchUrl(url, as);
+    return prefetchUrl(url, as, options);
   },
   beforePopState: (cb: BeforePopStateCallback) => {
     if (typeof window === "undefined") throwNoRouterInstance();
@@ -4914,8 +4937,8 @@ export class Router {
   forward(): void {
     singletonRouter.forward();
   }
-  prefetch(url: string, as?: string): Promise<void> {
-    return singletonRouter.prefetch(url, as);
+  prefetch(url: string, as?: string, options?: PrefetchOptions): Promise<void> {
+    return singletonRouter.prefetch(url, as, options);
   }
   beforePopState(cb: BeforePopStateCallback): void {
     singletonRouter.beforePopState(cb);

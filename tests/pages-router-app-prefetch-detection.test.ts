@@ -287,7 +287,7 @@ describe("Pages Router records app routes as detected on prefetch", () => {
     });
   });
 
-  it("keeps locale prefixes for App matching but strips them from the Pages component key", async () => {
+  it("keeps locale prefixes for App matching and in the Pages component key", async () => {
     const fakeWindow = installFakeBrowserGlobals([
       {
         canPrefetchLoadingShell: false,
@@ -303,8 +303,11 @@ describe("Pages Router records app routes as detected on prefetch", () => {
 
     await markAppRouteDetectedOnPrefetch("/docs/fr/about?from=pages#details", "/docs");
 
+    // Next.js 16.4 keys the marker by the effective locale, so a French match
+    // does not mark the English page.
     const routerModule = await import("../packages/vinext/src/shims/router.js");
-    expect(routerModule.default.components["/about"]).toEqual({ __appRouter: true });
+    expect(routerModule.default.components["/fr/about"]).toEqual({ __appRouter: true });
+    expect(routerModule.default.components["/about"]).toBeUndefined();
   });
 
   it("does not classify external URLs as App routes", async () => {
@@ -339,5 +342,113 @@ describe("Pages Router records app routes as detected on prefetch", () => {
 
     void routerModule.default.push("/pages-dir/foobar");
     expect(fakeWindow.location.assign).not.toHaveBeenCalled();
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route/pages-prefetch-as-app-route.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route/pages-prefetch-as-app-route.test.ts
+// and its base-path and i18n variants (vercel/next.js#98182).
+describe("Pages Router keys the App Router prefetch marker by the `as` path", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  function installPagesRoutes(fakeWindow: FakeWindow, patterns: string[]): void {
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGE_LOADERS__ = Object.fromEntries(
+      patterns.map((pattern) => [pattern, () => Promise.resolve({})]),
+    );
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = patterns;
+    pagesWindow.__VINEXT_PAGES_SSG_PATTERNS__ = [];
+    pagesWindow.__VINEXT_PAGES_SSP_PATTERNS__ = [];
+    pagesWindow.__NEXT_DATA__ = { buildId: "test-build", page: "/", props: {}, query: {} };
+  }
+
+  it("marks the `as` App route when `href` is a Pages route", async () => {
+    const fakeWindow = installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ]);
+    installPagesRoutes(fakeWindow, ["/"]);
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/?modal=1", "/dashboard");
+
+    expect(Router.components["/dashboard"]).toEqual({ __appRouter: true });
+    // the Pages route behind `href` stays unmarked
+    expect(Router.components["/"]).toBeUndefined();
+  });
+
+  it("keys an App route that starts with the basePath by its own path", async () => {
+    const fakeWindow = installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["docs"], isDynamic: false },
+    ]);
+    installPagesRoutes(fakeWindow, ["/"]);
+    vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      // `as` comes without the basePath
+      await Router.prefetch("/docs");
+
+      expect(Router.components["/docs"]).toEqual({ __appRouter: true });
+      expect(Router.components["/"]).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keys the marker by the requested locale", async () => {
+    const fakeWindow = installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ]);
+    installPagesRoutes(fakeWindow, ["/"]);
+    fakeWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    fakeWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    (fakeWindow as FakeWindow & { __VINEXT_LOCALE__?: string }).__VINEXT_LOCALE__ = "en";
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/dashboard", "/dashboard", { locale: "fr" });
+    expect(Router.components["/fr/dashboard"]).toEqual({ __appRouter: true });
+    expect(Router.components["/dashboard"]).toBeUndefined();
+
+    // the current locale applies when none is requested
+    await Router.prefetch("/dashboard");
+    expect(Router.components["/en/dashboard"]).toEqual({ __appRouter: true });
+  });
+
+  it("reads the marker under the navigation's `as` path and locale", async () => {
+    const fakeWindow = installFakeBrowserGlobals([]);
+    installPagesRoutes(fakeWindow, ["/", "/legacy"]);
+    fakeWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: [], isDynamic: false },
+      { canPrefetchLoadingShell: false, patternParts: ["legacy"], isDynamic: false },
+    ];
+    fakeWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    fakeWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    (fakeWindow as FakeWindow & { __VINEXT_LOCALE__?: string }).__VINEXT_LOCALE__ = "en";
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    // a filter match on the French URL only
+    Router.components["/fr/legacy"] = { __appRouter: true };
+
+    // the English page keeps its client-side navigation
+    void Router.push("/legacy");
+    expect(fakeWindow.location.assign).not.toHaveBeenCalled();
+
+    void Router.push("/legacy", undefined, { locale: "fr" });
+    expect(fakeWindow.location.assign).toHaveBeenCalledWith("/fr/legacy");
+  });
+
+  it("does not replace an existing entry under the key", async () => {
+    installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ]);
+    const { getPagesRouterComponentsMap, markAppRouteDetectedOnPrefetch } =
+      await import("../packages/vinext/src/shims/internal/app-route-detection.js");
+    const loaded = { Component: "loaded" };
+    getPagesRouterComponentsMap()["/dashboard"] = loaded;
+
+    await markAppRouteDetectedOnPrefetch("/dashboard", "");
+
+    expect(getPagesRouterComponentsMap()["/dashboard"]).toBe(loaded);
   });
 });
