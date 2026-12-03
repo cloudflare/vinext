@@ -3606,7 +3606,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : randomBytes(16).toString("hex");
         }
         fileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
-        if (nextConfig.nextScriptWorkers) assertPartytownInstalled(root);
+        // Next checks from next build and next dev, not next start, so
+        // `vite preview` of a built app skips it.
+        if (nextConfig.nextScriptWorkers && env?.isPreview !== true) {
+          assertPartytownInstalled(root);
+        }
         globalNotFoundCssIsolationPath =
           env?.command === "build" && nextConfig.globalNotFound
             ? findFileWithExts(appDir, "global-not-found", fileMatcher)

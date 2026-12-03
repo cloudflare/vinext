@@ -1,6 +1,7 @@
+import { execSync } from "node:child_process";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "pathslash";
-import { detectPackageManagerName } from "../utils/project.js";
 
 const PARTYTOWN_PACKAGE = "@builder.io/partytown";
 
@@ -13,9 +14,42 @@ function canResolve(root: string, specifier: string): boolean {
   }
 }
 
+type PackageManager = "npm" | "pnpm" | "yarn";
+
+/**
+ * Next's getPkgManager (lib/helpers/get-pkg-manager.ts): the invoking
+ * package manager's user agent, then a lockfile in the project root, then
+ * whether `yarn` or `pnpm` runs, else npm.
+ */
+export function nextPackageManager(root: string): PackageManager {
+  try {
+    const userAgent = process.env.npm_config_user_agent;
+    if (userAgent) {
+      if (userAgent.startsWith("yarn")) return "yarn";
+      if (userAgent.startsWith("pnpm")) return "pnpm";
+      if (userAgent.startsWith("npm")) return "npm";
+    }
+    for (const [lockFile, packageManager] of [
+      ["yarn.lock", "yarn"],
+      ["pnpm-lock.yaml", "pnpm"],
+      ["package-lock.json", "npm"],
+    ] as const) {
+      if (fs.existsSync(path.join(root, lockFile))) return packageManager;
+    }
+    try {
+      execSync("yarn --version", { stdio: "ignore" });
+      return "yarn";
+    } catch {
+      execSync("pnpm --version", { stdio: "ignore" });
+      return "pnpm";
+    }
+  } catch {
+    return "npm";
+  }
+}
+
 function partytownInstallCommand(root: string): string {
-  // Next.js names only npm, pnpm and yarn (lib/helpers/get-pkg-manager.ts).
-  const packageManager = detectPackageManagerName(root);
+  const packageManager = nextPackageManager(root);
   if (packageManager === "yarn") return "yarn add --dev";
   if (packageManager === "pnpm") return "pnpm install --save-dev";
   return "npm install --save-dev";
