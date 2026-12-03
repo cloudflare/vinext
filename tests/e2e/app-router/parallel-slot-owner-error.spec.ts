@@ -24,9 +24,14 @@ test("catches a named slot's error after a client navigation", async ({ page }) 
   await page.goto(`${BASE}/parallel-slot-owner-error`);
   await expect(page.getByTestId("owner-error-panel-page")).toHaveText("Panel page");
   await waitForAppRouterHydration(page);
+  // A document load would render the same fallback, so prove the page stayed.
+  await page.evaluate(() => {
+    Reflect.set(window, "__ownerErrorSentinel", true);
+  });
 
   await page.getByTestId("owner-error-broken-link").click();
 
   await expect(page.getByTestId("owner-error-boundary")).toHaveText("Owner error: panel failed");
   await expect(page.getByTestId("owner-error-layout")).toBeVisible();
+  expect(await page.evaluate(() => Reflect.get(window, "__ownerErrorSentinel"))).toBe(true);
 });
