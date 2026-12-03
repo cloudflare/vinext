@@ -2263,6 +2263,15 @@ describe("resolveNextConfig transpilePackages", () => {
     expect(resolved.transpilePackages).toEqual(["custom-package"]);
     expect(resolved.turbopackTranspilePackages).toEqual(["custom-package", "geist"]);
   });
+
+  it("collects turbopack.rules and experimental.turbo.rules globs", async () => {
+    const resolved = await resolveNextConfig({
+      turbopack: { rules: { "*.svg": { loaders: ["@svgr/webpack"] } } },
+      experimental: { turbo: { rules: { "*.ts": { loaders: ["custom-loader"] } } } },
+    });
+
+    expect(resolved.turbopackRuleGlobs).toEqual(["*.svg", "*.ts"]);
+  });
 });
 
 describe("resolveNextConfig serverActionsBodySizeLimit", () => {
@@ -2858,6 +2867,7 @@ describe("detectNextIntlConfig", () => {
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
+      turbopackRuleGlobs: [],
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,

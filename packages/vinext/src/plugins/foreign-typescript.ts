@@ -1,13 +1,29 @@
-import path from "pathslash";
+import fs from "node:fs";
+import path, { toSlash } from "pathslash";
 import type { Plugin } from "vite";
 import { isForeignNodeModule } from "../utils/package-name.js";
+import { stripViteModuleQuery } from "../utils/path.js";
 import { parseProgram } from "./ast-utils.js";
 
-/** TypeScript sources (not declaration files) inside node_modules, by path (not query). */
-export const FOREIGN_TYPESCRIPT_ID_RE = /\/node_modules\/[^?]+\.(?:[cm]?ts|tsx)(?:\?.*)?$/;
-const DECLARATION_FILE_RE = /^[^?]*\.d\.[cm]?ts(?:\?.*)?$/;
+/** TypeScript sources (not declaration files) inside node_modules, by path (not query or hash). */
+export const FOREIGN_TYPESCRIPT_ID_RE = /\/node_modules\/[^?#]+\.(?:[cm]?ts|tsx)(?:[?#].*)?$/;
+const DECLARATION_FILE_RE = /^[^?#]*\.d\.[cm]?ts(?:[?#].*)?$/;
 
 const NODE_MODULES_PACKAGE_RE = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*\/node_modules\/)/;
+
+/** Whether a `turbopack.rules` glob can match a TypeScript file. */
+function mayMatchTypeScript(glob: string): boolean {
+  const extension = /^\*\.([^*/{}[\]?]+)$/.exec(glob)?.[1];
+  return extension === undefined || /^(?:[cm]?ts|tsx)$/.test(extension);
+}
+
+function isInNodeModules(filePath: string): boolean {
+  try {
+    return toSlash(fs.realpathSync(filePath)).includes("/node_modules/");
+  } catch {
+    return true;
+  }
+}
 
 function packageNameOf(id: string): string | null {
   return NODE_MODULES_PACKAGE_RE.exec(id)?.[1] ?? null;
@@ -96,6 +112,7 @@ export function createForeignTypeScriptPlugin(options: {
   getTranspiledPackages: () => readonly string[];
   getOptimizedPackages: () => readonly string[];
   getServerExternalPackages: () => readonly string[];
+  getTurbopackRuleGlobs: () => readonly string[];
 }): Plugin {
   let root = "";
   return {
@@ -108,10 +125,13 @@ export function createForeignTypeScriptPlugin(options: {
     transform: {
       filter: { id: { include: FOREIGN_TYPESCRIPT_ID_RE, exclude: DECLARATION_FILE_RE } },
       handler(code, id) {
+        // A turbopack.rules entry can give a foreign file a module type, so
+        // don't guess: skip the check when a rule might match TypeScript.
+        if (options.getTurbopackRuleGlobs().some(mayMatchTypeScript)) return null;
         const environment = this.environment?.name;
         if (environment !== "client" && environment !== "rsc") return null;
         if (id.startsWith("\0")) return null;
-        const filePath = id.replace(/\?.*$/, "");
+        const filePath = stripViteModuleQuery(id);
         if (!isForeignNodeModule(filePath, options.getTranspiledPackages())) return null;
         if (WEBPACK_TYPESCRIPT_ID_RE.test(filePath)) {
           if (!isForeignNodeModule(filePath, options.getOptimizedPackages())) return null;
@@ -125,6 +145,9 @@ export function createForeignTypeScriptPlugin(options: {
           if (packageName && options.getServerExternalPackages().includes(packageName)) return null;
         }
         if (parsesAsJavaScript(code)) return null;
+        // Next resolves symlinks, so a linked workspace package
+        // (`resolve.preserveSymlinks`) is app code there.
+        if (!isInNodeModules(filePath)) return null;
         throw createUnknownModuleTypeError(root, filePath);
       },
     },

@@ -22,12 +22,18 @@ function runTransform(
   code: string,
   id: string,
   environment: string,
-  options: { transpiled?: string[]; optimized?: string[]; serverExternal?: string[] } = {},
+  options: {
+    transpiled?: string[];
+    optimized?: string[];
+    serverExternal?: string[];
+    ruleGlobs?: string[];
+  } = {},
 ): void {
   const plugin = createForeignTypeScriptPlugin({
     getTranspiledPackages: () => options.transpiled ?? [],
     getOptimizedPackages: () => options.optimized ?? [],
     getServerExternalPackages: () => options.serverExternal ?? [],
+    getTurbopackRuleGlobs: () => options.ruleGlobs ?? [],
   });
   (plugin.configResolved as (config: { root: string }) => void)({ root: "/root" });
   const transform = plugin.transform as {
@@ -70,6 +76,8 @@ describe("foreign TypeScript", () => {
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.mts")).toBe(true);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.js")).toBe(false);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.js?lang.ts")).toBe(false);
+    expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.js#lang.ts")).toBe(false);
+    expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.ts#hash")).toBe(true);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/app/page.ts")).toBe(false);
   });
 
@@ -134,6 +142,33 @@ describe("foreign TypeScript", () => {
     expect(() =>
       runTransform(TYPESCRIPT_SOURCE, "/root/node_modules/styled-jsx/index.ts", "client"),
     ).not.toThrow();
+  });
+
+  it("accepts a symlinked package whose real path is outside node_modules", () => {
+    // Next resolves symlinks, so `resolve.preserveSymlinks` ids of a linked
+    // workspace package are app code.
+    expect(() =>
+      runTransform(TYPESCRIPT_SOURCE, `${FIXTURE_DIR}/node_modules/linked-pkg/index.ts`, "client"),
+    ).not.toThrow();
+  });
+
+  it.each([["*.ts"], ["*.tsx"], ["**/*"], ["*.{js,ts}"]])(
+    "accepts foreign TypeScript when turbopack.rules has %s",
+    (glob) => {
+      expect(() =>
+        runTransform(TYPESCRIPT_SOURCE, "/root/node_modules/pkg/index.ts", "client", {
+          ruleGlobs: [glob],
+        }),
+      ).not.toThrow();
+    },
+  );
+
+  it("still rejects when turbopack.rules only matches other extensions", () => {
+    expect(() =>
+      runTransform(TYPESCRIPT_SOURCE, "/root/node_modules/pkg/index.ts", "client", {
+        ruleGlobs: ["*.svg"],
+      }),
+    ).toThrow("Error: Unknown module type");
   });
 
   it.each([

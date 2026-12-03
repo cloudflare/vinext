@@ -9381,6 +9381,7 @@ export const loadServerActionClient = ${
         ...DEFAULT_OPTIMIZE_PACKAGES,
       ],
       getServerExternalPackages: () => resolvedServerExternalPackages,
+      getTurbopackRuleGlobs: () => nextConfig?.turbopackRuleGlobs ?? [],
     }),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
