@@ -523,6 +523,17 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // Ported from Next.js: test/e2e/app-dir/conflicting-page-segments/conflicting-page-segments.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/conflicting-page-segments/conflicting-page-segments.test.ts
+  it("rejects two route-group pages that resolve to the same path with Next.js's message", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments/app")),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/page and /(group-b)/page.",
+    );
+  });
+
   it("discovers layouts from root to leaf", async () => {
     const routes = await appRouter(APP_FIXTURE_DIR);
     const homeRoute = routes.find((r) => r.pattern === "/");

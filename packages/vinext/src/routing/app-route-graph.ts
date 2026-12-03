@@ -1127,6 +1127,7 @@ export async function buildAppRouteGraph(
   discoverSiblingInterceptingRoutes(routes, appDir, scanMatcher);
 
   validatePageRouteConflicts(routes, appDir);
+  validateDuplicatePages(routes, appDir);
   validateRoutePatterns(routes.map((route) => route.pattern));
   const interceptTargetPatterns = [
     ...new Set(
@@ -1191,6 +1192,41 @@ function validatePageRouteConflicts(routes: readonly AppRoute[], appDir: string)
         entry.routePath,
         appDir,
       )} and page at ${formatAppFilePath(entry.pagePath, appDir)}`,
+    );
+  }
+}
+
+/**
+ * Two page files that resolve to the same URL, such as `(group-a)/page.tsx`
+ * and `(group-b)/page.tsx`. validateRoutePatterns() would also reject them,
+ * so run this first to name both files the way Next.js does.
+ *
+ * Ported from Turbopack's `check_duplicate` and `DuplicateParallelRouteIssue`
+ * (crates/next-core/src/app_structure.rs), which skips catch-all pages. Those
+ * keep the generic duplicate-pattern error.
+ */
+function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): void {
+  const pagesByPattern = new Map<string, string>();
+
+  for (const route of routes) {
+    if (!route.pagePath || path.parse(route.pagePath).name !== "page") continue;
+    if (route.patternParts.some((part) => part.endsWith("+") || part.endsWith("*"))) continue;
+
+    const existingPagePath = pagesByPattern.get(route.pattern);
+    if (!existingPagePath) {
+      pagesByPattern.set(route.pattern, route.pagePath);
+      continue;
+    }
+    if (existingPagePath === route.pagePath) continue;
+
+    // Next.js walks the app directory in sorted order; route scanning here
+    // doesn't, so sort the pair to name the files in the same order.
+    const [first, second] = [
+      formatAppFilePath(existingPagePath, appDir),
+      formatAppFilePath(route.pagePath, appDir),
+    ].sort();
+    throw new Error(
+      `You cannot have two parallel pages that resolve to the same path. Please check ${first} and ${second}.`,
     );
   }
 }
