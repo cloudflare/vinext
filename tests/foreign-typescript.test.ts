@@ -129,6 +129,12 @@ describe("foreign TypeScript", () => {
     ).not.toThrow();
   });
 
+  it("accepts a .ts file on webpack's babelIncludeRegexes paths", () => {
+    expect(() =>
+      runTransform(TYPESCRIPT_SOURCE, "/root/node_modules/styled-jsx/index.ts", "client"),
+    ).not.toThrow();
+  });
+
   it.each([
     // webpack's loader rule doesn't match .mts/.cts, so neither exception applies.
     ["an .mts file in an optimizePackageImports package", "index.mts", "", { optimized: ["pkg"] }],

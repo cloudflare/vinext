@@ -51,6 +51,17 @@ function createUnknownModuleTypeError(root: string, filePath: string): Error {
 const WEBPACK_TYPESCRIPT_ID_RE = /\.tsx?(?:\?.*)?$/;
 
 /**
+ * node_modules paths webpack compiles anyway (`babelIncludeRegexes` in
+ * build/webpack-config.ts).
+ */
+const WEBPACK_INCLUDED_PATH_RES = [
+  /next\/dist\/(esm\/)?shared\/lib/,
+  /next\/dist\/(esm\/)?client/,
+  /next\/dist\/(esm\/)?pages/,
+  /\/(strip-ansi|ansi-regex|styled-jsx)\//,
+];
+
+/**
  * Source text that makes Next's SWC loader compile a node_modules file in
  * App Router layers (FORCE_TRANSPILE_CONDITIONS in next-swc-loader.ts).
  * `import(` is added on the server, where Cache Components makes it count.
@@ -71,8 +82,9 @@ const SERVER_FORCE_TRANSPILE_RE =
  * Only cases both bundlers reject fail. A file passes when:
  * - Turbopack compiles it: its package is in `transpilePackages`;
  * - webpack compiles it: a `.ts`/`.tsx` file in an `optimizePackageImports`
- *   package (Next's defaults included), or one whose source matches the SWC
- *   loader's force-transpile conditions (App Router layers);
+ *   package (Next's defaults included) or a `babelIncludeRegexes` path, or
+ *   one whose source matches the SWC loader's force-transpile conditions
+ *   (App Router layers);
  * - it isn't compiled into a bundle Next.js builds: the `ssr` environment
  *   (Next.js externalizes Pages Router server dependencies, and App Router
  *   client components are also compiled for the client), or a server
@@ -103,6 +115,7 @@ export function createForeignTypeScriptPlugin(options: {
         if (!isForeignNodeModule(filePath, options.getTranspiledPackages())) return null;
         if (WEBPACK_TYPESCRIPT_ID_RE.test(filePath)) {
           if (!isForeignNodeModule(filePath, options.getOptimizedPackages())) return null;
+          if (WEBPACK_INCLUDED_PATH_RES.some((re) => re.test(filePath))) return null;
           if ((environment === "rsc" ? SERVER_FORCE_TRANSPILE_RE : FORCE_TRANSPILE_RE).test(code)) {
             return null;
           }
