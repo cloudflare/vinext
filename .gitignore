@@ -12,6 +12,8 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
+!tests/fixtures/pages-typescript-version-warning/node_modules/
+!tests/fixtures/pages-typescript-version-dev-transition/node_modules/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**

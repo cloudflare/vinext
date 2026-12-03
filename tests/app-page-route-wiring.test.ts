@@ -1620,6 +1620,61 @@ describe("app page route wiring helpers", () => {
     ).toBe(true);
   });
 
+  it("wraps a named slot in its owning segment's error boundary", () => {
+    // Next.js passes a segment's error.tsx to the LayoutRouter of each of its
+    // parallel routes, not only `children` (create-component-tree.tsx).
+    function OwnerError() {
+      return createElement("p", null, "owner error");
+    }
+    function AboveOwnerError() {
+      return createElement("p", null, "above owner error");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [{ default: AboveOwnerError }, { default: OwnerError }],
+        errorTreePositions: [0, 1],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "sidebar",
+            ownerTreePosition: 1,
+            page: { default: SlotPage },
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    const fallbacks: string[] = [];
+    findElement(elements[AppElementsWire.encodeSlotId("sidebar", "/")], (element) => {
+      if (getElementTypeName(element.type) === "ErrorBoundary") {
+        fallbacks.push(getElementTypeName(element.props.fallback));
+      }
+      return false;
+    });
+    expect(fallbacks).toEqual(["OwnerError"]);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
