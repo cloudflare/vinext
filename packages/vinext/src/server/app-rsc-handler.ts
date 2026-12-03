@@ -236,6 +236,7 @@ import {
   replaceFrameworkRequestRoute,
   resetFrameworkRequestRoute,
   setFrameworkRequestRoute,
+  getRequestReceivedTime,
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
@@ -3999,11 +4000,13 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     // On the Cloudflare worker the entry already registered them with `env` (this
     // guarded call is a no-op); on Node/dev this is where they get wired, with no
     // bindings available.
+    const receivedAt = getRequestReceivedTime();
     options.registerCacheAdapters();
     await options.ensureInstrumentation?.(isExecutionContextLike(ctx) ? ctx : null);
 
     const traceUrl = new URL(rawRequest.url);
     return traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleAppRscRequestLifecycle(
           rawRequest,

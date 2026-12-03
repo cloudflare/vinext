@@ -224,7 +224,11 @@ import { validateDevRequest } from "./server/dev-origin-check.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
+import {
+  getRequestReceivedTime,
+  resetFrameworkRequestRoute,
+  traceFrameworkRequest,
+} from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
 
@@ -8627,6 +8631,7 @@ export const loadServerActionClient = ${
             // workerd. Do not create a second Node-side request root here.
             if (hasCloudflarePlugin) return next();
 
+            const receivedAt = getRequestReceivedTime();
             await pagesInstrumentationReady;
             const traceHeaders = new Headers();
             for (const [name, value] of Object.entries(req.headers)) {
@@ -8660,6 +8665,7 @@ export const loadServerActionClient = ${
               });
 
             return traceFrameworkRequest({
+              receivedAt,
               callback: () => handlePagesRequest(req, res, continueRequest),
               getStatus: () => res.statusCode,
               headers: traceHeaders,

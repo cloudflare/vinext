@@ -91,7 +91,7 @@ import {
   withResponseStageVary,
 } from "./response-stage-policy.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import { CACHEABILITY_REQUEST_STATE } from "vinext/shims/cacheability-classification";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 
@@ -296,8 +296,10 @@ function handleRequest(
   request = stripRequestUrlFragment(request);
   const url = new URL(request.url);
   const trace = async () => {
+    const receivedAt = getRequestReceivedTime();
     await pagesEntry.__ensureInstrumentation?.(platformCtx);
     return traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleRequestImpl(
           request,

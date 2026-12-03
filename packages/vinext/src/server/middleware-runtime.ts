@@ -36,7 +36,7 @@ import { normalizeDefaultLocalePathname } from "./pages-i18n.js";
 import { nextDataMiddlewareMatchPathname } from "./pages-data-route.js";
 import { reportRequestError } from "./instrumentation.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
-import { frameworkTracer } from "./tracer.js";
+import { forwardMiddlewareTraceContext, traceMiddlewareExecution } from "./middleware-tracing.js";
 import { logRequestError } from "./request-error-log.js";
 
 export type MiddlewareModule = Record<string, unknown>;
@@ -641,21 +641,13 @@ async function executeMiddlewareModule(
 
   let response: Response | undefined | void;
   try {
-    response = await frameworkTracer.runWithDetachedContext(() =>
-      frameworkTracer.withPropagatedContext(options.request.headers, () =>
-        frameworkTracer.trace(
-          {
-            attributes: {
-              "http.method": options.request.method,
-              "http.target": nextRequest.nextUrl.pathname,
-            },
-            name: `middleware ${options.request.method}`,
-            type: "Middleware.execute",
-          },
-          () => middlewareFn(nextRequest, fetchEvent),
-        ),
-      ),
-    );
+    const { result, trace } = await traceMiddlewareExecution({
+      execute: () => middlewareFn(nextRequest, fetchEvent),
+      method: options.request.method,
+      request: options.request,
+      target: nextRequest.nextUrl.pathname,
+    });
+    response = forwardMiddlewareTraceContext(result, trace);
   } catch (e) {
     const isDevelopmentNavigationSignal =
       process.env.NODE_ENV !== "production" && isValidNavigationSignalError(e);
