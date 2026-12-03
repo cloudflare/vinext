@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import { createBuilder, createServer, build, type Plugin, type ViteDevServer } from "vite-plus";
 import {
+  Agent as HttpAgent,
   createServer as createHttpServer,
   get as httpGet,
   request as httpRequest,
@@ -9156,6 +9157,54 @@ describe("Production server middleware (Pages Router)", () => {
 
     const data = await res.json();
     expect(data).toEqual({ body: { a: ["1", "2"], b: "3" } });
+  });
+
+  // Ported from Next.js: test/e2e/middleware-fetches-with-body/index.test.ts
+  // ("should be able to send and return body greater than default
+  // highWaterMark (16KiB)", which runs on the connection a 413 left behind).
+  // Node discards a request body nothing read once the response finishes, so
+  // a keep-alive connection can carry the next request.
+  it("keeps a keep-alive connection usable after a 413 for an unread body in production", async () => {
+    const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
+    const post = (pathname: string, body: string) =>
+      new Promise<{ status: number; body: string; socket: unknown }>((resolve, reject) => {
+        const req = httpRequest(
+          `${prodUrl}${pathname}`,
+          {
+            agent,
+            method: "POST",
+            headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(body) },
+            timeout: 3000,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString(),
+                socket: req.socket,
+              }),
+            );
+          },
+        );
+        req.on("timeout", () => req.destroy(new Error("request timed out")));
+        req.on("error", reject);
+        req.end(body);
+      });
+
+    try {
+      const rejected = await post("/api/middleware-body-limit", "r".repeat(1024 * 1024));
+      expect(rejected.status).toBe(413);
+
+      const body = "CD1E2F3G4H5I6J7K8L9M0NaObPcQdReS".repeat(512) + "C";
+      const accepted = await post("/api/echo-body", body);
+      expect(accepted.socket).toBe(rejected.socket);
+      expect(accepted.status).toBe(200);
+      expect(JSON.parse(accepted.body)).toEqual({ body });
+    } finally {
+      agent.destroy();
+    }
   });
 
   it("returns 400 for malformed JSON API bodies in production", async () => {

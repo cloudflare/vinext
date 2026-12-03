@@ -261,7 +261,10 @@ export async function importServerEntryModule(entryPath: string): Promise<any> {
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
-export function readNodeStream(req: IncomingMessage): ReadableStream<Uint8Array> {
+export function readNodeStream(
+  req: IncomingMessage,
+  res?: ServerResponse,
+): ReadableStream<Uint8Array> {
   let cancelled = false;
   let cleanup = () => {};
 
@@ -271,6 +274,7 @@ export function readNodeStream(req: IncomingMessage): ReadableStream<Uint8Array>
         req.off("data", onData);
         req.off("end", onEnd);
         req.off("error", onError);
+        res?.off("finish", onResponseFinish);
       };
       const onData = (chunk: Buffer) => {
         if (cancelled) return;
@@ -285,10 +289,22 @@ export function readNodeStream(req: IncomingMessage): ReadableStream<Uint8Array>
         cleanup();
         if (!cancelled) controller.error(error);
       };
+      // Node discards a body nothing consumed once the response finishes
+      // (`req._dump()`), but these listeners count as a consumer. Discard the
+      // rest the same way, or the paused request holds back the next request
+      // on a keep-alive connection.
+      const onResponseFinish = () => {
+        if (cancelled || req.readableEnded) return;
+        cancelled = true;
+        cleanup();
+        controller.error(new Error("The request body was discarded after the response finished"));
+        req.resume();
+      };
 
       req.on("data", onData);
       req.on("end", onEnd);
       req.on("error", onError);
+      res?.once("finish", onResponseFinish);
       req.pause();
     },
     pull() {
@@ -1313,6 +1329,7 @@ function nodeToWebRequest(
   i18nConfig?: NextI18nConfig | null,
   authorizeOnDemandRevalidate?: (headerValue: string | null) => boolean,
   signal?: AbortSignal,
+  res?: ServerResponse,
 ): Request {
   const proto = resolveRequestProtocol(req);
   const rawHeaders = nodeHeadersToWebHeaders(req.headers);
@@ -1358,7 +1375,7 @@ function nodeToWebRequest(
   // Match Next.js: a request that is already aborted carries no body, since
   // its stream may never settle.
   if (hasBody && !signal?.aborted) {
-    init.body = readNodeStream(req);
+    init.body = readNodeStream(req, res);
     init.duplex = "half"; // Required for streaming request bodies
   }
 
@@ -2229,6 +2246,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         appRouterI18nConfig,
         appRouterAuthorizeOnDemandRevalidate,
         signal,
+        res,
       );
       const ctx = createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
         middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
@@ -2768,7 +2786,7 @@ async function createPagesRouterRequestHandler(
         method,
         headers: reqHeaders,
         signal,
-        body: hasBody ? readNodeStream(req) : undefined,
+        body: hasBody ? readNodeStream(req, res) : undefined,
         // @ts-expect-error — duplex needed for streaming request bodies
         duplex: hasBody ? "half" : undefined,
       });

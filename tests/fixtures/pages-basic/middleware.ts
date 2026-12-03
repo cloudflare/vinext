@@ -456,6 +456,7 @@ export const config = {
     "/api/edge-search-params",
     "/api/edge-request-signal",
     "/api/append-header",
+    "/api/middleware-body-limit",
     "/edge-api-rewrite/:path*",
     "/((?!api|_next|favicon\\.ico|mw-object-gated).*)",
     {
