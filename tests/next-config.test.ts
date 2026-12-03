@@ -2436,6 +2436,20 @@ describe("resolveNextConfig gestureTransition", () => {
   });
 });
 
+describe("resolveNextConfig parallelRouteMetadata", () => {
+  it("defaults experimental.parallelRouteMetadata to false", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.parallelRouteMetadata).toBe(false);
+  });
+
+  it("reads experimental.parallelRouteMetadata from next.config", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { parallelRouteMetadata: true },
+    });
+    expect(resolved.parallelRouteMetadata).toBe(true);
+  });
+});
+
 describe("resolveNextConfig cachedNavigations", () => {
   it("defaults experimental.cachedNavigations to false", async () => {
     const resolved = await resolveNextConfig({ cacheComponents: true });
@@ -2843,6 +2857,7 @@ describe("detectNextIntlConfig", () => {
       cachedNavigations: false,
       appNavFailHandling: false,
       gestureTransition: false,
+      parallelRouteMetadata: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },

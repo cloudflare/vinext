@@ -487,6 +487,11 @@ export type NextConfig = {
      */
     gestureTransition?: boolean;
     /**
+     * Resolves each parallel route's metadata on its own branch and shows one
+     * branch's head, as Next.js 16.4's opt-in resolver does.
+     */
+    parallelRouteMetadata?: boolean;
+    /**
      * Enables App Router Segment Cache prefetch inlining. When provided as an
      * object, thresholds are resolved with Next.js defaults and non-finite
      * values are clamped to Number.MAX_SAFE_INTEGER.
@@ -591,6 +596,8 @@ export type ResolvedNextConfig = {
    * `useRouter().experimental_gesturePush()`.
    */
   gestureTransition: boolean;
+  /** `experimental.parallelRouteMetadata`: resolve metadata per parallel branch. */
+  parallelRouteMetadata: boolean;
   /**
    * Resolved `experimental.prefetchInlining` config. Next.js normalizes `true`
    * and partial object config into concrete thresholds.
@@ -2028,6 +2035,7 @@ export async function resolveNextConfig(
       cachedNavigations: false,
       appNavFailHandling: false,
       gestureTransition: false,
+      parallelRouteMetadata: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
@@ -2475,6 +2483,7 @@ export async function resolveNextConfig(
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
+    parallelRouteMetadata: experimental?.parallelRouteMetadata === true,
     prefetchInlining,
     redirects,
     rewrites,

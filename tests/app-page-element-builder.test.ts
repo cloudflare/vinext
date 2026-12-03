@@ -3100,6 +3100,224 @@ describe("buildPageElements", () => {
     }
   });
 
+  describe("with experimental.parallelRouteMetadata", () => {
+    // Next.js resolves an access fallback's head along the shown branch alone
+    // (metadata-parallel.tsx passes `resolution.selectedKeyPath`), with the
+    // nearest not-found file on that path.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/metadata-parallel.tsx
+    beforeEach(() => {
+      vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+    const layout = () =>
+      createSyntheticPageModule(({ children }: { children: React.ReactNode }) => children);
+    const notFoundTitled = (title: string) =>
+      ({
+        default: () => React.createElement("div", null, title),
+        metadata: { title },
+      }) as AppPageModule;
+
+    it("throws a slot's branch error from that slot's own metadata outlet only", async () => {
+      // Next.js renders a MetadataOutlet in every slot's page segment, which
+      // throws that branch's errors there, so children's stays clean.
+      // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          metadata: { title: "Children" },
+        } as AppPageModule,
+        layouts: [
+          layout(),
+          createSyntheticPageModule(
+            (props: {
+              children: React.ReactNode;
+              failing: React.ReactNode;
+              healthy: React.ReactNode;
+            }) =>
+              React.createElement(
+                React.Fragment,
+                null,
+                props.children,
+                props.failing,
+                props.healthy,
+              ),
+          ),
+        ],
+        layoutTreePositions: [0, 1],
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@failing": {
+            name: "failing",
+            page: {
+              default: () => React.createElement("aside", null, "failing"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+          "@healthy": {
+            name: "healthy",
+            page: {
+              default: () => React.createElement("aside", null, "healthy"),
+              metadata: { title: "Healthy" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      // Render the route as Flight does, and collect what React reports instead
+      // of failing on the first error. The outlet's Suspense boundary returns
+      // the digest, which React records beside the slot it failed in.
+      const errors: unknown[] = [];
+      const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+      const { renderToReadableStream } = await import("react-dom/server.edge");
+      const stream = await renderToReadableStream(
+        React.createElement(
+          ElementsContext.Provider,
+          { value: result },
+          (result as Record<string, React.ReactNode>)["page:/dash"],
+          React.createElement(Slot, { id: "route:/dash" }),
+        ),
+        {
+          onError(error: unknown) {
+            errors.push(error);
+            return (error as { digest?: string }).digest;
+          },
+        },
+      );
+      const html = await readStreamAsText(stream);
+      expect(errors).toEqual([expect.objectContaining({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" })]);
+      const failingAt = html.indexOf("<aside>failing</aside>");
+      const healthyAt = html.indexOf("<aside>healthy</aside>");
+      const digestAt = html.indexOf('data-dgst="NEXT_HTTP_ERROR_FALLBACK;404"');
+      expect(failingAt).toBeGreaterThan(-1);
+      expect(healthyAt).toBeGreaterThan(failingAt);
+      // The failed outlet sits in the failing slot, after its page and before
+      // the healthy slot's, and the pages around it still render.
+      expect(digestAt).toBeGreaterThan(failingAt);
+      expect(digestAt).toBeLessThan(healthyAt);
+      const head = resolveEntryHead(result, "__vinext_streaming_metadata_body:");
+      await expect(head.outlet).resolves.toBeNull();
+      await expect(head.metadata).resolves.toMatchObject({ title: "Children" });
+    });
+
+    it("recovers children's not-found head without a slot's not-found", async () => {
+      const childrenNotFound = notFoundTitled("Children not found");
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          generateMetadata: () => notFound(),
+        } as AppPageModule,
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFound: childrenNotFound,
+        notFounds: [null, childrenNotFound],
+        notFoundTreePosition: 1,
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@side": {
+            name: "side",
+            notFound: notFoundTitled("Slot not found"),
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              metadata: { title: "Side" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Children not found" });
+    });
+
+    it("recovers a shown slot's not-found head from the not-found files at or above its owner", async () => {
+      const rootNotFound = notFoundTitled("Root not found");
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "item")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        // Only children's `[id]` directory has one below the slot's owner.
+        notFound: notFoundTitled("Item not found"),
+        notFounds: [rootNotFound, null],
+        notFoundTreePosition: 2,
+        routeSegments: ["dash", "[id]"],
+        pattern: "/dash/[id]",
+        slots: {
+          "@side": {
+            name: "side",
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: { id: "1" }, routePath: "/dash/1" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+    });
+
+    it("recovers a shown slot's not-found head with the slot's own files and params", async () => {
+      // The slot branch's files apply along its own directories and fill its
+      // own params, not children's `[post]`.
+      const slotIcon: MetadataFileRoute = {
+        contentType: "image/png",
+        filePath: "/app/dash/@panel/[member]/icon.png",
+        headData: { href: "/dash/alice/icon.png", kind: "icon", type: "image/png" },
+        isDynamic: false,
+        routePrefix: "/dash/[member]",
+        routeSegments: ["dash", "@panel", "[member]"],
+        servedUrl: "/dash/[member]/icon.png",
+        type: "icon",
+      };
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "post")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFounds: [notFoundTitled("Root not found"), null],
+        routeSegments: ["dash", "[post]"],
+        pattern: "/dash/[post]",
+        slots: {
+          "@panel": {
+            name: "panel",
+            page: {
+              default: () => React.createElement("aside", null, "panel"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: ["[member]"],
+            slotParamNames: ["member"],
+            slotPatternParts: ["dash", ":member"],
+          },
+        },
+      });
+      const result = await buildPageElements({
+        ...createBaseOptions({ route, params: { post: "alice" }, routePath: "/dash/alice" }),
+        applyFileBasedMetadata,
+        metadataRoutes: [slotIcon],
+      });
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+      expect(JSON.stringify(metadata?.icons)).toContain("/dash/alice/icon.png");
+    });
+  });
+
   it("routes html-limited bot metadata errors through an unsuspended outlet", async () => {
     // Ported from Next.js metadata tag/outlet behavior:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/metadata.tsx

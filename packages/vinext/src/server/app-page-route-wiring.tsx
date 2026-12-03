@@ -1897,6 +1897,15 @@ export function buildAppPageElements<
             {slotOverride?.metadataOutlet}
           </Fragment>
         );
+      } else if (slotOverride?.metadataOutlet) {
+        // Next.js renders a MetadataOutlet beside a `__DEFAULT__` segment's
+        // default.tsx as for a page, so its branch's errors reach it too.
+        slotElement = (
+          <>
+            {slotElement}
+            {slotOverride.metadataOutlet}
+          </>
+        );
       }
       // Next.js gives each slot segment its own RedirectBoundary, so a slot
       // page's redirect() keeps the route's layouts mounted.
@@ -1970,7 +1979,9 @@ export function buildAppPageElements<
       branchLoadings.set(entry.treePosition, components);
     }
 
-    const slotErrorComponent = getErrorBoundaryExport(slot.error);
+    // A slot's default.tsx renders without the slot directory's error.tsx,
+    // like its other error files, so its errors reach the owner's boundary.
+    const slotErrorComponent = overrideOrPageComponent ? getErrorBoundaryExport(slot.error) : null;
     const branchTreePositions = Array.from(
       new Set([
         ...branchLayouts.keys(),
