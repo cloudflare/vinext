@@ -2383,6 +2383,40 @@ describe("resolveNextConfig scrollRestoration", () => {
   });
 });
 
+describe("resolveNextConfig clientRouterFilterRedirects", () => {
+  // Next.js adds the static sources of the original (unprocessed) redirects to
+  // the client router filter: packages/next/src/build/index.ts and
+  // packages/next/src/lib/create-client-router-filter.ts (v16.4.6).
+  const redirects = async () => [
+    { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+    { source: "/old/", destination: "/new", permanent: true },
+    { source: "/blog/:slug", destination: "/posts/:slug", permanent: true },
+    { source: "/docs/(.*)", destination: "/", permanent: true },
+  ];
+
+  it("is empty without experimental.clientRouterFilterRedirects", async () => {
+    const resolved = await resolveNextConfig({ redirects });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+
+  it("keeps the static sources of the original redirects", async () => {
+    const resolved = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      experimental: { clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual(["/fr/legacy", "/old"]);
+  });
+
+  it("is empty when experimental.clientRouterFilter is disabled", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { clientRouterFilter: false, clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+});
+
 describe("resolveNextConfig prefetchInlining", () => {
   it("reads experimental.prefetchInlining from next.config", async () => {
     const disabled = await resolveNextConfig({});
@@ -2845,6 +2879,7 @@ describe("detectNextIntlConfig", () => {
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
+      clientRouterFilterRedirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
       images: undefined,

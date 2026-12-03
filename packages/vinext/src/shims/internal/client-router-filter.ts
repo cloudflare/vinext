@@ -6,7 +6,9 @@
  * Ported from Next.js 16.4: `packages/next/src/lib/create-client-router-filter.ts`
  * (what goes in) and `Router._bfl` in
  * `packages/next/src/shared/lib/router/router.ts` (how a path is checked):
- *   - the static filter holds every static App route;
+ *   - the static filter holds every static App route and, with
+ *     `experimental.clientRouterFilterRedirects`, the static redirect sources
+ *     (`__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__`);
  *   - the dynamic filter holds the static prefix of every dynamic App route
  *     (`/modal` for `/modal/[id]`), and a path matches when any of its
  *     prefixes is in it. So a Pages route at that prefix matches too.
@@ -47,6 +49,7 @@ let cachedFilter:
       filter: ClientRouterFilter;
       handlers: readonly VinextLinkPrefetchRoute[] | undefined;
       intercepts: readonly string[] | undefined;
+      redirects: readonly string[] | undefined;
       routes: readonly VinextLinkPrefetchRoute[] | undefined;
     }
   | undefined;
@@ -69,11 +72,13 @@ function getClientRouterFilter(): ClientRouterFilter {
   const routes = window.__VINEXT_LINK_PREFETCH_ROUTES__;
   const handlers = window.__VINEXT_APP_ROUTE_HANDLERS__;
   const intercepts = window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__;
+  const redirects = window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__;
   if (
     cachedFilter &&
     cachedFilter.routes === routes &&
     cachedFilter.handlers === handlers &&
-    cachedFilter.intercepts === intercepts
+    cachedFilter.intercepts === intercepts &&
+    cachedFilter.redirects === redirects
   ) {
     return cachedFilter.filter;
   }
@@ -88,7 +93,8 @@ function getClientRouterFilter(): ClientRouterFilter {
     addRoute(route, filter.hashedStaticPaths, filter.hashedDynamicPaths);
   }
   for (const prefix of intercepts ?? []) filter.dynamicPaths.add(prefix);
-  cachedFilter = { filter, handlers, intercepts, routes };
+  for (const source of redirects ?? []) filter.staticPaths.add(source);
+  cachedFilter = { filter, handlers, intercepts, redirects, routes };
   return filter;
 }
 

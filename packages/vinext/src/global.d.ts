@@ -118,6 +118,12 @@ declare global {
     /** Resolved client-safe Pages Router redirects from next.config.js. */
     __VINEXT_CLIENT_REDIRECTS__: ClientRedirect[] | undefined;
 
+    /**
+     * Static redirect sources in the client router filter, set only with
+     * `experimental.clientRouterFilterRedirects`.
+     */
+    __VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__: string[] | undefined;
+
     /** Resolved client-safe rewrites from next.config.js. */
     __VINEXT_CLIENT_REWRITES__: ClientRewrites | undefined;
 

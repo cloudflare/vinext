@@ -122,6 +122,12 @@ export async function generateClientEntry(
   const instrumentationClientPath = options.instrumentationClientPath ?? null;
   const clientRedirects = toClientRedirects(nextConfig.redirects);
   const clientRewrites = toClientRewrites(nextConfig.rewrites);
+  // Static redirect sources of the client router filter, published only with
+  // `experimental.clientRouterFilterRedirects` (see client-router-filter.ts).
+  const clientRouterFilterRedirectsScript =
+    nextConfig.clientRouterFilterRedirects.length > 0
+      ? `window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ${JSON.stringify(nextConfig.clientRouterFilterRedirects)};\n`
+      : "";
   const clientMiddlewareMatchers = compileClientMiddlewareMatchers(options.middlewareMatcher);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
 
@@ -248,7 +254,7 @@ ${clientRouterFilterInterceptsScript}// Pages route manifest, exposed so the App
 // so whichever entry runs first emits the Pages manifest.
 window.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(pagesPrefetchRoutes)};
 window.__VINEXT_CLIENT_REDIRECTS__ = ${JSON.stringify(clientRedirects)};
-window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
+${clientRouterFilterRedirectsScript}window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
 
 const nextDataElement = document.getElementById("__NEXT_DATA__");
 if (nextDataElement?.textContent) {
