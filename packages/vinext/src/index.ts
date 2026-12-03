@@ -7762,7 +7762,8 @@ export const loadServerActionClient = ${
                       : undefined;
 
                 logRequest({
-                  method: req.method ?? "GET",
+                  // Log TRACE, not the stand-in a Fetch Request carries it as.
+                  method: fromFetchRequestMethod(req.method ?? "GET"),
                   url,
                   status: res.statusCode,
                   totalMs,

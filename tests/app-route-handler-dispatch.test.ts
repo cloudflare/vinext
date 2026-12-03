@@ -744,6 +744,31 @@ describe("app route handler dispatch", () => {
       expect(development.handlerCalls).toEqual([]);
     });
 
+    // Next.js's app-route template answers the dynamicParams 404 before the
+    // forbidden-method 405. On Node, TRACE arrives under its Fetch stand-in.
+    it("answers an unlisted param with 404 before the TRACE 405", async () => {
+      const generateStaticParams = () => [{ slug: "listed" }];
+      const unlisted = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "unlisted" },
+        pathname: "/posts/unlisted",
+        pattern: "/posts/:slug",
+      });
+      expect((await unlisted.response).status).toBe(404);
+      expect(unlisted.handlerCalls).toEqual([]);
+
+      const listed = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "listed" },
+        pathname: "/posts/listed",
+        pattern: "/posts/:slug",
+      });
+      expect((await listed.response).status).toBe(405);
+      expect(listed.handlerCalls).toEqual([]);
+    });
+
     it("admits a listed param named __proto__", async () => {
       const ownProto = (value: string) =>
         JSON.parse(`{"__proto__":${JSON.stringify(value)}}`) as Record<string, string>;

@@ -25,7 +25,7 @@
  */
 
 import http from "node:http";
-import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
 import {
   APP_FIXTURE_DIR,
@@ -242,6 +242,29 @@ describe("Next.js compat: app-routes", () => {
     const res = await rawHttpRequest(baseUrl, "/nextjs-compat/api/methods", "TRACE");
     expect(res.status).toBe(405);
     expect(res.body).toBe("");
+  });
+
+  it("logs a TRACE request as TRACE, not its Fetch stand-in", async () => {
+    const written: string[] = [];
+    const write = process.stdout.write.bind(process.stdout);
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk, ...rest) => {
+      written.push(String(chunk));
+      return write(chunk, ...(rest as []));
+    });
+    try {
+      const res = await rawHttpRequest(baseUrl, "/nextjs-compat/api/methods", "TRACE");
+      expect(res.status).toBe(405);
+      await expect
+        .poll(() =>
+          written
+            // oxlint-disable-next-line no-control-regex
+            .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trim())
+            .filter((line) => line.includes("/nextjs-compat/api/methods 405")),
+        )
+        .toEqual([expect.stringMatching(/^TRACE \/nextjs-compat\/api\/methods 405 /)]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // Only route handlers answer the forbidden method with 405: other requests
