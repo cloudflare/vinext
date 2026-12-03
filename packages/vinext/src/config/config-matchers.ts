@@ -441,13 +441,15 @@ function matchSingleCondition(
     case "query": {
       const queryValues = ctx.query.getAll(condition.key);
       if (queryValues.length === 0) return null;
-      // Next.js checks presence against the parsed value before selecting the
-      // last array element for a value regex. A duplicate key is represented
-      // as a truthy array even when its final value is empty.
+      // Next.js checks presence against the parsed value, and a duplicate key
+      // is a truthy array even when its values are empty.
       if (!condition.value && queryValues.length > 1) return _emptyParams();
-      // Node parses duplicate query keys as an array and Next.js matchHas
-      // explicitly tests its final value (`value.slice(-1)[0]`).
-      return _matchConditionValue(queryValues[queryValues.length - 1], condition.value);
+      // A value condition tests the first duplicate, the one
+      // `URLSearchParams.get()` returns to middleware, route handlers and
+      // `request.nextUrl`, so the condition and the destination agree on
+      // which value the request carries. This deliberately differs from
+      // Next.js `matchHas`, which tests the last duplicate value.
+      return _matchConditionValue(queryValues[0], condition.value);
     }
     case "host": {
       if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition.value);
@@ -1426,8 +1428,10 @@ function collectHeaderHasParams(
       if (condition.type !== "host") params[condition.key.replace(/[^A-Za-z]/g, "")] = value;
       continue;
     }
+    // Capture from the duplicate query value matchSingleCondition tested (the
+    // first; Next.js `matchHas` captures from the last).
     const match = _cachedConditionRegex(condition.value)?.exec(
-      Array.isArray(value) ? value[value.length - 1] : value,
+      Array.isArray(value) ? value[0] : value,
     );
     if (!match) continue;
     if (match.groups) {
