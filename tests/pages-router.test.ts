@@ -9207,12 +9207,11 @@ describe("Production server middleware (Pages Router)", () => {
     }
   });
 
-  it("keeps an unread body readable by middleware waitUntil work after a 413 in production", async () => {
+  // Sends the rest of the body only after the 413, so the response finishes
+  // while middleware's waitUntil() work is still reading its copy. Returns the
+  // body length that waitUntil() read (-1 when its read failed).
+  async function postRestAfter413(head: string, rest: string): Promise<number> {
     const id = crypto.randomUUID();
-    const head = "h".repeat(1024);
-    const rest = "r".repeat(1024 * 1024);
-    // Send the rest of the body only after the 413, so the response finishes
-    // while middleware's waitUntil() work is still reading its copy.
     const status = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
         `${prodUrl}/api/middleware-body-limit`,
@@ -9223,7 +9222,7 @@ describe("Production server middleware (Pages Router)", () => {
             "content-length": head.length + rest.length,
             "x-wait-until-body": id,
           },
-          timeout: 3000,
+          timeout: 5000,
         },
         (res) => {
           res.resume();
@@ -9237,13 +9236,30 @@ describe("Production server middleware (Pages Router)", () => {
     });
     expect(status).toBe(413);
 
+    let length: number | null = null;
     await vi.waitFor(
       async () => {
         const res = await fetch(`${prodUrl}/mw-wait-until-body?id=${id}`);
-        expect(await res.json()).toEqual({ length: head.length + rest.length });
+        ({ length } = (await res.json()) as { length: number | null });
+        expect(length).not.toBeNull();
       },
       { timeout: 5000 },
     );
+    return length ?? -1;
+  }
+
+  it("keeps an unread body readable by middleware waitUntil work after a 413 in production", async () => {
+    const head = "h".repeat(1024);
+    const rest = "r".repeat(1024 * 1024);
+    expect(await postRestAfter413(head, rest)).toBe(head.length + rest.length);
+  });
+
+  it("keeps at most 10 MiB of an unread body after a 413 in production", async () => {
+    // Next.js copies at most 10 MiB of a body for middleware
+    // (body-streams.ts DEFAULT_BODY_CLONE_SIZE_LIMIT) and ends the copy there.
+    const length = await postRestAfter413("h".repeat(1024), "r".repeat(11 * 1024 * 1024));
+    expect(length).toBeGreaterThan(0);
+    expect(length).toBeLessThanOrEqual(10 * 1024 * 1024);
   });
 
   it("returns 400 for malformed JSON API bodies in production", async () => {

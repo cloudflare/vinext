@@ -260,6 +260,10 @@ export async function importServerEntryModule(entryPath: string): Promise<any> {
   );
 }
 
+// Next.js copies at most this much of a request body for middleware
+// (`body-streams.ts` `DEFAULT_BODY_CLONE_SIZE_LIMIT`), then ends the copy.
+const MAX_REQUEST_BODY_AFTER_RESPONSE = 10 * 1024 * 1024;
+
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
 export function readNodeStream(
   req: IncomingMessage,
@@ -267,6 +271,7 @@ export function readNodeStream(
 ): ReadableStream<Uint8Array> {
   let cancelled = false;
   let responseFinished = false;
+  let bytesRead = 0;
   let cleanup = () => {};
 
   const stream = new ReadableStream<Uint8Array>({
@@ -277,8 +282,21 @@ export function readNodeStream(
         req.off("error", onError);
         res?.off("finish", onResponseFinish);
       };
+      // Past the limit, end the body like Next.js ends its copy, and let the
+      // still-flowing request drop the rest.
+      const endAtLimit = () => {
+        cancelled = true;
+        cleanup();
+        controller.close();
+        req.resume();
+      };
       const onData = (chunk: Buffer) => {
         if (cancelled) return;
+        bytesRead += chunk.byteLength;
+        if (responseFinished && bytesRead > MAX_REQUEST_BODY_AFTER_RESPONSE) {
+          endAtLimit();
+          return;
+        }
         controller.enqueue(new Uint8Array(chunk));
         if (!responseFinished && (controller.desiredSize ?? 0) <= 0) req.pause();
       };
@@ -296,10 +314,16 @@ export function readNodeStream(
       // keep-alive connection. Like Next.js, which copies the body into its
       // middleware clone without backpressure, read the rest in flowing mode:
       // whoever still holds a branch (middleware `waitUntil()` work) gets it,
-      // and a cancelled stream drops it.
+      // and a cancelled stream drops it. Like Next.js's copy, it holds no more
+      // than MAX_REQUEST_BODY_AFTER_RESPONSE, so an abandoned upload can't grow
+      // without bound.
       const onResponseFinish = () => {
         if (cancelled || req.readableEnded) return;
         responseFinished = true;
+        if (bytesRead > MAX_REQUEST_BODY_AFTER_RESPONSE) {
+          endAtLimit();
+          return;
+        }
         req.resume();
       };
 
