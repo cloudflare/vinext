@@ -669,13 +669,13 @@ describe("Link App Router prefetch mode", () => {
         false,
       );
       // Without a matching context the target page renders.
-      // The server matches the still-encoded source, so `/%66eed` isn't `/feed`.
-      for (const context of [null, "/feedback", "/elsewhere", "/%66eed"]) {
+      for (const context of [null, "/feedback", "/elsewhere"]) {
         expect(resolveAutoAppRoutePrefetch("/photos/1", context).cacheForNavigation).toBe(true);
       }
-      // The server matches the still-encoded target, so `/%70hotos/1` renders
-      // the target page, not the modal.
-      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(true);
+      // The server matches the canonical target and context, so the escaped
+      // spellings `/%70hotos/1` and `/%66eed` render the modal too.
+      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/%66eed").cacheForNavigation).toBe(false);
       // Only intercepts whose target matches the URL apply.
       expect(resolveAutoAppRoutePrefetch("/photos/featured", "/feed").cacheForNavigation).toBe(
         false,
