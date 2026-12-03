@@ -57,6 +57,23 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
+  // Next.js inlines images.localPatterns into browser bundles only in dev, so a
+  // production browser render builds the URL (getImageConfig in
+  // build/define-env.ts, prepareImageConfig in shared/lib/image-config.ts).
+  it("builds a local URL with a query string in a production browser", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubGlobal("window", {});
+    vi.resetModules();
+    try {
+      const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image-props.js");
+      expect(imageOptimizationUrl("/test.png?v=1", 828)).toBe(optUrl("/test.png?v=1", 828));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
   // Next.js's default loader removes `dpl` before it rejects a query string
   // that images.localPatterns (unset here) does not allow.
   it("rejects the query left once the deployment ID is removed", async () => {

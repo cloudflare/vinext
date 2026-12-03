@@ -35,6 +35,9 @@ const PAGES = [
   ["next/legacy/image", "Pages Router", "/pages-legacy-image-query"],
 ] as const;
 
+// getImageProps in a Server Component.
+const GET_IMAGE_PROPS_PAGE = "/get-image-props-query";
+
 /** Requests `url` and returns its status and the messages of logged errors. */
 async function fetchLoggingErrors(url: string): Promise<{ status: number; logged: string[] }> {
   const errors = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -64,6 +67,12 @@ describe("next/image source with a query string, images.localPatterns unset (dev
 
   it.each(PAGES)("%s in the %s throws Next.js's error", async (_module, _router, pathname) => {
     const { status, logged } = await fetchLoggingErrors(`${baseUrl}${pathname}`);
+    expect(status).toBe(500);
+    expect(logged).toContain(ERROR_MESSAGE);
+  });
+
+  it("getImageProps throws Next.js's error", async () => {
+    const { status, logged } = await fetchLoggingErrors(`${baseUrl}${GET_IMAGE_PROPS_PAGE}`);
     expect(status).toBe(500);
     expect(logged).toContain(ERROR_MESSAGE);
   });
@@ -105,6 +114,14 @@ describe("next/image source with a query string, images.localPatterns unset (pro
     const { status, logged } = await fetchLoggingErrors(`${baseUrl}${pathname}`);
     expect(status).toBe(500);
     expect(logged).toContain(ERROR_MESSAGE);
+  });
+
+  // Production getImageProps reads only the inlined image options, which omit
+  // localPatterns (getImageConfig in Next.js's build/define-env.ts).
+  it("getImageProps renders the image", async () => {
+    const res = await fetch(`${baseUrl}${GET_IMAGE_PROPS_PAGE}`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("/_next/image?url=%2Ftest.png%3Fv%3D1&amp;w=");
   });
 });
 
