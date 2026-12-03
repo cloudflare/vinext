@@ -447,7 +447,8 @@ function matchSingleCondition(
       // A value condition tests the first duplicate, the one
       // `URLSearchParams.get()` returns to middleware, route handlers and
       // `request.nextUrl`, so the condition and the destination agree on
-      // which value the request carries.
+      // which value the request carries. This deliberately differs from
+      // Next.js `matchHas`, which tests the last duplicate value.
       return _matchConditionValue(queryValues[0], condition.value);
     }
     case "host": {
@@ -1427,7 +1428,8 @@ function collectHeaderHasParams(
       if (condition.type !== "host") params[condition.key.replace(/[^A-Za-z]/g, "")] = value;
       continue;
     }
-    // Capture from the duplicate query value matchSingleCondition tested.
+    // Capture from the duplicate query value matchSingleCondition tested (the
+    // first; Next.js `matchHas` captures from the last).
     const match = _cachedConditionRegex(condition.value)?.exec(
       Array.isArray(value) ? value[0] : value,
     );
