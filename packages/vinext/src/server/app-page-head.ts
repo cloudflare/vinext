@@ -1173,9 +1173,10 @@ function filesInRanges(
  * {@link placeRouteSegmentFiles} for a slot branch under
  * `experimental.parallelRouteMetadata`, whose resolver walks each slot's
  * directories as segments of its own branch, so a slot segment's `parent`
- * sees the slot's files above it. Its directories start below the slot's
- * owner, whose files the route's layouts it shares already merged, and its
- * files fill their dynamic segments with the slot's params.
+ * sees the slot's files above it. Its directories start below the last
+ * layout it shares with the route, `sharedDepth`, since Next.js merges every
+ * directory up to the slot's owner, a layout-less one included, before it
+ * forks. Its files fill their dynamic segments with the slot's params.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (accumulateMetadataLayer)
  */
 function placeSlotSegmentFiles<TModule extends AppPageHeadModule>(
@@ -1183,10 +1184,13 @@ function placeSlotSegmentFiles<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
   socialFiles: readonly MetadataFileRoute[],
   params: AppPageParams,
+  sharedDepth: number,
 ): void {
-  slotSegmentFileRanges(branch, parallelRoute, socialFiles).forEach((ranges, index) => {
-    if (ranges) branch.segments[index].files = { ...ranges, params };
-  });
+  slotSegmentFileRanges(branch, parallelRoute, socialFiles, sharedDepth).forEach(
+    (ranges, index) => {
+      if (ranges) branch.segments[index].files = { ...ranges, params };
+    },
+  );
 }
 
 /** The ranges {@link placeSlotSegmentFiles} places, for any of the slot's `files`. */
@@ -1194,19 +1198,14 @@ function slotSegmentFileRanges<TModule extends AppPageHeadModule>(
   branch: AppPageHeadBranch<TModule>,
   parallelRoute: AppPageHeadParallelRoute<TModule>,
   files: readonly MetadataFileRoute[],
+  sharedDepth: number,
 ): (AppPageSegmentFileRanges | undefined)[] {
   const slotSegments = parallelRoute.slotSegments;
-  // An unmatched slot's default carries none of the slot directory's files.
-  if (!slotSegments || files.length === 0 || branch.defaultPage) return [];
-  if (branch.segments.some((segment) => segment.slotTreePosition === undefined)) return [];
-  const ranges: (AppPageSegmentFileRanges | undefined)[] = [];
-  const moduleSegments = parallelRoute.moduleRouteSegments ?? parallelRoute.routeSegments ?? [];
-  const directory = (depth: number) => [
-    ...slotSegments,
-    ...moduleSegments.slice(0, depth - slotSegments.length),
-  ];
-  const range = (depth: number, afterDepth: number): AppPageSegmentFileRange | undefined => {
-    const segments = directory(depth);
+  if (!slotSegments || files.length === 0) return [];
+  const range = (
+    segments: readonly string[],
+    afterDepth: number,
+  ): AppPageSegmentFileRange | undefined => {
     const hasFile = files.some(
       (file) =>
         file.routeSegments &&
@@ -1215,12 +1214,28 @@ function slotSegmentFileRanges<TModule extends AppPageHeadModule>(
     );
     return hasFile ? { afterDepth, routeSegments: segments } : undefined;
   };
-  let previousDepth = slotSegments.length - 1;
+  const ownerDepth = slotSegments.length - 1;
+  if (branch.defaultPage) {
+    // An unmatched slot's default carries none of the slot directory's
+    // files, only its owner's directories' below the layouts it shares.
+    const before =
+      ownerDepth > sharedDepth ? range(slotSegments.slice(0, ownerDepth), sharedDepth) : undefined;
+    return before ? [{ before }] : [];
+  }
+  if (branch.segments.some((segment) => segment.slotTreePosition === undefined)) return [];
+  const ranges: (AppPageSegmentFileRanges | undefined)[] = [];
+  const moduleSegments = parallelRoute.moduleRouteSegments ?? parallelRoute.routeSegments ?? [];
+  const directory = (depth: number) =>
+    depth <= slotSegments.length
+      ? slotSegments.slice(0, depth)
+      : [...slotSegments, ...moduleSegments.slice(0, depth - slotSegments.length)];
+  let previousDepth = Math.min(sharedDepth, ownerDepth);
   for (const segment of branch.segments) {
     const depth = slotSegments.length + (segment.slotTreePosition ?? 0);
     const beforeDepth = segment.page ? depth : depth - 1;
-    const before = beforeDepth > previousDepth ? range(beforeDepth, previousDepth) : undefined;
-    const after = range(depth, depth - 1);
+    const before =
+      beforeDepth > previousDepth ? range(directory(beforeDepth), previousDepth) : undefined;
+    const after = range(directory(depth), depth - 1);
     ranges.push(before || after ? { after, before } : undefined);
     previousDepth = depth;
   }
@@ -1921,6 +1936,12 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     const parallelRoute = options.parallelRoutes?.[index - 1];
     return { ...(parallelRoute?.ownerParams ?? routeFileParams), ...parallelRoute?.params };
   };
+  // The depth of the last layout a slot shares with the route; the
+  // directories below it, its owner's included, merge on the slot's branch.
+  const forkSharedDepth = (index: number): number => {
+    const shared = plan.forkLayoutCounts[index] ?? 0;
+    return shared > 0 ? (layoutInputs[shared - 1]?.treePosition ?? -1) : -1;
+  };
   // A branch's files apply along its own directories, not the route's.
   const branchFileSegments = (index: number): readonly string[] =>
     plan.branchDirectories[index] ??
@@ -1962,7 +1983,11 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
       const parallelRoute = options.parallelRoutes?.[index];
       const files = plan.branchMetadataRoutes[index + 1] ?? [];
       if (parallelRoute) {
-        placeFileErrors(slot, slotSegmentFileRanges(slot, parallelRoute, files), index + 1);
+        placeFileErrors(
+          slot,
+          slotSegmentFileRanges(slot, parallelRoute, files, forkSharedDepth(index)),
+          index + 1,
+        );
       }
     });
   }
@@ -1973,7 +1998,13 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     slots.forEach((slot, index) => {
       const parallelRoute = options.parallelRoutes?.[index];
       if (parallelRoute) {
-        placeSlotSegmentFiles(slot, parallelRoute, socialFiles, branchFileParams(index + 1));
+        placeSlotSegmentFiles(
+          slot,
+          parallelRoute,
+          socialFiles,
+          branchFileParams(index + 1),
+          forkSharedDepth(index),
+        );
       }
     });
   }

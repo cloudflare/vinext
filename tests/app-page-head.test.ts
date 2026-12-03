@@ -3356,6 +3356,106 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     await expect(prepared.metadata).resolves.toMatchObject({ title: "saw the slot's image" });
   });
 
+  it.each([
+    ["page", { page: null as HeadModule | null, pageTreePosition: 0, routeSegments: [] }],
+    ["default.tsx", { page: null, routeSegments: null }],
+  ] as const)(
+    "lets a slot %s's parent see its layout-less owner directory's image files",
+    async (kind, slotOptions) => {
+      // `app/[team]/opengraph-image.tsx` with `app/[team]/@panel/*` and no
+      // `app/[team]/layout.tsx`: Next.js merges every loader-tree layer, a
+      // directory without a layout included, before it forks, so the slot's
+      // `parent` holds the owner's image.
+      // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (accumulateMetadataLayer)
+      const ownerImage = ogImageRoute("/team-og", ["[team]"]);
+      const slotModule = {
+        async generateMetadata(
+          _props: unknown,
+          parent: Promise<{ openGraph?: { images?: unknown } | null }>,
+        ) {
+          const images = (await parent).openGraph?.images;
+          return { title: images ? "saw the owner's image" : "no image" };
+        },
+      };
+      const parallelRoutes = resolveActiveParallelRouteHeadInputs<HeadModule>({
+        layoutTreePositions: [0],
+        params: { team: "a", id: "1" },
+        routeSegments: ["[team]", "[id]"],
+        slots: {
+          panel: {
+            ...slotOptions,
+            ...(kind === "page" ? { page: slotModule } : { default: slotModule }),
+            layoutIndex: 0,
+            name: "panel",
+            ownerTreePosition: 1,
+          },
+        },
+      }).map((input) => input.head);
+      const prepared = prepareAppPageHead<HeadModule>({
+        applyFileBasedMetadata: async (metadata, _routePath, _params, routes, options) => {
+          const segment = options?.segment;
+          if (!segment) return metadata;
+          const applies = (routes ?? []).some(
+            (file) =>
+              (file.routeSegments?.length ?? 0) > segment.afterDepth &&
+              fileApplies(file, segment.routeSegments),
+          );
+          return applies ? { ...metadata, openGraph: { images: [{ url: "/team-og" }] } } : metadata;
+        },
+        layoutModules: [{}],
+        layoutTreePositions: [0],
+        metadataRoutes: [ownerImage],
+        pageModule: {},
+        parallelRouteMetadata: true,
+        parallelRoutes,
+        params: { team: "a", id: "1" },
+        routePath: "/[team]/[id]",
+        routeSegments: ["[team]", "[id]"],
+      });
+      await expect(prepared.metadata).resolves.toMatchObject({ title: "saw the owner's image" });
+    },
+  );
+
+  it("fails a slot's outlet with its layout-less owner directory's file error", async () => {
+    // That owner layer comes before the fork, so its error rejects the slot's
+    // branch at that layer, as it does children's.
+    const ownerError = new Error("owner image error");
+    const ownerImage = ogImageRoute("/team-og", ["[team]"]);
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs<HeadModule>({
+      layoutTreePositions: [0],
+      params: { team: "a", id: "1" },
+      routeSegments: ["[team]", "[id]"],
+      slots: {
+        panel: {
+          layoutIndex: 0,
+          name: "panel",
+          ownerTreePosition: 1,
+          page: { generateMetadata: () => new Promise(() => {}) },
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+    const prepared = prepareAppPageHead<HeadModule>({
+      applyFileBasedMetadata: async (metadata, _routePath, _params, routes) => {
+        if (routes?.includes(ownerImage)) throw ownerError;
+        return metadata;
+      },
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [ownerImage],
+      pageModule: { metadata: { title: "children title" } },
+      parallelRouteMetadata: true,
+      parallelRoutes,
+      params: { team: "a", id: "1" },
+      routePath: "/[team]/[id]",
+      routeSegments: ["[team]", "[id]"],
+    });
+    void prepared.metadata.catch(() => null);
+    // The slot page's metadata never settles, so only the owner's file fails it.
+    await expect(prepared.slotErrors?.[0]).rejects.toBe(ownerError);
+  });
+
   it("fills a shown slot's files with the slot's own params", async () => {
     // A mirrored dynamic slot (`[id]` beside `@panel/[slotId]`) names the URL
     // segment differently; its files must resolve with `{ slotId }`.
