@@ -126,6 +126,14 @@ function buildPagesApiQuery(url: string, params: PagesRequestQuery): PagesReques
   return mergeRouteParamsIntoQuery(parseQueryString(url), params);
 }
 
+// Next.js hands a Node API handler the incoming request URL, never the
+// rewrite target (next-server.ts restores `initURL`). A deployment passes that
+// pathname with the query the rewrites resolved, which is what this answers.
+function resolvePagesApiRequestUrl(request: Request, url: string): string {
+  const queryIndex = url.indexOf("?");
+  return new URL(request.url).pathname + (queryIndex === -1 ? "" : url.slice(queryIndex));
+}
+
 function createEdgeApiRequest(request: Request, url: string, params: PagesRequestQuery): Request {
   const resolvedUrl = new URL(request.url);
   resolvedUrl.search = urlQueryToSearchParams(buildPagesApiQuery(url, params)).toString();
@@ -247,7 +255,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       query,
       request: options.request,
       trustedRevalidateOrigin: options.trustedRevalidateOrigin,
-      url: options.url,
+      url: resolvePagesApiRequestUrl(options.request, options.url),
     });
 
     // Track whether `res` has had a pipe destination attached. Next.js skips
