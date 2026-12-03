@@ -1315,6 +1315,42 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
     expect(html).not.toContain("beta-og.png");
   });
 
+  // A slot route keeps an `@children` folder as its `(__SLOT__)` segment;
+  // the boundary's directory is the folder, as its file image routes name it.
+  it("keeps a nested @children slot boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha", "@children"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      routeSegments: ["dashboard"],
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          // app/dashboard/@alpha/@children/not-found.js
+          notFound: { metadata: { title: "Alpha missing" } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["(__SLOT__)"],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Beta" } },
+          routeSegments: [],
+        },
+      },
+    });
+
+    expect(html).toContain("<title>Alpha missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+  });
+
   // The same for a not-found inside a slot intercept: its directory keeps the
   // interception marker, as the intercept's file image routes do.
   it("keeps a nested slot intercept boundary directory's image over a later slot's", async () => {

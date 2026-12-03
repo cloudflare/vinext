@@ -733,7 +733,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
             ],
             notFoundSegments: [
               ...slotSegments,
-              ...moduleRouteSegments.slice(0, slot.notFoundTreePosition ?? 0),
+              ...slotFolders.slice(0, slot.notFoundTreePosition ?? 0),
             ],
             notFoundParams,
           }
