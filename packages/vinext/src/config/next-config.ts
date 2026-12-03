@@ -1111,8 +1111,12 @@ function warnConfigOnce(message: string): void {
   console.warn(message);
 }
 
-function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
-  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+/** Names the active config source in messages: an inline config skips the disk file. */
+function describeConfigSource(root: string, configSource: string | undefined): string {
+  return configSource ?? path.basename(findNextConfigPath(root) ?? "next.config.js");
+}
+
+function warnDeprecatedConfigOptions(config: NextConfig, configFileName: string): void {
   const warnings = [
     [
       "experimental.middlewarePrefetch",
@@ -1158,7 +1162,7 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
  * warnings. Ported from `normalizeNextConfigZodErrors` and
  * `validateConfigSchema` in packages/next/src/server/config.ts.
  */
-function rejectRemovedExperimentalOptions(config: NextConfig, root: string): void {
+function rejectRemovedExperimentalOptions(config: NextConfig, configFileName: string): void {
   const experimental = readOptionalRecord(config.experimental);
   if (!experimental) return;
   // Zod reports every unrecognized key of `experimental` in one message, and
@@ -1168,7 +1172,6 @@ function rejectRemovedExperimentalOptions(config: NextConfig, root: string): voi
   );
   if (removedKeys.length === 0) return;
 
-  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
   const replacement = removedKeys.some((key) => key.includes("turbopackPersistentCachingForBuild"))
     ? "turbopackFileSystemCacheForBuild"
     : "turbopackFileSystemCacheForDev";
@@ -2043,7 +2046,11 @@ function processedRouteSources(
 export async function resolveNextConfig(
   config: NextConfig | null,
   root: string = toSlash(process.cwd()),
-  options: { dev?: boolean } = {},
+  options: {
+    dev?: boolean;
+    /** Label for a config that does not come from `next.config.*` on disk. */
+    configSource?: string;
+  } = {},
 ): Promise<ResolvedNextConfig> {
   if (!config) {
     const buildId = await resolveBuildId(undefined);
@@ -2142,8 +2149,9 @@ export async function resolveNextConfig(
     );
   }
 
-  warnDeprecatedConfigOptions(config, root);
-  rejectRemovedExperimentalOptions(config, root);
+  const configFileName = describeConfigSource(root, options.configSource);
+  warnDeprecatedConfigOptions(config, configFileName);
+  rejectRemovedExperimentalOptions(config, configFileName);
 
   const i18n = normalizeI18nConfig(config.i18n);
 

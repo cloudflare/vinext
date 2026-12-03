@@ -51,6 +51,38 @@ describe("persistent-caching-migration", () => {
     ).rejects.toThrow("Use 'experimental.turbopackFileSystemCacheForDev' instead.");
   }, 60_000);
 
+  it("names vinext({ nextConfig }) when the inline config overrides next.config.js", async () => {
+    let error: unknown;
+    try {
+      await resolveConfig(
+        {
+          root: FIXTURE_DIR,
+          configFile: false,
+          plugins: [
+            vinext({
+              nextConfig: { experimental: { turbopackPersistentCachingForBuild: true } } as never,
+            }),
+          ],
+          logLevel: "silent",
+        },
+        "serve",
+        "development",
+        "development",
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(
+      "Fatal next config errors found in vinext({ nextConfig }) that must be fixed:",
+    );
+    expect(message).toContain(
+      `Unrecognized key(s) in object: 'turbopackPersistentCachingForBuild' at "experimental"`,
+    );
+    expect(message).not.toContain("next.config.js");
+  }, 60_000);
+
   it.each([
     ["turbopackPersistentCaching", "turbopackFileSystemCacheForDev"],
     ["turbopackPersistentCachingForDev", "turbopackFileSystemCacheForDev"],

@@ -3548,6 +3548,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           nextConfig = await resolveNextConfig(rawConfig, root, {
             dev: env?.command === "serve" && env?.isPreview !== true,
+            configSource: options.nextConfig ? "vinext({ nextConfig })" : undefined,
           });
 
           // Build-ID coordination across plugin instances.
