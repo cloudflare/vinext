@@ -115,7 +115,8 @@ export function getBuildOutputFsDeny(options: {
     .flatMap((dir) => pathForms(path.resolve(options.root, dir)));
   const patterns = new Set<string>();
   for (const outputDir of options.outputDirs) {
-    // Vite checks the file it serves after resolving symlinks.
+    // Static file serving checks the requested path, and module loading checks
+    // the resolved id, so both forms are denied.
     for (const form of pathForms(path.resolve(options.root, outputDir))) {
       if (roots.some((root) => overlaps(form, root, true))) continue;
       if (protectedDirs.some((dir) => overlaps(form, dir))) continue;
