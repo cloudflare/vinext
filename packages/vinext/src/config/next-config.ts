@@ -297,7 +297,7 @@ export type TurbopackRule = {
   /** The rule's key: a basename glob, or a project-relative path glob if it has a `/`. */
   glob: string;
   loaders: TurbopackLoaderItem[];
-  /** `as`: renames the module after its loaders run (`*` is the module's path). */
+  /** `as`: renames the module after its loaders run (each `*` is the module's path). */
   as: string | null;
   /** The raw `condition`, matched like Turbopack's `ConditionItem`. */
   condition: unknown;

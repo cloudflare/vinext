@@ -179,7 +179,7 @@ function createLoadPlugin(
             map = result.map ?? undefined;
             ran = true;
             if (rule.as) {
-              relativePath = rule.as.replace("*", relativePath);
+              relativePath = rule.as.replaceAll("*", relativePath);
               processed.add(index);
               continue restart;
             }
