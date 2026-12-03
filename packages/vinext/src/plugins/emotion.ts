@@ -28,10 +28,6 @@ import { nextSwcTransformOptions, type NextSwcLoader } from "./next-swc.js";
 import { magicStringTransformResult } from "./transform-result.js";
 
 const EMOTION_IMPORT_SOURCE = "@emotion/react";
-const EMOTION_JSX_RUNTIME_IDS = [
-  `${EMOTION_IMPORT_SOURCE}/jsx-runtime`,
-  `${EMOTION_IMPORT_SOURCE}/jsx-dev-runtime`,
-];
 const EMOTION_PACKAGE_RE = /["']@emotion\//;
 // A `@jsxImportSource` pragma, which compilers only read from comments.
 const JSX_IMPORT_SOURCE_PRAGMA_RE =
@@ -181,12 +177,16 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
       configureContext(context, config);
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
       if (!context.development || !clientOptimizeDeps || !options.getEmotion()) return;
-      // The browser imports the JSX runtime the pragma selects, which the
-      // dependency scan (it compiles JSX with the default runtime) never
-      // sees. Without these includes the first page load would find it and
-      // re-optimize, reloading the page.
+      // The browser imports the JSX runtime the pragma selects (tsconfig's
+      // `jsxImportSource`, else emotion's), which the dependency scan never
+      // sees: it compiles JSX with the default runtime and does not read a
+      // custom `typescript.tsconfigPath`. Without these includes the first
+      // page load would find it and re-optimize, reloading the page.
+      options.loader.setProjectRoot(context.root);
+      const importSource =
+        options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
       const requireFromRoot = createRequire(path.join(context.root, "package.json"));
-      for (const id of EMOTION_JSX_RUNTIME_IDS) {
+      for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
         if (clientOptimizeDeps.include?.includes(id)) continue;
         try {
           requireFromRoot.resolve(id);

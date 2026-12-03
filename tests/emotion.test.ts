@@ -410,33 +410,43 @@ describe("vinext:emotion", () => {
     expect(result?.code).toContain('from "@emotion/react/jsx-dev-runtime"');
   });
 
-  it("prebundles the JSX runtime for the dev client when @emotion/react is installed", () => {
+  it("prebundles the selected JSX runtime for the dev client when it is installed", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-emotion-"));
     temporaryDirectories.push(root);
-    const emotionRoot = path.join(root, "node_modules", "@emotion", "react");
-    fs.mkdirSync(emotionRoot, { recursive: true });
     fs.writeFileSync(path.join(root, "package.json"), "{}");
+    for (const name of ["@emotion/react", "preact"]) {
+      const packageRoot = path.join(root, "node_modules", name);
+      fs.mkdirSync(packageRoot, { recursive: true });
+      fs.writeFileSync(
+        path.join(packageRoot, "package.json"),
+        JSON.stringify({
+          name,
+          exports: {
+            "./jsx-runtime": "./jsx-runtime.js",
+            "./jsx-dev-runtime": "./jsx-dev-runtime.js",
+          },
+        }),
+      );
+      fs.writeFileSync(path.join(packageRoot, "jsx-runtime.js"), "");
+      fs.writeFileSync(path.join(packageRoot, "jsx-dev-runtime.js"), "");
+    }
     fs.writeFileSync(
-      path.join(emotionRoot, "package.json"),
-      JSON.stringify({
-        name: "@emotion/react",
-        exports: {
-          "./jsx-runtime": "./jsx-runtime.js",
-          "./jsx-dev-runtime": "./jsx-dev-runtime.js",
-        },
-      }),
+      path.join(root, "tsconfig.app.json"),
+      '{"compilerOptions":{"jsxImportSource":"preact"}}',
     );
-    fs.writeFileSync(path.join(emotionRoot, "jsx-runtime.js"), "");
-    fs.writeFileSync(path.join(emotionRoot, "jsx-dev-runtime.js"), "");
 
-    const configure = (emotion: EmotionConfig, command: "serve" | "build") => {
+    const configure = (
+      emotion: EmotionConfig,
+      command: "serve" | "build",
+      tsconfigPath?: string,
+    ) => {
       const config = {
         root,
         command,
         environments: { client: { optimizeDeps: {} as { include?: string[] } } },
       };
       const plugin = createEmotionPlugin({
-        loader: createNextSwcLoader(root),
+        loader: createNextSwcLoader(root, { getTsconfigPath: () => tsconfigPath }),
         getEmotion: () => emotion,
       });
       (plugin.configResolved as (config: unknown) => void)(config);
@@ -446,6 +456,11 @@ describe("vinext:emotion", () => {
     expect(configure(true, "serve")).toEqual([
       "@emotion/react/jsx-runtime",
       "@emotion/react/jsx-dev-runtime",
+    ]);
+    // The dependency scan reads no custom `typescript.tsconfigPath`.
+    expect(configure(true, "serve", "tsconfig.app.json")).toEqual([
+      "preact/jsx-runtime",
+      "preact/jsx-dev-runtime",
     ]);
     expect(configure(false, "serve")).toBeUndefined();
     expect(configure(true, "build")).toBeUndefined();
