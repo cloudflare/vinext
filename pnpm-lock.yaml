@@ -2256,8 +2256,6 @@ importers:
 
   tests/fixtures/interception-source-authz: {}
 
-  tests/fixtures/jsconfig-base-url: {}
-
   tests/fixtures/linked-cjs-package: {}
 
   tests/fixtures/middleware-matcher-auth: {}
