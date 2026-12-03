@@ -288,6 +288,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
+import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -303,6 +305,7 @@ import {
   REVALIDATE_EXPORT_CANDIDATE_RE,
   validateAppSegmentRevalidate,
 } from "./plugins/app-segment-revalidate-validation.js";
+import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
@@ -1355,12 +1358,26 @@ function resolveSwcHelpersAlias(root: string): string | undefined {
 function loadTsconfigPathAliases(
   configPath: string,
   projectRoot: string,
-  seen = new Set<string>(),
+  activeConfigs = new Set<string>(),
 ): MaterializedTsconfigPathAliases {
   const normalizedPath = tryRealpathSync(configPath) ?? configPath;
-  if (seen.has(normalizedPath)) return emptyTsconfigPathAliases();
-  seen.add(normalizedPath);
+  // `activeConfigs` holds only the configs on the current `extends` chain, so
+  // it breaks cycles while a config shared by several parents (`[B, C]` both
+  // extending `D`) is still applied through each of them.
+  if (activeConfigs.has(normalizedPath)) return emptyTsconfigPathAliases();
+  activeConfigs.add(normalizedPath);
+  try {
+    return readTsconfigPathAliases(normalizedPath, projectRoot, activeConfigs);
+  } finally {
+    activeConfigs.delete(normalizedPath);
+  }
+}
 
+function readTsconfigPathAliases(
+  normalizedPath: string,
+  projectRoot: string,
+  activeConfigs: Set<string>,
+): MaterializedTsconfigPathAliases {
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(normalizedPath, "utf-8"));
@@ -1375,7 +1392,7 @@ function loadTsconfigPathAliases(
   for (const extendsSpecifier of normalizeTsconfigExtends(parsed.extends)) {
     const extendedPath = resolveTsconfigExtends(normalizedPath, extendsSpecifier);
     if (extendedPath) {
-      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, seen);
+      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, activeConfigs);
       aliases = mergeTsconfigPathAliases(aliases, parent);
     }
   }
@@ -1519,10 +1536,12 @@ function sortTsconfigAliasesBySpecificity(aliases: Record<string, string>): Reco
 function resolveTsconfigAliases(
   projectRoot: string,
   configuredPath?: string,
+  // Re-read the config files instead of using (and then replace) the cache.
+  fresh = false,
 ): ResolvedTsconfigPathAliases {
   const configPath = configuredPath ? path.resolve(projectRoot, configuredPath) : undefined;
   const cacheKey = configPath ?? projectRoot;
-  if (_tsconfigAliasCache.has(cacheKey)) {
+  if (!fresh && _tsconfigAliasCache.has(cacheKey)) {
     return _tsconfigAliasCache.get(cacheKey)!;
   }
 
@@ -2209,8 +2228,10 @@ function createServerEnvironmentFileNameResolver(
 
 export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const internalOptions = options as InternalVinextOptions;
-  const { supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding } =
-    assertSupportedViteVersion();
+  const {
+    supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
+    supportsTopLevelTsconfig: canPassTsconfigToVite,
+  } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
   const reservedDevCliInvocation = reserveViteCliDevInvocation();
@@ -2284,6 +2305,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let registerNodeOpenTelemetryLoader = false;
   let pagesTsconfigAliases: Record<string, string> = {};
   let pagesTsconfigExactAliases: Record<string, string> = {};
+  // The config Next.js reads compiler options from (build/load-jsconfig.ts).
+  let nextTsconfig: NextTsconfig | null = null;
+  let loadNextTsconfigForRoot: (() => NextTsconfig) | null = null;
+  let tsconfigPathAliasesChanged: (() => boolean) | null = null;
   let pagesBundledPackages = new Set<string>();
   let isServeCommand = false;
   let buildEmptyOutDir: boolean | undefined;
@@ -3155,7 +3180,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
-    // Vite 8+ supports this natively via resolve.tsconfigPaths.
+    // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
+    // it reads the config vinext passes as Vite's `tsconfig`. This restarts
+    // dev when that config changes in a way vinext or Vite only reads at
+    // startup.
+    createNextTsconfigWatchPlugin({
+      current: () => nextTsconfig,
+      load: () => loadNextTsconfigForRoot?.() ?? null,
+      pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
+    }),
     createStyledJsxPlugin(earlyBaseDir),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
@@ -3604,7 +3637,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ? nextConfig.typescript.tsconfigPath
             : undefined
           : undefined;
-        const resolvedTsconfigAliases = resolveTsconfigAliases(root, configuredTsconfigPath);
+        // Next.js reads compiler options from one config: typescript.tsconfigPath
+        // (else tsconfig.json) when it exists, else jsconfig.json
+        // (build/load-jsconfig.ts). `paths` come from that config too.
+        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
+        nextTsconfig = loadNextTsconfigForRoot();
+        const aliasesFor = (selected: NextTsconfig, fresh?: boolean) =>
+          resolveTsconfigAliases(root, selected.configPath ?? configuredTsconfigPath, fresh);
+        const resolvedTsconfigAliases = aliasesFor(nextTsconfig);
         tsconfigPathAliases = resolvedTsconfigAliases.vite;
         tsconfigExactPathAliases = resolvedTsconfigAliases.viteExact;
         tsconfigPathFallbacks = resolvedTsconfigAliases.viteFallbacks;
@@ -3614,11 +3654,39 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Vite's native option discovers tsconfig.json and cannot receive Next's
-        // typescript.tsconfigPath. Only auto-enable it for the default config;
-        // an explicit user resolve.tsconfigPaths value remains untouched.
+        // Vite discovers only tsconfig.json, so any other selected config is
+        // passed as Vite's top-level `tsconfig`, which its native
+        // resolve.tsconfigPaths (paths and baseUrl) and transforms read. An
+        // explicit user `tsconfig` or resolve.tsconfigPaths value remains
+        // untouched. Vite before 8.3 has no `tsconfig` option, so there only
+        // the materialized `paths` aliases apply.
+        const nextTsconfigForVite =
+          canPassTsconfigToVite &&
+          config.tsconfig === undefined &&
+          nextTsconfig.configPath !== null &&
+          nextTsconfig.configPath !== path.join(root, "tsconfig.json")
+            ? nextTsconfig.configPath
+            : undefined;
+        // With a configured tsconfigPath and no file to read, Next.js reads no
+        // config, while Vite would discover tsconfig.json. Before Vite 8.3,
+        // native discovery would read tsconfig.json in place of any
+        // configured path.
         const shouldAutoEnableNativeTsconfigPaths =
-          userResolve?.tsconfigPaths === undefined && configuredTsconfigPath === undefined;
+          userResolve?.tsconfigPaths === undefined &&
+          (configuredTsconfigPath === undefined ||
+            (canPassTsconfigToVite && nextTsconfig.configPath !== null));
+        // Refreshes the alias cache for the config selected now, so a dev
+        // restart reads the edited paths, and compares with the latest state
+        // so every transition is seen.
+        let tsconfigAliasesSnapshot = JSON.stringify(resolvedTsconfigAliases);
+        tsconfigPathAliasesChanged = () => {
+          const next = JSON.stringify(
+            aliasesFor(loadNextTsconfig(root, configuredTsconfigPath), true),
+          );
+          const changed = next !== tsconfigAliasesSnapshot;
+          tsconfigAliasesSnapshot = next;
+          return changed;
+        };
 
         // tsconfig-derived alias entries carry a customResolver, which Vite 8
         // reports as deprecated during config resolution. Filter that warning
@@ -3656,6 +3724,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : randomBytes(16).toString("hex");
         }
         fileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+        // Next checks from next build and next dev, not next start, so
+        // `vite preview` of a built app skips it.
+        if (nextConfig.nextScriptWorkers && env?.isPreview !== true) {
+          assertPartytownInstalled(root);
+        }
         globalNotFoundCssIsolationPath =
           env?.command === "build" && nextConfig.globalNotFound
             ? findFileWithExts(appDir, "global-not-found", fileMatcher)
@@ -4268,6 +4341,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
 
         const viteConfig: UserConfig = {
+          ...(nextTsconfigForVite ? { tsconfig: nextTsconfigForVite } : {}),
           // Vite resolves `root` after every config hook. Hand it the root
           // resolved above, so a later plugin enabling resolve.preserveSymlinks
           // cannot leave Vite on the symlinked path while vinext uses the real one.
@@ -8665,6 +8739,7 @@ export const loadServerActionClient = ${
             modulePath,
             middlewarePath,
             isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
           );
           return null;
         },

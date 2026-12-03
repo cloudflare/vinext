@@ -1,0 +1,3 @@
+{
+  "extends": "./tsconfig.diamond-paths-d.json"
+}

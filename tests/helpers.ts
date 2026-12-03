@@ -106,6 +106,8 @@ export async function startFixtureServer(
     /** The vinext() `cache` option (declarative cache adapters). */
     cache?: VinextCacheConfig;
     listen?: boolean;
+    /** The vinext() `nextConfig` option. */
+    nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
     publicDir?: string | false;
@@ -127,12 +129,16 @@ export async function startFixtureServer(
     const previousCwd = process.cwd();
     try {
       process.chdir(fixtureDir);
-      plugin = vinext({ cache: opts?.cache });
+      plugin = vinext({ cache: opts?.cache, nextConfig: opts?.nextConfig });
     } finally {
       process.chdir(previousCwd);
     }
   } else {
-    plugin = vinext({ appDir: opts?.appDir ?? fixtureDir, cache: opts?.cache });
+    plugin = vinext({
+      appDir: opts?.appDir ?? fixtureDir,
+      cache: opts?.cache,
+      nextConfig: opts?.nextConfig,
+    });
   }
   const plugins = [...(opts?.prependPlugins ?? []), plugin];
 

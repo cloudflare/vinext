@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { mergeConfig, type Plugin, type PluginOption } from "vite-plus";
 import vinext from "../packages/vinext/src/index.js";
 import { aliasEntriesToRecord } from "./helpers.js";
@@ -301,8 +302,10 @@ describe("Vite tsconfig paths support", () => {
     );
   });
 
-  it("uses custom aliases without auto-enabling native tsconfig discovery", async () => {
-    const root = setupProject({ name: "vite", version: "8.0.0" });
+  // Vite discovers only tsconfig.json, so vinext passes the config Next.js
+  // reads (build/load-jsconfig.ts) as Vite's top-level `tsconfig`.
+  it("points native tsconfig resolution at a custom tsconfig path", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
     process.chdir(root);
     fs.writeFileSync(
       path.join(root, "tsconfig.json"),
@@ -321,7 +324,62 @@ describe("Vite tsconfig paths support", () => {
       config?: (
         config: { root: string },
         env: { command: "serve"; mode: string },
-      ) => Promise<{ resolve?: Record<string, unknown> }>;
+      ) => Promise<{ resolve?: Record<string, unknown>; tsconfig?: string }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
+    expect(resolvedConfig?.resolve?.tsconfigPaths).toBe(true);
+    expect(resolvedConfig?.tsconfig).toBe(
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.app.json")),
+    );
+  });
+
+  it("leaves a user-set Vite tsconfig in place of a custom tsconfig path", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(path.join(root, "tsconfig.app.json"), JSON.stringify({ compilerOptions: {} }));
+
+    const plugins = vinext({
+      appDir: root,
+      nextConfig: { typescript: { tsconfigPath: "./tsconfig.app.json" } },
+    });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string; tsconfig?: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string }>;
+    };
+    const pluginConfig = await configPlugin.config?.(
+      { root, tsconfig: "tsconfig.vite.json" },
+      { command: "serve", mode: "development" },
+    );
+
+    expect(pluginConfig?.tsconfig).toBeUndefined();
+  });
+
+  // Vite before 8.3 ignores the top-level `tsconfig` option, so native
+  // discovery would read tsconfig.json in place of the custom path.
+  it("keeps native discovery off for a custom tsconfig path before Vite 8.3", async () => {
+    const root = setupProject({ name: "vite", version: "8.2.9" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.app.json"),
+      JSON.stringify({ compilerOptions: { paths: { "@/*": ["./custom/*"] } } }),
+    );
+
+    const plugins = vinext({
+      appDir: root,
+      nextConfig: { typescript: { tsconfigPath: "./tsconfig.app.json" } },
+    });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ resolve?: Record<string, unknown>; tsconfig?: string }>;
     };
     const resolvedConfig = await configPlugin.config?.(
       { root },
@@ -330,6 +388,7 @@ describe("Vite tsconfig paths support", () => {
 
     expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
     expect(resolvedConfig?.resolve?.tsconfigPaths).toBeUndefined();
+    expect(resolvedConfig?.tsconfig).toBeUndefined();
   });
 
   it("preserves explicitly enabled native discovery with a custom tsconfig path", async () => {
