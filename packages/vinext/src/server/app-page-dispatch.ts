@@ -253,6 +253,7 @@ type AppPageDispatchSlot = {
 };
 
 export type AppPageDispatchRoute = {
+  childrenSlot?: { omitted?: boolean; ownerTreePath: string; state?: string } | null;
   error?: AppPageModule | null;
   errors?: readonly (AppPageModule | null | undefined)[];
   forbidden?: AppPageModule | null;
@@ -2046,6 +2047,20 @@ async function findAppPageLayoutSubtreeSpecialErrorIndex<TRoute extends AppPageD
 }
 
 /**
+ * Whether `experimental.explicitParallelRouteChildren` left the root layout
+ * without a `children` slot. Next.js only re-renders the root layout around
+ * the root segment's boundaries when it has one
+ * (`isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot`).
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function isAppPageRootChildrenSlotOmitted(route: AppPageDispatchRoute): boolean {
+  const childrenSlot = route.childrenSlot;
+  if (childrenSlot?.omitted !== true) return false;
+  const ownerTreePosition = childrenSlot.ownerTreePath.split("/").filter(Boolean).length;
+  return ownerTreePosition === (route.layoutTreePositions?.[0] ?? 0);
+}
+
+/**
  * The fallback for a special error a layout threw, or a parallel slot that
  * layout renders: the boundary above the layout catches it. With
  * `insideLayout`, the layout re-renders around its own segment's boundary
@@ -2273,8 +2288,11 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
           // (`isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot`). A server
           // root layout gets that fallback for not-found only, so forbidden and
           // unauthorized bubble above it; a client one gets all three.
+          // A root layout without a `children` slot has no root boundary to
+          // re-render around, so the signal escapes it.
           insideLayout:
             specialError.slotLayoutIndex === 0 &&
+            !isAppPageRootChildrenSlotOmitted(options.route) &&
             (statusCode === 404 || isAppClientReference(options.route.layouts[0]?.default)),
           intercept,
           isCacheCandidate,

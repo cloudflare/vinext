@@ -59,6 +59,36 @@ describe("explicitParallelRouteChildren (default)", () => {
     }
   });
 
+  // A slot's signal escapes the layout without `children` and is caught by
+  // the boundary above it: the root not-found, and the built-in forbidden page.
+  it.each([
+    { signal: "missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "denied", status: 403, caught: "403" },
+  ])(
+    "catches a named-only segment's $signal slot signal above its layout",
+    async ({ caught, signal, status }) => {
+      const res = await fetch(`${baseUrl}/named-access/${signal}`);
+      const html = await res.text();
+
+      expect(res.status).toBe(status);
+      expect(html).toContain(caught);
+      expect(html).not.toContain("named-access not found");
+      expect(html).not.toContain("named-access forbidden");
+    },
+  );
+
+  // Next.js hands the metadata outlet to `children` alone, so a full render of
+  // a route below a layout without `children` never throws its metadata's
+  // signal (explicit-parallel-route-children-known-limitations).
+  it("keeps a named-only segment's slot when its metadata calls notFound()", async () => {
+    const res = await fetch(`${baseUrl}/named-access/metadata-missing`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="panel"');
+    expect(html).not.toContain("named-access not found");
+  });
+
   it("renders not-found for a declared children slot that nothing matches", async () => {
     const res = await fetch(`${baseUrl}/declared/anything`);
     const html = await res.text();
