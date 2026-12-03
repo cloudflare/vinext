@@ -34,6 +34,7 @@ import {
   staticFileCacheControl,
 } from "./static-file-cache.js";
 import { signalFromNodeResponse } from "./node-response-signal.js";
+import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
@@ -2214,6 +2215,14 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       ) {
         return;
       }
+    }
+
+    // Fetch forbids TRACE, TRACK and CONNECT, so nodeToWebRequest would throw.
+    // Answer 405 first, as Next.js route handlers do.
+    if (isFetchForbiddenMethod(req.method)) {
+      res.statusCode = 405;
+      res.end();
+      return;
     }
 
     try {
