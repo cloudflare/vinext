@@ -214,10 +214,19 @@ export async function markAppRouteDetectedOnPrefetch(
   ) {
     return;
   }
-  const pathname = resolveSameOriginPathname(href, basePath);
+  let pathname = resolveSameOriginPathname(href, basePath);
   if (pathname === null) return;
   // Like Next.js's `isLocalURL`, a URL outside the basePath isn't local.
   if (basePath && !hasBasePath(new URL(href, window.location.href).pathname, basePath)) return;
+  // Next.js's `prefetch()` turns `locale: false` into the locale `as` carries
+  // (removed from `as`), or the default one, before `_bfl`. `<Link
+  // locale={false}>` passes `false` straight here.
+  const locales = window.__VINEXT_LOCALES__;
+  if (locale === false && locales?.length) {
+    const detectedLocale = getLocalePathPrefix(pathname, locales);
+    if (detectedLocale) pathname = pathname.slice(detectedLocale.length + 1) || "/";
+    locale = detectedLocale ?? window.__VINEXT_DEFAULT_LOCALE__;
+  }
 
   const { resolveHybridClientRewrite, resolveHybridClientRouteOwner } =
     await import("./hybrid-client-route-owner.js");
