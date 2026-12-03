@@ -65,8 +65,8 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "svg-url")).toMatch(
     mode === "production"
       ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg$/
-      : // Dev serves it like a static image import, through Vite's asset URL.
-        /^(?:\/|data:image\/svg\+xml,)/,
+      : // Dev serves the file, never a data URL, like a static image import.
+        /^\/app\/test\.asset\.svg(?:\?|$)/,
   );
   expect(textOf(html, "bytes-type")).toBe("Uint8Array");
   expect(textOf(html, "bytes-text")).toBe("hello world");
@@ -139,6 +139,11 @@ describe("turbopack.rules loaders in development", () => {
     const { res, html } = await fetchHtml(dev.baseUrl, "/");
     expect(res.status).toBe(200);
     expectServerOutput(html, "development");
+    // The URL serves the file itself, not a JS module.
+    const asset = await fetch(new URL(textOf(html, "svg-url")!, dev.baseUrl));
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await asset.text()).toMatch(/^<svg/);
   });
 
   it("runs the loaders with the browser target and conditions for the client", async () => {

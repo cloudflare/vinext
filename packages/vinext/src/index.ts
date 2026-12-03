@@ -9031,7 +9031,9 @@ export const loadServerActionClient = ${
           const imagePath = id.replace("\0vinext-image-url:", "");
           this.addWatchFile(imagePath);
           if (this.environment.config.command === "serve") {
-            return `import url from ${JSON.stringify(imagePath + "?url")}; export default url;`;
+            // Never a data URL: Next serves every static image import and
+            // `type: "asset"` module as a file, in dev as in the build.
+            return `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; export default url;`;
           }
 
           const asset = createStaticImageAsset(imagePath);
