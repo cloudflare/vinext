@@ -20,6 +20,7 @@ import {
 } from "../packages/vinext/src/build/verify-typescript-version.js";
 import { buildPagesFixture, startFixtureServer } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
+import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-typescript-version-warning");
 // JavaScript pages only, with the same stub, plus link targets outside pages/.
@@ -57,6 +58,39 @@ describe("TypeScript version warning", () => {
     await resolve(false);
     expect(warn.mock.calls.map((call) => String(call[0]))).toContain(`[vinext] ${WARNING}`);
   }, 60_000);
+
+  it("skips the nested hybrid Pages build only, not others sharing the build ID", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolve = (options: Record<string, unknown>) =>
+      resolveConfig(
+        { root: FIXTURE_DIR, configFile: false, plugins: [vinext(options)], logLevel: "silent" },
+        "build",
+        "production",
+        "production",
+      );
+    const previous = process.env.__VINEXT_SHARED_BUILD_ID;
+    process.env.__VINEXT_SHARED_BUILD_ID = "shared-build-id";
+    try {
+      await resolve({ __skipBuildLifecycle: true });
+      expect(warn.mock.calls.map((call) => String(call[0]))).not.toContain(`[vinext] ${WARNING}`);
+      await resolve({});
+      expect(warn.mock.calls.map((call) => String(call[0]))).toContain(`[vinext] ${WARNING}`);
+    } finally {
+      if (previous === undefined) delete process.env.__VINEXT_SHARED_BUILD_ID;
+      else process.env.__VINEXT_SHARED_BUILD_ID = previous;
+    }
+  }, 60_000);
+
+  it("counts an added file only with a configured page extension, like next dev", () => {
+    const matcher = createValidFileMatcher(["js"]);
+    const check = {
+      root: TRANSITION_DIR,
+      intentDirs: [path.join(TRANSITION_DIR, "pages")],
+      isPageFile: (filePath: string) => matcher.isPageFile(filePath),
+    };
+    expect(isTypeScriptIntentFile(path.join(TRANSITION_DIR, "pages/added.tsx"), check)).toBe(false);
+    expect(isTypeScriptIntentFile(path.join(TRANSITION_DIR, "tsconfig.json"), check)).toBe(true);
+  });
 
   it("treats a .tsx page as a TypeScript project", () => {
     expect(
@@ -145,6 +179,15 @@ describe("TypeScript version warning", () => {
     it("treats a directory link named *.ts as a directory", () => {
       symlinkDir(path.join(targets, "js"), path.join(linkedPagesDir(), "folder.ts"));
       expect(check()).toBeNull();
+    });
+
+    it("resolves TypeScript from the real root, like Next's resolveFrom()", () => {
+      // link-targets/js has no node_modules; the stub sits above its real path.
+      const linkedRoot = path.join(path.dirname(linkedPagesDir()), "root");
+      symlinkDir(path.join(targets, "js"), linkedRoot);
+      expect(
+        getTypeScriptVersionWarning({ root: linkedRoot, intentDirs: [path.join(targets, "ts")] }),
+      ).toBe(WARNING);
     });
 
     it("stops at a link cycle", () => {

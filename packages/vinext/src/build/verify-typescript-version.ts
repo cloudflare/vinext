@@ -13,12 +13,19 @@ export type TypeScriptVersionCheck = {
   tsconfigPath?: string;
   /** The existing `app/` and `pages/` directories. */
   intentDirs: string[];
+  /**
+   * Whether a file has one of the configured `pageExtensions`. Next's dev
+   * watcher skips other files before it checks for `.ts`/`.tsx`.
+   */
+  isPageFile?: (filePath: string) => boolean;
 };
 
 function installedTypeScriptVersion(root: string): string | null {
   let packageJsonPath: string;
   try {
-    packageJsonPath = createRequire(path.join(root, "package.json")).resolve(
+    // Like Next's resolveFrom(), resolve from the real project directory.
+    const realRoot = toSlash(fs.realpathSync(root));
+    packageJsonPath = createRequire(path.join(realRoot, "package.json")).resolve(
       "typescript/package.json",
     );
   } catch {
@@ -107,6 +114,7 @@ export function isTypeScriptIntentFile(
 ): boolean {
   const filePath = toSlash(watchedPath);
   if (filePath === path.join(check.root, check.tsconfigPath || "tsconfig.json")) return true;
+  if (check.isPageFile && !check.isPageFile(filePath)) return false;
   if (!TYPESCRIPT_FILE_RE.test(filePath) || EXCLUDED_RE.test(filePath)) return false;
   return check.intentDirs.some((dir) => {
     const relative = path.relative(dir, filePath);

@@ -3535,16 +3535,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const sharedBuildId = process.env.__VINEXT_SHARED_BUILD_ID;
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
-          } else if (env?.isPreview !== true) {
+          }
+          if (env?.isPreview !== true && !internalOptions.__skipBuildLifecycle) {
             // Like next build and next dev (not next start, so `vite preview`
             // skips it). The nested hybrid Pages build skips it too, since the
             // main build already printed it.
+            const pageFileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
             typeScriptVersionCheck = {
               root,
               tsconfigPath: nextConfig.typescript.tsconfigPath,
               intentDirs: [hasPagesDir ? pagesDir : null, hasAppDir ? appDir : null].filter(
                 (dir): dir is string => dir !== null,
               ),
+              isPageFile: (filePath) => pageFileMatcher.isPageFile(filePath),
             };
             const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
             if (typeScriptWarning) {
