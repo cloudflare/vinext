@@ -534,6 +534,35 @@ describe("appRouter - route discovery", () => {
     );
   });
 
+  it("names conflicting pages that use a compound page extension", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(
+          import.meta.dirname,
+          "./fixtures/app-conflicting-page-segments-page-extensions/app",
+        ),
+        ["page.tsx"],
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/page and /(group-b)/page.",
+    );
+  });
+
+  it("treats a static folder ending in + as a page segment, not a catch-all", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(
+          import.meta.dirname,
+          "./fixtures/app-conflicting-page-segments-static-plus/app",
+        ),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/foo+/page and /(group-b)/foo+/page.",
+    );
+  });
+
   it("discovers layouts from root to leaf", async () => {
     const routes = await appRouter(APP_FIXTURE_DIR);
     const homeRoute = routes.find((r) => r.pattern === "/");

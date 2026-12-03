@@ -1209,8 +1209,17 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
   const pagesByPattern = new Map<string, string>();
 
   for (const route of routes) {
-    if (!route.pagePath || path.parse(route.pagePath).name !== "page") continue;
-    if (route.patternParts.some((part) => part.endsWith("+") || part.endsWith("*"))) continue;
+    // Match `page.<ext>` rather than the parsed name, so compound
+    // pageExtensions such as `page.tsx` (`page.page.tsx`) count too.
+    if (!route.pagePath || !path.basename(route.pagePath).startsWith("page.")) continue;
+    // Catch-alls are `:name+` / `:name*`; a static folder like `foo+` isn't one.
+    if (
+      route.patternParts.some(
+        (part) => part.startsWith(":") && (part.endsWith("+") || part.endsWith("*")),
+      )
+    ) {
+      continue;
+    }
 
     const existingPagePath = pagesByPattern.get(route.pattern);
     if (!existingPagePath) {
@@ -1222,13 +1231,18 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
     // Next.js walks the app directory in sorted order; route scanning here
     // doesn't, so sort the pair to name the files in the same order.
     const [first, second] = [
-      formatAppFilePath(existingPagePath, appDir),
-      formatAppFilePath(route.pagePath, appDir),
+      formatAppPagePath(existingPagePath, appDir),
+      formatAppPagePath(route.pagePath, appDir),
     ].sort();
     throw new Error(
       `You cannot have two parallel pages that resolve to the same path. Please check ${first} and ${second}.`,
     );
   }
+}
+
+/** Name a page file the way Next.js names its app page: `/<dir>/page`. */
+function formatAppPagePath(pagePath: string, appDir: string): string {
+  return path.join("/", path.relative(appDir, path.dirname(pagePath)), "page");
 }
 
 function formatAppFilePath(filePath: string, appDir: string): string {
