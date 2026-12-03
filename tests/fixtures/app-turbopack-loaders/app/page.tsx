@@ -1,0 +1,51 @@
+// @ts-expect-error -- module made by a loader
+import bytes from "./bytes.bin.txt";
+import typescript from "./value.test-file";
+// @ts-expect-error -- module made by a loader
+import { mode, target } from "./server.misc-test";
+// @ts-expect-error -- module made by a loader
+import ClientTarget from "./client/client.misc-test";
+// @ts-expect-error -- module made by a loader
+import conditions from "./file.cond.js";
+import ClientConditions from "./client/conditions";
+// @ts-expect-error -- module made by a loader
+import reversed from "./data.words?reverse";
+// @ts-expect-error -- module made by a loader
+import upper from "./data.words?upper";
+// @ts-expect-error -- module made by a loader
+import absolute from "./input.resolve-test?absolute=absolute";
+// @ts-expect-error -- module made by a loader
+import relative from "./input.resolve-test?relative=relative";
+// @ts-expect-error -- module made by a loader
+import callback from "./input.resolve-test?callback";
+// @ts-expect-error -- module made by a loader
+import fsRead from "./data.fs-test";
+// @ts-expect-error -- module made by a loader
+import stub from "./stub.js?test=hi";
+import "./styles.tint.css";
+import Logo from "./logo.svg";
+
+export default function Page() {
+  return (
+    <main>
+      <p id="bytes">{bytes}</p>
+      <p id="typescript">{typescript}</p>
+      <p id="server-target">{target}</p>
+      <p id="mode">{mode}</p>
+      <ClientTarget />
+      <p id="server-conditions">{JSON.stringify(conditions)}</p>
+      <ClientConditions />
+      <p id="reversed">{reversed}</p>
+      <p id="upper">{upper}</p>
+      <p id="absolute">{absolute}</p>
+      <p id="relative">{relative}</p>
+      <p id="callback">{callback}</p>
+      <p id="fs">{fsRead}</p>
+      <p id="stub">{stub}</p>
+      <p id="svg">
+        <Logo />
+      </p>
+      <p className="tinted">tinted</p>
+    </main>
+  );
+}

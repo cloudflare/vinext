@@ -283,6 +283,26 @@ export type NextIntlCatalogLoader = {
   options: Record<string, unknown>;
 };
 
+/** A webpack loader and its options, from a `turbopack.rules` entry. */
+export type TurbopackLoaderItem = {
+  loader: string;
+  options: Record<string, unknown>;
+};
+
+/**
+ * One `turbopack.rules` item. A rule key with an array of items gives one
+ * rule per item, in order, as Next.js passes them to Turbopack.
+ */
+export type TurbopackRule = {
+  /** The rule's key: a basename glob, or a project-relative path glob if it has a `/`. */
+  glob: string;
+  loaders: TurbopackLoaderItem[];
+  /** `as`: renames the module after its loaders run (`*` is the module's path). */
+  as: string | null;
+  /** The raw `condition`, matched like Turbopack's `ConditionItem`. */
+  condition: unknown;
+};
+
 export type PrefetchInliningConfig =
   | false
   | {
@@ -609,6 +629,8 @@ export type ResolvedNextConfig = {
   mdx: MdxOptions | null;
   /** next-intl's message catalog loader rule from `createNextIntlPlugin`. */
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
+  /** `turbopack.rules`, one entry per rule item. */
+  turbopackRules: TurbopackRule[];
   /** Explicit module aliases preserved from wrapped next.config plugins. */
   aliases: Record<string, string>;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
@@ -2034,6 +2056,7 @@ export async function resolveNextConfig(
       i18n: null,
       mdx: null,
       nextIntlCatalogLoader: null,
+      turbopackRules: [],
       aliases: {},
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
@@ -2389,6 +2412,8 @@ export async function resolveNextConfig(
       ? readStringArray(experimentalTurbo.resolveExtensions)
       : null;
 
+  const nextIntlCatalogLoader =
+    webpackProbe.nextIntlCatalogLoader ?? extractTurbopackNextIntlCatalogLoader(config, root);
   const buildId = await resolveBuildId(config.generateBuildId);
   const deploymentId = resolveDeploymentId(config.deploymentId);
 
@@ -2478,8 +2503,8 @@ export async function resolveNextConfig(
     images,
     i18n,
     mdx,
-    nextIntlCatalogLoader:
-      webpackProbe.nextIntlCatalogLoader ?? extractTurbopackNextIntlCatalogLoader(config, root),
+    nextIntlCatalogLoader,
+    turbopackRules: extractTurbopackRules(config, nextIntlCatalogLoader !== null),
     aliases,
     allowedDevOrigins,
     serverActionsAllowedOrigins,
@@ -2628,6 +2653,51 @@ function extractTurboAliases(config: NextConfig, root: string): Record<string, s
     ...normalizeAliasEntries(readOptionalRecord(experimentalTurbo?.resolveAlias), root),
     ...normalizeAliasEntries(readOptionalRecord(topLevelTurbopack?.resolveAlias), root),
   };
+}
+
+/**
+ * `turbopack.rules` as Next.js passes them to Turbopack (`webpack_rules` in
+ * next-core's next_config.rs): a key's array gives one rule per item, a bare
+ * loader item is a rule with just that loader, and a loader string is a loader
+ * without options. next-intl's catalog loader rule is left to its own plugin.
+ */
+function extractTurbopackRules(
+  config: NextConfig,
+  hasNextIntlCatalogLoader: boolean,
+): TurbopackRule[] {
+  const rules = readOptionalRecord(readOptionalRecord(config.turbopack)?.rules);
+  if (!rules) return [];
+  const readLoader = (item: unknown): TurbopackLoaderItem | null => {
+    if (typeof item === "string") return { loader: item, options: {} };
+    if (!isUnknownRecord(item) || typeof item.loader !== "string") return null;
+    return { loader: item.loader, options: readOptionalRecord(item.options) ?? {} };
+  };
+  const result: TurbopackRule[] = [];
+  for (const [glob, entry] of Object.entries(rules)) {
+    for (const item of Array.isArray(entry) ? entry : [entry]) {
+      const isFullItem =
+        isUnknownRecord(item) && ("loaders" in item || "type" in item || "condition" in item);
+      const loaders = isFullItem
+        ? (Array.isArray(item.loaders) ? item.loaders : []).map(readLoader)
+        : [readLoader(item)];
+      if (loaders.some((loader) => loader === null)) continue;
+      const ruleLoaders = loaders as TurbopackLoaderItem[];
+      if (ruleLoaders.length === 0) continue;
+      if (
+        hasNextIntlCatalogLoader &&
+        ruleLoaders.some((loader) => loader.loader === NEXT_INTL_CATALOG_LOADER)
+      ) {
+        continue;
+      }
+      result.push({
+        glob,
+        loaders: ruleLoaders,
+        as: isFullItem ? (readOptionalString(item.as) ?? null) : null,
+        condition: isFullItem ? item.condition : undefined,
+      });
+    }
+  }
+  return result;
 }
 
 // With `TURBOPACK` set, `createNextIntlPlugin` adds no webpack hook and only

@@ -283,6 +283,7 @@ import {
   createInstrumentationServerTransformPlugin,
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
+import { createTurbopackLoadersPlugin, turbopackRuleApplies } from "./plugins/turbopack-loaders.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
 import {
   generateInstrumentationClientInjectModule,
@@ -6717,6 +6718,11 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
+    createTurbopackLoadersPlugin({
+      getRoot: () => root,
+      getRules: () => nextConfig.turbopackRules,
+      getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
+    }),
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",
@@ -9120,6 +9126,18 @@ export const loadServerActionClient = ${
             const absImagePath = toSlash(resolvedImage.split("?", 1)[0]);
 
             if (!fs.existsSync(absImagePath)) continue;
+            // A `turbopack.rules` loader produces this module instead.
+            if (
+              turbopackRuleApplies(
+                nextConfig.turbopackRules,
+                root,
+                absImagePath,
+                this.environment,
+                nextConfig.turbopackTranspilePackages,
+              )
+            ) {
+              continue;
+            }
             imageImports.add(absImagePath);
 
             // Replace the single import with two:
