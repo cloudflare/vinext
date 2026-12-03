@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { resolveBuildOutputDir } from "../packages/cloudflare/src/build-output.js";
 import { init } from "../packages/vinext/src/init.js";
 import { packageBin } from "./package-bin.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 const webRoot = path.resolve(import.meta.dirname, "../apps/web");
 const VINEXT_CLI = packageBin(webRoot, "vinext");
@@ -142,13 +143,12 @@ describe("default cf init build", () => {
       if (legacyWrangler) {
         // Legacy init installs plugin v1; apps/web supplies v2 for typed cf configs.
         fs.mkdirSync(path.join(root, "node_modules/@cloudflare"), { recursive: true });
-        fs.symlinkSync(
+        symlinkDir(
           path.resolve(
             import.meta.dirname,
             "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin",
           ),
           path.join(root, "node_modules/@cloudflare/vite-plugin"),
-          "junction",
         );
         fs.writeFileSync(
           path.join(root, "wrangler.jsonc"),
@@ -188,13 +188,12 @@ describe("default cf init build", () => {
       if (hasCssModules) {
         // init installs this dependency for CSS Modules; reuse the workspace fixture's copy.
         fs.mkdirSync(path.join(root, "node_modules"));
-        fs.symlinkSync(
+        symlinkDir(
           path.resolve(
             import.meta.dirname,
             "fixtures/init-css-modules/node_modules/vite-css-modules",
           ),
           path.join(root, "node_modules/vite-css-modules"),
-          "junction",
         );
         fs.writeFileSync(path.join(root, router, "card.module.css"), ".card { color: red }");
         fs.writeFileSync(
@@ -383,7 +382,7 @@ describe("legacy Wrangler cache migration", () => {
       recursive: true,
       filter: (source) => source !== path.join(fixture, "node_modules"),
     });
-    fs.symlinkSync(path.join(fixture, "node_modules"), path.join(root, "node_modules"), "junction");
+    symlinkDir(path.join(fixture, "node_modules"), path.join(root, "node_modules"));
 
     async function runInit(cdnCache: "workers-cache" | "static-assets") {
       const log = vi.spyOn(console, "log").mockImplementation(() => {});

@@ -195,6 +195,21 @@ isn't asked about a head that conflicts: both wait for the round that
 resolves it. It needs an Alcora that has the Pull request conflict trigger
 and gives `trigger.pull_request.mergeable`.
 
+## Fixed already, or not wanted
+
+A round may find that the bug is fixed on the pull request's base already,
+by another change: the agent checks that the reproduction passes there
+without its fix, pushes nothing, and answers that it was superseded. Or the
+maintainers, asked, may decide the pull request should close without
+merging. Either way **Say why it closes** tells the pull request why, and
+**Close it** closes it, with no one asked to review again. When it was
+superseded (**Fixed on its base?**), **Say it was fixed** tells the issue
+what fixed it, and **Close the issue** closes it as completed; otherwise the
+issue stays open. In a stack, the agent asks a person instead, unless the
+pull request is the only one of its stack still open. It needs
+`alcora/issue-fix` 2.8.0 or later, whose rounds can answer `superseded` and
+`close`.
+
 An approval is only ever for the commit it was given on. After anyone pushes,
 the earlier approvals no longer count, and a fix that was ready goes back to
 in review. Clanky reviews the push, by itself or when it says to ask it;
