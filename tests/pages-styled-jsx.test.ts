@@ -117,6 +117,20 @@ describe.each([
       await server?.close();
     });
 
+    // The first request to this server: styled-jsx is first imported by a
+    // component that loads during the render.
+    it.runIf(checkNestedRegistry)(
+      "shares its registry with a component loaded during the first render",
+      async () => {
+        const response = await fetch(`${baseUrl}/lazy-registry`);
+        expect(response.status).toBe(200);
+        const html = await response.text();
+        expect(html).toContain("<h4>lazy has registry</h4>");
+        // Registered after the shell, like the late component's styles.
+        expect(html).toContain('<style id="__jsx-lazy-manual">h4{color:maroon}</style>');
+      },
+    );
+
     it("renders the styles into the HTML", async () => {
       // The second request renders with every module already loaded.
       for (let i = 0; i < 2; i++) {
@@ -190,6 +204,20 @@ describe.each([
       if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
       if (outDir) await fs.rm(outDir, { recursive: true, force: true });
     });
+
+    // The first request to this server: styled-jsx is first imported by a
+    // component that loads during the render.
+    it.runIf(checkNestedRegistry)(
+      "shares its registry with a component loaded during the first render",
+      async () => {
+        const response = await fetch(`${baseUrl}/lazy-registry`);
+        expect(response.status).toBe(200);
+        const html = await response.text();
+        expect(html).toContain("<h4>lazy has registry</h4>");
+        // Registered after the shell, like the late component's styles.
+        expect(html).toContain('<style id="__jsx-lazy-manual">h4{color:maroon}</style>');
+      },
+    );
 
     it("renders the styles into the HTML", async () => {
       for (let i = 0; i < 2; i++) {

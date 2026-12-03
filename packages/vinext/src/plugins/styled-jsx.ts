@@ -39,15 +39,17 @@ const VIRTUAL_ID_RE = /^\0vinext:styled-jsx-server-(?:style|runtime)$/;
  * would otherwise evaluate the raw CommonJS file as ESM, and prebundling it
  * for every app would slow down every dev cold start. Its only imports are
  * `react` and the empty `client-only` (Next.js's SSR layer resolves
- * `client-only` to that empty module too), plus the Pages style collector,
- * which it gives the runtime so Pages renders get styled-jsx's root
- * `<StyleRegistry>` as in Next.js. Production builds use it too, so both
- * register the runtime the same way.
+ * `client-only` to that empty module too), plus the Pages style collector.
+ *
+ * Next.js wraps every Pages render in a root `<StyleRegistry>`. Here the
+ * render's collector holds that root registry: `useStyleRegistry()` returns
+ * it and a `<StyleRegistry>` joins it when no other registry is above them,
+ * as they would Next.js's. Production builds use this module too.
  */
 function createServerRuntimeCode(file: string): string {
   const source = fs.readFileSync(file, "utf8");
   return `import React from "react";
-import { registerStyledJsxRuntime } from "vinext/shims/internal/styled-jsx-collector";
+import { useStyledJsxCollector } from "vinext/shims/internal/styled-jsx-collector";
 const module = { exports: {} };
 function require(id) {
   if (id === "react") return React;
@@ -57,9 +59,24 @@ function require(id) {
 (function (exports, require, module) {
 ${source}
 })(module.exports, require, module);
-registerStyledJsxRuntime(module.exports);
-export default module.exports;
-export const { StyleRegistry, createStyleRegistry, style, useStyleRegistry } = module.exports;
+const runtime = module.exports;
+export const { createStyleRegistry, style } = runtime;
+export function useStyleRegistry() {
+  const registry = runtime.useStyleRegistry();
+  const collector = useStyledJsxCollector();
+  if (registry || !collector) return registry;
+  return collector.getRegistry(createStyleRegistry);
+}
+export function StyleRegistry(props) {
+  const root = runtime.useStyleRegistry();
+  const collector = useStyledJsxCollector();
+  if (root || !collector) return React.createElement(runtime.StyleRegistry, props);
+  return React.createElement(runtime.StyleRegistry, {
+    ...props,
+    registry: collector.getRegistry(createStyleRegistry),
+  });
+}
+export default { ...runtime, StyleRegistry, useStyleRegistry };
 `;
 }
 const SERVER_STYLE_CODE = `import styledJsx from "styled-jsx";

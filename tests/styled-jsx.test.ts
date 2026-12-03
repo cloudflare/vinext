@@ -151,7 +151,7 @@ describe("styled-jsx compatibility plugin", () => {
     expect(buildConfig.environments.client.optimizeDeps.include).toBeUndefined();
   });
 
-  it("runs styled-jsx's runtime through a facade in dev server environments", async () => {
+  it("runs styled-jsx's runtime through a server module", async () => {
     const { root, styledJsxRoot } = createPnpmStyleFixture();
     fs.mkdirSync(path.join(styledJsxRoot, "dist", "index"), { recursive: true });
     fs.writeFileSync(
@@ -178,9 +178,11 @@ describe("styled-jsx compatibility plugin", () => {
     const code = load.handler(id!)!;
     expect(code).toContain('import React from "react";');
     expect(code).toContain("exports.style = React;");
-    expect(code).toContain(
-      "export const { StyleRegistry, createStyleRegistry, style, useStyleRegistry } = module.exports;",
-    );
+    expect(code).toContain("export const { createStyleRegistry, style } = runtime;");
+    // The render's collector holds the root registry these fall back to.
+    expect(code).toContain("export function useStyleRegistry()");
+    expect(code).toContain("export function StyleRegistry(props)");
+    expect(code).toContain("collector.getRegistry(createStyleRegistry)");
   });
 
   it("leaves ordinary style tags untouched when Next is not installed", async () => {
