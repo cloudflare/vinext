@@ -264,6 +264,7 @@ import {
   assertNoPublicDirAssetConflict,
   assertNoPublicNextRequestConflict,
 } from "./build/public-dir-conflict.js";
+import { getTypeScriptVersionWarning } from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
@@ -3527,6 +3528,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const sharedBuildId = process.env.__VINEXT_SHARED_BUILD_ID;
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
+          } else {
+            // Like next build and next dev. The nested hybrid Pages build skips
+            // it, since the main build already printed it.
+            const typeScriptWarning = getTypeScriptVersionWarning({
+              root,
+              tsconfigPath: nextConfig.typescript.tsconfigPath,
+              intentDirs: [hasPagesDir ? pagesDir : null, hasAppDir ? appDir : null].filter(
+                (dir): dir is string => dir !== null,
+              ),
+            });
+            if (typeScriptWarning) console.warn(`[vinext] ${typeScriptWarning}`);
           }
         }
         if (rscPluginPromise) {
