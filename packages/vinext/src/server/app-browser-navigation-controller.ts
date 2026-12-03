@@ -379,6 +379,9 @@ export function createAppBrowserNavigationController(
   // Like the state Next.js's navigate reducer returns, server actions
   // dispatched from then on run on it.
   let pendingUserNavigationDispatch: { href: string; state: AppRouterState } | null = null;
+  // The latest same-URL server action tree handed to React, until a render at
+  // or after it commits. It is not in pendingNavigationCommits.
+  let pendingSameUrlActionRenderId: number | null = null;
   let latestHmrUpdateId = 0;
   const pendingNavigationCommits = new Map<
     number,
@@ -635,8 +638,13 @@ export function createAppBrowserNavigationController(
     if (pendingUserNavigationId === null) {
       // Like Next.js's ACTION_RESTORE, the write still discards server actions
       // in flight: their trees and redirects must not land over its URL.
+      const retiresActionRender = hasUncommittedActionRender();
       activeNavigationId += 1;
       latestActionDiscardingNavigationId = activeNavigationId;
+      // An internal redirect's render or a same-URL tree React already has
+      // (suspended) would still commit: the restore replaces it, as it does a
+      // pending navigation's render below.
+      if (retiresActionRender) retireDispatchedRenders(visibleState);
       return false;
     }
     // Once a render of the navigation starts committing, the destination is
@@ -664,6 +672,32 @@ export function createAppBrowserNavigationController(
     pendingUserNavigationId = null;
     pendingUserNavigationLane = null;
     pendingUserNavigationDispatch = null;
+    retireDispatchedRenders(visibleState);
+    notifyUserNavigationCommitWaiters();
+    return true;
+  }
+
+  /**
+   * Whether an internal action redirect's render or a same-URL action tree
+   * has been dispatched (or, for a redirect, is preparing) and has not started
+   * committing. One that is committing is already visible.
+   */
+  function hasUncommittedActionRender(): boolean {
+    if (
+      committingNavigationRenderId !== null &&
+      (pendingNavigationCommits.has(committingNavigationRenderId) ||
+        committingNavigationRenderId === pendingSameUrlActionRenderId)
+    ) {
+      return false;
+    }
+    return pendingNavigationCommits.size > 0 || pendingSameUrlActionRenderId !== null;
+  }
+
+  /**
+   * Replace every dispatched, uncommitted render with `visibleState` (the
+   * committed tree), after the navigation id moved on.
+   */
+  function retireDispatchedRenders(visibleState: AppRouterState | null): void {
     // The discarded destination never shows, so neither its hash target nor
     // the top-of-page fallback that navigateClientSide schedules may scroll.
     clearAppRouterScrollIntent();
@@ -678,6 +712,7 @@ export function createAppBrowserNavigationController(
     }
     clearCommittedNavigationFailureTargets(nextNavigationRenderId);
     settleNavigationCommits(nextNavigationRenderId, false);
+    pendingSameUrlActionRenderId = null;
 
     if (visibleState && setBrowserRouterState) {
       const setter = setBrowserRouterState;
@@ -689,8 +724,6 @@ export function createAppBrowserNavigationController(
       // the navigation start from the restored state.
       if (browserRouterStateRef) browserRouterStateRef.current = visibleState;
     }
-    notifyUserNavigationCommitWaiters();
-    return true;
   }
 
   /**
@@ -835,6 +868,9 @@ export function createAppBrowserNavigationController(
 
   function commitNavigationRender(renderId: number): void {
     committingNavigationRenderId = null;
+    if (pendingSameUrlActionRenderId !== null && renderId >= pendingSameUrlActionRenderId) {
+      pendingSameUrlActionRenderId = null;
+    }
     drainPrePaintEffects(renderId);
     settleNavigationCommits(renderId, true);
     notifyUserNavigationCommitWaiters();
@@ -1468,6 +1504,7 @@ export function createAppBrowserNavigationController(
         startTransition(() => {
           dispatchVisibleCommit(approvedRevalidationCommit);
         });
+        pendingSameUrlActionRenderId = approvedRevalidationCommit.action.renderId;
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
           approvedRevalidationCommit.action.bfcacheIds,

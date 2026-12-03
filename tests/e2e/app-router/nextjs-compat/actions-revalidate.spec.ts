@@ -1035,6 +1035,81 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     await expect.poll(() => sourceRscReads, { timeout: 10_000 }).toBeGreaterThan(0);
   });
 
+  test("raw history.pushState discards a suspended action redirect render", async ({ page }) => {
+    const sourcePath = "/nextjs-compat/action-discarding";
+    const redirectPath = "/client-nav-test";
+
+    // The redirect destination's real Flight payload, served as the redirect's tree.
+    let redirectFlight: { body: Buffer; headers: Record<string, string> } | null = null;
+    await page.route(
+      (url) => url.pathname === redirectPath && url.searchParams.has("_rsc"),
+      async (route) => {
+        const response = await route.fetch();
+        redirectFlight = { body: await response.body(), headers: response.headers() };
+        await route.fulfill({ response });
+      },
+    );
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+    await page.evaluate((href) => {
+      (window as unknown as { next: { router: { push(href: string): void } } }).next.router.push(
+        href,
+      );
+    }, redirectPath);
+    await expect(page.getByTestId("client-nav-info")).toBeVisible();
+    await page.unrouteAll();
+    if (redirectFlight === null) throw new Error("Expected the redirect's Flight payload");
+    const flight: { body: Buffer; headers: Record<string, string> } = redirectFlight;
+    // A fresh document, so the redirect's client module is not loaded yet.
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+
+    let releaseClientModule = () => {};
+    const clientModuleReleased = new Promise<void>((resolve) => {
+      releaseClientModule = resolve;
+    });
+    let clientModuleRequested = () => {};
+    const clientModuleRequest = new Promise<void>((resolve) => {
+      clientModuleRequested = resolve;
+    });
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (isAppRouterServerActionRequestForPath(request, sourcePath)) {
+        const response = await route.fetch();
+        return route.fulfill({
+          status: 303,
+          headers: {
+            ...response.headers(),
+            "content-type": flight.headers["content-type"] ?? "text/x-component",
+            "x-action-redirect": redirectPath,
+          },
+          body: flight.body,
+        });
+      }
+      // The redirect's render stays suspended on its client component until released.
+      if (url.pathname.includes("client-nav-test/client-component")) {
+        clientModuleRequested();
+        await clientModuleReleased;
+      }
+      return route.continue();
+    });
+
+    await page.click("#slow-action");
+    await clientModuleRequest;
+    // Like Next.js's ACTION_RESTORE, the write keeps the visible tree.
+    await page.evaluate(() => {
+      window.history.pushState(null, "", "?shallow=1");
+    });
+    releaseClientModule();
+    await page.waitForTimeout(1_000);
+
+    expect(new URL(page.url()).pathname).toBe(sourcePath);
+    expect(new URL(page.url()).search).toBe("?shallow=1");
+    await expect(page.getByTestId("client-nav-info")).toHaveCount(0);
+    await expect(page.locator("#slow-action")).toBeVisible();
+  });
+
   test("held refresh runs after a navigation whose blocked redirect superseded a suspended action redirect", async ({
     page,
   }) => {
