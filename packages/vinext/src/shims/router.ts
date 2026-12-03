@@ -3921,19 +3921,26 @@ async function performNavigation(
 async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions): Promise<void> {
   if (typeof document === "undefined") return;
 
-  const displayUrl = as ?? url;
+  let displayUrl = as ?? url;
+  let locale = options?.locale;
+  // Like Next.js `prefetch()`, `locale: false` strips the locale from `url`
+  // and `as`, and prefetches for the locale `as` carried (or the default one).
+  if (locale === false && window.__VINEXT_LOCALES__?.length) {
+    const asPathname = getRelativeUrlPathname(displayUrl);
+    const detectedLocale =
+      asPathname === null ? undefined : getLocalePathPrefix(asPathname, window.__VINEXT_LOCALES__);
+    url = removeNavigationLocalePrefix(url);
+    displayUrl = removeNavigationLocalePrefix(displayUrl);
+    locale = detectedLocale ?? window.__VINEXT_DEFAULT_LOCALE__;
+  }
   // Mark the `as` URL on `components` when the App Router prefetch manifest
   // recognises it, even when `url` is a Pages route ("route as modal").
   // Mirrors Next.js's `_bfl` marker write in `prefetch()`; the Next.js deploy
   // tests read `window.next.router.components[<as path>]`. See issue #1526.
   // `as` comes without the basePath, as in Next.js.
   const markAppRoute = () =>
-    markAppRouteDetectedOnPrefetch(
-      withBasePath(displayUrl, __basePath),
-      __basePath,
-      options?.locale,
-    );
-  const localeOptions = { locale: options?.locale };
+    markAppRouteDetectedOnPrefetch(withBasePath(displayUrl, __basePath), __basePath, locale);
+  const localeOptions = { locale };
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath, localeOptions);
   if (dataTarget) {
     const middlewareDataHref =
