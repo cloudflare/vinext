@@ -7,6 +7,8 @@
  * The fixture checks in a stub `typescript` 4.0.6 package.
  */
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolveConfig } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -15,9 +17,15 @@ import {
   getTypeScriptVersionWarning,
   isOlderThanMinimumTypeScript,
 } from "../packages/vinext/src/build/verify-typescript-version.js";
-import { buildPagesFixture } from "./helpers.js";
+import { buildPagesFixture, startFixtureServer } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-typescript-version-warning");
+// JavaScript pages only, with the same stub, plus link targets outside pages/.
+const TRANSITION_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-typescript-version-dev-transition",
+);
 const WARNING =
   "Minimum recommended TypeScript version is v5.1.0, older versions can potentially be incompatible with Next.js. Detected: 4.0.6";
 
@@ -71,5 +79,68 @@ describe("TypeScript version warning", () => {
     ["6.0.0-dev.20260101", false],
   ])("TypeScript %s is older than 5.1.0: %s", (version, older) => {
     expect(isOlderThanMinimumTypeScript(version)).toBe(older);
+  });
+
+  it("warns once when the first TypeScript page appears in a running dev server", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnings = () =>
+      warn.mock.calls.map((call) => String(call[0])).filter((m) => m === `[vinext] ${WARNING}`);
+    const added = path.join(TRANSITION_DIR, "pages/added.tsx");
+    const { server } = await startFixtureServer(TRANSITION_DIR, { appDir: null, listen: false });
+    try {
+      expect(warnings()).toHaveLength(0);
+      await fs.writeFile(added, "export default function Added() {\n  return null;\n}\n");
+      // Next's dev bundler checks TypeScript again on this transition
+      // (server/lib/router-utils/setup-dev-bundler.ts).
+      server.watcher.emit("add", added);
+      server.watcher.emit("add", added);
+      expect(warnings()).toHaveLength(1);
+    } finally {
+      await server.close();
+      await fs.rm(added, { force: true });
+    }
+  }, 60_000);
+
+  // Next's recursiveReadDir classifies a symlink by its target. Windows needs
+  // extra privileges for file symlinks, so these run on POSIX.
+  describe.skipIf(process.platform === "win32")("symlinks in pages/ or app/", () => {
+    let pagesDir: string;
+    const targets = path.join(TRANSITION_DIR, "link-targets");
+    const check = () =>
+      getTypeScriptVersionWarning({ root: TRANSITION_DIR, intentDirs: [pagesDir] });
+
+    afterEach(() => {
+      fsSync.rmSync(path.dirname(pagesDir), { recursive: true, force: true });
+    });
+
+    function linkedPagesDir(): string {
+      const root = fsSync.mkdtempSync(path.join(os.tmpdir(), "vinext-ts-intent-links-"));
+      pagesDir = path.join(root, "pages");
+      fsSync.mkdirSync(pagesDir);
+      return pagesDir;
+    }
+
+    it("follows a linked directory holding a TypeScript file", () => {
+      symlinkDir(path.join(targets, "ts"), path.join(linkedPagesDir(), "linked"));
+      expect(check()).toBe(WARNING);
+    });
+
+    it("skips a dangling link named *.ts", () => {
+      fsSync.symlinkSync(
+        path.join(targets, "missing.ts"),
+        path.join(linkedPagesDir(), "broken.ts"),
+      );
+      expect(check()).toBeNull();
+    });
+
+    it("treats a directory link named *.ts as a directory", () => {
+      symlinkDir(path.join(targets, "js"), path.join(linkedPagesDir(), "folder.ts"));
+      expect(check()).toBeNull();
+    });
+
+    it("stops at a link cycle", () => {
+      symlinkDir(linkedPagesDir(), path.join(pagesDir, "loop"));
+      expect(check()).toBeNull();
+    });
   });
 });

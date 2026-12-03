@@ -7,7 +7,7 @@ const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?/;
 const TYPESCRIPT_FILE_RE = /\.(ts|tsx)$/;
 const EXCLUDED_RE = /(node_modules|.*\.d\.ts$)/;
 
-type TypeScriptVersionCheck = {
+export type TypeScriptVersionCheck = {
   root: string;
   /** `typescript.tsconfigPath` from next.config, relative to the root. */
   tsconfigPath?: string;
@@ -47,7 +47,17 @@ export function isOlderThanMinimumTypeScript(version: string): boolean {
   return match[4] !== undefined;
 }
 
-function hasTypeScriptFile(dir: string): boolean {
+function hasTypeScriptFile(dir: string, visited = new Set<string>()): boolean {
+  // Next's recursiveReadDir follows directory links; a cycle stops here.
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(dir);
+  } catch {
+    return false;
+  }
+  if (visited.has(realDir)) return false;
+  visited.add(realDir);
+
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -57,8 +67,18 @@ function hasTypeScriptFile(dir: string): boolean {
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
     if (EXCLUDED_RE.test(entryPath)) continue;
-    if (entry.isDirectory()) {
-      if (hasTypeScriptFile(entryPath)) return true;
+    let isDirectory = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      // Like recursiveReadDir: a link is classified by its target, and a
+      // dangling one is skipped.
+      try {
+        isDirectory = fs.statSync(entryPath).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isDirectory) {
+      if (hasTypeScriptFile(entryPath, visited)) return true;
     } else if (TYPESCRIPT_FILE_RE.test(entry.name)) {
       return true;
     }
@@ -72,7 +92,21 @@ function hasTypeScriptFile(dir: string): boolean {
  */
 function usesTypeScript({ root, tsconfigPath, intentDirs }: TypeScriptVersionCheck): boolean {
   if (fs.existsSync(path.join(root, tsconfigPath || "tsconfig.json"))) return true;
-  return intentDirs.some(hasTypeScriptFile);
+  return intentDirs.some((dir) => hasTypeScriptFile(dir));
+}
+
+/**
+ * Whether a file added while `next dev` runs makes Next check TypeScript
+ * again (setup-dev-bundler.ts): a `.ts` or `.tsx` file in `app/` or `pages/`,
+ * or the tsconfig.
+ */
+export function isTypeScriptIntentFile(filePath: string, check: TypeScriptVersionCheck): boolean {
+  if (filePath === path.join(check.root, check.tsconfigPath || "tsconfig.json")) return true;
+  if (!TYPESCRIPT_FILE_RE.test(filePath) || EXCLUDED_RE.test(filePath)) return false;
+  return check.intentDirs.some((dir) => {
+    const relative = path.relative(dir, filePath);
+    return relative !== "" && !relative.startsWith("../") && !path.isAbsolute(relative);
+  });
 }
 
 /**
