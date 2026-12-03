@@ -6482,7 +6482,7 @@ export const config = { matcher: ["/protected"] };
           },
         }),
       ).rejects.toThrow(
-        'The file "./proxy.ts" must export a function, either as a default export or as a named "proxy" export.',
+        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
