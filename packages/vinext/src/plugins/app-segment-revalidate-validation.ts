@@ -311,8 +311,7 @@ type AppDefaultRoute = {
  * - a route's own page when it's a `default` (a layout-only directory's
  *   default, or the children default of a slot sub-route);
  * - the default of a slot the route doesn't match;
- * - while a slot intercepts, the owner's default in its children and the
- *   other slots' defaults.
+ * - the owner's default, which a slot intercept renders in its children.
  */
 export function collectAppDefaultSegmentPaths(
   routes: readonly AppDefaultRoute[],
@@ -323,12 +322,8 @@ export function collectAppDefaultSegmentPaths(
     if (route.pagePath && isDefaultFile(route.pagePath)) paths.add(route.pagePath);
     for (const slot of route.parallelSlots) {
       if (slot.defaultPath && !slot.pagePath) paths.add(slot.defaultPath);
-      if (slot.interceptingRoutes.length === 0) continue;
       for (const intercept of slot.interceptingRoutes) {
         if (intercept.ownerDefaultPath) paths.add(intercept.ownerDefaultPath);
-      }
-      for (const other of route.parallelSlots) {
-        if (other !== slot && other.defaultPath) paths.add(other.defaultPath);
       }
     }
   }

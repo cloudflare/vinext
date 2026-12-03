@@ -161,6 +161,30 @@ describe("app segment revalidate validation", () => {
     );
   });
 
+  it("adds the owner default of a slot intercept, but not the other slots' matched defaults", () => {
+    const defaults = collectAppDefaultSegmentPaths(
+      [
+        {
+          pagePath: "/root/app/feed/page.tsx",
+          parallelSlots: [
+            {
+              pagePath: null,
+              defaultPath: null,
+              interceptingRoutes: [{ ownerDefaultPath: "/root/app/feed/default.tsx" }],
+            },
+            {
+              pagePath: "/root/app/feed/@side/page.tsx",
+              defaultPath: "/root/app/feed/@side/default.tsx",
+              interceptingRoutes: [],
+            },
+          ],
+        },
+      ],
+      (file) => file.endsWith("/default.tsx"),
+    );
+    expect([...defaults]).toEqual(["/root/app/feed/default.tsx"]);
+  });
+
   it("builds when only unrendered default files have an invalid revalidate", async () => {
     await expect(
       buildAppFixture(fixtureDir("app-revalidate-imported-default")),
