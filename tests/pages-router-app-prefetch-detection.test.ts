@@ -27,6 +27,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 afterEach(() => {
   vi.resetModules();
   delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.pagesRouter.components")];
+  delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.pagesRouter.renderedRoutes")];
   delete (globalThis as { window?: unknown }).window;
   delete (globalThis as { document?: unknown }).document;
 });
@@ -41,7 +42,11 @@ type FakeWindow = {
     assign: ReturnType<typeof vi.fn>;
     replace: ReturnType<typeof vi.fn>;
   };
-  history: { state: null; pushState(): void; replaceState(): void };
+  history: {
+    state: null;
+    pushState(state: unknown, title: string, url: string): void;
+    replaceState(): void;
+  };
   addEventListener(): void;
   dispatchEvent(): void;
   __VINEXT_LINK_PREFETCH_ROUTES__: Array<{
@@ -556,6 +561,39 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
 
     await Router.prefetch("/modal");
 
+    expect(Router.components["/modal"]).toBeUndefined();
+  });
+
+  it("does not mark a Pages route the router has navigated away from", async () => {
+    const fakeWindow = installModalApp();
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      ...(fakeWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ ?? []),
+      { canPrefetchLoadingShell: false, patternParts: ["other"], isDynamic: false },
+    ];
+    (pagesWindow.__VINEXT_PAGE_LOADERS__ as Record<string, unknown>)["/other"] = () =>
+      Promise.resolve({ default: () => null });
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = ["/", "/modal", "/other"];
+    fakeWindow.location.pathname = "/modal";
+    fakeWindow.location.href = "http://localhost/modal";
+    pagesWindow.__NEXT_DATA__ = { buildId: "test-build", page: "/modal", props: {}, query: {} };
+    // The root never commits, so the router stays on the render step with
+    // `/other` committed to `__NEXT_DATA__`.
+    pagesWindow.__VINEXT_ROOT__ = { render: vi.fn() };
+    fakeWindow.history.pushState = (_state: unknown, _title: string, url: string) => {
+      fakeWindow.location.pathname = new URL(url, "http://localhost").pathname;
+      fakeWindow.location.href = new URL(url, "http://localhost").href;
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    void Router.push("/other");
+    await vi.waitFor(() =>
+      expect((pagesWindow.__NEXT_DATA__ as { page: string }).page).toBe("/other"),
+    );
+    await Router.prefetch("/modal");
+
+    // Next.js keeps `/modal`'s route info in `components`, so the prefetch
+    // leaves it alone.
     expect(Router.components["/modal"]).toBeUndefined();
   });
 

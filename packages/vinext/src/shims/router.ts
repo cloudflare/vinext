@@ -49,7 +49,10 @@ import {
   hasAppRouterMarkers,
   markAppRouteDetectedOnPrefetch,
 } from "./internal/app-route-detection.js";
-import type { PagesRouterComponentsMap } from "./internal/pages-router-components.js";
+import {
+  recordRenderedPagesRoute,
+  type PagesRouterComponentsMap,
+} from "./internal/pages-router-components.js";
 import {
   dedupedPagesDataFetch,
   evictPagesDataCache,
@@ -2358,6 +2361,8 @@ async function renderPagesNavigationTarget(
 
   const nextData = buildPagesNavigationNextData(target, props);
   options.beforeHistoryChange?.();
+  // The route being left stays rendered, as far as App Router markers go.
+  recordRenderedPagesRoute(window.__NEXT_DATA__?.page);
   window.__NEXT_DATA__ = nextData;
   applyVinextLocaleGlobals(window, nextData);
   await renderPagesRouterElement(element, options.scroll);
@@ -2875,6 +2880,8 @@ async function navigateClientHtml(
   // Next.js's client Root callback without remounting the page tree.
   options.beforeHistoryChange?.();
   const committedNextData = nextDataRouteState ? { ...nextData, ...nextDataRouteState } : nextData;
+  // The route being left stays rendered, as far as App Router markers go.
+  recordRenderedPagesRoute(window.__NEXT_DATA__?.page);
   window.__NEXT_DATA__ = committedNextData;
   applyVinextLocaleGlobals(window, committedNextData);
   await renderPagesRouterElement(element, options.scroll);

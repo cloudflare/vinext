@@ -42,7 +42,7 @@
 import type { VinextLinkPrefetchRoute } from "../../client/vinext-next-data.js";
 import { removeTrailingSlash, restoreBasePath, stripBasePath } from "../../utils/base-path.js";
 import { getLocalePathPrefix } from "../../utils/domain-locale.js";
-import { getPagesRouterComponentsMap } from "./pages-router-components.js";
+import { getPagesRouterComponentsMap, hasRenderedPagesRoute } from "./pages-router-components.js";
 
 declare global {
   // oxlint-disable-next-line typescript-eslint/consistent-type-definitions
@@ -219,10 +219,14 @@ export async function markAppRouteDetectedOnPrefetch(
     }
   }
 
+  // Next.js only writes the marker where `components[key]` is empty, and
+  // `components` holds the route info of every Pages route it has rendered:
+  // the current one, and each one navigated away from.
   const key = getAppRouterMarkerKey(pathname, locale);
   const components = getPagesRouterComponentsMap();
   const currentRoute = window.__NEXT_DATA__?.page;
   if (components[key] !== undefined) return;
   if (currentRoute !== undefined && removeTrailingSlash(currentRoute) === key) return;
+  if (hasRenderedPagesRoute(key)) return;
   components[key] = { __appRouter: true };
 }
