@@ -74,6 +74,8 @@ export default {
       "*.conf": { type: "json" },
       "*.md": { type: "raw" },
       "*.notes": { type: "text" },
+      // A rename restarts the matching, so this rule's `type` doesn't apply.
+      "*.renamed": { loaders: ["./loaders/text.cjs"], as: "*.js", type: "raw" },
       // Turbopack globs: `*` matches dotfiles, `{a,b}` alternatives.
       "{*.brace,unused-rule}": { loaders: ["./loaders/text.cjs"], as: "*.js" },
       // `as: "*.json"` makes the loader output a JSON module.

@@ -31,7 +31,11 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-turbopack-lo
 /** The text of the element with `id`, with React's text separators removed. */
 function textOf(html: string, id: string): string | undefined {
   const match = new RegExp(`<p[^>]*\\bid="${id}"[^>]*>([\\s\\S]*?)</p>`).exec(html);
-  return match?.[1]!.replaceAll("<!-- -->", "").replaceAll("&quot;", '"').replaceAll("&#x27;", "'");
+  return match?.[1]!
+    .replaceAll("<!-- -->", "")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&amp;", "&");
 }
 
 function expectServerOutput(html: string, mode: "development" | "production") {
@@ -66,12 +70,13 @@ function expectServerOutput(html: string, mode: "development" | "production") {
     mode === "production"
       ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg$/
       : // Dev serves the file, never a data URL, like a static image import.
-        /^\/app\/test\.asset\.svg(?:\?|$)/,
+        /^\/app\/test\.asset\.svg\?no-inline&v=[0-9a-f]{8}$/,
   );
   expect(textOf(html, "bytes-type")).toBe("Uint8Array");
   expect(textOf(html, "bytes-text")).toBe("hello world");
   expect(JSON.parse(textOf(html, "raw")!)).toBe("# alpha\n\nsome markdown\n");
   expect(textOf(html, "raw-equals-text")).toBe("true");
+  expect(textOf(html, "renamed-type")).toBe("renamed, not raw");
 }
 
 describe("turbopack.rules loaders in production", () => {

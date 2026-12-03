@@ -9032,8 +9032,17 @@ export const loadServerActionClient = ${
           this.addWatchFile(imagePath);
           if (this.environment.config.command === "serve") {
             // Never a data URL: Next serves every static image import and
-            // `type: "asset"` module as a file, in dev as in the build.
-            return `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; export default url;`;
+            // `type: "asset"` module as a file, in dev as in the build. Vite
+            // adds no HMR timestamp to a `?no-inline` URL, so the content hash
+            // versions it, as Next's hashed media names do.
+            const version = createHash("sha256")
+              .update(fs.readFileSync(imagePath))
+              .digest("hex")
+              .slice(0, 8);
+            return (
+              `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
+              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(`v=${version}`)};`
+            );
           }
 
           const asset = createStaticImageAsset(imagePath);

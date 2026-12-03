@@ -213,14 +213,17 @@ function createLoadPlugin(
             content = result.content;
             map = result.map ?? undefined;
             ran = true;
+            // A rename restarts the matching first, so the rule's own `type`
+            // never applies: the new name picks the module type.
+            const renamed = rule.as?.replaceAll("*", relativePath);
+            if (renamed && renamed !== relativePath) {
+              relativePath = renamed;
+              processed.add(index);
+              continue restart;
+            }
             if (rule.type) {
               moduleType = rule.type;
               break restart;
-            }
-            if (rule.as) {
-              relativePath = rule.as.replaceAll("*", relativePath);
-              processed.add(index);
-              continue restart;
             }
           }
           break;
