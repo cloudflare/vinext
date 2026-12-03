@@ -1731,7 +1731,16 @@ function BrowserRoot({
       { renderId: treeState.renderId },
       createAppRouteTree({
         elements: treeState.elements,
-        historyCommit: createElement(NavigationHistoryCommit, { renderId: treeState.renderId }),
+        // The committing-tree marker comes first, so its insertion effect runs
+        // before the rest of the commit: the outgoing route's cleanups and the
+        // new route's effects. Both stay in this slot, where SSR renders null,
+        // so the hydrated useId values match.
+        historyCommit: createElement(
+          Fragment,
+          null,
+          createElement(CommittingTreeMarker, { state: treeState }),
+          createElement(NavigationHistoryCommit, { renderId: treeState.renderId }),
+        ),
         // Keyed on the committed route payload, like Next.js keys its
         // announcer on the committed router tree.
         routeAnnouncer: createElement(AppRouterAnnouncer, { tree: treeState.elements }),
@@ -1794,18 +1803,14 @@ function BrowserRoot({
     children: scrollScopedTree,
   });
 
-  // First, so its insertion effect runs before the rest of the commit: the
-  // outgoing route's cleanups and the new route's effects.
-  const committingTreeMarker = createElement(CommittingTreeMarker, { state: treeState });
   const ClientNavigationRenderContext = getClientNavigationRenderContext();
   if (!ClientNavigationRenderContext) {
-    return createElement(Fragment, null, committingTreeMarker, rootErrorTree);
+    return rootErrorTree;
   }
 
   return createElement(
     ClientNavigationRenderContext.Provider,
     { value: navigationSnapshot },
-    committingTreeMarker,
     rootErrorTree,
   );
 }
@@ -1818,8 +1823,8 @@ let committingRouterState: AppRouterState | null = null;
  * Records the router state of the commit in progress, for a raw history write
  * from that commit, whatever started it (a navigation, a traversal, a Server
  * Action, a refresh, HMR). React runs insertion effects in tree order with the
- * commit's other mutation-phase work, so this one, the first in the router's
- * tree, runs before any layout effect cleanup or layout effect after it.
+ * commit's other mutation-phase work, so this one, the first in the route
+ * tree, runs before any layout effect cleanup or layout effect in the route.
  */
 function CommittingTreeMarker({ state }: { state: AppRouterState }): null {
   useInsertionEffect(() => {
