@@ -471,6 +471,61 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(2);
   });
 
+  it("cancels a streaming GET body when answering an auto-implemented HEAD", async () => {
+    // A HEAD request to a route that exports only GET runs GET. The stream it
+    // returns is never sent, so it must be cancelled rather than left with a
+    // producer that keeps running after the HEAD response has completed.
+    const cancel = vi.fn();
+    const route = {
+      pattern: "/api/stream",
+      routeHandler: {
+        dynamic: "force-dynamic",
+        GET() {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(16).fill(65));
+            },
+            cancel,
+          });
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        },
+      },
+      routeSegments: ["api", "stream"],
+    };
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/stream",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        return null;
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("force-dynamic HEAD should not write route cache");
+      },
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: {},
+      request: new Request("https://example.com/api/stream", { method: "HEAD" }),
+      route,
+      scheduleBackgroundRegeneration() {
+        throw new Error("force-dynamic HEAD should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(response.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it("reads eligible ISR route handler responses before executing user code", async () => {
     const handlerSpy = vi.fn(() => new Response("should not run"));
     let didClearRequestContext = false;
