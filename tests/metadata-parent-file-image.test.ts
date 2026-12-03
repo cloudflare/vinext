@@ -31,4 +31,35 @@ describe("file-based opengraph-image is visible in generateMetadata's parent", (
       /<meta[^>]+property="og:image"[^>]+content="https:\/\/example\.com\/child-extra\.png"[^>]*>/,
     );
   }, 120_000);
+
+  // Next.js resolveOpenGraph replaces the whole resolved `openGraph` for each
+  // segment that sets it, and mergeStaticMetadata applies a directory's files
+  // only in that directory's segment, so a deeper segment's `openGraph` wins.
+  it("lets an intermediate layout's openGraph.images replace an ancestor's opengraph-image", async () => {
+    const res = await fetch(
+      `${baseUrl}/metadata-social-file-override/intermediate/page-without-og`,
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    expect(html).toContain("<title>intermediate-layout-images</title>");
+    expect(html).toMatch(
+      /<meta[^>]+property="og:image"[^>]+content="https:\/\/example\.com\/intermediate-layout\.png"[^>]*>/,
+    );
+    expect(html).toMatch(
+      /<meta[^>]+name="twitter:image"[^>]+content="https:\/\/example\.com\/intermediate-layout\.png"[^>]*>/,
+    );
+    expect(html).not.toContain("opengraph-image.png");
+  }, 120_000);
+
+  it("drops an ancestor's opengraph-image when a deeper page sets openGraph without images", async () => {
+    const res = await fetch(`${baseUrl}/metadata-social-file-override/og-without-images`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    expect(html).toMatch(/<meta[^>]+property="og:title"[^>]+content="og-without-images"[^>]*>/);
+    expect(html).not.toContain('property="og:image"');
+    expect(html).not.toContain('name="twitter:image"');
+    expect(html).not.toContain("opengraph-image.png");
+  }, 120_000);
 });

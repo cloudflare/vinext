@@ -1703,6 +1703,18 @@ export function findSlotPageTreePosition(
     : null;
 }
 
+/**
+ * The folders from a slot's root to its active page, as named on disk:
+ * `@children` and route groups included, which `routeSegments` rename or drop.
+ */
+export function findSlotPageDirectorySegments(
+  slot: Pick<ParallelSlot, "ownerDir" | "pagePath">,
+): string[] | null {
+  if (!slot.pagePath) return null;
+  const relativeDir = path.relative(slot.ownerDir, path.dirname(slot.pagePath));
+  return relativeDir ? relativeDir.split(path.sep).filter(Boolean) : [];
+}
+
 function findSlotLoadingEntries(
   slotDir: string,
   pagePath: string | null,
