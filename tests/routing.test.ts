@@ -579,6 +579,32 @@ describe("appRouter - route discovery", () => {
     );
   });
 
+  it("reads catch-alls from folder names and shows %5F as _ like Turbopack", async () => {
+    // A static `%3Abar%2B` folder isn't a catch-all, and Turbopack's
+    // normalize_underscore shows `%5F` as `_` in the page names.
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments-escaped/app"),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/_foo/%3Abar%2B/page and /(group-b)/_foo/%3Abar%2B/page.",
+    );
+  });
+
+  it("names the first two of several conflicting pages in code point order", async () => {
+    // Turbopack walks folders in code point order, which puts `～` (U+FF5E)
+    // before `😀` (U+1F600) even though UTF-16 order doesn't.
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments-three/app"),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-b)/page and /(group-～)/page.",
+    );
+  });
+
   it("discovers layouts from root to leaf", async () => {
     const routes = await appRouter(APP_FIXTURE_DIR);
     const homeRoute = routes.find((r) => r.pattern === "/");

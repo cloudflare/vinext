@@ -1206,54 +1206,55 @@ function validatePageRouteConflicts(routes: readonly AppRoute[], appDir: string)
  * keep the generic duplicate-pattern error.
  */
 function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): void {
-  const pagesByPattern = new Map<string, string>();
-
+  const pagesByPattern = new Map<string, Map<string, string[]>>();
   for (const route of routes) {
     // Match `page.<ext>` rather than the parsed name, so compound
     // pageExtensions such as `page.tsx` (`page.page.tsx`) count too.
     if (!route.pagePath || !path.basename(route.pagePath).startsWith("page.")) continue;
-    // Like Turbopack's page_path_except_parallel (and webpack, which ignores
-    // duplicate app paths containing `@`), pages under a parallel directory,
-    // including `@children`, aren't ordinary duplicate pages.
-    if (
-      path
-        .relative(appDir, path.dirname(route.pagePath))
-        .split("/")
-        .some((segment) => segment.startsWith("@"))
-    ) {
+    const segments = path.relative(appDir, path.dirname(route.pagePath)).split("/").filter(Boolean);
+    // Like Turbopack's page_path_except_parallel, read the segment types from
+    // the folder names (a static `%3Afoo%2B` folder isn't a catch-all): skip
+    // catch-alls and pages under a parallel directory, including `@children`.
+    // webpack also ignores duplicate app paths containing `@`.
+    if (segments.some((segment) => segment.startsWith("@") || CATCH_ALL_SEGMENT_RE.test(segment))) {
       continue;
     }
-    // Catch-alls are `:name+` / `:name*`; a static folder like `foo+` isn't one.
-    if (
-      route.patternParts.some(
-        (part) => part.startsWith(":") && (part.endsWith("+") || part.endsWith("*")),
-      )
-    ) {
-      continue;
-    }
+    let pages = pagesByPattern.get(route.pattern);
+    if (!pages) pagesByPattern.set(route.pattern, (pages = new Map()));
+    pages.set(route.pagePath, segments);
+  }
 
-    const existingPagePath = pagesByPattern.get(route.pattern);
-    if (!existingPagePath) {
-      pagesByPattern.set(route.pattern, route.pagePath);
-      continue;
-    }
-    if (existingPagePath === route.pagePath) continue;
-
-    // Next.js walks the app directory in sorted order; route scanning here
-    // doesn't, so sort the pair to name the files in the same order.
-    const [first, second] = [
-      formatAppPagePath(existingPagePath, appDir),
-      formatAppPagePath(route.pagePath, appDir),
-    ].sort();
+  // Turbopack walks each folder's subfolders in code point order and names
+  // the first page it reached and the next one at the same path.
+  let conflict: string[][] | null = null;
+  for (const pages of pagesByPattern.values()) {
+    if (pages.size < 2) continue;
+    const [first, second] = [...pages.values()].sort(compareSegmentPaths);
+    if (!conflict || compareSegmentPaths(first, conflict[0]) < 0) conflict = [first, second];
+  }
+  if (conflict) {
     throw new Error(
-      `You cannot have two parallel pages that resolve to the same path. Please check ${first} and ${second}.`,
+      `You cannot have two parallel pages that resolve to the same path. Please check ${formatAppPage(conflict[0])} and ${formatAppPage(conflict[1])}.`,
     );
   }
 }
 
-/** Name a page file the way Next.js names its app page: `/<dir>/page`. */
-function formatAppPagePath(pagePath: string, appDir: string): string {
-  return path.join("/", path.relative(appDir, path.dirname(pagePath)), "page");
+const CATCH_ALL_SEGMENT_RE = /^\[\[?\.\.\..+\]\]?$/;
+
+function compareSegmentPaths(left: readonly string[], right: readonly string[]): number {
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const order = compareFolderNames(left[index], right[index]);
+    if (order !== 0) return order;
+  }
+  return left.length - right.length;
+}
+
+/**
+ * Name a page the way Turbopack names its AppPage: `/<dir>/page`, with an
+ * escaped underscore (`%5F`) shown as `_` (normalize_underscore).
+ */
+function formatAppPage(segments: readonly string[]): string {
+  return ["", ...segments.map((segment) => segment.replaceAll("%5F", "_")), "page"].join("/");
 }
 
 function formatAppFilePath(filePath: string, appDir: string): string {
