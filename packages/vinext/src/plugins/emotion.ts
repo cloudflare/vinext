@@ -135,8 +135,14 @@ async function transformAppModule(
   // tsconfig's `jsxImportSource` takes precedence. The pragma names it too:
   // Vite's compiler does not read a custom `typescript.tsconfigPath`.
   const importSource = options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
+  // A hashbang must stay the first line; a module that is only one has no JSX.
+  let start = 0;
+  if (code.startsWith("#!")) {
+    start = code.indexOf("\n") + 1;
+    if (start === 0) return null;
+  }
   const output = new MagicString(code);
-  output.prepend(`/** @jsxImportSource ${importSource} */ `);
+  output.appendLeft(start, `/** @jsxImportSource ${importSource} */ `);
   return magicStringTransformResult(output);
 }
 

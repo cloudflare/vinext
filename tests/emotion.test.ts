@@ -178,6 +178,14 @@ describe("vinext:emotion", () => {
     ).toBeNull();
   });
 
+  it("keeps a hashbang first", async () => {
+    const { transformIn } = createPlugin(true);
+    const source = "#!/usr/bin/env node\nexport default () => <p />;";
+    expect((await transformIn("client", source, "/app/cli.jsx"))?.code).toBe(
+      "#!/usr/bin/env node\n/** @jsxImportSource @emotion/react */ export default () => <p />;",
+    );
+  });
+
   it("reads a @jsxImportSource pragma only from comments", async () => {
     const { transformIn } = createPlugin(true);
     const source =
