@@ -111,6 +111,7 @@ export function createNextSwcLoader(
 }
 
 const TYPESCRIPT_FILE_RE = /\.(?:[cm]?ts|tsx)$/;
+const COMMONJS_FILE_RE = /\.c[jt]s$/;
 
 /** Next.js's `getParserOptions` (packages/next/src/build/swc/options.ts). */
 function swcParserOptions(filename: string, decorators: boolean): Record<string, unknown> {
@@ -150,7 +151,9 @@ export function nextSwcTransformOptions(options: {
   return {
     filename,
     sourceMaps: true,
-    module: { type: "es6" },
+    // CommonJS modules keep their syntax (`import x = require()` in `.cts`),
+    // which Vite handles; Next.js would compile them to CommonJS.
+    ...(COMMONJS_FILE_RE.test(filename) ? {} : { module: { type: "es6" } }),
     styledJsx: { useLightningcss: false },
     ...(options.emotion ? { emotion: options.emotion } : {}),
     // Next.js's transform otherwise removes a page's data functions

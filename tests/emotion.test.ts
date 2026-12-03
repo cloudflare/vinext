@@ -186,18 +186,38 @@ describe("vinext:emotion", () => {
     );
   });
 
-  it("reads a @jsxImportSource pragma only from comments", async () => {
+  it("reads a @jsxImportSource pragma only from comments ahead of the first statement", async () => {
     const { transformIn } = createPlugin(true);
-    const source =
-      'const note = "@jsxImportSource is a comment pragma"; export default () => <p />;';
-    expect((await transformIn("client", source, "/app/page.jsx"))?.code).toBe(
-      `/** @jsxImportSource @emotion/react */ ${source}`,
-    );
-    for (const pragma of ["// @jsxImportSource preact\n", "/* @jsxImportSource preact */ "]) {
+    // Vite's compiler (OXC) ignores these, so the emotion runtime is still needed.
+    for (const source of [
+      'const note = "/* @jsxImportSource preact */"; export default () => <p />;',
+      "export default () => <p />; // @jsxImportSource preact",
+      'import "./a.css";\n/** @jsxImportSource preact */\nexport default () => <p />;',
+    ]) {
+      expect((await transformIn("client", source, "/app/page.jsx"))?.code).toBe(
+        `/** @jsxImportSource @emotion/react */ ${source}`,
+      );
+    }
+    for (const pragma of [
+      "// @jsxImportSource preact\n",
+      "/* @jsxImportSource preact */ ",
+      '"use client";\n/** @jsxImportSource preact */\n',
+    ]) {
       expect(
         await transformIn("client", `${pragma}export default () => <p />;`, "/app/page.jsx"),
       ).toBeNull();
     }
+  });
+
+  it("compiles TypeScript import assignments in .cts modules", async () => {
+    const { transformIn } = createPlugin(true);
+    const source = [
+      'import emotion = require("@emotion/react");',
+      "export const red = emotion.css`color: red;`;",
+    ].join("\n");
+
+    const result = await transformIn("client", source, "/app/styles.cts");
+    expect(result?.code).toContain('require("@emotion/react")');
   });
 
   it("inherits a base config that two extended configs share", async () => {

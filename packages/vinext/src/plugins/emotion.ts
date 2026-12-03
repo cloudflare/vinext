@@ -22,6 +22,7 @@ import path from "pathslash";
 import type { Plugin, ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
+import { escapeRegExp } from "../utils/regex.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 import { nextSwcTransformOptions, type NextSwcLoader } from "./next-swc.js";
@@ -29,9 +30,8 @@ import { magicStringTransformResult } from "./transform-result.js";
 
 const EMOTION_IMPORT_SOURCE = "@emotion/react";
 const EMOTION_PACKAGE_RE = /["']@emotion\//;
-// A `@jsxImportSource` pragma, which compilers only read from comments.
-const JSX_IMPORT_SOURCE_PRAGMA_RE =
-  /\/\*(?:[^*]|\*(?!\/))*?@jsxImportSource\s|\/\/[^\n]*?@jsxImportSource\s/;
+const JSX_IMPORT_SOURCE_PRAGMA_RE = /@jsxImportSource\s/;
+const WHITESPACE_RE = /\s/;
 const TYPESCRIPT_ONLY_RE = /\.[cm]?ts$/i;
 // `@next/mdx` compiles both `.md` and `.mdx` (its `extension` default).
 const MDX_MODULE_ID_RE = /\.mdx?$/i;
@@ -116,6 +116,41 @@ async function transformWithNextSwc(
   return { code: result.code, map: result.map ?? null };
 }
 
+/**
+ * The comments ahead of a module's first statement (directives such as
+ * `"use client"` may come between them), the only place Vite's compiler reads
+ * a `@jsxImportSource` pragma from.
+ */
+function leadingComments(code: string): string {
+  let comments = "";
+  let index = code.startsWith("#!") ? code.indexOf("\n") : 0;
+  if (index < 0) return comments;
+  while (index < code.length) {
+    const char = code[index];
+    if (char === ";" || WHITESPACE_RE.test(char)) {
+      index++;
+    } else if (code.startsWith("//", index)) {
+      const end = code.indexOf("\n", index);
+      const next = end < 0 ? code.length : end;
+      comments += `${code.slice(index, next)}\n`;
+      index = next;
+    } else if (code.startsWith("/*", index)) {
+      const end = code.indexOf("*/", index + 2);
+      if (end < 0) break;
+      comments += `${code.slice(index, end + 2)}\n`;
+      index = end + 2;
+    } else if (char === '"' || char === "'") {
+      // A directive.
+      const end = code.indexOf(char, index + 1);
+      if (end < 0) break;
+      index = end + 1;
+    } else {
+      break;
+    }
+  }
+  return comments;
+}
+
 /** The emotion JSX runtime and transform for an app or `transpilePackages` module. */
 async function transformAppModule(
   code: string,
@@ -131,7 +166,7 @@ async function transformAppModule(
   }
 
   if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
-  if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return null;
+  if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(leadingComments(code))) return null;
   // tsconfig's `jsxImportSource` takes precedence. The pragma names it too:
   // Vite's compiler does not read a custom `typescript.tsconfigPath`.
   const importSource = options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
@@ -144,10 +179,6 @@ async function transformAppModule(
   const output = new MagicString(code);
   output.appendLeft(start, `/** @jsxImportSource ${importSource} */ `);
   return magicStringTransformResult(output);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
