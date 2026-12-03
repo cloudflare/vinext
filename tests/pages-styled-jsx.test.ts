@@ -47,6 +47,15 @@ function expectPageStyles(html: string): void {
   }
 }
 
+function expectNestedRegistryStyles(html: string): void {
+  // styled-jsx's `StyleRegistry` reuses the root registry, so a nested one
+  // still hands its styles to the framework.
+  expect(headOf(html)).toMatch(
+    /<style id="__jsx-[0-9a-f]+">h2\.jsx-[0-9a-f]+\{color:orange;?\}<\/style>/,
+  );
+  expect(count(html, /color:orange/)).toBe(1);
+}
+
 function expectDocumentStyles(html: string): void {
   const head = headOf(html);
   // `Document.getInitialProps()` returns the styled-jsx styles, which the
@@ -85,6 +94,8 @@ describe.each([
   ["without _document.getInitialProps", FIXTURE, expectPageStyles],
   ["with _document.getInitialProps", DOCUMENT_FIXTURE, expectDocumentStyles],
 ] as const)("Pages Router styled-jsx SSR %s", (_name, fixture, expectStyles) => {
+  const checkNestedRegistry = fixture === FIXTURE;
+
   describe("dev", () => {
     let server: ViteDevServer;
     let baseUrl: string;
@@ -104,6 +115,12 @@ describe.each([
         expect(response.status).toBe(200);
         expectStyles(await response.text());
       }
+    });
+
+    it.runIf(checkNestedRegistry)("renders the styles of a nested StyleRegistry", async () => {
+      const response = await fetch(`${baseUrl}/nested-registry`);
+      expect(response.status).toBe(200);
+      expectNestedRegistryStyles(await response.text());
     });
   });
 
@@ -138,6 +155,12 @@ describe.each([
         expect(response.status).toBe(200);
         expectStyles(await response.text());
       }
+    });
+
+    it.runIf(checkNestedRegistry)("renders the styles of a nested StyleRegistry", async () => {
+      const response = await fetch(`${baseUrl}/nested-registry`);
+      expect(response.status).toBe(200);
+      expectNestedRegistryStyles(await response.text());
     });
   });
 });

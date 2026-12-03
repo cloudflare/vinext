@@ -59,11 +59,13 @@ export const { StyleRegistry, createStyleRegistry, style, useStyleRegistry } = m
 }
 const SERVER_STYLE_CODE = `import styledJsx from "styled-jsx";
 import { useStyledJsxCollector } from "vinext/shims/internal/styled-jsx-collector";
-const { style: JSXStyle, useStyleRegistry, createStyleRegistry } = styledJsx;
+const { style: JSXStyle, createStyleRegistry } = styledJsx;
+// Next.js's root StyleRegistry receives every style of a Pages render: a
+// nested StyleRegistry reuses it (styled-jsx prefers the root registry). The
+// collector is that root, so it takes styles below a nested registry too.
 export default function ServerJSXStyle(props) {
-  const registry = useStyleRegistry();
   const collector = useStyledJsxCollector();
-  if (!registry && collector) {
+  if (collector) {
     collector.add(props, createStyleRegistry);
     return null;
   }
