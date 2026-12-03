@@ -1418,6 +1418,14 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="/fr/about"');
   });
 
+  it("locale string recognizes an escaped locale prefix", () => {
+    // `%66` is an unreserved `f`, so the href is already under `fr`.
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Link, { href: "/%66r/about", locale: "fr" } as any, "x"),
+    );
+    expect(html).toContain('href="/fr/about"');
+  });
+
   it("locale does not mangle absolute same-origin URLs", () => {
     // An absolute URL like https://example.com/about should not become
     // /fr/https://example.com/about — locale prefix only applies to paths
