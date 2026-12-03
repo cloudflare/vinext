@@ -16,11 +16,11 @@ import { fetchHtml, startFixtureServer } from "./helpers.js";
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-parallel-route-metadata");
 const nodeModulesLink = path.join(FIXTURE_DIR, "node_modules");
 
-// The inline Flight payload repeats a streamed head as a string, so only
-// match markup outside scripts.
+// The inline Flight payload repeats a streamed head inside a JS string
+// (`"__html":"<title>…`), so only count titles that follow another tag, as
+// rendered elements do.
 function titlesOf(html: string): string[] {
-  const markup = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
-  return [...markup.matchAll(/<title>([^<]*)<\/title>/g)].map((match) => match[1]);
+  return [...html.matchAll(/(?<=>)<title>([^<]*)<\/title>/g)].map((match) => match[1]);
 }
 
 function metaContent(html: string, name: string): string | undefined {
