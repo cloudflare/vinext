@@ -117,6 +117,8 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
    * segment replaces the slot's directory, its layout and files included.
    */
   defaultPageModule?: TModule | null;
+  /** The params `defaultPageModule` sees: its owner's, as Next.js's `__DEFAULT__` segment adds none. */
+  defaultPageParams?: AppPageParams | null;
   pageModule?: TModule | null;
   params?: AppPageParams | null;
   routeSegments?: readonly string[] | null;
@@ -352,6 +354,11 @@ type AppPageHeadSegment<TModule extends AppPageHeadModule> = {
   moduleRoute: string;
   /** Pages get `searchParams`; layouts don't. */
   page: boolean;
+  /**
+   * A slot's default.tsx, the page of Next.js's `__DEFAULT__` segment. Next's
+   * walk gives `searchParams` only to a `page` module, so it gets none.
+   */
+  defaultPage?: boolean;
   /** A layout in the same loader-tree segment as its branch's page. */
   besidePage?: boolean;
   /**
@@ -653,7 +660,9 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               ),
             }),
         layoutTreePositions,
-        ...(slot.page || !slot.default ? {} : { defaultPageModule: slot.default }),
+        ...(slot.page || !slot.default
+          ? {}
+          : { defaultPageModule: slot.default, defaultPageParams: ownerParams }),
         pageModule: slot.page,
         params: slotParams,
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
@@ -1266,8 +1275,9 @@ function createDefaultHeadBranch<TModule extends AppPageHeadModule>(
               parallelRoute.moduleRoutePrefixSegments ?? [],
               "page",
             ),
+            defaultPage: true,
             page: true,
-            params: parallelRoute.params ?? fallbackParams,
+            params: parallelRoute.defaultPageParams ?? parallelRoute.params ?? fallbackParams,
             slotTreePosition: 0,
           },
         ]
@@ -1572,6 +1582,8 @@ function selectAppPageHeadBranchAtFork(
 type AppPageParallelHeadPlan = {
   /** For each slot, how many of the route's layouts it shares. */
   forkLayoutCounts: number[];
+  /** Whether each slot's owner directory has its own layout, the last of the ones it shares. */
+  forkLayoutOwned: boolean[];
   /**
    * Each branch's directories, the route's then each slot's: where its files
    * apply, or `null` for a `__DEFAULT__` segment, which carries none.
@@ -1733,6 +1745,9 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
     forkLayoutCounts: slots.map(
       (slot) => layoutInputs.filter((layout) => layout.treePosition <= slot.forkDepth).length,
     ),
+    forkLayoutOwned: slots.map((slot) =>
+      layoutInputs.some((layout) => layout.treePosition === slot.forkDepth),
+    ),
     metadataRoutes: branchMetadataRoutes[selected + 1],
     selected,
   };
@@ -1759,16 +1774,20 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
   route: AppPageHeadBranch<TModule>,
   slots: readonly AppPageHeadBranch<TModule>[],
   forkLayoutCounts: readonly number[],
+  forkLayoutOwned: readonly boolean[],
   withFileErrors: boolean,
 ): AppPageHeadBranchWalk<TResolved, TValue>[] {
   const { mergeFiles } = kind;
   const walkChain = (
     segments: readonly AppPageHeadSegment<TModule>[],
     parent: Promise<TResolved>,
+    pageStash?: Promise<TResolved>,
   ) => {
     let resolved = parent;
-    let beforePageLayout: Promise<TResolved> | undefined;
+    let beforePageLayout = pageStash;
     const after: Promise<TResolved>[] = [];
+    // What each segment starts from, its directory's `before` files merged.
+    const before: Promise<TResolved>[] = [];
     // Each segment's errors: its files' (see AppPageHeadSegment.fileError),
     // as Next.js's accumulateMetadataLayer awaits them first, then its own.
     const errors: Promise<null>[][] = [];
@@ -1780,6 +1799,7 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
         resolved = resolved.then((value) => mergeFiles(value, range, null, files.params));
         void resolved.catch(() => null);
       }
+      before.push(resolved);
       if (!segment.page && segment.besidePage && segments[index + 1]?.page) {
         beforePageLayout = resolved;
       }
@@ -1804,7 +1824,7 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
       }
       after.push(resolved);
     }
-    return { after, errors, resolved, results };
+    return { after, before, errors, resolved, results };
   };
 
   const initial = Promise.resolve(kind.initial);
@@ -1813,7 +1833,18 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
     { errors: routeWalk.errors.flat(), resolved: routeWalk.resolved, results: routeWalk.results },
     ...slots.map((slot, index) => {
       const shared = forkLayoutCounts[index] ?? 0;
-      const slotWalk = walkChain(slot.segments, shared > 0 ? routeWalk.after[shared - 1] : initial);
+      // Next.js's `__DEFAULT__` segment is a page in its owner's segment
+      // (isPageTree), so, like a page beside its layout, the owner's layout
+      // gives it no title template.
+      const pageStash =
+        slot.defaultPage && shared > 0 && forkLayoutOwned[index]
+          ? routeWalk.before[shared - 1]
+          : undefined;
+      const slotWalk = walkChain(
+        slot.segments,
+        shared > 0 ? routeWalk.after[shared - 1] : initial,
+        pageStash,
+      );
       return {
         errors: [...routeWalk.errors.slice(0, shared), ...slotWalk.errors].flat(),
         resolved: slotWalk.resolved,
@@ -1916,6 +1947,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     route,
     slots,
     plan.forkLayoutCounts,
+    plan.forkLayoutOwned,
     true,
   );
   const viewportWalk = walkAppPageHeadBranches(
@@ -1923,6 +1955,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     route,
     slots,
     plan.forkLayoutCounts,
+    plan.forkLayoutOwned,
     false,
   );
   const shownIndex = plan.selected + 1;
@@ -2195,9 +2228,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       ? options.outletParallelRouteIndex
       : -1;
   const segmentSearchParams = (segment: AppPageHeadSegment<AppPageHeadModule>) =>
-    segment.page ? pageSearchParams : undefined;
+    segment.page && !segment.defaultPage ? pageSearchParams : undefined;
   const segmentSearchParamsObserver = (segment: AppPageHeadSegment<AppPageHeadModule>) =>
-    segment.page ? options.searchParamsObserver : undefined;
+    segment.page && !segment.defaultPage ? options.searchParamsObserver : undefined;
   const usesParallelPlan =
     options.parallelRouteMetadata &&
     slots.length > 0 &&

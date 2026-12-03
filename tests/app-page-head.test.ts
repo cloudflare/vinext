@@ -3022,6 +3022,7 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     parallelRouteMetadata?: boolean;
     params?: Record<string, string>;
     routeSegments: string[];
+    searchParams?: URLSearchParams;
     /** Each slot's own params, by slot name. */
     slotParams?: Record<string, Record<string, string>>;
     slots: Record<string, SlotOptions>;
@@ -3054,6 +3055,7 @@ describe("app page head resolution with parallelRouteMetadata", () => {
       params: options.params ?? {},
       routePath: `/${options.routeSegments.join("/")}`,
       routeSegments: options.routeSegments,
+      searchParams: options.searchParams,
     });
   }
 
@@ -3399,6 +3401,59 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     await expect(prepared.metadata).resolves.toMatchObject({ title: "side default title" });
     await expect(prepared.routeErrors).resolves.toBeNull();
     await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
+  });
+
+  it("gives an unmatched slot's default.tsx no title template from its owner's layout", async () => {
+    // Next.js's isPageTree() counts a `__DEFAULT__` segment as a page in its
+    // owner's segment, so prepareMetadataAccumulatorForChild keeps the
+    // templates from above the owner's layout, as for children's page.
+    const defaultTitle = (layouts: HeadModule[]) =>
+      prepareParallelHead({
+        layouts,
+        page: {},
+        routeSegments: ["dash"],
+        slots: {
+          side: {
+            default: { metadata: { title: "Fallback" } },
+            page: null,
+            routeSegments: null,
+          },
+        },
+      }).metadata.then((metadata) => metadata?.title);
+    await expect(
+      defaultTitle([{}, { metadata: { title: { default: "Owner", template: "%s | Owner" } } }]),
+    ).resolves.toBe("Fallback");
+    // A template from above the owner still applies.
+    await expect(
+      defaultTitle([{ metadata: { title: { default: "Root", template: "%s | Root" } } }, {}]),
+    ).resolves.toBe("Fallback | Root");
+  });
+
+  it("gives an unmatched slot's default.tsx its owner's params and no searchParams", async () => {
+    // Next.js's walk gives `searchParams` only to a `page` module, and a
+    // `__DEFAULT__` segment adds no params to its owner's.
+    const calls: Record<string, unknown>[] = [];
+    const prepared = prepareParallelHead({
+      layouts: [{}, {}],
+      page: {},
+      params: { slug: "a" },
+      routeSegments: ["blog", "[slug]"],
+      searchParams: new URLSearchParams("q=1"),
+      slots: {
+        modal: {
+          default: {
+            async generateMetadata(props: Record<string, unknown>) {
+              calls.push({ ...props, params: await props.params });
+              return { title: "modal default" };
+            },
+          },
+          page: null,
+          routeSegments: null,
+        },
+      },
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "modal default" });
+    expect(calls).toEqual([{ params: {} }]);
   });
 
   it("shows the selected slot's own icon files", async () => {
