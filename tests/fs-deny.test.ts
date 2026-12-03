@@ -32,31 +32,27 @@ describe("getBuildOutputFsDeny", () => {
     expect(deny).toHaveLength(new Set(deny).size);
   });
 
-  it("matches glob syntax in a path as any one character", () => {
+  it("escapes glob syntax in a path", () => {
     const deny = getBuildOutputFsDeny({
       root,
       outputDirs: ["out (1)[x]{a,b}!"],
       protectedDirs: {},
     });
-    expect(deny[0]).toBe(`${toSlash(path.join(root, "out ?1??x??a,b??"))}/**`);
+    expect(deny[0]).toBe(`${toSlash(root)}/${String.raw`out \(1\)\[x\]\{a,b\}\!`}/**`);
   });
 
   // A backslash is a path separator on Windows, so only POSIX has one in a name.
-  it.skipIf(process.platform === "win32")(
-    "matches a backslash in a path as any one character",
-    () => {
-      const deny = getBuildOutputFsDeny({ root, outputDirs: ["out\\1"], protectedDirs: {} });
-      expect(deny[0]).toBe(`${path.join(root, "out?1")}/**`);
-    },
-  );
+  it.skipIf(process.platform === "win32")("escapes a backslash in a path", () => {
+    const deny = getBuildOutputFsDeny({ root, outputDirs: [String.raw`out\1`], protectedDirs: {} });
+    expect(deny[0]).toBe(`${path.join(root, String.raw`out\\1`)}/**`);
+  });
 
   it("skips a directory whose glob would match the project or its sources", () => {
     expect(
       getBuildOutputFsDeny({
         root,
-        // Vite matches deny globs ignoring case, and `@` matches any one
-        // character, so APP and ap@ would match app/ too.
-        outputDirs: [".", "..", "app", "public/build", "APP", "ap@", "ap@/build"],
+        // Vite matches deny globs ignoring case, so APP would match app/ too.
+        outputDirs: [".", "..", "app", "public/build", "APP", "App/build"],
         protectedDirs: { app: "app", public: "public" },
       }),
     ).toEqual([]);
@@ -65,11 +61,13 @@ describe("getBuildOutputFsDeny", () => {
   it("keeps a directory beside the sources", () => {
     const deny = getBuildOutputFsDeny({
       root,
-      outputDirs: ["app-out", "ap"],
+      outputDirs: ["app-out", "ap", "ap@"],
       protectedDirs: { app: "app" },
     });
     expect(deny).toEqual(
-      expect.arrayContaining(["app-out", "ap"].map((dir) => `${toSlash(path.join(root, dir))}/**`)),
+      expect.arrayContaining(
+        ["app-out", "ap", String.raw`ap\@`].map((dir) => `${toSlash(root)}/${dir}/**`),
+      ),
     );
   });
 });

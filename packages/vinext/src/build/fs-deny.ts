@@ -31,10 +31,10 @@ export function extendFsDeny(configuredDeny: string[] | undefined, entries: stri
   return configuredDeny ? entries : [...VITE_DEFAULT_FS_DENY, ...entries];
 }
 
-// picomatch syntax, and the backslash it reads as an escape on POSIX. Vite
-// matches deny globs against absolute paths, and a backslash escape is a path
-// separator on Windows, so each of these characters in a path matches any one
-// character (`?`) instead.
+// picomatch syntax, and the backslash that escapes it. Vite matches deny globs
+// against absolute paths, so each of these characters in a path is escaped to
+// match only itself. picomatch reads a backslash in a pattern as an escape on
+// Windows too, and Windows paths reach Vite with forward slashes.
 const GLOB_SYNTAX_RE = /[*?[\]{}()!+@^$|\\]/g;
 
 /** The path as given and its real path, so an alias of a directory is caught. */
@@ -42,38 +42,24 @@ function pathForms(dir: string): string[] {
   return [...new Set([dir, resolveRealPath(dir)])];
 }
 
-// Whether a pattern segment matches a path segment as Vite matches deny globs:
-// ignoring case, with `?` matching any one character.
-function matchesSegment(pattern: string, segment: string): boolean {
-  if (pattern.length !== segment.length) return false;
-  for (let index = 0; index < pattern.length; index++) {
-    const char = pattern[index]!;
-    if (char !== "?" && char.toLowerCase() !== segment[index]!.toLowerCase()) return false;
-  }
-  return true;
-}
-
 /**
- * Whether `${pattern}/**` matches a path that is `dir`'s or holds it: their
- * shared leading segments match. With `holdsOnly`, only a pattern no longer
- * than `dir` counts, one that matches `dir` or a directory holding it.
+ * Whether the deny glob for `outputDir` matches `dir` or a path in it, or,
+ * with `holdsOnly`, only `dir` or a directory holding it: their shared leading
+ * segments are equal, ignoring case as Vite matches deny globs.
  */
-function overlaps(pattern: string, dir: string, holdsOnly = false): boolean {
-  const patternSegments = pattern.split("/");
-  const dirSegments = dir.split("/");
-  if (holdsOnly && patternSegments.length > dirSegments.length) return false;
-  const shared = Math.min(patternSegments.length, dirSegments.length);
-  for (let index = 0; index < shared; index++) {
-    if (!matchesSegment(patternSegments[index]!, dirSegments[index]!)) return false;
-  }
-  return true;
+function overlaps(outputDir: string, dir: string, holdsOnly = false): boolean {
+  const outputSegments = outputDir.toLowerCase().split("/");
+  const dirSegments = dir.toLowerCase().split("/");
+  if (holdsOnly && outputSegments.length > dirSegments.length) return false;
+  const shared = Math.min(outputSegments.length, dirSegments.length);
+  return outputSegments.slice(0, shared).every((segment, index) => segment === dirSegments[index]);
 }
 
 /**
  * The `server.fs.deny` globs that keep the dev server, which serves the files
  * under the project root, from serving a previous build's output. A glob that
  * would match the project root or a path in one of `protectedDirs` (the app,
- * pages and public directories), as Vite matches it, is left out, so a
+ * pages and public directories), ignoring case as Vite does, is left out, so a
  * misconfigured outDir can't deny the app's own files.
  */
 export function getBuildOutputFsDeny(options: {
@@ -89,10 +75,9 @@ export function getBuildOutputFsDeny(options: {
   for (const outputDir of options.outputDirs) {
     // Vite checks the file it serves after resolving symlinks.
     for (const form of pathForms(path.resolve(options.root, outputDir))) {
-      const pattern = form.replace(GLOB_SYNTAX_RE, "?");
-      if (roots.some((root) => overlaps(pattern, root, true))) continue;
-      if (protectedDirs.some((dir) => overlaps(pattern, dir))) continue;
-      patterns.add(`${pattern}/**`);
+      if (roots.some((root) => overlaps(form, root, true))) continue;
+      if (protectedDirs.some((dir) => overlaps(form, dir))) continue;
+      patterns.add(`${form.replace(GLOB_SYNTAX_RE, "\\$&")}/**`);
     }
   }
   return [...patterns];

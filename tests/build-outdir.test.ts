@@ -790,6 +790,27 @@ describe("build.outDir", () => {
     }
   }, 180_000);
 
+  it("still serves the sources beside an output dir with glob syntax in its name", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // The deny glob for l@b must match only l@b, not the page's lib/.
+    const platform: Plugin = { name: "test:outdir", config: () => ({ build: { outDir: "l@b" } }) };
+    const server = await buildThenServe(fixtureDir, () => [
+      vinext({ appDir: fixtureDir }),
+      platform,
+    ]);
+    try {
+      const baseUrl = await listen(server);
+      expect(listFiles(path.join(fixtureDir, "l@b"))).toContain("server/BUILD_ID");
+      expect((await fetch(`${baseUrl}/l@b/server/BUILD_ID`)).status).toBe(403);
+      expect((await fetch(`${baseUrl}/lib/heading.ts`)).status).toBe(200);
+      const page = await fetch(`${baseUrl}/`);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("Build outDir App");
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
   it("keeps the output dirs denied when a later config hook sets server.fs.deny", async () => {
     const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
     const platform: Plugin = {
