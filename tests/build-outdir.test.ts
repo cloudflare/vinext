@@ -790,6 +790,41 @@ describe("build.outDir", () => {
     }
   }, 180_000);
 
+  it("keeps the output dirs denied when a later config hook sets server.fs.deny", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    const platform: Plugin = {
+      name: "test:platform-outdirs",
+      config: () => ({ environments: { rsc: { build: { outDir: "worker" } } } }),
+    };
+    // Runs after vinext's post-ordered config hook. mergeConfig appends its
+    // entry to the list vinext set.
+    const lateDeny: Plugin = {
+      name: "test:late-deny",
+      enforce: "post",
+      config: { order: "post", handler: () => ({ server: { fs: { deny: ["late-deny.txt"] } } }) },
+    };
+    const server = await buildThenServe(fixtureDir, () => [
+      vinext({ appDir: fixtureDir }),
+      platform,
+      lateDeny,
+    ]);
+    try {
+      const baseUrl = await listen(server);
+      expect(server.config.server.fs.deny).toEqual(
+        expect.arrayContaining([".env", "**/.git/**", "late-deny.txt"]),
+      );
+      const files = ["dist", "worker"].flatMap((dir) =>
+        listFiles(path.join(fixtureDir, dir)).map((file) => `${dir}/${file}`),
+      );
+      expect(files).toEqual(expect.arrayContaining(["dist/server/BUILD_ID", "worker/index.js"]));
+      for (const file of files) {
+        expect((await fetch(`${baseUrl}/${file}`)).status, file).toBe(403);
+      }
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
   it("doesn't serve Nitro's build output from the dev server", async () => {
     const fixtureDir = await isolatedFixture(
       NITRO_PAGES_FIXTURE_SOURCE_DIR,

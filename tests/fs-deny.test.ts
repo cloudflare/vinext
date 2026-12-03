@@ -50,13 +50,26 @@ describe("getBuildOutputFsDeny", () => {
     },
   );
 
-  it("skips a directory the build would refuse", () => {
+  it("skips a directory whose glob would match the project or its sources", () => {
     expect(
       getBuildOutputFsDeny({
         root,
-        outputDirs: [".", "..", "app", "public/build"],
+        // Vite matches deny globs case-insensitively, and `@` matches any one
+        // character, so APP and ap@ would match app/ too.
+        outputDirs: [".", "..", "app", "public/build", "APP", "ap@", "ap@/build"],
         protectedDirs: { app: "app", public: "public" },
       }),
     ).toEqual([]);
+  });
+
+  it("keeps a directory beside the sources", () => {
+    const deny = getBuildOutputFsDeny({
+      root,
+      outputDirs: ["app-out", "ap"],
+      protectedDirs: { app: "app" },
+    });
+    expect(deny).toEqual(
+      expect.arrayContaining(["app-out", "ap"].map((dir) => `${toSlash(path.join(root, dir))}/**`)),
+    );
   });
 });

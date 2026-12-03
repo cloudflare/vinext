@@ -3118,7 +3118,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // hooks and before it resolves the server options, so the post-ordered
       // configEnvironment hook sees each environment's final output
       // directories (with build.outDir inherited) and adds them to the list
-      // the config hook set.
+      // the config hook set. A later post-ordered config hook that sets its
+      // own server.fs.deny replaces that list with a copy, so only the
+      // directories known in the config hook reach it.
       name: "vinext:dev-deny-build-output",
       apply: (_config, env) => env.command === "serve" && env.isPreview !== true,
       enforce: "post",
@@ -3139,6 +3141,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // `.output` by default, which its dev preset replaces.
             nitroOptions ? path.join(root, ".output") : undefined,
           ].filter((dir): dir is string => dir !== undefined);
+          // The environments' outDirs known now. A later config hook that sets
+          // its own server.fs.deny copies this list, so these stay in it.
+          for (const environment of Object.values(config.environments ?? {})) {
+            outputDirs.push(
+              ...resolveEnvironmentOutputDirs(root, {
+                outDir: environment?.build?.outDir ?? config.build?.outDir ?? "dist",
+                rolldownOptions:
+                  environment?.build?.rolldownOptions ?? config.build?.rolldownOptions,
+              }),
+            );
+          }
           config.server ??= {};
           config.server.fs ??= {};
           devFsDeny = config.server.fs.deny = copyFsDeny(config.server.fs.deny);
