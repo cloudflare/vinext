@@ -3100,6 +3100,91 @@ describe("buildPageElements", () => {
     }
   });
 
+  describe("with experimental.parallelRouteMetadata", () => {
+    // Next.js resolves an access fallback's head along the shown branch alone
+    // (metadata-parallel.tsx passes `resolution.selectedKeyPath`), with the
+    // nearest not-found file on that path.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/metadata-parallel.tsx
+    beforeEach(() => {
+      vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+    const layout = () =>
+      createSyntheticPageModule(({ children }: { children: React.ReactNode }) => children);
+    const notFoundTitled = (title: string) =>
+      ({
+        default: () => React.createElement("div", null, title),
+        metadata: { title },
+      }) as AppPageModule;
+
+    it("recovers children's not-found head without a slot's not-found", async () => {
+      const childrenNotFound = notFoundTitled("Children not found");
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          generateMetadata: () => notFound(),
+        } as AppPageModule,
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFound: childrenNotFound,
+        notFounds: [null, childrenNotFound],
+        notFoundTreePosition: 1,
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@side": {
+            name: "side",
+            notFound: notFoundTitled("Slot not found"),
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              metadata: { title: "Side" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Children not found" });
+    });
+
+    it("recovers a shown slot's not-found head from the not-found files at or above its owner", async () => {
+      const rootNotFound = notFoundTitled("Root not found");
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "item")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        // Only children's `[id]` directory has one below the slot's owner.
+        notFound: notFoundTitled("Item not found"),
+        notFounds: [rootNotFound, null],
+        notFoundTreePosition: 2,
+        routeSegments: ["dash", "[id]"],
+        pattern: "/dash/[id]",
+        slots: {
+          "@side": {
+            name: "side",
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: { id: "1" }, routePath: "/dash/1" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+    });
+  });
+
   it("routes html-limited bot metadata errors through an unsuspended outlet", async () => {
     // Ported from Next.js metadata tag/outlet behavior:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/metadata.tsx

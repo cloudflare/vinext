@@ -3377,7 +3377,8 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     });
     await prepared.metadata;
     const shown = calls.find((call) => call.routes.includes(slotImage));
-    expect(shown?.params).toMatchObject({ slotId: "x" });
+    // Next.js's tree forks at the slot's owner, before children's `[id]`.
+    expect(shown?.params).toEqual({ slotId: "x" });
   });
 
   it("resolves an unmatched slot's default.tsx without the slot directory's files", async () => {

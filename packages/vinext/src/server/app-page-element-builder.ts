@@ -781,6 +781,40 @@ export async function buildPageElements<
   // tags and its error outlet share one resolution, and the cache() loaders it
   // calls share their values with the page. A separate render (a PPR warm-up,
   // a revalidation) gets its own.
+  // With parallelRouteMetadata, Next.js resolves an access fallback's head
+  // along the shown branch alone (`selectedKeyPath`): children's own, or the
+  // layouts down to the shown slot's owner, its not-found files at or above
+  // it, and the slot's branch.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/metadata-parallel.tsx
+  const resolveShownBranchNotFoundPlan = (shownIndex: number | undefined) => {
+    if (shownIndex === undefined) return null;
+    if (shownIndex === -1) {
+      return {
+        parallelBranches: [],
+        params: effectiveParams,
+        primaryParallelBranch: null,
+        rootNotFoundModule,
+        route,
+      };
+    }
+    const slotKey = headParallelRouteInputs[shownIndex]?.slotKey;
+    const shownSlot = slotKey
+      ? resolveInterceptionSourceHead({
+          interceptSlotKey: slotKey,
+          parallelRouteHeadInputs: headParallelRouteInputs,
+          route,
+        })
+      : null;
+    return shownSlot
+      ? {
+          parallelBranches: [],
+          params: effectiveParams,
+          primaryParallelBranch: shownSlot.interceptInput,
+          rootNotFoundModule,
+          route: shownSlot.notFoundRoute,
+        }
+      : null;
+  };
   const resolveHead = cache(
     (): AppPageRouteHead & {
       interceptOutlet: Promise<null>;
@@ -805,13 +839,13 @@ export async function buildPageElements<
                   rootNotFoundModule,
                   route: retainedSourceHead.notFoundRoute,
                 }
-              : {
+              : (resolveShownBranchNotFoundPlan(preparedHead.shownParallelRouteIndex) ?? {
                   parallelBranches: headParallelRouteInputs,
                   params: effectiveParams,
                   primaryParallelBranch: primaryParallelRouteHeadInput,
                   rootNotFoundModule,
                   route,
-                },
+                }),
           ),
         pathname: routePath,
         routePath: route.pattern,

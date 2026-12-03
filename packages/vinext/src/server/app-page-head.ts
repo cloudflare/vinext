@@ -117,8 +117,11 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
    * segment replaces the slot's directory, its layout and files included.
    */
   defaultPageModule?: TModule | null;
-  /** The params `defaultPageModule` sees: its owner's, as Next.js's `__DEFAULT__` segment adds none. */
-  defaultPageParams?: AppPageParams | null;
+  /**
+   * The params down to the slot's owner, which Next.js's tree forks at: a
+   * `__DEFAULT__` segment's and, below the slot's own, its files'.
+   */
+  ownerParams?: AppPageParams | null;
   pageModule?: TModule | null;
   params?: AppPageParams | null;
   routeSegments?: readonly string[] | null;
@@ -310,6 +313,13 @@ export type PreparedAppPageHead = Omit<ResolveAppPageHeadResult, "metadata" | "v
    * the route's branch alone. Null otherwise.
    */
   slotErrors: readonly Promise<null>[] | null;
+  /**
+   * With `parallelRouteMetadata`, the branch the head shows: -1 for the
+   * route's, else its index in `parallelRoutes`. Like Next.js's
+   * `selectedKeyPath`, an access fallback's head resolves along it. Unset
+   * otherwise.
+   */
+  shownParallelRouteIndex?: number;
   viewport: Promise<ResolvedViewport>;
 };
 
@@ -660,9 +670,8 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
               ),
             }),
         layoutTreePositions,
-        ...(slot.page || !slot.default
-          ? {}
-          : { defaultPageModule: slot.default, defaultPageParams: ownerParams }),
+        ...(slot.page || !slot.default ? {} : { defaultPageModule: slot.default }),
+        ownerParams,
         pageModule: slot.page,
         params: slotParams,
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
@@ -1277,7 +1286,7 @@ function createDefaultHeadBranch<TModule extends AppPageHeadModule>(
             ),
             defaultPage: true,
             page: true,
-            params: parallelRoute.defaultPageParams ?? parallelRoute.params ?? fallbackParams,
+            params: parallelRoute.ownerParams ?? parallelRoute.params ?? fallbackParams,
             slotTreePosition: 0,
           },
         ]
@@ -1881,11 +1890,13 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
   const { layoutInputs, options, plan, route, slots } = input;
   const { applyFileBasedMetadata } = options;
   const routeFileParams = options.fileMetadataParams ?? options.params;
-  // A slot's modules and files see its own params, its owner's included.
-  const branchFileParams = (index: number): AppPageParams =>
-    index === 0
-      ? routeFileParams
-      : { ...routeFileParams, ...options.parallelRoutes?.[index - 1]?.params };
+  // A slot's files see its owner's params and its own, as Next.js's tree
+  // forks at the owner, before children's dynamic segments.
+  const branchFileParams = (index: number): AppPageParams => {
+    if (index === 0) return routeFileParams;
+    const parallelRoute = options.parallelRoutes?.[index - 1];
+    return { ...(parallelRoute?.ownerParams ?? routeFileParams), ...parallelRoute?.params };
+  };
   // A branch's files apply along its own directories, not the route's.
   const branchFileSegments = (index: number): readonly string[] =>
     plan.branchDirectories[index] ??
@@ -2046,6 +2057,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     metadata,
     pageSearchParams: input.pageSearchParams,
     routeErrors: branchErrors(0),
+    shownParallelRouteIndex: plan.selected,
     slotErrors: slots.map((_, index) => branchErrors(index + 1)),
     viewport,
   };
