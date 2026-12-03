@@ -229,7 +229,7 @@ function createLoadPlugin(
           break;
         }
         if (moduleType === "ecmascript" || moduleType === "typescript") {
-          const result = await transformWithOxc(content.toString("utf8"), file, {
+          const result = await transformWithOxc(decodeUtf8(content, file), file, {
             lang: moduleType === "typescript" ? "ts" : "jsx",
             jsx: { runtime: "automatic" },
             sourcemap: true,
@@ -332,17 +332,11 @@ function typedModule(
 ): { code: string; moduleType: "js" } | null {
   switch (type) {
     case "raw":
-    case "text": {
-      // Like Turbopack's strict `to_str()`, invalid UTF-8 fails the module
-      // instead of decoding to U+FFFD.
-      let text: string;
-      try {
-        text = UTF8_STRICT.decode(content);
-      } catch (error) {
-        throw new Error(`[vinext] ${file} is not valid UTF-8`, { cause: error });
-      }
-      return { code: `export default ${JSON.stringify(text)};`, moduleType: "js" };
-    }
+    case "text":
+      return {
+        code: `export default ${JSON.stringify(decodeUtf8(content, file))};`,
+        moduleType: "js",
+      };
     case "bytes":
       return {
         code:
@@ -351,7 +345,7 @@ function typedModule(
         moduleType: "js",
       };
     case "json":
-      return jsonModule(content.toString("utf8"), file);
+      return jsonModule(decodeUtf8(content, file), file);
     case "asset":
       // A URL the client build emits the file under, like a static image.
       return {
@@ -371,6 +365,18 @@ function loaderRequest(entry: LoaderEntry): string {
 }
 
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * A module type's source as text. Like Turbopack's strict UTF-8 reads, invalid
+ * UTF-8 fails the module instead of decoding to U+FFFD.
+ */
+function decodeUtf8(content: Buffer, file: string): string {
+  try {
+    return UTF8_STRICT.decode(content);
+  } catch (error) {
+    throw new Error(`[vinext] ${file} is not valid UTF-8`, { cause: error });
+  }
+}
 
 const EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;
 

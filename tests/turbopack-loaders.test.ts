@@ -163,6 +163,10 @@ describe("turbopack.rules loaders in development", () => {
     await expect(client.transformRequest("/app/invalid-utf8.notes")).rejects.toThrow(
       "is not valid UTF-8",
     );
+    // A lossy decode would turn this JSON into valid JSON with U+FFFD.
+    await expect(client.transformRequest("/app/invalid-utf8.conf")).rejects.toThrow(
+      "is not valid UTF-8",
+    );
     // `getLogger().error()` fails the module, as in Turbopack.
     await expect(client.transformRequest("/app/unused.logged.js")).rejects.toThrow(
       "logged failure",
