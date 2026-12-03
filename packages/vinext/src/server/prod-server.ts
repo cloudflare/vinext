@@ -260,9 +260,10 @@ export async function importServerEntryModule(entryPath: string): Promise<any> {
   );
 }
 
-// Next.js copies at most this much of a request body for middleware
-// (`body-streams.ts` `DEFAULT_BODY_CLONE_SIZE_LIMIT`), then ends the copy.
-const MAX_REQUEST_BODY_AFTER_RESPONSE = 10 * 1024 * 1024;
+// After the response finishes, at most this much of a request body waits
+// unread before it is discarded. Next.js holds as much for its middleware copy
+// (`body-streams.ts` `DEFAULT_BODY_CLONE_SIZE_LIMIT`).
+const MAX_UNREAD_REQUEST_BODY_AFTER_RESPONSE = 10 * 1024 * 1024;
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
 export function readNodeStream(
@@ -271,10 +272,11 @@ export function readNodeStream(
 ): ReadableStream<Uint8Array> {
   let cancelled = false;
   let responseFinished = false;
-  let bytesRead = 0;
+  // Bytes enqueued since the queue was last empty (pull runs when it empties).
+  let unreadBytes = 0;
   let cleanup = () => {};
 
-  const stream = new ReadableStream<Uint8Array>({
+  const stream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>({
     start(controller) {
       cleanup = () => {
         req.off("data", onData);
@@ -282,19 +284,19 @@ export function readNodeStream(
         req.off("error", onError);
         res?.off("finish", onResponseFinish);
       };
-      // Past the limit, end the body like Next.js ends its copy, and let the
-      // still-flowing request drop the rest.
-      const endAtLimit = () => {
+      // Drop the rest of the body the way Node does for one nothing consumes:
+      // the request keeps flowing with no listener left to keep its data.
+      const discard = () => {
         cancelled = true;
         cleanup();
-        controller.close();
+        controller.error(new Error("The request body was discarded after the response finished"));
         req.resume();
       };
       const onData = (chunk: Buffer) => {
         if (cancelled) return;
-        bytesRead += chunk.byteLength;
-        if (responseFinished && bytesRead > MAX_REQUEST_BODY_AFTER_RESPONSE) {
-          endAtLimit();
+        unreadBytes += chunk.byteLength;
+        if (responseFinished && unreadBytes > MAX_UNREAD_REQUEST_BODY_AFTER_RESPONSE) {
+          discard();
           return;
         }
         controller.enqueue(new Uint8Array(chunk));
@@ -308,22 +310,21 @@ export function readNodeStream(
         cleanup();
         if (!cancelled) controller.error(error);
       };
-      // Node discards a body nothing consumed once the response finishes
+      // Node discards a body nothing consumes once the response finishes
       // (`req._dump()`), but these listeners count as a consumer, so a body
       // still paused for backpressure would hold back the next request on a
-      // keep-alive connection. Like Next.js, which copies the body into its
-      // middleware clone without backpressure, read the rest in flowing mode:
-      // whoever still holds a branch (middleware `waitUntil()` work) gets it,
-      // and a cancelled stream drops it. Like Next.js's copy, it holds no more
-      // than MAX_REQUEST_BODY_AFTER_RESPONSE, so an abandoned upload can't grow
-      // without bound.
+      // keep-alive connection. Discard it when no one holds the stream, as
+      // Node does. Otherwise read the rest in flowing mode, as Next.js feeds
+      // its middleware copy: a reader that keeps up (an early-responding API
+      // route, middleware `waitUntil()` work) still gets all of it, and a
+      // branch no one pulls is discarded once its unread bytes pass the limit.
       const onResponseFinish = () => {
         if (cancelled || req.readableEnded) return;
-        responseFinished = true;
-        if (bytesRead > MAX_REQUEST_BODY_AFTER_RESPONSE) {
-          endAtLimit();
+        if (!stream.locked) {
+          discard();
           return;
         }
+        responseFinished = true;
         req.resume();
       };
 
@@ -334,6 +335,7 @@ export function readNodeStream(
       req.pause();
     },
     pull() {
+      unreadBytes = 0;
       if (!cancelled) req.resume();
     },
     cancel() {
