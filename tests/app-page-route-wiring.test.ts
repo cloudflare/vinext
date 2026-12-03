@@ -1665,9 +1665,9 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: null,
     });
 
-    // Like Next.js's OuterLayoutRouter, the slot's entry holds its own copy,
-    // so an error caught there leaves the slot's hidden entries mounted. The
-    // copy outside catches the slot's own root layout.
+    // Next.js's loader puts a virtual `(__SLOT__)` segment above the slot's
+    // own segments, and the owner's boundary sits in its entry, outside the
+    // slot's entry lists.
     const spine: string[] = [];
     findElement(elements[AppElementsWire.encodeSlotId("sidebar", "/")], (element) => {
       const typeName = getElementTypeName(element.type);
@@ -1678,7 +1678,7 @@ describe("app page route wiring helpers", () => {
       }
       return false;
     });
-    expect(spine).toEqual(["OwnerError", "entry", "OwnerError"]);
+    expect(spine).toEqual(["OwnerError", "entry"]);
   });
 
   it("applies the nearest loading boundary above a named-slot owner", () => {

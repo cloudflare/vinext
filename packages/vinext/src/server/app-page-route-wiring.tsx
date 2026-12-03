@@ -1982,27 +1982,6 @@ export function buildAppPageElements<
     // A slot's default.tsx renders without the slot directory's error.tsx,
     // like its other error files, so its errors reach the owner's boundary.
     const slotErrorComponent = overrideOrPageComponent ? getErrorBoundaryExport(slot.error) : null;
-    // Next.js passes a segment's error.tsx to the LayoutRouter of every
-    // parallel route of that segment, not only `children`, so the owning
-    // segment's error boundary catches a named slot's errors inside the
-    // layout rendering it. Only its not-found, forbidden and unauthorized
-    // files are reserved for `children`. Like Next.js's OuterLayoutRouter,
-    // each entry of the slot's first level holds its own copy, so an error
-    // caught in one entry leaves the hidden entries mounted.
-    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
-    const ownerErrorComponent = getErrorBoundaryExport(
-      errorEntriesByTreePosition.get(ownerTreePosition)?.errorModule ??
-        layoutEntriesByTreePosition.get(ownerTreePosition)?.errorModule,
-    );
-    const wrapInOwnerErrorBoundary = (element: ReactNode): ReactNode =>
-      ownerErrorComponent ? (
-        <ErrorBoundary resetKey={slotResetKey} fallback={ownerErrorComponent}>
-          {element}
-        </ErrorBoundary>
-      ) : (
-        element
-      );
-    const firstBfcacheSegment = nestedBfcacheSegments[0];
     const branchTreePositions = Array.from(
       new Set([
         ...branchLayouts.keys(),
@@ -2092,9 +2071,6 @@ export function buildAppPageElements<
         (segment) => segment.treePosition === treePosition,
       );
       if (nestedBfcacheSegment) {
-        if (nestedBfcacheSegment === firstBfcacheSegment) {
-          slotElement = wrapInOwnerErrorBoundary(slotElement);
-        }
         slotElement = (
           <BfcacheSegmentBoundary
             id={nestedBfcacheSegment.id}
@@ -2133,7 +2109,7 @@ export function buildAppPageElements<
           id={unalignedBfcacheSegment.id}
           stateKey={unalignedBfcacheSegment.stateKey}
         >
-          {wrapInOwnerErrorBoundary(slotElement)}
+          {slotElement}
         </BfcacheSegmentBoundary>
       );
     }
@@ -2166,7 +2142,20 @@ export function buildAppPageElements<
       );
     }
 
-    // The copy outside the slot's entries catches the slot's own root layout.
+    // Next.js passes a segment's error.tsx to the LayoutRouter of every
+    // parallel route of that segment, not only `children`, so the owning
+    // segment's error boundary catches a named slot's errors inside the
+    // layout rendering it. Only its not-found, forbidden and unauthorized
+    // files are reserved for `children`. Next.js's loader puts a virtual
+    // `(__SLOT__)` segment above the slot's own segments, and the boundary
+    // sits in that segment's entry, so it wraps the slot's entry lists: an
+    // error it catches unmounts their hidden entries too.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+    const ownerErrorComponent = getErrorBoundaryExport(
+      errorEntriesByTreePosition.get(ownerTreePosition)?.errorModule ??
+        layoutEntriesByTreePosition.get(ownerTreePosition)?.errorModule,
+    );
     if (ownerErrorComponent) {
       slotElement = (
         <ErrorBoundary resetKey={slotResetKey} fallback={ownerErrorComponent}>
