@@ -63,14 +63,15 @@ export default {
       ],
       // A loader rule takes images from the static image import
       // (webpack-loader-set-environment-variable). The loader takes an
-      // absolute path there.
+      // absolute path there. The asset rule comes first, so it wins over the
+      // `*.svg` loader rule (webpack-loader-module-type).
       "*.asset.svg": { type: "asset" },
       "*.svg": { as: "*.js", loaders: [path.join(import.meta.dirname, "loaders/svg.cjs")] },
       // A rule that makes MDX a script takes it from the MDX compiler.
       "*.mdx": { loaders: ["./loaders/text.cjs"], as: "*.js" },
       // Module types (webpack-loader-module-type, import-meta-glob-text-type).
-      // The svg rule comes first, so it wins over the `*.svg` loader rule.
       "*.data": { type: "bytes" },
+      "*.conf": { type: "json" },
       "*.md": { type: "raw" },
       "*.notes": { type: "text" },
       // Turbopack globs: `*` matches dotfiles, `{a,b}` alternatives.

@@ -60,6 +60,8 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "json")).toBe('{"name":"vinext","kind":"loader"}');
   // Turbopack's JSON modules are webpack-compatible CommonJS: keys are named exports.
   expect(textOf(html, "json-named")).toBe("vinext");
+  expect(textOf(html, "json-type")).toBe('{"site":"vinext","typed":true}');
+  expect(textOf(html, "json-type-named")).toBe("vinext");
   expect(textOf(html, "svg-url")).toMatch(
     mode === "production"
       ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg$/

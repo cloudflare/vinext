@@ -27,6 +27,7 @@ import stub from "./stub.js?test=hi";
 import "./styles.tint.css";
 // @ts-expect-error -- module made by a loader
 import settings, { name as settingsName } from "./settings.kv";
+import site, { site as siteName } from "./site.conf";
 // @ts-expect-error -- module made by a loader
 import rawWords from "./data.words?raw";
 // @ts-expect-error -- module made by a loader
@@ -74,6 +75,8 @@ export default function Page() {
       <p id="dotfile">{hidden}</p>
       <p id="json">{JSON.stringify(settings)}</p>
       <p id="json-named">{settingsName}</p>
+      <p id="json-type">{JSON.stringify(site)}</p>
+      <p id="json-type-named">{siteName}</p>
       <p className="tinted">tinted</p>
     </main>
   );

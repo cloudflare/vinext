@@ -237,7 +237,15 @@ function createLoadPlugin(
         const typed = moduleType && typedModule(moduleType, content, file);
         if (typed) {
           retypedModules.add(retypedKey);
-          if (moduleType === "asset") onAsset(id, file);
+          if (moduleType === "asset") {
+            if (ran) {
+              this.warn(
+                `[vinext] ${path.relative(root, file)}: a \`type: "asset"\` rule emits the file ` +
+                  "on disk, not the output of the loaders before it.",
+              );
+            }
+            onAsset(id, file);
+          }
           return typed;
         }
         if (!ran) return null;
@@ -318,7 +326,7 @@ function typedModule(
   type: string,
   content: Buffer,
   file: string,
-): { code: string; moduleType: "js" | "json" } | null {
+): { code: string; moduleType: "js" } | null {
   switch (type) {
     case "raw":
     case "text":
@@ -334,7 +342,7 @@ function typedModule(
         moduleType: "js",
       };
     case "json":
-      return { code: content.toString("utf8"), moduleType: "json" };
+      return jsonModule(content.toString("utf8"), file);
     case "asset":
       // A URL the client build emits the file under, like a static image.
       return {
