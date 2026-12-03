@@ -1251,6 +1251,33 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
       await expect(page.locator("#loaded")).toHaveText("slow");
       await expectInputToKeepFocus(page, "");
     });
+
+    test("keeps showing the current content when a hash-only navigation follows", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      const showedFallback = await page.evaluate(async () => {
+        const router = window.next?.router;
+        if (!router) throw new Error("window.next.router is not installed");
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        window.history.replaceState(null, "", "?q=hash");
+        // Changes only the hash, so the URL above keeps rendering.
+        void router.push("#target", { scroll: false });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("hash");
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=hash#target`);
+      await expectInputToKeepFocus(page, "");
+    });
   });
 
   test("a shallow replaceState that discards a pending navigation keeps the visible params", async ({

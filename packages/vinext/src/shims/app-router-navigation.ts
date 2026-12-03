@@ -2331,7 +2331,9 @@ export async function navigateClientSide(
     clearAppRouterScrollIntent();
     commitHashOnlyHistoryState(fullHref, earlyIntent.mode, earlyIntent.scroll);
     clearAppNavigationFailureTarget(fullHref);
-    commitClientNavigationState();
+    // Only the hash changed, so a URL still rendering from a raw history
+    // write keeps rendering in its Transition, as for a state-only write.
+    if (!isHistoryUrlRenderPending()) commitClientNavigationState();
     if (earlyIntent.scroll) {
       scrollToHashTarget(earlyIntent.hash);
     }
