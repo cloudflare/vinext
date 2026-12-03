@@ -269,7 +269,7 @@ describe("Next.js deploy harness", () => {
 
     expect(script).toContain('if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then');
     expect(script).toContain(
-      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1',
+      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force ${INIT_INSTALL_ARGS} >> "${BUILD_LOG}" 2>&1',
     );
     expect(script).toContain('"${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1');
     expect(script).toContain(
@@ -315,6 +315,11 @@ describe("Next.js deploy harness", () => {
     expect(enterProject).toBeLessThan(script.indexOf('"${VINEXT_BIN}" init'));
     expect(script).toContain('BUILD_LOG="${TEST_APP_DIR}/.vinext-deploy-build.log"');
     expect(script).toContain('PID_FILE="${TEST_APP_DIR}/.vinext-deploy-server.pid"');
+    // vinext init must not install published packages over the harness's.
+    expect(script).toMatch(
+      /if \[ "\$\{PROJECT_DIR\}" != "\." \]; then\n\s+INIT_INSTALL_ARGS="--no-install"/,
+    );
+    expect(script).toContain("--force --prerender ${INIT_INSTALL_ARGS} >>");
   });
 
   it("falls back to the historical commit when old bundles have no build ID", () => {
