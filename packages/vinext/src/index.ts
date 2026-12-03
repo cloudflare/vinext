@@ -300,6 +300,7 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import { createForeignTypeScriptPlugin } from "./plugins/foreign-typescript.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
@@ -9366,6 +9367,12 @@ export const loadServerActionClient = ${
     // IDs through Vite's build manifest so it can emit boundary-scoped preload
     // hints with the request CSP nonce.
     createDynamicPreloadMetadataPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
+    // Fail the build on TypeScript in a dependency outside transpilePackages,
+    // like next build — see src/plugins/foreign-typescript.ts
+    createForeignTypeScriptPlugin({
+      getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+      getServerExternalPackages: () => resolvedServerExternalPackages,
+    }),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
     // Expand Webpack's build-time `require.context(...)` into a static module
