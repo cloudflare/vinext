@@ -562,7 +562,7 @@ describe("appRouter - route discovery", () => {
       () => null,
       (caught: unknown) => caught,
     );
-    expect(String(error)).not.toContain("two parallel pages");
+    expect(String(error)).toContain("two routes that resolve to the same path");
   });
 
   it("treats a static folder ending in + as a page segment, not a catch-all", async () => {
@@ -605,7 +605,7 @@ describe("appRouter - route discovery", () => {
       () => null,
       (caught: unknown) => caught,
     );
-    expect(String(error)).not.toContain("two parallel pages");
+    expect(String(error)).toContain("two routes that resolve to the same path");
   });
 
   it.each([
@@ -625,7 +625,7 @@ describe("appRouter - route discovery", () => {
       () => null,
       (caught: unknown) => caught,
     );
-    expect(String(error)).not.toContain("two parallel pages");
+    expect(String(error)).toContain("two routes that resolve to the same path");
   });
 
   it("names the first two of several conflicting pages in code point order", async () => {
