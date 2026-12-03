@@ -99,13 +99,22 @@ function pagesRouterPagePath(
   return page.endsWith("/index") ? page.slice(0, -"/index".length) : page;
 }
 
+// Next's fileExists(path, FileType.File) (lib/file-exists.ts): only a missing
+// path counts as "not a file"; other filesystem errors fail the build.
 function isFile(filePath: string): boolean {
   try {
     return statSync(filePath).isFile();
-  } catch {
-    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENAMETOOLONG") return false;
+    throw error;
   }
 }
+
+// A Pages Router build always maps these framework pages, using Next's
+// defaults when the app has no file for them (createPagesMapping in
+// build/route-discovery.ts), so the conflict check covers them too.
+const FRAMEWORK_PAGES = ["/_app", "/_error", "/_document"] as const;
 
 /**
  * Next.js fails `next build` when a Pages Router page and a file in `public/`
@@ -120,9 +129,13 @@ export function assertNoPublicPageConflicts({
 }: PublicPageConflictOptions): void {
   if (!publicDir) return;
 
+  if (pageFiles.length === 0) return;
+  const pages = [
+    ...FRAMEWORK_PAGES,
+    ...pageFiles.map((file) => pagesRouterPagePath(pagesDir, file, stripExtension)),
+  ];
   const conflicts: string[] = [];
-  for (const file of pageFiles) {
-    const page = pagesRouterPagePath(pagesDir, file, stripExtension);
+  for (const page of pages) {
     if (isFile(path.join(publicDir, page === "/" ? "/index" : page))) {
       conflicts.push(page);
     }

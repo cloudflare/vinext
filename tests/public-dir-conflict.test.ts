@@ -324,6 +324,29 @@ describe("Pages Router page and public file conflicts", () => {
     expect(message.split("\n").slice(1).sort()).toEqual(["/another/conflict", "/hello"]);
   }, 60_000);
 
+  it("checks the framework pages every Pages Router build maps", async () => {
+    // createPagesMapping always adds /_app, /_error and /_document.
+    await expect(
+      buildPagesFixture(
+        path.resolve(import.meta.dirname, "fixtures/pages-public-framework-page-conflict"),
+      ),
+    ).rejects.toThrow(
+      "Conflicting public and page file was found. https://nextjs.org/docs/messages/conflicting-public-file-page\n/_app",
+    );
+  }, 60_000);
+
+  it("fails on filesystem errors other than a missing file, like Next's fileExists", () => {
+    // public/hello is a file, so stat(public/hello/world) fails with ENOTDIR.
+    expect(() =>
+      assertNoPublicPageConflicts({
+        publicDir: path.join(fixtureDir, "public"),
+        pagesDir: path.join(fixtureDir, "pages"),
+        pageFiles: [path.join(fixtureDir, "pages/hello/world.js")],
+        stripExtension: (file) => file.replace(/\.js$/, ""),
+      }),
+    ).toThrow(/ENOTDIR/);
+  });
+
   it("names a single conflict in the singular", () => {
     expect(() =>
       assertNoPublicPageConflicts({
