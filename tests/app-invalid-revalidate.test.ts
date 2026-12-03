@@ -11,10 +11,11 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   appSegmentRoute,
   findInvalidRevalidateValue,
+  invalidRevalidateMessage,
   isAppSegmentConfigFile,
 } from "../packages/vinext/src/plugins/app-segment-revalidate-validation.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
-import { buildAppFixture } from "./helpers.js";
+import { buildAppFixture, startFixtureServer } from "./helpers.js";
 
 function fixtureDir(name: string): string {
   return path.resolve(import.meta.dirname, "fixtures", name);
@@ -32,25 +33,67 @@ describe("app segment revalidate validation", () => {
     ["an empty array", "export const revalidate = []", []],
     ["an array of literals", 'export const revalidate = [1, "2"]', [1, "2"]],
     ["an object", "export const revalidate = { seconds: 60 }", { seconds: 60 }],
-    ["a regular expression", "export const revalidate = /x/", {}],
+    ["a regular expression", "export const revalidate = /x/", /x/],
     ["a string with a type assertion", 'export const revalidate = "1" as unknown as number', "1"],
-  ])("reports %s", (_name, source, value) => {
-    expect(findInvalidRevalidateValue(source, "/app/page.tsx")).toEqual({ value });
+    ["a const holding a string", 'const value = "1"; export const revalidate = value', "1"],
+    ["a chain of consts", 'const a = "1"; const b = a; export const revalidate = b', "1"],
+    ["an export specifier", 'const value = "1"; export { value as revalidate }', "1"],
+    ["a local export specifier", 'const revalidate = "1"; export { revalidate }', "1"],
+    ["an array holding a const", 'const s = "1"; export const revalidate = [s]', ["1"]],
+  ])("reports %s in build and dev", (_name, source, value) => {
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "build")).toEqual({ value });
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "dev")).toEqual({ value });
+  });
+
+  // zod's int().nonnegative() rejects these in `next build`; the dev
+  // server's validateRevalidate() accepts them.
+  it.each([
+    ["Infinity", "export const revalidate = Infinity", Infinity],
+    ["a fraction", "export const revalidate = 1.5", 1.5],
+    ["a number between -1 and 0", "export const revalidate = -0.5", -0.5],
+  ])("reports %s only in a build", (_name, source, value) => {
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "build")).toEqual({ value });
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "dev")).toBeNull();
   });
 
   it.each([
     ["a number", "export const revalidate = 60"],
     ["zero", "export const revalidate = 0"],
+    ["minus zero", "export const revalidate = -0"],
     ["false", "export const revalidate = false"],
-    ["Infinity", "export const revalidate = Infinity"],
-    ["a fraction", "export const revalidate = 1.5"],
-    ["a number between -1 and 0", "export const revalidate = -0.5"],
-    ["an array with a computed element", "const s = 1; export const revalidate = [s]"],
-    ["a computed value", "const seconds = 60; export const revalidate = seconds"],
+    ["a const holding a number", "const seconds = 60; export const revalidate = seconds"],
+    ["a local named NaN", "const NaN = 60; export const revalidate = NaN"],
+    ["an imported Infinity", 'import { Infinity } from "./x"; export const revalidate = -Infinity'],
+    ["a let binding", 'let value = "1"; export const revalidate = value'],
+    ["a function binding", "function value() {} export const revalidate = value"],
+    ["a computed value", "export const revalidate = 60 * 60"],
+    ["a re-export", 'export { revalidate } from "./config"'],
     ["no export", 'const revalidate = "1"'],
     ["a let export", 'export let revalidate = "1"'],
   ])("leaves %s alone", (_name, source) => {
-    expect(findInvalidRevalidateValue(source, "/app/page.tsx")).toBeNull();
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "build")).toBeNull();
+    expect(findInvalidRevalidateValue(source, "/app/page.tsx", "dev")).toBeNull();
+  });
+
+  it("reads compiled MDX as JavaScript", () => {
+    const compiled =
+      'import { jsx as _jsx } from "react/jsx-runtime";\nexport const revalidate = "1";';
+    expect(findInvalidRevalidateValue(compiled, "/app/page.mdx", "build")).toEqual({ value: "1" });
+  });
+
+  it("uses each check's message", () => {
+    expect(invalidRevalidateMessage("1", "/", "dev")).toBe(
+      'Invalid revalidate value "1" on "/", must be a non-negative number or false',
+    );
+    expect(invalidRevalidateMessage("1", "/", "build")).toBe(
+      'Invalid segment configuration options detected for "/". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: Invalid revalidate value "1" on "/", must be a non-negative number or false at "revalidate"',
+    );
+    // Matches next@16's zod output: JSON prints Infinity as null, and -0.5
+    // fails both int() and nonnegative().
+    expect(invalidRevalidateMessage(Infinity, "/", "build")).toContain(
+      'Invalid revalidate value null on "/"',
+    );
+    expect(invalidRevalidateMessage(-0.5, "/", "build").split("; ")).toHaveLength(2);
   });
 
   it("names the segment's route without groups or slots", () => {
@@ -88,5 +131,25 @@ describe("app segment revalidate validation", () => {
     await expect(buildAppFixture(fixtureDir("app-invalid-revalidate-layout"))).rejects.toThrow(
       'Invalid revalidate value "1" on "/", must be a non-negative number or false',
     );
+  }, 60_000);
+
+  it("fails the build for an invalid MDX page revalidate", async () => {
+    await expect(buildAppFixture(fixtureDir("app-invalid-revalidate-mdx"))).rejects.toThrow(
+      'Invalid revalidate value "1" on "/", must be a non-negative number or false',
+    );
+  }, 60_000);
+
+  it("reports the dev message when the dev server loads the page", async () => {
+    const root = fixtureDir("app-invalid-revalidate-page");
+    const { server } = await startFixtureServer(root, { listen: false });
+    try {
+      await expect(
+        server.environments.rsc.transformRequest(path.join(root, "app", "page.tsx")),
+      ).rejects.toThrow(
+        /^Invalid revalidate value "1" on "\/", must be a non-negative number or false$/,
+      );
+    } finally {
+      await server.close();
+    }
   }, 60_000);
 });

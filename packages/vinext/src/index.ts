@@ -294,6 +294,7 @@ import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-mo
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import {
   isAppSegmentConfigFile,
+  MDX_MODULE_ID_RE,
   REVALIDATE_EXPORT_CANDIDATE_RE,
   validateAppSegmentRevalidate,
 } from "./plugins/app-segment-revalidate-validation.js";
@@ -2425,6 +2426,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     modulePath.startsWith(`${pagesDir}/`) ||
     modulePath === canonicalPagesDir ||
     modulePath.startsWith(`${canonicalPagesDir}/`);
+  const validateAppSegmentRevalidateModule = (
+    code: string,
+    id: string,
+    command: "build" | "serve",
+  ): void => {
+    if (!hasAppDir) return;
+    const modulePath = stripViteModuleQuery(id);
+    if (!isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) return;
+    validateAppSegmentRevalidate(code, appDir, modulePath, command === "build" ? "build" : "dev");
+  };
+
   const isApiPage = (canonicalId: string): boolean => {
     const relativePath = fileMatcher.stripExtension(canonicalId.slice(canonicalPagesDir.length));
     return relativePath === "/api" || relativePath.startsWith("/api/");
@@ -8626,20 +8638,33 @@ export const loadServerActionClient = ${
     },
     // Next.js rejects an invalid segment `revalidate` while collecting page
     // data in `next build` and while rendering in dev. Static values are
-    // checked here, so both a build and the dev server report them.
+    // checked here, so both a build and the dev server report them. Scripts
+    // are read before other transforms; MDX pages after an MDX plugin
+    // (vinext's own or the user's) has compiled them.
     {
       name: "vinext:validate-app-segment-revalidate",
       enforce: "pre",
       transform: {
         filter: {
-          id: { exclude: VIRTUAL_MODULE_ID_RE },
+          id: { exclude: [VIRTUAL_MODULE_ID_RE, MDX_MODULE_ID_RE] },
           code: REVALIDATE_EXPORT_CANDIDATE_RE,
         },
         handler(code, id) {
-          if (!hasAppDir) return null;
-          const modulePath = stripViteModuleQuery(id);
-          if (!isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) return null;
-          validateAppSegmentRevalidate(code, appDir, modulePath);
+          validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+          return null;
+        },
+      },
+    },
+    {
+      name: "vinext:validate-app-segment-revalidate-mdx",
+      transform: {
+        order: "post",
+        filter: {
+          id: { include: MDX_MODULE_ID_RE, exclude: VIRTUAL_MODULE_ID_RE },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        handler(code, id) {
+          validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
           return null;
         },
       },
