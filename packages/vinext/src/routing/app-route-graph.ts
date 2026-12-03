@@ -1228,15 +1228,28 @@ function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): vo
       .join("/");
     let pages = pagesByAppPath.get(appPath);
     if (!pages) pagesByAppPath.set(appPath, (pages = new Map()));
-    pages.set(route.pagePath, segments);
+    // Keyed by folder, so overlapping pageExtensions (`page.tsx` and
+    // `page.page.tsx` in one folder) count as one page.
+    pages.set(segments.join("/"), segments);
   }
 
   // Turbopack walks each folder's subfolders in code point order and names
   // the first page it reached and the next one at the same path.
   let conflict: string[][] | null = null;
   for (const pages of pagesByAppPath.values()) {
-    if (pages.size < 2) continue;
-    const [first, second] = [...pages.values()].sort(compareSegmentPaths);
+    // Turbopack compares pages reached through sibling subfolders, never a
+    // folder's own page, so drop a page with another one below it (reached
+    // through route groups only), as in `page.tsx` and `(group)/page.tsx`.
+    const candidates = [...pages.values()];
+    const siblings = candidates.filter(
+      (page) =>
+        !candidates.some(
+          (other) =>
+            other.length > page.length && page.every((segment, index) => other[index] === segment),
+        ),
+    );
+    if (siblings.length < 2) continue;
+    const [first, second] = siblings.sort(compareSegmentPaths);
     if (!conflict || compareSegmentPaths(first, conflict[0]) < 0) conflict = [first, second];
   }
   if (conflict) {

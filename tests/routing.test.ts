@@ -608,6 +608,24 @@ describe("appRouter - route discovery", () => {
     expect(String(error)).not.toContain("two parallel pages");
   });
 
+  it.each([
+    // Turbopack never compares a folder's own page with one reached through a
+    // route group below it.
+    ["a page and a route-group page below it", "direct-group", undefined],
+    // `page.tsx` and `page.page.tsx` in one folder are one page, not two.
+    ["overlapping pageExtensions in one folder", "overlapping-extensions", ["tsx", "page.tsx"]],
+  ])("doesn't report %s as two parallel pages", async (_name, fixture, pageExtensions) => {
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(import.meta.dirname, `./fixtures/app-conflicting-page-segments-${fixture}/app`),
+      pageExtensions,
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).not.toContain("two parallel pages");
+  });
+
   it("names the first two of several conflicting pages in code point order", async () => {
     // Turbopack walks folders in code point order, which puts `～` (U+FF5E)
     // before `😀` (U+1F600) even though UTF-16 order doesn't.
