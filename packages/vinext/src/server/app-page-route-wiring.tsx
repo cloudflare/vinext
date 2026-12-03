@@ -2601,12 +2601,17 @@ export function buildAppPageElements<
       continue;
     }
     const layoutIndex = layoutIndicesByTreePosition.get(treePosition) ?? -1;
+    // Like Next.js's getSelectedLayoutSegmentPath, a layout without a
+    // `children` slot selects no `children` segments.
     const segmentMap: { children: string[] } & Record<string, string[]> = {
-      children: resolveAppPageLayoutSegmentProviderSegments(
-        options.route.childrenRouteSegments ?? routeSegments,
-        layoutEntry.treePosition,
-        options.matchedParams,
-      ),
+      children:
+        layoutEntry.treePosition === omittedChildrenTreePosition
+          ? []
+          : resolveAppPageLayoutSegmentProviderSegments(
+              options.route.childrenRouteSegments ?? routeSegments,
+              layoutEntry.treePosition,
+              options.matchedParams,
+            ),
     };
     for (const [slotKey, slot] of Object.entries(options.route.slots ?? {})) {
       const slotName = slot.name;

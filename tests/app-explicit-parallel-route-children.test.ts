@@ -109,6 +109,21 @@ describe("explicitParallelRouteChildren (default)", () => {
     },
   );
 
+  // The layout renders `children`, but Next.js gives it none, so the metadata
+  // outlet that only `children` carries never renders.
+  it.each(["metadata-missing", "metadata-redirect"])(
+    "keeps a layout-only segment's slot when its metadata signals %s",
+    async (signal) => {
+      const res = await fetch(`${baseUrl}/layout-access?signal=${signal}`, { redirect: "manual" });
+      const html = await res.text();
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("location")).toBeNull();
+      expect(html).toContain('id="layout-access-panel"');
+      expect(html).not.toContain("layout-access not found");
+    },
+  );
+
   // Next.js hands the metadata outlet to `children` alone, so a full render of
   // a route below a layout without `children` never throws its metadata's
   // signal (explicit-parallel-route-children-known-limitations).

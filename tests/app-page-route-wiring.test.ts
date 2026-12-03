@@ -1747,9 +1747,14 @@ describe("app page route wiring helpers", () => {
     // its loader tree, and explicitParallelRouteChildren leaves `children`
     // out (create-component-tree.tsx).
     function ChildrenProbeLayout(props: Record<string, unknown>) {
+      // getSelectedLayoutSegmentPath finds no `children` branch either.
+      const childrenSegments = useSelectedLayoutSegments();
       return createElement(
         "div",
-        { "data-has-children": String("children" in props) },
+        {
+          "data-children-segments": childrenSegments.join("/"),
+          "data-has-children": String("children" in props),
+        },
         readNode(props.slot),
       );
     }
@@ -1776,7 +1781,7 @@ describe("app page route wiring helpers", () => {
             loading: null,
             notFound: null,
             notFounds: [null],
-            routeSegments: [],
+            routeSegments: ["panel"],
             slots: {
               slot: {
                 default: null,
@@ -1787,19 +1792,23 @@ describe("app page route wiring helpers", () => {
                 name: "slot",
                 ownerTreePosition: 0,
                 page: { default: SlotPage },
-                routeSegments: [],
+                routeSegments: ["panel"],
               },
             },
             templateTreePositions: [],
             templates: [],
           },
-          routePath: "/",
+          routePath: "/panel",
         }),
-        "route:/",
+        "route:/panel",
       );
 
-    expect(await renderOwner(false)).toContain('data-has-children="true"');
-    expect(await renderOwner(true)).toContain('data-has-children="false"');
+    const withChildren = await renderOwner(false);
+    expect(withChildren).toContain('data-has-children="true"');
+    expect(withChildren).toContain('data-children-segments="panel"');
+    const withoutChildren = await renderOwner(true);
+    expect(withoutChildren).toContain('data-has-children="false"');
+    expect(withoutChildren).toContain('data-children-segments=""');
   });
 
   it("applies the nearest loading boundary above a named-slot owner", () => {
