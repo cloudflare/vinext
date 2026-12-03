@@ -97,12 +97,13 @@ test.describe("Server Action redirect target pipeline", () => {
     await expect(page.getByText("Blocked by middleware", { exact: false })).toBeVisible();
   });
 
-  // `%69` is an unreserved `i`, canonicalized at the request boundary, so
-  // middleware blocks the encoded alias exactly like the literal target.
+  // `%69` is an unreserved `i`, canonicalized at the request boundary and in
+  // the client, so middleware blocks the encoded alias exactly like the
+  // literal target and the address bar shows the canonical pathname.
   test("does not stream a middleware-blocked target through an encoded alias", async ({ page }) => {
     await page.click("#redirect-to-encoded-blocked");
 
-    await expect(page).toHaveURL(`${BASE}/adm%69n`);
+    await expect(page).toHaveURL(`${BASE}/admin`);
     await expect(page.getByText("Protected admin content", { exact: true })).toHaveCount(0);
     await expect(page.getByText("Blocked by middleware", { exact: false })).toBeVisible();
   });
