@@ -142,6 +142,31 @@ test.describe("window.next.router (Pages Router)", () => {
     expect(committed.hash).toBe("#top");
   });
 
+  test("window.next.router.push canonicalizes a WHATWG URL from another realm", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: URL) => Promise<boolean> } };
+      };
+      const frame = document.createElement("iframe");
+      document.body.append(frame);
+      const FrameURL = (frame.contentWindow as unknown as { URL: typeof URL }).URL;
+      const url = new FrameURL("/encoded-ssr/%6Eew?q=frame#top", location.origin);
+      frame.remove();
+      return w.next.router.push(url);
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    const committed = new URL(page.url());
+    expect(committed.pathname).toBe("/encoded-ssr/new");
+    expect(committed.search).toBe("?q=frame");
+    expect(committed.hash).toBe("#top");
+  });
+
   test("window.next.router.prefetch warms the canonical route", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);

@@ -544,6 +544,12 @@ function hasUrlObjectAuthority(url: UrlObject): boolean {
   return Boolean(url.host || url.hostname || url.slashes);
 }
 
+// Checks the brand tag rather than `instanceof`, so a URL from another realm
+// (an iframe) matches too.
+function isWhatwgUrl(url: UrlObject | URL): url is URL {
+  return Object.prototype.toString.call(url) === "[object URL]";
+}
+
 function canonicalizeNavigationUrl(url: Url): Url {
   if (typeof url === "string") return canonicalizeHrefPathname(url);
   if (!url.pathname) return url;
@@ -556,7 +562,7 @@ function canonicalizeNavigationUrl(url: Url): Url {
   const pathname = decodePercentEncodedUnreserved(url.pathname);
   if (pathname === url.pathname) return url;
   // A WHATWG URL keeps its fields on prototype accessors, which a spread drops.
-  if (url instanceof URL) {
+  if (isWhatwgUrl(url)) {
     const canonical = new URL(url.href);
     canonical.pathname = pathname;
     return canonical;
