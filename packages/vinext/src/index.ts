@@ -292,6 +292,11 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  isAppSegmentConfigFile,
+  REVALIDATE_EXPORT_CANDIDATE_RE,
+  validateAppSegmentRevalidate,
+} from "./plugins/app-segment-revalidate-validation.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
@@ -8615,6 +8620,26 @@ export const loadServerActionClient = ${
             middlewarePath,
             isProxyFile(middlewarePath),
           );
+          return null;
+        },
+      },
+    },
+    // Next.js rejects an invalid segment `revalidate` while collecting page
+    // data in `next build` and while rendering in dev. Static values are
+    // checked here, so both a build and the dev server report them.
+    {
+      name: "vinext:validate-app-segment-revalidate",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: VIRTUAL_MODULE_ID_RE },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        handler(code, id) {
+          if (!hasAppDir) return null;
+          const modulePath = stripViteModuleQuery(id);
+          if (!isAppSegmentConfigFile(appDir, modulePath)) return null;
+          validateAppSegmentRevalidate(code, appDir, modulePath);
           return null;
         },
       },
