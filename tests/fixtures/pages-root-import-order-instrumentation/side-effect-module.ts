@@ -5,3 +5,8 @@ export default function sideEffect(arg: string): string[] {
   callArguments.push(arg);
   return callArguments;
 }
+
+// vinext addition: read the calls at request time without recording one.
+export function recordedSideEffects(): string[] {
+  return [...callArguments];
+}

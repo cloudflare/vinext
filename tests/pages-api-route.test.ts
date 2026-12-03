@@ -93,6 +93,10 @@ describe("pages api route", () => {
         });
 
       const responses = [request(), request()];
+      await vi.waitFor(() => expect(loadModule).toHaveBeenCalled());
+      // Before any handler runs, the only waitUntil registration is the shared
+      // load, which keeps it alive past a cancelled first request on Workers.
+      expect(waitUntil).toHaveBeenCalledTimes(1);
       releaseLoad();
       for (const response of await Promise.all(responses)) {
         expect(await response.json()).toEqual({ ok: true });
@@ -101,8 +105,6 @@ describe("pages api route", () => {
 
       expect(loadModule).toHaveBeenCalledTimes(1);
       expect(contextsAtLoad).toEqual([null]);
-      // The shared load is kept alive past a cancelled first request on Workers.
-      expect(waitUntil).toHaveBeenCalled();
       expect(match.route.loading).toBeNull();
     });
 

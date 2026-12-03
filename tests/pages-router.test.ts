@@ -4698,11 +4698,13 @@ describe("Pages Router root component import order", () => {
       if (typeof address === "string" || address === null) {
         throw new Error("Expected production server port");
       }
-      expect(await sideEffectCalls(`http://127.0.0.1:${address.port}`)).toEqual([
-        "_document",
-        "_app",
-        "page",
-      ]);
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      // register() runs before any Pages module loads, and the API route still
+      // loads on its first request rather than in the deferred initializer.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error");
+      await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error,api");
     } finally {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
