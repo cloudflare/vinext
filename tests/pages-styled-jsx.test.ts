@@ -56,6 +56,14 @@ function expectNestedRegistryStyles(html: string): void {
   expect(count(html, /color:orange/)).toBe(1);
 }
 
+function expectNotFoundStyles(html: string): void {
+  // Next.js renders error pages through the same root registry.
+  expect(headOf(html)).toMatch(
+    /<style id="__jsx-[0-9a-f]+">main\.jsx-[0-9a-f]+\{color:teal;?\}<\/style>/,
+  );
+  expect(count(html, /color:teal/)).toBe(1);
+}
+
 function expectDocumentStyles(html: string): void {
   const head = headOf(html);
   // `Document.getInitialProps()` returns the styled-jsx styles, which the
@@ -94,6 +102,7 @@ describe.each([
   ["without _document.getInitialProps", FIXTURE, expectPageStyles],
   ["with _document.getInitialProps", DOCUMENT_FIXTURE, expectDocumentStyles],
 ] as const)("Pages Router styled-jsx SSR %s", (_name, fixture, expectStyles) => {
+  // The pages that only the fixture without `_document` has.
   const checkNestedRegistry = fixture === FIXTURE;
 
   describe("dev", () => {
@@ -121,6 +130,12 @@ describe.each([
       const response = await fetch(`${baseUrl}/nested-registry`);
       expect(response.status).toBe(200);
       expectNestedRegistryStyles(await response.text());
+    });
+
+    it.runIf(checkNestedRegistry)("renders the styles of a custom 404 page", async () => {
+      const response = await fetch(`${baseUrl}/missing`);
+      expect(response.status).toBe(404);
+      expectNotFoundStyles(await response.text());
     });
   });
 
@@ -161,6 +176,12 @@ describe.each([
       const response = await fetch(`${baseUrl}/nested-registry`);
       expect(response.status).toBe(200);
       expectNestedRegistryStyles(await response.text());
+    });
+
+    it.runIf(checkNestedRegistry)("renders the styles of a custom 404 page", async () => {
+      const response = await fetch(`${baseUrl}/missing`);
+      expect(response.status).toBe(404);
+      expectNotFoundStyles(await response.text());
     });
   });
 });

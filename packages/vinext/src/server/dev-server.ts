@@ -2237,7 +2237,15 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        // Like Next.js, the error page's styled-jsx styles render in <head>.
+        const { createStyledJsxCollector } = (await runner.import(
+          "vinext/shims/internal/styled-jsx-collector",
+        )) as typeof import("vinext/shims/internal/styled-jsx-collector");
+        const styledJsx = createStyledJsxCollector();
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(styledJsx.wrap(element)),
+        );
+        const styledJsxHTML = styledJsx.takeStylesHTML();
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
@@ -2258,6 +2266,7 @@ async function renderErrorPage(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${styledJsxHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>
