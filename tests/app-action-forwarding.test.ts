@@ -329,9 +329,14 @@ describe("server action forwarding", () => {
     );
 
     expect(unknown?.status).toBe(404);
-    expect(await forwarded?.text()).toBe("{}");
+    // Ported from Next.js: test/e2e/app-dir/action-forward-loop
+    // A forwarded request that reaches a route without the action is not
+    // forwarded again; it answers that the action wasn't found.
+    expect(forwarded?.status).toBe(404);
+    expect(forwarded?.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await forwarded?.text()).toBe("Server action not found.");
     expect(clearRequestContext).toHaveBeenCalledTimes(2);
-    expect(warning).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledTimes(2);
     warning.mockRestore();
   });
 

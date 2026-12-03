@@ -205,16 +205,16 @@ export async function forwardServerActionIfNeeded(
   }
 
   const ownerPath = ownerPatterns?.[0];
-  if (!ownerPath) {
+  // A forwarded request is never forwarded again: middleware that rewrites the
+  // action POST would otherwise send it back to a route without the action
+  // indefinitely. Like Next.js, the route it reached answers that it doesn't
+  // have the action, and the hop that forwarded it passes the marker through.
+  if (!ownerPath || options.request.headers.get(ACTION_FORWARDED_HEADER)) {
     return filterActionForwardResponse(
       respondServerActionNotFound(options.actionId, options.clearRequestContext),
       options.middlewareContext.headers,
       options.middlewareContext.status,
     );
-  }
-  if (options.request.headers.get(ACTION_FORWARDED_HEADER)) {
-    options.clearRequestContext();
-    return emptyActionForwardResponse(options.middlewareContext);
   }
 
   const forwardUrl = new URL(options.request.url);
