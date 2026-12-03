@@ -15,6 +15,7 @@ import type { ThenableParamsObserver } from "vinext/shims/thenable-params";
 import type { AppPageParams } from "./app-page-boundary.js";
 import { tagAppPageMetadataError } from "./app-page-execution.js";
 import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metadata-tracing.js";
+import { warnAppMetadata } from "./app-metadata-warnings.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
@@ -1392,11 +1393,13 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         : [];
     });
 
-    return finalizeAppPageMetadata(
+    const finalized = await finalizeAppPageMetadata(
       metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
       metadataSources,
       options,
     );
+    warnAppMetadata(metadataResults, options.routePath);
+    return finalized;
   });
 }
 
@@ -1616,12 +1619,14 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
         });
       }),
     );
-    return finalizeAppPageMetadata(
+    const finalized = await finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,
       options,
       headDataCache,
     );
+    warnAppMetadata([...routeResults, ...slotResults.flat()], options.routePath);
+    return finalized;
   });
   const viewport = viewportWalk.resolved;
 
