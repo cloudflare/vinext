@@ -201,12 +201,21 @@ describe("createAppMetadataWarnings", () => {
     // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    let themeColorReads = 0;
     try {
       const prepared = prepareAppPageHead<Record<string, unknown>>({
         layoutModules: [{ metadata: { title: "Root" } }],
         layoutTreePositions: [0],
         metadataRoutes: [],
-        pageModule: { metadata: { themeColor: "red", title: "Feed" } },
+        pageModule: {
+          metadata: {
+            get themeColor() {
+              themeColorReads += 1;
+              return "red";
+            },
+            title: "Feed",
+          },
+        },
         parallelRouteMetadata: true,
         parallelRoutes: resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
           layoutTreePositions: [0],
@@ -232,6 +241,8 @@ describe("createAppMetadataWarnings", () => {
       expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
         expect.stringContaining("Unsupported metadata themeColor"),
       ]);
+      // The merge reads each value once; the warnings reuse what it read.
+      expect(themeColorReads).toBe(1);
     } finally {
       vi.unstubAllEnvs();
       warn.mockRestore();

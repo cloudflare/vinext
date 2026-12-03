@@ -827,6 +827,8 @@ export async function buildPageElements<
         applyFileBasedMetadata: options.applyFileBasedMetadata,
         basePath: options.basePath ?? "",
         ...headFileMetadata,
+        // With parallelRouteMetadata, the shown branch's files and params.
+        ...preparedHead.shownFileMetadata,
         // The not-found head recovers from the same branches as the visible
         // head: the source tree's, when a slot intercept keeps the source head.
         resolvePlanOptions: () =>

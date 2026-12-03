@@ -3465,6 +3465,46 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     expect(calls).toEqual([{ params: {} }]);
   });
 
+  it("gives a slot its owner directory's params when it's deeper than the layout rendering it", async () => {
+    // `app/[team]/@panel/default.tsx`, rendered by `app/layout.tsx`: the
+    // `__DEFAULT__` segment forks below `[team]`.
+    const calls: unknown[] = [];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs<HeadModule>({
+      layoutTreePositions: [0],
+      params: { team: "a", id: "1" },
+      routeSegments: ["[team]", "[id]"],
+      slots: {
+        panel: {
+          default: {
+            async generateMetadata({ params }: { params: Promise<unknown> }) {
+              calls.push(await params);
+              return { title: "panel default" };
+            },
+          },
+          layoutIndex: 0,
+          name: "panel",
+          ownerTreePosition: 1,
+          page: null,
+          routeSegments: null,
+        },
+      },
+    }).map((input) => input.head);
+    expect(parallelRoutes[0]?.ownerParams).toEqual({ team: "a" });
+    const prepared = prepareAppPageHead<HeadModule>({
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [],
+      pageModule: {},
+      parallelRouteMetadata: true,
+      parallelRoutes,
+      params: { team: "a", id: "1" },
+      routePath: "/[team]/[id]",
+      routeSegments: ["[team]", "[id]"],
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "panel default" });
+    expect(calls).toEqual([{ team: "a" }]);
+  });
+
   it("shows the selected slot's own icon files", async () => {
     // The slot's files apply to its own directories, not children's.
     const slotIcon: MetadataFileRoute = {

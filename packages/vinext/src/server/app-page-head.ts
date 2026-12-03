@@ -7,6 +7,7 @@ import {
   resolveModuleViewport,
   type Metadata,
   type MetadataMergeEntry,
+  type MetadataMergeKeyCallback,
   type ResolvedViewport,
   type Viewport,
 } from "vinext/shims/metadata";
@@ -320,6 +321,14 @@ export type PreparedAppPageHead = Omit<ResolveAppPageHeadResult, "metadata" | "v
    * otherwise.
    */
   shownParallelRouteIndex?: number;
+  /**
+   * With `parallelRouteMetadata`, the file metadata options of the shown
+   * branch, which its access fallback's head resolves with too.
+   */
+  shownFileMetadata?: Pick<
+    ResolveAppPageHeadOptions<AppPageHeadModule>,
+    "fileMetadataParams" | "fileMetadataRouteSegments" | "metadataRoutes"
+  >;
   viewport: Promise<ResolvedViewport>;
 };
 
@@ -413,6 +422,12 @@ type AppPageHeadHiddenBranch<TModule extends AppPageHeadModule> = AppPageHeadBra
 };
 
 /** How metadata or viewport resolves a segment and merges its value. */
+/** Each item's metadata keys its merge read, in order, for the warnings of the branches it's on. */
+type AppPageMetadataWarningKeys = Map<
+  AppPageHeadSegment<AppPageHeadModule>,
+  [key: string, value: unknown][]
+>;
+
 type AppPageHeadKind<TResolved, TValue> = {
   initial: TResolved;
   /**
@@ -420,7 +435,12 @@ type AppPageHeadKind<TResolved, TValue> = {
    * title template for this one: `resolved` itself, except for the page that
    * comes last (see {@link walkAppPageHead}).
    */
-  merge: (resolved: TResolved, value: TValue, stashed: TResolved) => TResolved;
+  merge: (
+    resolved: TResolved,
+    value: TValue,
+    stashed: TResolved,
+    segment: AppPageHeadSegment<AppPageHeadModule>,
+  ) => TResolved;
   /**
    * Merge a segment's metadata files (see {@link AppPageHeadSegment}) into
    * everything resolved so far. `own` is the segment's value, or `null` for
@@ -534,6 +554,13 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
     const ownerParams = resolveAppPageSegmentParams(
       options.routeSegments,
       ownerTreePosition,
+      options.params,
+    );
+    // The params down to the folder holding the slot, which can sit below the
+    // layout that renders it: `app/[team]/@panel` beneath `app/layout`.
+    const slotOwnerParams = resolveAppPageSegmentParams(
+      options.routeSegments,
+      slot.ownerTreePosition ?? ownerTreePosition,
       options.params,
     );
     const slotParams = options.slotParams?.[slotKey] ?? options.params;
@@ -671,7 +698,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
             }),
         layoutTreePositions,
         ...(slot.page || !slot.default ? {} : { defaultPageModule: slot.default }),
-        ownerParams,
+        ownerParams: slotOwnerParams,
         pageModule: slot.page,
         params: slotParams,
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
@@ -1341,7 +1368,7 @@ function startAppPageHeadItem<TResolved, TValue>(
   const resolved = parent.then((resolvedParent) =>
     stashed.then((resolvedStashed) =>
       result.then((value) =>
-        value ? kind.merge(resolvedParent, value, resolvedStashed) : resolvedParent,
+        value ? kind.merge(resolvedParent, value, resolvedStashed, segment) : resolvedParent,
       ),
     ),
   );
@@ -1878,6 +1905,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
   layoutInputs: readonly AppPageHeadLayout<TModule>[];
   layoutSourcePositions: readonly number[];
   metadataKind: AppPageHeadKind<Metadata, Metadata>;
+  metadataWarningKeys: AppPageMetadataWarningKeys;
   metadataWarnings: ReturnType<typeof createAppMetadataWarnings>;
   options: ResolveAppPageHeadOptions<TModule>;
   pageSearchParams: AppPageSearchParams;
@@ -1975,6 +2003,11 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     plan.selected === -1 ? layoutInputs.length : (plan.forkLayoutCounts[plan.selected] ?? 0);
   const includesPage = plan.selected === -1 && Boolean(options.pageModule);
 
+  const shownFileMetadata = {
+    fileMetadataParams: branchFileParams(shownIndex),
+    fileMetadataRouteSegments: branchFileSegments(shownIndex),
+    metadataRoutes: plan.metadataRoutes,
+  };
   const metadata = shown.resolved.then(async (accumulated) => {
     // Only the shown branch's values: a branch beside it may never settle.
     const [layoutResults, ownResults] = await Promise.all([
@@ -2010,21 +2043,21 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     const finalized = await finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,
-      {
-        ...options,
-        fileMetadataParams: branchFileParams(shownIndex),
-        fileMetadataRouteSegments: branchFileSegments(shownIndex),
-        metadataRoutes: plan.metadataRoutes,
-      },
+      { ...options, ...shownFileMetadata },
       input.headDataCache,
     );
     // Like Next.js, log the shown branch's own warnings, the shared layouts'
     // included, once its head resolves: each branch collects into its own
     // set, cloned at the fork (resolve-metadata-parallel.ts).
-    for (const entry of [...layoutResults, ...ownResults]) {
-      if (!entry) continue;
-      for (const [key, value] of Object.entries(entry)) {
-        if (key !== "title") input.metadataWarnings.collect(key, value);
+    const shownSegments = [
+      ...route.segments.slice(0, sharedLayoutCount),
+      ...(plan.selected === -1
+        ? route.segments.slice(layoutInputs.length)
+        : slots[plan.selected].segments),
+    ];
+    for (const segment of shownSegments) {
+      for (const [key, value] of input.metadataWarningKeys.get(segment) ?? []) {
+        input.metadataWarnings.collect(key, value);
       }
     }
     input.metadataWarnings.log();
@@ -2057,6 +2090,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     metadata,
     pageSearchParams: input.pageSearchParams,
     routeErrors: branchErrors(0),
+    shownFileMetadata,
     shownParallelRouteIndex: plan.selected,
     slotErrors: slots.map((_, index) => branchErrors(index + 1)),
     viewport,
@@ -2253,13 +2287,23 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     outletIndex === -1;
   // Every item's metadata, hidden branches' included, merges once in
   // `merge`, so its warnings are collected as it does. Branches resolved on
-  // their own collect only the shown branch's, once it resolves (see
-  // prepareParallelAppPageHead).
+  // their own record each item's instead, and collect only the shown
+  // branch's, once it resolves (see prepareParallelAppPageHead).
   const metadataWarnings = createAppMetadataWarnings(options.routePath);
-  const collectMetadataWarnings = usesParallelPlan ? undefined : metadataWarnings.collect;
+  const metadataWarningKeys: AppPageMetadataWarningKeys = new Map();
+  const collectMetadataWarnings = (
+    segment: AppPageHeadSegment<AppPageHeadModule>,
+  ): MetadataMergeKeyCallback =>
+    usesParallelPlan
+      ? (key, value) => {
+          let keys = metadataWarningKeys.get(segment);
+          if (!keys) metadataWarningKeys.set(segment, (keys = []));
+          keys.push([key, value]);
+        }
+      : metadataWarnings.collect;
   const metadataKind: AppPageHeadKind<Metadata, Metadata> = {
     initial: {},
-    merge: (resolved, metadata, stashed) => {
+    merge: (resolved, metadata, stashed, segment) => {
       try {
         // `stashed` is everything resolved up to the last item that may set
         // the title templates. Merged after it as a page entry, `resolved`
@@ -2276,7 +2320,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
                 { metadata },
               ],
           { pathname: options.pathname, trailingSlash: options.trailingSlash },
-          collectMetadataWarnings,
+          collectMetadataWarnings(segment),
         );
       } catch (error) {
         throw tagAppPageMetadataError(error);
@@ -2350,6 +2394,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       layoutInputs,
       layoutSourcePositions,
       metadataKind,
+      metadataWarningKeys,
       metadataWarnings,
       options,
       pageSearchParams,

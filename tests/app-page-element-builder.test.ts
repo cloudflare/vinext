@@ -3183,6 +3183,50 @@ describe("buildPageElements", () => {
       const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
       expect(metadata).toMatchObject({ title: "Root not found" });
     });
+
+    it("recovers a shown slot's not-found head with the slot's own files and params", async () => {
+      // The slot branch's files apply along its own directories and fill its
+      // own params, not children's `[post]`.
+      const slotIcon: MetadataFileRoute = {
+        contentType: "image/png",
+        filePath: "/app/dash/@panel/[member]/icon.png",
+        headData: { href: "/dash/alice/icon.png", kind: "icon", type: "image/png" },
+        isDynamic: false,
+        routePrefix: "/dash/[member]",
+        routeSegments: ["dash", "@panel", "[member]"],
+        servedUrl: "/dash/[member]/icon.png",
+        type: "icon",
+      };
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "post")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFounds: [notFoundTitled("Root not found"), null],
+        routeSegments: ["dash", "[post]"],
+        pattern: "/dash/[post]",
+        slots: {
+          "@panel": {
+            name: "panel",
+            page: {
+              default: () => React.createElement("aside", null, "panel"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: ["[member]"],
+            slotParamNames: ["member"],
+            slotPatternParts: ["dash", ":member"],
+          },
+        },
+      });
+      const result = await buildPageElements({
+        ...createBaseOptions({ route, params: { post: "alice" }, routePath: "/dash/alice" }),
+        applyFileBasedMetadata,
+        metadataRoutes: [slotIcon],
+      });
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+      expect(JSON.stringify(metadata?.icons)).toContain("/dash/alice/icon.png");
+    });
   });
 
   it("routes html-limited bot metadata errors through an unsuspended outlet", async () => {
