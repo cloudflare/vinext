@@ -17,12 +17,23 @@
  * are hashed so the client never sees them in plain text. The sets are exact,
  * so vinext has none of the bloom filter's false positives.
  *
+ * Interception routes add the static prefix of the route they intercept
+ * (`__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__`), as Next.js does for a
+ * dynamic interception path.
+ *
  * App routes that begin with a dynamic segment (`/[locale]/about`) have no
  * static prefix: Next.js stores their normalized pattern, which `_bfl` never
  * matches, so they are left out here.
  */
 import type { VinextLinkPrefetchRoute } from "../../client/vinext-next-data.js";
 import { hashRoutePathname } from "../../routing/hashed-route-patterns.js";
+
+declare global {
+  // oxlint-disable-next-line typescript-eslint/consistent-type-definitions
+  interface Window {
+    __VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__?: string[];
+  }
+}
 
 type ClientRouterFilter = {
   dynamicPaths: Set<string>;
@@ -35,6 +46,7 @@ let cachedFilter:
   | {
       filter: ClientRouterFilter;
       handlers: readonly VinextLinkPrefetchRoute[] | undefined;
+      intercepts: readonly string[] | undefined;
       routes: readonly VinextLinkPrefetchRoute[] | undefined;
     }
   | undefined;
@@ -56,7 +68,13 @@ function addRoute(
 function getClientRouterFilter(): ClientRouterFilter {
   const routes = window.__VINEXT_LINK_PREFETCH_ROUTES__;
   const handlers = window.__VINEXT_APP_ROUTE_HANDLERS__;
-  if (cachedFilter && cachedFilter.routes === routes && cachedFilter.handlers === handlers) {
+  const intercepts = window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__;
+  if (
+    cachedFilter &&
+    cachedFilter.routes === routes &&
+    cachedFilter.handlers === handlers &&
+    cachedFilter.intercepts === intercepts
+  ) {
     return cachedFilter.filter;
   }
   const filter: ClientRouterFilter = {
@@ -69,7 +87,8 @@ function getClientRouterFilter(): ClientRouterFilter {
   for (const route of handlers ?? []) {
     addRoute(route, filter.hashedStaticPaths, filter.hashedDynamicPaths);
   }
-  cachedFilter = { filter, handlers, routes };
+  for (const prefix of intercepts ?? []) filter.dynamicPaths.add(prefix);
+  cachedFilter = { filter, handlers, intercepts, routes };
   return filter;
 }
 

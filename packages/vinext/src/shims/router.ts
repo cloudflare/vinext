@@ -3821,7 +3821,13 @@ async function performNavigation(
       (markerPathname !== null &&
         hasAppRouterMarker(getAppRouterMarkerKey(markerPathname, navigationLocale))) ||
       (hrefRoutePathname !== null && hasAppRouterMarker(removeTrailingSlash(hrefRoutePathname)));
-    if (!hasAppRouteMarker && hasClientRewrites && !routeMasked) {
+    // `shouldResolveHref` compares the `href` pathname before interpolation,
+    // so `push("/blog/[slug]", "/blog/a")` is masked.
+    const shouldResolveRewrites =
+      isHydrationQueryUpdate ||
+      as === undefined ||
+      stripHash(resolvedRoute).split("?", 1)[0] === stripHash(resolved).split("?", 1)[0];
+    if (!hasAppRouteMarker && hasClientRewrites && shouldResolveRewrites) {
       const rewrittenHref = (
         await import("./internal/hybrid-client-route-owner.js")
       ).resolveHybridClientRewriteHref(full, __basePath);

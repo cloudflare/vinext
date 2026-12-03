@@ -554,6 +554,38 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/fr/dashboard"]).toEqual({ __appRouter: true });
   });
 
+  it("marks a Pages route at the static prefix of an intercepted route", async () => {
+    const fakeWindow = installModalApp();
+    // app/feed/@modal/(.)photo/[id]/page.js, with no app/feed/photo/[id] page
+    fakeWindow.__VINEXT_LINK_PREFETCH_ROUTES__ = [];
+    (
+      fakeWindow as FakeWindow & Record<string, unknown>
+    ).__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__ = ["/feed/photo"];
+    fakeWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: ["feed", "photo"], isDynamic: false },
+    ];
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/feed/photo");
+
+    expect(Router.components["/feed/photo"]).toEqual({ __appRouter: true });
+  });
+
+  it("does not mark a same-origin URL outside the basePath", async () => {
+    installModalApp();
+    vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      await Router.prefetch("http://localhost/modal");
+
+      // Next.js's `isLocalURL` requires the basePath.
+      expect(Router.components["/modal"]).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("marks the `as` path when a config rewrite resolves it to a flagged route", async () => {
     installModalApp();
     const Router = (await import("../packages/vinext/src/shims/router.js")).default;
@@ -685,6 +717,32 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     // Next.js resolves rewrites only when `href` and `as` share a pathname, so
     // the `href` route `/other` decides: it is not flagged.
     void Router.push("/other", "/pretty");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fakeWindow.location.assign).not.toHaveBeenCalled();
+  });
+
+  it("keeps a dynamic `href` masked when `as` rewrites to the flagged route", async () => {
+    const fakeWindow = installModalApp();
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      ...(fakeWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ ?? []),
+      { canPrefetchLoadingShell: false, patternParts: ["blog", ":slug"], isDynamic: true },
+    ];
+    (pagesWindow.__VINEXT_PAGE_LOADERS__ as Record<string, unknown>)["/blog/[slug]"] = () =>
+      Promise.resolve({});
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = ["/", "/modal", "/blog/[slug]"];
+    pagesWindow.__VINEXT_CLIENT_REWRITES__ = {
+      afterFiles: [{ source: "/blog/a", destination: "/modal" }],
+      beforeFiles: [],
+      fallback: [],
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/modal");
+    expect(Router.components["/modal"]).toEqual({ __appRouter: true });
+
+    // `href` and `as` pathnames differ before interpolation, so Next.js
+    // doesn't resolve rewrites.
+    void Router.push("/blog/[slug]", "/blog/a");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(fakeWindow.location.assign).not.toHaveBeenCalled();
   });

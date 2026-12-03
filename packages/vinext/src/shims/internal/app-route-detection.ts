@@ -40,7 +40,12 @@
  * Issue: https://github.com/cloudflare/vinext/issues/1526
  */
 import type { VinextLinkPrefetchRoute } from "../../client/vinext-next-data.js";
-import { removeTrailingSlash, restoreBasePath, stripBasePath } from "../../utils/base-path.js";
+import {
+  hasBasePath,
+  removeTrailingSlash,
+  restoreBasePath,
+  stripBasePath,
+} from "../../utils/base-path.js";
 import { getLocalePathPrefix } from "../../utils/domain-locale.js";
 import { getPagesRouterComponentsMap, hasRenderedPagesRoute } from "./pages-router-components.js";
 
@@ -198,15 +203,18 @@ export async function markAppRouteDetectedOnPrefetch(
 ): Promise<void> {
   if (typeof window === "undefined") return;
   // Route handlers are App routes too: Next.js builds the filter from every
-  // App path, `route.ts` included.
+  // App path, `route.ts` and interception routes included.
   if (
     !window.__VINEXT_LINK_PREFETCH_ROUTES__?.length &&
-    !window.__VINEXT_APP_ROUTE_HANDLERS__?.length
+    !window.__VINEXT_APP_ROUTE_HANDLERS__?.length &&
+    !window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__?.length
   ) {
     return;
   }
   const pathname = resolveSameOriginPathname(href, basePath);
   if (pathname === null) return;
+  // Like Next.js's `isLocalURL`, a URL outside the basePath isn't local.
+  if (basePath && !hasBasePath(new URL(href, window.location.href).pathname, basePath)) return;
 
   const { resolveHybridClientRewrite, resolveHybridClientRouteOwner } =
     await import("./hybrid-client-route-owner.js");

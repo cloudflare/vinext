@@ -111,6 +111,7 @@ import {
 import {
   generateBrowserEntry,
   generateBrowserRouteManifestModule,
+  toClientRouterFilterInterceptPrefixes,
   toHashedRouteHandlerRoutes,
   toLinkPrefetchRoutes,
 } from "./entries/app-browser-entry.js";
@@ -2508,6 +2509,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return _generateClientEntry(pagesDir, nextConfig, fileMatcher, {
       appPrefetchRoutes: toLinkPrefetchRoutes(appRoutes),
       appRouteHandlers: toHashedRouteHandlerRoutes(appRoutes),
+      clientRouterFilterIntercepts: toClientRouterFilterInterceptPrefixes(appRoutes),
       instrumentationClientPath,
       middlewareMatcher: middlewarePath
         ? extractMiddlewareMatcherConfig(middlewarePath)
