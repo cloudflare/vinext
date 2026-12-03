@@ -78,7 +78,8 @@ export function createTurbopackLoadersPlugin(options: {
     name: "vinext:turbopack-loaders",
     enforce: "pre",
     api: {
-      retypedModule: (environmentName, id) => retypedModules.has(`${environmentName}\0${id}`),
+      retypedModule: (environment, id) =>
+        retypedModules.size > 0 && retypedModules.has(`${environment.name}\0${id}`),
     },
     applyToEnvironment() {
       const rules = options.getRules();
@@ -98,7 +99,7 @@ export type TurbopackLoadersApi = {
    * Whether a rule's `as` made the module another type than its id's
    * extension says, so id-based transforms (MDX) must leave it alone.
    */
-  retypedModule(environmentName: string, id: string): boolean;
+  retypedModule(environment: Environment, id: string): boolean;
 };
 
 function createLoadPlugin(

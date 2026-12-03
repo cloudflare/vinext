@@ -2778,7 +2778,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       filter: { id: { include: /\.mdx$/i, exclude: /\?/ } },
       async handler(code, id, options) {
         // A `turbopack.rules` rule already made this module a script.
-        if (turbopackLoadersPlugin.api.retypedModule(this.environment.name, id)) return null;
+        if (turbopackLoadersPlugin.api.retypedModule(this.environment, id)) return null;
         const delegate = mdxDelegate ?? (await ensureMdxDelegate("on-demand"));
         if (delegate?.transform) {
           const hook = delegate.transform;
@@ -9132,6 +9132,7 @@ export const loadServerActionClient = ${
             if (!fs.existsSync(absImagePath)) continue;
             // A `turbopack.rules` loader produces this module instead.
             if (
+              nextConfig?.turbopackRules.length &&
               turbopackRuleApplies(
                 nextConfig.turbopackRules,
                 root,
