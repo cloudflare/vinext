@@ -221,6 +221,27 @@ test.describe('"use client" page component with usePathname (issue #688)', () =>
     expect(errors.filter((e) => e.includes("Hydration"))).toHaveLength(0);
   });
 
+  // The server canonicalizes the unreserved `%75` to `u`, so it renders
+  // `/use-client-page-pathname`; the client must hydrate with that pathname
+  // rather than the raw spelling browsers keep in the address bar.
+  test("hydrates an unreserved alias with the canonical pathname", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.goto(`${BASE}/%75se-client-page-pathname?q=alias#details`);
+    await waitForAppRouterHydration(page);
+
+    await expect(page.locator("#client-page-pathname")).toHaveText("/use-client-page-pathname");
+    await expect(page.locator("#client-page-search-q")).toHaveText("alias");
+    expect(new URL(page.url()).pathname).toBe("/use-client-page-pathname");
+    expect(new URL(page.url()).search).toBe("?q=alias");
+    expect(new URL(page.url()).hash).toBe("#details");
+    expect(errors.filter((e) => /hydrat/i.test(e))).toEqual([]);
+  });
+
   test("useSearchParams works on use client page with query string", async ({ page }) => {
     await page.goto(`${BASE}/use-client-page-pathname?q=test`);
     await waitForAppRouterHydration(page);

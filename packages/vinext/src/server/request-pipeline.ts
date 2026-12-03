@@ -13,6 +13,7 @@ import {
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
 import { createStaticFileSignal, type StaticFileSignalContext } from "./static-file-signal.js";
 import { resolvePublicFileUrlPathname } from "../utils/public-file-path.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 export {
   getRepeatedSlashRedirect,
@@ -24,18 +25,20 @@ export { createStaticFileSignal };
 const PATHNAME_CANONICALIZATION_BASE = new URL("http://vinext.invalid/");
 
 /**
- * Apply the URL Standard's pathname canonicalization without decoding and
- * re-encoding ordinary percent escapes.
+ * Apply the URL Standard's pathname canonicalization plus RFC 3986
+ * unreserved-character normalization, without decoding and re-encoding other
+ * percent escapes.
  *
- * In particular, WHATWG URLs remove literal and percent-encoded dot segments
- * (`/%2e/about` becomes `/about`) while preserving unrelated spellings such
- * as `/%61bout`, `%2F`, `%5C`, and `%252F` byte-for-byte. Node request adapters
- * must do this before comparing raw route/config/basePath identity so those
- * comparisons agree with the `Request` that userland eventually receives.
+ * WHATWG URLs remove literal and percent-encoded dot segments (`/%2e/about`
+ * becomes `/about`); {@link decodePercentEncodedUnreserved} turns `/%61bout`
+ * into `/about`. Other spellings such as `%2F`, `%5C`, `%C3%A9`, and `%252F`
+ * are preserved byte-for-byte. Node request adapters must do this before
+ * comparing raw route/config/basePath identity so those comparisons agree with
+ * the `Request` that userland eventually receives.
  */
 export function canonicalizeRequestPathname(pathname: string): string {
   const url = new URL(PATHNAME_CANONICALIZATION_BASE);
-  url.pathname = pathname;
+  url.pathname = decodePercentEncodedUnreserved(pathname);
   return url.pathname;
 }
 
@@ -716,4 +719,29 @@ export function stripRequestUrlFragment(request: Request): Request {
   const signal = request.signal;
   const stripped = cloneRequestWithUrl(request, request.url.slice(0, hashIndex));
   return attachRequestCfMetadata(new Request(stripped, { signal }), request);
+}
+
+/**
+ * Canonicalize a web `Request` at the request boundary: drop a `#fragment`
+ * ({@link stripRequestUrlFragment}) and decode percent-encoded unreserved
+ * pathname characters ({@link decodePercentEncodedUnreserved}), so
+ * middleware, config rules, routing, and handlers all observe one spelling.
+ */
+export function canonicalizeRequestUrl(request: Request): Request {
+  const hashIndex = request.url.indexOf("#");
+  const unfragmentedUrl = hashIndex === -1 ? request.url : request.url.slice(0, hashIndex);
+  let canonicalUrl = unfragmentedUrl;
+  if (unfragmentedUrl.includes("%")) {
+    const url = new URL(unfragmentedUrl);
+    const pathname = decodePercentEncodedUnreserved(url.pathname);
+    if (pathname !== url.pathname) {
+      url.pathname = pathname;
+      canonicalUrl = url.href;
+    }
+  }
+  if (canonicalUrl === request.url) return request;
+  // Read before cloning, and clone once; see stripRequestUrlFragment.
+  const signal = request.signal;
+  const canonical = cloneRequestWithUrl(request, canonicalUrl);
+  return attachRequestCfMetadata(new Request(canonical, { signal }), request);
 }

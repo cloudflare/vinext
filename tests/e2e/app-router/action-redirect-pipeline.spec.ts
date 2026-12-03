@@ -97,12 +97,13 @@ test.describe("Server Action redirect target pipeline", () => {
     await expect(page.getByText("Blocked by middleware", { exact: false })).toBeVisible();
   });
 
-  test("streams the safe 404 Flight response for an encoded static alias", async ({ page }) => {
+  // `%69` is an unreserved `i`, canonicalized at the request boundary, so
+  // middleware blocks the encoded alias exactly like the literal target.
+  test("does not stream a middleware-blocked target through an encoded alias", async ({ page }) => {
     await page.click("#redirect-to-encoded-blocked");
 
     await expect(page).toHaveURL(`${BASE}/adm%69n`);
-    await expect(page.getByText("404 - Page Not Found", { exact: true })).toBeVisible();
     await expect(page.getByText("Protected admin content", { exact: true })).toHaveCount(0);
-    await expectDocumentPreserved(page);
+    await expect(page.getByText("Blocked by middleware", { exact: false })).toBeVisible();
   });
 });

@@ -22,7 +22,7 @@ import {
 import {
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
-  stripRequestUrlFragment,
+  canonicalizeRequestUrl,
 } from "./request-pipeline.js";
 import { validateCdnRequest } from "./cache-control.js";
 import { notFoundResponse } from "./http-error-responses.js";
@@ -137,8 +137,9 @@ export default {
     // Nitro's Node server takes request.url's origin from an absolute-form
     // request target, which `vinext start` 404s before routing.
     if (isSrvxAbsoluteFormTarget(request)) return Promise.resolve(notFoundResponse());
-    // Node hosts such as srvx keep a fragment sent on the request line.
-    const strippedRequest = stripRequestUrlFragment(request);
+    // Node hosts such as srvx keep a fragment sent on the request line, and
+    // `/%61dmin` must reach middleware and config rules as `/admin`.
+    const strippedRequest = canonicalizeRequestUrl(request);
     const handle = () => handleSingleStageRequest(strippedRequest, env, ctx);
     return ctx && typeof ctx.waitUntil === "function"
       ? runWithExecutionContext(ctx as ExecutionContextLike, handle)

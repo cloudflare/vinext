@@ -191,6 +191,31 @@ function decodeRouteSegmentStrict(segment: string): string {
   return encodePathDelimiters(decodeURIComponent(segment));
 }
 
+// Percent-encoded RFC 3986 unreserved characters: ALPHA, DIGIT, "-", ".", "_", "~".
+// An escape right after `%` or `%<hex>` stays encoded: decoding a hex digit
+// there would form a new escape (`%%361` -> `%61`) that a later decode reads
+// again, so this pass is idempotent.
+const PERCENT_ENCODED_UNRESERVED_RE =
+  /(?<!%[0-9a-f]?)%(?:3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]|2[de]|5f|7e)/gi;
+
+/**
+ * Decode percent-encoded unreserved characters (RFC 3986 §6.2.2.2), so
+ * `/%61dmin` becomes `/admin`. Such an escape names the same resource as the
+ * character itself, and dynamic params and public files already decode it, so
+ * middleware, config headers/redirects/rewrites, and static route matching
+ * decode it too and every stage of a request sees one pathname. Reserved
+ * escapes (`%2F`, `%3A`), `%25`, and non-ASCII escapes keep their raw spelling.
+ *
+ * This differs from Next.js, which matches static route segments against the
+ * raw spelling, so there `/%61bout` does not match `app/about`.
+ */
+export function decodePercentEncodedUnreserved(pathname: string): string {
+  if (!pathname.includes("%")) return pathname;
+  return pathname.replace(PERCENT_ENCODED_UNRESERVED_RE, (escape) =>
+    String.fromCharCode(Number.parseInt(escape.slice(1), 16)),
+  );
+}
+
 /**
  * Normalize a pathname for route matching by decoding each segment independently.
  * This prevents encoded slashes from turning into real path separators.

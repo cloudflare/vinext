@@ -3,10 +3,9 @@ import { waitForAppRouterHydration } from "../../helpers";
 
 const BASE = "http://localhost:4174";
 // `${ROOT}/admin` renders per request and `${ROOT}/[slug]` has a loading.tsx.
-// The server matches static segments on their raw spelling, so it renders
-// `[slug]` for `${ROOT}/%61dmin` (see "renders the dynamic sibling for another
-// spelling of a page without a recorded prerender" in
-// tests/app-rsc-route-matching.test.ts).
+// The server canonicalizes the unreserved `%61` at the request boundary, so it
+// answers `${ROOT}/%61dmin` with `admin`. Whatever route the browser reads the
+// prefetched href as, it must not show `[slug]`'s shell for `admin`.
 const ROOT = "/nextjs-compat/optimistic-encoded";
 
 test("does not show a dynamic sibling's loading shell on a static page prefetched by another spelling", async ({
@@ -16,7 +15,7 @@ test("does not show a dynamic sibling's loading shell on a static page prefetche
   await waitForAppRouterHydration(page);
   await expect(page.locator("#start-page")).toHaveText("Start");
 
-  // A loading-shell prefetch that the server renders with `[slug]`. Dev links
+  // A loading-shell prefetch of another spelling of `admin`. Dev links
   // do not prefetch on viewport entry. An href with search params prefetches
   // the loading shell, whatever route the browser reads it as.
   const prefetchHref = `${ROOT}/%61dmin?view=x`;
