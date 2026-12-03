@@ -69,6 +69,8 @@ export default {
       "{*.brace,unused-rule}": { loaders: ["./loaders/text.cjs"], as: "*.js" },
       // `as: "*.json"` makes the loader output a JSON module.
       "*.kv": { loaders: ["./loaders/kv.cjs"], as: "*.json" },
+      // A logged error fails the module (not imported by the page).
+      "*.logged.js": ["./loaders/logger.cjs"],
       // A CSS loader runs ahead of Vite's CSS pipeline.
       "*.tint.css": ["./loaders/tint.cjs"],
     },

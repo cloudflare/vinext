@@ -130,5 +130,9 @@ describe("turbopack.rules loaders in development", () => {
     expect(conditions?.code).toMatch(/\{\s*"browser":\s*true\s*\}/);
     const css = await client.transformRequest("/app/styles.tint.css");
     expect(css?.code).toContain("rgb(1, 2, 3)");
+    // `getLogger().error()` fails the module, as in Turbopack.
+    await expect(client.transformRequest("/app/unused.logged.js")).rejects.toThrow(
+      "logged failure",
+    );
   });
 });

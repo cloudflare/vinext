@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { format } from "node:util";
 import path, { toSlash } from "pathslash";
 import { transformWithOxc, type Environment, type Plugin, type Rollup } from "vite";
 import type { TurbopackRule } from "../config/next-config.js";
@@ -612,9 +613,14 @@ async function runLoaders(
       errors.push(error);
     },
     getLogger() {
+      // Like Turbopack, a logged error fails the module and a logged warning
+      // is a build warning.
+      const error = (...args: unknown[]) => {
+        errors.push(new Error(format(...args)));
+      };
       return {
-        error: console.error,
-        warn: console.warn,
+        error,
+        warn: (...args: unknown[]) => plugin.warn(format(...args)),
         info: console.info,
         log: console.log,
         debug: console.debug,
@@ -631,7 +637,9 @@ async function runLoaders(
         timeEnd: console.timeEnd,
         timeAggregate() {},
         timeAggregateEnd() {},
-        assert: console.assert,
+        assert(condition: unknown, ...args: unknown[]) {
+          if (!condition) error("Assertion failed", ...args);
+        },
       };
     },
   };
