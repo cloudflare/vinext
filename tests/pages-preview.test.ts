@@ -52,6 +52,33 @@ describe("Pages preview tokens", () => {
     expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
   });
 
+  // Ported from Next.js: test/e2e/prerender-preview/prerender-preview.test.ts
+  // ("should expire cookies with a maxAge").
+  it("signs the preview data as an HS256 JWT that expires after maxAge", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" }, { maxAge: 60 });
+    const token = /__next_preview_data=([^;]*)/.exec(cookieHeader(response))?.[1] ?? "";
+    const [header, payload, signature, ...extra] = decodeURIComponent(token).split(".");
+    expect(extra).toEqual([]);
+    expect(signature).toMatch(/^[\w-]{43}$/);
+    const decode = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString());
+    expect(decode(header)).toEqual({ alg: "HS256", typ: "JWT" });
+    const claims = decode(payload);
+    expect(claims).toEqual({
+      data: expect.any(String),
+      iat: expect.any(Number),
+      exp: expect.any(Number),
+    });
+    expect(claims.exp - claims.iat).toBe(60);
+    expect(claims.data).not.toContain("draft");
+  });
+
+  it("rejects preview data that expired with a maxAge of 0", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" }, { maxAge: 0 });
+    expect(getPagesPreviewState(cookieHeader(response)).data).toBe(false);
+  });
+
   it("rejects expired preview data", () => {
     vi.useFakeTimers();
     try {
