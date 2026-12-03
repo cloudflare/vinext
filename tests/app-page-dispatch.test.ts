@@ -1557,16 +1557,35 @@ describe("app page dispatch", () => {
   // so a render that may be stored reads the client's layouts too. Next.js
   // renders a Cache Components dev navigation's whole tree, so that slot gets
   // no outlet there (explicit-parallel-route-children-known-limitations).
-  it.each<{ name: string; overrides: CreateDispatchOptionsOverrides; fullTree: boolean }>([
+  // A request that bypasses its caches in dev renders from below the held
+  // layouts again (isBypassingCachesInDev in app-render.tsx).
+  it.each<{
+    name: string;
+    overrides: CreateDispatchOptionsOverrides;
+    headers?: Record<string, string>;
+    fullTree: boolean;
+  }>([
     { name: "a production static route", overrides: { isProduction: true }, fullTree: false },
     {
       name: "a Cache Components dev route",
       overrides: { isProduction: false, pprRuntime: appPagePprRuntime },
       fullTree: true,
     },
+    {
+      name: "a Cache Components dev route in draft mode",
+      overrides: { isProduction: false, pprRuntime: appPagePprRuntime },
+      headers: { cookie: "__prerender_bypass=draft-secret" },
+      fullTree: false,
+    },
+    {
+      name: "a Cache Components dev route requested with no-cache",
+      overrides: { isProduction: false, pprRuntime: appPagePprRuntime },
+      headers: { "cache-control": "no-cache" },
+      fullTree: false,
+    },
   ])(
     "passes a route without a children slot its client's layouts on $name",
-    async ({ fullTree, overrides }) => {
+    async ({ fullTree, headers, overrides }) => {
       const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
         React.createElement("main", null, "page"),
       );
@@ -1579,7 +1598,7 @@ describe("app page dispatch", () => {
         ...overrides,
         buildPageElement,
         request: new Request("https://example.com/posts/hello", {
-          headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+          headers: { ...headers, [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
         }),
         revalidateSeconds: 60,
         route,

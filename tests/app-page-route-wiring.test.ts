@@ -1886,18 +1886,16 @@ describe("app page route wiring helpers", () => {
       ),
     ).toBeNull();
 
-    // A render that may be stored keeps its layouts, but the slot's outlet is
-    // its client's alone, so the payload is marked partial and never stored.
+    // A render that may be stored renders from below the held layouts too, so
+    // the payload with the slot's outlet is partial: never stored, and never
+    // replayed to a client that doesn't hold them.
     const storable = buildNamedOnly(true, heldRoot, { isUncacheableRender: false });
-    expect(storable["layout:/"]).toBeDefined();
-    expect(Object.hasOwn(storable, AppElementsWire.keys.skippedLayoutIds)).toBe(true);
-    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual([]);
-    expect(
-      Object.hasOwn(
-        buildNamedOnly(true, null, { isUncacheableRender: false }),
-        AppElementsWire.keys.skippedLayoutIds,
-      ),
-    ).toBe(false);
+    expect(findSlotById(storable[slotId], outletId)).not.toBeNull();
+    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual(["layout:/"]);
+    expect(storable["layout:/"]).toBeUndefined();
+    // A layout with `children` keeps a storable render whole.
+    const whole = buildNamedOnly(false, heldRoot, { isUncacheableRender: false });
+    expect(Object.hasOwn(whole, AppElementsWire.keys.skippedLayoutIds)).toBe(false);
   });
 
   it("applies the nearest loading boundary above a named-slot owner", () => {

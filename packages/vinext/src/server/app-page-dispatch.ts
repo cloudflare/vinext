@@ -1082,9 +1082,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     options.pprFallbackShell === undefined &&
     (options.pprRuntime === undefined || !options.isProduction);
   // Next.js renders a navigation's whole tree under Cache Components in
-  // development, for its instant validation.
+  // development, for its instant validation, unless the request bypasses its
+  // caches (isBypassingCachesInDev: draft mode, or `Cache-Control: no-cache`).
   // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
-  const usesFullTreeForNavigation = options.pprRuntime !== undefined && !options.isProduction;
+  const usesFullTreeForNavigation =
+    options.pprRuntime !== undefined &&
+    !options.isProduction &&
+    !isDraftMode &&
+    options.request.headers.get("cache-control") !== "no-cache";
   const resolveRenderCacheability = (isRenderStaticEligible: boolean) => {
     // A render that may be stored, and so must not let the request's query
     // reach its output unless it turns out dynamic. The Workers Cache deploy
@@ -1109,7 +1114,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // reads it. Below a held layout without `children`, a slot also gets the
     // metadata outlet Next.js hands to the render's first segments, which
     // only surfaces a head error, so such a route reads them in either case.
-    // That payload is its client's alone, so it's never stored either.
+    // Its render then leaves out the layouts the client holds, so that
+    // payload is never stored either.
     const mountedLayouts =
       (isUncacheableRender ||
         (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&

@@ -1346,11 +1346,32 @@ export function buildAppPageElements<
     templateEntries,
   });
   const routeResetKey = segmentPlan.routeResetKey;
+  // Whether a navigation's client holds the layout without `children`, so
+  // that Next.js would render from below it.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+  const omittedChildrenOwnerId =
+    omittedChildrenTreePosition === null
+      ? undefined
+      : layoutEntries.find((entry) => entry.treePosition === omittedChildrenTreePosition)?.id;
+  const omittedChildrenOwnerIdentity =
+    omittedChildrenOwnerId === undefined
+      ? undefined
+      : segmentPlan.bfcacheSegmentIdentities[omittedChildrenOwnerId];
+  const holdsOmittedChildrenOwner =
+    omittedChildrenOwnerIdentity !== undefined &&
+    options.usesFullTreeForNavigation !== true &&
+    options.isRscRequest === true &&
+    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
+    interception === null &&
+    options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) === true;
   const skippedLayoutIds = new Set<string>();
   if (
     options.mountedLayouts &&
     options.isRscRequest === true &&
-    options.isUncacheableRender === true &&
+    // Below a held layout without `children`, a render that may be stored
+    // renders from below the held layouts too, as Next.js does, so its slot's
+    // metadata outlet reaches only the client it was rendered for.
+    (options.isUncacheableRender === true || holdsOmittedChildrenOwner) &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
     interception === null
   ) {
@@ -1363,23 +1384,12 @@ export function buildAppPageElements<
       skippedLayoutIds.add(layoutEntry.id);
     }
   }
-  // Whether a navigation's client holds the layout without `children`, so
-  // that Next.js would render from below it.
-  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
-  const omittedChildrenOwnerIdentity =
-    omittedChildrenTreePosition === null
-      ? undefined
-      : segmentPlan.bfcacheSegmentIdentities[
-          layoutEntries.find((entry) => entry.treePosition === omittedChildrenTreePosition)?.id ??
-            ""
-        ];
-  const holdsOmittedChildrenOwner =
-    omittedChildrenOwnerIdentity !== undefined &&
-    options.usesFullTreeForNavigation !== true &&
-    options.isRscRequest === true &&
-    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
-    interception === null &&
-    options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) === true;
+  // Only a render from below that layout hands its slots the outlet, so the
+  // payload that holds it is always partial.
+  const rendersBelowOmittedChildrenOwner =
+    holdsOmittedChildrenOwner &&
+    omittedChildrenOwnerId !== undefined &&
+    skippedLayoutIds.has(omittedChildrenOwnerId);
   const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   const retainedElementIds = new Set<string>();
   const interceptionSourceRetention = options.interceptionSourceRetention ?? null;
@@ -1941,7 +1951,7 @@ export function buildAppPageElements<
         // below it instead, where each slot it renders gets the outlet.
         // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/walk-tree-with-flight-router-state.tsx
         const slotMetadataOutlet =
-          holdsOmittedChildrenOwner &&
+          rendersBelowOmittedChildrenOwner &&
           layoutEntries[targetIndex]?.treePosition === omittedChildrenTreePosition
             ? streamingMetadataOutlet
             : null;
@@ -2760,11 +2770,7 @@ export function buildAppPageElements<
           [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
         }
       : {},
-    // A payload whose slot holds the outlet is its client's alone, like one
-    // that leaves out the layouts its client holds, so it's never stored.
-    skippedLayoutIds.size > 0 || holdsOmittedChildrenOwner
-      ? { [APP_SKIPPED_LAYOUT_IDS_KEY]: [...skippedLayoutIds] }
-      : {},
+    skippedLayoutIds.size > 0 ? { [APP_SKIPPED_LAYOUT_IDS_KEY]: [...skippedLayoutIds] } : {},
     retainedElementIds.size > 0 ? { [APP_RETAINED_ELEMENT_IDS_KEY]: [...retainedElementIds] } : {},
   );
   registerAppPageLayoutGate(elements, layoutGate);
