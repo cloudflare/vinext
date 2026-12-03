@@ -38,6 +38,7 @@ import { setI18nContext } from "../packages/vinext/src/shims/i18n-context.js";
 import { addLocalePrefix } from "../packages/vinext/src/utils/domain-locale.js";
 
 import {
+  canonicalizeHrefPathname,
   isAbsoluteOrProtocolRelativeUrl,
   isAbsoluteUrl,
   normalizePathTrailingSlash,
@@ -1874,6 +1875,25 @@ describe("toSameOriginPath", () => {
       expect(toSameOriginPath("//localhost:3000//evil.com/x")).toBe("/evil.com/x");
       // Repeated slashes after the first segment are not a host reference.
       expect(toSameOriginPath("http://localhost:3000/a//b")).toBe("/a//b");
+    });
+
+    it("decodes unreserved escapes in a same-origin pathname, as a request to it would", () => {
+      expect(toSameOriginPath("http://localhost:3000/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(toSameOriginPath("http://localhost:3000/a%2Fb/caf%C3%A9")).toBe("/a%2Fb/caf%C3%A9");
+      expect(toSameOriginPath("http://localhost:3000/%2F%2Fevil.com/x")).toBe("/%2F%2Fevil.com/x");
+      expect(toSameOriginAppPath("http://localhost:3000/%64ocs/%61bout", "/docs")).toBe("/about");
+    });
+
+    it("canonicalizes only local and same-origin href pathnames", () => {
+      expect(canonicalizeHrefPathname("/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(canonicalizeHrefPathname("%61bout")).toBe("about");
+      expect(canonicalizeHrefPathname("http://localhost:3000/%61bout?q=%61")).toBe(
+        "http://localhost:3000/about?q=%61",
+      );
+      expect(canonicalizeHrefPathname("//localhost:3000/%61bout")).toBe("//localhost:3000/about");
+      for (const href of ["https://example.com/%61bout", "//example.com/%61bout", "?q=%61"]) {
+        expect(canonicalizeHrefPathname(href)).toBe(href);
+      }
     });
   });
 });

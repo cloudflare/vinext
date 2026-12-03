@@ -295,10 +295,7 @@ function handleRequest(
   assets: VinextAssetFetcher | undefined,
 ): Promise<Response> {
   // Multi-stage Node adapters can keep a `#fragment` sent on the request line.
-  // CDN validation receives the request as sent, while middleware, config
-  // rules, and routing see `/%61dmin` as `/admin`.
-  const cdnValidationRequest = stripRequestUrlFragment(request);
-  request = canonicalizeRequestUrl(cdnValidationRequest);
+  request = stripRequestUrlFragment(request);
   const url = new URL(request.url);
   const trace = async () => {
     await pagesEntry.__ensureInstrumentation?.(platformCtx);
@@ -306,7 +303,6 @@ function handleRequest(
       callback: () =>
         handleRequestImpl(
           request,
-          cdnValidationRequest,
           env,
           platformCtx,
           dispatchResponseStage,
@@ -317,7 +313,7 @@ function handleRequest(
       getStatus: (response) => response?.status,
       headers: request.headers,
       method: request.method,
-      target: url.pathname + url.search,
+      target: canonicalizeRequestPathname(url.pathname) + url.search,
     });
   };
   return platformCtx &&
@@ -329,7 +325,6 @@ function handleRequest(
 
 async function handleRequestImpl(
   request: Request,
-  cdnValidationRequest: Request,
   env: PagesWorkerEnv | undefined,
   platformCtx: PagesWorkerExecutionContext | ExecutionContextLike | undefined,
   dispatchResponseStage: PagesStageRuntimeDispatch,
@@ -372,7 +367,7 @@ async function handleRequestImpl(
     const readinessResponse = createWorkerPrerenderReadinessResponse(ctx, request);
     let didValidateCdnRequest = false;
     if (readinessResponse) {
-      const validationResponse = await validateCdnRequest(cdnValidationRequest);
+      const validationResponse = await validateCdnRequest(request);
       if (validationResponse) return validationResponse;
       didValidateCdnRequest = true;
       // Keep authenticated readiness on the response-stage transport so a
@@ -416,9 +411,12 @@ async function handleRequestImpl(
     };
 
     if (!didValidateCdnRequest) {
-      const cdnValidationResponse = await validateCdnRequest(cdnValidationRequest);
+      const cdnValidationResponse = await validateCdnRequest(request);
       if (cdnValidationResponse) return cdnValidationResponse;
     }
+    // CDN validation receives the request as sent, while middleware, config
+    // rules, and routing see `/%61dmin` as `/admin`.
+    request = canonicalizeRequestUrl(request);
 
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.

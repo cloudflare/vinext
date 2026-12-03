@@ -45,7 +45,7 @@ import { readImageOptimizationSignal } from "./image-optimization.js";
 import { createStaticAssetRequest, resolveStaticAssetSignal } from "./worker-utils.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
-  canonicalizeRequestUrl,
+  canonicalRequestUrlView,
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
   filterInternalHeaders,
@@ -190,7 +190,7 @@ async function handleRequest(
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
       // Admit the pathname the RSC handler routes, so `/%61bout` is `/about`.
-      canonicalizeRequestUrl(request),
+      canonicalRequestUrlView(request),
       __rscCacheabilityManifest,
       process.env.__VINEXT_BUILD_ID,
       requiresCompletedResponseAdmission,

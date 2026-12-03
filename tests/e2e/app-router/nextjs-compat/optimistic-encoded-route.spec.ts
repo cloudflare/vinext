@@ -3,9 +3,9 @@ import { waitForAppRouterHydration } from "../../helpers";
 
 const BASE = "http://localhost:4174";
 // `${ROOT}/admin` renders per request and `${ROOT}/[slug]` has a loading.tsx.
-// The server canonicalizes the unreserved `%61` at the request boundary, so it
-// answers `${ROOT}/%61dmin` with `admin`. Whatever route the browser reads the
-// prefetched href as, it must not show `[slug]`'s shell for `admin`.
+// The unreserved `%61` is canonicalized on the server and in client
+// navigations, so `${ROOT}/%61dmin` is `admin`. A prefetch of that spelling
+// must not show `[slug]`'s shell for `admin`.
 const ROOT = "/nextjs-compat/optimistic-encoded";
 
 test("does not show a dynamic sibling's loading shell on a static page prefetched by another spelling", async ({
@@ -18,11 +18,12 @@ test("does not show a dynamic sibling's loading shell on a static page prefetche
   // A loading-shell prefetch of another spelling of `admin`. Dev links
   // do not prefetch on viewport entry. An href with search params prefetches
   // the loading shell, whatever route the browser reads it as.
-  const prefetchHref = `${ROOT}/%61dmin?view=x`;
   await page.evaluate((href) => {
     const router = Reflect.get(window, "next") as { router: { prefetch(href: string): void } };
     router.router.prefetch(href);
-  }, prefetchHref);
+  }, `${ROOT}/%61dmin?view=x`);
+  // The prefetch is cached under the canonical pathname.
+  const prefetchHref = `${ROOT}/admin?view=x`;
   // A navigation learns templates only from settled prefetch cache entries.
   await expect
     .poll(() =>

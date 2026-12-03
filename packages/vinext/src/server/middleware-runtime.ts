@@ -800,14 +800,16 @@ async function executeMiddlewareModule(
         // but callers (pages pipeline, App Router handler) always operate on
         // basePath-stripped paths. This mirrors the Next.js behavior where the
         // rewrite target is normalized via getNextPathnameInfo before routing.
-        rewriteHadBasePath =
-          !options.basePath || hasBasePath(rewriteParsed.pathname, options.basePath);
-        const rewritePathname = options.basePath
-          ? stripBasePath(rewriteParsed.pathname, options.basePath)
-          : rewriteParsed.pathname;
+        //
         // Routed like a request to it, whose unreserved escapes are decoded
-        // at the request boundary, so a rewrite to `/%61bout` is `/about`.
-        rewritePath = canonicalizeLocalDestination(rewritePathname) + rewriteParsed.search;
+        // at the request boundary, so a rewrite to `/%64ocs/%61bout` is
+        // `/docs/about`, basePath included.
+        const canonicalPathname = canonicalizeLocalDestination(rewriteParsed.pathname);
+        rewriteHadBasePath = !options.basePath || hasBasePath(canonicalPathname, options.basePath);
+        const rewritePathname = options.basePath
+          ? stripBasePath(canonicalPathname, options.basePath)
+          : canonicalPathname;
+        rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params
         // into the upstream URL.

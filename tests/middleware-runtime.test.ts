@@ -1256,6 +1256,25 @@ describe("middleware rewrite to an unreserved-escaped pathname", () => {
     expect(result.continue).toBe(true);
     expect(result.rewriteUrl).toBe("/about/caf%C3%A9?x=%61");
   });
+
+  it("recognizes an unreserved-escaped basePath in the rewrite", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await executeMiddleware({
+      basePath: "/docs",
+      hadBasePath: true,
+      isProxy: false,
+      module: {
+        default(request: Request) {
+          return NextResponse.rewrite(new URL("/%64ocs/%61bout", request.url));
+        },
+      },
+      normalizedPathname: "/start",
+      request: new Request("http://localhost:3000/start"),
+    });
+
+    expect(result.rewriteHadBasePath).toBe(true);
+    expect(result.rewriteUrl).toBe("/about");
+  });
 });
 
 describe("middleware rewrite carrying x-middleware-next", () => {

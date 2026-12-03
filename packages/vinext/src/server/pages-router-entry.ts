@@ -22,7 +22,7 @@ import {
 import {
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
-  canonicalizeRequestUrl,
+  canonicalRequestUrlView,
   stripRequestUrlFragment,
 } from "./request-pipeline.js";
 import { validateCdnRequest } from "./cache-control.js";
@@ -108,7 +108,7 @@ async function handleSingleStageRequest(
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
       // Admit the pathname the request stage routes, so `/%61bout` is `/about`.
-      canonicalizeRequestUrl(request),
+      canonicalRequestUrlView(request),
       __cacheabilityManifest,
       pagesRequestStageBuildId,
       requiresCompletedResponseAdmission,

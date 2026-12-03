@@ -58,7 +58,7 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { sortRoutes, splitPathSegments } from "../routing/utils.js";
+import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
   canonicalizeHrefPathname,
   isAbsoluteUrl,
@@ -546,8 +546,14 @@ function hasUrlObjectAuthority(url: UrlObject): boolean {
 
 function canonicalizeNavigationUrl(url: Url): Url {
   if (typeof url === "string") return canonicalizeHrefPathname(url);
-  if (!url.pathname || url.protocol || hasUrlObjectAuthority(url)) return url;
-  const pathname = canonicalizeHrefPathname(url.pathname);
+  if (!url.pathname) return url;
+  if (
+    (url.protocol || hasUrlObjectAuthority(url)) &&
+    toSameOriginPath(formatUrlObject(url)) === null
+  ) {
+    return url;
+  }
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
   return pathname === url.pathname ? url : { ...url, pathname };
 }
 

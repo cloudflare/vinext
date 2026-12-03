@@ -100,6 +100,30 @@ test.describe("window.next.router (Pages Router)", () => {
     ).toBe("/encoded-ssr/new?q=soft");
   });
 
+  test("window.next.router.push canonicalizes a same-origin URL object", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: object) => Promise<boolean> } };
+      };
+      return w.next.router.push({
+        host: location.host,
+        pathname: "/encoded-ssr/%6Eew",
+        protocol: location.protocol,
+      });
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    expect(new URL(page.url()).pathname).toBe("/encoded-ssr/new");
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { next: { router: { asPath: string } } }).next.router.asPath,
+      ),
+    ).toBe("/encoded-ssr/new");
+  });
+
   test("window.next.router.push triggers a client-side navigation", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);

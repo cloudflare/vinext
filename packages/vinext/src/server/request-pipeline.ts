@@ -722,23 +722,41 @@ export function stripRequestUrlFragment(request: Request): Request {
 }
 
 /**
+ * The URL {@link canonicalizeRequestUrl} gives a request: without its
+ * fragment, and with the pathname's unreserved escapes decoded.
+ */
+function canonicalRequestUrl(requestUrl: string): string {
+  const hashIndex = requestUrl.indexOf("#");
+  const unfragmentedUrl = hashIndex === -1 ? requestUrl : requestUrl.slice(0, hashIndex);
+  if (!unfragmentedUrl.includes("%")) return unfragmentedUrl;
+  const url = new URL(unfragmentedUrl);
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  if (pathname === url.pathname) return unfragmentedUrl;
+  url.pathname = pathname;
+  return url.href;
+}
+
+/**
+ * The canonical URL, method, and headers of a GET or HEAD request, for
+ * cacheability admission, which reads only those and gives other methods no
+ * identity. Unlike {@link canonicalizeRequestUrl}, it never takes the body of
+ * the request it is given, which the caller still routes.
+ */
+export function canonicalRequestUrlView(request: Request): Request {
+  if (request.method !== "GET" && request.method !== "HEAD") return request;
+  const canonicalUrl = canonicalRequestUrl(request.url);
+  if (canonicalUrl === request.url) return request;
+  return new Request(canonicalUrl, { headers: request.headers, method: request.method });
+}
+
+/**
  * Canonicalize a web `Request` at the request boundary: drop a `#fragment`
  * ({@link stripRequestUrlFragment}) and decode percent-encoded unreserved
  * pathname characters ({@link decodePercentEncodedUnreserved}), so
  * middleware, config rules, routing, and handlers all observe one spelling.
  */
 export function canonicalizeRequestUrl(request: Request): Request {
-  const hashIndex = request.url.indexOf("#");
-  const unfragmentedUrl = hashIndex === -1 ? request.url : request.url.slice(0, hashIndex);
-  let canonicalUrl = unfragmentedUrl;
-  if (unfragmentedUrl.includes("%")) {
-    const url = new URL(unfragmentedUrl);
-    const pathname = decodePercentEncodedUnreserved(url.pathname);
-    if (pathname !== url.pathname) {
-      url.pathname = pathname;
-      canonicalUrl = url.href;
-    }
-  }
+  const canonicalUrl = canonicalRequestUrl(request.url);
   if (canonicalUrl === request.url) return request;
   // Read before cloning, and clone once; see stripRequestUrlFragment.
   const signal = request.signal;

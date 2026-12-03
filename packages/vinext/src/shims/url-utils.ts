@@ -46,8 +46,9 @@ export function collapseLeadingSlashes(pathname: string): string {
 
 /**
  * If `url` is an absolute same-origin URL, return the local path
- * (pathname + search + hash). Returns null for truly external URLs
- * or on the server (where origin is unknown).
+ * (pathname + search + hash), with the pathname's unreserved escapes decoded
+ * as a request to it would be. Returns null for truly external URLs or on the
+ * server (where origin is unknown).
  */
 export function toSameOriginPath(url: string): string | null {
   const origin = getWindowOrigin();
@@ -55,7 +56,11 @@ export function toSameOriginPath(url: string): string | null {
   try {
     const parsed = url.startsWith("//") ? new URL(url, origin) : new URL(url);
     if (parsed.origin === origin) {
-      return collapseLeadingSlashes(parsed.pathname) + parsed.search + parsed.hash;
+      return (
+        collapseLeadingSlashes(decodePercentEncodedUnreserved(parsed.pathname)) +
+        parsed.search +
+        parsed.hash
+      );
     }
   } catch {
     // not a valid absolute URL — ignore
@@ -205,7 +210,7 @@ export function resolveRelativeHref(href: string, currentUrl?: string, basePath 
   }
 }
 
-const URL_ORIGIN_RE = /^[a-z][a-z\d+\-.]*:\/\/[^/?#]*/i;
+const URL_AUTHORITY_RE = /^(?:[a-z][a-z\d+\-.]*:)?\/\/[^/?#]*/i;
 
 /**
  * Decode percent-encoded unreserved characters in the pathname of a local or
@@ -214,12 +219,12 @@ const URL_ORIGIN_RE = /^[a-z][a-z\d+\-.]*:\/\/[^/?#]*/i;
  * request to it would. Other hrefs are returned unchanged.
  */
 export function canonicalizeHrefPathname(href: string): string {
-  if (!href.includes("%") || href.startsWith("//")) return href;
+  if (!href.includes("%")) return href;
   let start = 0;
-  if (isAbsoluteUrl(href)) {
-    const origin = URL_ORIGIN_RE.exec(href);
-    if (!origin || toSameOriginPath(href) === null) return href;
-    start = origin[0].length;
+  if (isAbsoluteOrProtocolRelativeUrl(href)) {
+    const authority = URL_AUTHORITY_RE.exec(href);
+    if (!authority || toSameOriginPath(href) === null) return href;
+    start = authority[0].length;
   }
   const queryOrHash = href.slice(start).search(/[?#]/);
   const end = queryOrHash === -1 ? href.length : start + queryOrHash;
