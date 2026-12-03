@@ -90,7 +90,8 @@ function findRevalidateExportInitializer(
   bindings: TopLevelBindings,
 ): ESTree.Expression | null {
   for (const statement of program.body) {
-    if (statement.type !== "ExportNamedDeclaration") continue;
+    // Type-only exports are erased, so they export no runtime value.
+    if (statement.type !== "ExportNamedDeclaration" || statement.exportKind === "type") continue;
     const declaration = statement.declaration;
     if (declaration?.type === "VariableDeclaration") {
       if (declaration.kind !== "const") continue;
@@ -101,7 +102,9 @@ function findRevalidateExportInitializer(
     }
     if (statement.source) continue;
     for (const specifier of statement.specifiers) {
-      if (getAstName(specifier.exported) !== "revalidate") continue;
+      if (specifier.exportKind === "type" || getAstName(specifier.exported) !== "revalidate") {
+        continue;
+      }
       const local = getAstName(specifier.local);
       return local ? (bindings.get(local) ?? null) : null;
     }

@@ -70,6 +70,15 @@ describe("app segment revalidate validation", () => {
     ["a re-export", 'export { revalidate } from "./config"'],
     ["no export", 'const revalidate = "1"'],
     ["a let export", 'export let revalidate = "1"'],
+    // Type-only exports are erased, so the module exports no runtime value.
+    [
+      "a type-only export specifier",
+      'type Value = string; const Value = "1"; export { type Value as revalidate }',
+    ],
+    [
+      "a type-only export statement",
+      'type Value = string; const Value = "1"; export type { Value as revalidate }',
+    ],
   ])("leaves %s alone", (_name, source) => {
     expect(findInvalidRevalidateValue(source, "/app/page.tsx", "build")).toBeNull();
     expect(findInvalidRevalidateValue(source, "/app/page.tsx", "dev")).toBeNull();
