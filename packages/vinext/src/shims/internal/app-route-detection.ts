@@ -120,6 +120,12 @@ export function getAppRouterMarkerKey(
   return removeTrailingSlash(addMarkerLocale(removeTrailingSlash(path), effectiveLocale));
 }
 
+/** Whether `components[key]` holds the `{ __appRouter: true }` marker. */
+export function hasAppRouterMarker(key: string): boolean {
+  const entry = getPagesRouterComponentsMap()[key];
+  return entry !== undefined && "__appRouter" in entry && entry.__appRouter === true;
+}
+
 /**
  * Record `components[key] = { __appRouter: true }` on the shared Pages Router
  * map when the prefetched `as` URL matches an App Router route. `href` is the

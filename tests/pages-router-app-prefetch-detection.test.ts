@@ -438,6 +438,20 @@ describe("Pages Router keys the App Router prefetch marker by the `as` path", ()
     expect(fakeWindow.location.assign).toHaveBeenCalledWith("/fr/legacy");
   });
 
+  it("reads the marker under the `href` route when `as` differs", async () => {
+    const fakeWindow = installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["app-target"], isDynamic: false },
+    ]);
+    installPagesRoutes(fakeWindow, ["/"]);
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/app-target");
+    expect(Router.components["/app-target"]).toEqual({ __appRouter: true });
+    expect(Router.components["/pretty"]).toBeUndefined();
+
+    void Router.push("/app-target", "/pretty");
+    await vi.waitFor(() => expect(fakeWindow.location.assign).toHaveBeenCalledWith("/pretty"));
+  });
+
   it("does not replace an existing entry under the key", async () => {
     installFakeBrowserGlobals([
       { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },

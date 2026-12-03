@@ -45,6 +45,7 @@ import {
 import {
   getAppRouterMarkerKey,
   getPagesRouterComponentsMap,
+  hasAppRouterMarker,
   markAppRouteDetectedOnPrefetch,
 } from "./internal/app-route-detection.js";
 import type { PagesRouterComponentsMap } from "./internal/pages-router-components.js";
@@ -3787,12 +3788,16 @@ async function performNavigation(
   const markerPathname = isAbsoluteOrProtocolRelativeUrl(resolved)
     ? getLocalPathname(resolved)
     : getRelativeUrlPathname(resolved);
-  const appPathEntry =
-    markerPathname !== null
-      ? getPagesRouterComponentsMap()[getAppRouterMarkerKey(markerPathname, navigationLocale)]
-      : undefined;
+  //
+  // A marker can also sit under the `href` route, when an earlier prefetch of
+  // that route marked it (`push("/app-target", "/pretty")` after prefetching
+  // `/app-target`). Next.js checks `this.components[route]` too before
+  // reading its route cache.
+  const hrefRoutePathname = getRelativeUrlPathname(removeNavigationLocalePrefix(resolvedRoute));
   const hasAppRouteMarker =
-    appPathEntry !== undefined && "__appRouter" in appPathEntry && appPathEntry.__appRouter;
+    (markerPathname !== null &&
+      hasAppRouterMarker(getAppRouterMarkerKey(markerPathname, navigationLocale))) ||
+    (hrefRoutePathname !== null && hasAppRouterMarker(removeTrailingSlash(hrefRoutePathname)));
   if (hasAppRouteMarker) {
     if (mode === "push") window.location.assign(redirectBrowserHref ?? full);
     else window.location.replace(redirectBrowserHref ?? full);
