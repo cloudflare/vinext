@@ -73,6 +73,22 @@ describe("Pages preview tokens", () => {
     expect(claims.data).not.toContain("draft");
   });
 
+  // Ported from Next.js: test/e2e/prerender-preview/prerender-preview.test.ts
+  // ("should reject preview data with an invalid signature").
+  it("rejects preview data with an invalid signature", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" });
+    const header = cookieHeader(response).replace(
+      /(__next_preview_data=)([^;]*)/,
+      (_match, prefix: string, value: string) => {
+        const token = decodeURIComponent(value).split(".");
+        token[2] = (token[2][0] === "a" ? "b" : "a") + token[2].slice(1);
+        return prefix + encodeURIComponent(token.join("."));
+      },
+    );
+    expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
+  });
+
   it("rejects preview data that expired with a maxAge of 0", () => {
     const response = createResponse();
     setPagesPreviewData(response, { secret: "draft" }, { maxAge: 0 });
