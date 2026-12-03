@@ -102,7 +102,7 @@ describe.each([
   ["without _document.getInitialProps", FIXTURE, expectPageStyles],
   ["with _document.getInitialProps", DOCUMENT_FIXTURE, expectDocumentStyles],
 ] as const)("Pages Router styled-jsx SSR %s", (_name, fixture, expectStyles) => {
-  // Only the fixture without `_document` has the nested-registry page.
+  // Only the fixture without `_document` has the registry pages.
   const checkNestedRegistry = fixture === FIXTURE;
 
   describe("dev", () => {
@@ -130,6 +130,14 @@ describe.each([
       const response = await fetch(`${baseUrl}/nested-registry`);
       expect(response.status).toBe(200);
       expectNestedRegistryStyles(await response.text());
+    });
+
+    it.runIf(checkNestedRegistry)("shares its registry through useStyleRegistry()", async () => {
+      const response = await fetch(`${baseUrl}/use-registry`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("<h3>has registry</h3>");
+      expect(headOf(html)).toContain('<style id="__jsx-manual">h3{color:navy}</style>');
     });
 
     it("renders the styles of a custom 404 page", async () => {
@@ -195,6 +203,14 @@ describe.each([
       const response = await fetch(`${baseUrl}/nested-registry`);
       expect(response.status).toBe(200);
       expectNestedRegistryStyles(await response.text());
+    });
+
+    it.runIf(checkNestedRegistry)("shares its registry through useStyleRegistry()", async () => {
+      const response = await fetch(`${baseUrl}/use-registry`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("<h3>has registry</h3>");
+      expect(headOf(html)).toContain('<style id="__jsx-manual">h3{color:navy}</style>');
     });
 
     it("renders the styles of a custom 404 page", async () => {

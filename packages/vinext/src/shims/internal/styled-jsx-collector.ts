@@ -13,9 +13,11 @@
  *
  * This module never imports styled-jsx, so a render that doesn't use it pays
  * for one context provider. In server environments `vinext:styled-jsx`
- * resolves `styled-jsx/style` to a wrapper that adds a style to the
- * collector of the render (creating its registry with styled-jsx's own
- * `createStyleRegistry`) when no `<StyleRegistry>` is above it.
+ * resolves `styled-jsx` to a module that registers its runtime here once the
+ * app loads it. From then on, every render is wrapped in styled-jsx's
+ * `<StyleRegistry>` with the collector's registry, as Next.js does, so
+ * `useStyleRegistry()` and nested registries share it. `styled-jsx/style`
+ * resolves to a wrapper that adds each style to the render's collector.
  */
 import React, { type ReactElement, type ReactNode } from "react";
 
@@ -32,6 +34,20 @@ type StyledJsxRegistry = {
   styles(options?: { nonce?: string }): StyledJsxStyleElement[];
   flush(): void;
 };
+
+type StyledJsxRuntime = {
+  StyleRegistry: React.ComponentType<{ registry?: StyledJsxRegistry; children?: ReactNode }>;
+  createStyleRegistry: () => StyledJsxRegistry;
+};
+
+// The app's styled-jsx runtime, registered when the app first loads it. The
+// same for every request.
+let styledJsxRuntime: StyledJsxRuntime | null = null;
+
+/** Called by the server `styled-jsx` module that `vinext:styled-jsx` generates. */
+export function registerStyledJsxRuntime(runtime: StyledJsxRuntime): void {
+  styledJsxRuntime ??= runtime;
+}
 
 export type StyledJsxCollector = {
   /** Wrap a render tree so the styles it registers land in this collector. */
@@ -76,7 +92,15 @@ export function createStyledJsxCollector(): StyledJsxCollector {
 
   const collector: StyledJsxCollector = {
     wrap(element) {
-      return React.createElement(StyledJsxCollectorContext.Provider, { value: collector }, element);
+      const provider = React.createElement(
+        StyledJsxCollectorContext.Provider,
+        { value: collector },
+        element,
+      );
+      if (!styledJsxRuntime) return provider;
+      // Next.js's root `<StyleRegistry registry={jsxStyleRegistry}>`.
+      registry ??= styledJsxRuntime.createStyleRegistry();
+      return React.createElement(styledJsxRuntime.StyleRegistry, { registry }, provider);
     },
     add(props, createStyleRegistry) {
       registry ??= createStyleRegistry();

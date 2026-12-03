@@ -29,7 +29,7 @@ const SERVER_STYLE_ID = "\0vinext:styled-jsx-server-style";
 // The file `styled-jsx` and `styled-jsx/style` re-export.
 const RUNTIME_FILE = "styled-jsx/dist/index";
 const RUNTIME_IDS = new Set(["styled-jsx", "styled-jsx/index", "styled-jsx/index.js"]);
-// Dev server environments evaluate that file through this facade.
+// Server environments evaluate that file through this module.
 const SERVER_RUNTIME_ID = "\0vinext:styled-jsx-server-runtime";
 const VIRTUAL_ID_RE = /^\0vinext:styled-jsx-server-(?:style|runtime)$/;
 
@@ -39,11 +39,15 @@ const VIRTUAL_ID_RE = /^\0vinext:styled-jsx-server-(?:style|runtime)$/;
  * would otherwise evaluate the raw CommonJS file as ESM, and prebundling it
  * for every app would slow down every dev cold start. Its only imports are
  * `react` and the empty `client-only` (Next.js's SSR layer resolves
- * `client-only` to that empty module too).
+ * `client-only` to that empty module too), plus the Pages style collector,
+ * which it gives the runtime so Pages renders get styled-jsx's root
+ * `<StyleRegistry>` as in Next.js. Production builds use it too, so both
+ * register the runtime the same way.
  */
 function createServerRuntimeCode(file: string): string {
   const source = fs.readFileSync(file, "utf8");
   return `import React from "react";
+import { registerStyledJsxRuntime } from "vinext/shims/internal/styled-jsx-collector";
 const module = { exports: {} };
 function require(id) {
   if (id === "react") return React;
@@ -53,6 +57,7 @@ function require(id) {
 (function (exports, require, module) {
 ${source}
 })(module.exports, require, module);
+registerStyledJsxRuntime(module.exports);
 export default module.exports;
 export const { StyleRegistry, createStyleRegistry, style, useStyleRegistry } = module.exports;
 `;
@@ -62,7 +67,8 @@ import { useStyledJsxCollector } from "vinext/shims/internal/styled-jsx-collecto
 const { style: JSXStyle, createStyleRegistry } = styledJsx;
 // Next.js's root StyleRegistry receives every style of a Pages render: a
 // nested StyleRegistry reuses it (styled-jsx prefers the root registry). The
-// collector is that root, so it takes styles below a nested registry too.
+// collector owns that root registry, so it takes styles below a nested
+// registry too, and before the runtime has registered.
 export default function ServerJSXStyle(props) {
   const collector = useStyledJsxCollector();
   if (collector) {
@@ -226,12 +232,7 @@ export function createStyledJsxPlugin(
         if (serverStyles && STYLED_JSX_STYLE_IDS.has(source) && resolveRuntime(source)) {
           return SERVER_STYLE_ID;
         }
-        if (
-          development &&
-          serverStyles &&
-          RUNTIME_IDS.has(source) &&
-          resolveRuntime(RUNTIME_FILE)
-        ) {
+        if (serverStyles && RUNTIME_IDS.has(source) && resolveRuntime(RUNTIME_FILE)) {
           return SERVER_RUNTIME_ID;
         }
 
