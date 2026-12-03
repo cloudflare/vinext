@@ -7,19 +7,23 @@
  * - The emotion SWC transform (labels, source maps, `importMap`, component
  *   selectors) runs with the options `getEmotionOptions` derives.
  *
+ * Like Next.js, both apply to app code and `transpilePackages`, not to other
+ * dependencies, and neither applies in the React Server Components layer.
+ *
  * Modules that import emotion (or an `importMap` package) go through Next.js's
  * own SWC transform with those options. Every other JSX module only needs the
  * JSX runtime, which a `@jsxImportSource` pragma selects for the compiler that
- * already handles it. The plugin applies to no environment when
+ * already handles it. The plugins apply to no environment when
  * `compiler.emotion` is off.
  */
 import { createRequire } from "node:module";
 import MagicString from "magic-string";
 import path from "pathslash";
-import type { Plugin } from "vite";
+import type { Plugin, ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
 import { loadTsconfigResolutionForRoot } from "../config/tsconfig-paths.js";
-import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
+import { isForeignNodeModule } from "../utils/package-name.js";
+import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 import { nextSwcTransformOptions, type NextSwcLoader } from "./next-swc.js";
 import { magicStringTransformResult } from "./transform-result.js";
@@ -32,6 +36,7 @@ const EMOTION_JSX_RUNTIME_IDS = [
 const EMOTION_PACKAGE_RE = /["']@emotion\//;
 const JSX_IMPORT_SOURCE_PRAGMA_RE = /@jsxImportSource\s/;
 const TYPESCRIPT_ONLY_RE = /\.[cm]?ts$/i;
+const MDX_MODULE_ID_RE = /\.mdx$/i;
 
 /**
  * Next.js's `getEmotionOptions` (packages/next/src/build/swc/options.ts):
@@ -67,28 +72,88 @@ function importsEmotion(code: string, config: EmotionConfig): boolean {
   );
 }
 
-export function createEmotionPlugin(options: {
+type EmotionPluginOptions = {
   loader: NextSwcLoader;
   getEmotion: () => EmotionConfig | undefined;
-}): Plugin {
-  let development = false;
-  let root = "";
-  // `compilerOptions.jsxImportSource` from tsconfig/jsconfig, read on first use.
-  let tsconfigJsxImportSource: string | null | undefined;
+  /** Next.js `typescript.tsconfigPath`. */
+  getTsconfigPath?: () => string | undefined;
+  /** `transpilePackages`, whose modules Next.js compiles as app code. */
+  getTranspilePackages?: () => readonly string[];
+};
+
+type EmotionTransformContext = {
+  root: string;
+  development: boolean;
+  /** tsconfig/jsconfig `compilerOptions.jsxImportSource`. */
+  getTsconfigImportSource(): string | null;
+};
+
+function createEmotionTransformContext(options: EmotionPluginOptions) {
+  // Read on first use.
+  let tsconfigImportSource: string | null | undefined;
+  const context: EmotionTransformContext & { configure(config: ResolvedConfig): void } = {
+    root: "",
+    development: false,
+    getTsconfigImportSource() {
+      tsconfigImportSource ??= loadTsconfigResolutionForRoot(
+        context.root,
+        options.getTsconfigPath?.(),
+      ).jsxImportSource;
+      return tsconfigImportSource;
+    },
+    configure(config) {
+      context.development = config.command === "serve";
+      context.root = config.root;
+      tsconfigImportSource = undefined;
+    },
+  };
+  return context;
+}
+
+/** Next.js skips its app-code transforms for foreign dependencies. */
+function isForeignModule(id: string, options: EmotionPluginOptions): boolean {
+  return isForeignNodeModule(id, options.getTranspilePackages?.() ?? []);
+}
+
+/**
+ * Next.js's SWC transform with the emotion options, for a module that imports
+ * emotion. `importSource` is the JSX runtime Next.js would select.
+ */
+async function transformWithNextSwc(
+  code: string,
+  id: string,
+  options: EmotionPluginOptions,
+  context: EmotionTransformContext,
+  emotion: EmotionConfig,
+  importSource: string | undefined,
+) {
+  const compiler = await options.loader.getCompiler("compiler.emotion");
+  const result = await compiler.transform(
+    code,
+    nextSwcTransformOptions({
+      id,
+      development: context.development,
+      importSource,
+      emotion: resolveEmotionSwcOptions(emotion, context.development),
+    }),
+  );
+  return { code: result.code, map: result.map ?? null };
+}
+
+export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
+  const context = createEmotionTransformContext(options);
   return {
     name: "vinext:emotion",
     enforce: "pre",
     configResolved(config) {
-      development = config.command === "serve";
-      root = config.root;
-      tsconfigJsxImportSource = undefined;
+      context.configure(config);
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
-      if (!development || !clientOptimizeDeps || !options.getEmotion()) return;
+      if (!context.development || !clientOptimizeDeps || !options.getEmotion()) return;
       // The browser imports the JSX runtime the pragma selects, which the
       // dependency scan (it compiles JSX with the default runtime) never
       // sees. Without these includes the first page load would find it and
       // re-optimize, reloading the page.
-      const requireFromRoot = createRequire(path.join(root, "package.json"));
+      const requireFromRoot = createRequire(path.join(context.root, "package.json"));
       for (const id of EMOTION_JSX_RUNTIME_IDS) {
         if (clientOptimizeDeps.include?.includes(id)) continue;
         try {
@@ -99,46 +164,67 @@ export function createEmotionPlugin(options: {
         (clientOptimizeDeps.include ??= []).push(id);
       }
     },
-    applyToEnvironment() {
-      return Boolean(options.getEmotion());
+    applyToEnvironment(environment) {
+      // Next.js applies neither the transform nor the JSX runtime in the
+      // React Server Components layer.
+      return environment.name !== "rsc" && Boolean(options.getEmotion());
     },
     transform: {
-      filter: {
-        id: {
-          include: SCRIPT_MODULE_ID_RE,
-          exclude: NODE_MODULES_PATH_RE,
-        },
-      },
+      filter: { id: SCRIPT_MODULE_ID_RE },
       async handler(code, id) {
         const emotion = options.getEmotion();
-        if (!emotion) return null;
-        const reactServer = this.environment.name === "rsc";
-        tsconfigJsxImportSource ??= loadTsconfigResolutionForRoot(root).jsxImportSource;
-        const tsconfigImportSource = tsconfigJsxImportSource;
+        if (!emotion || isForeignModule(id, options)) return null;
+        const tsconfigImportSource = context.getTsconfigImportSource();
 
         if (importsEmotion(code, emotion)) {
-          const compiler = await options.loader.getCompiler("compiler.emotion");
-          const result = await compiler.transform(
+          return transformWithNextSwc(
             code,
-            nextSwcTransformOptions({
-              id,
-              development,
-              importSource:
-                tsconfigImportSource ?? (reactServer ? undefined : EMOTION_IMPORT_SOURCE),
-              emotion: resolveEmotionSwcOptions(emotion, development),
-            }),
+            id,
+            options,
+            context,
+            emotion,
+            tsconfigImportSource ?? EMOTION_IMPORT_SOURCE,
           );
-          return { code: result.code, map: result.map ?? null };
         }
 
         // tsconfig's `jsxImportSource` takes precedence, and the compiler
         // that handles the module applies it already.
-        if (reactServer || tsconfigImportSource) return null;
+        if (tsconfigImportSource) return null;
         if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
         if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return null;
         const output = new MagicString(code);
         output.prepend(`/** @jsxImportSource ${EMOTION_IMPORT_SOURCE} */ `);
         return magicStringTransformResult(output);
+      },
+    },
+  };
+}
+
+/**
+ * The emotion transform for MDX modules, once an MDX plugin has compiled them
+ * to JavaScript: Next.js's MDX rule runs its SWC transform after the MDX
+ * loader. The MDX compiler chooses the JSX runtime itself, so only modules
+ * that import emotion change.
+ */
+export function createEmotionMdxPlugin(options: EmotionPluginOptions): Plugin {
+  const context = createEmotionTransformContext(options);
+  return {
+    name: "vinext:emotion-mdx",
+    enforce: "post",
+    configResolved(config) {
+      context.configure(config);
+    },
+    applyToEnvironment(environment) {
+      return environment.name !== "rsc" && Boolean(options.getEmotion());
+    },
+    transform: {
+      filter: { id: MDX_MODULE_ID_RE },
+      async handler(code, id) {
+        const emotion = options.getEmotion();
+        if (!emotion || isForeignModule(id, options) || !importsEmotion(code, emotion)) {
+          return null;
+        }
+        return transformWithNextSwc(code, id, options, context, emotion, undefined);
       },
     },
   };

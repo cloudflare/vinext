@@ -2626,6 +2626,19 @@ describe("resolveNextConfig compiler.emotion", () => {
     expect((await resolveNextConfig({ compiler: { emotion: true } })).emotion).toBe(true);
   });
 
+  it("copies a legacy experimental.emotion over compiler.emotion, as Next.js does", async () => {
+    // Next.js: warnOptionHasBeenMovedOutOfExperimental(result, "emotion", "compiler.emotion")
+    expect((await resolveNextConfig({ experimental: { emotion: true } })).emotion).toBe(true);
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: { autoLabel: "never" } },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toEqual({ autoLabel: "never" });
+  });
+
   it("keeps the options Next.js reads and drops invalid ones", async () => {
     const resolved = await resolveNextConfig({
       compiler: {

@@ -198,8 +198,12 @@ function loadResolutionFromTsconfigFile(
  * Errors during parsing are swallowed — this is a best-effort helper that
  * must not break config loading.
  */
-export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPathResolution {
-  for (const name of TSCONFIG_FILES) {
+export function loadTsconfigResolutionForRoot(
+  projectRoot: string,
+  /** Next.js `typescript.tsconfigPath`, read in place of `tsconfig.json`. */
+  tsconfigPath?: string,
+): TsconfigPathResolution {
+  for (const name of tsconfigPath ? [tsconfigPath, "jsconfig.json"] : TSCONFIG_FILES) {
     const candidate = path.join(projectRoot, name);
     if (!fs.existsSync(candidate)) continue;
     const resolution = loadResolutionFromTsconfigFile(candidate, new Set());

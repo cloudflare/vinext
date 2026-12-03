@@ -15,6 +15,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { EmotionConfig } from "../packages/vinext/src/config/next-config.js";
 import {
+  createEmotionMdxPlugin,
   createEmotionPlugin,
   resolveEmotionSwcOptions,
 } from "../packages/vinext/src/plugins/emotion.js";
@@ -38,13 +39,24 @@ const IMPORT_MAP: EmotionConfig = {
 
 function createPlugin(
   emotion: EmotionConfig,
-  options: { root?: string; command?: "serve" | "build" } = {},
+  options: {
+    root?: string;
+    command?: "serve" | "build";
+    tsconfigPath?: string;
+    transpilePackages?: string[];
+    mdx?: boolean;
+  } = {},
 ) {
   const root = options.root ?? process.cwd();
-  const plugin = createEmotionPlugin({
+  const pluginOptions = {
     loader: createNextSwcLoader(process.cwd()),
     getEmotion: () => emotion,
-  });
+    getTsconfigPath: () => options.tsconfigPath,
+    getTranspilePackages: () => options.transpilePackages ?? [],
+  };
+  const plugin = options.mdx
+    ? createEmotionMdxPlugin(pluginOptions)
+    : createEmotionPlugin(pluginOptions);
   (plugin.configResolved as (config: unknown) => void)({
     root,
     command: options.command ?? "build",
@@ -55,6 +67,10 @@ function createPlugin(
   };
   return {
     plugin,
+    appliesTo: (environment: string) =>
+      (plugin.applyToEnvironment as (environment: { name: string }) => boolean)({
+        name: environment,
+      }),
     transformIn: (environment: string, code: string, id: string) =>
       transform.handler.call({ environment: { name: environment } }, code, id),
   };
@@ -101,14 +117,19 @@ describe("resolveEmotionSwcOptions (Next.js getEmotionOptions)", () => {
 
 describe("vinext:emotion", () => {
   it("applies to no environment when compiler.emotion is off", () => {
-    expect(createPlugin(false).plugin.applyToEnvironment).toBeTypeOf("function");
-    const applies = (emotion: EmotionConfig) =>
-      (createPlugin(emotion).plugin.applyToEnvironment as () => boolean)();
-    expect(applies(false)).toBe(false);
-    expect(applies(true)).toBe(true);
+    expect(createPlugin(false).appliesTo("client")).toBe(false);
+    expect(createPlugin(true).appliesTo("client")).toBe(true);
+    expect(createPlugin(true).appliesTo("ssr")).toBe(true);
   });
 
-  it("selects @emotion/react's JSX runtime outside the RSC layer", async () => {
+  it("leaves the React Server Components layer alone, as Next.js does", () => {
+    // Next.js applies neither the emotion transform nor its JSX runtime to
+    // the react-server layer.
+    expect(createPlugin(true).appliesTo("rsc")).toBe(false);
+    expect(createPlugin(true, { mdx: true }).appliesTo("rsc")).toBe(false);
+  });
+
+  it("selects @emotion/react's JSX runtime", async () => {
     const { transformIn } = createPlugin(true);
     const source = 'export default () => <h1 css={{ color: "blue" }}>Blue</h1>;';
 
@@ -116,8 +137,16 @@ describe("vinext:emotion", () => {
       const result = await transformIn(environment, source, "/app/app/page.jsx");
       expect(result?.code).toBe(`/** @jsxImportSource @emotion/react */ ${source}`);
     }
-    // Next.js keeps React's runtime for the react-server layer.
-    expect(await transformIn("rsc", source, "/app/app/page.jsx")).toBeNull();
+  });
+
+  it("compiles transpilePackages but not other dependencies", async () => {
+    const { transformIn } = createPlugin(true, { transpilePackages: ["ui-kit"] });
+    const source = "export default () => <p />;";
+
+    expect(await transformIn("client", source, "/app/node_modules/other/index.jsx")).toBeNull();
+    expect((await transformIn("client", source, "/app/node_modules/ui-kit/index.jsx"))?.code).toBe(
+      `/** @jsxImportSource @emotion/react */ ${source}`,
+    );
   });
 
   it("leaves modules without JSX or with their own pragma alone", async () => {
@@ -141,17 +170,25 @@ describe("vinext:emotion", () => {
       '{"compilerOptions":{"jsxImportSource":"theme-ui"}}',
     );
     fs.writeFileSync(path.join(root, "tsconfig.json"), '{"extends":"./tsconfig.base.json"}');
+    fs.writeFileSync(
+      path.join(root, "tsconfig.app.json"),
+      '{"compilerOptions":{"jsxImportSource":"preact"}}',
+    );
     const { transformIn } = createPlugin(true, { root });
 
     expect(
       await transformIn("client", "export default () => <p />;", `${root}/page.jsx`),
     ).toBeNull();
-    const result = await transformIn(
-      "client",
-      'import { css } from "@emotion/react"; export default () => <p css={css`color: red;`} />;',
-      `${root}/page.jsx`,
-    );
+    const source =
+      'import { css } from "@emotion/react"; export default () => <p css={css`color: red;`} />;';
+    const result = await transformIn("client", source, `${root}/page.jsx`);
     expect(result?.code).toContain('from "theme-ui/jsx-runtime"');
+
+    // Next.js reads `typescript.tsconfigPath` in place of tsconfig.json.
+    const custom = createPlugin(true, { root, tsconfigPath: "tsconfig.app.json" });
+    expect((await custom.transformIn("client", source, `${root}/page.jsx`))?.code).toContain(
+      'from "preact/jsx-runtime"',
+    );
   });
 
   it("runs Next.js's emotion transform on modules that import emotion", async () => {
@@ -168,10 +205,27 @@ describe("vinext:emotion", () => {
     expect(client?.code).toContain('from "@emotion/react/jsx-runtime"');
     // The transform minifies the template; production builds add no label.
     expect(client?.code).toContain('css("color:red;")');
+  });
 
-    const server = await transformIn("rsc", source, "/app/app/page.jsx");
-    expect(server?.code).toContain('from "react/jsx-runtime"');
-    expect(server?.code).toContain('css("color:red;")');
+  it("transforms compiled MDX that imports emotion", async () => {
+    const { transformIn } = createPlugin(true, { mdx: true });
+    // @mdx-js/rollup output: the MDX compiler already chose the JSX runtime.
+    const compiled = [
+      'import { jsx as _jsx } from "react/jsx-runtime";',
+      'import { css } from "@emotion/react";',
+      "export const red = css`",
+      "  color: red;",
+      "`;",
+      'export default function MDXContent() { return _jsx("p", { children: "Red" }); }',
+    ].join("\n");
+
+    const result = await transformIn("client", compiled, "/app/app/page.mdx");
+    expect(result?.code).toContain('css("color:red;")');
+    expect(result?.code).toContain('from "react/jsx-runtime"');
+    expect(result?.code).not.toContain("@emotion/react/jsx-runtime");
+    expect(
+      await transformIn("client", 'export default () => "plain";', "/app/app/plain.mdx"),
+    ).toBeNull();
   });
 
   it("labels styles in development and follows importMap", async () => {
