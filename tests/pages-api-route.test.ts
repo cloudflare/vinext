@@ -15,6 +15,11 @@ import {
   getRequestExecutionContext,
   runWithExecutionContext,
 } from "../packages/vinext/src/shims/request-context.js";
+import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
   FrameworkTracingBackendSpan,
@@ -106,6 +111,31 @@ describe("pages api route", () => {
       expect(loadModule).toHaveBeenCalledTimes(1);
       expect(contextsAtLoad).toEqual([null]);
       expect(match.route.loading).toBeNull();
+    });
+
+    // Hybrid App/Pages dispatch can reach the loader inside the unified
+    // request context, so module scope must not see that request's cookies.
+    it("evaluates the module outside the unified request context", async () => {
+      const request = new Request("https://example.com/api/lazy", {
+        headers: { cookie: "session=victim-secret" },
+      });
+      const match = createLazyMatch(
+        () => import("./fixtures/module-scope-request-capture.js") as Promise<PagesApiRouteModule>,
+      );
+
+      const liveCookie = await runWithRequestContext(
+        createRequestContext({ headersContext: headersContextFromRequest(request) }),
+        async () => {
+          const live = (await cookies()).get("session")?.value;
+          await handlePagesApiRoute({ match, request, url: "/api/lazy" });
+          return live;
+        },
+      );
+
+      expect(liveCookie).toBe("victim-secret");
+      expect(
+        (match.route.module as { moduleScopeCookieAccess?: string }).moduleScopeCookieAccess,
+      ).toBe("rejected-no-request-context");
     });
 
     // An ES module that throws while evaluating stays errored, so the failed
