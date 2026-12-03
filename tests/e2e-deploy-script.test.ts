@@ -2,11 +2,8 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileSync, spawn } from "node:child_process";
 import { describe, expect, it } from "vite-plus/test";
-
-const execFileAsync = promisify(execFile);
 
 describe("Next.js deploy harness", () => {
   it("initializes cloned ecosystem repos before invoking Vite", () => {
@@ -308,23 +305,34 @@ describe("Next.js deploy harness", () => {
       requests++;
       res.end("ok");
     });
+    // Reserve a free port, then close it so the wait starts before anything listens.
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+
+    const wait = spawn(
+      "bash",
+      ["-c", [...waitFunctions!, readinessCheck!, "echo ready"].join("\n")],
+      {
+        env: { ...process.env, PORT: String(port), DEPLOYMENT_URL: `http://127.0.0.1:${port}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    wait.stdout.on("data", (chunk) => (stdout += chunk));
+    const exited = new Promise<number | null>((resolve) => wait.on("exit", resolve));
     try {
-      await execFileAsync(
-        "bash",
-        ["-c", [...waitFunctions!, readinessCheck!, "echo ready"].join("\n")],
-        {
-          env: {
-            ...process.env,
-            PORT: String(port),
-            DEPLOYMENT_URL: `http://127.0.0.1:${port}`,
-          },
-          timeout: 10_000,
-        },
-      );
+      // Nothing listens yet, so the wait must still be pending.
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(wait.exitCode).toBeNull();
+      expect(stdout).toBe("");
+
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      expect(await exited).toBe(0);
+      expect(stdout).toBe("ready\n");
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      wait.kill();
+      if (server.listening) await new Promise((resolve) => server.close(resolve));
     }
 
     expect(requests).toBe(0);
