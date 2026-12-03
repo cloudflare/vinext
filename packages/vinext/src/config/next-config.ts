@@ -1150,6 +1150,43 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   }
 }
 
+/**
+ * Next.js validates next.config against its schema before every build and dev
+ * start, with either bundler, and turns the unrecognized
+ * `experimental.turbopackPersistentCaching*` keys (renamed to
+ * `turbopackFileSystemCacheFor{Dev,Build}`) into fatal errors instead of
+ * warnings. Ported from `normalizeNextConfigZodErrors` and
+ * `validateConfigSchema` in packages/next/src/server/config.ts.
+ */
+function rejectRemovedExperimentalOptions(config: NextConfig, root: string): void {
+  const experimental = readOptionalRecord(config.experimental);
+  if (!experimental) return;
+  // Zod reports every unrecognized key of `experimental` in one message, and
+  // Next.js matches the old option names inside that message.
+  const removedKeys = Object.keys(experimental).filter((key) =>
+    key.includes("turbopackPersistentCaching"),
+  );
+  if (removedKeys.length === 0) return;
+
+  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+  const replacement = removedKeys.some((key) => key.includes("turbopackPersistentCachingForBuild"))
+    ? "turbopackFileSystemCacheForBuild"
+    : "turbopackFileSystemCacheForDev";
+  const error = [
+    `Unrecognized key(s) in object: ${removedKeys.map((key) => `'${key}'`).join(", ")} at "experimental"`,
+    `Use 'experimental.${replacement}' instead.`,
+    "Learn more: https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackFileSystemCache",
+  ];
+  throw new Error(
+    [
+      `Fatal next config errors found in ${configFileName} that must be fixed:`,
+      ...error.map((line) => `    ${line}`),
+      "These configuration options are required or have been migrated. Please update your configuration.",
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
+    ].join("\n"),
+  );
+}
+
 export async function resolveNextConfigInput(
   config: NextConfigInput,
   phase: string = PHASE_DEVELOPMENT_SERVER,
@@ -2106,6 +2143,7 @@ export async function resolveNextConfig(
   }
 
   warnDeprecatedConfigOptions(config, root);
+  rejectRemovedExperimentalOptions(config, root);
 
   const i18n = normalizeI18nConfig(config.i18n);
 
