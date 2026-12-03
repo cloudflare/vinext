@@ -6131,6 +6131,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize,
                 inlineCss: nextConfig?.inlineCss,
                 globalNotFound: nextConfig?.globalNotFound,
+                explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
                 cacheComponents: nextConfig?.cacheComponents,
                 readMdxEsm:
                   !nextConfig?.cacheComponents &&
