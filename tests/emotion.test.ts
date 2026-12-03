@@ -377,10 +377,18 @@ describe("vinext:emotion", () => {
   });
 
   it("lets SWC reject invalid emotion options on any module, as under Next.js", async () => {
-    const { transformIn } = createPlugin({ labelFormat: 1 } as unknown as EmotionConfig);
-    await expect(
-      transformIn("client", "export default () => <p />;", "/app/page.jsx"),
-    ).rejects.toThrow();
+    const source = "export default () => <p />;";
+    for (const emotion of [
+      { labelFormat: 1 },
+      // Next.js's schema allows this; its SWC requires `canonicalImport`.
+      { importMap: { pkg: { x: {} } } },
+    ]) {
+      const { transformIn } = createPlugin(emotion as unknown as EmotionConfig);
+      await expect(transformIn("client", source, "/app/page.jsx")).rejects.toThrow();
+    }
+    expect(
+      (await createPlugin(IMPORT_MAP).transformIn("client", source, "/app/page.jsx"))?.code,
+    ).toBe(`/** @jsxImportSource @emotion/react */ ${source}`);
   });
 
   it("parses generic arrow functions in .mts and .cts modules", async () => {

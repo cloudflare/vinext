@@ -78,7 +78,12 @@ type EmotionPluginOptions = {
   getTranspilePackages?: () => readonly string[];
 };
 
-type EmotionTransformContext = { root: string; development: boolean };
+type EmotionTransformContext = {
+  root: string;
+  development: boolean;
+  /** The SWC check of an options object (see `checkEmotionOptions`). */
+  optionsCheck?: { emotion: EmotionConfig; promise: Promise<unknown> };
+};
 
 function configureContext(context: EmotionTransformContext, config: ResolvedConfig): void {
   context.development = config.command === "serve";
@@ -137,34 +142,31 @@ function hasJsxImportSourcePragma(code: string, id: string): boolean {
 }
 
 /**
- * Whether `compiler.emotion` has options Next.js's config schema rejects
- * (packages/next/src/server/config-schema.ts). Next.js only warns and passes
- * them to SWC, which then fails on every module it compiles.
+ * Next.js's SWC reads the emotion options for every module it compiles, so
+ * options it rejects fail the build even without an emotion import. Next.js's
+ * config schema only warns about them. Modules that skip SWC here wait on one
+ * check of the options object by the same SWC.
  */
-function hasInvalidEmotionOptions(config: EmotionConfig): boolean {
-  if (typeof config !== "object") return false;
-  const { labelFormat, sourceMap, importMap } = config;
-  if (labelFormat !== undefined && typeof labelFormat !== "string") return true;
-  if (sourceMap !== undefined && typeof sourceMap !== "boolean") return true;
-  if (importMap === undefined) return false;
-  if (!isUnknownRecord(importMap)) return true;
-  return Object.values(importMap).some(
-    (exports) =>
-      !isUnknownRecord(exports) ||
-      Object.values(exports).some(
-        (mapping) =>
-          !isUnknownRecord(mapping) ||
-          [mapping.canonicalImport, mapping.styledBaseImport].some(
-            (tuple) =>
-              tuple !== undefined &&
-              !(
-                Array.isArray(tuple) &&
-                tuple.length === 2 &&
-                tuple.every((item) => typeof item === "string")
-              ),
-          ),
+function checkEmotionOptions(
+  options: EmotionPluginOptions,
+  context: EmotionTransformContext,
+  emotion: EmotionConfig,
+): Promise<unknown> | null {
+  if (typeof emotion !== "object") return null;
+  if (context.optionsCheck?.emotion !== emotion) {
+    context.optionsCheck = {
+      emotion,
+      promise: transformWithNextSwc(
+        "",
+        path.join(context.root, "emotion-options.js"),
+        options,
+        context,
+        emotion,
+        EMOTION_IMPORT_SOURCE,
       ),
-  );
+    };
+  }
+  return context.optionsCheck.promise;
 }
 
 /** The emotion JSX runtime and transform for an app or `transpilePackages` module. */
@@ -176,11 +178,11 @@ async function transformAppModule(
 ) {
   const emotion = options.getEmotion();
   if (!emotion || isForeignModule(id, options)) return null;
-  // Invalid options go to SWC too, which rejects them as under Next.js.
-  if (importsEmotion(code, emotion) || hasInvalidEmotionOptions(emotion)) {
+  if (importsEmotion(code, emotion)) {
     // A tsconfig `jsxImportSource` takes precedence over this one.
     return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
   }
+  await checkEmotionOptions(options, context, emotion);
 
   if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
   if (hasJsxImportSourcePragma(code, stripViteModuleQuery(id))) return null;
