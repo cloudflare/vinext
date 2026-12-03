@@ -1727,11 +1727,11 @@ describe("createPagesPageHandler — stale ISR regeneration", () => {
     expect(context).toMatchObject({ cacheControl: { revalidate: 1 } });
     if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
     expect(documentRenders).toBe(1);
-    expect(entry.pageData).toEqual({ pageProps: { value: "fresh" } });
+    expect(entry.pageData).toEqual({ pageProps: { value: "fresh" }, __N_SSG: true });
     expect(entry.status).toBe(200);
     expect(entry.html).toContain('<meta name="doc" content="doc-1"/>');
     expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
-    expect(entry.html).toContain('"props":{"pageProps":{"value":"fresh"}}');
+    expect(entry.html).toContain('"props":{"pageProps":{"value":"fresh"},"__N_SSG":true}');
     expect(entry.html).not.toContain("stale");
   });
 
