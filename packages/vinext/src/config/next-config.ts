@@ -2553,9 +2553,11 @@ export async function resolveNextConfig(
         : isUnknownRecord(config.compiler?.removeConsole)
           ? { exclude: readStringArray(config.compiler!.removeConsole.exclude) }
           : false,
-    // Next.js copies a set legacy `experimental.emotion` over
-    // `compiler.emotion` (warnOptionHasBeenMovedOutOfExperimental).
-    emotion: readEmotionConfig(experimental?.emotion ?? config.compiler?.emotion),
+    // Next.js copies a legacy `experimental.emotion` key, whatever its value,
+    // over `compiler.emotion` (warnOptionHasBeenMovedOutOfExperimental).
+    emotion: readEmotionConfig(
+      experimental && "emotion" in experimental ? experimental.emotion : config.compiler?.emotion,
+    ),
     // Next.js stores this under `experimental.disableOptimizedLoading`.
     // Default `false` matches Next.js: page scripts get `defer` in <head>.
     disableOptimizedLoading: experimental?.disableOptimizedLoading === true,

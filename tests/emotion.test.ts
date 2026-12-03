@@ -194,6 +194,8 @@ describe("vinext:emotion", () => {
       "export default () => <p />; // @jsxImportSource preact",
       'import "./a.css";\n/** @jsxImportSource preact */\nexport default () => <p />;',
       "; /** @jsxImportSource preact */ export default () => <p />;",
+      // The comment sits inside an expression that continues the string.
+      '"foo"\n/* @jsxImportSource preact */\n+ bar;\nexport default () => <p />;',
     ]) {
       expect((await transformIn("client", source, "/app/page.jsx"))?.code).toBe(
         `/** @jsxImportSource @emotion/react */ ${source}`,
@@ -374,6 +376,13 @@ describe("vinext:emotion", () => {
     expect(result?.code).toMatch(/from "\.\/data\.json" with \{\s*type: "json"\s*\}/);
   });
 
+  it("lets SWC reject invalid emotion options on any module, as under Next.js", async () => {
+    const { transformIn } = createPlugin({ labelFormat: 1 } as unknown as EmotionConfig);
+    await expect(
+      transformIn("client", "export default () => <p />;", "/app/page.jsx"),
+    ).rejects.toThrow();
+  });
+
   it("parses generic arrow functions in .mts and .cts modules", async () => {
     const { transformIn } = createPlugin(true);
     const source = [
@@ -418,6 +427,22 @@ describe("vinext:emotion", () => {
       (optimizerPlugins("client", transpilePackages)[0] as unknown as { name: string }).name;
     expect(name(["@acme/ui"])).toBe(name(["@acme/ui"]));
     expect(name(["@acme/ui"])).not.toBe(name(["@acme/ui", "ui-kit"]));
+
+    // The name reads the tsconfig of Vite's `root`, which `configEnvironment`
+    // sees before `configResolved`.
+    const rootName = (jsxImportSource: string) => {
+      const root = createProjectRoot();
+      fs.writeFileSync(
+        path.join(root, "tsconfig.json"),
+        JSON.stringify({ compilerOptions: { jsxImportSource } }),
+      );
+      const plugin = createEmotionPlugin(pluginOptions(["@acme/ui"]));
+      (plugin.config as (config: unknown) => void)({ root });
+      const config = { optimizeDeps: { rolldownOptions: { plugins: [] as { name: string }[] } } };
+      (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
+      return config.optimizeDeps.rolldownOptions.plugins[0].name;
+    };
+    expect(rootName("preact")).not.toBe(rootName("theme-ui"));
 
     const { filter, handler } = optimizer.transform;
     expect(filter.id.test("/app/node_modules/@acme/ui/dist/index.jsx")).toBe(true);
@@ -485,6 +510,11 @@ describe("vinext:emotion", () => {
       path.join(root, "tsconfig.missing.json"),
       '{"compilerOptions":{"jsxImportSource":"not-installed"}}',
     );
+    // A package subpath: the runtime is `<subpath>/jsx-runtime`.
+    fs.writeFileSync(
+      path.join(root, "tsconfig.subpath.json"),
+      '{"compilerOptions":{"jsxImportSource":"preact/compat"}}',
+    );
 
     const configure = (
       emotion: EmotionConfig,
@@ -518,6 +548,10 @@ describe("vinext:emotion", () => {
       "esm-only-jsx/jsx-dev-runtime",
     ]);
     expect(configure(true, "serve", "tsconfig.missing.json")).toBeUndefined();
+    expect(configure(true, "serve", "tsconfig.subpath.json")).toEqual([
+      "preact/compat/jsx-runtime",
+      "preact/compat/jsx-dev-runtime",
+    ]);
     expect(configure(false, "serve")).toBeUndefined();
     expect(configure(true, "build")).toBeUndefined();
   });

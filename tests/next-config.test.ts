@@ -2637,6 +2637,15 @@ describe("resolveNextConfig compiler.emotion", () => {
         })
       ).emotion,
     ).toEqual({ autoLabel: "never" });
+    // Next.js checks that the key is present (`in`), whatever its value.
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: undefined },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toBe(false);
   });
 
   it("keeps the emotion options as Next.js passes them to SWC", async () => {

@@ -19,10 +19,10 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import MagicString from "magic-string";
-import path from "pathslash";
-import type { Plugin, ResolvedConfig } from "vite";
+import path, { toSlash } from "pathslash";
+import { parseSync, type Plugin, type ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
-import { isForeignNodeModule } from "../utils/package-name.js";
+import { isForeignNodeModule, packageNameFromSpecifier } from "../utils/package-name.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { stripViteModuleQuery } from "../utils/path.js";
@@ -33,7 +33,6 @@ import { magicStringTransformResult } from "./transform-result.js";
 const EMOTION_IMPORT_SOURCE = "@emotion/react";
 const EMOTION_PACKAGE_RE = /["']@emotion\//;
 const JSX_IMPORT_SOURCE_PRAGMA_RE = /@jsxImportSource\s/;
-const WHITESPACE_RE = /\s/;
 const TYPESCRIPT_ONLY_RE = /\.[cm]?ts$/i;
 // `@next/mdx` compiles both `.md` and `.mdx` (its `extension` default).
 const MDX_MODULE_ID_RE = /\.mdx?$/i;
@@ -119,41 +118,53 @@ async function transformWithNextSwc(
 }
 
 /**
- * The comments ahead of a module's first statement (directives such as
- * `"use client"` may come between them), the only place Vite's compiler reads
- * a `@jsxImportSource` pragma from.
+ * Whether a module sets its JSX runtime with a `@jsxImportSource` pragma in a
+ * comment ahead of its first statement (directives may come before it), the
+ * only place Vite's compiler (OXC) reads one. Only modules that mention the
+ * pragma are parsed.
  */
-function leadingComments(code: string): string {
-  let comments = "";
-  let index = code.startsWith("#!") ? code.indexOf("\n") : 0;
-  if (index < 0) return comments;
-  while (index < code.length) {
-    const char = code[index];
-    if (WHITESPACE_RE.test(char)) {
-      index++;
-    } else if (code.startsWith("//", index)) {
-      const end = code.indexOf("\n", index);
-      const next = end < 0 ? code.length : end;
-      comments += `${code.slice(index, next)}\n`;
-      index = next;
-    } else if (code.startsWith("/*", index)) {
-      const end = code.indexOf("*/", index + 2);
-      if (end < 0) break;
-      comments += `${code.slice(index, end + 2)}\n`;
-      index = end + 2;
-    } else if (char === '"' || char === "'") {
-      // A directive, with the semicolon that ends it. Any other statement,
-      // even an empty one, ends the prologue.
-      const end = code.indexOf(char, index + 1);
-      if (end < 0) break;
-      index = end + 1;
-      while (index < code.length && WHITESPACE_RE.test(code[index])) index++;
-      if (code[index] === ";") index++;
-    } else {
-      break;
-    }
-  }
-  return comments;
+function hasJsxImportSourcePragma(code: string, id: string): boolean {
+  if (!JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return false;
+  const result = parseSync(path.basename(id), code, { lang: id.endsWith(".tsx") ? "tsx" : "jsx" });
+  if (result.errors.length > 0) return false;
+  const firstStatement = result.program.body.find(
+    (statement) => !(statement.type === "ExpressionStatement" && statement.directive),
+  );
+  const prologueEnd = firstStatement?.start ?? code.length;
+  return result.comments.some(
+    (comment) => comment.end <= prologueEnd && JSX_IMPORT_SOURCE_PRAGMA_RE.test(comment.value),
+  );
+}
+
+/**
+ * Whether `compiler.emotion` has options Next.js's config schema rejects
+ * (packages/next/src/server/config-schema.ts). Next.js only warns and passes
+ * them to SWC, which then fails on every module it compiles.
+ */
+function hasInvalidEmotionOptions(config: EmotionConfig): boolean {
+  if (typeof config !== "object") return false;
+  const { labelFormat, sourceMap, importMap } = config;
+  if (labelFormat !== undefined && typeof labelFormat !== "string") return true;
+  if (sourceMap !== undefined && typeof sourceMap !== "boolean") return true;
+  if (importMap === undefined) return false;
+  if (!isUnknownRecord(importMap)) return true;
+  return Object.values(importMap).some(
+    (exports) =>
+      !isUnknownRecord(exports) ||
+      Object.values(exports).some(
+        (mapping) =>
+          !isUnknownRecord(mapping) ||
+          [mapping.canonicalImport, mapping.styledBaseImport].some(
+            (tuple) =>
+              tuple !== undefined &&
+              !(
+                Array.isArray(tuple) &&
+                tuple.length === 2 &&
+                tuple.every((item) => typeof item === "string")
+              ),
+          ),
+      ),
+  );
 }
 
 /** The emotion JSX runtime and transform for an app or `transpilePackages` module. */
@@ -165,13 +176,14 @@ async function transformAppModule(
 ) {
   const emotion = options.getEmotion();
   if (!emotion || isForeignModule(id, options)) return null;
-  if (importsEmotion(code, emotion)) {
+  // Invalid options go to SWC too, which rejects them as under Next.js.
+  if (importsEmotion(code, emotion) || hasInvalidEmotionOptions(emotion)) {
     // A tsconfig `jsxImportSource` takes precedence over this one.
     return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
   }
 
   if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
-  if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(leadingComments(code))) return null;
+  if (hasJsxImportSourcePragma(code, stripViteModuleQuery(id))) return null;
   // tsconfig's `jsxImportSource` takes precedence. The pragma names it too:
   // Vite's compiler does not read a custom `typescript.tsconfigPath`.
   const importSource = options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
@@ -233,6 +245,11 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
   return {
     name: "vinext:emotion",
     enforce: "pre",
+    config(config) {
+      // `configEnvironment` reads the tsconfig before `configResolved` runs,
+      // so the shared loader needs the final root here.
+      options.loader.setProjectRoot(path.resolve(config.root ?? toSlash(process.cwd())));
+    },
     configResolved(config) {
       configureContext(context, config);
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
@@ -247,7 +264,8 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
         options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
       // Checks the package is installed rather than resolving the runtime with
       // Node's CommonJS conditions, which an ESM-only runtime does not export.
-      if (!isPackageInstalled(context.root, importSource)) return;
+      const runtimePackage = packageNameFromSpecifier(importSource);
+      if (!runtimePackage || !isPackageInstalled(context.root, runtimePackage)) return;
       for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
         if (clientOptimizeDeps.include?.includes(id)) continue;
         (clientOptimizeDeps.include ??= []).push(id);
