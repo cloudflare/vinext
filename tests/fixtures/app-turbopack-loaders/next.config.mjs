@@ -61,6 +61,8 @@ export default {
       // (webpack-loader-set-environment-variable). The loader takes an
       // absolute path there.
       "*.svg": { as: "*.js", loaders: [path.join(import.meta.dirname, "loaders/svg.cjs")] },
+      // A rule that makes MDX a script takes it from the MDX compiler.
+      "*.mdx": { loaders: ["./loaders/text.cjs"], as: "*.js" },
       // A CSS loader runs ahead of Vite's CSS pipeline.
       "*.tint.css": ["./loaders/tint.cjs"],
     },

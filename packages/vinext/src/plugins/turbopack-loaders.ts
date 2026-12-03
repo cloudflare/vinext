@@ -71,22 +71,41 @@ export function createTurbopackLoadersPlugin(options: {
   getRoot: () => string;
   getRules: () => readonly TurbopackRule[];
   getTranspiledPackages: () => readonly string[];
-}): Plugin {
+}): Plugin & { api: TurbopackLoadersApi } {
+  // Modules a rule turned into another module type, by environment and id.
+  const retypedModules = new Set<string>();
   return {
     name: "vinext:turbopack-loaders",
     enforce: "pre",
+    api: {
+      retypedModule: (environmentName, id) => retypedModules.has(`${environmentName}\0${id}`),
+    },
     applyToEnvironment() {
       const rules = options.getRules();
       if (rules.length === 0) return false;
-      return createLoadPlugin(options.getRoot(), rules, options.getTranspiledPackages());
+      return createLoadPlugin(
+        options.getRoot(),
+        rules,
+        options.getTranspiledPackages(),
+        retypedModules,
+      );
     },
   };
 }
+
+export type TurbopackLoadersApi = {
+  /**
+   * Whether a rule's `as` made the module another type than its id's
+   * extension says, so id-based transforms (MDX) must leave it alone.
+   */
+  retypedModule(environmentName: string, id: string): boolean;
+};
 
 function createLoadPlugin(
   root: string,
   rules: readonly TurbopackRule[],
   transpiledPackages: readonly string[],
+  retypedModules: Set<string>,
 ): Plugin {
   if (typeof path.matchesGlob !== "function") {
     throw new Error("[vinext] turbopack.rules needs Node.js 22.5 or later (path.matchesGlob)");
@@ -99,6 +118,8 @@ function createLoadPlugin(
     load: {
       filter: { id: { include: ruleIdFilter(rules), exclude: /^\0/ } },
       async handler(id) {
+        const retypedKey = `${this.environment.name}\0${id}`;
+        retypedModules.delete(retypedKey);
         if (VITE_SPECIAL_QUERY_RE.test(id)) return null;
         const queryIndex = id.search(/[?#]/);
         const file = queryIndex === -1 ? id : id.slice(0, queryIndex);
@@ -182,9 +203,13 @@ function createLoadPlugin(
             jsx: { runtime: "automatic" },
             sourcemap: true,
           });
+          retypedModules.add(retypedKey);
           return { code: result.code, map: result.map, moduleType: "js" };
         }
-        if (extension === ".json") return { code, moduleType: "json" };
+        if (extension === ".json") {
+          retypedModules.add(retypedKey);
+          return { code, moduleType: "json" };
+        }
         return { code, map };
       },
     },

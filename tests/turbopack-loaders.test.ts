@@ -51,6 +51,7 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "fs")).toBe("Buffer read: 18, string read: 'this is some data'");
   expect(textOf(html, "stub")).toBe(mode === "development" ? "stubbed on dev" : "stubbed on prod");
   expect(textOf(html, "svg")).toBe("The svg rendered");
+  expect(textOf(html, "mdx")).toBe("# A note");
 }
 
 describe("turbopack.rules loaders in production", () => {

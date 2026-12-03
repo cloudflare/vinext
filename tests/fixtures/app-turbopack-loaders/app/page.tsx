@@ -24,6 +24,8 @@ import fsRead from "./data.fs-test";
 import stub from "./stub.js?test=hi";
 import "./styles.tint.css";
 import Logo from "./logo.svg";
+// @ts-expect-error -- module made by a loader
+import note from "./note.mdx";
 
 export default function Page() {
   return (
@@ -45,6 +47,7 @@ export default function Page() {
       <p id="svg">
         <Logo />
       </p>
+      <p id="mdx">{note}</p>
       <p className="tinted">tinted</p>
     </main>
   );

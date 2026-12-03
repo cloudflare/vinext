@@ -2765,12 +2765,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return mdxDelegatePromise;
   }
 
+  const turbopackLoadersPlugin = createTurbopackLoadersPlugin({
+    getRoot: () => root,
+    getRules: () => nextConfig.turbopackRules,
+    getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
+  });
+
   const mdxProxyPlugin: Plugin = {
     name: "vinext:mdx",
     enforce: "pre",
     transform: {
       filter: { id: { include: /\.mdx$/i, exclude: /\?/ } },
       async handler(code, id, options) {
+        // A `turbopack.rules` rule already made this module a script.
+        if (turbopackLoadersPlugin.api.retypedModule(this.environment.name, id)) return null;
         const delegate = mdxDelegate ?? (await ensureMdxDelegate("on-demand"));
         if (delegate?.transform) {
           const hook = delegate.transform;
@@ -6718,11 +6726,7 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
-    createTurbopackLoadersPlugin({
-      getRoot: () => root,
-      getRules: () => nextConfig.turbopackRules,
-      getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
-    }),
+    turbopackLoadersPlugin,
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",
