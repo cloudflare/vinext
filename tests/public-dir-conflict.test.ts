@@ -335,6 +335,29 @@ describe("Pages Router page and public file conflicts", () => {
     );
   }, 60_000);
 
+  it("checks framework pages when the pages directory holds only a custom App", async () => {
+    await expect(
+      buildPagesFixture(
+        path.resolve(import.meta.dirname, "fixtures/pages-public-framework-only-conflict"),
+      ),
+    ).rejects.toThrow(
+      "Conflicting public and page file was found. https://nextjs.org/docs/messages/conflicting-public-file-page\n/_error",
+    );
+  }, 60_000);
+
+  it("lists a custom framework page once", () => {
+    // This fixture has public/_app; the _app page file is passed in directly.
+    const root = path.resolve(import.meta.dirname, "fixtures/pages-public-framework-page-conflict");
+    expect(() =>
+      assertNoPublicPageConflicts({
+        publicDir: path.join(root, "public"),
+        pagesDir: path.join(root, "pages"),
+        pageFiles: [path.join(root, "pages", "_app.js")],
+        stripExtension: (file) => file.replace(/\.js$/, ""),
+      }),
+    ).toThrow(/conflicting-public-file-page\n\/_app$/);
+  });
+
   it("fails on filesystem errors other than a missing file, like Next's fileExists", () => {
     // public/hello is a file, so stat(public/hello/world) fails with ENOTDIR.
     expect(() =>

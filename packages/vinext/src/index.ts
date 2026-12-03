@@ -5452,7 +5452,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             assertNoPublicPageConflicts({
               publicDir: config.publicDir === "" ? null : config.publicDir,
               pagesDir,
-              pageFiles: [...pageRoutes, ...apiRoutes].map((route) => route.filePath),
+              pageFiles: [
+                ...[...pageRoutes, ...apiRoutes].map((route) => route.filePath),
+                ...["_app", "_document", "_error"].flatMap(
+                  (name) => findRouteFileWithExts(pagesDir, name, fileMatcher) ?? [],
+                ),
+              ],
               stripExtension: (file) => fileMatcher.stripExtension(file),
             });
           }

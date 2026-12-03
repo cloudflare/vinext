@@ -83,7 +83,10 @@ export function assertNoPublicDirAssetConflict({
 export type PublicPageConflictOptions = {
   publicDir: string | null;
   pagesDir: string;
-  /** Absolute paths of the Pages Router page and API route files. */
+  /**
+   * Absolute paths of the Pages Router page and API route files, plus any
+   * `_app`, `_document` or `_error` file in the pages directory.
+   */
   pageFiles: readonly string[];
   /** Strips a configured page extension, returning the input when none matches. */
   stripExtension: (file: string) => string;
@@ -111,9 +114,10 @@ function isFile(filePath: string): boolean {
   }
 }
 
-// A Pages Router build always maps these framework pages, using Next's
-// defaults when the app has no file for them (createPagesMapping in
-// build/route-discovery.ts), so the conflict check covers them too.
+// When the pages directory has any page file, including a custom `_app`,
+// `_document` or `_error`, a Pages Router build maps these framework pages,
+// using Next's defaults when the app has no file for them (createPagesMapping
+// in build/route-discovery.ts), so the conflict check covers them too.
 const FRAMEWORK_PAGES = ["/_app", "/_error", "/_document"] as const;
 
 /**
@@ -130,10 +134,11 @@ export function assertNoPublicPageConflicts({
   if (!publicDir) return;
 
   if (pageFiles.length === 0) return;
-  const pages = [
+  // Next's mapping is keyed by page, so a custom `_app` is listed once.
+  const pages = new Set<string>([
     ...FRAMEWORK_PAGES,
     ...pageFiles.map((file) => pagesRouterPagePath(pagesDir, file, stripExtension)),
-  ];
+  ]);
   const conflicts: string[] = [];
   for (const page of pages) {
     if (isFile(path.join(publicDir, page === "/" ? "/index" : page))) {
