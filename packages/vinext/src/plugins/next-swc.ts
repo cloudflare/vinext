@@ -59,12 +59,14 @@ export function createNextSwcLoader(
 
   const loader: NextSwcLoader = {
     setProjectRoot(root) {
+      // Re-read the tsconfig options on every (re)start: a dev restart for a
+      // tsconfig change reuses this loader when the Vite config is inline.
+      compilerOptions = undefined;
       if (root === projectRoot) return;
       projectRoot = root;
       nextPackageJson = undefined;
       nextRequire = undefined;
       compilerPromise = null;
-      compilerOptions = undefined;
     },
     getProjectRoot: () => projectRoot,
     getNextPackageJson() {

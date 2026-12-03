@@ -246,6 +246,20 @@ describe("vinext:emotion", () => {
     );
   });
 
+  it("re-reads the tsconfig options when a restart reuses the loader", () => {
+    const root = createProjectRoot();
+    const tsconfig = path.join(root, "tsconfig.json");
+    fs.writeFileSync(tsconfig, '{"compilerOptions":{"jsxImportSource":"preact"}}');
+    const loader = createNextSwcLoader(root);
+    loader.setProjectRoot(root);
+    expect(loader.getCompilerOptions().jsxImportSource).toBe("preact");
+    // An inline Vite config keeps its plugins through `server.restart()`,
+    // which runs the config hooks (and so `setProjectRoot`) again.
+    fs.writeFileSync(tsconfig, '{"compilerOptions":{"jsxImportSource":"theme-ui"}}');
+    loader.setProjectRoot(root);
+    expect(loader.getCompilerOptions().jsxImportSource).toBe("theme-ui");
+  });
+
   it("lets tsconfig's jsxImportSource win, as Next.js does", async () => {
     const root = createProjectRoot();
     fs.writeFileSync(
