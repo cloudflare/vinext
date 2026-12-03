@@ -3481,6 +3481,7 @@ describe("app page head resolution with parallelRouteMetadata", () => {
               return { title: "panel default" };
             },
           },
+          layout: {},
           layoutIndex: 0,
           name: "panel",
           ownerTreePosition: 1,
@@ -3490,6 +3491,8 @@ describe("app page head resolution with parallelRouteMetadata", () => {
       },
     }).map((input) => input.head);
     expect(parallelRoutes[0]?.ownerParams).toEqual({ team: "a" });
+    // So does the slot's own layout, `app/[team]/@panel/layout.tsx`.
+    expect(parallelRoutes[0]?.layoutParams).toEqual([{ team: "a" }]);
     const prepared = prepareAppPageHead<HeadModule>({
       layoutModules: [{}],
       layoutTreePositions: [0],

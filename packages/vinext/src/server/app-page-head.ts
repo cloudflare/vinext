@@ -551,14 +551,9 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
       ...options.routeSegments.slice(0, slot.ownerTreePosition ?? ownerTreePosition),
       `@${slot.name ?? slotKey}`,
     ];
-    const ownerParams = resolveAppPageSegmentParams(
-      options.routeSegments,
-      ownerTreePosition,
-      options.params,
-    );
     // The params down to the folder holding the slot, which can sit below the
     // layout that renders it: `app/[team]/@panel` beneath `app/layout`.
-    const slotOwnerParams = resolveAppPageSegmentParams(
+    const ownerParams = resolveAppPageSegmentParams(
       options.routeSegments,
       slot.ownerTreePosition ?? ownerTreePosition,
       options.params,
@@ -698,7 +693,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
             }),
         layoutTreePositions,
         ...(slot.page || !slot.default ? {} : { defaultPageModule: slot.default }),
-        ownerParams: slotOwnerParams,
+        ownerParams,
         pageModule: slot.page,
         params: slotParams,
         ...(ownerRouteSegments.length > 0 ? { moduleRoutePrefixSegments: ownerRouteSegments } : {}),
