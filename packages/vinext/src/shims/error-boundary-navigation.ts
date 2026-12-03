@@ -14,7 +14,8 @@ type ClientNavigationState = {
   cachedPathname: string;
   listeners: Set<() => void>;
   navigationSnapshotActiveCount: number;
-  pendingHistoryUrlSnapshots: Set<object>;
+  // Read defensively: navigation.ts creates this state, not this module.
+  pendingHistoryUrlSnapshots?: Set<object>;
 };
 
 type ClientNavigationRenderSnapshot = {
@@ -71,7 +72,7 @@ export function useErrorBoundaryPathname(): string {
     renderSnapshot &&
     state &&
     (state.navigationSnapshotActiveCount > 0 ||
-      state.pendingHistoryUrlSnapshots.has(renderSnapshot))
+      state.pendingHistoryUrlSnapshots?.has(renderSnapshot) === true)
   ) {
     return renderSnapshot.pathname;
   }
