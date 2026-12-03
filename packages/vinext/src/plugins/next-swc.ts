@@ -6,10 +6,7 @@
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
 import { pathToFileURL } from "node:url";
-import {
-  loadTsconfigResolutionForRoot,
-  type SwcCompilerOptions,
-} from "../config/tsconfig-paths.js";
+import { loadNextTsconfig, type SwcCompilerOptions } from "../config/tsconfig-paths.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 export type NextSwcModule = {
@@ -100,7 +97,9 @@ export function createNextSwcLoader(
       return compilerPromise;
     },
     getCompilerOptions() {
-      compilerOptions ??= loadTsconfigResolutionForRoot(
+      // The config Next.js reads them from (`loadNextTsconfig`, as for
+      // tsconfig paths): `typescript.tsconfigPath`, else tsconfig/jsconfig.
+      compilerOptions ??= loadNextTsconfig(
         projectRoot,
         options.getTsconfigPath?.(),
       ).swcCompilerOptions;

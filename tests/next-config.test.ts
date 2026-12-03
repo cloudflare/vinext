@@ -2924,6 +2924,7 @@ describe("detectNextIntlConfig", () => {
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
       inlineCss: false,
+      nextScriptWorkers: false,
       globalNotFound: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",

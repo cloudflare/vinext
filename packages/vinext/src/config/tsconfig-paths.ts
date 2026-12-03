@@ -29,6 +29,7 @@ import { parseStaticObjectLiteral } from "../plugins/fonts.js";
 import { isUnknownRecord as isRecord } from "../utils/record.js";
 
 const TSCONFIG_FILES = ["tsconfig.json", "jsconfig.json"];
+const CONFIG_DIR_TEMPLATE_RE = /\$\{configDir\}/g;
 
 /**
  * The `compilerOptions` Next.js passes to its SWC transform
@@ -65,12 +66,14 @@ function readSwcCompilerOptions(compilerOptions: Record<string, unknown>): SwcCo
   return options;
 }
 
-function resolveTsconfigPathCandidate(candidate: string): string | null {
-  const candidates = candidate.endsWith(".json")
+function tsconfigPathCandidates(candidate: string): string[] {
+  return candidate.endsWith(".json")
     ? [candidate]
     : [candidate, `${candidate}.json`, path.join(candidate, "tsconfig.json")];
+}
 
-  for (const item of candidates) {
+function resolveTsconfigPathCandidate(candidate: string): string | null {
+  for (const item of tsconfigPathCandidates(candidate)) {
     if (fs.existsSync(item) && fs.statSync(item).isFile()) {
       return item;
     }
@@ -95,9 +98,13 @@ function normalizeExtends(extendsField: unknown): string[] {
   return [];
 }
 
+function isRelativeExtends(specifier: string): boolean {
+  return specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\");
+}
+
 function resolveTsconfigExtends(configPath: string, specifier: string): string | null {
   const fromDir = path.dirname(configPath);
-  if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\")) {
+  if (isRelativeExtends(specifier)) {
     return resolveTsconfigPathCandidate(path.resolve(fromDir, specifier));
   }
 
@@ -195,11 +202,32 @@ function emptyResolution(): TsconfigPathResolution {
 
 function loadResolutionFromTsconfigFile(
   configPath: string,
-  seen: Set<string>,
+  activeConfigs: Set<string>,
+  // Collects every config file read (and missing relative parents), for
+  // watching.
+  readConfigs?: Set<string>,
+  // The directory of the config the chain starts from, for `${configDir}`.
+  rootConfigDir = path.dirname(configPath),
 ): TsconfigPathResolution {
-  if (seen.has(configPath)) return emptyResolution();
-  seen.add(configPath);
+  // `activeConfigs` holds only the configs on the current `extends` chain, so
+  // it breaks cycles while a config shared by several parents (`[B, C]` both
+  // extending `D`) is still read through each of them.
+  if (activeConfigs.has(configPath)) return emptyResolution();
+  activeConfigs.add(configPath);
+  readConfigs?.add(configPath);
+  try {
+    return readResolutionFromTsconfigFile(configPath, activeConfigs, readConfigs, rootConfigDir);
+  } finally {
+    activeConfigs.delete(configPath);
+  }
+}
 
+function readResolutionFromTsconfigFile(
+  configPath: string,
+  activeConfigs: Set<string>,
+  readConfigs: Set<string> | undefined,
+  rootConfigDir: string,
+): TsconfigPathResolution {
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(configPath, "utf-8"));
@@ -215,10 +243,20 @@ function loadResolutionFromTsconfigFile(
 
   for (const extendsSpecifier of extendsList) {
     const extendedPath = resolveTsconfigExtends(configPath, extendsSpecifier);
+    if (readConfigs && (isRelativeExtends(extendsSpecifier) || path.isAbsolute(extendsSpecifier))) {
+      // Watch every candidate of a relative or absolute (including
+      // drive-letter) parent, so creating a missing or higher-priority one is
+      // picked up.
+      const parentPath = path.resolve(path.dirname(configPath), extendsSpecifier);
+      for (const candidate of tsconfigPathCandidates(parentPath)) readConfigs.add(candidate);
+    }
     if (extendedPath) {
-      // Each parent tracks its own ancestors, so two parents that extend the
-      // same base both inherit it (Next's `loadTsConfigOptionsRecursive`).
-      const parent = loadResolutionFromTsconfigFile(extendedPath, new Set(seen));
+      const parent = loadResolutionFromTsconfigFile(
+        extendedPath,
+        activeConfigs,
+        readConfigs,
+        rootConfigDir,
+      );
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
@@ -230,7 +268,12 @@ function loadResolutionFromTsconfigFile(
   const compilerOptions = isRecord(parsed.compilerOptions) ? parsed.compilerOptions : null;
   const ownBaseUrl =
     compilerOptions && typeof compilerOptions.baseUrl === "string"
-      ? path.resolve(path.dirname(configPath), compilerOptions.baseUrl)
+      ? // Like TypeScript and Next.js lib/typescript/loadTsConfig.ts,
+        // `${configDir}` is the directory of the config the chain starts from.
+        path.resolve(
+          path.dirname(configPath),
+          compilerOptions.baseUrl.replace(CONFIG_DIR_TEMPLATE_RE, () => rootConfigDir),
+        )
       : null;
   const baseUrl = ownBaseUrl ?? resolution.baseUrl;
   const swcCompilerOptions = {
@@ -269,12 +312,8 @@ function loadResolutionFromTsconfigFile(
  * Errors during parsing are swallowed — this is a best-effort helper that
  * must not break config loading.
  */
-export function loadTsconfigResolutionForRoot(
-  projectRoot: string,
-  /** Next.js `typescript.tsconfigPath`, read in place of `tsconfig.json`. */
-  tsconfigPath?: string,
-): TsconfigPathResolution {
-  for (const name of tsconfigPath ? [tsconfigPath, "jsconfig.json"] : TSCONFIG_FILES) {
+export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPathResolution {
+  for (const name of TSCONFIG_FILES) {
     const candidate = path.join(projectRoot, name);
     if (!fs.existsSync(candidate)) continue;
     const resolution = loadResolutionFromTsconfigFile(candidate, new Set());
@@ -291,6 +330,43 @@ export function loadTsconfigResolutionForRoot(
     };
   }
   return emptyResolution();
+}
+
+export type NextTsconfig = {
+  // The config file Next.js reads compiler options from, or null for none.
+  configPath: string | null;
+  // Its explicit `compilerOptions.baseUrl` (own or inherited).
+  baseUrl: string | null;
+  // The compiler options Next.js passes to SWC (own or inherited).
+  swcCompilerOptions: SwcCompilerOptions;
+  // The candidate configs and every config the selected one extends, including
+  // missing relative parents.
+  watchFiles: string[];
+};
+
+/**
+ * Select the config file Next.js reads compiler options from, like Next.js
+ * build/load-jsconfig.ts: `typescript.tsconfigPath` (else `tsconfig.json`)
+ * when it exists, else `jsconfig.json`.
+ */
+export function loadNextTsconfig(projectRoot: string, configuredPath?: string): NextTsconfig {
+  const candidates = [
+    configuredPath
+      ? path.resolve(projectRoot, configuredPath)
+      : path.join(projectRoot, "tsconfig.json"),
+    path.join(projectRoot, "jsconfig.json"),
+  ];
+  const readConfigs = new Set<string>();
+  const configPath = candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+  const resolution = configPath
+    ? loadResolutionFromTsconfigFile(configPath, new Set(), readConfigs)
+    : emptyResolution();
+  return {
+    configPath,
+    baseUrl: resolution.baseUrl,
+    swcCompilerOptions: resolution.swcCompilerOptions,
+    watchFiles: [...new Set([...candidates, ...readConfigs])],
+  };
 }
 
 /**
