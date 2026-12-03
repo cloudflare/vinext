@@ -146,7 +146,9 @@ export function createStyledJsxPlugin(
   options: StyledJsxPluginOptions = {},
 ): Plugin {
   let development = false;
-  const loader = options.loader ?? createNextSwcLoader(initialProjectRoot, options.importModule);
+  const loader =
+    options.loader ??
+    createNextSwcLoader(initialProjectRoot, { importModule: options.importModule });
   const getNextRequire = () => loader.getNextRequire();
   const getNextPackageJson = () => loader.getNextPackageJson();
 
@@ -234,7 +236,11 @@ export function createStyledJsxPlugin(
         const compiler = await loader.getCompiler("styled-jsx");
         const result = await compiler.transform(
           source,
-          nextSwcTransformOptions({ id, development }),
+          nextSwcTransformOptions({
+            id,
+            development,
+            compilerOptions: loader.getCompilerOptions(),
+          }),
         );
         return { code: result.code, map: result.map ?? null };
       },

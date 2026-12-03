@@ -337,8 +337,9 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; styled-components still work at runtime, without displayName or css prop support",
   },
   "compiler.emotion": {
-    status: "supported",
-    detail: "Next.js's emotion SWC transform and the @emotion/react JSX runtime outside RSC",
+    status: "partial",
+    detail:
+      "Next.js's emotion SWC transform and the @emotion/react JSX runtime outside RSC; requires the next package installed, whose SWC compiler vinext runs",
   },
   "compiler.relay": {
     status: "unsupported",
@@ -355,6 +356,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   cacheComponents: {
     status: "partial",
     detail: "experimental support; behavior is incomplete",
+  },
+  "experimental.emotion": {
+    status: "partial",
+    detail:
+      "legacy alias of compiler.emotion; requires the next package installed, whose SWC compiler vinext runs",
   },
   "experimental.cacheComponents": {
     status: "partial",

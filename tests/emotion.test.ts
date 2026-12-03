@@ -31,6 +31,18 @@ afterEach(() => {
   }
 });
 
+/** A temporary project root where the repo's `next` (and its SWC) resolves. */
+function createProjectRoot(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-emotion-"));
+  temporaryDirectories.push(root);
+  fs.symlinkSync(
+    path.resolve(import.meta.dirname, "../node_modules"),
+    path.join(root, "node_modules"),
+    "junction",
+  );
+  return root;
+}
+
 const IMPORT_MAP: EmotionConfig = {
   importMap: {
     "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
@@ -48,10 +60,14 @@ function createPlugin(
   } = {},
 ) {
   const root = options.root ?? process.cwd();
-  const pluginOptions = {
-    loader: createNextSwcLoader(process.cwd()),
-    getEmotion: () => emotion,
+  const loader = createNextSwcLoader(process.cwd(), {
     getTsconfigPath: () => options.tsconfigPath,
+  });
+  // As the styled-jsx plugin's configResolved does.
+  loader.setProjectRoot(root);
+  const pluginOptions = {
+    loader,
+    getEmotion: () => emotion,
     getTranspilePackages: () => options.transpilePackages ?? [],
   };
   const plugin = options.mdx
@@ -163,8 +179,7 @@ describe("vinext:emotion", () => {
   });
 
   it("lets tsconfig's jsxImportSource win, as Next.js does", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-emotion-"));
-    temporaryDirectories.push(root);
+    const root = createProjectRoot();
     fs.writeFileSync(
       path.join(root, "tsconfig.base.json"),
       '{"compilerOptions":{"jsxImportSource":"theme-ui"}}',
@@ -226,6 +241,25 @@ describe("vinext:emotion", () => {
     expect(
       await transformIn("client", 'export default () => "plain";', "/app/app/plain.mdx"),
     ).toBeNull();
+  });
+
+  it("keeps the project's TypeScript settings, as Next.js passes them to SWC", async () => {
+    const root = createProjectRoot();
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      '{"compilerOptions":{"experimentalDecorators":true,"emitDecoratorMetadata":true}}',
+    );
+    const { transformIn } = createPlugin(true, { root });
+    const source = [
+      'import { css } from "@emotion/react";',
+      "declare const observable: PropertyDecorator;",
+      "export class Store { @observable color: string = 'red'; }",
+      "export const red = css`color: red;`;",
+    ].join("\n");
+
+    const result = await transformIn("client", source, `${root}/store.mts`);
+    expect(result?.code).toContain('"design:type", String');
+    expect(result?.code).toContain('css("color:red;")');
   });
 
   it("labels styles in development and follows importMap", async () => {

@@ -2532,11 +2532,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const autoRsc = options.rsc !== false;
   const earlyRoot = earlyViteCliInvocation?.root ?? process.cwd();
   const earlyBaseDir = path.resolve(earlyRoot, options.appDir ?? ".");
-  const nextSwcLoader = createNextSwcLoader(earlyBaseDir);
+  const nextSwcLoader = createNextSwcLoader(earlyBaseDir, {
+    getTsconfigPath: () => nextConfig?.typescript.tsconfigPath,
+  });
   const emotionPluginOptions = {
     loader: nextSwcLoader,
     getEmotion: () => nextConfig?.emotion,
-    getTsconfigPath: () => nextConfig?.typescript.tsconfigPath,
     getTranspilePackages: () => nextConfig?.turbopackTranspilePackages ?? [],
   };
   const earlyAppDirExists =

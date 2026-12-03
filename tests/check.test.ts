@@ -972,6 +972,7 @@ describe("analyzeConfig", () => {
         compiler: { removeConsole: true, define: {}, emotion: true },
         experimental: {
           cacheLife: {},
+          emotion: true,
           optimizePackageImports: ["my-lib"],
           staleTimes: { dynamic: 30 },
           turbo: { resolveAlias: {} },
@@ -989,7 +990,9 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
-    expect(status("compiler.emotion")).toBe("supported");
+    // Runs the installed next package's SWC compiler.
+    expect(status("compiler.emotion")).toBe("partial");
+    expect(status("experimental.emotion")).toBe("partial");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");

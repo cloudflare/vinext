@@ -6,6 +6,10 @@
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
 import { pathToFileURL } from "node:url";
+import {
+  loadTsconfigResolutionForRoot,
+  type SwcCompilerOptions,
+} from "../config/tsconfig-paths.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 export type NextSwcModule = {
@@ -25,6 +29,8 @@ export type NextSwcLoader = {
   getNextPackageJson(): string | null;
   /** The installed Next.js SWC module, with its bindings loaded. */
   getCompiler(feature: string): Promise<NextSwcModule>;
+  /** The tsconfig/jsconfig options Next.js passes to SWC, read on first use. */
+  getCompilerOptions(): SwcCompilerOptions;
 };
 
 function createProjectRequire(projectRoot: string) {
@@ -41,12 +47,18 @@ function resolveNextPackageJson(projectRoot: string): string | null {
 
 export function createNextSwcLoader(
   initialProjectRoot: string,
-  importModule: (url: string) => Promise<NextSwcModule> = (url) => import(url),
+  options: {
+    importModule?: (url: string) => Promise<NextSwcModule>;
+    /** Next.js `typescript.tsconfigPath`, read like `loadJsConfig` does. */
+    getTsconfigPath?: () => string | undefined;
+  } = {},
 ): NextSwcLoader {
+  const importModule = options.importModule ?? ((url: string) => import(url));
   let projectRoot = initialProjectRoot;
   let nextPackageJson: string | null | undefined;
   let nextRequire: NodeJS.Require | null | undefined;
   let compilerPromise: Promise<NextSwcModule> | null = null;
+  let compilerOptions: SwcCompilerOptions | undefined;
 
   const loader: NextSwcLoader = {
     setProjectRoot(root) {
@@ -55,6 +67,7 @@ export function createNextSwcLoader(
       nextPackageJson = undefined;
       nextRequire = undefined;
       compilerPromise = null;
+      compilerOptions = undefined;
     },
     getProjectRoot: () => projectRoot,
     getNextPackageJson() {
@@ -86,33 +99,54 @@ export function createNextSwcLoader(
       }
       return compilerPromise;
     },
+    getCompilerOptions() {
+      compilerOptions ??= loadTsconfigResolutionForRoot(
+        projectRoot,
+        options.getTsconfigPath?.(),
+      ).swcCompilerOptions;
+      return compilerOptions;
+    },
   };
   return loader;
 }
 
-function swcParserOptions(id: string): Record<string, unknown> {
-  const extension = path.extname(stripViteModuleQuery(id));
-  if (extension === ".ts" || extension === ".tsx") {
-    return { syntax: "typescript", tsx: extension === ".tsx", decorators: true };
-  }
-  return { syntax: "ecmascript", jsx: true };
+const TYPESCRIPT_FILE_RE = /\.(?:[cm]?ts|tsx)$/;
+
+/** Next.js's `getParserOptions` (packages/next/src/build/swc/options.ts). */
+function swcParserOptions(filename: string, decorators: boolean): Record<string, unknown> {
+  const typescript = TYPESCRIPT_FILE_RE.test(filename);
+  return {
+    syntax: typescript ? "typescript" : "ecmascript",
+    dynamicImport: true,
+    decorators,
+    // `.ts` files are not JSX, so generics and type assertions parse.
+    [typescript ? "tsx" : "jsx"]: !filename.endsWith(".ts"),
+    importAssertions: true,
+  };
 }
 
 /**
- * Options for Next.js's SWC `transform`, matching the CSS-in-JS and JSX
- * settings Next.js passes (packages/next/src/build/swc/options.ts). styled-jsx
- * is always on, as in Next.js, and does nothing to a module without it.
+ * Options for Next.js's SWC `transform`, matching the CSS-in-JS, JSX and
+ * TypeScript settings Next.js passes (`getBaseSWCOptions` in
+ * packages/next/src/build/swc/options.ts). styled-jsx is always on, as in
+ * Next.js, and does nothing to a module without it.
  */
 export function nextSwcTransformOptions(options: {
   id: string;
   development: boolean;
-  /** JSX runtime package; Next.js's default is `react`. */
+  /** tsconfig/jsconfig options (see `NextSwcLoader.getCompilerOptions`). */
+  compilerOptions: SwcCompilerOptions;
+  /** JSX runtime when tsconfig sets none; Next.js's default is `react`. */
   importSource?: string;
   /** Resolved `compiler.emotion` options (see `resolveEmotionSwcOptions`). */
   emotion?: Record<string, unknown> | null;
 }): Record<string, unknown> {
+  const filename = stripViteModuleQuery(options.id);
+  const { compilerOptions } = options;
+  const decorators = Boolean(compilerOptions.experimentalDecorators);
+  const importSource = compilerOptions.jsxImportSource ?? options.importSource;
   return {
-    filename: stripViteModuleQuery(options.id),
+    filename,
     sourceMaps: true,
     module: { type: "es6" },
     styledJsx: { useLightningcss: false },
@@ -122,11 +156,14 @@ export function nextSwcTransformOptions(options: {
     // bundles do. vinext strips them from client modules itself.
     disableNextSsg: true,
     jsc: {
-      parser: swcParserOptions(options.id),
+      parser: swcParserOptions(filename, decorators),
       transform: {
+        legacyDecorator: decorators,
+        decoratorMetadata: Boolean(compilerOptions.emitDecoratorMetadata),
+        useDefineForClassFields: Boolean(compilerOptions.useDefineForClassFields),
         react: {
           runtime: "automatic",
-          ...(options.importSource ? { importSource: options.importSource } : {}),
+          ...(importSource ? { importSource } : {}),
           development: options.development,
           useBuiltins: true,
         },

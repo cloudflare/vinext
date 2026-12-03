@@ -30,12 +30,40 @@ import { isUnknownRecord as isRecord } from "../utils/record.js";
 
 const TSCONFIG_FILES = ["tsconfig.json", "jsconfig.json"];
 
+/**
+ * The `compilerOptions` Next.js passes to its SWC transform
+ * (packages/next/src/build/swc/options.ts), as tsconfig/jsconfig set them.
+ */
+export type SwcCompilerOptions = {
+  jsxImportSource?: string;
+  experimentalDecorators?: boolean;
+  emitDecoratorMetadata?: boolean;
+  useDefineForClassFields?: boolean;
+};
+
+const SWC_BOOLEAN_OPTIONS = [
+  "experimentalDecorators",
+  "emitDecoratorMetadata",
+  "useDefineForClassFields",
+] as const;
+
 type TsconfigPathResolution = {
   aliases: Record<string, string>;
   baseUrl: string | null;
-  /** `compilerOptions.jsxImportSource`, which Next.js passes to SWC. */
-  jsxImportSource: string | null;
+  swcCompilerOptions: SwcCompilerOptions;
 };
+
+function readSwcCompilerOptions(compilerOptions: Record<string, unknown>): SwcCompilerOptions {
+  const options: SwcCompilerOptions = {};
+  if (typeof compilerOptions.jsxImportSource === "string") {
+    options.jsxImportSource = compilerOptions.jsxImportSource;
+  }
+  for (const key of SWC_BOOLEAN_OPTIONS) {
+    const value = compilerOptions[key];
+    if (typeof value === "boolean") options[key] = value;
+  }
+  return options;
+}
 
 function resolveTsconfigPathCandidate(candidate: string): string | null {
   const candidates = candidate.endsWith(".json")
@@ -121,7 +149,7 @@ function materializeAliases(
 }
 
 function emptyResolution(): TsconfigPathResolution {
-  return { aliases: {}, baseUrl: null, jsxImportSource: null };
+  return { aliases: {}, baseUrl: null, swcCompilerOptions: {} };
 }
 
 function loadResolutionFromTsconfigFile(
@@ -151,7 +179,7 @@ function loadResolutionFromTsconfigFile(
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
-        jsxImportSource: parent.jsxImportSource ?? resolution.jsxImportSource,
+        swcCompilerOptions: { ...resolution.swcCompilerOptions, ...parent.swcCompilerOptions },
       };
     }
   }
@@ -162,10 +190,10 @@ function loadResolutionFromTsconfigFile(
       ? path.resolve(path.dirname(configPath), compilerOptions.baseUrl)
       : null;
   const baseUrl = ownBaseUrl ?? resolution.baseUrl;
-  const jsxImportSource =
-    compilerOptions && typeof compilerOptions.jsxImportSource === "string"
-      ? compilerOptions.jsxImportSource
-      : resolution.jsxImportSource;
+  const swcCompilerOptions = {
+    ...resolution.swcCompilerOptions,
+    ...(compilerOptions ? readSwcCompilerOptions(compilerOptions) : {}),
+  };
 
   const pathsConfig =
     compilerOptions && isRecord(compilerOptions.paths) ? compilerOptions.paths : null;
@@ -173,7 +201,7 @@ function loadResolutionFromTsconfigFile(
     return {
       aliases: resolution.aliases,
       baseUrl,
-      jsxImportSource,
+      swcCompilerOptions,
     };
   }
 
@@ -185,7 +213,7 @@ function loadResolutionFromTsconfigFile(
       ...materializeAliases(pathsConfig, pathsBaseUrl),
     },
     baseUrl,
-    jsxImportSource,
+    swcCompilerOptions,
   };
 }
 
@@ -216,7 +244,7 @@ export function loadTsconfigResolutionForRoot(
         Object.entries(resolution.aliases).sort((a, b) => b[0].length - a[0].length),
       ),
       baseUrl: resolution.baseUrl,
-      jsxImportSource: resolution.jsxImportSource,
+      swcCompilerOptions: resolution.swcCompilerOptions,
     };
   }
   return emptyResolution();

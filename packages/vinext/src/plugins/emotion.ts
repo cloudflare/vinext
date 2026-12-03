@@ -21,7 +21,6 @@ import MagicString from "magic-string";
 import path from "pathslash";
 import type { Plugin, ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
-import { loadTsconfigResolutionForRoot } from "../config/tsconfig-paths.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
@@ -75,39 +74,15 @@ function importsEmotion(code: string, config: EmotionConfig): boolean {
 type EmotionPluginOptions = {
   loader: NextSwcLoader;
   getEmotion: () => EmotionConfig | undefined;
-  /** Next.js `typescript.tsconfigPath`. */
-  getTsconfigPath?: () => string | undefined;
   /** `transpilePackages`, whose modules Next.js compiles as app code. */
   getTranspilePackages?: () => readonly string[];
 };
 
-type EmotionTransformContext = {
-  root: string;
-  development: boolean;
-  /** tsconfig/jsconfig `compilerOptions.jsxImportSource`. */
-  getTsconfigImportSource(): string | null;
-};
+type EmotionTransformContext = { root: string; development: boolean };
 
-function createEmotionTransformContext(options: EmotionPluginOptions) {
-  // Read on first use.
-  let tsconfigImportSource: string | null | undefined;
-  const context: EmotionTransformContext & { configure(config: ResolvedConfig): void } = {
-    root: "",
-    development: false,
-    getTsconfigImportSource() {
-      tsconfigImportSource ??= loadTsconfigResolutionForRoot(
-        context.root,
-        options.getTsconfigPath?.(),
-      ).jsxImportSource;
-      return tsconfigImportSource;
-    },
-    configure(config) {
-      context.development = config.command === "serve";
-      context.root = config.root;
-      tsconfigImportSource = undefined;
-    },
-  };
-  return context;
+function configureContext(context: EmotionTransformContext, config: ResolvedConfig): void {
+  context.development = config.command === "serve";
+  context.root = config.root;
 }
 
 /** Next.js skips its app-code transforms for foreign dependencies. */
@@ -117,7 +92,8 @@ function isForeignModule(id: string, options: EmotionPluginOptions): boolean {
 
 /**
  * Next.js's SWC transform with the emotion options, for a module that imports
- * emotion. `importSource` is the JSX runtime Next.js would select.
+ * emotion. `importSource` is the JSX runtime Next.js selects without a
+ * tsconfig `jsxImportSource`.
  */
 async function transformWithNextSwc(
   code: string,
@@ -133,6 +109,7 @@ async function transformWithNextSwc(
     nextSwcTransformOptions({
       id,
       development: context.development,
+      compilerOptions: options.loader.getCompilerOptions(),
       importSource,
       emotion: resolveEmotionSwcOptions(emotion, context.development),
     }),
@@ -141,12 +118,12 @@ async function transformWithNextSwc(
 }
 
 export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
-  const context = createEmotionTransformContext(options);
+  const context: EmotionTransformContext = { root: "", development: false };
   return {
     name: "vinext:emotion",
     enforce: "pre",
     configResolved(config) {
-      context.configure(config);
+      configureContext(context, config);
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
       if (!context.development || !clientOptimizeDeps || !options.getEmotion()) return;
       // The browser imports the JSX runtime the pragma selects, which the
@@ -174,22 +151,14 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
       async handler(code, id) {
         const emotion = options.getEmotion();
         if (!emotion || isForeignModule(id, options)) return null;
-        const tsconfigImportSource = context.getTsconfigImportSource();
-
         if (importsEmotion(code, emotion)) {
-          return transformWithNextSwc(
-            code,
-            id,
-            options,
-            context,
-            emotion,
-            tsconfigImportSource ?? EMOTION_IMPORT_SOURCE,
-          );
+          // A tsconfig `jsxImportSource` takes precedence over this one.
+          return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
         }
 
         // tsconfig's `jsxImportSource` takes precedence, and the compiler
         // that handles the module applies it already.
-        if (tsconfigImportSource) return null;
+        if (options.loader.getCompilerOptions().jsxImportSource) return null;
         if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
         if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return null;
         const output = new MagicString(code);
@@ -207,12 +176,12 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
  * that import emotion change.
  */
 export function createEmotionMdxPlugin(options: EmotionPluginOptions): Plugin {
-  const context = createEmotionTransformContext(options);
+  const context: EmotionTransformContext = { root: "", development: false };
   return {
     name: "vinext:emotion-mdx",
     enforce: "post",
     configResolved(config) {
-      context.configure(config);
+      configureContext(context, config);
     },
     applyToEnvironment(environment) {
       return environment.name !== "rsc" && Boolean(options.getEmotion());

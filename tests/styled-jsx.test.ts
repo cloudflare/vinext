@@ -245,7 +245,15 @@ describe("styled-jsx compatibility plugin", () => {
         filename: "/app/component.js",
         styledJsx: { useLightningcss: false },
         disableNextSsg: true,
-        jsc: expect.objectContaining({ parser: { syntax: "ecmascript", jsx: true } }),
+        jsc: expect.objectContaining({
+          parser: {
+            syntax: "ecmascript",
+            dynamicImport: true,
+            decorators: false,
+            jsx: true,
+            importAssertions: true,
+          },
+        }),
       }),
     );
     expect(result.code).toContain("styled-jsx/style");
@@ -285,7 +293,15 @@ describe("styled-jsx compatibility plugin", () => {
     expect(transform).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
-        jsc: expect.objectContaining({ parser: { syntax: "ecmascript", jsx: true } }),
+        jsc: expect.objectContaining({
+          parser: {
+            syntax: "ecmascript",
+            dynamicImport: true,
+            decorators: false,
+            jsx: true,
+            importAssertions: true,
+          },
+        }),
       }),
     );
   });
