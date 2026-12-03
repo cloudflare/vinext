@@ -123,6 +123,10 @@ describe("app segment revalidate validation", () => {
     expect(isConfigFile("/root/app/blog/page.client.tsx")).toBe(false);
     expect(isConfigFile("/root/app/layout.test.js")).toBe(false);
     expect(isConfigFile("/root/pages/page.tsx")).toBe(false);
+    // Private folders aren't route segments in Next (collectAppFiles).
+    expect(isConfigFile("/root/app/_archive/page.tsx")).toBe(false);
+    expect(isConfigFile("/root/app/blog/_drafts/layout.tsx")).toBe(false);
+    expect(isConfigFile("/root/app/(group)/@modal/page.tsx")).toBe(true);
     const customMatcher = createValidFileMatcher(["page.tsx"]);
     expect(isAppSegmentConfigFile("/root/app", "/root/app/page.page.tsx", customMatcher)).toBe(
       true,

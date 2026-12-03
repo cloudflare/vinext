@@ -288,6 +288,9 @@ export function isAppSegmentConfigFile(
 ): boolean {
   const relative = path.relative(appDir, filePath);
   if (relative === "" || relative.startsWith("../") || path.isAbsolute(relative)) return false;
+  // Like Next's collectAppFiles() (`ignorePartFilter`), a file under a
+  // private `_folder` isn't a route segment.
+  if (relative.split("/").some((part) => part.startsWith("_"))) return false;
   return fileMatcher.isAppRouterPage(filePath) || fileMatcher.isAppLayoutFile(filePath);
 }
 
