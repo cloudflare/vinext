@@ -1934,11 +1934,6 @@ function validateConfigConditions(
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 /**
- * Fail config loading on a redirect without a valid status, with the rules of
- * Next.js's checkRedirect (load-custom-routes.ts): `statusCode` must be one of
- * the redirect statuses, and `permanent` a boolean when it is absent.
- */
-/**
  * The static redirect sources Next.js adds to the client router filter's
  * static set (`createClientRouterFilter` in
  * packages/next/src/lib/create-client-router-filter.ts): a source whose
@@ -1958,6 +1953,11 @@ function resolveClientRouterFilterRedirects(redirects: ReadonlyArray<NextRedirec
   return [...paths];
 }
 
+/**
+ * Fail config loading on a redirect without a valid status, with the rules of
+ * Next.js's checkRedirect (load-custom-routes.ts): `statusCode` must be one of
+ * the redirect statuses, and `permanent` a boolean when it is absent.
+ */
 function validateRedirectStatuses(redirects: ReadonlyArray<NextRedirect>): void {
   const invalid: string[] = [];
   for (const redirect of redirects) {
