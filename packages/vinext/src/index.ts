@@ -2769,6 +2769,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     getRoot: () => root,
     getRules: () => nextConfig.turbopackRules,
     getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
+    onAsset: (id, file) => staticImageImportsByModule.set(id, new Set([file])),
   });
 
   const mdxProxyPlugin: Plugin = {

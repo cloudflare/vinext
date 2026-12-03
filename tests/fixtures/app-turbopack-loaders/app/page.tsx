@@ -31,6 +31,14 @@ import settings, { name as settingsName } from "./settings.kv";
 import rawWords from "./data.words?raw";
 // @ts-expect-error -- module made by a loader
 import hidden from "./.hidden.brace";
+// @ts-expect-error -- module made by a rule type
+import svgUrl from "./test.asset.svg";
+// @ts-expect-error -- module made by a rule type
+import dataBytes from "./test.data";
+// @ts-expect-error -- module made by a rule type
+import raw from "./alpha.md";
+// @ts-expect-error -- module made by a rule type
+import text from "./alpha.notes";
 import Logo from "./logo.svg";
 // @ts-expect-error -- module made by a loader
 import note from "./note.mdx";
@@ -57,6 +65,11 @@ export default function Page() {
         <Logo />
       </p>
       <p id="mdx">{note}</p>
+      <p id="svg-url">{svgUrl}</p>
+      <p id="bytes-type">{dataBytes.constructor.name}</p>
+      <p id="bytes-text">{new TextDecoder().decode(dataBytes)}</p>
+      <p id="raw">{JSON.stringify(raw)}</p>
+      <p id="raw-equals-text">{String(raw === text)}</p>
       <p id="raw-query">{rawWords}</p>
       <p id="dotfile">{hidden}</p>
       <p id="json">{JSON.stringify(settings)}</p>

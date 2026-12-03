@@ -11,6 +11,8 @@
  * - test/e2e/app-dir/webpack-loader-fs/webpack-loader-fs.test.ts
  * - test/e2e/app-dir/webpack-loader-set-environment-variable/webpack-loader-set-environment-variable.test.ts
  * - test/e2e/turbopack-loader-config/index.test.ts
+ * - test/e2e/app-dir/webpack-loader-module-type/webpack-loader-module-type.test.ts
+ * - test/e2e/app-dir/import-meta-glob-text-type/import-meta-glob-text-type.test.ts
  * https://github.com/vercel/next.js/tree/canary/test/e2e/app-dir
  */
 import fs from "node:fs";
@@ -58,6 +60,16 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "json")).toBe('{"name":"vinext","kind":"loader"}');
   // Turbopack's JSON modules are webpack-compatible CommonJS: keys are named exports.
   expect(textOf(html, "json-named")).toBe("vinext");
+  expect(textOf(html, "svg-url")).toMatch(
+    mode === "production"
+      ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg$/
+      : // Dev serves it like a static image import, through Vite's asset URL.
+        /^(?:\/|data:image\/svg\+xml,)/,
+  );
+  expect(textOf(html, "bytes-type")).toBe("Uint8Array");
+  expect(textOf(html, "bytes-text")).toBe("hello world");
+  expect(JSON.parse(textOf(html, "raw")!)).toBe("# alpha\n\nsome markdown\n");
+  expect(textOf(html, "raw-equals-text")).toBe("true");
 }
 
 describe("turbopack.rules loaders in production", () => {
@@ -83,6 +95,10 @@ describe("turbopack.rules loaders in production", () => {
     const { res, html } = await fetchHtml(baseUrl, "/");
     expect(res.status).toBe(200);
     expectServerOutput(html, "production");
+    // The client build emits a `type: "asset"` module's file.
+    const asset = await fetch(new URL(textOf(html, "svg-url")!, baseUrl));
+    expect(asset.status).toBe(200);
+    expect(await asset.text()).toContain("<circle");
   });
 
   it("runs the loaders with the browser target and conditions in the client build", () => {

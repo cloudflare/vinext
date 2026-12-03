@@ -301,6 +301,8 @@ export type TurbopackRule = {
   as: string | null;
   /** The raw `condition`, matched like Turbopack's `ConditionItem`. */
   condition: unknown;
+  /** `type`: the module type the rule gives the module after its loaders. */
+  type: string | null;
 };
 
 export type PrefetchInliningConfig =
@@ -2682,7 +2684,8 @@ function extractTurbopackRules(
         : [readLoader(item)];
       if (loaders.some((loader) => loader === null)) continue;
       const ruleLoaders = loaders as TurbopackLoaderItem[];
-      if (ruleLoaders.length === 0) continue;
+      const type = isFullItem ? (readOptionalString(item.type) ?? null) : null;
+      if (ruleLoaders.length === 0 && type === null) continue;
       if (
         hasNextIntlCatalogLoader &&
         ruleLoaders.some((loader) => loader.loader === NEXT_INTL_CATALOG_LOADER)
@@ -2694,6 +2697,7 @@ function extractTurbopackRules(
         loaders: ruleLoaders,
         as: isFullItem ? (readOptionalString(item.as) ?? null) : null,
         condition: isFullItem ? item.condition : undefined,
+        type,
       });
     }
   }
