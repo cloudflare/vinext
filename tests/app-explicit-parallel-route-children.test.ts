@@ -18,6 +18,8 @@ import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-explicit-parallel-children");
 
+const RSC_HEADERS = { Accept: "text/x-component", RSC: "1" };
+
 describe("explicitParallelRouteChildren (default)", () => {
   let server: ViteDevServer;
   let baseUrl: string;
@@ -48,7 +50,7 @@ describe("explicitParallelRouteChildren (default)", () => {
   it("leaves a named-only segment's access files out of its document and payload", async () => {
     const html = await (await fetch(`${baseUrl}/named-access/anything`)).text();
     const rsc = await (
-      await fetch(`${baseUrl}/named-access/anything.rsc`, { headers: { RSC: "1" } })
+      await fetch(`${baseUrl}/named-access/anything`, { headers: RSC_HEADERS })
     ).text();
 
     expect(html).toContain('id="panel"');
@@ -74,6 +76,36 @@ describe("explicitParallelRouteChildren (default)", () => {
       expect(html).toContain(caught);
       expect(html).not.toContain("named-access not found");
       expect(html).not.toContain("named-access forbidden");
+    },
+  );
+
+  // A layout with no page beside its slot has no `children` either, so its
+  // access files are left out the same way.
+  it("leaves a layout-only segment's access files out of its document and payload", async () => {
+    const html = await (await fetch(`${baseUrl}/layout-access`)).text();
+    const rsc = await (await fetch(`${baseUrl}/layout-access`, { headers: RSC_HEADERS })).text();
+
+    expect(html).toContain('id="layout-access-panel"');
+    expect(rsc).toContain("layout-access panel");
+    for (const text of ["layout-access not found", "layout-access forbidden"]) {
+      expect(html).not.toContain(text);
+      expect(rsc).not.toContain(text);
+    }
+  });
+
+  it.each([
+    { signal: "missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "denied", status: 403, caught: "403" },
+  ])(
+    "catches a layout-only segment's $signal slot signal above its layout",
+    async ({ caught, signal, status }) => {
+      const res = await fetch(`${baseUrl}/layout-access?signal=${signal}`);
+      const html = await res.text();
+
+      expect(res.status).toBe(status);
+      expect(html).toContain(caught);
+      expect(html).not.toContain("layout-access not found");
+      expect(html).not.toContain("layout-access forbidden");
     },
   );
 
