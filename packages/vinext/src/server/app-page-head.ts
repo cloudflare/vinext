@@ -350,7 +350,12 @@ type AppPageHeadSegment<TModule extends AppPageHeadModule> = {
    * The metadata files Next.js merges around the segment: `before` those of
    * the directories above it that have no layout, `after` its own directory's.
    */
-  files?: { after?: AppPageSegmentFileRange; before?: AppPageSegmentFileRange };
+  files?: {
+    after?: AppPageSegmentFileRange;
+    before?: AppPageSegmentFileRange;
+    /** The params a slot's files fill their dynamic segments with. */
+    params?: AppPageParams;
+  };
   params: AppPageParams;
   /** A slot segment's directory depth below the slot root (slotTreePositions). */
   slotTreePosition?: number;
@@ -387,12 +392,14 @@ type AppPageHeadKind<TResolved, TValue> = {
   /**
    * Merge a segment's metadata files (see {@link AppPageHeadSegment}) into
    * everything resolved so far. `own` is the segment's value, or `null` for
-   * directories without one. Never rejects.
+   * directories without one; `params`, the segment's files' own (see
+   * {@link AppPageHeadSegment}). Never rejects.
    */
   mergeFiles?: (
     resolved: TResolved,
     range: AppPageSegmentFileRange,
     own: TValue | null,
+    params?: AppPageParams,
   ) => Promise<TResolved>;
   resolve: (
     segment: AppPageHeadSegment<AppPageHeadModule>,
@@ -1069,6 +1076,50 @@ function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
   });
 }
 
+/**
+ * {@link placeRouteSegmentFiles} for a slot branch under
+ * `experimental.parallelRouteMetadata`, whose resolver walks each slot's
+ * directories as segments of its own branch, so a slot segment's `parent`
+ * sees the slot's files above it. Its directories start below the slot's
+ * owner, whose files the route's layouts it shares already merged, and its
+ * files fill their dynamic segments with the slot's params.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (accumulateMetadataLayer)
+ */
+function placeSlotSegmentFiles<TModule extends AppPageHeadModule>(
+  branch: AppPageHeadBranch<TModule>,
+  parallelRoute: AppPageHeadParallelRoute<TModule>,
+  socialFiles: readonly MetadataFileRoute[],
+  params: AppPageParams,
+): void {
+  const slotSegments = parallelRoute.slotSegments;
+  if (!slotSegments || socialFiles.length === 0) return;
+  if (branch.segments.some((segment) => segment.slotTreePosition === undefined)) return;
+  const moduleSegments = parallelRoute.moduleRouteSegments ?? parallelRoute.routeSegments ?? [];
+  const directory = (depth: number) => [
+    ...slotSegments,
+    ...moduleSegments.slice(0, depth - slotSegments.length),
+  ];
+  const range = (depth: number, afterDepth: number): AppPageSegmentFileRange | undefined => {
+    const segments = directory(depth);
+    const hasFile = socialFiles.some(
+      (file) =>
+        file.routeSegments &&
+        file.routeSegments.length > afterDepth &&
+        routeSegmentsApply(segments, file.routeSegments),
+    );
+    return hasFile ? { afterDepth, routeSegments: segments } : undefined;
+  };
+  let previousDepth = slotSegments.length - 1;
+  for (const segment of branch.segments) {
+    const depth = slotSegments.length + (segment.slotTreePosition ?? 0);
+    const beforeDepth = segment.page ? depth : depth - 1;
+    const before = beforeDepth > previousDepth ? range(beforeDepth, previousDepth) : undefined;
+    const after = range(depth, depth - 1);
+    if (before || after) segment.files = { after, before, params };
+    previousDepth = depth;
+  }
+}
+
 function slotTreePositionAt(
   parallelRoute: AppPageHeadParallelRoute<AppPageHeadModule>,
   index: number,
@@ -1412,6 +1463,8 @@ function selectAppPageHeadBranchAtFork(
 type AppPageParallelHeadPlan = {
   /** For each slot, how many of the route's layouts it shares. */
   forkLayoutCounts: number[];
+  /** The metadata files on each branch: the route's, then each slot's. */
+  branchMetadataRoutes: readonly (readonly MetadataFileRoute[])[];
   /** The metadata files on the shown branch. */
   metadataRoutes: readonly MetadataFileRoute[];
   /** -1 when the route's own branch is shown, or the shown slot's index. */
@@ -1467,8 +1520,13 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
     ),
   ];
 
-  const slots: { definitionDepth: number; forkDepth: number; leafDepth: number; name: string }[] =
-    [];
+  const slots: {
+    definitionDepth: number;
+    directories: readonly string[];
+    forkDepth: number;
+    leafDepth: number;
+    name: string;
+  }[] = [];
   for (const [index, parallelRoute] of options.parallelRoutes.entries()) {
     const slotSegments = parallelRoute.slotSegments;
     const name = slotSegments?.at(-1);
@@ -1496,6 +1554,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
       : slotSegments;
     slots.push({
       definitionDepth: maxDepth([...ownDepths, ...fileDepths(directories, rootDepth, pageDepth)]),
+      directories,
       forkDepth: rootDepth - 1,
       leafDepth: pageDepth ?? rootDepth,
       name: name.slice(1),
@@ -1534,28 +1593,16 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
   }
 
   const selected = children.branch;
-  const shownDirectories =
-    selected === -1
-      ? options.routeFileSegments
-      : (() => {
-          const parallelRoute = options.parallelRoutes[selected];
-          const page = options.slots[selected]?.segments.at(-1);
-          return page?.page
-            ? [
-                ...(parallelRoute.slotSegments ?? []),
-                ...(parallelRoute.moduleRouteSegments ?? parallelRoute.routeSegments ?? []).slice(
-                  0,
-                  page.slotTreePosition ??
-                    (parallelRoute.moduleRouteSegments ?? parallelRoute.routeSegments ?? []).length,
-                ),
-              ]
-            : (parallelRoute.slotSegments ?? []);
-        })();
+  const branchMetadataRoutes = [
+    options.routeFileSegments,
+    ...slots.map((slot) => slot.directories),
+  ].map((directories) => filterMetadataRoutesForSegments(options.metadataRoutes, directories));
   return {
+    branchMetadataRoutes,
     forkLayoutCounts: slots.map(
       (slot) => layoutInputs.filter((layout) => layout.treePosition <= slot.forkDepth).length,
     ),
-    metadataRoutes: filterMetadataRoutesForSegments(options.metadataRoutes, shownDirectories),
+    metadataRoutes: branchMetadataRoutes[selected + 1],
     selected,
   };
 }
@@ -1596,7 +1643,7 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
       const files = segment.files ?? {};
       if (mergeFiles && files.before) {
         const range = files.before;
-        resolved = resolved.then((value) => mergeFiles(value, range, null));
+        resolved = resolved.then((value) => mergeFiles(value, range, null, files.params));
         void resolved.catch(() => null);
       }
       if (!segment.page && segment.besidePage && segments[index + 1]?.page) {
@@ -1615,7 +1662,7 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
       if (mergeFiles && files.after) {
         const range = files.after;
         resolved = item.resolved.then((value) =>
-          item.result.then((own) => mergeFiles(value, range, own)),
+          item.result.then((own) => mergeFiles(value, range, own, files.params)),
         );
         void resolved.catch(() => null);
       }
@@ -1664,6 +1711,24 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
   viewportKind: AppPageHeadKind<ResolvedViewport, Viewport>;
 }): PreparedAppPageHead {
   const { layoutInputs, options, plan, route, slots } = input;
+  const { applyFileBasedMetadata } = options;
+  const routeFileParams = options.fileMetadataParams ?? options.params;
+  // A slot's modules and files see its own params, its owner's included.
+  const branchFileParams = (index: number): AppPageParams =>
+    index === 0
+      ? routeFileParams
+      : { ...routeFileParams, ...options.parallelRoutes?.[index - 1]?.params };
+  if (input.hasDynamicMetadata && applyFileBasedMetadata) {
+    const socialFiles = options.metadataRoutes.filter(
+      (file) => file.type === "opengraph-image" || file.type === "twitter-image",
+    );
+    slots.forEach((slot, index) => {
+      const parallelRoute = options.parallelRoutes?.[index];
+      if (parallelRoute) {
+        placeSlotSegmentFiles(slot, parallelRoute, socialFiles, branchFileParams(index + 1));
+      }
+    });
+  }
   const metadataWalk = walkAppPageHeadBranches(
     input.metadataKind,
     route,
@@ -1717,7 +1782,11 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     return finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,
-      { ...options, metadataRoutes: plan.metadataRoutes },
+      {
+        ...options,
+        fileMetadataParams: branchFileParams(shownIndex),
+        metadataRoutes: plan.metadataRoutes,
+      },
       input.headDataCache,
     );
   });
@@ -1729,11 +1798,25 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(input: {
     () => metadata.then(() => null),
     () => null,
   );
+  // Next.js resolves every branch's files, generateImageMetadata() included,
+  // as it walks the branch, so a branch the head doesn't show still fails its
+  // own outlet with them. Its files resolve through the head's cache.
+  const branchFileError = (index: number): Promise<null> => {
+    const routes = plan.branchMetadataRoutes[index] ?? [];
+    if (!applyFileBasedMetadata || routes.length === 0) return Promise.resolve(null);
+    const error = applyFileBasedMetadata(null, options.routePath, branchFileParams(index), routes, {
+      basePath: options.basePath ?? "",
+      headDataCache: input.headDataCache,
+      routeSegments: options.fileMetadataRouteSegments ?? options.routeSegments ?? [],
+    }).then(() => null);
+    void error.catch(() => null);
+    return error;
+  };
   const branchErrors = (index: number) => {
     const errors = Promise.all([
       allInOrder([
         ...metadataWalk[index].errors,
-        ...(index === shownIndex ? [metadataHeadError] : []),
+        index === shownIndex ? metadataHeadError : branchFileError(index),
       ]),
       allInOrder(viewportWalk[index].errors),
     ]).then(() => null);
@@ -1943,12 +2026,12 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     },
     // A file that fails here leaves `parent` as it was; the head fails with
     // the same cached rejection where it applies the file, at the end.
-    mergeFiles: (resolved, range, own) =>
+    mergeFiles: (resolved, range, own, params) =>
       applyFileBasedMetadata
         ? applyFileBasedMetadata(
             resolved,
             options.routePath,
-            options.fileMetadataParams ?? options.params,
+            params ?? options.fileMetadataParams ?? options.params,
             options.metadataRoutes,
             {
               basePath: options.basePath ?? "",
