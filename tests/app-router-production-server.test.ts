@@ -2775,6 +2775,20 @@ describe("App Router Production server (startProdServer)", () => {
     expect(pagesApi.status).toBe(200);
     expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
 
+    // onRequestError() is told the same method when that handler throws.
+    const thrown = await rawHttpRequest(new URL("/api/pages-method?throw", baseUrl), {
+      method: "TRACE",
+    });
+    expect(thrown.status).toBe(500);
+    await expect
+      .poll(async () => {
+        const state = await (await fetch(`${baseUrl}/api/instrumentation-test`)).json();
+        return state.errors
+          .filter((error: { message: string }) => error.message === "pages-method TRACE error")
+          .map((error: { method: string }) => error.method);
+      })
+      .toEqual(["TRACE"]);
+
     // An edge API route gets a Fetch Request, which can't carry TRACE on Node.
     const edgeApi = await rawHttpRequest(new URL("/api/pages-edge-method", baseUrl), {
       method: "TRACE",
