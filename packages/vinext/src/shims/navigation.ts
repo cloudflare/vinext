@@ -498,6 +498,25 @@ export function beginHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot):
 }
 
 /**
+ * A history write's snapshot that keeps the committed `searchParams` object
+ * when the write keeps the committed pathname and query, as Next.js memoizes
+ * them by the canonical URL: effects that depend on them don't run again.
+ * @internal
+ */
+export function reuseCommittedSearchParams(
+  snapshot: ClientNavigationRenderSnapshot,
+): ClientNavigationRenderSnapshot {
+  const state = getClientNavigationState();
+  if (
+    !state ||
+    state.cachedPathname !== snapshot.pathname ||
+    state.cachedSearch !== snapshot.search
+  )
+    return snapshot;
+  return { ...snapshot, searchParams: state.cachedReadonlySearchParams };
+}
+
+/**
  * Whether `snapshot`, a history write's URL, is still rendering.
  * @internal
  */

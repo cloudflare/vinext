@@ -1011,6 +1011,76 @@ describe("next/navigation shim", () => {
     }
   });
 
+  it("leaves a raw write's URL to that write when an earlier wrapper writes again while it lands", async () => {
+    // Next.js starts the restore before calling the history method it
+    // captured, so the wrapper's nested write sees the URL already rendering:
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/client/components/app-router.tsx#L356-L420
+    const previousWindow = (globalThis as any).window;
+    const win = {
+      location: {
+        pathname: "/a",
+        search: "",
+        hash: "",
+        href: "http://localhost/a",
+        origin: "http://localhost",
+      },
+      history: {
+        state: null as unknown,
+        pushState(data: unknown, _unused: string, url?: string | URL | null) {
+          this.state = data;
+          if (!url) return;
+          const parsed = new URL(url, win.location.href);
+          win.location.search = parsed.search;
+          win.location.href = parsed.href;
+        },
+        replaceState(data: unknown, _unused?: string, _url?: string | URL | null) {
+          this.state = data;
+        },
+      },
+      addEventListener: vi.fn(),
+    };
+    // A wrapper installed before the router boots, which tags the entry it
+    // wrote with a state-only write through the live replaceState.
+    const nativePushState = win.history.pushState.bind(win.history);
+    win.history.pushState = (data, unused, url) => {
+      nativePushState(data, unused, url);
+      win.history.replaceState(win.history.state, "");
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const navigation = await import("../packages/vinext/src/shims/navigation.js");
+      const state = navigation.getClientNavigationState()!;
+      const { registerNavigationRuntimeFunctions } =
+        await import("../packages/vinext/src/client/navigation-runtime.js");
+      const searchSeenByRestore: string[] = [];
+      registerNavigationRuntimeFunctions({
+        claimCurrentHistoryTreeSnapshot: vi.fn(),
+        discardPendingNavigation: vi.fn(),
+        flushCommittingNavigationUrl: vi.fn(),
+        restoreHistoryUrl: () => {
+          searchSeenByRestore.push(state.cachedSearch);
+          return true;
+        },
+      });
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+      win.history.pushState(null, "", "/a?q=1");
+
+      // Only the restore's Transition shows the new query.
+      expect(searchSeenByRestore).toEqual([""]);
+      expect(state.cachedSearch).toBe("");
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   it("preserves App Router history metadata when external history calls provide caller state", async () => {
     // Matches Next.js' external History API wrapper behavior:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/app-router.tsx#L114-L127

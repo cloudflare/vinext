@@ -31,6 +31,7 @@ import {
   commitHistoryUrlRender,
   hasPendingHistoryUrlRender,
   isHistoryUrlRenderPending,
+  reuseCommittedSearchParams,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -1635,10 +1636,10 @@ function BrowserRoot({
         // the one it replaces). Never a render that hasn't started committing,
         // such as the navigation the write just discarded.
         const base = (committingRouterState ?? committedStateRef.current).navigationSnapshot;
-        const snapshot: ClientNavigationRenderSnapshot = {
+        const snapshot = reuseCommittedSearchParams({
           ...createClientNavigationRenderSnapshot(window.location.href, base.params),
           renderedSearch: base.renderedSearch ?? base.search,
-        };
+        });
         // A discarded navigation restores the history controller's copy of
         // the visible tree.
         const bases = [base];

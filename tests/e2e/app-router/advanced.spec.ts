@@ -1416,6 +1416,32 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
     for (const entry of log) expect(entry).toBe("a");
   });
 
+  test("a shallow replaceState of the current URL keeps the searchParams object", async ({
+    page,
+  }) => {
+    // Next.js memoizes useSearchParams() by the canonical URL, so a write that
+    // keeps it keeps the object, and effects that depend on it don't run.
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    const readEffects = () =>
+      page.evaluate(
+        () =>
+          (window as Window & { __shallowSearchParamsEffects?: number })
+            .__shallowSearchParamsEffects ?? 0,
+      );
+    const effects = await readEffects();
+    await page.evaluate(async () => {
+      window.history.replaceState(null, "", window.location.href);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await page.getByTestId("traversal-rerender").click();
+    await expect(page.getByTestId("traversal-rerender")).toHaveText("rerender 1");
+    expect(await readEffects()).toBe(effects);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+  });
+
   test("a page re-rendered during a navigation after a traversal back past a shallow pushState reads its own URL", async ({
     page,
   }) => {
