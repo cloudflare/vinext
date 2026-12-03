@@ -33,7 +33,7 @@ function parsesAsJavaScript(code: string): boolean {
  * `emit_unknown_module_type_error` (turbopack-core/src/issue/module.rs): the
  * file, then the severity and title, then the description.
  */
-export function createUnknownModuleTypeError(root: string, filePath: string): Error {
+function createUnknownModuleTypeError(root: string, filePath: string): Error {
   const relativePath = path.relative(root, filePath);
   return new Error(
     `${relativePath.startsWith(".") ? relativePath : `./${relativePath}`}\n` +
