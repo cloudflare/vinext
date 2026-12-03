@@ -151,8 +151,9 @@ export function hasAppRouterMarkers(): boolean {
 
 /**
  * Port of `Router._bfl(as, resolvedAs, locale, true)` as `prefetch()` calls
- * it: each basePath-free path is checked bare and with the effective locale
- * and the basePath added, unless it is the current `asPath`.
+ * it: each basePath-free path is checked as it is, and as
+ * `addBasePath(addLocale(path, locale || this.locale))`, unless it is the
+ * current `asPath` (which has no locale).
  */
 async function matchesClientRouterFilter(
   pathnames: readonly (string | null)[],
@@ -165,13 +166,15 @@ async function matchesClientRouterFilter(
     undefined,
   ).path;
   const currentAsPath = removeTrailingSlash(current);
+  const filterLocale = window.__VINEXT_LOCALES__?.length
+    ? locale || window.__VINEXT_LOCALE__ || undefined
+    : undefined;
   for (const pathname of pathnames) {
     if (pathname === null) continue;
-    const normalized = normalizeMarkerPath(pathname, locale);
-    const asNoSlash = removeTrailingSlash(normalized.path);
+    const asNoSlash = removeTrailingSlash(pathname);
     if (asNoSlash === currentAsPath) continue;
     const asNoSlashLocale = removeTrailingSlash(
-      restoreBasePath(addMarkerLocale(asNoSlash, normalized.locale), basePath),
+      restoreBasePath(addMarkerLocale(asNoSlash, filterLocale), basePath),
     );
     if (
       matchesClientRouterFilterPath(asNoSlash) ||

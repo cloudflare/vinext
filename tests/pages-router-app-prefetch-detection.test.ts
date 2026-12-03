@@ -554,6 +554,28 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/fr/dashboard"]).toEqual({ __appRouter: true });
   });
 
+  it("checks the `as` path with its locale prefix as it is, under a basePath", async () => {
+    const fakeWindow = installModalApp();
+    fakeWindow.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      // app/fr/dashboard/[id]/page.js
+      { canPrefetchLoadingShell: false, patternParts: ["fr", "dashboard", ":id"], isDynamic: true },
+    ];
+    fakeWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    fakeWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    (fakeWindow as FakeWindow & { __VINEXT_LOCALE__?: string }).__VINEXT_LOCALE__ = "en";
+    vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      await Router.prefetch("/fr/dashboard");
+
+      // `_bfl` checks the raw `as` path `/fr/dashboard` first.
+      expect(Router.components["/fr/dashboard"]).toEqual({ __appRouter: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("marks a Pages route at the static prefix of an intercepted route", async () => {
     const fakeWindow = installModalApp();
     // app/feed/@modal/(.)photo/[id]/page.js, with no app/feed/photo/[id] page
