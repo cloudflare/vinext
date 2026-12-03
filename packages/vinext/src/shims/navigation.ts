@@ -496,13 +496,30 @@ export function beginHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot):
 }
 
 /**
- * Whether a history write's URL is still rendering: `snapshot`'s, or any.
+ * Whether `snapshot`, a history write's URL, is still rendering.
  * @internal
  */
-export function isHistoryUrlRenderPending(snapshot?: ClientNavigationRenderSnapshot): boolean {
+export function isHistoryUrlRenderPending(snapshot: ClientNavigationRenderSnapshot): boolean {
+  return getClientNavigationState()?.pendingHistoryUrlSnapshots.has(snapshot) === true;
+}
+
+/**
+ * Whether the browser's pathname and query are still those of the latest
+ * history write rendering in a Transition. A change that leaves them (a
+ * state-only write, a hash-only navigation or traversal) must not publish the
+ * URL urgently: that render publishes it when it commits.
+ * @internal
+ */
+export function isRenderingBrowserHistoryUrl(): boolean {
   const pending = getClientNavigationState()?.pendingHistoryUrlSnapshots;
-  if (!pending) return false;
-  return snapshot ? pending.has(snapshot) : pending.size > 0;
+  if (!pending || pending.size === 0) return false;
+  let latest: ClientNavigationRenderSnapshot | undefined;
+  for (const snapshot of pending) latest = snapshot;
+  return (
+    latest !== undefined &&
+    stripBasePath(window.location.pathname, __basePath) === latest.pathname &&
+    window.location.search === latest.search
+  );
 }
 
 /**

@@ -177,6 +177,7 @@ type BrowserNavigationController = {
   finalizeNavigation(navId: number, pending: PendingBrowserRouterState | null | undefined): void;
   discardPendingNavigation(visibleState: AppRouterState | null): boolean;
   flushCommittingNavigationUrl(): void;
+  readCommittingState(): AppRouterState | null;
   restoreHistorySnapshotVisibleState(options: {
     restoreCopiedExternalHistoryEntry?: boolean;
     beforeCommit?: () => void;
@@ -592,6 +593,16 @@ export function createAppBrowserNavigationController(
    * effects. Called before a raw history write from such an effect, so the
    * write is published on top of the destination's.
    */
+  /**
+   * The router state of the navigation render React is committing right now,
+   * from the start of its commit (before the outgoing route's cleanups run)
+   * until the commit finishes.
+   */
+  function readCommittingState(): AppRouterState | null {
+    if (committingNavigationRenderId === null) return null;
+    return pendingNavigationCommits.get(committingNavigationRenderId)?.committedState ?? null;
+  }
+
   function flushCommittingNavigationUrl(): void {
     if (committingNavigationRenderId !== null) {
       drainPrePaintEffects(committingNavigationRenderId);
@@ -1355,6 +1366,7 @@ export function createAppBrowserNavigationController(
     finalizeNavigation,
     discardPendingNavigation,
     flushCommittingNavigationUrl,
+    readCommittingState,
     restoreHistorySnapshotVisibleState,
     renderNavigationPayload,
     commitSameUrlNavigatePayload,

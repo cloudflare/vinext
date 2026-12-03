@@ -1278,6 +1278,60 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
       await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=hash#target`);
       await expectInputToKeepFocus(page, "");
     });
+
+    test("keeps showing the current content when a hash-only navigation is traversed back", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      const showedFallback = await page.evaluate(async () => {
+        const router = window.next?.router;
+        if (!router) throw new Error("window.next.router is not installed");
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        // Still loading when the traversal below lands.
+        window.history.replaceState(null, "", "?q=slow-back");
+        void router.push("#target", { scroll: false });
+        // Back to the entry the first write replaced: only the hash changes.
+        window.history.back();
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("slow-back");
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=slow-back`);
+      await expectInputToKeepFocus(page, "");
+    });
+
+    test("keeps showing the current content when the previous page's cleanup writes the URL", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/cleanup-write`);
+      await waitForAppRouterHydration(page);
+      await page.evaluate(() => {
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) {
+            (window as Window & { __showedFallback?: boolean }).__showedFallback = true;
+          }
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+      });
+      // The page's layout effect cleanup writes `?q=cleanup` while the
+      // navigation away from it commits.
+      await page.getByTestId("cleanup-write-link").click();
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=cleanup`);
+      await expect(page.locator("#loaded")).toHaveText("cleanup");
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __showedFallback?: boolean }).__showedFallback === true,
+        ),
+      ).toBe(false);
+    });
   });
 
   test("a shallow replaceState that discards a pending navigation keeps the visible params", async ({

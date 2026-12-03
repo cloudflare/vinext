@@ -18,7 +18,7 @@ import { addNavigationTransitionTypes } from "./internal/navigation-transition-t
 import {
   __basePath,
   commitClientNavigationState,
-  isHistoryUrlRenderPending,
+  isRenderingBrowserHistoryUrl,
   getClientNavigationState,
   type ClientNavigationState,
   type RouterHistoryWrite,
@@ -2194,7 +2194,7 @@ function resetStaleLinkStatus(): void {
  * rendering: publishing it now would show it urgently, fallback and all.
  */
 function showHistoryUrl(url: string | URL | null | undefined): boolean {
-  if (!url) return isHistoryUrlRenderPending();
+  if (!url) return isRenderingBrowserHistoryUrl();
   return getNavigationRuntime()?.functions.restoreHistoryUrl?.() === true;
 }
 
@@ -2333,7 +2333,7 @@ export async function navigateClientSide(
     clearAppNavigationFailureTarget(fullHref);
     // Only the hash changed, so a URL still rendering from a raw history
     // write keeps rendering in its Transition, as for a state-only write.
-    if (!isHistoryUrlRenderPending()) commitClientNavigationState();
+    if (!isRenderingBrowserHistoryUrl()) commitClientNavigationState();
     if (earlyIntent.scroll) {
       scrollToHashTarget(earlyIntent.hash);
     }

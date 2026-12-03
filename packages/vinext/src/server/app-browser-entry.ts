@@ -30,6 +30,7 @@ import {
   commitClientNavigationState,
   commitHistoryUrlRender,
   isHistoryUrlRenderPending,
+  isRenderingBrowserHistoryUrl,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -1636,9 +1637,14 @@ function BrowserRoot({
         // and a client page that mounts under it still reads the query the
         // server rendered it with. The URL applies over the visible tree: the
         // committed one, or the one React is committing when the write comes
-        // from one of its layout effects. Never a render that hasn't started
-        // committing, such as the navigation the write just discarded.
-        const base = (committingStateRef.current ?? committedStateRef.current).navigationSnapshot;
+        // from that commit (a layout effect of the new route, or a cleanup of
+        // the one it replaces). Never a render that hasn't started committing,
+        // such as the navigation the write just discarded.
+        const base = (
+          browserNavigationController.readCommittingState() ??
+          committingStateRef.current ??
+          committedStateRef.current
+        ).navigationSnapshot;
         const snapshot: ClientNavigationRenderSnapshot = {
           ...createClientNavigationRenderSnapshot(window.location.href, base.params),
           renderedSearch: base.renderedSearch ?? base.search,
@@ -3538,7 +3544,9 @@ function bootstrapHydration(
     ) {
       notifyAppRouterTransitionStart(href, "traverse");
       historyController.commitTraversalIndexFromHistoryState(event.state);
-      commitClientNavigationState();
+      // A traversal that only changes the hash leaves a raw history write's
+      // URL rendering in its Transition, as the hash-only navigation it undoes.
+      if (!isRenderingBrowserHistoryUrl()) commitClientNavigationState();
       restorePopstateScrollPosition(event.state);
       return;
     }

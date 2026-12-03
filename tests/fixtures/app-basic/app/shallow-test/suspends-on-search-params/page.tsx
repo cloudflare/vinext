@@ -7,13 +7,16 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, use, useState } from "react";
 
 // Stands in for a client data library that suspends on a cache keyed by the
-// query.
+// query. vinext addition: a query starting with "slow-" loads for a second, so
+// a test can act while the render of its URL is still suspended.
 const cache = new Map<string, Promise<string>>();
 
 function load(q: string): Promise<string> {
   let promise = cache.get(q);
   if (promise === undefined) {
-    promise = Promise.resolve(q);
+    promise = q.startsWith("slow-")
+      ? new Promise((resolve) => setTimeout(() => resolve(q), 1000))
+      : Promise.resolve(q);
     cache.set(q, promise);
   }
   return promise;
