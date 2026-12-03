@@ -1344,6 +1344,30 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
       await expectInputToKeepFocus(page, "");
     });
 
+    test("keeps showing the current content when a Server Action's commit runs a cleanup that writes the URL", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/action-cleanup`);
+      await waitForAppRouterHydration(page);
+      await expect(page.getByTestId("action-cleanup-writer")).toBeVisible();
+      await page.evaluate(() => {
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) {
+            (window as Window & { __showedFallback?: boolean }).__showedFallback = true;
+          }
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+      });
+      await page.getByTestId("action-cleanup-submit").click();
+      await expect(page).toHaveURL(`${BASE}/shallow-test/action-cleanup?q=cleanup`);
+      await expect(page.getByTestId("action-cleanup-loaded")).toHaveText("cleanup");
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __showedFallback?: boolean }).__showedFallback === true,
+        ),
+      ).toBe(false);
+    });
+
     test("keeps showing the current content when the previous page's cleanup writes the URL", async ({
       page,
     }) => {

@@ -1582,15 +1582,9 @@ function BrowserRoot({
   // Written on commit only, so a bfcache restore never shows a render React
   // discarded.
   const committedStateRef = useRef(treeState);
-  // The tree React is committing, from before any layout effect of that commit
-  // runs until this component's own layout effect publishes it as committed.
-  const committingStateRef = useRef<AppRouterState | null>(null);
-  useInsertionEffect(() => {
-    committingStateRef.current = treeState;
-  }, [treeState]);
   useLayoutEffect(() => {
     committedStateRef.current = treeState;
-    committingStateRef.current = null;
+    committingRouterState = null;
   }, [treeState]);
 
   // Publish the stable ref object and dispatch during layout commit. This keeps
@@ -1640,11 +1634,7 @@ function BrowserRoot({
         // from that commit (a layout effect of the new route, or a cleanup of
         // the one it replaces). Never a render that hasn't started committing,
         // such as the navigation the write just discarded.
-        const base = (
-          browserNavigationController.readCommittingState() ??
-          committingStateRef.current ??
-          committedStateRef.current
-        ).navigationSnapshot;
+        const base = (committingRouterState ?? committedStateRef.current).navigationSnapshot;
         const snapshot: ClientNavigationRenderSnapshot = {
           ...createClientNavigationRenderSnapshot(window.location.href, base.params),
           renderedSearch: base.renderedSearch ?? base.search,
@@ -1804,16 +1794,38 @@ function BrowserRoot({
     children: scrollScopedTree,
   });
 
+  // First, so its insertion effect runs before the rest of the commit: the
+  // outgoing route's cleanups and the new route's effects.
+  const committingTreeMarker = createElement(CommittingTreeMarker, { state: treeState });
   const ClientNavigationRenderContext = getClientNavigationRenderContext();
   if (!ClientNavigationRenderContext) {
-    return rootErrorTree;
+    return createElement(Fragment, null, committingTreeMarker, rootErrorTree);
   }
 
   return createElement(
     ClientNavigationRenderContext.Provider,
     { value: navigationSnapshot },
+    committingTreeMarker,
     rootErrorTree,
   );
+}
+
+// The router state React is committing, from the first insertion effect of
+// that commit until BrowserRoot's layout effect publishes it as committed.
+let committingRouterState: AppRouterState | null = null;
+
+/**
+ * Records the router state of the commit in progress, for a raw history write
+ * from that commit, whatever started it (a navigation, a traversal, a Server
+ * Action, a refresh, HMR). React runs insertion effects in tree order with the
+ * commit's other mutation-phase work, so this one, the first in the router's
+ * tree, runs before any layout effect cleanup or layout effect after it.
+ */
+function CommittingTreeMarker({ state }: { state: AppRouterState }): null {
+  useInsertionEffect(() => {
+    committingRouterState = state;
+  }, [state]);
+  return null;
 }
 
 function restoreHydrationNavigationContext(
