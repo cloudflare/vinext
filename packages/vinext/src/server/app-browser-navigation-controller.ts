@@ -780,6 +780,12 @@ export function createAppBrowserNavigationController(
       // tree. The restore replaces it, so the server actions that waited for
       // the navigation start from the restored state.
       if (browserRouterStateRef) browserRouterStateRef.current = visibleState;
+      // A same-URL tree writes its history metadata when it is dispatched,
+      // and a raw write copies it into the entry it adds. The current entry
+      // describes the restored tree again.
+      if (discardedSameUrlActionRenders.length > 0) {
+        syncHistoryStatePreviousNextUrl(visibleState.previousNextUrl, visibleState.bfcacheIds);
+      }
     }
     for (const notifyDiscarded of discardedSameUrlActionRenders) notifyDiscarded();
   }

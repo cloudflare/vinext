@@ -5973,13 +5973,17 @@ describe("app browser navigation controller", () => {
   it("keeps the committing one of two same-URL action trees on a raw history write", async () => {
     // Two concurrent actions both hand their trees to React. The first one
     // commits and a layout effect writes history while the second is still
-    // suspended: the write keeps the first tree and retires the second.
+    // suspended: the write keeps the first tree and retires the second, and
+    // the entry's history metadata describes the first tree again.
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
       routeId: "route:/settings",
     });
-    const { controller, detach, setBrowserRouterState, stateRef } =
-      createControllerHarness(visibleState);
+    const syncHistoryStatePreviousNextUrl = vi.fn();
+    const { controller, detach, setBrowserRouterState, stateRef } = createControllerHarness(
+      visibleState,
+      { syncHistoryStatePreviousNextUrl },
+    );
     stubWindow("https://example.com/settings");
     const firstDiscarded = vi.fn();
     const secondDiscarded = vi.fn();
@@ -6002,10 +6006,21 @@ describe("app browser navigation controller", () => {
       expect(firstState.routeId).toBe("route:/settings/first");
       await commitTree("route:/settings/second", secondDiscarded);
       expect(stateRef.current.routeId).toBe("route:/settings/second");
+      // Each tree synced its own metadata when it was dispatched.
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(2);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
+        stateRef.current.previousNextUrl,
+        stateRef.current.bfcacheIds,
+      );
 
       controller.beginNavigationRenderCommit(firstState.renderId);
       expect(controller.discardPendingNavigation(visibleState)).toBe(false);
       expect(setBrowserRouterState).toHaveBeenLastCalledWith(firstState);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(3);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
+        firstState.previousNextUrl,
+        firstState.bfcacheIds,
+      );
       expect(controller.getBrowserRouterState()).toBe(firstState);
       expect(firstDiscarded).not.toHaveBeenCalled();
       expect(secondDiscarded).toHaveBeenCalledTimes(1);
