@@ -344,7 +344,11 @@ describe("server action forwarding", () => {
     const response = await forwardServerActionIfNeeded(
       options({
         async dispatch() {
-          return createServerActionNotFoundResponse();
+          // The route that answered may carry its own middleware's headers.
+          const notFound = createServerActionNotFoundResponse();
+          notFound.headers.append("set-cookie", "target=1");
+          notFound.headers.set("x-target", "dropped");
+          return notFound;
         },
         middlewareContext: {
           headers: new Headers({ "set-cookie": "source=1", "x-source": "kept" }),
@@ -357,6 +361,7 @@ describe("server action forwarding", () => {
     expect(response?.status).toBe(404);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("x-source")).toBe("kept");
+    expect(response?.headers.get("x-target")).toBeNull();
     expect(response?.headers.getSetCookie()).toEqual(["source=1"]);
     expect(await response?.text()).toBe("Server action not found.");
   });

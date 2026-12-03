@@ -15,7 +15,10 @@ import {
 } from "./headers.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { VINEXT_RSC_CONTENT_TYPE } from "./app-rsc-cache-busting.js";
-import { respondServerActionNotFound } from "./server-action-not-found.js";
+import {
+  createServerActionNotFoundResponse,
+  respondServerActionNotFound,
+} from "./server-action-not-found.js";
 import {
   attachRequestCfMetadata,
   processMiddlewareHeaders,
@@ -242,8 +245,18 @@ export async function forwardServerActionIfNeeded(
     return emptyActionForwardResponse(options.middlewareContext);
   }
 
+  if (forwardResponse.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1") {
+    // Like Next.js, answer with a fresh action-not-found response rather than
+    // the forwarded one: the action didn't run, so the headers and cookies the
+    // other route's middleware set don't reach the client.
+    void forwardResponse.body?.cancel().catch(() => {});
+    return filterActionForwardResponse(
+      createServerActionNotFoundResponse(),
+      options.middlewareContext.headers,
+      options.middlewareContext.status,
+    );
+  }
   if (
-    forwardResponse.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1" ||
     forwardResponse.headers.has(ACTION_REDIRECT_HEADER) ||
     forwardResponse.headers.get("content-type")?.startsWith(VINEXT_RSC_CONTENT_TYPE)
   ) {
