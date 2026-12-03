@@ -3900,6 +3900,11 @@ async function performNavigation(
   return true;
 }
 
+/** `url` as a basePath-free local URL, or `null` when it is external. */
+function toLocalPrefetchUrl(url: string): string | null {
+  return isAbsoluteOrProtocolRelativeUrl(url) ? toSameOriginAppPath(url, __basePath) : url;
+}
+
 /**
  * Prefetch the resources needed for a future Pages Router navigation.
  *
@@ -3918,11 +3923,6 @@ async function performNavigation(
  * Ported from Next.js: `packages/next/src/client/page-loader.ts` `prefetch`
  * (the data + chunk parallel prefetch shape).
  */
-/** `url` as a basePath-free local URL, or `null` when it is external. */
-function toLocalPrefetchUrl(url: string): string | null {
-  return isAbsoluteOrProtocolRelativeUrl(url) ? toSameOriginAppPath(url, __basePath) : url;
-}
-
 async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions): Promise<void> {
   if (typeof document === "undefined") return;
 
