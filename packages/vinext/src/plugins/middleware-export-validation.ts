@@ -123,7 +123,7 @@ function lineAndColumn(source: string, offset: number): string {
  * and position, then the severity and title, then the description and docs
  * link.
  */
-export function createProxyRuntimeConfigBuildError(
+function createProxyRuntimeConfigBuildError(
   source: string,
   filePath: string,
   config: ProxyRuntimeConfig,
