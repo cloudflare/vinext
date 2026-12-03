@@ -2436,6 +2436,11 @@ function bootstrapHydration(
     serverActionSupplementalRefreshCoordinator.abortAll();
     const navigationAbortHandle = navigationAbortCoordinator.begin();
     let pendingRouterState: PendingBrowserRouterState | null = null;
+    // The action redirect renders this navigation supersedes must not commit
+    // later, even when it renders nothing (a blocked redirect).
+    browserNavigationController.retireSupersededActionRedirectRenders(
+      historyController.readCurrentTreeSnapshot(),
+    );
     // Hoist navId above try so the catch and finally blocks can reference it.
     const navId = browserNavigationController.beginNavigation(
       navigationKind === "refresh" ? "refresh" : "navigation",

@@ -182,6 +182,7 @@ type BrowserNavigationController = {
   abandonPendingBrowserRouterState(pending: PendingBrowserRouterState | null | undefined): void;
   finalizeNavigation(navId: number, pending: PendingBrowserRouterState | null | undefined): void;
   discardPendingNavigation(visibleState: AppRouterState | null): boolean;
+  retireSupersededActionRedirectRenders(visibleState: AppRouterState | null): void;
   flushCommittingNavigationUrl(): void;
   restoreHistorySnapshotVisibleState(options: {
     restoreCopiedExternalHistoryEntry?: boolean;
@@ -689,6 +690,27 @@ export function createAppBrowserNavigationController(
   }
 
   /**
+   * Called before a navigation starts. It supersedes every internal action
+   * redirect render dispatched before it, but React still holds their updates
+   * (suspended): one would commit later under the source URL, its history
+   * write skipped, if the navigation renders nothing (a blocked redirect).
+   * The committed tree is set again first, as the raw history write does, so
+   * the navigation also starts from it. Same-URL trees alone are left alone:
+   * they commit under the URL they were posted from.
+   */
+  function retireSupersededActionRedirectRenders(visibleState: AppRouterState | null): void {
+    if (pendingUserNavigationId !== null) return;
+    const committing = readCommittingActionRender();
+    const keptRenderId = committing?.renderId ?? null;
+    let retiresRedirectRender = false;
+    for (const renderId of pendingNavigationCommits.keys()) {
+      if (renderId !== keptRenderId) retiresRedirectRender = true;
+    }
+    if (!retiresRedirectRender) return;
+    retireDispatchedRenders(committing ? committing.state : visibleState, keptRenderId, true);
+  }
+
+  /**
    * The internal action redirect's render or same-URL action tree that React
    * is committing right now (between its insertion and layout effects), with
    * the state it commits.
@@ -725,15 +747,19 @@ export function createAppBrowserNavigationController(
    * Replace every dispatched, uncommitted render with `visibleState` (the
    * committed tree, or the one committing), after the navigation id moved on.
    * `keptRenderId` is a render React is committing right now: it stays.
+   * `keepScrollIntent` is for a navigation starting: the intent is its own.
    */
   function retireDispatchedRenders(
     visibleState: AppRouterState | null,
     keptRenderId: number | null = null,
+    keepScrollIntent = false,
   ): void {
     // The discarded destination never shows, so neither its hash target nor
     // the top-of-page fallback that navigateClientSide schedules may scroll.
     // A committing render's own scroll still runs.
-    if (keptRenderId === null) {
+    if (keepScrollIntent) {
+      // The intent belongs to the navigation that supersedes the renders.
+    } else if (keptRenderId === null) {
       clearAppRouterScrollIntent();
     } else {
       const pendingScrollIntent = getPendingAppRouterScrollIntent();
@@ -1631,6 +1657,7 @@ export function createAppBrowserNavigationController(
     abandonPendingBrowserRouterState,
     finalizeNavigation,
     discardPendingNavigation,
+    retireSupersededActionRedirectRenders,
     flushCommittingNavigationUrl,
     restoreHistorySnapshotVisibleState,
     renderNavigationPayload,

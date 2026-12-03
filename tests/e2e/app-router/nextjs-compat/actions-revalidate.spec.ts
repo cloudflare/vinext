@@ -1146,6 +1146,10 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     const clientModuleRequest = new Promise<void>((resolve) => {
       clientModuleRequested = resolve;
     });
+    let releaseClientModule = () => {};
+    const clientModuleReleased = new Promise<void>((resolve) => {
+      releaseClientModule = resolve;
+    });
     let blockedRscReads = 0;
     let sourceRscReads = 0;
     await page.route("**/*", async (route) => {
@@ -1172,10 +1176,11 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
           body: '0:{"returnValue":{"ok":true,"data":1}}\n',
         });
       }
-      // The redirect's client component never loads, so its render stays suspended.
+      // The redirect's render stays suspended on its client component until released.
       if (url.pathname.includes("client-nav-test/client-component")) {
         clientModuleRequested();
-        return;
+        await clientModuleReleased;
+        return route.continue();
       }
       // The navigation's response redirects to a blocked scheme: it renders nothing.
       if (url.pathname === blockedPath && url.searchParams.has("_rsc")) {
@@ -1202,6 +1207,15 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     }, blockedPath);
     await expect.poll(() => blockedRscReads).toBe(1);
     expect(new URL(page.url()).pathname).toBe(sourcePath);
+
+    // Once its module loads, the superseded redirect's tree does not commit
+    // under the source URL.
+    await page.waitForTimeout(300);
+    releaseClientModule();
+    await page.waitForTimeout(1_000);
+    expect(new URL(page.url()).pathname).toBe(sourcePath);
+    await expect(page.getByTestId("client-nav-info")).toHaveCount(0);
+    await expect(page.locator("#slow-action")).toBeVisible();
 
     // The redirect's render can never commit once the navigation superseded
     // it, so what this action revalidated is refreshed once it settles.

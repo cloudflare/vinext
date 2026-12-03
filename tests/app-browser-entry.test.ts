@@ -6093,6 +6093,55 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("retires a dispatched action redirect render when a navigation starts", async () => {
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, setBrowserRouterState, stateRef } =
+      createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+
+    try {
+      // A same-URL tree alone commits under its own URL: it is left alone.
+      await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/action", "/")),
+        visibleState.navigationSnapshot,
+        { data: "saved", ok: true },
+        visibleState,
+      );
+      const sameUrlState = stateRef.current;
+      setBrowserRouterState.mockClear();
+      controller.retireSupersededActionRedirectRenders(visibleState);
+      expect(setBrowserRouterState).not.toHaveBeenCalled();
+      controller.beginNavigationRenderCommit(sameUrlState.renderId);
+      controller.commitNavigationRender(sameUrlState.renderId);
+
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target", "/")),
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/target"));
+
+      controller.retireSupersededActionRedirectRenders(sameUrlState);
+      expect(setBrowserRouterState).toHaveBeenLastCalledWith(sameUrlState);
+      expect(controller.getBrowserRouterState()).toBe(sameUrlState);
+      await expect(rendered).resolves.toBe("no-commit");
+    } finally {
+      detach();
+    }
+  });
+
   it("leaves a committed same-URL action tree alone on a raw history write", async () => {
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
