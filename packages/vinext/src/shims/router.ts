@@ -3925,7 +3925,13 @@ async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions):
   let locale = options?.locale;
   // Like Next.js `prefetch()`, `locale: false` strips the locale from `url`
   // and `as`, and prefetches for the locale `as` carried (or the default one).
-  if (locale === false && window.__VINEXT_LOCALES__?.length) {
+  // Only relative URLs are rewritten, so an absolute URL keeps its origin.
+  if (
+    locale === false &&
+    window.__VINEXT_LOCALES__?.length &&
+    !isAbsoluteOrProtocolRelativeUrl(url) &&
+    !isAbsoluteOrProtocolRelativeUrl(displayUrl)
+  ) {
     const asPathname = getRelativeUrlPathname(displayUrl);
     const detectedLocale =
       asPathname === null ? undefined : getLocalePathPrefix(asPathname, window.__VINEXT_LOCALES__);
