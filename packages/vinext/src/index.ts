@@ -2433,8 +2433,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   ): void => {
     if (!hasAppDir) return;
     const modulePath = stripViteModuleQuery(id);
-    if (!isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) return;
-    validateAppSegmentRevalidate(code, appDir, modulePath, command === "build" ? "build" : "dev");
+    const check = command === "build" ? "build" : "dev";
+    if (isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      return;
+    }
+    // Next re-exports a dynamic metadata route's config (sitemap.ts,
+    // robots.ts, icon.tsx, ...) into an App Route, so it's checked too.
+    const metadataRoute = scanMetadataFiles(appDir, fileMatcher.extensions).find(
+      (route) => route.isDynamic && route.filePath === modulePath,
+    );
+    if (metadataRoute) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check, metadataRoute.servedUrl);
+    }
   };
 
   const isApiPage = (canonicalId: string): boolean => {

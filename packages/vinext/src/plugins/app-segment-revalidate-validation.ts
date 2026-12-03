@@ -294,15 +294,19 @@ export function isAppSegmentConfigFile(
   return fileMatcher.isAppRouterPage(filePath) || fileMatcher.isAppLayoutFile(filePath);
 }
 
+/**
+ * Throws Next's error for an invalid static `revalidate`. `route` defaults to
+ * the segment's app route; a dynamic metadata route passes its pathname, as
+ * Next's collectAppRouteSegments() does (`definition.pathname`).
+ */
 export function validateAppSegmentRevalidate(
   code: string,
   appDir: string,
   filePath: string,
   check: RevalidateCheck,
+  route = appSegmentRoute(appDir, filePath),
 ): void {
   const invalid = findInvalidRevalidateValue(code, filePath, check);
   if (!invalid) return;
-  throw new Error(
-    invalidRevalidateMessage(invalid.value, appSegmentRoute(appDir, filePath), check),
-  );
+  throw new Error(invalidRevalidateMessage(invalid.value, route, check));
 }

@@ -152,6 +152,14 @@ describe("app segment revalidate validation", () => {
     );
   }, 60_000);
 
+  // Next's metadata route loader re-exports the config into an App Route,
+  // whose segment is named by its pathname (collectAppRouteSegments).
+  it("fails the build for an invalid dynamic metadata route revalidate", async () => {
+    await expect(buildAppFixture(fixtureDir("app-invalid-revalidate-sitemap"))).rejects.toThrow(
+      'Invalid revalidate value "1" on "/sitemap.xml", must be a non-negative number or false',
+    );
+  }, 60_000);
+
   it("reports the dev message when the dev server loads the page", async () => {
     const root = fixtureDir("app-invalid-revalidate-page");
     const { server } = await startFixtureServer(root, { listen: false });
