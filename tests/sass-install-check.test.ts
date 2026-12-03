@@ -13,7 +13,9 @@
 import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  SASS_MODULE_EXCLUDED_ID_RE,
   SASS_MODULE_ID_RE,
+  createSassInstallGate,
   isSassInstalled,
   sassNotInstalledMessage,
 } from "../packages/vinext/src/plugins/sass-install-check.js";
@@ -35,6 +37,28 @@ describe("Sass install check", () => {
     expect(SASS_MODULE_ID_RE.test("/root/styles/global.scss")).toBe(true);
     expect(SASS_MODULE_ID_RE.test("/root/styles/a.module.sass?direct")).toBe(true);
     expect(SASS_MODULE_ID_RE.test("/root/styles/global.css")).toBe(false);
+  });
+
+  it("skips the requests Vite serves without running Sass", () => {
+    const checked = (id: string) =>
+      SASS_MODULE_ID_RE.test(id) && !SASS_MODULE_EXCLUDED_ID_RE.test(id);
+    expect(checked("/root/styles/global.scss?inline")).toBe(true);
+    expect(checked("/root/styles/global.scss?raw")).toBe(false);
+    expect(checked("/root/styles/global.scss?url")).toBe(false);
+    expect(checked("/root/styles/global.scss?import&worker")).toBe(false);
+    expect(checked("/root/styles/global.scss?sharedworker")).toBe(false);
+    expect(checked("\0/root/styles/global.scss")).toBe(false);
+  });
+
+  it("checks again after a miss, so installing Sass fixes dev", async () => {
+    const results = [false, true, false];
+    const check = vi.fn(async () => results.shift() ?? false);
+    const installed = createSassInstallGate(check);
+    await expect(installed()).resolves.toBe(false);
+    await expect(installed()).resolves.toBe(true);
+    // A found implementation is remembered.
+    await expect(installed()).resolves.toBe(true);
+    expect(check).toHaveBeenCalledTimes(2);
   });
 
   it("finds the installed sass and still builds Sass", async () => {

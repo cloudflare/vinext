@@ -13,6 +13,27 @@ import path from "pathslash";
 
 /** Native `id` filter for the Sass modules Vite compiles. */
 export const SASS_MODULE_ID_RE = /\.s[ac]ss(?:$|\?)/;
+/**
+ * Virtual modules, and the requests Vite serves without running Sass: its
+ * `vite:css` transform skips `?worker`, `?sharedworker`, `?raw` and `?url`
+ * (Vite's SPECIAL_QUERY_RE).
+ */
+export const SASS_MODULE_EXCLUDED_ID_RE = /^\0|[?&](?:worker|sharedworker|raw|url)\b/;
+
+/**
+ * Remembers a found Sass implementation but checks again after a miss, as
+ * Vite's loadPreprocessorPath caches only a found preprocessor. So once the
+ * missing package is installed, the next Sass request in dev compiles.
+ */
+export function createSassInstallGate(check: () => Promise<boolean>): () => Promise<boolean> {
+  let installed: Promise<boolean> | null = null;
+  return async () => {
+    installed ??= check();
+    if (await installed) return true;
+    installed = null;
+    return false;
+  };
+}
 
 function resolveFrom(from: string, specifier: string): string | null {
   try {

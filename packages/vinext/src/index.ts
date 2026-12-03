@@ -389,7 +389,9 @@ import {
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
+  SASS_MODULE_EXCLUDED_ID_RE,
   SASS_MODULE_ID_RE,
+  createSassInstallGate,
   isSassInstalled,
   sassNotInstalledMessage,
 } from "./plugins/sass-install-check.js";
@@ -8755,16 +8757,14 @@ export const loadServerActionClient = ${
     // compiled without `sass` installed fails with Next's install message
     // rather than Vite's preprocessor error.
     (() => {
-      // Checked once, on the first Sass module.
-      let sassInstalled: Promise<boolean> | null = null;
+      const sassInstalled = createSassInstallGate(() => isSassInstalled(root));
       return {
         name: "vinext:sass-install-check",
         enforce: "pre",
         transform: {
-          filter: { id: { include: SASS_MODULE_ID_RE, exclude: /^\0/ } },
+          filter: { id: { include: SASS_MODULE_ID_RE, exclude: SASS_MODULE_EXCLUDED_ID_RE } },
           async handler(_code, id) {
-            sassInstalled ??= isSassInstalled(root);
-            if (await sassInstalled) return null;
+            if (await sassInstalled()) return null;
             this.error(sassNotInstalledMessage(root, stripViteModuleQuery(id)));
           },
         },
