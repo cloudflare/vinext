@@ -11,7 +11,15 @@ import {
   type PagesApiRouteMatch,
 } from "../packages/vinext/src/server/pages-api-route.js";
 import { isVinextStreamedApiResponse } from "../packages/vinext/src/server/pages-node-compat.js";
-import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  getRequestExecutionContext,
+  runWithExecutionContext,
+} from "../packages/vinext/src/shims/request-context.js";
+import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
   FrameworkTracingBackendSpan,
@@ -42,7 +50,7 @@ registerFrameworkTracingIntegration({
   },
 });
 
-type PagesApiRouteModule = PagesApiRouteMatch["route"]["module"];
+type PagesApiRouteModule = NonNullable<PagesApiRouteMatch["route"]["module"]>;
 
 function createMatch(
   handler: PagesApiRouteModule["default"],
@@ -62,6 +70,100 @@ function createMatch(
 }
 
 describe("pages api route", () => {
+  describe("lazy API route modules", () => {
+    function createLazyMatch(loadModule: () => Promise<PagesApiRouteModule>): PagesApiRouteMatch {
+      return { params: {}, route: { pattern: "/api/lazy", module: null, loadModule } };
+    }
+
+    it("loads the module once for concurrent first requests, outside the request context", async () => {
+      const contextsAtLoad: unknown[] = [];
+      let releaseLoad!: () => void;
+      const loadStarted = new Promise<void>((resolve) => {
+        releaseLoad = resolve;
+      });
+      const loadModule = vi.fn(async (): Promise<PagesApiRouteModule> => {
+        contextsAtLoad.push(getRequestExecutionContext());
+        await loadStarted;
+        return { default: (_req, res) => res.json({ ok: true }) };
+      });
+      const match = createLazyMatch(loadModule);
+      const waitUntil = vi.fn();
+      const ctx = { waitUntil, passThroughOnException() {} };
+      const request = () =>
+        handlePagesApiRoute({
+          ctx,
+          match,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
+
+      const responses = [request(), request()];
+      await vi.waitFor(() => expect(loadModule).toHaveBeenCalled());
+      // Before any handler runs, the only waitUntil registration is the shared
+      // load, which keeps it alive past a cancelled first request on Workers.
+      expect(waitUntil).toHaveBeenCalledTimes(1);
+      releaseLoad();
+      for (const response of await Promise.all(responses)) {
+        expect(await response.json()).toEqual({ ok: true });
+      }
+      expect(await (await request()).json()).toEqual({ ok: true });
+
+      expect(loadModule).toHaveBeenCalledTimes(1);
+      expect(contextsAtLoad).toEqual([null]);
+      expect(match.route.loading).toBeNull();
+    });
+
+    // Hybrid App/Pages dispatch can reach the loader inside the unified
+    // request context, so module scope must not see that request's cookies.
+    it("evaluates the module outside the unified request context", async () => {
+      const request = new Request("https://example.com/api/lazy", {
+        headers: { cookie: "session=victim-secret" },
+      });
+      const match = createLazyMatch(
+        () => import("./fixtures/module-scope-request-capture.js") as Promise<PagesApiRouteModule>,
+      );
+
+      const liveCookie = await runWithRequestContext(
+        createRequestContext({ headersContext: headersContextFromRequest(request) }),
+        async () => {
+          const live = (await cookies()).get("session")?.value;
+          await handlePagesApiRoute({ match, request, url: "/api/lazy" });
+          return live;
+        },
+      );
+
+      expect(liveCookie).toBe("victim-secret");
+      expect(
+        (match.route.module as { moduleScopeCookieAccess?: string }).moduleScopeCookieAccess,
+      ).toBe("rejected-no-request-context");
+    });
+
+    // An ES module that throws while evaluating stays errored, so the failed
+    // load is kept and every request reports it instead of re-importing.
+    it("reports a module that throws while loading on every request", async () => {
+      const loadError = new Error("module evaluation failed");
+      const loadModule = vi.fn<() => Promise<PagesApiRouteModule>>().mockRejectedValue(loadError);
+      const match = createLazyMatch(loadModule);
+      const reportRequestError = vi.fn();
+      const request = () =>
+        handlePagesApiRoute({
+          initialResponseHeaders: new Headers({ "x-from-middleware": "present" }),
+          match,
+          reportRequestError,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
+
+      for (const response of [await request(), await request()]) {
+        expect(response.status).toBe(500);
+        expect(response.headers.get("x-from-middleware")).toBe("present");
+      }
+      expect(reportRequestError).toHaveBeenCalledTimes(2);
+      expect(reportRequestError).toHaveBeenCalledWith(loadError, "/api/lazy");
+      expect(loadModule).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("lets a handler override response headers installed before user code", async () => {
     const response = await handlePagesApiRoute({
       initialResponseHeaders: new Headers({

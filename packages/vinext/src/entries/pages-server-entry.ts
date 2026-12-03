@@ -350,15 +350,6 @@ export async function generateServerEntry(
     (r: Route, i: number) => `page_${i} = await import(${JSON.stringify(r.filePath)});`,
   );
 
-  const apiImports = apiRoutes.map((r: Route, i: number) =>
-    instrumentationPath
-      ? `let api_${i};`
-      : `import * as api_${i} from ${JSON.stringify(r.filePath)};`,
-  );
-  const apiImportInitializers = apiRoutes.map(
-    (r: Route, i: number) => `api_${i} = await import(${JSON.stringify(r.filePath)});`,
-  );
-
   // Build the route table — include filePath for SSR manifest lookup
   const appRunsInitialProps = await namesGetInitialProps(
     findRouteFileWithExts(pagesDir, "_app", fileMatcher),
@@ -373,9 +364,12 @@ export async function generateServerEntry(
     }),
   );
 
+  // Next.js bundles each API route on its own and loads it on its first
+  // request. handlePagesApiRoute loads `loadModule` the same way, so API
+  // modules stay off server startup (server/pages-api-route.ts).
   const apiRouteEntries = apiRoutes.map(
-    (r: Route, i: number) =>
-      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: ${instrumentationPath ? "null" : `api_${i}`} }`,
+    (r: Route) =>
+      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: null, loadModule: () => import(${JSON.stringify(r.filePath)}) }`,
   );
 
   // Check for _app, _document, and _error.
@@ -476,27 +470,28 @@ import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } 
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
 
-  const specialModuleInitializers = instrumentationPath
+  const rootModuleInitializers = instrumentationPath
     ? [
-        appFilePath
-          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
-          : "",
         docFilePath
           ? `({ default: DocumentComponent } = await import(${JSON.stringify(docFilePath)}));`
           : "",
-        `ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`,
+        appFilePath
+          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
+          : "",
       ].filter(Boolean)
     : [];
+  const errorModuleInitializer = instrumentationPath
+    ? `ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`
+    : "";
   const instrumentationInitCode = instrumentationPath
     ? `let __applicationInitialization;
 async function __initializeApplication() {
   await __ensureInstrumentationRegistered(_instrumentation, ${JSON.stringify(instrumentationPath)});
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
+  ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
-  ${apiImportInitializers.join("\n  ")}
-  ${specialModuleInitializers.join("\n  ")}
+  ${errorModuleInitializer}
   ${pageRoutes.map((_, index) => `pageRoutes[${index}].module = page_${index};`).join("\n  ")}
-  ${apiRoutes.map((_, index) => `apiRoutes[${index}].module = api_${index};`).join("\n  ")}
   _errorPageRoute.module = ErrorPageModule;
   _renderPage = __createRenderPage();
 }
@@ -661,11 +656,11 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: vinextConfig.cacheMaxMemoryS
 // by _app are included in every page's <link rel="stylesheet"> set.
 const _appAssetPath = ${appAssetPathJson};
 
-${pageImports.join("\n")}
-${apiImports.join("\n")}
-
-${appImportCode}
+// Next.js evaluates the root components before the page, _document first,
+// then _app, so their module side effects run in that order.
 ${docImportCode}
+${appImportCode}
+${pageImports.join("\n")}
 ${errorImportCode}
 
 export const pageRoutes = [

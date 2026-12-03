@@ -4613,6 +4613,134 @@ describe("Pages Router unmatched API fallback rewrites", () => {
   }, 120000);
 });
 
+// Ported from Next.js: test/e2e/app-document-import-order/app-document-import-order.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-document-import-order/app-document-import-order.test.ts
+describe("Pages Router root component import order", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-root-import-order");
+  const outDir = path.join(fixtureDir, "dist");
+
+  const instrumentationFixtureDir = path.resolve(
+    import.meta.dirname,
+    "./fixtures/pages-root-import-order-instrumentation",
+  );
+  const instrumentationOutDir = path.join(instrumentationFixtureDir, "dist");
+
+  afterAll(() => {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(instrumentationOutDir, { recursive: true, force: true });
+  });
+
+  async function sideEffectCalls(baseUrl: string, pathname = "/", status = 200): Promise<string[]> {
+    const res = await fetch(`${baseUrl}${pathname}`);
+    expect(res.status).toBe(status);
+    const html = await res.text();
+    return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
+  }
+
+  async function liveSideEffectCalls(baseUrl: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/live`);
+    expect(res.status).toBe(200);
+    return /<p id="live-calls">([^<]*)<\/p>/.exec(await res.text())?.[1] ?? "";
+  }
+
+  async function requestApiRoute(baseUrl: string): Promise<void> {
+    const res = await fetch(`${baseUrl}/api/side-effects`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+  }
+
+  it("imports _document, then _app, then the page in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(fixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      // Dev loads every module on demand from one module graph, like the API
+      // route loading on its first request in production.
+      await requestApiRoute(baseUrl);
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("imports _document, then _app, then the page, and API routes on demand, in production", async () => {
+    await buildPagesFixtureToOutDir(fixtureDir, outDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      // The API route module loads on its first request, not at startup, so
+      // its side effect never reaches the page's module scope.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page");
+      await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,api");
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+
+  // With instrumentation.ts, the production entry loads the modules after
+  // register() runs instead of through static imports.
+  it("imports _document, then _app, then the page in production with instrumentation", async () => {
+    await buildPagesFixtureToOutDir(instrumentationFixtureDir, instrumentationOutDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir: instrumentationOutDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      // register() runs before any Pages module loads, and the API route still
+      // loads on its first request rather than in the deferred initializer.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error");
+      await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error,api");
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+
+  it("imports _document, then _app, then a custom _error in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(instrumentationFixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl, "/missing", 404)).toEqual([
+        "_document",
+        "_app",
+        "_error",
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still imports _app in dev when _document throws while loading", async () => {
+    const globals = globalThis as { __vinextRootDocumentErrorAppLoaded?: boolean };
+    delete globals.__vinextRootDocumentErrorAppLoaded;
+    const { server, baseUrl } = await startFixtureServer(
+      path.resolve(import.meta.dirname, "./fixtures/pages-root-document-error"),
+    );
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(500);
+      await res.text();
+      expect(globals.__vinextRootDocumentErrorAppLoaded).toBe(true);
+    } finally {
+      await server.close();
+      delete globals.__vinextRootDocumentErrorAppLoaded;
+    }
+  });
+});
+
 describe("Virtual server entry generation", () => {
   it("generates valid JavaScript for the server entry", async () => {
     // Create a minimal server just to access the plugin's virtual module

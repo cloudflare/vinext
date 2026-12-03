@@ -938,17 +938,18 @@ export function createSSRHandler(
           }
         }
 
-        // Match Next.js loadComponents: resolve the page, _app, and _document
-        // beneath one findPageComponents span before data methods run.
+        // Match Next.js loadComponents: resolve _document, _app, and the page,
+        // in that order so their module side effects do too, beneath one
+        // findPageComponents span before data methods run.
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const pageModule = await importModule(runner, route.filePath);
             const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
-            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-            const docModule = docFilePath
-              ? ((await runner.import(docFilePath)) as Record<string, unknown>)
-              : null;
+            const [docModule, appModule] = await importRootModules(
+              runner,
+              findRouteFileWithExts(pagesDir, "_document", matcher),
+              appFilePath,
+            );
+            const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
               // oxlint-disable-next-line typescript/no-explicit-any
@@ -1918,6 +1919,39 @@ export function createSSRHandler(
 }
 
 /**
+ * Import `_document`, then `_app`. Next.js's loadComponents runs both
+ * `requirePage` calls in one Promise.all, and each synchronously requires its
+ * module, so `_app` has finished evaluating even when `_document` throws, and
+ * the `_document` error is the one reported. The runner's imports are async,
+ * so import them one after the other and rethrow the `_document` error once
+ * `_app` has settled. The caller loads the page only after both succeed.
+ */
+async function importRootModules(
+  runner: Parameters<typeof importModule>[0],
+  docFilePath: string | null,
+  appFilePath: string | null,
+  // oxlint-disable-next-line typescript/no-explicit-any
+): Promise<[Record<string, any> | null, Record<string, any> | null]> {
+  let docFailure: { error: unknown } | null = null;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let docModule: Record<string, any> | null = null;
+  try {
+    docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+  } catch (error) {
+    docFailure = { error };
+  }
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let appModule: Record<string, any> | null;
+  try {
+    appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+  } catch (error) {
+    throw docFailure ? docFailure.error : error;
+  }
+  if (docFailure) throw docFailure.error;
+  return [docModule, appModule];
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -1974,11 +2008,13 @@ async function renderErrorPage(
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
-          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
-          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-          const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+          const [docModule, appModule] = await importRootModules(
+            runner,
+            findRouteFileWithExts(pagesDir, "_document", matcher),
+            appAssetPath,
+          );
+          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
             // oxlint-disable-next-line typescript/no-explicit-any
