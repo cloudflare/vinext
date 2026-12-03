@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "pathslash";
 
 export type PublicDirConflictOptions = {
@@ -76,6 +76,62 @@ export function assertNoPublicDirAssetConflict({
     throw new Error(
       `[vinext] The public directory contains a path reserved for build assets: ` +
         `${relativeAssetsDir}`,
+    );
+  }
+}
+
+export type PublicPageConflictOptions = {
+  publicDir: string | null;
+  pagesDir: string;
+  /** Absolute paths of the Pages Router page and API route files. */
+  pageFiles: readonly string[];
+  /** Strips a configured page extension, returning the input when none matches. */
+  stripExtension: (file: string) => string;
+};
+
+function pagesRouterPagePath(
+  pagesDir: string,
+  file: string,
+  stripExtension: (f: string) => string,
+) {
+  const page = `/${stripExtension(path.relative(pagesDir, file))}`;
+  if (page === "/index") return "/";
+  return page.endsWith("/index") ? page.slice(0, -"/index".length) : page;
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Next.js fails `next build` when a Pages Router page and a file in `public/`
+ * serve the same path, since only one of them can be served
+ * (packages/next/src/build/index.ts, "public-dir-conflict-check").
+ */
+export function assertNoPublicPageConflicts({
+  publicDir,
+  pagesDir,
+  pageFiles,
+  stripExtension,
+}: PublicPageConflictOptions): void {
+  if (!publicDir) return;
+
+  const conflicts: string[] = [];
+  for (const file of pageFiles) {
+    const page = pagesRouterPagePath(pagesDir, file, stripExtension);
+    if (isFile(path.join(publicDir, page === "/" ? "/index" : page))) {
+      conflicts.push(page);
+    }
+  }
+
+  if (conflicts.length > 0) {
+    throw new Error(
+      `Conflicting public and page file${conflicts.length === 1 ? " was" : "s were"} found. ` +
+        `https://nextjs.org/docs/messages/conflicting-public-file-page\n${conflicts.join("\n")}`,
     );
   }
 }

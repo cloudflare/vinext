@@ -8,7 +8,9 @@ import vinext from "../packages/vinext/src/index.js";
 import {
   assertNoPublicDirAssetConflict,
   assertNoPublicNextRequestConflict,
+  assertNoPublicPageConflicts,
 } from "../packages/vinext/src/build/public-dir-conflict.js";
+import { buildPagesFixture } from "./helpers.js";
 
 // Regression for cloudflare/vinext#2778: Vite copies public files into the
 // client output, so public/_next would otherwise collide with vinext's internal
@@ -295,5 +297,64 @@ describe("assertNoPublicDirAssetConflict", () => {
       });
       await viteServer.close();
     }
+  });
+});
+
+// Ported from Next.js: test/e2e/conflicting-public-file-page/conflicting-public-file-page.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/conflicting-public-file-page/conflicting-public-file-page.test.ts
+// `next build` checks every Pages Router page against public/ before building
+// (packages/next/src/build/index.ts, "public-dir-conflict-check").
+describe("Pages Router page and public file conflicts", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-public-file-conflict");
+
+  it("fails the build listing every conflicting page", async () => {
+    let error: unknown;
+    try {
+      await buildPagesFixture(fixtureDir);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(
+      "Conflicting public and page files were found. https://nextjs.org/docs/messages/conflicting-public-file-page\n",
+    );
+    // public/another is a directory, so pages/another/index.js doesn't
+    // conflict: Next only counts files (fileExists(..., FileType.File)).
+    expect(message.split("\n").slice(1).sort()).toEqual(["/another/conflict", "/hello"]);
+  }, 60_000);
+
+  it("names a single conflict in the singular", () => {
+    expect(() =>
+      assertNoPublicPageConflicts({
+        publicDir: path.join(fixtureDir, "public"),
+        pagesDir: path.join(fixtureDir, "pages"),
+        pageFiles: [
+          path.join(fixtureDir, "pages/hello.js"),
+          path.join(fixtureDir, "pages/index.js"),
+        ],
+        stripExtension: (file) => file.replace(/\.js$/, ""),
+      }),
+    ).toThrow(
+      "Conflicting public and page file was found. https://nextjs.org/docs/messages/conflicting-public-file-page\n/hello",
+    );
+  });
+
+  it("ignores pages without a public file and a disabled public directory", () => {
+    const options = {
+      pagesDir: path.join(fixtureDir, "pages"),
+      pageFiles: [path.join(fixtureDir, "pages/index.js")],
+      stripExtension: (file: string) => file.replace(/\.js$/, ""),
+    };
+    expect(() =>
+      assertNoPublicPageConflicts({ ...options, publicDir: path.join(fixtureDir, "public") }),
+    ).not.toThrow();
+    expect(() =>
+      assertNoPublicPageConflicts({
+        ...options,
+        publicDir: null,
+        pageFiles: [path.join(fixtureDir, "pages/hello.js")],
+      }),
+    ).not.toThrow();
   });
 });
