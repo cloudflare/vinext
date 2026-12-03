@@ -9039,9 +9039,13 @@ export const loadServerActionClient = ${
               .update(fs.readFileSync(imagePath))
               .digest("hex")
               .slice(0, 8);
+            // The deployment suffix is Next's `NEXT_CLIENT_ASSET_SUFFIX`, as
+            // the build adds it.
+            const deploymentId = nextConfig.deploymentId;
+            const suffix = `v=${version}${deploymentId ? `&dpl=${deploymentId}` : ""}`;
             return (
               `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
-              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(`v=${version}`)};`
+              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(suffix)};`
             );
           }
 

@@ -332,11 +332,17 @@ function typedModule(
 ): { code: string; moduleType: "js" } | null {
   switch (type) {
     case "raw":
-    case "text":
-      return {
-        code: `export default ${JSON.stringify(content.toString("utf8"))};`,
-        moduleType: "js",
-      };
+    case "text": {
+      // Like Turbopack's strict `to_str()`, invalid UTF-8 fails the module
+      // instead of decoding to U+FFFD.
+      let text: string;
+      try {
+        text = UTF8_STRICT.decode(content);
+      } catch (error) {
+        throw new Error(`[vinext] ${file} is not valid UTF-8`, { cause: error });
+      }
+      return { code: `export default ${JSON.stringify(text)};`, moduleType: "js" };
+    }
     case "bytes":
       return {
         code:
@@ -363,6 +369,8 @@ function loaderRequest(entry: LoaderEntry): string {
   const query = typeof ident === "string" ? `??${ident}` : `?${JSON.stringify(entry.options)}`;
   return `${entry.path}${query}`;
 }
+
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
 
 const EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;
 

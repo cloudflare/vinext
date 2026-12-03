@@ -3,6 +3,8 @@
 import path from "node:path";
 
 export default {
+  // Asset URLs carry the deployment suffix in dev and build.
+  deploymentId: "loaders-test",
   turbopack: {
     rules: {
       // A raw loader gets and returns a Buffer (webpack-loader-binary). It is

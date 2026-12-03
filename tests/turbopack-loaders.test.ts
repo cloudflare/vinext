@@ -68,9 +68,9 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "json-type-named")).toBe("vinext");
   expect(textOf(html, "svg-url")).toMatch(
     mode === "production"
-      ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg$/
+      ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg\?dpl=loaders-test$/
       : // Dev serves the file, never a data URL, like a static image import.
-        /^\/app\/test\.asset\.svg\?no-inline&v=[0-9a-f]{8}$/,
+        /^\/app\/test\.asset\.svg\?no-inline&v=[0-9a-f]{8}&dpl=loaders-test$/,
   );
   expect(textOf(html, "bytes-type")).toBe("Uint8Array");
   expect(textOf(html, "bytes-text")).toBe("hello world");
@@ -159,6 +159,10 @@ describe("turbopack.rules loaders in development", () => {
     expect(conditions?.code).toMatch(/\{\s*"browser":\s*true\s*\}/);
     const css = await client.transformRequest("/app/styles.tint.css");
     expect(css?.code).toContain("rgb(1, 2, 3)");
+    // Invalid UTF-8 fails a `type: "text"` module, as Turbopack's strict decode does.
+    await expect(client.transformRequest("/app/invalid-utf8.notes")).rejects.toThrow(
+      "is not valid UTF-8",
+    );
     // `getLogger().error()` fails the module, as in Turbopack.
     await expect(client.transformRequest("/app/unused.logged.js")).rejects.toThrow(
       "logged failure",
