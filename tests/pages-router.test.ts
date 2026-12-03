@@ -4619,13 +4619,20 @@ describe("Pages Router root component import order", () => {
   const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-root-import-order");
   const outDir = path.join(fixtureDir, "dist");
 
+  const instrumentationFixtureDir = path.resolve(
+    import.meta.dirname,
+    "./fixtures/pages-root-import-order-instrumentation",
+  );
+  const instrumentationOutDir = path.join(instrumentationFixtureDir, "dist");
+
   afterAll(() => {
     fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(instrumentationOutDir, { recursive: true, force: true });
   });
 
-  async function sideEffectCalls(baseUrl: string): Promise<string[]> {
-    const res = await fetch(`${baseUrl}/`);
-    expect(res.status).toBe(200);
+  async function sideEffectCalls(baseUrl: string, pathname = "/", status = 200): Promise<string[]> {
+    const res = await fetch(`${baseUrl}${pathname}`);
+    expect(res.status).toBe(status);
     const html = await res.text();
     return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
   }
@@ -4677,6 +4684,42 @@ describe("Pages Router root component import order", () => {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
   }, 120000);
+
+  // With instrumentation.ts, the production entry loads the modules after
+  // register() runs instead of through static imports.
+  it("imports _document, then _app, then the page in production with instrumentation", async () => {
+    await buildPagesFixtureToOutDir(instrumentationFixtureDir, instrumentationOutDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir: instrumentationOutDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      expect(await sideEffectCalls(`http://127.0.0.1:${address.port}`)).toEqual([
+        "_document",
+        "_app",
+        "page",
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+
+  it("imports _document, then _app, then a custom _error in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(instrumentationFixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl, "/missing", 404)).toEqual([
+        "_document",
+        "_app",
+        "_error",
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 describe("Virtual server entry generation", () => {
