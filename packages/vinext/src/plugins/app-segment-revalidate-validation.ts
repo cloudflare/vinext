@@ -291,7 +291,13 @@ export function isAppSegmentConfigFile(
   // Like Next's collectAppFiles() (`ignorePartFilter`), a file under a
   // private `_folder` isn't a route segment.
   if (relative.split("/").some((part) => part.startsWith("_"))) return false;
-  return fileMatcher.isAppRouterPage(filePath) || fileMatcher.isAppLayoutFile(filePath);
+  // A parallel slot's `default` file is a segment where the slot falls back
+  // to it, as in Next's collectAppPageSegments().
+  return (
+    fileMatcher.isAppRouterPage(filePath) ||
+    fileMatcher.isAppLayoutFile(filePath) ||
+    fileMatcher.isAppDefaultFile(filePath)
+  );
 }
 
 /**

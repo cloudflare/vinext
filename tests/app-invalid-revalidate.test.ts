@@ -127,6 +127,8 @@ describe("app segment revalidate validation", () => {
     expect(isConfigFile("/root/app/_archive/page.tsx")).toBe(false);
     expect(isConfigFile("/root/app/blog/_drafts/layout.tsx")).toBe(false);
     expect(isConfigFile("/root/app/(group)/@modal/page.tsx")).toBe(true);
+    // A parallel slot falls back to its default file.
+    expect(isConfigFile("/root/app/@modal/default.tsx")).toBe(true);
     const customMatcher = createValidFileMatcher(["page.tsx"]);
     expect(isAppSegmentConfigFile("/root/app", "/root/app/page.page.tsx", customMatcher)).toBe(
       true,
