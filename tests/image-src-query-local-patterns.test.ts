@@ -19,6 +19,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
 
@@ -128,5 +129,29 @@ describe("next/image source with a query string, images.localPatterns set (dev)"
     expect(res.status).toBe(200);
     expect(html).toContain("/_next/image?url=%2Ftest.png%3Fv%3D1&amp;w=");
     expect(html).not.toContain(ERROR_MESSAGE);
+  });
+});
+
+// A loader file replaces Next.js's default loader, so its check never runs.
+describe("next/image source with a query string, images.loaderFile set (dev)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appRouter: true,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- vinext does not type images.loaderFile yet
+      nextConfig: { images: { loaderFile: "./image-loader.js" } } as NextConfigInput,
+    }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  }, 30_000);
+
+  it.each(PAGES)("%s in the %s renders the image", async (_module, _router, pathname) => {
+    const { status, logged } = await fetchLoggingErrors(`${baseUrl}${pathname}`);
+    expect(status).toBe(200);
+    expect(logged).not.toContain(ERROR_MESSAGE);
   });
 });

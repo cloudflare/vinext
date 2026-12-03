@@ -487,10 +487,11 @@ declare global {
       __VINEXT_IMAGE_DANGEROUSLY_ALLOW_LOCAL_IP?: string;
 
       /**
-       * `"true"` or `"false"` — whether `next.config.js` sets
-       * `images.localPatterns`.
+       * `"true"` or `"false"` — whether next/image may build a default-loader
+       * URL for a local source with a query string: `next.config.js` sets
+       * `images.localPatterns`, `images.loaderFile` or `images.loader: "custom"`.
        */
-      __VINEXT_IMAGE_LOCAL_PATTERNS?: string;
+      __VINEXT_IMAGE_ALLOW_LOCAL_QUERY?: string;
 
       /**
        * Next.js-compatible version string. vinext mirrors Next.js's

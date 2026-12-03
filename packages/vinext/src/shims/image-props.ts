@@ -65,8 +65,8 @@ const __imageQualities: number[] | null = (() => {
     return null;
   }
 })();
-// Whether `images.localPatterns` is set (see imageOptimizationUrl).
-const __hasLocalPatterns = process.env.__VINEXT_IMAGE_LOCAL_PATTERNS === "true";
+// Whether a local source may have a query string (see imageOptimizationUrl).
+const __allowLocalQuery = process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY === "true";
 /**
  * Whether dangerouslyAllowSVG is enabled in next.config.js.
  * When false (default), .svg sources auto-skip the optimization endpoint
@@ -316,7 +316,10 @@ export function imageOptimizationUrl(src: string, width: number, quality: number
   // Next.js's default loader (shared/lib/image-loader.ts) throws, in every
   // mode, for a local source with a query string when images.localPatterns
   // is unset, which Next.js resolves to `[{ pathname: "**", search: "" }]`.
-  if (!__hasLocalPatterns && source.src.startsWith("/") && source.src.includes("?")) {
+  // vinext ignores images.loaderFile and images.loader: "custom", so their
+  // apps reach this loader where Next.js never runs it; the define skips the
+  // check for them.
+  if (!__allowLocalQuery && source.src.startsWith("/") && source.src.includes("?")) {
     throw new Error(
       `Image with src "${source.src}" is using a query string which is not configured in images.localPatterns.` +
         `\nRead more: https://nextjs.org/docs/messages/next-image-unconfigured-localpatterns`,

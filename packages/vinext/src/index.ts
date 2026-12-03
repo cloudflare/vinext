@@ -3833,11 +3833,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             JSON.stringify(nextConfig.images?.qualities ?? null),
           );
         }
-        // Whether images.localPatterns is set. When it is not, Next.js's
-        // default loader rejects a local source with a query string.
-        defines["process.env.__VINEXT_IMAGE_LOCAL_PATTERNS"] = JSON.stringify(
-          String(nextConfig.images?.localPatterns !== undefined),
-        );
+        // Next.js's default loader rejects a local source with a query string
+        // unless images.localPatterns is set. A loader file or the "custom"
+        // loader replaces the default loader, so the check never runs.
+        {
+          const images = nextConfig.images ?? {};
+          defines["process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY"] = JSON.stringify(
+            String(
+              images.localPatterns !== undefined ||
+                Boolean(Reflect.get(images, "loaderFile")) ||
+                Reflect.get(images, "loader") === "custom",
+            ),
+          );
+        }
         // Expose dangerouslyAllowSVG flag for the image shim's auto-skip logic.
         // When false (default), .svg sources bypass the optimization endpoint.
         defines["process.env.__VINEXT_IMAGE_DANGEROUSLY_ALLOW_SVG"] = JSON.stringify(
