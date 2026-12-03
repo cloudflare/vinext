@@ -3051,6 +3051,55 @@ describe("app page route wiring helpers", () => {
     ).not.toBeNull();
   });
 
+  it("renders a slot's metadata outlet beside its default.tsx when no slot page matches", () => {
+    // Next.js renders a MetadataOutlet in a `__DEFAULT__` segment as in a page
+    // segment, so the default branch's metadata errors reach the slot.
+    function SlotDefault() {
+      return createElement("p", null, "slot default");
+    }
+    function MetadataOutletProbe() {
+      return null;
+    }
+    const modalSlotId = AppElementsWire.encodeSlotId("modal", "/");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: { default: SlotDefault },
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: null,
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+      slotOverrides: { modal: { metadataOutlet: createElement(MetadataOutletProbe) } },
+    });
+    const slot = elements[modalSlotId];
+    expect(findElementByTypeName(slot, "SlotDefault")).not.toBeNull();
+    expect(findElementByTypeName(slot, "MetadataOutletProbe")).not.toBeNull();
+  });
+
   it("tags a slot's notFound() with the id of its own not-found boundary that catches it", async () => {
     // The document renders that boundary caught, as the client does, instead
     // of the fallback above the layout rendering the slot. A separate wiring

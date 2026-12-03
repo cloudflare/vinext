@@ -9,6 +9,7 @@ import {
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
+import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 
 describe("app page head resolution", () => {
@@ -3003,10 +3004,12 @@ describe("app page head resolution with parallelRouteMetadata", () => {
   type SlotOptions = {
     configLayouts?: HeadModule[];
     configLayoutTreePositions?: number[];
+    /** The slot's default.tsx, rendered when `page` is null. */
+    default?: HeadModule;
     layout?: HeadModule;
-    page: HeadModule;
-    pageTreePosition: number;
-    routeSegments: string[];
+    page: HeadModule | null;
+    pageTreePosition?: number;
+    routeSegments: string[] | null;
   };
 
   function prepareParallelHead(options: {
@@ -3366,5 +3369,95 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     await prepared.metadata;
     const shown = calls.find((call) => call.routes.includes(slotImage));
     expect(shown?.params).toMatchObject({ slotId: "x" });
+  });
+
+  it("resolves an unmatched slot's default.tsx without the slot directory's files", async () => {
+    // Turbopack's synthetic_default_route_tree puts a `__DEFAULT__` node,
+    // holding only default.tsx as its page, in an unmatched slot's place, so
+    // its metadata can be shown and the slot's own files never run.
+    // https://github.com/vercel/next.js/blob/v16.4.6/crates/next-core/src/app_structure.rs
+    const imageError = new Error("unmatched slot image error");
+    const slotImage = ogImageRoute("/side-og", ["dash", "@side"]);
+    const prepared = prepareParallelHead({
+      applyFileBasedMetadata: async (metadata, _routePath, _params, routes) => {
+        if (routes?.includes(slotImage)) throw imageError;
+        return metadata;
+      },
+      layouts: [{}, {}],
+      metadataRoutes: [slotImage],
+      page: {},
+      routeSegments: ["dash"],
+      slots: {
+        side: {
+          default: { metadata: { title: "side default title" } },
+          layout: { metadata: { title: "side layout title" } },
+          page: null,
+          routeSegments: null,
+        },
+      },
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "side default title" });
+    await expect(prepared.routeErrors).resolves.toBeNull();
+    await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
+  });
+
+  it("shows the selected slot's own icon files", async () => {
+    // The slot's files apply to its own directories, not children's.
+    const slotIcon: MetadataFileRoute = {
+      contentType: "image/png",
+      filePath: "/app/mirrored/@panel/[slotId]/icon.png",
+      headData: { href: "/mirrored/x/icon.png", kind: "icon", type: "image/png" },
+      isDynamic: false,
+      routePrefix: "/mirrored/[slotId]",
+      routeSegments: ["mirrored", "@panel", "[slotId]"],
+      servedUrl: "/mirrored/[slotId]/icon.png",
+      type: "icon",
+    };
+    const prepared = prepareParallelHead({
+      applyFileBasedMetadata,
+      layouts: [{}, {}],
+      metadataRoutes: [slotIcon],
+      page: {},
+      params: { id: "x" },
+      routeSegments: ["mirrored", "[id]"],
+      slotParams: { panel: { slotId: "x" } },
+      slots: {
+        panel: {
+          page: { metadata: { title: "panel title" } },
+          pageTreePosition: 1,
+          routeSegments: ["[slotId]"],
+        },
+      },
+    });
+    const metadata = await prepared.metadata;
+    expect(metadata).toMatchObject({ title: "panel title" });
+    expect(JSON.stringify(metadata?.icons)).toContain("icon.png");
+  });
+
+  it("fails a slot's outlet with its layout's file error while its page's metadata is pending", async () => {
+    // accumulateMetadataLayer rejects at the layer whose files fail, before
+    // the page below it settles.
+    const imageError = new Error("slot layout image error");
+    const slotImage = ogImageRoute("/side-og", ["pending", "@side"]);
+    const prepared = prepareParallelHead({
+      applyFileBasedMetadata: async (metadata, _routePath, _params, routes) => {
+        if (routes?.includes(slotImage)) throw imageError;
+        return metadata;
+      },
+      layouts: [{}, {}],
+      metadataRoutes: [slotImage],
+      page: { metadata: { title: "children title" } },
+      routeSegments: ["pending"],
+      slots: {
+        side: {
+          layout: {},
+          page: { generateMetadata: () => new Promise(() => {}) },
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+      },
+    });
+    const pending = new Promise((resolve) => setTimeout(resolve, 200, "pending"));
+    await expect(Promise.race([prepared.slotErrors?.[0], pending])).rejects.toBe(imageError);
   });
 });
