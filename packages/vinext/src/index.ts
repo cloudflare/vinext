@@ -3002,11 +3002,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Like Next's SWC lint_codemod_comments transform (webpack and Turbopack),
     // an unresolved `@next-codemod-error` comment in app code (including
     // `transpilePackages`) fails the build and shows as an error in dev.
-    // Listed first among vinext's transforms so it reads the original source.
+    // Listed first among vinext's transforms, with a hook-level `order:
+    // "pre"` (which Vite runs before other pre transforms), so it reads the
+    // original source.
     {
       name: "vinext:lint-codemod-comments",
       enforce: "pre",
       transform: {
+        order: "pre",
         filter: {
           id: { include: CODEMOD_COMMENT_MODULE_ID_RE, exclude: CODEMOD_COMMENT_EXCLUDED_ID_RE },
           code: CODEMOD_ERROR_COMMENT_RE,
