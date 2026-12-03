@@ -301,7 +301,10 @@ import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.j
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
-import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
+import {
+  DEFAULT_OPTIMIZE_PACKAGES,
+  createOptimizeImportsPlugin,
+} from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
@@ -9370,10 +9373,12 @@ export const loadServerActionClient = ${
     // Fail the build on TypeScript in a dependency outside transpilePackages,
     // like next build — see src/plugins/foreign-typescript.ts
     createForeignTypeScriptPlugin({
-      // webpack's SWC loader also compiles optimizePackageImports packages.
-      getTranspiledPackages: () => [
-        ...(nextConfig?.turbopackTranspilePackages ?? []),
+      getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+      // webpack's SWC loader also compiles optimizePackageImports packages,
+      // Next's defaults included.
+      getOptimizedPackages: () => [
         ...(nextConfig?.optimizePackageImports ?? []),
+        ...DEFAULT_OPTIMIZE_PACKAGES,
       ],
       getServerExternalPackages: () => resolvedServerExternalPackages,
     }),

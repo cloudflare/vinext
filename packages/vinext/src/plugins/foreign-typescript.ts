@@ -44,6 +44,22 @@ function createUnknownModuleTypeError(root: string, filePath: string): Error {
 }
 
 /**
+ * webpack's loader rule only matches these TypeScript extensions
+ * (`codeCondition` in build/webpack-config.ts), so `.mts`/`.cts` files never
+ * reach its SWC loader.
+ */
+const WEBPACK_TYPESCRIPT_ID_RE = /\.tsx?(?:\?.*)?$/;
+
+/**
+ * Source text that makes Next's SWC loader compile a node_modules file in
+ * App Router layers (FORCE_TRANSPILE_CONDITIONS in next-swc-loader.ts).
+ * `import(` is added on the server, where Cache Components makes it count.
+ */
+const FORCE_TRANSPILE_RE = /next\/font|next\/dynamic|use server|use client|use cache/;
+const SERVER_FORCE_TRANSPILE_RE =
+  /next\/font|next\/dynamic|use server|use client|use cache|import\s*\(/;
+
+/**
  * Fail the build on TypeScript in a dependency that isn't in
  * `transpilePackages`, like `next build`. Next.js only compiles TypeScript in
  * app code: Turbopack's foreign-code condition (next-core/src/util.rs)
@@ -52,15 +68,21 @@ function createUnknownModuleTypeError(root: string, filePath: string): Error {
  * TypeScript syntax. Vite compiles TypeScript everywhere, so without this
  * check such an app builds on vinext but not on Next.js.
  *
- * Only cases both bundlers reject fail: the file must be foreign, compiled
- * into a bundle Next.js builds (the client, or the RSC environment for a
- * package that isn't a server external), and contain syntax that isn't
- * JavaScript. The `ssr` environment is skipped: Next.js externalizes Pages
- * Router server dependencies, and App Router client components are also
- * compiled for the client. Dev is skipped as well.
+ * Only cases both bundlers reject fail. A file passes when:
+ * - Turbopack compiles it: its package is in `transpilePackages`;
+ * - webpack compiles it: a `.ts`/`.tsx` file in an `optimizePackageImports`
+ *   package (Next's defaults included), or one whose source matches the SWC
+ *   loader's force-transpile conditions (App Router layers);
+ * - it isn't compiled into a bundle Next.js builds: the `ssr` environment
+ *   (Next.js externalizes Pages Router server dependencies, and App Router
+ *   client components are also compiled for the client), or a server
+ *   external package in the RSC environment;
+ * - it parses as JavaScript.
+ * Dev is skipped as well.
  */
 export function createForeignTypeScriptPlugin(options: {
   getTranspiledPackages: () => readonly string[];
+  getOptimizedPackages: () => readonly string[];
   getServerExternalPackages: () => readonly string[];
 }): Plugin {
   let root = "";
@@ -79,6 +101,12 @@ export function createForeignTypeScriptPlugin(options: {
         if (id.startsWith("\0")) return null;
         const filePath = id.replace(/\?.*$/, "");
         if (!isForeignNodeModule(filePath, options.getTranspiledPackages())) return null;
+        if (WEBPACK_TYPESCRIPT_ID_RE.test(filePath)) {
+          if (!isForeignNodeModule(filePath, options.getOptimizedPackages())) return null;
+          if ((environment === "rsc" ? SERVER_FORCE_TRANSPILE_RE : FORCE_TRANSPILE_RE).test(code)) {
+            return null;
+          }
+        }
         if (environment === "rsc") {
           const packageName = packageNameOf(filePath);
           if (packageName && options.getServerExternalPackages().includes(packageName)) return null;

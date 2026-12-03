@@ -198,16 +198,7 @@ import vinext from ${JSON.stringify(pathToFileURL(vinextSource).href)};
 
 export default defineConfig({
   optimizeDeps: { exclude: ["@vinext-test/client-package"] },
-  plugins: [
-    react(),
-    vinext({
-      appDir: import.meta.dirname,
-      react: false,
-      // Like Next.js, TypeScript in a dependency only compiles when the
-      // package is in transpilePackages.
-      nextConfig: { transpilePackages: ["@vinext-test/client-package"] },
-    }),
-  ],
+  plugins: [react(), vinext({ appDir: import.meta.dirname, react: false })],
   ssr: { noExternal: ["@vinext-test/client-package"] },
 });
 `,

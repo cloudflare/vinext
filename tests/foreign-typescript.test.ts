@@ -22,10 +22,11 @@ function runTransform(
   code: string,
   id: string,
   environment: string,
-  options: { transpiled?: string[]; serverExternal?: string[] } = {},
+  options: { transpiled?: string[]; optimized?: string[]; serverExternal?: string[] } = {},
 ): void {
   const plugin = createForeignTypeScriptPlugin({
     getTranspiledPackages: () => options.transpiled ?? [],
+    getOptimizedPackages: () => options.optimized ?? [],
     getServerExternalPackages: () => options.serverExternal ?? [],
   });
   (plugin.configResolved as (config: { root: string }) => void)({ root: "/root" });
@@ -92,6 +93,52 @@ describe("foreign TypeScript", () => {
         options,
       ),
     ).not.toThrow();
+  });
+
+  it.each<[string, string, string, string, { optimized?: string[] }]>([
+    // webpack compiles optimizePackageImports packages (Next's defaults included).
+    [
+      "a .ts file in an optimizePackageImports package",
+      "index.ts",
+      "client",
+      "",
+      { optimized: ["pkg"] },
+    ],
+    [
+      "a .tsx file in an optimizePackageImports package",
+      "index.tsx",
+      "client",
+      "",
+      { optimized: ["pkg"] },
+    ],
+    // Next's SWC loader force-transpiles these files in App Router layers.
+    ["a file containing 'use client'", "index.tsx", "client", "// 'use client'\n", {}],
+    ["a file containing 'use server'", "index.tsx", "client", "// 'use server'\n", {}],
+    ["a file containing 'use cache'", "index.tsx", "client", "// 'use cache'\n", {}],
+    ["a file containing next/dynamic", "index.tsx", "client", "// next/dynamic\n", {}],
+    ["a file containing next/font", "index.tsx", "client", "// next/font\n", {}],
+    ["a server file with import()", "index.ts", "rsc", "void import('./other')\n", {}],
+  ])("accepts %s", (_name, file, environment, prefix, options) => {
+    expect(() =>
+      runTransform(
+        prefix + TYPESCRIPT_SOURCE,
+        `/root/node_modules/pkg/${file}`,
+        environment,
+        options,
+      ),
+    ).not.toThrow();
+  });
+
+  it.each([
+    // webpack's loader rule doesn't match .mts/.cts, so neither exception applies.
+    ["an .mts file in an optimizePackageImports package", "index.mts", "", { optimized: ["pkg"] }],
+    ["a .cts file containing 'use client'", "index.cts", "'use client'\n", {}],
+    // import() only counts on the server.
+    ["a client file with import()", "index.ts", "void import('./other')\n", {}],
+  ])("rejects %s", (_name, file, prefix, options) => {
+    expect(() =>
+      runTransform(prefix + TYPESCRIPT_SOURCE, `/root/node_modules/pkg/${file}`, "client", options),
+    ).toThrow("Error: Unknown module type");
   });
 
   it("rejects a server external package in the client bundle", () => {
