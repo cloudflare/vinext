@@ -16,6 +16,7 @@ import vinext from "../packages/vinext/src/index.js";
 import {
   getTypeScriptVersionWarning,
   isOlderThanMinimumTypeScript,
+  isTypeScriptIntentFile,
 } from "../packages/vinext/src/build/verify-typescript-version.js";
 import { buildPagesFixture, startFixtureServer } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
@@ -100,6 +101,14 @@ describe("TypeScript version warning", () => {
       await fs.rm(added, { force: true });
     }
   }, 60_000);
+
+  // The dev watcher reports native separators, which on Windows differ from
+  // pathslash's output.
+  it.runIf(process.platform === "win32")("matches a watcher path with native separators", () => {
+    const check = { root: TRANSITION_DIR, intentDirs: [path.join(TRANSITION_DIR, "pages")] };
+    expect(isTypeScriptIntentFile(path.join(TRANSITION_DIR, "tsconfig.json"), check)).toBe(true);
+    expect(isTypeScriptIntentFile(path.join(TRANSITION_DIR, "pages", "a.tsx"), check)).toBe(true);
+  });
 
   // Next's recursiveReadDir classifies a symlink by its target. Windows needs
   // extra privileges for file symlinks, so these run on POSIX.

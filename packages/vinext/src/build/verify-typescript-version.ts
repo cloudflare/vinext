@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 
 const MINIMUM_TYPESCRIPT_VERSION: readonly [number, number, number] = [5, 1, 0];
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?/;
@@ -98,9 +98,14 @@ function usesTypeScript({ root, tsconfigPath, intentDirs }: TypeScriptVersionChe
 /**
  * Whether a file added while `next dev` runs makes Next check TypeScript
  * again (setup-dev-bundler.ts): a `.ts` or `.tsx` file in `app/` or `pages/`,
- * or the tsconfig.
+ * or the tsconfig. `watchedPath` comes from the dev watcher, which reports
+ * native separators.
  */
-export function isTypeScriptIntentFile(filePath: string, check: TypeScriptVersionCheck): boolean {
+export function isTypeScriptIntentFile(
+  watchedPath: string,
+  check: TypeScriptVersionCheck,
+): boolean {
+  const filePath = toSlash(watchedPath);
   if (filePath === path.join(check.root, check.tsconfigPath || "tsconfig.json")) return true;
   if (!TYPESCRIPT_FILE_RE.test(filePath) || EXCLUDED_RE.test(filePath)) return false;
   return check.intentDirs.some((dir) => {
