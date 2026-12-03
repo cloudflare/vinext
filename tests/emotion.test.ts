@@ -226,18 +226,46 @@ describe("vinext:emotion", () => {
     );
     const { transformIn } = createPlugin(true, { root });
 
-    expect(
-      await transformIn("client", "export default () => <p />;", `${root}/page.jsx`),
-    ).toBeNull();
+    const plain = "export default () => <p />;";
+    expect((await transformIn("client", plain, `${root}/page.jsx`))?.code).toBe(
+      `/** @jsxImportSource theme-ui */ ${plain}`,
+    );
     const source =
       'import { css } from "@emotion/react"; export default () => <p css={css`color: red;`} />;';
     const result = await transformIn("client", source, `${root}/page.jsx`);
     expect(result?.code).toContain('from "theme-ui/jsx-runtime"');
 
     // Next.js reads `typescript.tsconfigPath` in place of tsconfig.json.
+    // Vite's compiler does not read that file, so the pragma names its runtime.
     const custom = createPlugin(true, { root, tsconfigPath: "tsconfig.app.json" });
     expect((await custom.transformIn("client", source, `${root}/page.jsx`))?.code).toContain(
       'from "preact/jsx-runtime"',
+    );
+    expect((await custom.transformIn("client", plain, `${root}/page.jsx`))?.code).toBe(
+      `/** @jsxImportSource preact */ ${plain}`,
+    );
+  });
+
+  it("extends a package's tsconfig through its package.json tsconfig field", async () => {
+    // A nested app, so the package sits in its own node_modules above the repo's.
+    const root = path.join(createProjectRoot(), "web");
+    const sharedConfig = path.join(root, "node_modules", "shared-config");
+    fs.mkdirSync(sharedConfig, { recursive: true });
+    fs.writeFileSync(
+      path.join(sharedConfig, "package.json"),
+      '{"name":"shared-config","main":"index.js","tsconfig":"./base.json"}',
+    );
+    fs.writeFileSync(path.join(sharedConfig, "index.js"), "");
+    fs.writeFileSync(
+      path.join(sharedConfig, "base.json"),
+      '{"compilerOptions":{"jsxImportSource":"theme-ui"}}',
+    );
+    fs.writeFileSync(path.join(root, "tsconfig.json"), '{"extends":"shared-config"}');
+    const { transformIn } = createPlugin(true, { root });
+
+    const plain = "export default () => <p />;";
+    expect((await transformIn("client", plain, `${root}/page.jsx`))?.code).toBe(
+      `/** @jsxImportSource theme-ui */ ${plain}`,
     );
   });
 
@@ -301,6 +329,18 @@ describe("vinext:emotion", () => {
     const result = await transformIn("client", source, `${root}/store.mts`);
     expect(result?.code).toContain('"design:type", String');
     expect(result?.code).toContain('css("color:red;")');
+  });
+
+  it("keeps import attributes, as Next.js's transform does", async () => {
+    const { transformIn } = createPlugin(true);
+    const source = [
+      'import { css } from "@emotion/react";',
+      'import data from "./data.json" with { type: "json" };',
+      "export const red = css`color: ${data.color};`;",
+    ].join("\n");
+
+    const result = await transformIn("client", source, "/app/lib.js");
+    expect(result?.code).toMatch(/from "\.\/data\.json" with \{\s*type: "json"\s*\}/);
   });
 
   it("parses generic arrow functions in .mts and .cts modules", async () => {

@@ -102,14 +102,55 @@ function resolveTsconfigExtends(configPath: string, specifier: string): string |
   }
 
   const requireFromConfig = createRequire(configPath);
-  const candidates = [specifier, `${specifier}.json`, path.join(specifier, "tsconfig.json")];
+  const packageConfig = resolvePackageTsconfig(requireFromConfig, specifier);
+  if (packageConfig) return packageConfig;
 
-  for (const item of candidates) {
+  try {
+    const resolved = toSlash(requireFromConfig.resolve(specifier));
+    if (resolved.endsWith(".json")) return resolved;
+  } catch {}
+  for (const item of [`${specifier}.json`, path.join(specifier, "tsconfig.json")]) {
     try {
       return toSlash(requireFromConfig.resolve(item));
     } catch {}
   }
 
+  return null;
+}
+
+/**
+ * A package named by `extends` (`"shared-config"`, `"@org/config"`): its
+ * `exports` JSON entry, else its package.json `tsconfig` field, else its
+ * `tsconfig.json`. Next.js's `resolvePackageTsConfig`
+ * (packages/next/src/lib/typescript/loadTsConfig.ts).
+ */
+function resolvePackageTsconfig(
+  requireFromConfig: NodeJS.Require,
+  specifier: string,
+): string | null {
+  const parts = specifier.split("/");
+  if (parts.length !== (specifier.startsWith("@") ? 2 : 1)) return null;
+  try {
+    const packageJsonPath = toSlash(requireFromConfig.resolve(`${specifier}/package.json`));
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    if (!isRecord(packageJson)) return null;
+    if (packageJson.exports !== undefined) {
+      try {
+        const exported = toSlash(requireFromConfig.resolve(specifier));
+        if (exported.endsWith(".json")) return exported;
+      } catch {}
+    }
+    const packageDir = path.dirname(packageJsonPath);
+    const candidate =
+      typeof packageJson.tsconfig === "string"
+        ? path.resolve(packageDir, packageJson.tsconfig)
+        : path.join(packageDir, "tsconfig");
+    for (const item of candidate.endsWith(".json")
+      ? [candidate]
+      : [candidate, `${candidate}.json`]) {
+      if (fs.existsSync(item) && fs.statSync(item).isFile()) return item;
+    }
+  } catch {}
   return null;
 }
 

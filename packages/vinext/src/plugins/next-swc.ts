@@ -162,6 +162,9 @@ export function nextSwcTransformOptions(options: {
       // and Node.js targets; here Vite's `build.target` lowers syntax after.
       target: "esnext",
       parser: swcParserOptions(filename, decorators),
+      // Next.js keeps import attributes too (`getBaseSWCOptions`), but emits
+      // them as `assert`, which Node.js 22 no longer parses; keep `with`.
+      experimental: { keepImportAttributes: true },
       transform: {
         legacyDecorator: decorators,
         decoratorMetadata: Boolean(compilerOptions.emitDecoratorMetadata),
