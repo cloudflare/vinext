@@ -161,11 +161,13 @@ type BrowserNavigationPayloadOptions = {
 };
 
 type BrowserNavigationController = {
-  beginNavigation(): number;
+  beginNavigation(kind?: "navigation" | "refresh"): number;
   getActiveNavigationId(): number;
   hasBrowserRouterState(): boolean;
   getBrowserRouterState(): AppRouterState;
   isCurrentNavigation(navId: number): boolean;
+  /** Whether no navigation other than a refresh started after the action's. */
+  ownsRouterForServerAction(navId: number): boolean;
   waitForUserNavigationCommit(): Promise<void> | null;
   waitForUserNavigationDispatch(): Promise<void> | null;
   getUncommittedUserNavigationState(): { href: string; state: AppRouterState } | null;
@@ -354,6 +356,8 @@ export function createAppBrowserNavigationController(
   // and causing hooks to prefer stale snapshot values indefinitely.
   let nextNavigationRenderId = 0;
   let activeNavigationId = 0;
+  // The latest navigation that discards server actions started before it.
+  let latestActionDiscardingNavigationId = 0;
   let pendingUserNavigationId: number | null = null;
   let pendingUserNavigationLane: OperationLane | null = null;
   // Set between a navigation render's insertion and layout effects, while
@@ -440,12 +444,15 @@ export function createAppBrowserNavigationController(
     resolveReady?.();
   }
 
-  function beginNavigation(): number {
+  function beginNavigation(kind: "navigation" | "refresh" = "navigation"): number {
     // User navigation owns the next visible result. Revoke any HMR payload
     // already suspended on RSC resolution so it cannot commit first and make
     // the still-current navigation look stale by advancing visible state.
     latestHmrUpdateId += 1;
     activeNavigationId += 1;
+    // Like Next.js's action queue, which discards pending actions for
+    // ACTION_NAVIGATE and ACTION_RESTORE but runs ACTION_REFRESH behind them.
+    if (kind !== "refresh") latestActionDiscardingNavigationId = activeNavigationId;
     pendingUserNavigationId = activeNavigationId;
     pendingUserNavigationLane = null;
     pendingUserNavigationCommitStarted = false;
@@ -472,6 +479,10 @@ export function createAppBrowserNavigationController(
 
   function isCurrentNavigation(navId: number): boolean {
     return navId === activeNavigationId;
+  }
+
+  function ownsRouterForServerAction(navId: number): boolean {
+    return latestActionDiscardingNavigationId <= navId;
   }
 
   /**
@@ -1490,6 +1501,7 @@ export function createAppBrowserNavigationController(
     hasBrowserRouterState,
     getBrowserRouterState,
     isCurrentNavigation,
+    ownsRouterForServerAction,
     waitForUserNavigationCommit,
     waitForUserNavigationDispatch,
     getUncommittedUserNavigationState,

@@ -618,6 +618,62 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
     await expect(page.locator("#discard-destination")).toBeVisible();
   });
 
+  // Next.js discards a pending action only for a navigation or a history
+  // restore; a refresh queues behind it, so the action's redirect still loads.
+  test("server action's external redirect still loads after router.refresh() starts", async ({
+    page,
+  }) => {
+    const sourcePath = "/nextjs-compat/action-discarding";
+    await page.goto(`${BASE}${sourcePath}`);
+    await waitForAppRouterHydration(page);
+
+    let releaseAction = () => {};
+    const actionGate = new Promise<void>((resolve) => {
+      releaseAction = resolve;
+    });
+    let externalLoads = 0;
+    let sourceRscReads = 0;
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (isAppRouterServerActionRequestForPath(request, sourcePath)) {
+        const response = await route.fetch();
+        await actionGate;
+        return route.fulfill({
+          status: 303,
+          headers: {
+            ...response.headers(),
+            "x-action-redirect": "http://external.example/landing",
+          },
+          body: "",
+        });
+      }
+      if (url.pathname === sourcePath && url.searchParams.has("_rsc")) sourceRscReads += 1;
+      if (request.isNavigationRequest() && url.host === "external.example") {
+        externalLoads += 1;
+        return route.fulfill({
+          contentType: "text/html",
+          body: '<p id="external-landing">External</p>',
+        });
+      }
+      return route.continue();
+    });
+
+    const actionRequest = page.waitForRequest((request) =>
+      isAppRouterServerActionRequestForPath(request, sourcePath),
+    );
+    await page.click("#slow-action");
+    await actionRequest;
+    await page.evaluate(() => {
+      (window as unknown as { next: { router: { refresh(): void } } }).next.router.refresh();
+    });
+    await expect.poll(() => sourceRscReads).toBeGreaterThan(0);
+
+    releaseAction();
+    await expect(page.locator("#external-landing")).toBeVisible();
+    expect(externalLoads).toBe(1);
+  });
+
   // A navigation that falls back to a document load owns what loads next. A
   // discarded action's refresh must wait for that load, not reload the page
   // it was posted from over it.
@@ -808,6 +864,12 @@ test.describe("Next.js compat: actions-revalidate (browser)", () => {
       await actionResponse;
       await page.waitForTimeout(300);
       // Held behind the load, which may still be in progress as far as Vinext knows.
+      expect(sourceRscReads).toBe(0);
+
+      // A state-only write of the router's own state (a scroll saver) is not
+      // a navigation, and also runs while a real load is pending: it keeps the hold.
+      await page.evaluate(() => window.history.replaceState(window.history.state, ""));
+      await page.waitForTimeout(300);
       expect(sourceRscReads).toBe(0);
 
       await page.evaluate(write);

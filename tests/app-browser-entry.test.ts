@@ -5968,6 +5968,20 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  // Next.js's action queue discards a pending action for ACTION_NAVIGATE and
+  // ACTION_RESTORE, but runs ACTION_REFRESH behind it.
+  it("keeps a server action's router ownership through a refresh, not a navigation", () => {
+    const controller = createAppBrowserNavigationController();
+    const actionNavigationId = controller.getActiveNavigationId();
+
+    controller.beginNavigation("refresh");
+    expect(controller.isCurrentNavigation(actionNavigationId)).toBe(false);
+    expect(controller.ownsRouterForServerAction(actionNavigationId)).toBe(true);
+
+    controller.beginNavigation();
+    expect(controller.ownsRouterForServerAction(actionNavigationId)).toBe(false);
+  });
+
   it("does not queue a server action dispatched after a navigation committed but before it settles", async () => {
     const initialState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot(

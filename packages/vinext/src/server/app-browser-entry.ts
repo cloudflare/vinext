@@ -2118,7 +2118,7 @@ function registerServerActionCallback(): void {
             }
           },
           ownsRouterForServerAction: (initiation) =>
-            browserNavigationController.isCurrentNavigation(initiation.navigationId),
+            browserNavigationController.ownsRouterForServerAction(initiation.navigationId),
           performHardNavigation: (url, historyMode) =>
             browserNavigationController.performHardNavigation(url, historyMode),
           renderRedirectPayload(elements, target, actionInitiation, revalidation) {
@@ -2437,7 +2437,9 @@ function bootstrapHydration(
     const navigationAbortHandle = navigationAbortCoordinator.begin();
     let pendingRouterState: PendingBrowserRouterState | null = null;
     // Hoist navId above try so the catch and finally blocks can reference it.
-    const navId = browserNavigationController.beginNavigation();
+    const navId = browserNavigationController.beginNavigation(
+      navigationKind === "refresh" ? "refresh" : "navigation",
+    );
     const navigationCacheGeneration = clientNavigationCacheGeneration;
     // A document load that left this document alive (a cancelled unload, a
     // 204 response) has no event, so a new navigation ends its hold.
@@ -3527,11 +3529,13 @@ function bootstrapHydration(
     },
     claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) =>
       historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState),
-    commitAppOwnedHistoryStateWrite: (historyUpdateMode, previousHistoryState) => {
+    commitAppOwnedHistoryStateWrite: (historyUpdateMode, previousHistoryState, hasUrl) => {
       // A raw history write that reuses the router's own entry state skips
       // discardPendingNavigation, as Next.js skips ACTION_RESTORE for `__NA`,
-      // but still ends an abandoned document load's hold.
-      releaseHeldMpaNavigationRefreshSettlements();
+      // but one with a URL still ends an abandoned document load's hold. A
+      // state-only write (a scroll saver) also runs while a real load is
+      // pending, so it keeps the hold, like other state-only writes.
+      if (hasUrl) releaseHeldMpaNavigationRefreshSettlements();
       historyController.commitAppOwnedHistoryStateWrite(historyUpdateMode, previousHistoryState);
     },
     discardPendingNavigation: () => {
