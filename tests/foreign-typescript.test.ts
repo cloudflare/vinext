@@ -69,6 +69,7 @@ describe("foreign TypeScript", () => {
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/@scope/pkg/a.tsx?v=1")).toBe(true);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.mts")).toBe(true);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.js")).toBe(false);
+    expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/node_modules/pkg/index.js?lang.ts")).toBe(false);
     expect(FOREIGN_TYPESCRIPT_ID_RE.test("/root/app/page.ts")).toBe(false);
   });
 

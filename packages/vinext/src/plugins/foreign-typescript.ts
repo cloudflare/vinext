@@ -3,9 +3,9 @@ import type { Plugin } from "vite";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { parseProgram } from "./ast-utils.js";
 
-/** TypeScript sources (not declaration files) inside node_modules. */
-export const FOREIGN_TYPESCRIPT_ID_RE = /\/node_modules\/.+\.(?:[cm]?ts|tsx)(?:\?.*)?$/;
-const DECLARATION_FILE_RE = /\.d\.[cm]?ts(?:\?.*)?$/;
+/** TypeScript sources (not declaration files) inside node_modules, by path (not query). */
+export const FOREIGN_TYPESCRIPT_ID_RE = /\/node_modules\/[^?]+\.(?:[cm]?ts|tsx)(?:\?.*)?$/;
+const DECLARATION_FILE_RE = /^[^?]*\.d\.[cm]?ts(?:\?.*)?$/;
 
 const NODE_MODULES_PACKAGE_RE = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*\/node_modules\/)/;
 
