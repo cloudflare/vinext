@@ -3412,6 +3412,41 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
   });
 
+  it("keeps the files above an unmatched slot's owner in its default.tsx head", async () => {
+    // Next.js merges the layers above the fork before it forks, so a selected
+    // `__DEFAULT__` branch keeps the root's icon but not the slot's own.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+    const icon = (segments: string[], prefix: string): MetadataFileRoute => ({
+      contentType: "image/png",
+      filePath: `/app/${segments.map((segment) => `${segment}/`).join("")}icon.png`,
+      headData: { href: `${prefix}/icon.png`, kind: "icon", type: "image/png" },
+      isDynamic: false,
+      routePrefix: prefix,
+      routeSegments: segments,
+      servedUrl: `${prefix}/icon.png`,
+      type: "icon",
+    });
+    const prepared = prepareParallelHead({
+      applyFileBasedMetadata,
+      layouts: [{}, {}],
+      metadataRoutes: [icon([], ""), icon(["dash", "@side"], "/dash/side")],
+      page: {},
+      routeSegments: ["dash"],
+      slots: {
+        side: {
+          default: { metadata: { title: "side default title" } },
+          page: null,
+          routeSegments: null,
+        },
+      },
+    });
+    const metadata = await prepared.metadata;
+    expect(metadata).toMatchObject({ title: "side default title" });
+    const icons = JSON.stringify(metadata?.icons);
+    expect(icons).toContain('"/icon.png');
+    expect(icons).not.toContain("/dash/side/icon.png");
+  });
+
   it("gives an unmatched slot's default.tsx no title template from its owner's layout", async () => {
     // Next.js's isPageTree() counts a `__DEFAULT__` segment as a page in its
     // owner's segment, so prepareMetadataAccumulatorForChild keeps the

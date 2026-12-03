@@ -1617,9 +1617,9 @@ type AppPageParallelHeadPlan = {
   forkLayoutOwned: boolean[];
   /**
    * Each branch's directories, the route's then each slot's: where its files
-   * apply, or `null` for a `__DEFAULT__` segment, which carries none.
+   * apply. A `__DEFAULT__` segment has its owner's, as it carries none of its own.
    */
-  branchDirectories: readonly (readonly string[] | null)[];
+  branchDirectories: readonly (readonly string[])[];
   /** The metadata files on each branch: the route's, then each slot's. */
   branchMetadataRoutes: readonly (readonly MetadataFileRoute[])[];
   /** The metadata files on the shown branch. */
@@ -1679,8 +1679,8 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
 
   const slots: {
     definitionDepth: number;
-    /** The directories whose files the branch carries; none for a `__DEFAULT__` segment. */
-    directories: readonly string[] | null;
+    /** The directories whose files the branch carries: a `__DEFAULT__` segment's owner's. */
+    directories: readonly string[];
     forkDepth: number;
     leafDepth: number;
     name: string;
@@ -1695,11 +1695,12 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
     if (branch?.defaultPage) {
       // Next.js's `__DEFAULT__` segment stands in the slot directory's place,
       // with its default.tsx as the page and none of the directory's files.
+      // The files above the fork, merged before it, stay its owner's.
       slots.push({
         definitionDepth: segments.some((segment) => definesAppPageHead(segment.module))
           ? rootDepth
           : -1,
-        directories: null,
+        directories: slotSegments.slice(0, -1),
         forkDepth: rootDepth - 1,
         leafDepth: rootDepth,
         name: name.slice(1),
@@ -1768,7 +1769,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
   const selected = children.branch;
   const branchDirectories = [options.routeFileSegments, ...slots.map((slot) => slot.directories)];
   const branchMetadataRoutes = branchDirectories.map((directories) =>
-    directories ? filterMetadataRoutesForSegments(options.metadataRoutes, directories) : [],
+    filterMetadataRoutesForSegments(options.metadataRoutes, directories),
   );
   return {
     branchDirectories,
