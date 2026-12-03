@@ -9370,7 +9370,11 @@ export const loadServerActionClient = ${
     // Fail the build on TypeScript in a dependency outside transpilePackages,
     // like next build — see src/plugins/foreign-typescript.ts
     createForeignTypeScriptPlugin({
-      getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+      // webpack's SWC loader also compiles optimizePackageImports packages.
+      getTranspiledPackages: () => [
+        ...(nextConfig?.turbopackTranspilePackages ?? []),
+        ...(nextConfig?.optimizePackageImports ?? []),
+      ],
       getServerExternalPackages: () => resolvedServerExternalPackages,
     }),
     importMetaUrlCapability.vitePlugin,

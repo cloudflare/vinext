@@ -48,6 +48,15 @@ describe("foreign TypeScript", () => {
     ).resolves.toMatch(/index\.js$/);
   }, 120_000);
 
+  it("builds when the dependency is in optimizePackageImports", async () => {
+    // webpack adds optimizePackageImports to the packages its SWC loader compiles.
+    await expect(
+      buildAppFixture(FIXTURE_DIR, {
+        experimental: { optimizePackageImports: ["foreign-ts-pkg"] },
+      }),
+    ).resolves.toMatch(/index\.js$/);
+  }, 120_000);
+
   it("names the file from the project root", () => {
     expect(() =>
       runTransform(TYPESCRIPT_SOURCE, "/root/node_modules/pkg/index.ts", "client"),
