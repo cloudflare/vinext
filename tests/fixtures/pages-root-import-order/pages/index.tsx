@@ -1,7 +1,8 @@
 // Ported from Next.js: test/e2e/app-document-import-order/pages/index.js
 import sideEffect from "../side-effect-module";
 
-const sideEffects = sideEffect("page");
+// vinext: copy the calls so a later API route side effect cannot change them.
+const sideEffects = [...sideEffect("page")];
 
 export default function Page() {
   return (

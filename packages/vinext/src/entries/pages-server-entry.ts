@@ -350,15 +350,6 @@ export async function generateServerEntry(
     (r: Route, i: number) => `page_${i} = await import(${JSON.stringify(r.filePath)});`,
   );
 
-  const apiImports = apiRoutes.map((r: Route, i: number) =>
-    instrumentationPath
-      ? `let api_${i};`
-      : `import * as api_${i} from ${JSON.stringify(r.filePath)};`,
-  );
-  const apiImportInitializers = apiRoutes.map(
-    (r: Route, i: number) => `api_${i} = await import(${JSON.stringify(r.filePath)});`,
-  );
-
   // Build the route table — include filePath for SSR manifest lookup
   const appRunsInitialProps = await namesGetInitialProps(
     findRouteFileWithExts(pagesDir, "_app", fileMatcher),
@@ -373,9 +364,12 @@ export async function generateServerEntry(
     }),
   );
 
+  // Next.js bundles each API route on its own and loads it on its first
+  // request, so API modules never share module-scope state with _document,
+  // _app or the pages. Load them lazily for the same isolation.
   const apiRouteEntries = apiRoutes.map(
-    (r: Route, i: number) =>
-      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: ${instrumentationPath ? "null" : `api_${i}`} }`,
+    (r: Route) =>
+      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: null, loadModule: () => import(${JSON.stringify(r.filePath)}) }`,
   );
 
   // Check for _app, _document, and _error.
@@ -494,12 +488,10 @@ import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_i
 async function __initializeApplication() {
   await __ensureInstrumentationRegistered(_instrumentation, ${JSON.stringify(instrumentationPath)});
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
-  ${apiImportInitializers.join("\n  ")}
   ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
   ${errorModuleInitializer}
   ${pageRoutes.map((_, index) => `pageRoutes[${index}].module = page_${index};`).join("\n  ")}
-  ${apiRoutes.map((_, index) => `apiRoutes[${index}].module = api_${index};`).join("\n  ")}
   _errorPageRoute.module = ErrorPageModule;
   _renderPage = __createRenderPage();
 }
@@ -664,10 +656,8 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: vinextConfig.cacheMaxMemoryS
 // by _app are included in every page's <link rel="stylesheet"> set.
 const _appAssetPath = ${appAssetPathJson};
 
-// Next.js bundles API routes without the root components, so API modules
-// load first and never see _document or _app side effects. Pages load after
-// the root components, _document first, then _app, as in Next.js.
-${apiImports.join("\n")}
+// Next.js evaluates the root components before the page, _document first,
+// then _app, so their module side effects run in that order.
 ${docImportCode}
 ${appImportCode}
 ${pageImports.join("\n")}
@@ -858,6 +848,7 @@ export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin,
   ${instrumentationPath ? "await __ensureInstrumentation(ctx);" : ""}
   __registerConfiguredCacheAdapters();
   const match = matchRoute(url, apiRoutes);
+  if (match && match.route.module === null) match.route.module = await match.route.loadModule();
   return __handlePagesApiRoute({
     ctx,
     edgeRuntime,

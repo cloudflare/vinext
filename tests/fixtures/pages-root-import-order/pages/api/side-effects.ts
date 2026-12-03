@@ -1,10 +1,10 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { recordedSideEffects } from "../../side-effect-module";
+import sideEffect from "../../side-effect-module";
 
-// Next.js bundles API routes without _document, _app or pages, so none of
-// their module side effects have run when this module loads.
-const sideEffectsAtImport = recordedSideEffects();
+// Next.js bundles each API route on its own and loads it on its first request,
+// so this side effect must never reach the page's module scope.
+sideEffect("api");
 
 export default function handler(_req: NextApiRequest, res: NextApiResponse) {
-  res.status(200).json(sideEffectsAtImport);
+  res.status(200).json({ ok: true });
 }
