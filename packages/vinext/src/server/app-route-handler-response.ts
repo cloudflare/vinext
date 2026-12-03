@@ -379,6 +379,15 @@ export function finalizeRouteHandlerResponse(
     headers.append("Set-Cookie", draftCookie);
   }
 
+  // An auto-implemented HEAD ran GET, whose body is never sent. Cancel it so
+  // the handler's stream producer stops instead of outliving the response
+  // (later layers only see the null body and have nothing to cancel).
+  if (isHead && response.body && !response.body.locked) {
+    void response.body.cancel().catch(() => {
+      /* ignore cancellation failures on discarded bodies */
+    });
+  }
+
   return new Response(isHead ? null : response.body, {
     status: response.status,
     statusText: response.statusText,
