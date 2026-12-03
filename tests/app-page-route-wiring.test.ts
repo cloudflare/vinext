@@ -1816,11 +1816,16 @@ describe("app page route wiring helpers", () => {
     // renders from below the layouts it shares, giving each changed slot the
     // outlet (walk-tree-with-flight-router-state.tsx). So a layout without
     // `children` loses metadata errors on a full render only.
-    const buildNamedOnly = (omitted: boolean, mountedLayouts: ReadonlySet<string> | null = null) =>
+    const buildNamedOnly = (
+      omitted: boolean,
+      mountedLayouts: ReadonlySet<string> | null = null,
+      { isUncacheableRender = true, usesFullTreeForNavigation = false } = {},
+    ) =>
       buildAppPageElements({
         element: null,
         isRscRequest: true,
-        isUncacheableRender: true,
+        isUncacheableRender,
+        usesFullTreeForNavigation,
         makeThenableParams(params) {
           return Promise.resolve(params);
         },
@@ -1872,6 +1877,27 @@ describe("app page route wiring helpers", () => {
     // A full render, or a layout with `children`, keeps the outlet off the slot.
     expect(findSlotById(buildNamedOnly(true)[slotId], outletId)).toBeNull();
     expect(findSlotById(buildNamedOnly(false, heldRoot)[slotId], outletId)).toBeNull();
+    // Cache Components dev renders a navigation's whole tree in Next.js
+    // (explicit-parallel-route-children-known-limitations' usesFullTreeForNavigation).
+    expect(
+      findSlotById(
+        buildNamedOnly(true, heldRoot, { usesFullTreeForNavigation: true })[slotId],
+        outletId,
+      ),
+    ).toBeNull();
+
+    // A render that may be stored keeps its layouts, but the slot's outlet is
+    // its client's alone, so the payload is marked partial and never stored.
+    const storable = buildNamedOnly(true, heldRoot, { isUncacheableRender: false });
+    expect(storable["layout:/"]).toBeDefined();
+    expect(Object.hasOwn(storable, AppElementsWire.keys.skippedLayoutIds)).toBe(true);
+    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual([]);
+    expect(
+      Object.hasOwn(
+        buildNamedOnly(true, null, { isUncacheableRender: false }),
+        AppElementsWire.keys.skippedLayoutIds,
+      ),
+    ).toBe(false);
   });
 
   it("applies the nearest loading boundary above a named-slot owner", () => {

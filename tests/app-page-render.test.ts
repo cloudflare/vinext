@@ -4328,6 +4328,14 @@ describe("outgoing RSC payload metadata", () => {
         "page:/test": "test-page",
       }),
     ).toBe("no-store, must-revalidate");
+    // One that keeps every layout but holds its client's metadata outlet (see
+    // buildAppPageElements) is marked with no skipped layouts.
+    expect(
+      await render({
+        [APP_SKIPPED_LAYOUT_IDS_KEY]: [],
+        "page:/test": "test-page",
+      }),
+    ).toBe("no-store, must-revalidate");
   });
 
   it("sends a partial payload the header its whole dynamic render sends", async () => {

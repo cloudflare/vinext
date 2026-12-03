@@ -1553,6 +1553,48 @@ describe("app page dispatch", () => {
     );
   });
 
+  // Below a held layout without `children`, a slot gets the metadata outlet,
+  // so a render that may be stored reads the client's layouts too. Next.js
+  // renders a Cache Components dev navigation's whole tree, so that slot gets
+  // no outlet there (explicit-parallel-route-children-known-limitations).
+  it.each<{ name: string; overrides: CreateDispatchOptionsOverrides; fullTree: boolean }>([
+    { name: "a production static route", overrides: { isProduction: true }, fullTree: false },
+    {
+      name: "a Cache Components dev route",
+      overrides: { isProduction: false, pprRuntime: appPagePprRuntime },
+      fullTree: true,
+    },
+  ])(
+    "passes a route without a children slot its client's layouts on $name",
+    async ({ fullTree, overrides }) => {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+        React.createElement("main", null, "page"),
+      );
+      const route = {
+        ...createRoute(),
+        childrenSlot: { omitted: true, ownerTreePath: "/", state: "unmatched" },
+      };
+      const { options } = createDispatchOptions({
+        isRscRequest: true,
+        ...overrides,
+        buildPageElement,
+        request: new Request("https://example.com/posts/hello", {
+          headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+        }),
+        revalidateSeconds: 60,
+        route,
+      });
+
+      const response = await dispatchAppPage(options);
+      await response.text();
+
+      const buildOptions = buildPageElement.mock.calls[0]?.[4];
+      const mountedLayouts = buildOptions?.mountedLayouts;
+      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(MOUNTED_LAYOUTS.split(","));
+      expect(buildOptions?.usesFullTreeForNavigation).toBe(fullTree);
+    },
+  );
+
   afterEach(() => {
     consumeDynamicUsage();
     consumeRenderRequestApiUsage();

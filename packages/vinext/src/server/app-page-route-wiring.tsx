@@ -440,6 +440,12 @@ type BuildAppPageElementsOptions<
    * navigation diverges from the client's router state.
    */
   mountedLayouts?: ReadonlySet<string> | null;
+  /**
+   * Next.js renders this navigation's whole tree, as it does under Cache
+   * Components in development, so no slot below a held layout without
+   * `children` gets the metadata outlet.
+   */
+  usesFullTreeForNavigation?: boolean;
   /** The slots the navigating client holds (see app-mounted-slots-header.ts). */
   mountedSlots?: MountedSlots | null;
   renderIdentity?: AppPageRenderIdentity;
@@ -1359,6 +1365,7 @@ export function buildAppPageElements<
   }
   // Whether a navigation's client holds the layout without `children`, so
   // that Next.js would render from below it.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
   const omittedChildrenOwnerIdentity =
     omittedChildrenTreePosition === null
       ? undefined
@@ -1368,6 +1375,7 @@ export function buildAppPageElements<
         ];
   const holdsOmittedChildrenOwner =
     omittedChildrenOwnerIdentity !== undefined &&
+    options.usesFullTreeForNavigation !== true &&
     options.isRscRequest === true &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
     interception === null &&
@@ -2752,7 +2760,11 @@ export function buildAppPageElements<
           [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
         }
       : {},
-    skippedLayoutIds.size > 0 ? { [APP_SKIPPED_LAYOUT_IDS_KEY]: [...skippedLayoutIds] } : {},
+    // A payload whose slot holds the outlet is its client's alone, like one
+    // that leaves out the layouts its client holds, so it's never stored.
+    skippedLayoutIds.size > 0 || holdsOmittedChildrenOwner
+      ? { [APP_SKIPPED_LAYOUT_IDS_KEY]: [...skippedLayoutIds] }
+      : {},
     retainedElementIds.size > 0 ? { [APP_RETAINED_ELEMENT_IDS_KEY]: [...retainedElementIds] } : {},
   );
   registerAppPageLayoutGate(elements, layoutGate);
