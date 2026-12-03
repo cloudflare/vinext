@@ -57,6 +57,8 @@ function createPlugin(
     tsconfigPath?: string;
     transpilePackages?: string[];
     mdx?: boolean;
+    /** Vite's resolved `oxc` options, as `@vitejs/plugin-react` sets them. */
+    oxc?: unknown;
   } = {},
 ) {
   const root = options.root ?? process.cwd();
@@ -77,6 +79,7 @@ function createPlugin(
     root,
     command: options.command ?? "build",
     environments: { client: { optimizeDeps: {} } },
+    oxc: options.oxc ?? { jsx: { runtime: "automatic" } },
   });
   const transform = plugin.transform as {
     handler(this: unknown, code: string, id: string): Promise<TransformResult>;
@@ -153,6 +156,18 @@ describe("vinext:emotion", () => {
       const result = await transformIn(environment, source, "/app/app/page.jsx");
       expect(result?.code).toBe(`/** @jsxImportSource @emotion/react */ ${source}`);
     }
+  });
+
+  it("selects @emotion/react's JSX runtime under react({ jsxRuntime: 'classic' })", async () => {
+    // Vite's classic runtime ignores the pragma, and Next.js always compiles
+    // JSX with the automatic runtime, so SWC compiles these modules too.
+    const { transformIn } = createPlugin(true, { oxc: { jsx: { runtime: "classic" } } });
+    const source = 'export default () => <h1 css={{ color: "blue" }}>Blue</h1>;';
+
+    const result = await transformIn("client", source, "/app/app/page.jsx");
+    expect(result?.code).toContain('from "@emotion/react/jsx-runtime"');
+    expect(result?.code).not.toContain("<h1");
+    expect(await transformIn("client", "export const a = 1;", "/app/lib.js")).toBeNull();
   });
 
   it("compiles transpilePackages but not other dependencies", async () => {

@@ -13,7 +13,7 @@
  * Modules that import emotion (or an `importMap` package) go through Next.js's
  * own SWC transform with those options. Every other JSX module only needs the
  * JSX runtime, which a `@jsxImportSource` pragma selects for the compiler that
- * already handles it. The plugins apply to no environment when
+ * already handles it (or SWC, when that compiler uses the classic runtime). The plugins apply to no environment when
  * `compiler.emotion` is off.
  */
 import { createHash } from "node:crypto";
@@ -81,6 +81,11 @@ type EmotionPluginOptions = {
 type EmotionTransformContext = {
   root: string;
   development: boolean;
+  /**
+   * Whether Vite's compiler uses the classic JSX runtime (`react({ jsxRuntime:
+   * "classic" })`), which ignores `@jsxImportSource`.
+   */
+  classicJsx?: boolean;
   /** The SWC check of an options object (see `checkEmotionOptions`). */
   optionsCheck?: { emotion: EmotionConfig; promise: Promise<unknown> };
 };
@@ -88,6 +93,8 @@ type EmotionTransformContext = {
 function configureContext(context: EmotionTransformContext, config: ResolvedConfig): void {
   context.development = config.command === "serve";
   context.root = config.root;
+  const jsx = config.oxc ? config.oxc.jsx : undefined;
+  context.classicJsx = typeof jsx === "object" && jsx.runtime === "classic";
 }
 
 /** Next.js skips its app-code transforms for foreign dependencies. */
@@ -185,6 +192,11 @@ async function transformAppModule(
   await checkEmotionOptions(options, context, emotion);
 
   if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
+  // Next.js always compiles JSX with the automatic runtime, which a classic
+  // runtime here could only get from a pragma it ignores.
+  if (context.classicJsx) {
+    return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
+  }
   if (hasJsxImportSourcePragma(code, stripViteModuleQuery(id))) return null;
   // tsconfig's `jsxImportSource` takes precedence. The pragma names it too:
   // Vite's compiler does not read a custom `typescript.tsconfigPath`.
