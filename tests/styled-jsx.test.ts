@@ -246,6 +246,8 @@ describe("styled-jsx compatibility plugin", () => {
         styledJsx: { useLightningcss: false },
         disableNextSsg: true,
         jsc: expect.objectContaining({
+          // Vite lowers syntax afterwards; SWC would default to ES5.
+          target: "esnext",
           parser: {
             syntax: "ecmascript",
             dynamicImport: true,

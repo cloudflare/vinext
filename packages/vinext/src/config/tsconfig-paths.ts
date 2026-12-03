@@ -175,7 +175,9 @@ function loadResolutionFromTsconfigFile(
   for (const extendsSpecifier of extendsList) {
     const extendedPath = resolveTsconfigExtends(configPath, extendsSpecifier);
     if (extendedPath) {
-      const parent = loadResolutionFromTsconfigFile(extendedPath, seen);
+      // Each parent tracks its own ancestors, so two parents that extend the
+      // same base both inherit it (Next's `loadTsConfigOptionsRecursive`).
+      const parent = loadResolutionFromTsconfigFile(extendedPath, new Set(seen));
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,

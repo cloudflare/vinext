@@ -178,6 +178,41 @@ describe("vinext:emotion", () => {
     ).toBeNull();
   });
 
+  it("reads a @jsxImportSource pragma only from comments", async () => {
+    const { transformIn } = createPlugin(true);
+    const source =
+      'const note = "@jsxImportSource is a comment pragma"; export default () => <p />;';
+    expect((await transformIn("client", source, "/app/page.jsx"))?.code).toBe(
+      `/** @jsxImportSource @emotion/react */ ${source}`,
+    );
+    for (const pragma of ["// @jsxImportSource preact\n", "/* @jsxImportSource preact */ "]) {
+      expect(
+        await transformIn("client", `${pragma}export default () => <p />;`, "/app/page.jsx"),
+      ).toBeNull();
+    }
+  });
+
+  it("inherits a base config that two extended configs share", async () => {
+    const root = createProjectRoot();
+    const write = (name: string, json: unknown) =>
+      fs.writeFileSync(path.join(root, name), JSON.stringify(json));
+    write("tsconfig.base.json", { compilerOptions: { jsxImportSource: "theme-ui" } });
+    write("tsconfig.a.json", {
+      extends: "./tsconfig.base.json",
+      compilerOptions: { jsxImportSource: "preact" },
+    });
+    write("tsconfig.b.json", { extends: "./tsconfig.base.json" });
+    // The later parent wins, and it inherits the base's jsxImportSource.
+    write("tsconfig.json", { extends: ["./tsconfig.a.json", "./tsconfig.b.json"] });
+    const { transformIn } = createPlugin(true, { root });
+
+    const source =
+      'import { css } from "@emotion/react"; export default () => <p css={css`color: red;`} />;';
+    expect((await transformIn("client", source, `${root}/page.jsx`))?.code).toContain(
+      'from "theme-ui/jsx-runtime"',
+    );
+  });
+
   it("lets tsconfig's jsxImportSource win, as Next.js does", async () => {
     const root = createProjectRoot();
     fs.writeFileSync(
@@ -223,7 +258,7 @@ describe("vinext:emotion", () => {
   });
 
   it("transforms compiled MDX that imports emotion", async () => {
-    const { transformIn } = createPlugin(true, { mdx: true });
+    const { plugin, transformIn } = createPlugin(true, { mdx: true });
     // @mdx-js/rollup output: the MDX compiler already chose the JSX runtime.
     const compiled = [
       'import { jsx as _jsx } from "react/jsx-runtime";',
@@ -241,6 +276,12 @@ describe("vinext:emotion", () => {
     expect(
       await transformIn("client", 'export default () => "plain";', "/app/app/plain.mdx"),
     ).toBeNull();
+    // `@next/mdx` compiles `.md` files too.
+    const { filter } = plugin.transform as { filter: { id: RegExp } };
+    expect(["/app/app/page.mdx", "/app/app/page.md"].map((id) => filter.id.test(id))).toEqual([
+      true,
+      true,
+    ]);
   });
 
   it("keeps the project's TypeScript settings, as Next.js passes them to SWC", async () => {
@@ -260,6 +301,59 @@ describe("vinext:emotion", () => {
     const result = await transformIn("client", source, `${root}/store.mts`);
     expect(result?.code).toContain('"design:type", String');
     expect(result?.code).toContain('css("color:red;")');
+  });
+
+  it("parses generic arrow functions in .mts and .cts modules", async () => {
+    const { transformIn } = createPlugin(true);
+    const source = [
+      'import { css } from "@emotion/react";',
+      "export const identity = <T>(value: T) => value;",
+      "export const red = css`color: red;`;",
+    ].join("\n");
+
+    for (const id of ["/app/lib.mts", "/app/lib.cts"]) {
+      const result = await transformIn("client", source, id);
+      expect(result?.code).toContain("identity = (value)=>value");
+      expect(result?.code).toContain('css("color:red;")');
+    }
+  });
+
+  it("transforms transpilePackages the dev dependency optimizer pre-bundles", async () => {
+    const pluginOptions = (transpilePackages: string[]) => ({
+      loader: createNextSwcLoader(process.cwd()),
+      getEmotion: () => true as EmotionConfig,
+      getTranspilePackages: () => transpilePackages,
+    });
+    type OptimizerPlugin = {
+      transform: {
+        filter: { id: RegExp };
+        handler: (code: string, id: string) => Promise<TransformResult>;
+      };
+    };
+    const optimizerPlugins = (name: string, transpilePackages: string[]) => {
+      const plugin = createEmotionPlugin(pluginOptions(transpilePackages));
+      const config: { optimizeDeps?: { rolldownOptions?: { plugins?: unknown } } } = {};
+      (plugin.configEnvironment as (name: string, config: unknown) => void)(name, config);
+      const plugins = config.optimizeDeps?.rolldownOptions?.plugins;
+      return (Array.isArray(plugins) ? plugins : []) as OptimizerPlugin[];
+    };
+
+    expect(optimizerPlugins("client", [])).toEqual([]);
+    expect(optimizerPlugins("rsc", ["@acme/ui"])).toEqual([]);
+    const [optimizer] = optimizerPlugins("client", ["@acme/ui"]);
+    expect(optimizerPlugins("ssr", ["@acme/ui"])).toHaveLength(1);
+
+    const { filter, handler } = optimizer.transform;
+    expect(filter.id.test("/app/node_modules/@acme/ui/dist/index.jsx")).toBe(true);
+    expect(filter.id.test("C:\\app\\node_modules\\@acme\\ui\\index.jsx")).toBe(true);
+    expect(filter.id.test("/app/node_modules/@acme/uikit/index.jsx")).toBe(false);
+    expect(filter.id.test("/app/node_modules/other/index.jsx")).toBe(false);
+
+    const source = "export default () => <p />;";
+    expect((await handler(source, "/app/node_modules/@acme/ui/index.jsx"))?.code).toBe(
+      `/** @jsxImportSource @emotion/react */ ${source}`,
+    );
+    expect(await handler(source, "/app/node_modules/@acme/ui/styles.css")).toBeNull();
   });
 
   it("labels styles in development and follows importMap", async () => {

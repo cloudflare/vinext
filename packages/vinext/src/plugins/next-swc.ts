@@ -119,8 +119,10 @@ function swcParserOptions(filename: string, decorators: boolean): Record<string,
     syntax: typescript ? "typescript" : "ecmascript",
     dynamicImport: true,
     decorators,
-    // `.ts` files are not JSX, so generics and type assertions parse.
-    [typescript ? "tsx" : "jsx"]: !filename.endsWith(".ts"),
+    // Like Turbopack and Vite, TypeScript parses JSX only in `.tsx`, so `.mts`
+    // and `.cts` keep generic arrow functions (Next's webpack loader enables
+    // it for every TypeScript extension but `.ts`).
+    [typescript ? "tsx" : "jsx"]: typescript ? filename.endsWith(".tsx") : true,
     importAssertions: true,
   };
 }
@@ -156,6 +158,9 @@ export function nextSwcTransformOptions(options: {
     // bundles do. vinext strips them from client modules itself.
     disableNextSsg: true,
     jsc: {
+      // SWC lowers syntax to ES5 by default. Next.js compiles for its browser
+      // and Node.js targets; here Vite's `build.target` lowers syntax after.
+      target: "esnext",
       parser: swcParserOptions(filename, decorators),
       transform: {
         legacyDecorator: decorators,

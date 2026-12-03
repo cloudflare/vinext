@@ -33,9 +33,12 @@ const EMOTION_JSX_RUNTIME_IDS = [
   `${EMOTION_IMPORT_SOURCE}/jsx-dev-runtime`,
 ];
 const EMOTION_PACKAGE_RE = /["']@emotion\//;
-const JSX_IMPORT_SOURCE_PRAGMA_RE = /@jsxImportSource\s/;
+// A `@jsxImportSource` pragma, which compilers only read from comments.
+const JSX_IMPORT_SOURCE_PRAGMA_RE =
+  /\/\*(?:[^*]|\*(?!\/))*?@jsxImportSource\s|\/\/[^\n]*?@jsxImportSource\s/;
 const TYPESCRIPT_ONLY_RE = /\.[cm]?ts$/i;
-const MDX_MODULE_ID_RE = /\.mdx$/i;
+// `@next/mdx` compiles both `.md` and `.mdx` (its `extension` default).
+const MDX_MODULE_ID_RE = /\.mdx?$/i;
 
 /**
  * Next.js's `getEmotionOptions` (packages/next/src/build/swc/options.ts):
@@ -117,6 +120,58 @@ async function transformWithNextSwc(
   return { code: result.code, map: result.map ?? null };
 }
 
+/** The emotion JSX runtime and transform for an app or `transpilePackages` module. */
+async function transformAppModule(
+  code: string,
+  id: string,
+  options: EmotionPluginOptions,
+  context: EmotionTransformContext,
+) {
+  const emotion = options.getEmotion();
+  if (!emotion || isForeignModule(id, options)) return null;
+  if (importsEmotion(code, emotion)) {
+    // A tsconfig `jsxImportSource` takes precedence over this one.
+    return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
+  }
+
+  // tsconfig's `jsxImportSource` takes precedence, and the compiler
+  // that handles the module applies it already.
+  if (options.loader.getCompilerOptions().jsxImportSource) return null;
+  if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
+  if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return null;
+  const output = new MagicString(code);
+  output.prepend(`/** @jsxImportSource ${EMOTION_IMPORT_SOURCE} */ `);
+  return magicStringTransformResult(output);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The same transform for `transpilePackages` the dependency optimizer
+ * pre-bundles in dev: it runs its own Rolldown pipeline, outside Vite's plugin
+ * container, so without this those packages would reach the browser untouched
+ * while SSR transforms them.
+ */
+function createOptimizeDepsPlugin(
+  transpilePackages: readonly string[],
+  options: EmotionPluginOptions,
+  context: EmotionTransformContext,
+): Plugin {
+  const packages = transpilePackages.map((name) => escapeRegExp(name).replace("/", "[\\\\/]"));
+  return {
+    name: "vinext:emotion-optimize-deps",
+    transform: {
+      filter: { id: new RegExp(`[\\\\/]node_modules[\\\\/](?:${packages.join("|")})[\\\\/]`) },
+      handler(code, id) {
+        if (!SCRIPT_MODULE_ID_RE.test(id)) return null;
+        return transformAppModule(code, id, options, context);
+      },
+    },
+  };
+}
+
 export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
   const context: EmotionTransformContext = { root: "", development: false };
   return {
@@ -141,6 +196,21 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
         (clientOptimizeDeps.include ??= []).push(id);
       }
     },
+    configEnvironment(name, config) {
+      const transpilePackages = options.getTranspilePackages?.() ?? [];
+      if (name === "rsc" || !options.getEmotion() || transpilePackages.length === 0) return;
+      config.optimizeDeps ??= {};
+      config.optimizeDeps.rolldownOptions ??= {};
+      const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
+      config.optimizeDeps.rolldownOptions.plugins = [
+        ...(Array.isArray(configuredPlugins)
+          ? configuredPlugins
+          : configuredPlugins
+            ? [configuredPlugins]
+            : []),
+        createOptimizeDepsPlugin(transpilePackages, options, context),
+      ];
+    },
     applyToEnvironment(environment) {
       // Next.js applies neither the transform nor the JSX runtime in the
       // React Server Components layer.
@@ -148,22 +218,8 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
     },
     transform: {
       filter: { id: SCRIPT_MODULE_ID_RE },
-      async handler(code, id) {
-        const emotion = options.getEmotion();
-        if (!emotion || isForeignModule(id, options)) return null;
-        if (importsEmotion(code, emotion)) {
-          // A tsconfig `jsxImportSource` takes precedence over this one.
-          return transformWithNextSwc(code, id, options, context, emotion, EMOTION_IMPORT_SOURCE);
-        }
-
-        // tsconfig's `jsxImportSource` takes precedence, and the compiler
-        // that handles the module applies it already.
-        if (options.loader.getCompilerOptions().jsxImportSource) return null;
-        if (TYPESCRIPT_ONLY_RE.test(stripViteModuleQuery(id)) || !code.includes("<")) return null;
-        if (JSX_IMPORT_SOURCE_PRAGMA_RE.test(code)) return null;
-        const output = new MagicString(code);
-        output.prepend(`/** @jsxImportSource ${EMOTION_IMPORT_SOURCE} */ `);
-        return magicStringTransformResult(output);
+      handler(code, id) {
+        return transformAppModule(code, id, options, context);
       },
     },
   };
