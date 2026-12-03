@@ -1742,6 +1742,66 @@ describe("app page route wiring helpers", () => {
     expect(buildFallbackIds(true)).toEqual([]);
   });
 
+  it("gives a layout without a children slot no children prop", async () => {
+    // Next.js builds a layout's props from the parallel route keys left in
+    // its loader tree, and explicitParallelRouteChildren leaves `children`
+    // out (create-component-tree.tsx).
+    function ChildrenProbeLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        { "data-has-children": String("children" in props) },
+        readNode(props.slot),
+      );
+    }
+    const renderOwner = (omitted: boolean) =>
+      renderRouteDocument(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: {},
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: ChildrenProbeLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: [],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: [],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/",
+        }),
+        "route:/",
+      );
+
+    expect(await renderOwner(false)).toContain('data-has-children="true"');
+    expect(await renderOwner(true)).toContain('data-has-children="false"');
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),

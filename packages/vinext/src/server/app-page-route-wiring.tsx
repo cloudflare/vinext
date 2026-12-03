@@ -1690,9 +1690,14 @@ export function buildAppPageElements<
     // A client layout renders outside the RSC render, so it holds nothing.
     const holdsResponse = !ancestorLoadingEntry && !isReactOwnedAppComponent(LayoutComponent);
     if (holdsResponse) layoutGate.hold(layoutEntry.id, index);
+    // Next.js builds a layout's props from the parallel route keys left in its
+    // loader tree, so a layout without a `children` slot gets no `children`.
+    if (layoutEntry.treePosition !== omittedChildrenTreePosition) {
+      layoutProps.children = <Children />;
+    }
     let layoutElement = createRouteLayoutElement(
       LayoutComponent,
-      withUseCacheLayoutMarker(LayoutComponent, { ...layoutProps, children: <Children /> }),
+      withUseCacheLayoutMarker(LayoutComponent, layoutProps),
       index,
       layoutDependenciesByIndex.get(index),
       holdsResponse ? (failure) => layoutGate.settle(layoutEntry.id, failure) : undefined,
