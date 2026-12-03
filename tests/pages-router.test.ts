@@ -4720,6 +4720,24 @@ describe("Pages Router root component import order", () => {
       await server.close();
     }
   });
+
+  it("still imports _app in dev when _document throws while loading", async () => {
+    const globals = globalThis as { __vinextRootDocumentErrorAppLoaded?: boolean };
+    delete globals.__vinextRootDocumentErrorAppLoaded;
+    const { server, baseUrl } = await startFixtureServer(
+      path.resolve(import.meta.dirname, "./fixtures/pages-root-document-error"),
+    );
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(500);
+      // As with Next's Promise.all, the render fails as soon as _document
+      // rejects while the _app import it started can still be finishing.
+      await vi.waitFor(() => expect(globals.__vinextRootDocumentErrorAppLoaded).toBe(true));
+    } finally {
+      await server.close();
+      delete globals.__vinextRootDocumentErrorAppLoaded;
+    }
+  });
 });
 
 describe("Virtual server entry generation", () => {

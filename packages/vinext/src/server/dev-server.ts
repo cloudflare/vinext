@@ -943,12 +943,12 @@ export function createSSRHandler(
         // findPageComponents span before data methods run.
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-            const docModule = docFilePath
-              ? ((await runner.import(docFilePath)) as Record<string, unknown>)
-              : null;
             const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+            const [docModule, appModule] = await importRootModules(
+              runner,
+              findRouteFileWithExts(pagesDir, "_document", matcher),
+              appFilePath,
+            );
             const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
@@ -1919,6 +1919,25 @@ export function createSSRHandler(
 }
 
 /**
+ * Import `_document`, then `_app`. Next.js's loadComponents starts both loads
+ * in one Promise.all, so `_app` still loads when `_document` throws, and its
+ * synchronous require evaluates `_document` first. The runner's imports are
+ * async, so `_app` starts once the `_document` import settles, keeping their
+ * side effects in that order. The caller loads the page only after both
+ * succeed.
+ */
+async function importRootModules(
+  runner: Parameters<typeof importModule>[0],
+  docFilePath: string | null,
+  appFilePath: string | null,
+  // oxlint-disable-next-line typescript/no-explicit-any
+): Promise<[Record<string, any> | null, Record<string, any> | null]> {
+  const docLoad = docFilePath ? importModule(runner, docFilePath) : Promise.resolve(null);
+  const loadApp = () => (appFilePath ? importModule(runner, appFilePath) : null);
+  return Promise.all([docLoad, docLoad.then(loadApp, loadApp)]);
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -1975,10 +1994,12 @@ async function renderErrorPage(
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
-          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-          const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
           const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
+          const [docModule, appModule] = await importRootModules(
+            runner,
+            findRouteFileWithExts(pagesDir, "_document", matcher),
+            appAssetPath,
+          );
           const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
