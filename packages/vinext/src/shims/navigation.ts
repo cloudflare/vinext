@@ -496,6 +496,16 @@ export function beginHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot):
 }
 
 /**
+ * Whether a history write's URL is still rendering: `snapshot`'s, or any.
+ * @internal
+ */
+export function isHistoryUrlRenderPending(snapshot?: ClientNavigationRenderSnapshot): boolean {
+  const pending = getClientNavigationState()?.pendingHistoryUrlSnapshots;
+  if (!pending) return false;
+  return snapshot ? pending.has(snapshot) : pending.size > 0;
+}
+
+/**
  * A render committed a history write without showing its URL, because it
  * rendered a newer tree. Publish the browser URL now, as before the write
  * rendered in a Transition, unless something already did.

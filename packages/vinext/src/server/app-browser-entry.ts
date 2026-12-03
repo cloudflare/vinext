@@ -1544,15 +1544,22 @@ function BrowserRoot({
   const treeState = isRouterStatePromise(treeStateValue) ? use(treeStateValue) : treeStateValue;
   // The URL of a raw history.pushState/replaceState over the tree it was
   // written on, set in a Transition like Next.js' ACTION_RESTORE. A render of
-  // another tree (a navigation, a refresh) supersedes it.
+  // another tree (a navigation, a refresh) retires it for good, so a later
+  // restore of the tree it was written on (a traversal back to an entry that
+  // shares it) doesn't show it again.
   const [historyUrl, setHistoryUrl] = useState<{
     bases: readonly ClientNavigationRenderSnapshot[];
+    retired: boolean;
     snapshot: ClientNavigationRenderSnapshot;
   } | null>(null);
-  const navigationSnapshot =
-    historyUrl !== null && historyUrl.bases.includes(treeState.navigationSnapshot)
-      ? historyUrl.snapshot
-      : treeState.navigationSnapshot;
+  const showsHistoryUrl =
+    historyUrl !== null &&
+    !historyUrl.retired &&
+    historyUrl.bases.includes(treeState.navigationSnapshot);
+  if (historyUrl !== null && !historyUrl.retired && !showsHistoryUrl) {
+    setHistoryUrl({ ...historyUrl, retired: true });
+  }
+  const navigationSnapshot = showsHistoryUrl ? historyUrl.snapshot : treeState.navigationSnapshot;
   useLayoutEffect(() => {
     if (historyUrl === null) return;
     if (navigationSnapshot === historyUrl.snapshot) {
@@ -1630,7 +1637,7 @@ function BrowserRoot({
         const bases = [base, committedStateRef.current.navigationSnapshot];
         beginHistoryUrlRender(snapshot);
         startTransition(() => {
-          setHistoryUrl({ bases, snapshot });
+          setHistoryUrl({ bases, retired: false, snapshot });
         });
         return true;
       },

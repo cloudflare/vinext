@@ -18,6 +18,7 @@ import { addNavigationTransitionTypes } from "./internal/navigation-transition-t
 import {
   __basePath,
   commitClientNavigationState,
+  isHistoryUrlRenderPending,
   getClientNavigationState,
   type ClientNavigationState,
   type RouterHistoryWrite,
@@ -2186,6 +2187,18 @@ function resetStaleLinkStatus(): void {
 }
 
 /**
+ * Show the URL a raw history.pushState/replaceState left in the browser in a
+ * Transition, like Next.js' ACTION_RESTORE. Returns false when the caller must
+ * publish it synchronously instead (no router to render it yet). A state-only
+ * write changes no URL, so a URL still rendering from an earlier write keeps
+ * rendering: publishing it now would show it urgently, fallback and all.
+ */
+function showHistoryUrl(url: string | URL | null | undefined): boolean {
+  if (!url) return isHistoryUrlRenderPending();
+  return getNavigationRuntime()?.functions.restoreHistoryUrl?.() === true;
+}
+
+/**
  * Signal that a navigation to `href` is starting, for the callers that will
  * fetch the destination. Separate from `resetStaleLinkStatus()` because a raw
  * `history.pushState` also supersedes a pending link but issues no request —
@@ -2973,9 +2986,7 @@ if (!isServer) {
         // restore shows the URL in a Transition, so a component that suspends
         // on it keeps showing its current content.
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        if (!url || !getNavigationRuntime()?.functions.restoreHistoryUrl?.()) {
-          commitClientNavigationState();
-        }
+        if (!showHistoryUrl(url)) commitClientNavigationState();
       }
     };
 
@@ -3011,9 +3022,7 @@ if (!isServer) {
       if (state.suppressUrlNotifyCount === 0) {
         resetStaleLinkStatus();
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        if (!url || !getNavigationRuntime()?.functions.restoreHistoryUrl?.()) {
-          commitClientNavigationState();
-        }
+        if (!showHistoryUrl(url)) commitClientNavigationState();
       }
     };
   }

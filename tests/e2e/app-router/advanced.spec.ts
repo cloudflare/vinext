@@ -1228,6 +1228,54 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
       await expect(page.locator("#loaded")).toHaveText("pushed");
       await expectInputToKeepFocus(page, "");
     });
+
+    test("keeps showing the current content when a state-only write follows", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // A write with no URL changes nothing the router renders, so the URL
+      // still rendering from the first write keeps rendering in its Transition.
+      const showedFallback = await page.evaluate(async () => {
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        window.history.replaceState(null, "", "?q=slow");
+        window.history.replaceState({ meta: true }, "");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("slow");
+      await expectInputToKeepFocus(page, "");
+    });
+  });
+
+  test("a traversal back past a shallow pushState renders the entry's own URL", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    await page.getByTestId("traversal-away").click();
+    await expect(page).toHaveURL(`${BASE}/shallow-test`);
+    await page.evaluate(() => {
+      (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog = [];
+    });
+    // Back past the pushed entry, to the one it was written over: both show
+    // the same tree, but this entry has no query.
+    await page.evaluate(() => window.history.go(-2));
+    await expect(page).toHaveURL(`${BASE}/shallow-test/traversal-log`);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: ");
+    // Every commit of that traversal renders the URL the browser shows.
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(0);
+    for (const entry of log) expect(entry).toBe("|");
   });
 
   test("pushState updates useSearchParams", async ({ page }) => {
