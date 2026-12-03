@@ -3528,9 +3528,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const sharedBuildId = process.env.__VINEXT_SHARED_BUILD_ID;
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
-          } else {
-            // Like next build and next dev. The nested hybrid Pages build skips
-            // it, since the main build already printed it.
+          } else if (env?.isPreview !== true) {
+            // Like next build and next dev (not next start, so `vite preview`
+            // skips it). The nested hybrid Pages build skips it too, since the
+            // main build already printed it.
             const typeScriptWarning = getTypeScriptVersionWarning({
               root,
               tsconfigPath: nextConfig.typescript.tsconfigPath,

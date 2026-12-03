@@ -8,7 +8,9 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { resolveConfig } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
 import {
   getTypeScriptVersionWarning,
   isOlderThanMinimumTypeScript,
@@ -28,6 +30,22 @@ describe("TypeScript version warning", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const entry = await buildPagesFixture(FIXTURE_DIR);
     expect((await fs.stat(entry)).isFile()).toBe(true);
+    expect(warn.mock.calls.map((call) => String(call[0]))).toContain(`[vinext] ${WARNING}`);
+  }, 60_000);
+
+  it("warns for the dev server but not vite preview, like next dev and next start", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolve = (isPreview: boolean) =>
+      resolveConfig(
+        { root: FIXTURE_DIR, configFile: false, plugins: [vinext()], logLevel: "silent" },
+        "serve",
+        "development",
+        "development",
+        isPreview,
+      );
+    await resolve(true);
+    expect(warn.mock.calls.map((call) => String(call[0]))).not.toContain(`[vinext] ${WARNING}`);
+    await resolve(false);
     expect(warn.mock.calls.map((call) => String(call[0]))).toContain(`[vinext] ${WARNING}`);
   }, 60_000);
 
