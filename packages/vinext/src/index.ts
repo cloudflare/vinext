@@ -8638,7 +8638,7 @@ export const loadServerActionClient = ${
         handler(code, id) {
           if (!hasAppDir) return null;
           const modulePath = stripViteModuleQuery(id);
-          if (!isAppSegmentConfigFile(appDir, modulePath)) return null;
+          if (!isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) return null;
           validateAppSegmentRevalidate(code, appDir, modulePath);
           return null;
         },

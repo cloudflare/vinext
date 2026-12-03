@@ -13,6 +13,7 @@ import {
   findInvalidRevalidateValue,
   isAppSegmentConfigFile,
 } from "../packages/vinext/src/plugins/app-segment-revalidate-validation.js";
+import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { buildAppFixture } from "./helpers.js";
 
 function fixtureDir(name: string): string {
@@ -26,8 +27,12 @@ describe("app segment revalidate validation", () => {
     ["true", "export const revalidate = true", true],
     ["null", "export const revalidate = null", null],
     ["a negative number", "export const revalidate = -1", -1],
-    ["a negative fraction", "export const revalidate = -0.5", -0.5],
+    ["minus Infinity", "export const revalidate = -Infinity", -Infinity],
     ["NaN", "export const revalidate = NaN", NaN],
+    ["an empty array", "export const revalidate = []", []],
+    ["an array of literals", 'export const revalidate = [1, "2"]', [1, "2"]],
+    ["an object", "export const revalidate = { seconds: 60 }", { seconds: 60 }],
+    ["a regular expression", "export const revalidate = /x/", {}],
     ["a string with a type assertion", 'export const revalidate = "1" as unknown as number', "1"],
   ])("reports %s", (_name, source, value) => {
     expect(findInvalidRevalidateValue(source, "/app/page.tsx")).toEqual({ value });
@@ -39,6 +44,8 @@ describe("app segment revalidate validation", () => {
     ["false", "export const revalidate = false"],
     ["Infinity", "export const revalidate = Infinity"],
     ["a fraction", "export const revalidate = 1.5"],
+    ["a number between -1 and 0", "export const revalidate = -0.5"],
+    ["an array with a computed element", "const s = 1; export const revalidate = [s]"],
     ["a computed value", "const seconds = 60; export const revalidate = seconds"],
     ["no export", 'const revalidate = "1"'],
     ["a let export", 'export let revalidate = "1"'],
@@ -54,12 +61,21 @@ describe("app segment revalidate validation", () => {
     expect(appSegmentRoute("/root/app", "/root/app/dashboard/@team/layout.tsx")).toBe("/dashboard");
   });
 
-  it("checks only app layouts, pages and route handlers", () => {
-    expect(isAppSegmentConfigFile("/root/app", "/root/app/layout.tsx")).toBe(true);
-    expect(isAppSegmentConfigFile("/root/app", "/root/app/blog/page.js")).toBe(true);
-    expect(isAppSegmentConfigFile("/root/app", "/root/app/api/route.ts")).toBe(true);
-    expect(isAppSegmentConfigFile("/root/app", "/root/app/blog/utils.ts")).toBe(false);
-    expect(isAppSegmentConfigFile("/root/app", "/root/pages/page.tsx")).toBe(false);
+  it("checks only app layouts, pages and route handlers with a page extension", () => {
+    const matcher = createValidFileMatcher();
+    const isConfigFile = (file: string) => isAppSegmentConfigFile("/root/app", file, matcher);
+    expect(isConfigFile("/root/app/layout.tsx")).toBe(true);
+    expect(isConfigFile("/root/app/blog/page.js")).toBe(true);
+    expect(isConfigFile("/root/app/api/route.ts")).toBe(true);
+    expect(isConfigFile("/root/app/blog/utils.ts")).toBe(false);
+    expect(isConfigFile("/root/app/blog/page.client.tsx")).toBe(false);
+    expect(isConfigFile("/root/app/layout.test.js")).toBe(false);
+    expect(isConfigFile("/root/pages/page.tsx")).toBe(false);
+    const customMatcher = createValidFileMatcher(["page.tsx"]);
+    expect(isAppSegmentConfigFile("/root/app", "/root/app/page.page.tsx", customMatcher)).toBe(
+      true,
+    );
+    expect(isAppSegmentConfigFile("/root/app", "/root/app/page.tsx", customMatcher)).toBe(false);
   });
 
   it("fails the build for an invalid page revalidate", async () => {
