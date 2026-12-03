@@ -1979,7 +1979,9 @@ export function buildAppPageElements<
       branchLoadings.set(entry.treePosition, components);
     }
 
-    const slotErrorComponent = getErrorBoundaryExport(slot.error);
+    // A slot's default.tsx renders without the slot directory's error.tsx,
+    // like its other error files, so its errors reach the owner's boundary.
+    const slotErrorComponent = overrideOrPageComponent ? getErrorBoundaryExport(slot.error) : null;
     const branchTreePositions = Array.from(
       new Set([
         ...branchLayouts.keys(),

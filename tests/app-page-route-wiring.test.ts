@@ -3108,7 +3108,12 @@ describe("app page route wiring helpers", () => {
 
   it("renders a slot's metadata outlet beside its default.tsx when no slot page matches", () => {
     // Next.js renders a MetadataOutlet in a `__DEFAULT__` segment as in a page
-    // segment, so the default branch's metadata errors reach the slot.
+    // segment, so the default branch's metadata errors reach the slot. That
+    // segment holds only default.tsx, so the slot's error.tsx doesn't wrap it
+    // (next-app-loader's setSyntheticDefault, Turbopack's default_route_tree).
+    function SlotError() {
+      return createElement("p", null, "slot error");
+    }
     function SlotDefault() {
       return createElement("p", null, "slot default");
     }
@@ -3134,7 +3139,7 @@ describe("app page route wiring helpers", () => {
         slots: {
           modal: {
             default: { default: SlotDefault },
-            error: null,
+            error: { default: SlotError },
             layout: null,
             layoutIndex: -1,
             loading: null,
@@ -3153,6 +3158,7 @@ describe("app page route wiring helpers", () => {
     const slot = elements[modalSlotId];
     expect(findElementByTypeName(slot, "SlotDefault")).not.toBeNull();
     expect(findElementByTypeName(slot, "MetadataOutletProbe")).not.toBeNull();
+    expect(findElementByTypeName(slot, "ErrorBoundary")).toBeNull();
   });
 
   it("tags a slot's notFound() with the id of its own not-found boundary that catches it", async () => {
