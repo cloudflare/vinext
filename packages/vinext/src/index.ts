@@ -221,6 +221,7 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
+import { toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
@@ -3123,6 +3124,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             res.end("Forbidden");
             return;
           }
+          next();
+        });
+      },
+    },
+    {
+      // Fetch forbids TRACE, TRACK and CONNECT, so the dev handlers would
+      // throw building their Request. Carry them under a stand-in method that
+      // route handler dispatch answers with 405. workerd receives TRACE itself.
+      name: "vinext:dev-fetch-forbidden-method",
+      apply: "serve",
+      enforce: "pre",
+      configureServer(server) {
+        if (!hasAppDir || hasCloudflarePlugin) return;
+        server.middlewares.use((req, _res, next) => {
+          req.method = toFetchRequestMethod(req.method);
           next();
         });
       },

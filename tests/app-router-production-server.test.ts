@@ -2744,6 +2744,30 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await res.text()).toContain("vinext");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  // fetch() forbids TRACE, so the request goes through node:http.
+  it("responds with 405 for TRACE to a route handler before constructing a Fetch request", async () => {
+    const res = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "TRACE",
+    });
+    expect(res.status).toBe(405);
+    expect(res.body.toString()).toBe("");
+
+    // A method that isn't a valid HTTP method still gets its 400.
+    const invalid = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "PROPFIND",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Only route handlers answer the forbidden method with 405: other requests
+    // still go through middleware and routing.
+    const middleware = await rawHttpRequest(new URL("/middleware-redirect", baseUrl), {
+      method: "TRACE",
+    });
+    expect(middleware.status).toBe(307);
+  });
+
   it("returns 405 for unsupported methods on existing public files", async () => {
     const res = await fetch(`${baseUrl}/logo/logo.svg`, { method: "POST" });
 

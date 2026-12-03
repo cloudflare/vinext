@@ -24,9 +24,32 @@
  * - fixtures/app-basic/app/api/* (pre-existing, referenced for some tests)
  */
 
+import http from "node:http";
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
 import { APP_FIXTURE_DIR, startFixtureServer } from "../helpers.js";
+
+// fetch() refuses some methods (TRACE) and normalizes others, so send them raw.
+function rawHttpRequest(
+  baseUrl: string,
+  requestPath: string,
+  method: string,
+): Promise<{ status: number; body: string }> {
+  const url = new URL(requestPath, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: url.hostname, port: url.port, path: url.pathname, method },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (body += chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 describe("Next.js compat: app-routes", () => {
   let server: ViteDevServer;
@@ -205,6 +228,29 @@ describe("Next.js compat: app-routes", () => {
       method: "POST",
     });
     expect(res.status).toBe(405);
+  });
+
+  // Next.js: 'responds with 405 for TRACE before constructing a Fetch request'
+  // Source: https://github.com/vercel/next.js/pull/102709
+  // fetch() forbids TRACE, so the request goes through node:http.
+  it("responds with 405 for TRACE before constructing a Fetch request", async () => {
+    const res = await rawHttpRequest(baseUrl, "/nextjs-compat/api/methods", "TRACE");
+    expect(res.status).toBe(405);
+    expect(res.body).toBe("");
+  });
+
+  // Only route handlers answer the forbidden method with 405: other requests
+  // still go through middleware and routing.
+  it("routes TRACE to other targets through middleware", async () => {
+    const res = await rawHttpRequest(baseUrl, "/middleware-redirect", "TRACE");
+    expect(res.status).toBe(307);
+  });
+
+  // Next.js: 'responds with 400 (Bad Request) when the requested method is not a valid HTTP method'
+  // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  it("responds with 400 when the method is not a valid HTTP method", async () => {
+    const res = await rawHttpRequest(baseUrl, "/nextjs-compat/api/methods", "PROPFIND");
+    expect(res.status).toBe(400);
   });
 
   // ── 500 Internal Server Error ────────────────────────────────
@@ -427,9 +473,6 @@ describe("Next.js compat: app-routes", () => {
   //
   // N/A: 'can handle a streaming request and streaming response'
   //   Tests streaming body upload — complex streaming setup
-  //
-  // N/A: 'responds with 400 (Bad Request) when method is not a valid HTTP method'
-  //   Can't send invalid HTTP method from fetch()
   //
   // N/A: 'responds with 500 when handler calls NextResponse.next()'
   //   Tests console output inspection, not available in vitest
