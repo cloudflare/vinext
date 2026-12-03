@@ -7,13 +7,16 @@
  * parseAppSegmentConfig in build/segment-config/app/app-segment-config.ts.
  */
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { describe, expect, it } from "vite-plus/test";
 import {
   appSegmentRoute,
+  collectAppDefaultSegmentPaths,
   findInvalidRevalidateValue,
   invalidRevalidateMessage,
   isAppSegmentConfigFile,
 } from "../packages/vinext/src/plugins/app-segment-revalidate-validation.js";
+import { appRouter } from "../packages/vinext/src/routing/app-router.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { buildAppFixture, startFixtureServer } from "./helpers.js";
 
@@ -127,14 +130,30 @@ describe("app segment revalidate validation", () => {
     expect(isConfigFile("/root/app/_archive/page.tsx")).toBe(false);
     expect(isConfigFile("/root/app/blog/_drafts/layout.tsx")).toBe(false);
     expect(isConfigFile("/root/app/(group)/@modal/page.tsx")).toBe(true);
-    // A parallel slot falls back to its default file.
-    expect(isConfigFile("/root/app/@modal/default.tsx")).toBe(true);
+    // A `default` file is checked only where the route graph renders it.
+    expect(isConfigFile("/root/app/@modal/default.tsx")).toBe(false);
     const customMatcher = createValidFileMatcher(["page.tsx"]);
     expect(isAppSegmentConfigFile("/root/app", "/root/app/page.page.tsx", customMatcher)).toBe(
       true,
     );
     expect(isAppSegmentConfigFile("/root/app", "/root/app/page.tsx", customMatcher)).toBe(false);
   });
+
+  // Next loads a `default` only on a `__DEFAULT__` branch
+  // (collectAppPageSegments), so a component named `default` isn't a segment.
+  it("treats only the route graph's fallback defaults as segments", async () => {
+    const appDir = path.join(fixtureDir("app-revalidate-imported-default"), "app");
+    const defaults = collectAppDefaultSegmentPaths(await appRouter(appDir));
+    expect([...defaults].sort()).toEqual(
+      [path.join(appDir, "@modal", "default.tsx"), path.join(appDir, "default.tsx")].map(toSlash),
+    );
+  });
+
+  it("builds when a page imports a component named default with an invalid revalidate", async () => {
+    await expect(
+      buildAppFixture(fixtureDir("app-revalidate-imported-default")),
+    ).resolves.toBeTypeOf("string");
+  }, 60_000);
 
   it("fails the build for an invalid page revalidate", async () => {
     await expect(buildAppFixture(fixtureDir("app-invalid-revalidate-page"))).rejects.toThrow(

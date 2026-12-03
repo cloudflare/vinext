@@ -291,13 +291,37 @@ export function isAppSegmentConfigFile(
   // Like Next's collectAppFiles() (`ignorePartFilter`), a file under a
   // private `_folder` isn't a route segment.
   if (relative.split("/").some((part) => part.startsWith("_"))) return false;
-  // A parallel slot's `default` file is a segment where the slot falls back
-  // to it, as in Next's collectAppPageSegments().
-  return (
-    fileMatcher.isAppRouterPage(filePath) ||
-    fileMatcher.isAppLayoutFile(filePath) ||
-    fileMatcher.isAppDefaultFile(filePath)
-  );
+  return fileMatcher.isAppRouterPage(filePath) || fileMatcher.isAppLayoutFile(filePath);
+}
+
+type AppDefaultRoute = {
+  pagePath: string | null;
+  childrenSlot?: { synthetic?: true };
+  parallelSlots: readonly {
+    defaultPath: string | null;
+    interceptingRoutes: readonly { ownerDefaultPath?: string | null }[];
+  }[];
+};
+
+/**
+ * The `default` files the route graph renders as a fallback: a parallel
+ * slot's default, the children default of a slot sub-route, and the owner
+ * default beside a slot intercept. Next's collectAppPageSegments() loads a
+ * `default` only on such a `__DEFAULT__` branch, so any other file named
+ * `default` (a component a page imports, say) isn't a segment.
+ */
+export function collectAppDefaultSegmentPaths(routes: readonly AppDefaultRoute[]): Set<string> {
+  const paths = new Set<string>();
+  for (const route of routes) {
+    if (route.childrenSlot?.synthetic && route.pagePath) paths.add(route.pagePath);
+    for (const slot of route.parallelSlots) {
+      if (slot.defaultPath) paths.add(slot.defaultPath);
+      for (const intercept of slot.interceptingRoutes) {
+        if (intercept.ownerDefaultPath) paths.add(intercept.ownerDefaultPath);
+      }
+    }
+  }
+  return paths;
 }
 
 /**

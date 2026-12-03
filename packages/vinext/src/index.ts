@@ -293,6 +293,7 @@ import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.j
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import {
+  collectAppDefaultSegmentPaths,
   isAppSegmentConfigFile,
   MDX_MODULE_ID_RE,
   REVALIDATE_EXPORT_CANDIDATE_RE,
@@ -2426,16 +2427,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     modulePath.startsWith(`${pagesDir}/`) ||
     modulePath === canonicalPagesDir ||
     modulePath.startsWith(`${canonicalPagesDir}/`);
-  const validateAppSegmentRevalidateModule = (
+  const validateAppSegmentRevalidateModule = async (
     code: string,
     id: string,
     command: "build" | "serve",
-  ): void => {
+  ): Promise<void> => {
     if (!hasAppDir) return;
     const modulePath = stripViteModuleQuery(id);
     const check = command === "build" ? "build" : "dev";
     if (isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) {
       validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      return;
+    }
+    // A `default` file is a segment only where the route graph renders it as
+    // a fallback, as on Next's `__DEFAULT__` branches.
+    if (fileMatcher.isAppDefaultFile(modulePath)) {
+      const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+      if (collectAppDefaultSegmentPaths(routes).has(modulePath)) {
+        validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      }
       return;
     }
     // Next re-exports a dynamic metadata route's config (sitemap.ts,
@@ -8660,8 +8670,8 @@ export const loadServerActionClient = ${
           id: { exclude: [VIRTUAL_MODULE_ID_RE, MDX_MODULE_ID_RE] },
           code: REVALIDATE_EXPORT_CANDIDATE_RE,
         },
-        handler(code, id) {
-          validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
           return null;
         },
       },
@@ -8674,8 +8684,8 @@ export const loadServerActionClient = ${
           id: { include: MDX_MODULE_ID_RE, exclude: VIRTUAL_MODULE_ID_RE },
           code: REVALIDATE_EXPORT_CANDIDATE_RE,
         },
-        handler(code, id) {
-          validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
           return null;
         },
       },
