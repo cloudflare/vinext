@@ -2393,10 +2393,12 @@ export async function resolveNextConfig(
   const pageExtensions = normalizePageExtensions(config.pageExtensions);
   const experimentalTurbo = readOptionalRecord(experimental?.turbo);
   const turbopack = readOptionalRecord(config.turbopack);
-  // Next.js resolves a relative root against the working directory and prefers
-  // `outputFileTracingRoot` when both are set.
+  // Next.js copies the moved `experimental.outputFileTracingRoot` over the
+  // top-level option, resolves a relative root against the working directory,
+  // and prefers `outputFileTracingRoot` over `turbopack.root` when both are set.
   const configuredRoot =
-    readOptionalString(config.outputFileTracingRoot) || readOptionalString(turbopack?.root);
+    readOptionalString(experimental?.outputFileTracingRoot ?? config.outputFileTracingRoot) ||
+    readOptionalString(turbopack?.root);
   const outputFileTracingRoot = configuredRoot ? path.resolve(configuredRoot) : undefined;
   const resolveExtensions = Array.isArray(turbopack?.resolveExtensions)
     ? readStringArray(turbopack.resolveExtensions)

@@ -1354,6 +1354,24 @@ describe("resolveNextConfig workspace root", () => {
       (await resolveNextConfig({ turbopack: { root: "relative-root" } })).outputFileTracingRoot,
     ).toBe(toSlash(path.resolve("relative-root")));
   });
+
+  // Next.js copies a moved experimental option over the top-level one before
+  // reading it (warnOptionHasBeenMovedOutOfExperimental). It reads the
+  // Turbopack root only from `turbopack.root`, never `experimental.turbo`.
+  it("reads the moved experimental.outputFileTracingRoot over the top-level option", async () => {
+    const root = path.resolve("/workspace");
+    expect(
+      (
+        await resolveNextConfig({
+          outputFileTracingRoot: path.resolve("/other"),
+          experimental: { outputFileTracingRoot: root },
+        })
+      ).outputFileTracingRoot,
+    ).toBe(toSlash(root));
+    expect(
+      (await resolveNextConfig({ experimental: { turbo: { root } } })).outputFileTracingRoot,
+    ).toBeUndefined();
+  });
 });
 
 describe("resolveNextConfig alias extraction", () => {
