@@ -4730,9 +4730,8 @@ describe("Pages Router root component import order", () => {
     try {
       const res = await fetch(`${baseUrl}/`);
       expect(res.status).toBe(500);
-      // As with Next's Promise.all, the render fails as soon as _document
-      // rejects while the _app import it started can still be finishing.
-      await vi.waitFor(() => expect(globals.__vinextRootDocumentErrorAppLoaded).toBe(true));
+      await res.text();
+      expect(globals.__vinextRootDocumentErrorAppLoaded).toBe(true);
     } finally {
       await server.close();
       delete globals.__vinextRootDocumentErrorAppLoaded;

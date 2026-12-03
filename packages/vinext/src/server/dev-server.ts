@@ -1919,12 +1919,12 @@ export function createSSRHandler(
 }
 
 /**
- * Import `_document`, then `_app`. Next.js's loadComponents starts both loads
- * in one Promise.all, so `_app` still loads when `_document` throws, and its
- * synchronous require evaluates `_document` first. The runner's imports are
- * async, so `_app` starts once the `_document` import settles, keeping their
- * side effects in that order. The caller loads the page only after both
- * succeed.
+ * Import `_document`, then `_app`. Next.js's loadComponents runs both
+ * `requirePage` calls in one Promise.all, and each synchronously requires its
+ * module, so `_app` has finished evaluating even when `_document` throws, and
+ * the `_document` error is the one reported. The runner's imports are async,
+ * so import them one after the other and rethrow the `_document` error once
+ * `_app` has settled. The caller loads the page only after both succeed.
  */
 async function importRootModules(
   runner: Parameters<typeof importModule>[0],
@@ -1932,9 +1932,23 @@ async function importRootModules(
   appFilePath: string | null,
   // oxlint-disable-next-line typescript/no-explicit-any
 ): Promise<[Record<string, any> | null, Record<string, any> | null]> {
-  const docLoad = docFilePath ? importModule(runner, docFilePath) : Promise.resolve(null);
-  const loadApp = () => (appFilePath ? importModule(runner, appFilePath) : null);
-  return Promise.all([docLoad, docLoad.then(loadApp, loadApp)]);
+  let docFailure: { error: unknown } | null = null;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let docModule: Record<string, any> | null = null;
+  try {
+    docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+  } catch (error) {
+    docFailure = { error };
+  }
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let appModule: Record<string, any> | null;
+  try {
+    appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+  } catch (error) {
+    throw docFailure ? docFailure.error : error;
+  }
+  if (docFailure) throw docFailure.error;
+  return [docModule, appModule];
 }
 
 /**
