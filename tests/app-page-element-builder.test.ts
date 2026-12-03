@@ -3119,6 +3119,95 @@ describe("buildPageElements", () => {
         metadata: { title },
       }) as AppPageModule;
 
+    it("throws a slot's branch error from that slot's own metadata outlet only", async () => {
+      // Next.js renders a MetadataOutlet in every slot's page segment, which
+      // throws that branch's errors there, so children's stays clean.
+      // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          metadata: { title: "Children" },
+        } as AppPageModule,
+        layouts: [
+          layout(),
+          createSyntheticPageModule(
+            (props: {
+              children: React.ReactNode;
+              failing: React.ReactNode;
+              healthy: React.ReactNode;
+            }) =>
+              React.createElement(
+                React.Fragment,
+                null,
+                props.children,
+                props.failing,
+                props.healthy,
+              ),
+          ),
+        ],
+        layoutTreePositions: [0, 1],
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@failing": {
+            name: "failing",
+            page: {
+              default: () => React.createElement("aside", null, "failing"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+          "@healthy": {
+            name: "healthy",
+            page: {
+              default: () => React.createElement("aside", null, "healthy"),
+              metadata: { title: "Healthy" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      // Render the route as Flight does, and collect what React reports instead
+      // of failing on the first error. The outlet's Suspense boundary returns
+      // the digest, which React records beside the slot it failed in.
+      const errors: unknown[] = [];
+      const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+      const { renderToReadableStream } = await import("react-dom/server.edge");
+      const stream = await renderToReadableStream(
+        React.createElement(
+          ElementsContext.Provider,
+          { value: result },
+          (result as Record<string, React.ReactNode>)["page:/dash"],
+          React.createElement(Slot, { id: "route:/dash" }),
+        ),
+        {
+          onError(error: unknown) {
+            errors.push(error);
+            return (error as { digest?: string }).digest;
+          },
+        },
+      );
+      const html = await readStreamAsText(stream);
+      expect(errors).toEqual([expect.objectContaining({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" })]);
+      const failingAt = html.indexOf("<aside>failing</aside>");
+      const healthyAt = html.indexOf("<aside>healthy</aside>");
+      const digestAt = html.indexOf('data-dgst="NEXT_HTTP_ERROR_FALLBACK;404"');
+      expect(failingAt).toBeGreaterThan(-1);
+      expect(healthyAt).toBeGreaterThan(failingAt);
+      // The failed outlet sits in the failing slot, after its page and before
+      // the healthy slot's, and the pages around it still render.
+      expect(digestAt).toBeGreaterThan(failingAt);
+      expect(digestAt).toBeLessThan(healthyAt);
+      const head = resolveEntryHead(result, "__vinext_streaming_metadata_body:");
+      await expect(head.outlet).resolves.toBeNull();
+      await expect(head.metadata).resolves.toMatchObject({ title: "Children" });
+    });
+
     it("recovers children's not-found head without a slot's not-found", async () => {
       const childrenNotFound = notFoundTitled("Children not found");
       const route = createSyntheticRoute({

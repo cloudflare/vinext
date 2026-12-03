@@ -421,13 +421,13 @@ type AppPageHeadHiddenBranch<TModule extends AppPageHeadModule> = AppPageHeadBra
   sharedLayoutCount: number;
 };
 
-/** How metadata or viewport resolves a segment and merges its value. */
 /** Each item's metadata keys its merge read, in order, for the warnings of the branches it's on. */
 type AppPageMetadataWarningKeys = Map<
   AppPageHeadSegment<AppPageHeadModule>,
   [key: string, value: unknown][]
 >;
 
+/** How metadata or viewport resolves a segment and merges its value. */
 type AppPageHeadKind<TResolved, TValue> = {
   initial: TResolved;
   /**
