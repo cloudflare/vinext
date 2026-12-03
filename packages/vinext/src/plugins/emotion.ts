@@ -16,12 +16,14 @@
  * already handles it. The plugins apply to no environment when
  * `compiler.emotion` is off.
  */
-import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
 import MagicString from "magic-string";
 import path from "pathslash";
 import type { Plugin, ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
@@ -64,7 +66,7 @@ export function resolveEmotionSwcOptions(
 
 function importsEmotion(code: string, config: EmotionConfig): boolean {
   if (EMOTION_PACKAGE_RE.test(code)) return true;
-  if (typeof config !== "object" || !config.importMap) return false;
+  if (typeof config !== "object" || !isUnknownRecord(config.importMap)) return false;
   return Object.keys(config.importMap).some(
     (source) => code.includes(`"${source}"`) || code.includes(`'${source}'`),
   );
@@ -127,7 +129,7 @@ function leadingComments(code: string): string {
   if (index < 0) return comments;
   while (index < code.length) {
     const char = code[index];
-    if (char === ";" || WHITESPACE_RE.test(char)) {
+    if (WHITESPACE_RE.test(char)) {
       index++;
     } else if (code.startsWith("//", index)) {
       const end = code.indexOf("\n", index);
@@ -140,10 +142,13 @@ function leadingComments(code: string): string {
       comments += `${code.slice(index, end + 2)}\n`;
       index = end + 2;
     } else if (char === '"' || char === "'") {
-      // A directive.
+      // A directive, with the semicolon that ends it. Any other statement,
+      // even an empty one, ends the prologue.
       const end = code.indexOf(char, index + 1);
       if (end < 0) break;
       index = end + 1;
+      while (index < code.length && WHITESPACE_RE.test(code[index])) index++;
+      if (code[index] === ";") index++;
     } else {
       break;
     }
@@ -194,7 +199,18 @@ function createOptimizeDepsPlugin(
 ): Plugin {
   const packages = transpilePackages.map((name) => escapeRegExp(name).replace("/", "[\\\\/]"));
   return {
-    name: "vinext:emotion-optimize-deps",
+    // Vite keys pre-bundles by optimizer plugin names, so the name carries the
+    // settings this transform depends on: changing them re-optimizes.
+    name: `vinext:emotion-optimize-deps:${createHash("sha256")
+      .update(
+        JSON.stringify([
+          transpilePackages,
+          options.getEmotion(),
+          options.loader.getCompilerOptions().jsxImportSource,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 16)}`,
     transform: {
       filter: { id: new RegExp(`[\\\\/]node_modules[\\\\/](?:${packages.join("|")})[\\\\/]`) },
       handler(code, id) {
@@ -203,6 +219,13 @@ function createOptimizeDepsPlugin(
       },
     },
   };
+}
+
+function isPackageInstalled(root: string, name: string): boolean {
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, "node_modules", name, "package.json"))) return true;
+    if (path.dirname(dir) === dir) return false;
+  }
 }
 
 export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
@@ -222,14 +245,11 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
       options.loader.setProjectRoot(context.root);
       const importSource =
         options.loader.getCompilerOptions().jsxImportSource ?? EMOTION_IMPORT_SOURCE;
-      const requireFromRoot = createRequire(path.join(context.root, "package.json"));
+      // Checks the package is installed rather than resolving the runtime with
+      // Node's CommonJS conditions, which an ESM-only runtime does not export.
+      if (!isPackageInstalled(context.root, importSource)) return;
       for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
         if (clientOptimizeDeps.include?.includes(id)) continue;
-        try {
-          requireFromRoot.resolve(id);
-        } catch {
-          continue;
-        }
         (clientOptimizeDeps.include ??= []).push(id);
       }
     },

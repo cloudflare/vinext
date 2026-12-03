@@ -2639,7 +2639,7 @@ describe("resolveNextConfig compiler.emotion", () => {
     ).toEqual({ autoLabel: "never" });
   });
 
-  it("keeps the options Next.js reads and drops invalid ones", async () => {
+  it("keeps the emotion options as Next.js passes them to SWC", async () => {
     const resolved = await resolveNextConfig({
       compiler: {
         emotion: {
@@ -2666,7 +2666,9 @@ describe("resolveNextConfig compiler.emotion", () => {
       // @ts-expect-error invalid on purpose
       compiler: { emotion: { autoLabel: "sometimes", labelFormat: 1 } },
     });
-    expect(invalid.emotion).toEqual({});
+    // Next.js ignores an unknown autoLabel but passes labelFormat to SWC as
+    // written, where SWC rejects it.
+    expect(invalid.emotion).toEqual({ labelFormat: 1 });
   });
 });
 

@@ -193,6 +193,7 @@ describe("vinext:emotion", () => {
       'const note = "/* @jsxImportSource preact */"; export default () => <p />;',
       "export default () => <p />; // @jsxImportSource preact",
       'import "./a.css";\n/** @jsxImportSource preact */\nexport default () => <p />;',
+      "; /** @jsxImportSource preact */ export default () => <p />;",
     ]) {
       expect((await transformIn("client", source, "/app/page.jsx"))?.code).toBe(
         `/** @jsxImportSource @emotion/react */ ${source}`,
@@ -209,15 +210,17 @@ describe("vinext:emotion", () => {
     }
   });
 
-  it("compiles TypeScript import assignments in .cts modules", async () => {
+  it("compiles TypeScript import assignments, as Vite does", async () => {
     const { transformIn } = createPlugin(true);
     const source = [
       'import emotion = require("@emotion/react");',
       "export const red = emotion.css`color: red;`;",
     ].join("\n");
 
-    const result = await transformIn("client", source, "/app/styles.cts");
-    expect(result?.code).toContain('require("@emotion/react")');
+    for (const id of ["/app/styles.ts", "/app/styles.cts", "/app/styles.tsx"]) {
+      const result = await transformIn("client", source, id);
+      expect(result?.code).toContain('require("@emotion/react")');
+    }
   });
 
   it("inherits a base config that two extended configs share", async () => {
@@ -410,6 +413,11 @@ describe("vinext:emotion", () => {
     expect(optimizerPlugins("rsc", ["@acme/ui"])).toEqual([]);
     const [optimizer] = optimizerPlugins("client", ["@acme/ui"]);
     expect(optimizerPlugins("ssr", ["@acme/ui"])).toHaveLength(1);
+    // Vite keys pre-bundles by optimizer plugin names.
+    const name = (transpilePackages: string[]) =>
+      (optimizerPlugins("client", transpilePackages)[0] as unknown as { name: string }).name;
+    expect(name(["@acme/ui"])).toBe(name(["@acme/ui"]));
+    expect(name(["@acme/ui"])).not.toBe(name(["@acme/ui", "ui-kit"]));
 
     const { filter, handler } = optimizer.transform;
     expect(filter.id.test("/app/node_modules/@acme/ui/dist/index.jsx")).toBe(true);
@@ -442,17 +450,24 @@ describe("vinext:emotion", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-emotion-"));
     temporaryDirectories.push(root);
     fs.writeFileSync(path.join(root, "package.json"), "{}");
-    for (const name of ["@emotion/react", "preact"]) {
+    for (const name of ["@emotion/react", "preact", "esm-only-jsx"]) {
       const packageRoot = path.join(root, "node_modules", name);
       fs.mkdirSync(packageRoot, { recursive: true });
       fs.writeFileSync(
         path.join(packageRoot, "package.json"),
         JSON.stringify({
           name,
-          exports: {
-            "./jsx-runtime": "./jsx-runtime.js",
-            "./jsx-dev-runtime": "./jsx-dev-runtime.js",
-          },
+          // An ESM-only runtime exports its entries under `import` only.
+          exports:
+            name === "esm-only-jsx"
+              ? {
+                  "./jsx-runtime": { import: "./jsx-runtime.js" },
+                  "./jsx-dev-runtime": { import: "./jsx-dev-runtime.js" },
+                }
+              : {
+                  "./jsx-runtime": "./jsx-runtime.js",
+                  "./jsx-dev-runtime": "./jsx-dev-runtime.js",
+                },
         }),
       );
       fs.writeFileSync(path.join(packageRoot, "jsx-runtime.js"), "");
@@ -461,6 +476,14 @@ describe("vinext:emotion", () => {
     fs.writeFileSync(
       path.join(root, "tsconfig.app.json"),
       '{"compilerOptions":{"jsxImportSource":"preact"}}',
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.esm.json"),
+      '{"compilerOptions":{"jsxImportSource":"esm-only-jsx"}}',
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.missing.json"),
+      '{"compilerOptions":{"jsxImportSource":"not-installed"}}',
     );
 
     const configure = (
@@ -490,6 +513,11 @@ describe("vinext:emotion", () => {
       "preact/jsx-runtime",
       "preact/jsx-dev-runtime",
     ]);
+    expect(configure(true, "serve", "tsconfig.esm.json")).toEqual([
+      "esm-only-jsx/jsx-runtime",
+      "esm-only-jsx/jsx-dev-runtime",
+    ]);
+    expect(configure(true, "serve", "tsconfig.missing.json")).toBeUndefined();
     expect(configure(false, "serve")).toBeUndefined();
     expect(configure(true, "build")).toBeUndefined();
   });

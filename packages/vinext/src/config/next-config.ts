@@ -1577,9 +1577,9 @@ export type EmotionConfig =
   | boolean
   | {
       autoLabel?: "never" | "dev-only" | "always";
-      labelFormat?: string;
-      importMap?: Record<string, unknown>;
-      sourceMap?: boolean;
+      labelFormat?: unknown;
+      importMap?: unknown;
+      sourceMap?: unknown;
     };
 
 const EMOTION_AUTO_LABELS = new Set(["never", "dev-only", "always"]);
@@ -1591,9 +1591,12 @@ function readEmotionConfig(value: unknown): EmotionConfig {
     ...(typeof value.autoLabel === "string" && EMOTION_AUTO_LABELS.has(value.autoLabel)
       ? { autoLabel: value.autoLabel as "never" | "dev-only" | "always" }
       : {}),
-    ...(typeof value.labelFormat === "string" ? { labelFormat: value.labelFormat } : {}),
-    ...(isUnknownRecord(value.importMap) ? { importMap: value.importMap } : {}),
-    ...(typeof value.sourceMap === "boolean" ? { sourceMap: value.sourceMap } : {}),
+    // Next.js's config schema only warns about invalid values, and
+    // `getEmotionOptions` passes these to SWC as written, so SWC rejects
+    // invalid ones under vinext as it does under Next.js.
+    ...(value.labelFormat !== undefined ? { labelFormat: value.labelFormat } : {}),
+    ...(value.importMap !== undefined ? { importMap: value.importMap } : {}),
+    ...(value.sourceMap !== undefined ? { sourceMap: value.sourceMap } : {}),
   };
 }
 
