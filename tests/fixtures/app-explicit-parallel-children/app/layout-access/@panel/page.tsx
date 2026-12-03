@@ -1,5 +1,7 @@
 import { forbidden, notFound, redirect } from "next/navigation";
 
+import { ClientSignal } from "./client-signal";
+
 type Props = { searchParams: Promise<{ signal?: string }> };
 
 export async function generateMetadata({ searchParams }: Props) {
@@ -13,5 +15,10 @@ export default async function LayoutAccessPanel({ searchParams }: Props) {
   const { signal } = await searchParams;
   if (signal === "missing") notFound();
   if (signal === "denied") forbidden();
-  return <p id="layout-access-panel">layout-access panel</p>;
+  return (
+    <>
+      <ClientSignal signal={signal ?? ""} />
+      <p id="layout-access-panel">layout-access panel</p>
+    </>
+  );
 }

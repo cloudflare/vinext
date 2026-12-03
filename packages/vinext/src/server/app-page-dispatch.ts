@@ -2061,6 +2061,23 @@ function isAppPageRootChildrenSlotOmitted(route: AppPageDispatchRoute): boolean 
 }
 
 /**
+ * The index of the layout that `experimental.explicitParallelRouteChildren`
+ * left without a `children` slot. Nothing renders that layout's `children`,
+ * so an access signal its route raises without a slot tag (a client
+ * component's, thrown during SSR) came from a named slot beside it, and
+ * escapes the layout's own boundaries like a tagged slot signal.
+ */
+function resolveAppPageOmittedChildrenOwnerLayoutIndex(
+  route: AppPageDispatchRoute,
+): number | undefined {
+  const childrenSlot = route.childrenSlot;
+  if (childrenSlot?.omitted !== true) return undefined;
+  const ownerTreePosition = childrenSlot.ownerTreePath.split("/").filter(Boolean).length;
+  const layoutIndex = (route.layoutTreePositions ?? []).indexOf(ownerTreePosition);
+  return layoutIndex >= 0 ? layoutIndex : undefined;
+}
+
+/**
  * The fallback for a special error a layout threw, or a parallel slot that
  * layout renders: the boundary above the layout catches it. With
  * `insideLayout`, the layout re-renders around its own segment's boundary
@@ -2276,11 +2293,13 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
         }
       }
       // A slot's signal is caught above the layout that renders it.
-      if (
-        specialError.kind === "http-access-fallback" &&
-        specialError.slotLayoutIndex !== undefined
-      ) {
-        return renderLayoutBoundaryFallback(options, statusCode, specialError.slotLayoutIndex, {
+      const slotLayoutIndex =
+        specialError.kind === "http-access-fallback"
+          ? (specialError.slotLayoutIndex ??
+            resolveAppPageOmittedChildrenOwnerLayoutIndex(options.route))
+          : undefined;
+      if (slotLayoutIndex !== undefined) {
+        return renderLayoutBoundaryFallback(options, statusCode, slotLayoutIndex, {
           // Every layout on the route still contributes metadata.
           headLayouts: options.route.layouts,
           // Next.js re-renders a root layout that has a named slot around the
@@ -2291,7 +2310,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
           // A root layout without a `children` slot has no root boundary to
           // re-render around, so the signal escapes it.
           insideLayout:
-            specialError.slotLayoutIndex === 0 &&
+            slotLayoutIndex === 0 &&
             !isAppPageRootChildrenSlotOmitted(options.route) &&
             (statusCode === 404 || isAppClientReference(options.route.layouts[0]?.default)),
           intercept,

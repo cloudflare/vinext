@@ -93,9 +93,12 @@ describe("explicitParallelRouteChildren (default)", () => {
     }
   });
 
+  // A client component's signal is thrown during SSR, with no slot tag.
   it.each([
     { signal: "missing", status: 404, caught: 'id="children-not-found"' },
     { signal: "denied", status: 403, caught: "403" },
+    { signal: "client-missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "client-denied", status: 403, caught: "403" },
   ])(
     "catches a layout-only segment's $signal slot signal above its layout",
     async ({ caught, signal, status }) => {
