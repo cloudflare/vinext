@@ -3429,6 +3429,32 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.headers.get("x-vinext-cache")).toBeNull();
   });
 
+  it("returns 405 for Fetch-forbidden TRACE requests to route handlers without crashing", async () => {
+    // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+    for (const pathname of [
+      "/api/hello",
+      "/api/get-only",
+      "/api/catch-all/a/b",
+      "/api/items/a%2Fb",
+    ]) {
+      const traceRes = await rawHttpRequest(new URL(pathname, baseUrl), { method: "TRACE" });
+      expect(traceRes.status).toBe(405);
+      expect(traceRes.headers.allow).toBeUndefined();
+      expect(traceRes.body.toString("utf-8")).toBe("");
+    }
+
+    const deleteRes = await rawHttpRequest(new URL("/api/hello", baseUrl), { method: "DELETE" });
+    expect(deleteRes.status).toBe(405);
+    expect(deleteRes.headers.allow).toBeUndefined();
+    expect(deleteRes.body.toString("utf-8")).toBe("");
+
+    const propfindRes = await rawHttpRequest(new URL("/api/hello", baseUrl), {
+      method: "PROPFIND",
+    });
+    expect(propfindRes.status).toBe(400);
+    expect(propfindRes.body.toString("utf-8")).toBe("");
+  });
+
   it("route handler ISR: dynamic handler (reads headers()) is not cached", async () => {
     // /api/dynamic-request-data exports revalidate=60 but reads headers() and cookies()
     const res1 = await fetch(`${baseUrl}/api/dynamic-request-data`, {

@@ -47,6 +47,7 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
     );
   };
   return Object.assign(appRscHandler, {
+    resolveFetchForbiddenRouteHandler: appRscRequestHandler.resolveFetchForbiddenRouteHandler,
     handleResponseStage(
       request: Request,
       ctx: unknown,

@@ -812,24 +812,27 @@ const __requestHandler = createAppRscRequestHandler({
   validateDevRequestOrigin: __validateDevRequestOrigin,
 });
 
-export default async function handleAppRequestStage(
-  request,
-  ctx,
-  dispatchResponseStage,
-  probeMode = null,
-  prerenderDiscovery = false,
-  trustedPrerenderState = null,
-) {
-  return __dispatchAppRequestStage(request, ctx, dispatchResponseStage, {
-    basePath: __basePath,
-    buildId: process.env.__VINEXT_BUILD_ID ?? null,
-    draftModeSecret: __draftModeSecret,
-    handleRequest: __requestHandler,
-    prerenderDiscovery,
-    probeMode,
-    trustedPrerenderState,
-  });
-}
+export default Object.assign(
+  async function handleAppRequestStage(
+    request,
+    ctx,
+    dispatchResponseStage,
+    probeMode = null,
+    prerenderDiscovery = false,
+    trustedPrerenderState = null,
+  ) {
+    return __dispatchAppRequestStage(request, ctx, dispatchResponseStage, {
+      basePath: __basePath,
+      buildId: process.env.__VINEXT_BUILD_ID ?? null,
+      draftModeSecret: __draftModeSecret,
+      handleRequest: __requestHandler,
+      prerenderDiscovery,
+      probeMode,
+      trustedPrerenderState,
+    });
+  },
+  { resolveFetchForbiddenRouteHandler: __requestHandler.resolveFetchForbiddenRouteHandler },
+);
 `;
 }
 

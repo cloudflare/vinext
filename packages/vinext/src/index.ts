@@ -50,6 +50,7 @@ import {
   appRouter,
   invalidateAppRouteCache,
   matchAppRoute,
+  matchAppRouteRawPathname,
 } from "./routing/app-router.js";
 import {
   buildViteResolveExtensions,
@@ -184,12 +185,18 @@ import { normalizePath } from "./server/normalize-path.js";
 import { removeRequestHeaders } from "./server/remove-request-headers.js";
 import {
   canonicalizeRequestUrlPathname,
+  filterInternalHeaders,
   INTERNAL_HEADERS,
   isOpenRedirectShaped,
   normalizeTrailingSlash,
   sendRepeatedSlashRedirect,
   VINEXT_INTERNAL_HEADERS,
 } from "./server/request-pipeline.js";
+import {
+  buildFetchForbiddenRequestUrl,
+  isFetchForbiddenMethod,
+} from "./server/fetch-forbidden-method.js";
+import { resolveRequestHost } from "./server/proxy-trust.js";
 import {
   findInstrumentationClientFile,
   findInstrumentationFile,
@@ -7737,6 +7744,102 @@ export const loadServerActionClient = ${
               });
 
               next();
+            });
+          }
+
+          if (hasAppDir && appDir) {
+            server.middlewares.use((req, res, next) => {
+              if (!isFetchForbiddenMethod(req.method)) return next();
+
+              const rawUrl = req.__vinextOriginalEncodedUrl ?? req.url ?? "/";
+              if (
+                !rawUrl.startsWith("/") ||
+                rawUrl.startsWith("/@") ||
+                rawUrl.startsWith("/__vite") ||
+                rawUrl.startsWith("/node_modules")
+              ) {
+                return next();
+              }
+
+              void (async () => {
+                const requestHost = resolveRequestHost(req, "localhost");
+                const requestUrl = buildFetchForbiddenRequestUrl(rawUrl, "http", requestHost);
+                if (!requestUrl) {
+                  res.writeHead(400);
+                  res.end("Bad Request");
+                  return;
+                }
+                const rawHeaders = new Headers();
+                for (const [name, value] of Object.entries(req.headers)) {
+                  if (value === undefined || name.startsWith(":")) continue;
+                  if (Array.isArray(value)) {
+                    for (const item of value) rawHeaders.append(name, item);
+                  } else {
+                    rawHeaders.set(name, value);
+                  }
+                }
+                const headers = filterInternalHeaders(rawHeaders);
+                const [{ resolveFetchForbiddenAppRouteMethodResponse }, appRoutes] =
+                  await Promise.all([
+                    import("./server/app-route-handler-forbidden-method.js"),
+                    appRouter(appDir, nextConfig?.pageExtensions, fileMatcher),
+                  ]);
+                const forbiddenMethodResponse = await resolveFetchForbiddenAppRouteMethodResponse(
+                  {
+                    headers,
+                    method: req.method,
+                    url: requestUrl,
+                  },
+                  {
+                    basePath: nextConfig?.basePath ?? "",
+                    configHeaders: nextConfig?.headers ?? [],
+                    configRedirects: nextConfig?.redirects ?? [],
+                    configRewrites: nextConfig?.rewrites,
+                    hasHigherPriorityPagesRoute:
+                      hasPagesDir && pagesDir
+                        ? async (candidatePathname, appRoute) => {
+                            const [devApiRoutes, devPageRoutes] = await Promise.all([
+                              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+                              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+                            ]);
+                            const pagesApiMatch = matchRoute(candidatePathname, devApiRoutes);
+                            if (
+                              pagesApiMatch &&
+                              pagesRouteHasPriorityOverAppRoute(pagesApiMatch.route, appRoute)
+                            ) {
+                              return true;
+                            }
+                            const pagesPageMatch = matchRoute(candidatePathname, devPageRoutes);
+                            return (
+                              pagesPageMatch !== null &&
+                              pagesRouteHasPriorityOverAppRoute(pagesPageMatch.route, appRoute)
+                            );
+                          }
+                        : undefined,
+                    i18nConfig: nextConfig?.i18n ?? null,
+                    matchAppRoute: (candidatePathname) => {
+                      const matched = matchAppRouteRawPathname(candidatePathname, appRoutes);
+                      if (!matched) return null;
+                      return {
+                        isDynamic: matched.route.isDynamic,
+                        isRouteHandler: matched.route.routePath !== null,
+                        pattern: matched.route.pattern,
+                      };
+                    },
+                    publicFiles: devPublicFileRoutes,
+                    skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
+                    skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
+                    trailingSlash: nextConfig?.trailingSlash ?? false,
+                  },
+                );
+
+                if (!forbiddenMethodResponse) {
+                  next();
+                  return;
+                }
+
+                await writeWebResponseToNodeRes(res, forbiddenMethodResponse);
+              })().catch(next);
             });
           }
 

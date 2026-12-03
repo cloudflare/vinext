@@ -77,6 +77,10 @@ import {
 } from "./worker-prerender-discovery.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import type { VinextRequestStageContext } from "./multi-stage.js";
+import {
+  isFetchForbiddenMethod,
+  resolveFetchForbiddenRouteRequest,
+} from "./fetch-forbidden-method.js";
 
 // Precompute the path components used for `_next/static/*` 404 short-circuit
 // detection. Both `__basePath` and `__assetPrefix` are inlined as
@@ -104,6 +108,7 @@ function isPotentialCompletedAdmissionRequest(request: Request): boolean {
 
 export default {
   __ensureInstrumentation,
+  resolveFetchForbiddenRouteHandler: rscHandler.resolveFetchForbiddenRouteHandler,
   async fetch(
     request: Request,
     env?: WorkerAssetEnv,
@@ -225,6 +230,23 @@ async function handleRequest(
   } catch {
     // Malformed percent-encoding (e.g. /%E0%A4%A) — return 400 instead of throwing.
     return badRequestResponse();
+  }
+
+  if (isFetchForbiddenMethod(request.method)) {
+    const forbiddenMethodResponse = await resolveFetchForbiddenRouteRequest(
+      request,
+      rscHandler.resolveFetchForbiddenRouteHandler,
+      {
+        filterHeaders: filterInternalHeaders,
+        isInternalPagesRevalidation: ctx.isInternalPagesRevalidation,
+        stripHeaders: [VINEXT_PRERENDER_SECRET_HEADER, VINEXT_REVALIDATE_HOST_HEADER],
+      },
+    );
+    if (forbiddenMethodResponse) {
+      return finalizeCacheabilityResponse
+        ? finalizeCacheabilityResponse(forbiddenMethodResponse, ctx)
+        : forbiddenMethodResponse;
+    }
   }
 
   // Client build files outside `_next/static` are build output like the

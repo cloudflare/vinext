@@ -50,6 +50,7 @@ import {
   type RouteHandlerCacheSetter,
 } from "./app-route-handler-execution.js";
 import { isKnownDynamicAppRoute, isValidHTTPMethod } from "./app-route-handler-runtime.js";
+import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
   beginRouteCacheability,
   getRouteCacheabilityDynamicReason,
@@ -360,6 +361,13 @@ async function dispatchAppRouteHandlerImpl(
   setCurrentFetchCacheMode(fetchCacheMode);
   setCurrentFetchRevalidate(configuredRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(handler.dynamic === "force-dynamic");
+
+  // Fetch-forbidden HTTP methods (TRACE, TRACK, CONNECT) return 405 rather than
+  // 400 in Next.js App Route Handlers.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/app-route.ts#L327-L337
+  if (isFetchForbiddenMethod(method)) {
+    return finalizeFrameworkResponse(new Response(null, { status: 405 }));
+  }
 
   // Reject non-standard HTTP methods before any auto-OPTIONS/405 logic.
   // Next.js returns 400 for invalid methods; vinext mirrors that behavior.

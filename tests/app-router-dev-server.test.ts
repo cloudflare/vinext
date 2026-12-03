@@ -1013,6 +1013,53 @@ describe("App Router integration", () => {
     expect(body).toBe("");
   });
 
+  it("returns 405 for Fetch-forbidden TRACE requests to route handlers without crashing", async () => {
+    // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+    const rawHttp = (
+      pathname: string,
+      method: string,
+    ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(new URL(pathname, baseUrl), { method }, (response) => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.on("end", () => {
+            resolve({
+              status: response.statusCode ?? 0,
+              headers: response.headers,
+              body: Buffer.concat(chunks).toString("utf-8"),
+            });
+          });
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    for (const pathname of [
+      "/api/hello",
+      "/api/get-only",
+      "/api/catch-all/a/b",
+      "/api/items/a%2Fb",
+    ]) {
+      const traceRes = await rawHttp(pathname, "TRACE");
+      expect(traceRes.status).toBe(405);
+      expect(traceRes.headers.allow).toBeUndefined();
+      expect(traceRes.body).toBe("");
+    }
+
+    const deleteRes = await rawHttp("/api/hello", "DELETE");
+    expect(deleteRes.status).toBe(405);
+    expect(deleteRes.headers.allow).toBeUndefined();
+    expect(deleteRes.body).toBe("");
+
+    const propfindRes = await rawHttp("/api/hello", "PROPFIND");
+    expect(propfindRes.status).toBe(400);
+    expect(propfindRes.body).toBe("");
+
+    const getRes = await rawHttp("/api/hello", "GET");
+    expect(getRes.status).toBe(200);
+  });
+
   it("auto-implements HEAD for route handlers that export GET", async () => {
     const res = await fetch(`${baseUrl}/api/get-only`, { method: "HEAD" });
     expect(res.status).toBe(200);

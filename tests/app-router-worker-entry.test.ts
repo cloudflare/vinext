@@ -32,6 +32,10 @@ const IMAGE_OPTIMIZATION_MODULE = path.resolve(
   import.meta.dirname,
   "../packages/vinext/src/server/image-optimization.ts",
 );
+const FORBIDDEN_METHOD_MODULE = path.resolve(
+  import.meta.dirname,
+  "../packages/vinext/src/server/app-route-handler-forbidden-method.ts",
+);
 
 function workerEntryVirtualModules(): Plugin {
   const modules = new Map([
@@ -46,7 +50,7 @@ export function __ensureInstrumentation() {}
 export const __imageAllowedWidths = [64];
 export const __imageConfig = {};
 export const __prerenderSecret = "worker-prerender-secret";
-export default async function rscHandler(request) {
+async function rscHandler(request) {
   const url = new URL(request.url);
   if (url.pathname === "/_next/image") {
     // Middleware or a rewrite selected this query and set these headers.
@@ -74,6 +78,16 @@ export default async function rscHandler(request) {
   globalThis.${CAPTURE_RSC_REQUEST}(request);
   return new Response("ok");
 }
+rscHandler.resolveFetchForbiddenRouteHandler = async (request) => {
+  const { resolveFetchForbiddenAppRouteMethodResponse } = await import(${JSON.stringify(FORBIDDEN_METHOD_MODULE)});
+  return resolveFetchForbiddenAppRouteMethodResponse(request, {
+    matchAppRoute: (pathname) =>
+      pathname === "/api/hello"
+        ? { isDynamic: false, isRouteHandler: true, pattern: "/api/hello" }
+        : null,
+  });
+};
+export default rscHandler;
 `,
     ],
     [
@@ -87,7 +101,7 @@ export function __ensureInstrumentation() {}
 export const __imageAllowedWidths = [64];
 export const __imageConfig = {};
 export const __prerenderSecret = "worker-prerender-secret";
-export default async function rscHandler(request, _ctx, dispatchResponseStage, _probeMode, _prerenderDiscovery, trustedPrerenderState) {
+async function rscHandler(request, _ctx, dispatchResponseStage, _probeMode, _prerenderDiscovery, trustedPrerenderState) {
   globalThis.${CAPTURE_PRERENDER_STATE}?.(trustedPrerenderState);
   if (new URL(request.url).pathname === "/__vinext/prerender/readiness") {
     return dispatchResponseStage(request, { kind: "readiness-test" }, { cache: "bypass" });
@@ -150,6 +164,16 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
   globalThis.${CAPTURE_RSC_REQUEST}(request);
   return new Response("ok");
 }
+rscHandler.resolveFetchForbiddenRouteHandler = async (request) => {
+  const { resolveFetchForbiddenAppRouteMethodResponse } = await import(${JSON.stringify(FORBIDDEN_METHOD_MODULE)});
+  return resolveFetchForbiddenAppRouteMethodResponse(request, {
+    matchAppRoute: (pathname) =>
+      pathname === "/api/hello"
+        ? { isDynamic: false, isRouteHandler: true, pattern: "/api/hello" }
+        : null,
+  });
+};
+export default rscHandler;
 `,
     ],
     [
@@ -1189,6 +1213,87 @@ export default {
       await server?.close();
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
       Reflect.deleteProperty(globalThis, REGISTER_CDN_ADAPTER);
+    }
+  });
+
+  it("returns 405 for Fetch-forbidden route-handler methods in worker entries before cloning Request", async () => {
+    const captureRscRequest = vi.fn();
+    Reflect.set(globalThis, CAPTURE_RSC_REQUEST, captureRscRequest);
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    try {
+      server = await createServer({
+        appType: "custom",
+        configFile: false,
+        logLevel: "silent",
+        plugins: [workerEntryVirtualModules()],
+        resolve: {
+          alias: {
+            "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
+          },
+        },
+        server: { middlewareMode: true },
+      });
+      const workerEntry = (await server.ssrLoadModule(
+        path.resolve(import.meta.dirname, "../packages/vinext/src/server/app-router-entry.ts"),
+      )) as {
+        default: {
+          fetch(request: Request, env?: unknown, ctx?: { waitUntil(): void }): Promise<Response>;
+        };
+      };
+      const stageEntry = (await server.ssrLoadModule(
+        path.resolve(
+          import.meta.dirname,
+          "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
+        ),
+      )) as {
+        handleRequestStage(
+          request: Request,
+          env: unknown,
+          ctx: undefined,
+          dispatchResponseStage: () => Promise<Response>,
+        ): Promise<Response>;
+      };
+
+      for (const method of ["TRACE", "TRACK", "CONNECT"]) {
+        const hostLikeRequest = {
+          headers: new Headers({ host: "example.com" }),
+          method,
+          url: "https://example.com/api/hello",
+        } as unknown as Request;
+
+        const workerResponse = await workerEntry.default.fetch(hostLikeRequest, undefined, {
+          waitUntil() {},
+        });
+        expect(workerResponse.status).toBe(405);
+        expect(workerResponse.headers.get("allow")).toBeNull();
+        await expect(workerResponse.text()).resolves.toBe("");
+
+        const stageResponse = await stageEntry.handleRequestStage(
+          hostLikeRequest,
+          undefined,
+          undefined,
+          async () => new Response("unused"),
+        );
+        expect(stageResponse.status).toBe(405);
+        expect(stageResponse.headers.get("allow")).toBeNull();
+        await expect(stageResponse.text()).resolves.toBe("");
+      }
+
+      expect(captureRscRequest).not.toHaveBeenCalled();
+
+      const passThroughWorker = await workerEntry.default.fetch(
+        new Request("https://example.com/api/hello", {
+          method: "DELETE",
+          headers: { host: "example.com" },
+        }),
+        undefined,
+        { waitUntil() {} },
+      );
+      expect(passThroughWorker.status).toBe(200);
+      expect(captureRscRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      await server?.close();
+      Reflect.deleteProperty(globalThis, CAPTURE_RSC_REQUEST);
     }
   });
 });

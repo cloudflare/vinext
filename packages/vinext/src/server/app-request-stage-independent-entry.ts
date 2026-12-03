@@ -53,6 +53,10 @@ import type {
 } from "./multi-stage.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
 import { consumeFrameworkRequestRoute, traceFrameworkRequest } from "./request-tracing.js";
+import {
+  isFetchForbiddenMethod,
+  resolveFetchForbiddenRouteRequest,
+} from "./fetch-forbidden-method.js";
 
 export type AppRequestStageEnv = Record<string, unknown>;
 type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
@@ -159,6 +163,21 @@ async function handleRequest(
     decodeURIComponent(url.pathname);
   } catch {
     return badRequestResponse();
+  }
+
+  if (isFetchForbiddenMethod(request.method)) {
+    const forbiddenMethodResponse = await resolveFetchForbiddenRouteRequest(
+      request,
+      requestRscHandler.resolveFetchForbiddenRouteHandler,
+      {
+        filterHeaders: filterInternalHeaders,
+        isInternalPagesRevalidation: ctx.isInternalPagesRevalidation,
+        stripHeaders: [VINEXT_PRERENDER_SECRET_HEADER, VINEXT_REVALIDATE_HOST_HEADER],
+      },
+    );
+    if (forbiddenMethodResponse) {
+      return forbiddenMethodResponse;
+    }
   }
 
   // Client build files outside `_next/static` are build output like the

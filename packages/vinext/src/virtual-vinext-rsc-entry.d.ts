@@ -39,7 +39,7 @@ declare module "virtual:vinext-rsc-entry" {
 declare module "virtual:vinext-app-request-entry" {
   type DispatchAppWorkerResponseStage =
     import("./server/app-worker-stages.js").DispatchAppWorkerResponseStage;
-  const requestHandler: (
+  const requestHandler: ((
     request: Request,
     ctx: unknown,
     dispatchResponseStage: DispatchAppWorkerResponseStage,
@@ -48,7 +48,9 @@ declare module "virtual:vinext-app-request-entry" {
     trustedPrerenderState?:
       | import("./server/prerender-route-params.js").TrustedPrerenderState
       | null,
-  ) => Promise<Response>;
+  ) => Promise<Response>) & {
+    resolveFetchForbiddenRouteHandler?: import("./server/fetch-forbidden-method.js").FetchForbiddenRouteHandlerResolver;
+  };
   export default requestHandler;
   export const __assetPrefix: string;
   export const __basePath: string;

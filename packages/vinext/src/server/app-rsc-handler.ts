@@ -239,6 +239,11 @@ import {
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import {
+  isFetchForbiddenMethod,
+  resolveFetchForbiddenRouteRequest,
+  type FetchForbiddenRouteHandlerResolver,
+} from "./fetch-forbidden-method.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type RequestContext = ReturnType<typeof requestContextFromRequest>;
@@ -3707,19 +3712,60 @@ function applyProgressiveActionSideEffects(
   }
 }
 
-export type AppRscRequestHandler = (
+export type AppRscRequestHandler = ((
   request: Request,
   ctx: unknown,
   allowInternalRscDocumentFallback?: boolean,
   dispatchResponseStage?: DispatchAppWorkerResponseStage,
   responseStageProbeMode?: VinextCacheabilityProbeMode | null,
   trustedPrerenderState?: TrustedPrerenderState | null,
-) => Promise<Response>;
+) => Promise<Response>) & {
+  resolveFetchForbiddenRouteHandler?: FetchForbiddenRouteHandlerResolver;
+};
 
 /** Build the request-only handler without retaining the response renderer graph. */
 export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
   options: CreateAppRscHandlerOptions<TRoute>,
 ): AppRscRequestHandler {
+  const resolveFetchForbiddenRouteHandler: FetchForbiddenRouteHandlerResolver = async (request) => {
+    if (!isFetchForbiddenMethod(request.method)) return null;
+    const { resolveFetchForbiddenAppRouteMethodResponse } =
+      await import("./app-route-handler-forbidden-method.js");
+    return resolveFetchForbiddenAppRouteMethodResponse(request, {
+      basePath: options.basePath,
+      configHeaders: options.configHeaders,
+      configRedirects: options.configRedirects,
+      configRewrites: options.configRewrites,
+      hasHigherPriorityPagesRoute: options.matchPagesRoute
+        ? async (candidatePathname, appRoute, candidateRequest) => {
+            const pagesMatch = await options.matchPagesRoute!(candidatePathname, {
+              headers: candidateRequest.headers,
+              url: candidateRequest.url,
+            } as unknown as Request);
+            if (!pagesMatch || pagesMatch === "indeterminate") return false;
+            return pagesRouteHasPriorityOverAppRoute(pagesMatch.route, appRoute);
+          }
+        : undefined,
+      i18nConfig: options.i18nConfig,
+      matchAppRoute: (candidatePathname) => {
+        const matched = (options.matchRequestRoute ?? options.matchRoute)(candidatePathname);
+        if (!matched) return null;
+        return {
+          isDynamic: matched.route.isDynamic,
+          isRouteHandler: isAppRouteHandlerRoute(matched.route),
+          pattern: matched.route.pattern,
+        };
+      },
+      onMatchedRoute: (pattern) => {
+        setFrameworkRequestRoute(patternToNextFormat(pattern), false);
+      },
+      publicFiles: options.publicFiles,
+      skipProxyUrlNormalize: options.skipProxyUrlNormalize,
+      skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
+      trailingSlash: options.trailingSlash,
+    });
+  };
+
   const handleAppRscRequestLifecycle = async (
     hostRequest: Request,
     ctx: unknown,
@@ -3728,6 +3774,28 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     responseStageProbeMode: VinextCacheabilityProbeMode | null = null,
     transportedPrerenderState?: TrustedPrerenderState | null,
   ): Promise<Response> => {
+    if (isFetchForbiddenMethod(hostRequest.method)) {
+      if (process.env.NODE_ENV !== "production") {
+        const originBlock = options.validateDevRequestOrigin?.(hostRequest);
+        if (originBlock) return originBlock;
+      }
+      const executionContext = isExecutionContextLike(ctx)
+        ? ctx
+        : (getRequestExecutionContext() ?? null);
+      const forbiddenMethodResponse = await resolveFetchForbiddenRouteRequest(
+        hostRequest,
+        resolveFetchForbiddenRouteHandler,
+        {
+          filterHeaders: filterInternalHeaders,
+          isInternalPagesRevalidation: executionContext?.isInternalPagesRevalidation,
+          stripHeaders: [VINEXT_PRERENDER_SECRET_HEADER, VINEXT_REVALIDATE_HOST_HEADER],
+        },
+      );
+      if (forbiddenMethodResponse) {
+        return forbiddenMethodResponse;
+      }
+    }
+
     // Read before anything clones the request: srvx returns its own
     // connection signal only until a clone materializes its native Request,
     // whose signal merely follows it.
@@ -3971,5 +4039,5 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     });
   };
 
-  return appRscHandler;
+  return Object.assign(appRscHandler, { resolveFetchForbiddenRouteHandler });
 }

@@ -14,7 +14,11 @@
  * - Not Found: app/not-found.tsx
  */
 import { createValidFileMatcher, type ValidFileMatcher } from "./file-matcher.js";
-import { createRouteTrieCache, matchRouteWithTrie } from "./route-matching.js";
+import {
+  createRouteTrieCache,
+  matchRouteWithTrie,
+  matchRouteWithTrieRawPathname,
+} from "./route-matching.js";
 import {
   buildAppRouteGraph,
   convertSegmentsToRouteParts,
@@ -137,4 +141,15 @@ export function matchAppRoute(
   routes: AppRoute[],
 ): { route: AppRoute; params: Record<string, string | string[]> } | null {
   return matchRouteWithTrie(url, routes, appTrieCache);
+}
+
+/**
+ * Match a raw still-encoded URL pathname against App Router routes without
+ * decoding static segments first (preserving `%2F` and avoiding `/%68ello` aliases).
+ */
+export function matchAppRouteRawPathname(
+  url: string,
+  routes: AppRoute[],
+): { route: AppRoute; params: Record<string, string | string[]> } | null {
+  return matchRouteWithTrieRawPathname(url, routes, appTrieCache);
 }

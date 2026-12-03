@@ -135,6 +135,11 @@ import { readStaticFileSignal } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
+import {
+  buildFetchForbiddenRequestUrl,
+  isFetchForbiddenMethod,
+  type FetchForbiddenRouteHandlerResolver,
+} from "./fetch-forbidden-method.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -1585,6 +1590,7 @@ type AppRouterServerOptions = {
 
 type WorkerAppRouterEntry = {
   __ensureInstrumentation?(): void | Promise<void>;
+  resolveFetchForbiddenRouteHandler?: FetchForbiddenRouteHandlerResolver;
   fetch(request: Request, env?: unknown, ctx?: ExecutionContextLike): Promise<Response> | Response;
 };
 
@@ -1916,6 +1922,20 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       : typeof rscModule.__ensureInstrumentation === "function"
         ? () => rscModule.__ensureInstrumentation()
         : () => undefined;
+  const resolveFetchForbiddenRouteHandler: FetchForbiddenRouteHandlerResolver | undefined =
+    typeof workerEntry?.resolveFetchForbiddenRouteHandler === "function"
+      ? workerEntry.resolveFetchForbiddenRouteHandler
+      : typeof (
+            rscModule.default as {
+              resolveFetchForbiddenRouteHandler?: FetchForbiddenRouteHandlerResolver;
+            } | null
+          )?.resolveFetchForbiddenRouteHandler === "function"
+        ? (
+            rscModule.default as {
+              resolveFetchForbiddenRouteHandler: FetchForbiddenRouteHandlerResolver;
+            }
+          ).resolveFetchForbiddenRouteHandler
+        : undefined;
 
   // `assetPrefix` is embedded as a compile-time constant in the generated
   // RSC entry (see `entries/app-rsc-entry.ts`'s `export const __assetPrefix`),
@@ -2217,6 +2237,31 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     }
 
     try {
+      if (
+        isFetchForbiddenMethod(req.method) &&
+        resolveFetchForbiddenRouteHandler &&
+        rawUrl.startsWith("/")
+      ) {
+        const proto = resolveRequestProtocol(req);
+        const requestHost = resolveHost(req, "localhost");
+        const requestUrl = buildFetchForbiddenRequestUrl(rawUrl, proto, requestHost);
+        if (!requestUrl) {
+          res.writeHead(400);
+          res.end("Bad Request");
+          return;
+        }
+        const headers = filterInternalHeaders(nodeHeadersToWebHeaders(req.headers));
+        const forbiddenMethodResponse = await resolveFetchForbiddenRouteHandler({
+          headers,
+          method: req.method,
+          url: requestUrl,
+        });
+        if (forbiddenMethodResponse) {
+          await sendWebResponse(forbiddenMethodResponse, req, res, compress);
+          return;
+        }
+      }
+
       // Static-asset checks above use the normalized pathname, but the RSC
       // handler must receive the original URL so its request boundary decodes
       // each segment exactly once. Passing `pathname` here would make encoded

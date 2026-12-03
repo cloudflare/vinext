@@ -381,6 +381,125 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(1);
   });
 
+  it("returns 405 for Fetch-forbidden methods (TRACE, TRACK, CONNECT) at dispatch boundary", async () => {
+    const route = {
+      pattern: "/api/status",
+      routeHandler: {
+        GET() {
+          throw new Error("GET should not run for Fetch-forbidden methods");
+        },
+      },
+      routeSegments: ["api", "status"],
+    };
+
+    for (const method of ["TRACE", "TRACK", "CONNECT"]) {
+      let clearCount = 0;
+      const response = await dispatchAppRouteHandler({
+        cleanPathname: "/api/status",
+        clearRequestContext() {
+          clearCount += 1;
+        },
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: false,
+        async isrGet() {
+          throw new Error(`${method} should not read route cache`);
+        },
+        isrRouteKey(pathname) {
+          return "route:" + pathname;
+        },
+        async isrSet() {
+          throw new Error(`${method} should not write route cache`);
+        },
+        middlewareContext: {
+          headers: new Headers([["x-middleware", "present"]]),
+          status: null,
+        },
+        middlewareRequestHeaders: null,
+        params: {},
+        request: {
+          headers: new Headers(),
+          method,
+          url: "https://example.com/api/status",
+        } as unknown as Request,
+        route,
+        scheduleBackgroundRegeneration() {
+          throw new Error(`${method} should not schedule regeneration`);
+        },
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBeNull();
+      expect(response.headers.get("x-middleware")).toBe("present");
+      await expect(response.text()).resolves.toBe("");
+      expect(clearCount).toBe(1);
+    }
+  });
+
+  it("returns 405 for Fetch-forbidden methods on dynamicParams = false routes without checking generateStaticParams", async () => {
+    const generateStaticParams = vi.fn(async () => [{ id: "known" }]);
+    const route = {
+      dynamicParams: false,
+      pattern: "/api/items/:id",
+      routeHandler: {
+        GET() {
+          throw new Error("GET should not run for Fetch-forbidden methods");
+        },
+        generateStaticParams,
+      },
+      routeSegments: ["api", "items", "[id]"],
+    };
+
+    for (const method of ["TRACE", "TRACK", "CONNECT"]) {
+      let clearCount = 0;
+      const response = await dispatchAppRouteHandler({
+        cleanPathname: "/api/items/unlisted",
+        clearRequestContext() {
+          clearCount += 1;
+        },
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        async isrGet() {
+          throw new Error(`${method} should not read route cache`);
+        },
+        isrRouteKey(pathname) {
+          return "route:" + pathname;
+        },
+        async isrSet() {
+          throw new Error(`${method} should not write route cache`);
+        },
+        middlewareContext: {
+          headers: new Headers([["x-middleware", "present"]]),
+          status: null,
+        },
+        middlewareRequestHeaders: null,
+        params: { id: "unlisted" },
+        request: {
+          headers: new Headers(),
+          method,
+          url: "https://example.com/api/items/unlisted",
+        } as unknown as Request,
+        route,
+        scheduleBackgroundRegeneration() {
+          throw new Error(`${method} should not schedule regeneration`);
+        },
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBeNull();
+      expect(response.headers.get("x-middleware")).toBe("present");
+      await expect(response.text()).resolves.toBe("");
+      expect(clearCount).toBe(1);
+    }
+
+    expect(generateStaticParams).not.toHaveBeenCalled();
+  });
+
   it("handles framework-generated OPTIONS responses and unsupported methods at the dispatch boundary", async () => {
     const route = {
       pattern: "/api/demo",
