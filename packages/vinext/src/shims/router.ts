@@ -3918,6 +3918,11 @@ async function performNavigation(
  * Ported from Next.js: `packages/next/src/client/page-loader.ts` `prefetch`
  * (the data + chunk parallel prefetch shape).
  */
+/** `url` as a basePath-free local URL, or `null` when it is external. */
+function toLocalPrefetchUrl(url: string): string | null {
+  return isAbsoluteOrProtocolRelativeUrl(url) ? toSameOriginAppPath(url, __basePath) : url;
+}
+
 async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions): Promise<void> {
   if (typeof document === "undefined") return;
 
@@ -3925,18 +3930,17 @@ async function prefetchUrl(url: string, as?: string, options?: PrefetchOptions):
   let locale = options?.locale;
   // Like Next.js `prefetch()`, `locale: false` strips the locale from `url`
   // and `as`, and prefetches for the locale `as` carried (or the default one).
-  // Only relative URLs are rewritten, so an absolute URL keeps its origin.
-  if (
-    locale === false &&
-    window.__VINEXT_LOCALES__?.length &&
-    !isAbsoluteOrProtocolRelativeUrl(url) &&
-    !isAbsoluteOrProtocolRelativeUrl(displayUrl)
-  ) {
-    const asPathname = getRelativeUrlPathname(displayUrl);
+  // Its `parseRelativeUrl` reads a same-origin absolute URL as relative; an
+  // external URL is left as it is.
+  const locales = window.__VINEXT_LOCALES__;
+  const localUrl = locale === false && locales?.length ? toLocalPrefetchUrl(url) : null;
+  const localDisplayUrl = localUrl === null ? null : toLocalPrefetchUrl(displayUrl);
+  if (locales && localUrl !== null && localDisplayUrl !== null) {
+    const asPathname = getRelativeUrlPathname(localDisplayUrl);
     const detectedLocale =
-      asPathname === null ? undefined : getLocalePathPrefix(asPathname, window.__VINEXT_LOCALES__);
-    url = removeNavigationLocalePrefix(url);
-    displayUrl = removeNavigationLocalePrefix(displayUrl);
+      asPathname === null ? undefined : getLocalePathPrefix(asPathname, locales);
+    url = removeNavigationLocalePrefix(localUrl);
+    displayUrl = removeNavigationLocalePrefix(localDisplayUrl);
     locale = detectedLocale ?? window.__VINEXT_DEFAULT_LOCALE__;
   }
   // Mark the `as` URL on `components` when the App Router prefetch manifest

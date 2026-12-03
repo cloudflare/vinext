@@ -26454,6 +26454,8 @@ describe("Pages Router _next/data client navigation", () => {
   it.each([
     ["/ssg", { locale: "fr" as const }],
     ["/fr/ssg", { locale: false as const }],
+    // Next.js's `parseRelativeUrl` reads a same-origin absolute URL as relative
+    ["http://localhost/fr/ssg", { locale: false as const }],
   ])(
     "prefetches SSG data for the locale passed to Router.prefetch (as %s)",
     async (as, options) => {
