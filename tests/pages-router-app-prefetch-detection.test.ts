@@ -537,6 +537,23 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/modal"]).toEqual({ __appRouter: true });
   });
 
+  it("marks a path whose locale-qualified form is a static App route", async () => {
+    const fakeWindow = installModalApp();
+    fakeWindow.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      // app/fr/dashboard/page.js
+      { canPrefetchLoadingShell: false, patternParts: ["fr", "dashboard"], isDynamic: false },
+    ];
+    fakeWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    fakeWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    (fakeWindow as FakeWindow & { __VINEXT_LOCALE__?: string }).__VINEXT_LOCALE__ = "en";
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/dashboard", "/dashboard", { locale: "fr" });
+
+    // `_bfl` checks `addLocale(as, locale)` too.
+    expect(Router.components["/fr/dashboard"]).toEqual({ __appRouter: true });
+  });
+
   it("marks the `as` path when a config rewrite resolves it to a flagged route", async () => {
     installModalApp();
     const Router = (await import("../packages/vinext/src/shims/router.js")).default;
