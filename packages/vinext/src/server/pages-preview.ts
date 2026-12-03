@@ -94,7 +94,7 @@ function normalizeSetCookie(value: string | number | boolean | string[] | undefi
 // Next.js signs the encrypted preview data as an HS256 JWT whose claims are
 // `{ data, iat, exp? }` (server/api-utils/node/api-resolver.ts setPreviewData,
 // fast-jwt in 16.4, jsonwebtoken in 16.2). `exp` is `iat` plus the cookie's
-// maxAge, and the token is rejected once `exp` is reached.
+// maxAge, and the token is rejected once the current time is past `exp`.
 const PREVIEW_TOKEN_HEADER = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
   "base64url",
 );
