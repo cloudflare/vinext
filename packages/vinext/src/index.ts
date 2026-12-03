@@ -3778,6 +3778,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_APP_NAV_FAIL_HANDLING"] = JSON.stringify(
           nextConfig.appNavFailHandling,
         );
+        // Raw boolean, as Next.js's define-env emits it: the opt-in
+        // per-branch metadata resolution for parallel routes.
+        defines["process.env.__NEXT_PARALLEL_ROUTE_METADATA"] = JSON.stringify(
+          nextConfig.parallelRouteMetadata,
+        );
         defines["process.env.__NEXT_TEST_MODE"] = JSON.stringify(
           process.env.__NEXT_TEST_MODE ?? false,
         );

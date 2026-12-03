@@ -2991,3 +2991,261 @@ describe("app page head resolution", () => {
     ).rejects.toThrow("slot metadata failed");
   });
 });
+
+// Ported from Next.js: test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts
+// Next.js 16.4's opt-in `experimental.parallelRouteMetadata` resolves each
+// branch on its own and shows one branch's head.
+// https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+describe("app page head resolution with parallelRouteMetadata", () => {
+  type HeadModule = Record<string, unknown>;
+  type SlotOptions = {
+    configLayouts?: HeadModule[];
+    configLayoutTreePositions?: number[];
+    layout?: HeadModule;
+    page: HeadModule;
+    pageTreePosition: number;
+    routeSegments: string[];
+  };
+
+  function prepareParallelHead(options: {
+    layouts: HeadModule[];
+    page: HeadModule | null;
+    parallelRouteMetadata?: boolean;
+    routeSegments: string[];
+    slots: Record<string, SlotOptions>;
+  }) {
+    const layoutTreePositions = options.layouts.map((_, index) => index);
+    const ownerTreePosition = options.layouts.length - 1;
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs<HeadModule>({
+      layoutTreePositions,
+      params: {},
+      routeSegments: options.routeSegments,
+      slots: Object.fromEntries(
+        Object.entries(options.slots).map(([name, slot]) => [
+          name,
+          { ...slot, layoutIndex: ownerTreePosition, name, ownerTreePosition },
+        ]),
+      ),
+    }).map((input) => input.head);
+    return prepareAppPageHead<HeadModule>({
+      layoutModules: options.layouts,
+      layoutTreePositions,
+      metadataRoutes: [],
+      pageModule: options.page,
+      parallelRouteMetadata: options.parallelRouteMetadata ?? true,
+      parallelRoutes,
+      params: {},
+      routePath: `/${options.routeSegments.join("/")}`,
+      routeSegments: options.routeSegments,
+    });
+  }
+
+  const conflict = (parallelRouteMetadata: boolean) =>
+    prepareParallelHead({
+      layouts: [{}, {}],
+      page: { metadata: { title: "children title" } },
+      parallelRouteMetadata,
+      routeSegments: ["parallel-routes", "metadata-conflict"],
+      slots: {
+        bar: {
+          layout: {},
+          page: { metadata: { title: "bar slot title" } },
+          pageTreePosition: 1,
+          routeSegments: ["metadata-conflict"],
+        },
+        foo: {
+          layout: {},
+          page: { metadata: { title: "foo slot title" } },
+          pageTreePosition: 1,
+          routeSegments: ["metadata-conflict"],
+        },
+      },
+    });
+
+  it("prefers children when it defines metadata", async () => {
+    // "should prefer children when it defines metadata"
+    await expect(conflict(true).metadata).resolves.toMatchObject({ title: "children title" });
+    // Without the flag, every branch merges in loader-tree order, as Next.js's
+    // default resolver does, so the last slot's title wins.
+    await expect(conflict(false).metadata).resolves.toMatchObject({ title: "foo slot title" });
+  });
+
+  it("prefers a named slot when children does not define metadata", async () => {
+    const prepared = prepareParallelHead({
+      layouts: [{}, {}],
+      page: {},
+      routeSegments: ["parallel-routes", "metadata-slot-only"],
+      slots: {
+        bar: {
+          page: { metadata: { title: "slot title" } },
+          pageTreePosition: 1,
+          routeSegments: ["metadata-slot-only"],
+        },
+      },
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "slot title" });
+  });
+
+  it("prefers the deeper named slot, then the first slot name", async () => {
+    // "should prefer the deeper named slot metadata" and "should use lexical
+    // slot order to break depth ties"
+    const deepest = prepareParallelHead({
+      layouts: [{}, {}],
+      page: null,
+      routeSegments: ["metadata-selection", "deepest"],
+      slots: {
+        bar: {
+          page: { metadata: { title: "bar shallower title" } },
+          pageTreePosition: 1,
+          routeSegments: ["deepest"],
+        },
+        foo: {
+          configLayouts: [{}],
+          configLayoutTreePositions: [1],
+          page: { metadata: { title: "foo deeper title" } },
+          pageTreePosition: 2,
+          routeSegments: ["(deeper)", "deepest"],
+        },
+      },
+    });
+    const lexical = prepareParallelHead({
+      layouts: [{}, {}],
+      page: null,
+      routeSegments: ["metadata-selection", "lexical"],
+      slots: {
+        bar: {
+          page: { metadata: { title: "bar lexical title" } },
+          pageTreePosition: 1,
+          routeSegments: ["lexical"],
+        },
+        foo: {
+          page: { metadata: { title: "foo lexical title" } },
+          pageTreePosition: 1,
+          routeSegments: ["lexical"],
+        },
+      },
+    });
+    await expect(deepest.metadata).resolves.toMatchObject({ title: "foo deeper title" });
+    await expect(lexical.metadata).resolves.toMatchObject({ title: "bar lexical title" });
+  });
+
+  it("starts every branch's generators before their parent resolves", async () => {
+    // "should start generators in every branch before their parent resolves"
+    const started = new Set<string>();
+    const waiters = new Map<string, () => void>();
+    const mark = (name: string) => {
+      started.add(name);
+      waiters.get(name)?.();
+    };
+    const waitFor = (name: string) =>
+      started.has(name)
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => waiters.set(name, resolve));
+    const prepared = prepareParallelHead({
+      layouts: [
+        {},
+        {
+          async generateMetadata() {
+            await Promise.all([waitFor("children"), waitFor("slot")]);
+            return { description: "parallel generators started eagerly" };
+          },
+        },
+      ],
+      page: {
+        generateMetadata() {
+          mark("children");
+          return { title: "eager children title" };
+        },
+      },
+      routeSegments: ["eager-generation"],
+      slots: {
+        slot: {
+          page: {
+            generateMetadata() {
+              mark("slot");
+              return { title: "eager slot title" };
+            },
+          },
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+      },
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({
+      description: "parallel generators started eagerly",
+      title: "eager children title",
+    });
+  });
+
+  it("keeps an unrendered slot's errors in its own outlet", async () => {
+    // "should ignore metadata errors from unrendered slots". The page beside
+    // the layout takes no title template from it.
+    const slotError = new Error("unrendered slot metadata error");
+    const viewportError = new Error("unrendered slot viewport error");
+    const prepared = prepareParallelHead({
+      layouts: [
+        {},
+        { metadata: { title: { default: "conditional layout title", template: "[%s]" } } },
+      ],
+      page: { metadata: { title: "conditional children title" } },
+      routeSegments: ["conditional-slot"],
+      slots: {
+        error: {
+          page: {
+            async generateMetadata() {
+              await Promise.resolve();
+              throw slotError;
+            },
+          },
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+        viewportError: {
+          page: {
+            async generateViewport() {
+              await Promise.resolve();
+              throw viewportError;
+            },
+          },
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+      },
+    });
+    await expect(prepared.metadata).resolves.toMatchObject({
+      title: "conditional children title",
+    });
+    await expect(prepared.viewport).resolves.toBeTruthy();
+    await expect(prepared.routeErrors).resolves.toBeNull();
+    expect(prepared.slotErrors).toHaveLength(2);
+    await expect(prepared.slotErrors?.[0]).rejects.toBe(slotError);
+    await expect(prepared.slotErrors?.[1]).rejects.toBe(viewportError);
+  });
+
+  it("fails every branch's outlet with an error from the layouts they share", async () => {
+    const layoutError = new Error("shared layout error");
+    const prepared = prepareParallelHead({
+      layouts: [
+        {
+          generateMetadata() {
+            throw layoutError;
+          },
+        },
+        {},
+      ],
+      page: { metadata: { title: "children title" } },
+      routeSegments: ["parallel-routes", "metadata-conflict"],
+      slots: {
+        bar: {
+          page: { metadata: { title: "bar slot title" } },
+          pageTreePosition: 1,
+          routeSegments: ["metadata-conflict"],
+        },
+      },
+    });
+    await expect(prepared.metadata).rejects.toBe(layoutError);
+    await expect(prepared.routeErrors).rejects.toBe(layoutError);
+    await expect(prepared.slotErrors?.[0]).rejects.toBe(layoutError);
+  });
+});
