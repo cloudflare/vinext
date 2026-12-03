@@ -412,8 +412,11 @@ export type NextConfig = {
   output?: "export" | "standalone";
   /** File extensions treated as routable pages/routes (Next.js pageExtensions) */
   pageExtensions?: string[];
+  /** The workspace root file tracing (and Turbopack) start from. */
+  outputFileTracingRoot?: string;
   /** Turbopack-compatible module resolution options. */
   turbopack?: {
+    root?: string;
     resolveAlias?: Record<string, unknown>;
     resolveExtensions?: string[];
     [key: string]: unknown;
@@ -571,6 +574,12 @@ export type ResolvedNextConfig = {
   skipProxyUrlNormalize: boolean;
   typescript: { tsconfigPath?: string };
   output: "" | "export" | "standalone";
+  /**
+   * The configured workspace root: `outputFileTracingRoot`, else
+   * `turbopack.root`, made absolute. Unset when neither is configured; Next.js
+   * then infers it (see `utils/find-root.ts`).
+   */
+  outputFileTracingRoot: string | undefined;
   pageExtensions: string[];
   resolveExtensions: string[] | null;
   serverResolveExtensions: string[] | null;
@@ -2019,6 +2028,7 @@ export async function resolveNextConfig(
       skipProxyUrlNormalize: false,
       typescript: {},
       output: "",
+      outputFileTracingRoot: undefined,
       pageExtensions: normalizePageExtensions(),
       resolveExtensions: null,
       serverResolveExtensions: null,
@@ -2383,6 +2393,11 @@ export async function resolveNextConfig(
   const pageExtensions = normalizePageExtensions(config.pageExtensions);
   const experimentalTurbo = readOptionalRecord(experimental?.turbo);
   const turbopack = readOptionalRecord(config.turbopack);
+  // Next.js resolves a relative root against the working directory and prefers
+  // `outputFileTracingRoot` when both are set.
+  const configuredRoot =
+    readOptionalString(config.outputFileTracingRoot) || readOptionalString(turbopack?.root);
+  const outputFileTracingRoot = configuredRoot ? path.resolve(configuredRoot) : undefined;
   const resolveExtensions = Array.isArray(turbopack?.resolveExtensions)
     ? readStringArray(turbopack.resolveExtensions)
     : Array.isArray(experimentalTurbo?.resolveExtensions)
@@ -2457,6 +2472,7 @@ export async function resolveNextConfig(
         ? { tsconfigPath: config.typescript.tsconfigPath }
         : {},
     output: output === "export" || output === "standalone" ? output : "",
+    outputFileTracingRoot,
     pageExtensions,
     resolveExtensions: resolveExtensions ?? webpackProbe.resolveExtensions,
     serverResolveExtensions: resolveExtensions ?? webpackProbe.serverResolveExtensions,

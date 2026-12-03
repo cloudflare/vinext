@@ -184,6 +184,37 @@ describe("vinext:import-meta-url plugin", () => {
     expect(result?.code).toContain(`"file:///ROOT/pages/index.tsx"`);
   });
 
+  it("names a client module from the workspace root, like Turbopack", () => {
+    // Ported from Next.js: test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+    // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+    const capability = createImportMetaUrlPlugin({
+      getRoot: () => linkedRoot,
+      getWorkspaceRoot: () => tmpDir,
+    });
+    const result = unwrapHook(capability.vitePlugin.transform).call(
+      { environment: { name: "client", mode: "build", config: { consumer: "client" } } },
+      `export const url = import.meta.url;\n`,
+      pagePath,
+    );
+
+    expect(result?.code).toContain(`"file:///ROOT/real-app/pages/index.tsx"`);
+  });
+
+  it("percent-encodes each segment of the client source URL, like Turbopack", async () => {
+    const encodedPath = path.join(realRoot, "app", "[slug]", "with space.ts");
+    await fsp.mkdir(path.dirname(encodedPath), { recursive: true });
+    await fsp.writeFile(encodedPath, `export const url = import.meta.url;\n`);
+    const source = `export const url = import.meta.url;\n`;
+
+    expect(rewriteImportMetaUrl(source, encodedPath, realRoot, "client")?.code).toContain(
+      `"file:///ROOT/app/%5Bslug%5D/with%20space.ts"`,
+    );
+    // The server keeps the real file URL, which pathToFileURL encodes.
+    expect(rewriteImportMetaUrl(source, encodedPath, realRoot, "server")?.code).toContain(
+      JSON.stringify(pathToFileURL(fs.realpathSync.native(encodedPath)).href),
+    );
+  });
+
   it("preserves the real server source file URL", () => {
     const result = rewriteImportMetaUrl(
       `export const url = import.meta.url;\n`,
