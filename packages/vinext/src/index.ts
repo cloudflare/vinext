@@ -8754,8 +8754,9 @@ export const loadServerActionClient = ${
       },
     },
     // Like next build and next dev (webpack and Turbopack), a Sass file
-    // compiled without `sass` installed fails with Next's install message
-    // rather than Vite's preprocessor error.
+    // compiled when no Sass implementation Vite can load (`sass-embedded` or
+    // `sass`) is installed fails with Next's install message rather than
+    // Vite's preprocessor error.
     (() => {
       const sassInstalled = createSassInstallGate(() => isSassInstalled(root));
       return {
