@@ -72,8 +72,38 @@ describe("proxy runtime segment config", () => {
       'const r = "edge";\nexport default function () {}\nexport const runtime = r;',
     ],
     ["a non-const export", 'export default function () {}\nexport let runtime = "edge";'],
+    // extractExportedConstValue keeps the last value of a repeated key.
+    [
+      "a runtime overridden by a later undefined",
+      'export default function () {}\nexport const config = { runtime: "nodejs", runtime: undefined };',
+    ],
+    [
+      "an edge runtime overridden by a later undefined",
+      'export default function () {}\nexport const config = { runtime: "edge", runtime: undefined };',
+    ],
   ])("accepts %s", (_name, source) => {
     expect(() => validateBuild(source)).not.toThrow();
+  });
+
+  it("rejects a runtime set by a later repeated key", () => {
+    expect(() =>
+      validateBuild(
+        'export default function () {}\nexport const config = { runtime: undefined, runtime: "nodejs" };',
+      ),
+    ).toThrow(NODE_RUNTIME_MESSAGE);
+  });
+
+  // NextRuntime::Edge has `#[serde(alias = "experimental-edge")]`, and
+  // Turbopack rejects any config.runtime entry that parses to it.
+  it.each([
+    ["experimental-edge", '{ runtime: "experimental-edge" }'],
+    ["edge before a later runtime", '{ runtime: "edge", runtime: "nodejs" }'],
+  ])("reports Turbopack's issue for config.runtime %s", (_name, config) => {
+    expect(() =>
+      validateBuild(`export default function () {}\nexport const config = ${config};`),
+    ).toThrow(
+      "./proxy.ts:2:14\nError: Next.js can't recognize the exported `config` field in route. Proxy does not support Edge runtime.\n",
+    );
   });
 
   it("accepts a runtime config in middleware.ts and in dev", () => {

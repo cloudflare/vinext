@@ -56,23 +56,38 @@ export function hasValidMiddlewareModuleExport(
 }
 
 type ProxyRuntimeConfig = {
-  /** `config` for `export const config = { runtime }`, else `runtime`. */
-  exportName: "config" | "runtime";
-  runtime: string;
-  /** Offset of the exported binding's name. */
-  start: number;
+  /**
+   * Whether a `config.runtime` entry names the Edge runtime (`edge`, or its
+   * `experimental-edge` alias), which Turbopack rejects while compiling.
+   */
+  configNamesEdge: boolean;
+  /** Offset of the `config` binding's name, where Turbopack reports it. */
+  configStart: number;
 };
+
+const EDGE_RUNTIMES = new Set(["edge", "experimental-edge"]);
+
+/** The value of a static string or `undefined`; `false` when it isn't static. */
+function staticRuntimeValue(node: ESTree.Node | null): string | null | false {
+  if (node?.type === "Identifier" && node.name === "undefined") return null;
+  return staticStringValue(node) ?? false;
+}
 
 /**
  * Find a `runtime` segment config in a proxy file, as Next.js reads it in
- * getPagesPageStaticInfo (build/analysis/get-page-static-info.ts):
- * `export const runtime = "..."` or `export const config = { runtime: "..." }`
- * with a static string. Like Next's extractExportedConstValue, only `export
- * const` declarations count. Values Next can't read statically are left
- * alone: Next reports those with a different error, so skipping them can only
- * reject less than Next does.
+ * getPagesPageStaticInfo (build/analysis/get-page-static-info.ts): the
+ * runtime is `export const runtime`, else `config.runtime`, with the last
+ * `runtime` key of the object winning like extractExportedConstValue. Only
+ * `export const` declarations with static values count. Values Next can't
+ * read statically are left alone: Next reports those with a different error,
+ * so skipping them can only reject less than Next does.
  */
 function findProxyRuntimeConfig(ast: ESTree.Program): ProxyRuntimeConfig | null {
+  let runtime: string | null = null;
+  let configRuntime: string | null = null;
+  let configNamesEdge = false;
+  let configStart = 0;
+
   for (const statement of ast.body) {
     if (statement.type !== "ExportNamedDeclaration") continue;
     const declaration = statement.declaration;
@@ -82,28 +97,33 @@ function findProxyRuntimeConfig(ast: ESTree.Program): ProxyRuntimeConfig | null 
       const name = getAstName(declarator.id);
       const init = unwrapExpression(declarator.init);
       if (name === "runtime") {
-        const runtime = staticStringValue(init);
-        if (runtime !== null) {
-          return { exportName: "runtime", runtime, start: declarator.id.start };
-        }
+        runtime = staticStringValue(init);
       }
-      if (name === "config" && init?.type === "ObjectExpression") {
-        for (const property of init.properties) {
-          if (property.type !== "Property" || property.computed) continue;
-          const key =
-            property.key.type === "Identifier"
-              ? property.key.name
-              : staticStringValue(property.key);
-          if (key !== "runtime") continue;
-          const runtime = staticStringValue(unwrapExpression(property.value));
-          if (runtime !== null) {
-            return { exportName: "config", runtime, start: declarator.id.start };
-          }
+      if (name !== "config" || init?.type !== "ObjectExpression") continue;
+
+      configStart = declarator.id.start;
+      for (const property of init.properties) {
+        // Next can't read a spread, so it ignores the whole object.
+        if (property.type !== "Property" || property.computed) {
+          configRuntime = null;
+          break;
         }
+        const key =
+          property.key.type === "Identifier" ? property.key.name : staticStringValue(property.key);
+        if (key !== "runtime") continue;
+        const value = staticRuntimeValue(unwrapExpression(property.value));
+        if (value === false) {
+          configRuntime = null;
+          break;
+        }
+        configRuntime = value;
+        if (value !== null && EDGE_RUNTIMES.has(value)) configNamesEdge = true;
       }
     }
   }
-  return null;
+
+  if ((runtime ?? configRuntime) === null) return null;
+  return { configNamesEdge, configStart };
 }
 
 function lineAndColumn(source: string, offset: number): string {
@@ -117,7 +137,8 @@ function lineAndColumn(source: string, offset: number): string {
  * The error `next build` raises for a `runtime` segment config in a proxy
  * file. Both bundlers reject every runtime value after compiling
  * (getPagesPageStaticInfo, called from build/index.ts), with the message
- * below. For `config = { runtime: "edge" }`, Turbopack, the default bundler,
+ * below. For `config = { runtime: "edge" }` (or its `experimental-edge`
+ * alias), Turbopack, the default bundler,
  * fails earlier while compiling (`ParseSegmentMode::Proxy` in
  * crates/next-core/src/segment_config.rs) and prints its own issue: the file
  * and position, then the severity and title, then the description and docs
@@ -129,9 +150,9 @@ function createProxyRuntimeConfigBuildError(
   config: ProxyRuntimeConfig,
 ): Error {
   const displayPath = middlewareDisplayPath(filePath);
-  if (config.exportName === "config" && config.runtime === "edge") {
+  if (config.configNamesEdge) {
     return new Error(
-      `${displayPath}:${lineAndColumn(source, config.start)}\n` +
+      `${displayPath}:${lineAndColumn(source, config.configStart)}\n` +
         "Error: Next.js can't recognize the exported `config` field in route. Proxy does not support Edge runtime.\n" +
         "The exported configuration object in a source file needs to have a very specific format from which some properties can be statically parsed at compiled-time.\n" +
         "https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config",
