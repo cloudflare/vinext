@@ -70,9 +70,9 @@ type BuildAppRscManifestCodeOptions = {
 };
 
 /**
- * A slot sub-route whose `children` nothing matches renders Next.js's
- * built-in parallel route default, which calls notFound(), when that layout
- * has a `children` slot: always without
+ * A slot sub-route or layout-only route whose `children` nothing matches
+ * renders Next.js's built-in parallel route default, which calls notFound(),
+ * when that layout has a `children` slot: always without
  * `experimental.explicitParallelRouteChildren`, and with it only when ordinary
  * route content declares `children`. Otherwise its children render nothing.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
@@ -81,15 +81,17 @@ function withParallelRouteDefaultChildren(
   route: AppRoute,
   explicitParallelRouteChildren: boolean,
 ): AppRoute {
+  if (route.pagePath || route.routePath) return route;
   const childrenSlot = route.childrenSlot;
-  if (
-    route.pagePath ||
-    !childrenSlot?.synthetic ||
-    childrenSlot.state !== "unmatched" ||
-    (explicitParallelRouteChildren && !childrenSlot.declared)
-  ) {
+  if (childrenSlot) {
+    if (!childrenSlot.synthetic || childrenSlot.state !== "unmatched") return route;
+  } else if (!route.parallelSlots.some((slot) => slot.pagePath)) {
+    // A layout-only route is a Next.js route only where a slot's own page
+    // matches its URL.
     return route;
   }
+  const declared = childrenSlot ? childrenSlot.declared === true : route.childrenDeclared === true;
+  if (explicitParallelRouteChildren && !declared) return route;
   return { ...route, pagePath: resolveShimRuntimeModule("parallel-route-default") };
 }
 

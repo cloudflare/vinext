@@ -49,6 +49,29 @@ describe("explicitParallelRouteChildren (default)", () => {
     expect(html).not.toContain('id="sidebar"');
   });
 
+  // A layout whose slot page matches its own URL, with no page of its own.
+  it("renders an undeclared layout-only route's slot page without a children fallback", async () => {
+    const res = await fetch(`${baseUrl}/layout-only`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="layout-only-panel"');
+    expect(html).not.toContain('id="children-not-found"');
+  });
+
+  it("renders not-found for a layout-only route whose children slot is declared", async () => {
+    const res = await fetch(`${baseUrl}/layout-declared`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="layout-declared-panel"');
+
+    const other = await fetch(`${baseUrl}/layout-declared/other`);
+    expect(other.status).toBe(200);
+    expect(await other.text()).toContain('id="layout-declared-other"');
+  });
+
   it("still renders a declared children slot's own page", async () => {
     const res = await fetch(`${baseUrl}/declared/other`);
     const html = await res.text();
@@ -82,5 +105,16 @@ describe("explicitParallelRouteChildren: false", () => {
     expect(html).toContain('id="children-not-found"');
     expect(html).not.toContain('id="left"');
     expect(html).not.toContain('id="right"');
+  });
+
+  // Next.js 16.2 gives every layout `children`, so a layout-only route renders
+  // the built-in default too (resolveAdjacentParallelSegments).
+  it("keeps the legacy missing-children fallback for a layout-only route", async () => {
+    const res = await fetch(`${baseUrl}/layout-only`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="layout-only-panel"');
   });
 });

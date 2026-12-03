@@ -212,6 +212,12 @@ export type AppRoute = {
     declared?: true;
   };
   /**
+   * Set on a layout-only route (a layout whose slot page matches its own URL,
+   * with no page or default of its own) whose directory declares ordinary
+   * route content, as `childrenSlot.declared` does for a slot sub-route.
+   */
+  childrenDeclared?: true;
+  /**
    * Interception markers not wrapped in an `@slot` directory.
    * On soft-nav, the intercepting page replaces the entire page response.
    * Empty array when there are no sibling-style interception markers.
@@ -1120,6 +1126,13 @@ export async function buildAppRouteGraph(
       continue;
     }
 
+    if (
+      route.pagePath === null &&
+      route.parallelSlots.some((slot) => slot.pagePath) &&
+      hasDeclaredChildrenSlot(routeDir, scanMatcher)
+    ) {
+      route.childrenDeclared = true;
+    }
     routes.push(route);
     routePatterns.add(route.pattern);
   }
