@@ -88,6 +88,18 @@ function addMarkerLocale(path: string, locale: string | undefined): string {
 }
 
 /**
+ * Port of Next.js's `removeLocale` (`client/remove-locale.ts`): strips the
+ * `locale` prefix from `path` when it has one.
+ */
+function removeMarkerLocale(path: string, locale: string | undefined): string {
+  if (!locale) return path;
+  const lower = path.toLowerCase();
+  const prefix = `/${locale.toLowerCase()}`;
+  if (lower === prefix) return "/";
+  return lower.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path;
+}
+
+/**
  * Key under which a prefetch stores the `{ __appRouter: true }` marker, and
  * under which a navigation looks it up again.
  *
@@ -190,8 +202,9 @@ async function matchesClientRouterFilter(
  * Record `components[key] = { __appRouter: true }` on the shared Pages Router
  * map when the prefetched `as` URL is an App Router route, or matches Next.js's
  * client router filter (see `client-router-filter.ts`), directly or after a
- * config rewrite. `href` is the browser URL, with the basePath. No-op without
- * App routes or when the URL is external.
+ * config rewrite. `href` is the `as` URL with the basePath and, as Next.js's
+ * Link passes it to `prefetch()`, without the locale the Link renders: that
+ * goes in `locale`. No-op without App routes or when the URL is external.
  *
  * As in Next.js, an existing entry under the key is never replaced. Next.js
  * keeps the route info of every rendered Pages route under its route, so the
@@ -231,13 +244,20 @@ export async function markAppRouteDetectedOnPrefetch(
   const { resolveHybridClientRewrite, resolveHybridClientRouteOwner } =
     await import("./hybrid-client-route-owner.js");
   if (resolveHybridClientRouteOwner(href, basePath) !== "app") {
-    const rewrite = resolveHybridClientRewrite(href, basePath);
+    // Like Next.js's `prefetch()`, rewrites see `as` with the current locale,
+    // which is removed from the result again.
+    const currentLocale = locales?.length ? window.__VINEXT_LOCALE__ : undefined;
+    const rewriteUrl = new URL(href, window.location.href);
+    rewriteUrl.pathname = restoreBasePath(addMarkerLocale(pathname, currentLocale), basePath);
+    const rewrite = resolveHybridClientRewrite(rewriteUrl.pathname + rewriteUrl.search, basePath);
     // Next.js's `prefetch()` returns before `_bfl` when a rewrite sends `as`
     // to an external URL. The client can't tell those apart from rewrites
     // with server-only conditions, so it skips both.
     if (rewrite?.kind === "document") return;
-    const resolvedPathname =
+    const rewrittenPathname =
       rewrite === null ? null : resolveSameOriginPathname(rewrite.href, basePath);
+    const resolvedPathname =
+      rewrittenPathname === null ? null : removeMarkerLocale(rewrittenPathname, currentLocale);
     if (!(await matchesClientRouterFilter([pathname, resolvedPathname], locale, basePath))) {
       return;
     }

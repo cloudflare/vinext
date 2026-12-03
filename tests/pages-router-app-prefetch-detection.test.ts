@@ -617,6 +617,30 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     expect(Router.components["/pretty"]).toEqual({ __appRouter: true });
   });
 
+  it("matches a config rewrite against `as` with the current locale", async () => {
+    const fakeWindow = installModalApp();
+    fakeWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    fakeWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    (fakeWindow as FakeWindow & { __VINEXT_LOCALE__?: string }).__VINEXT_LOCALE__ = "fr";
+    // `{ source: "/pretty", destination: "/modal" }` with i18n
+    (fakeWindow as FakeWindow & Record<string, unknown>).__VINEXT_CLIENT_REWRITES__ = {
+      afterFiles: [
+        {
+          source: "/:nextInternalLocale(en|fr)/pretty",
+          destination: "/:nextInternalLocale/modal",
+        },
+      ],
+      beforeFiles: [],
+      fallback: [],
+    };
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/pretty");
+
+    // `prefetch()` rewrites `/fr/pretty` to `/fr/modal` and checks `/modal`.
+    expect(Router.components["/fr/pretty"]).toEqual({ __appRouter: true });
+  });
+
   it("does not mark the route of the current page", async () => {
     const fakeWindow = installModalApp();
     // loaded at /pretty through the rewrite: the route is /modal
