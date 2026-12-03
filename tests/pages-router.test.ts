@@ -4613,6 +4613,54 @@ describe("Pages Router unmatched API fallback rewrites", () => {
   }, 120000);
 });
 
+// Ported from Next.js: test/e2e/app-document-import-order/app-document-import-order.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-document-import-order/app-document-import-order.test.ts
+describe("Pages Router root component import order", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-root-import-order");
+  const outDir = path.join(fixtureDir, "dist");
+
+  afterAll(() => {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  async function sideEffectCalls(baseUrl: string): Promise<string[]> {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
+  }
+
+  it("imports _document, then _app, then the page in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(fixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("imports _document, then _app, then the page in production", async () => {
+    await buildPagesFixtureToOutDir(fixtureDir, outDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      expect(await sideEffectCalls(`http://127.0.0.1:${address.port}`)).toEqual([
+        "_document",
+        "_app",
+        "page",
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+});
+
 describe("Virtual server entry generation", () => {
   it("generates valid JavaScript for the server entry", async () => {
     // Create a minimal server just to access the plugin's virtual module

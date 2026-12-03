@@ -938,17 +938,18 @@ export function createSSRHandler(
           }
         }
 
-        // Match Next.js loadComponents: resolve the page, _app, and _document
-        // beneath one findPageComponents span before data methods run.
+        // Match Next.js loadComponents: resolve _document, _app, and the page,
+        // in that order so their module side effects do too, beneath one
+        // findPageComponents span before data methods run.
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const pageModule = await importModule(runner, route.filePath);
-            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
             const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
             const docModule = docFilePath
               ? ((await runner.import(docFilePath)) as Record<string, unknown>)
               : null;
+            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
+            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+            const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
               // oxlint-disable-next-line typescript/no-explicit-any
@@ -1974,11 +1975,11 @@ async function renderErrorPage(
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
-          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
-          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
           const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
           const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
+          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
+          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
             // oxlint-disable-next-line typescript/no-explicit-any

@@ -476,25 +476,28 @@ import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } 
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
 
-  const specialModuleInitializers = instrumentationPath
+  const rootModuleInitializers = instrumentationPath
     ? [
-        appFilePath
-          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
-          : "",
         docFilePath
           ? `({ default: DocumentComponent } = await import(${JSON.stringify(docFilePath)}));`
           : "",
-        `ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`,
+        appFilePath
+          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
+          : "",
       ].filter(Boolean)
     : [];
+  const errorModuleInitializer = instrumentationPath
+    ? `ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`
+    : "";
   const instrumentationInitCode = instrumentationPath
     ? `let __applicationInitialization;
 async function __initializeApplication() {
   await __ensureInstrumentationRegistered(_instrumentation, ${JSON.stringify(instrumentationPath)});
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
+  ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
   ${apiImportInitializers.join("\n  ")}
-  ${specialModuleInitializers.join("\n  ")}
+  ${errorModuleInitializer}
   ${pageRoutes.map((_, index) => `pageRoutes[${index}].module = page_${index};`).join("\n  ")}
   ${apiRoutes.map((_, index) => `apiRoutes[${index}].module = api_${index};`).join("\n  ")}
   _errorPageRoute.module = ErrorPageModule;
@@ -661,11 +664,12 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: vinextConfig.cacheMaxMemoryS
 // by _app are included in every page's <link rel="stylesheet"> set.
 const _appAssetPath = ${appAssetPathJson};
 
+// Next.js evaluates the root components before the page, _document first,
+// then _app, so their module side effects run in that order.
+${docImportCode}
+${appImportCode}
 ${pageImports.join("\n")}
 ${apiImports.join("\n")}
-
-${appImportCode}
-${docImportCode}
 ${errorImportCode}
 
 export const pageRoutes = [
