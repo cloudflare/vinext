@@ -963,6 +963,54 @@ describe("next/navigation shim", () => {
     }
   });
 
+  it("keeps a later history write rendering when an earlier one is abandoned", async () => {
+    const previousWindow = (globalThis as any).window;
+    const win = {
+      location: {
+        pathname: "/a",
+        search: "",
+        hash: "",
+        href: "http://localhost/a",
+        origin: "http://localhost",
+      },
+      history: { state: null, pushState() {}, replaceState() {} },
+      addEventListener: vi.fn(),
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const navigation = await import("../packages/vinext/src/shims/navigation.js");
+      const state = navigation.getClientNavigationState()!;
+      const first = navigation.createClientNavigationRenderSnapshot("/a?q=first", {});
+      const second = navigation.createClientNavigationRenderSnapshot("/a?q=second", {});
+      navigation.beginHistoryUrlRender(first);
+      // A cleanup in the commit that abandons the first write starts a second.
+      win.location.search = "?q=second";
+      win.location.href = "http://localhost/a?q=second";
+      navigation.beginHistoryUrlRender(second);
+
+      navigation.abandonHistoryUrlRender(first);
+
+      // Only the second write's render publishes its URL.
+      expect(navigation.isHistoryUrlRenderPending(first)).toBe(false);
+      expect(navigation.isHistoryUrlRenderPending(second)).toBe(true);
+      expect(state.cachedSearch).toBe("");
+
+      navigation.commitHistoryUrlRender(second);
+
+      expect(navigation.hasPendingHistoryUrlRender()).toBe(false);
+      expect(state.cachedSearch).toBe("?q=second");
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   it("preserves App Router history metadata when external history calls provide caller state", async () => {
     // Matches Next.js' external History API wrapper behavior:
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/app-router.tsx#L114-L127

@@ -532,13 +532,18 @@ function isRenderingBrowserHistoryUrl(): boolean {
 /**
  * A render committed a history write without showing its URL, because it
  * rendered a newer tree. Publish the browser URL now, as before the write
- * rendered in a Transition, unless something already did.
+ * rendered in a Transition, unless something already did. A later write still
+ * rendering (one a cleanup in this commit started) publishes its own URL.
  * @internal
  */
 export function abandonHistoryUrlRender(snapshot: ClientNavigationRenderSnapshot): void {
-  if (getClientNavigationState()?.pendingHistoryUrlSnapshots.has(snapshot)) {
-    commitClientNavigationState(undefined, { publishHistoryUrl: true });
+  const pending = getClientNavigationState()?.pendingHistoryUrlSnapshots;
+  if (!pending?.has(snapshot)) return;
+  for (const pendingSnapshot of pending) {
+    pending.delete(pendingSnapshot);
+    if (pendingSnapshot === snapshot) break;
   }
+  commitClientNavigationState();
 }
 
 /**
