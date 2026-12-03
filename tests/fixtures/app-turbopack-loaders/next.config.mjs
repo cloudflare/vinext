@@ -31,6 +31,8 @@ export default {
       "*.words": [
         { condition: { query: "?reverse" }, loaders: ["./loaders/reverse.cjs"], as: "*.js" },
         { condition: { query: /\?upper/ }, loaders: ["./loaders/upper.cjs"], as: "*.js" },
+        // A user's own `t` parameter is part of the query (Vite's is 13 digits).
+        { condition: { query: "?t=custom" }, loaders: ["./loaders/upper.cjs"], as: "*.js" },
         // Turbopack has no built-in `?raw`: a rule can match it.
         { condition: { query: "?raw" }, loaders: ["./loaders/upper.cjs"], as: "*.js" },
       ],

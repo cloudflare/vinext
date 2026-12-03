@@ -48,8 +48,10 @@ const BUILTIN_CONDITIONS = new Set([
 // use too. `?raw` goes through the rules: Turbopack has no built-in `?raw`, so
 // rules match it like any other query.
 const VITE_SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|url)\b/;
-// Query parameters Vite adds to module ids. They are not part of the request.
-const VITE_INTERNAL_QUERY_PARAMS = new Set(["import", "direct", "used", "t", "v"]);
+// Query parameters Vite adds to module ids, in the exact forms it adds them
+// (valueless markers, a 13-digit HMR timestamp, an 8-hex dep version). They
+// are not part of the request, unlike a user's own `?t=x` or `?import=x`.
+const VITE_INTERNAL_QUERY_PARAM_RE = /^(?:import|direct|used|t=\d{13}|v=[0-9a-f]{8})$/;
 
 const JS_LANGS: Record<string, "js" | "jsx" | "ts" | "tsx"> = {
   ".js": "jsx",
@@ -315,7 +317,7 @@ function requestQuery(search: string): string {
   const query = (hashIndex === -1 ? search : search.slice(0, hashIndex)).replace(/^\?/, "");
   const params = query
     .split("&")
-    .filter((param) => param !== "" && !VITE_INTERNAL_QUERY_PARAMS.has(param.split("=")[0]!));
+    .filter((param) => param !== "" && !VITE_INTERNAL_QUERY_PARAM_RE.test(param));
   return params.length === 0 ? "" : `?${params.join("&")}`;
 }
 

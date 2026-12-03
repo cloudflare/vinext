@@ -45,6 +45,7 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "foreign-client-conditions")).toBe("{}");
   expect(textOf(html, "reversed")).toBe("dlroW olleH");
   expect(textOf(html, "upper")).toBe("HELLO WORLD");
+  expect(textOf(html, "custom-query")).toBe("HELLO WORLD");
   expect(textOf(html, "absolute")).toBe("absolute data");
   expect(textOf(html, "relative")).toBe("relative data");
   expect(textOf(html, "callback")).toBe("resolved-value.js");

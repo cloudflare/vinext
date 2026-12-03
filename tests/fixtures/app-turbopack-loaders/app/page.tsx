@@ -13,6 +13,8 @@ import reversed from "./data.words?reverse";
 // @ts-expect-error -- module made by a loader
 import upper from "./data.words?upper";
 // @ts-expect-error -- module made by a loader
+import customQuery from "./data.words?t=custom";
+// @ts-expect-error -- module made by a loader
 import absolute from "./input.resolve-test?absolute=absolute";
 // @ts-expect-error -- module made by a loader
 import relative from "./input.resolve-test?relative=relative";
@@ -44,6 +46,7 @@ export default function Page() {
       <p id="server-conditions">{JSON.stringify(conditions)}</p>
       <ClientConditions />
       <p id="reversed">{reversed}</p>
+      <p id="custom-query">{customQuery}</p>
       <p id="upper">{upper}</p>
       <p id="absolute">{absolute}</p>
       <p id="relative">{relative}</p>
