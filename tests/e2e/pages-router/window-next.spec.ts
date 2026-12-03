@@ -74,9 +74,6 @@ test.describe("window.next.router (Pages Router)", () => {
     expect(shape.eventsEmitType).toBe("function");
   });
 
-  // Mirrors the access pattern used throughout the Next.js deploy suite,
-  // e.g. test/e2e/middleware-general/test/index.test.ts which calls
-  // `browser.eval('next.router.push(...)')` to drive client navigations.
   // `%6E` is an unreserved `n`, so the push routes and commits the static
   // `/encoded-ssr/new` page rather than its `[slug]` sibling.
   test("window.next.router.push canonicalizes an unreserved escape", async ({ page }) => {
@@ -183,9 +180,14 @@ test.describe("window.next.router (Pages Router)", () => {
       return w.next.router.prefetch("/encoded-ssr/%6Eew");
     });
     await staticData;
+    // Let any later prefetch requests land before the negative check.
+    await page.waitForLoadState("networkidle");
     expect(requests.filter((url) => url.includes("[slug]"))).toEqual([]);
   });
 
+  // Mirrors the access pattern used throughout the Next.js deploy suite,
+  // e.g. test/e2e/middleware-general/test/index.test.ts which calls
+  // `browser.eval('next.router.push(...)')` to drive client navigations.
   test("window.next.router.push triggers a client-side navigation", async ({ page }) => {
     await page.goto(`${BASE}/`);
     await waitForHydration(page);
