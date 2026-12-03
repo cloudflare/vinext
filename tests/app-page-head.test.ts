@@ -1066,6 +1066,7 @@ describe("app page head resolution", () => {
           layoutModules: [],
           layoutParams: [],
           layoutTreePositions: [],
+          ownerParams: {},
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
