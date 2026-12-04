@@ -27,12 +27,18 @@ const appRouterBfcacheServer = {
 // and runs only its own spec file. Preview binds IPv4 because the domain specs
 // map their hostnames to 127.0.0.1.
 function cloudflareNextIntlProject(useCase: string, port: number) {
+  // Vite previews share a project lock and a single Wrangler deployment file.
+  // Serve each build from its own Worker config and keep its local state separate.
+  const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
   return {
     testDir: "./tests/e2e",
     testMatch: [`**/cloudflare-next-intl/${useCase}.spec.ts`],
     use: { baseURL: `http://localhost:${port}` },
     server: {
-      command: `npx vp build && npx vp preview --host 127.0.0.1 --port ${port}`,
+      command: [
+        "npx vp build",
+        `npx wrangler dev --config ${outputRoot}/server/wrangler.json --persist-to .wrangler/state/${useCase} --ip 127.0.0.1 --port ${port} --inspector-port 0`,
+      ].join(" && "),
       cwd: "./tests/fixtures/cf-next-intl",
       port,
       reuseExistingServer: !process.env.CI,
