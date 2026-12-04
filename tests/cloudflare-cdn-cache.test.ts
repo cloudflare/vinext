@@ -324,7 +324,7 @@ describe("CloudflareCdnCacheAdapter", () => {
     'foo="a,max-age=5"',
     'foo="a,s-maxage=5,stale-while-revalidate=10"',
     'foo="a,public,b"',
-    'foo="a\\\",max-age=5"',
+    'foo="a\\",max-age=5"',
   ])("preserves the quoted cache extension %s", (extension) => {
     const policy = `${extension}, max-age=10, s-maxage=60, stale-while-revalidate`;
     const headers = adapter.buildResponseHeaders({
