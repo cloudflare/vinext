@@ -233,13 +233,11 @@ const getServerSnapshot = () => false;
  * the import instead of flushing an empty boundary and streaming the
  * component in after first paint. Other trees always get the boundary.
  *
- * React hoists the preload links out of place, but a hoisted <link> right
- * after a text node leaves a `<!-- -->` separator behind. Next.js avoids it by
- * hinting scripts with ReactDOM.preload(), which renders nothing. vinext
- * renders real modulepreload links (preloadModule() drops the nonce and
- * fetchPriority), so they go where text rarely precedes them: first inside the
- * boundary, or after the content when there is no boundary (a component whose
- * output ends in text still gets a separator after it). Stylesheets stay
+ * React hoists the stylesheet links out of place, and a hoisted <link> right
+ * after a text node leaves a `<!-- -->` separator behind. Scripts are hinted
+ * with ReactDOM.preload(), as in Next.js, which renders nothing; their slot
+ * sits first inside the boundary, or after the content when there is no
+ * boundary. Stylesheets stay
  * before the boundary: a precedence stylesheet inside it makes React outline
  * the boundary even when its content is already resolved, and rendering them
  * ahead of the content keeps their nonce when the content links the same CSS.
