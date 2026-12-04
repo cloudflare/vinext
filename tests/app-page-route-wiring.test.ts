@@ -1811,6 +1811,93 @@ describe("app page route wiring helpers", () => {
     expect(withoutChildren).toContain('data-children-segments=""');
   });
 
+  it("gives the metadata outlet to a slot below a held layout without a children slot", () => {
+    // Next.js hands MetadataOutlet to `children` alone, but a navigation
+    // renders from below the layouts it shares, giving each changed slot the
+    // outlet (walk-tree-with-flight-router-state.tsx). So a layout without
+    // `children` loses metadata errors on a full render only.
+    const buildNamedOnly = (
+      omitted: boolean,
+      mountedLayouts: ReadonlySet<string> | null = null,
+      { isUncacheableRender = true, usesFullTreeForNavigation = false } = {},
+    ) =>
+      buildAppPageElements({
+        element: null,
+        isRscRequest: true,
+        isUncacheableRender,
+        usesFullTreeForNavigation,
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { case: "metadata-error" },
+        mountedLayouts,
+        resolveHead: createResolvedHead,
+        route: {
+          childrenSlot: {
+            id: "graph-slot:children",
+            ownerTreePath: "/",
+            state: "unmatched",
+            synthetic: true,
+            ...(omitted ? { omitted: true } : {}),
+          },
+          error: null,
+          errors: [null],
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          loading: null,
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["[case]"],
+          slots: {
+            slot: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: 0,
+              loading: null,
+              name: "slot",
+              ownerTreePosition: 0,
+              page: { default: SlotPage },
+              routeSegments: ["[case]"],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/metadata-error",
+        rootNotFoundModule: null,
+      });
+    const outletId = "__vinext_streaming_metadata_outlet:route:/metadata-error";
+    const slotId = AppElementsWire.encodeSlotId("slot", "/");
+    const rootIdentity = AppElementsWire.readMetadata(buildNamedOnly(true))
+      .bfcacheSegmentIdentities["layout:/"];
+    const heldRoot = new Set([hashMountedLayoutIdentity(rootIdentity ?? "")]);
+
+    expect(findSlotById(buildNamedOnly(true, heldRoot)[slotId], outletId)).not.toBeNull();
+    // A full render, or a layout with `children`, keeps the outlet off the slot.
+    expect(findSlotById(buildNamedOnly(true)[slotId], outletId)).toBeNull();
+    expect(findSlotById(buildNamedOnly(false, heldRoot)[slotId], outletId)).toBeNull();
+    // Cache Components dev renders a navigation's whole tree in Next.js
+    // (explicit-parallel-route-children-known-limitations' usesFullTreeForNavigation).
+    expect(
+      findSlotById(
+        buildNamedOnly(true, heldRoot, { usesFullTreeForNavigation: true })[slotId],
+        outletId,
+      ),
+    ).toBeNull();
+
+    // A render that may be stored renders from below the held layouts too, so
+    // the payload with the slot's outlet is partial: never stored, and never
+    // replayed to a client that doesn't hold them.
+    const storable = buildNamedOnly(true, heldRoot, { isUncacheableRender: false });
+    expect(findSlotById(storable[slotId], outletId)).not.toBeNull();
+    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual(["layout:/"]);
+    expect(storable["layout:/"]).toBeUndefined();
+    // A layout with `children` keeps a storable render whole.
+    const whole = buildNamedOnly(false, heldRoot, { isUncacheableRender: false });
+    expect(Object.hasOwn(whole, AppElementsWire.keys.skippedLayoutIds)).toBe(false);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
