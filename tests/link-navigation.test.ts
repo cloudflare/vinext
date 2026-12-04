@@ -2347,8 +2347,9 @@ describe("Link prefetch scheduling", () => {
   });
 
   it("validates the navigation runtime once per runtime instead of on every Link render", async () => {
-    // A shallow Link only viewport-prefetches under the App Router, so
-    // observe() calls show which router each Link resolved.
+    // Every probe Link is observed: a shallow Pages Link also viewport-
+    // prefetches, for the App Router marker only. The reads of each runtime's
+    // RSC bootstrap show which runtime a Link validated.
     const observer = stubIntersectionObserver();
     const result = await renderIsolatedLink({
       href: "/viewport-prefetch-target",
@@ -2383,27 +2384,31 @@ describe("Link prefetch scheduling", () => {
       expect(counted.reads()).toBe(1);
       expect(observer.observe).toHaveBeenCalledTimes(3);
 
-      // A replacement runtime is validated again, and Links follow it.
+      // A replacement runtime is validated again, and Links follow it: once
+      // for the render and once for the mount registering the visible-link
+      // ping on it.
       const replacementCounted = createCountedRscBootstrap();
       const replacement = createTestNavigationRuntime(undefined);
       Reflect.set(replacement.bootstrap, "rsc", replacementCounted.bootstrap);
       Reflect.set(window, runtimeKey, replacement);
       result.mountAnotherLink("/blog/hello");
-      expect(replacementCounted.reads()).toBe(1);
-      expect(observer.observe).toHaveBeenCalledTimes(3);
+      expect(replacementCounted.reads()).toBe(2);
+      expect(observer.observe).toHaveBeenCalledTimes(4);
 
-      // A malformed function table goes through full validation.
+      // A malformed function table goes through full validation, and the ping
+      // registration replaces the malformed runtime with a valid one.
       Reflect.set(replacement, "functions", null);
       expect(() => result.mountAnotherLink("/products/1")).not.toThrow();
-      expect(replacementCounted.reads()).toBe(2);
-      expect(observer.observe).toHaveBeenCalledTimes(3);
-
-      // So does the valid table that replaces it, once for the render and
-      // once for the mount registering the visible-link ping on it.
-      Reflect.set(replacement, "functions", { navigate: result.navigate });
-      result.mountAnotherLink("/clothing/shirt");
       expect(replacementCounted.reads()).toBe(4);
-      expect(observer.observe).toHaveBeenCalledTimes(4);
+      expect(Reflect.get(window, runtimeKey)).not.toBe(replacement);
+      expect(observer.observe).toHaveBeenCalledTimes(5);
+
+      // So does a valid table installed again in its place.
+      Reflect.set(replacement, "functions", { navigate: result.navigate });
+      Reflect.set(window, runtimeKey, replacement);
+      result.mountAnotherLink("/clothing/shirt");
+      expect(replacementCounted.reads()).toBe(6);
+      expect(observer.observe).toHaveBeenCalledTimes(6);
     } finally {
       result.restoreNodeEnv();
     }
