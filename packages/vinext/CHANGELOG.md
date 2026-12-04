@@ -1,5 +1,98 @@
 # vinext
 
+## 1.4.8
+
+### Bug Fixes
+
+#### App Router
+
+- return 405 for TRACE to route handlers (#5099)
+- cancel the unsent GET body of an auto-implemented HEAD (#5095)
+- skip mounted layouts on paths the Workers Cache manifest never stores (#5047)
+- register client references under Rolldown strictExecutionOrder (#5016)
+- keep an intercepting route's force-dynamic off direct loads of its owner (#4961)
+- pass navigation transitionTypes to view transitions and keep React exports beside ViewTransition in dev (#4962)
+- render an ancestor slot's mirrored page when the slot has only nested pages (#4893)
+- accept slot pages that fill a nested slot at the same URL (#4892)
+- handle the metadata parent a source never reads (#4906)
+- give a static render's shell error the status of the HTTP error that wins (#4896)
+- set a static render's status from HTTP errors Suspense caught (#4895)
+
+#### Build
+
+- warn when a TypeScript project uses TypeScript older than 5.1 (#5066)
+- fail the build when a page and a public file share a path (#5063)
+- keep hashbangs and directives ahead of the CommonJS conversion's prepended code (#4903)
+- fail the prerender on unhandled rejections in render workers (#4981)
+- drop require() calls in unreachable NEXT_RUNTIME branches (#4908)
+- log unhandled errors during prerender like Next.js's export worker (#4907)
+
+#### Cloudflare
+
+- expire a Response Store data entry a newer build can't replay (#5003)
+- send Workers Cache MISS bodies from the cached entrypoint without reading them in JS (#4995)
+- send cached response bodies without reading them in JS (#4976)
+
+#### Metadata
+
+- warn about viewport fields and deprecated apple-touch fields in metadata like Next.js (#5070)
+- leave an unmatched parallel slot's layout out of the head (#5039)
+- create openGraph when a page's only social image route generates no images (#5036)
+- run every loader-tree item's file image generators, one item at a time (#5049)
+- let a parallel slot's explicit social images keep its file images out (#5037)
+- keep the last parallel slot's icon files and only the app directory's favicon and manifest (#5038)
+- correct comments on favicon.ico with an ico page extension (#5034)
+- let a later parallel slot's file images replace an earlier slot's (#5028)
+- pass file-based opengraph and twitter images to generateMetadata's parent (#5031)
+- render og:image:secure_url and twitter:image:secure_url in Next.js tag order (#5029)
+- pick twitter.card per segment, before the openGraph image auto-fill (#5030)
+- find dynamic metadata files by the configured pageExtensions (#5026)
+- reject metadata routes below a percent-encoded catch-all segment (#5025)
+- resolve openGraph and twitter images per segment against its metadataBase (#5023)
+- skip edge metadata routes in warm and prerender discovery, and reject ones with generators (#5021)
+- reject metadata routes below a catch-all segment (#5024)
+- render the title of alternate link descriptors (#5019)
+- resolve a URL-object alternates.canonical against the route pathname (#5018)
+- run generateSitemaps and generateImageMetadata below a dynamic segment during discovery (#5010)
+- resolve metadataBase-relative URLs per segment (#5006)
+- render formatDetection date and url keys (#4957)
+- match static-segment metadata routes before dynamic siblings (#4967)
+- render pagination, abstract, classification, archives, assets, bookmarks, facebook and pinterest (#4964)
+
+#### Pages
+
+- keep the request query out of **NEXT_DATA**.__vinext.routeUrl (#4969)
+- resume routing past a fallback: false page in hybrid apps (#4980)
+- resume routing past a fallback: false page that rejects the path (#4945)
+
+#### Misc
+
+- **Config:** test duplicate query has/missing values on the first value (#5094)
+- **Script:** fail when nextScriptWorkers is on and Partytown isn't installed (#5064)
+- **Middleware:** report a missing proxy export in next build's Turbopack wording (#5057)
+- **Resolve:** resolve bare imports against jsconfig.json baseUrl (#4900)
+- **Env:** reload changed .env values when vite dev restarts (#5041)
+- **Server:** serve public files whose names hold a literal percent escape (#5045)
+- **Optimize Imports:** pick the barrel entry in the package's exports key order (#4851)
+- **Prerender:** fail the build for function, symbol and bigint generateStaticParams values (#5020)
+- **AssetPrefix:** keep public/ file URLs in CSS out of _next/static (#4966)
+- **Cache:** keep responses private when a final-response veto is recorded while the body streams (#4960)
+- **Fonts:** ignore comments when scanning next/font options objects (#4958)
+- keep a route's redirect status over middleware's status (#4963)
+- **Config:** retry a CommonJS config whose require() is inside an expression (#4959)
+- **Root Params:** fail generateStaticParams that reads a root param no parent provided (#4965)
+- **Tracing:** emit instrumentation lifecycle spans like Next.js 16.4 (#4913)
+- **Shims:** give next/* shims the default export of Next's CommonJS entries (#4902)
+- **Resolve:** try every tsconfig paths target in order and skip .d.ts targets (#4899)
+- **Routing:** skip TypeScript declaration files during page discovery (#4898)
+- **Prerender:** accept undefined optional catch-all params in static path discovery (#4891)
+- **Tracing:** stop a fully buffered response from keeping its request alive on workerd (#4944)
+- **Fetch Cache:** release a request's deduped fetch responses when its response closes (#4941)
+
+### Contributors
+
+- @james-elicx
+
 ## 1.4.7
 
 ### Bug Fixes
@@ -18,7 +111,7 @@
 - render the target directly when a rewrite serves an intercepting source as a page without the intercept (#4802)
 - head an intercepted render by the metadata files of the intercepting page's own path (#4801)
 - keep a layout's parallel slots in the document of a page's notFound(), forbidden() and unauthorized() (#4800)
-- intercept from an unmatched URL's not-found page only where /_not-found matches the source (#4799)
+- intercept from an unmatched URL's not-found page only where /\_not-found matches the source (#4799)
 - return softly to an intercepted entry whose committed tree the client still holds (#4798)
 - keep the layouts a refresh renders for an intercepted route (#4797)
 - render the whole intercepting route from a sibling page without the slot (#4796)
