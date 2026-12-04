@@ -2760,7 +2760,9 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
-      const method = req.method ?? "GET";
+      // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
+      // that Pages code maps back to the real method.
+      const method = toFetchRequestMethod(req.method) ?? "GET";
       const signal = signalFromNodeResponse(res);
       // Match Next.js: an already-aborted request carries no body.
       const hasBody = method !== "GET" && method !== "HEAD" && !signal.aborted;
