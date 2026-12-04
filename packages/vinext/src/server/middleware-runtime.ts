@@ -38,6 +38,7 @@ import { reportRequestError } from "./instrumentation.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 import { frameworkTracer } from "./tracer.js";
 import { logRequestError } from "./request-error-log.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 
 export type MiddlewareModule = Record<string, unknown>;
 
@@ -638,6 +639,8 @@ async function executeMiddlewareModule(
     });
   }
   const fetchEvent = new NextFetchEvent({ page: removeTrailingSlash(matchPathname) });
+  // On Node a TRACE request carries a stand-in method; trace the real one.
+  const tracedMethod = fromFetchRequestMethod(options.request.method);
 
   let response: Response | undefined | void;
   try {
@@ -646,10 +649,10 @@ async function executeMiddlewareModule(
         frameworkTracer.trace(
           {
             attributes: {
-              "http.method": options.request.method,
+              "http.method": tracedMethod,
               "http.target": nextRequest.nextUrl.pathname,
             },
-            name: `middleware ${options.request.method}`,
+            name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
           () => middlewareFn(nextRequest, fetchEvent),

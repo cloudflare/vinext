@@ -381,6 +381,62 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(1);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  it("rejects TRACE with 405 on runtimes whose Request can carry it", async () => {
+    // workerd delivers TRACE to the Worker; Node's Request constructor refuses
+    // it, so stand in for a workerd Request.
+    const request = new Request("https://example.com/api/status");
+    Object.defineProperty(request, "method", { value: "TRACE" });
+    let clearCount = 0;
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/status",
+      clearRequestContext() {
+        clearCount += 1;
+      },
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        throw new Error("TRACE should not read route cache");
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("TRACE should not write route cache");
+      },
+      middlewareContext: {
+        headers: new Headers([["x-middleware", "present"]]),
+        status: null,
+      },
+      middlewareRequestHeaders: null,
+      params: {},
+      request,
+      route: {
+        pattern: "/api/status",
+        routeHandler: {
+          GET() {
+            throw new Error("GET should not run for TRACE");
+          },
+        },
+        routeSegments: ["api", "status"],
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("TRACE should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBeNull();
+    expect(response.headers.get("x-middleware")).toBe("present");
+    await expect(response.text()).resolves.toBe("");
+    expect(clearCount).toBe(1);
+  });
+
   it("handles framework-generated OPTIONS responses and unsupported methods at the dispatch boundary", async () => {
     const route = {
       pattern: "/api/demo",
@@ -741,6 +797,31 @@ describe("app route handler dispatch", () => {
       });
       expect((await development.response).status).toBe(404);
       expect(development.handlerCalls).toEqual([]);
+    });
+
+    // Next.js's app-route template answers the dynamicParams 404 before the
+    // forbidden-method 405. On Node, TRACE arrives under its Fetch stand-in.
+    it("answers an unlisted param with 404 before the TRACE 405", async () => {
+      const generateStaticParams = () => [{ slug: "listed" }];
+      const unlisted = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "unlisted" },
+        pathname: "/posts/unlisted",
+        pattern: "/posts/:slug",
+      });
+      expect((await unlisted.response).status).toBe(404);
+      expect(unlisted.handlerCalls).toEqual([]);
+
+      const listed = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "listed" },
+        pathname: "/posts/listed",
+        pattern: "/posts/:slug",
+      });
+      expect((await listed.response).status).toBe(405);
+      expect(listed.handlerCalls).toEqual([]);
     });
 
     it("admits a listed param named __proto__", async () => {

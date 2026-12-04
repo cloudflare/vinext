@@ -221,6 +221,7 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
+import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
@@ -3131,6 +3132,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             res.end("Forbidden");
             return;
           }
+          next();
+        });
+      },
+    },
+    {
+      // Fetch forbids TRACE, TRACK and CONNECT, so the dev handlers would
+      // throw building their Request. Carry them under a stand-in method that
+      // route handler dispatch answers with 405. workerd receives TRACE itself.
+      name: "vinext:dev-fetch-forbidden-method",
+      apply: "serve",
+      enforce: "pre",
+      configureServer(server) {
+        if (!hasAppDir || hasCloudflarePlugin) return;
+        server.middlewares.use((req, _res, next) => {
+          req.method = toFetchRequestMethod(req.method);
           next();
         });
       },
@@ -7780,7 +7796,8 @@ export const loadServerActionClient = ${
                       : undefined;
 
                 logRequest({
-                  method: req.method ?? "GET",
+                  // Log TRACE, not the stand-in a Fetch Request carries it as.
+                  method: fromFetchRequestMethod(req.method ?? "GET"),
                   url,
                   status: res.statusCode,
                   totalMs,
@@ -8080,7 +8097,7 @@ export const loadServerActionClient = ${
               // SSR read req directly). The pipeline only needs the body when
               // proxying external rewrites; that case is handled via
               // proxyNodeReqExternal in pipelineDeps below.
-              const method = req.method ?? "GET";
+              const method = toFetchRequestMethod(req.method) ?? "GET";
               const webRequest = new Request(new URL(routeUrl, requestOrigin), {
                 method,
                 headers: nodeRequestHeaders,
@@ -8130,7 +8147,7 @@ export const loadServerActionClient = ${
                         );
                       }
                       const middlewareRequest = new Request(middlewareRequestUrl, {
-                        method: req.method,
+                        method: toFetchRequestMethod(req.method),
                         headers: nodeRequestHeaders,
                         signal: webRequest.signal,
                       });
@@ -8275,7 +8292,9 @@ export const loadServerActionClient = ${
                 // body-less; this override builds a proper request using the
                 // pipeline's current headers (post-middleware) + Node req body.
                 proxyExternal: async (currentRequest: Request, externalUrl: string) => {
-                  const externalMethod = req.method ?? "GET";
+                  // fetch() can't send TRACE; proxyExternalRequest answers
+                  // its stand-in with 405.
+                  const externalMethod = toFetchRequestMethod(req.method) ?? "GET";
                   const hasBody = externalMethod !== "GET" && externalMethod !== "HEAD";
                   const externalInit: RequestInit & { duplex?: string } = {
                     method: externalMethod,
@@ -8687,6 +8706,11 @@ export const loadServerActionClient = ${
               traceHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
             }
 
+            // The Pages handler reads the Node request itself: give it the real
+            // method back, and the Fetch stand-in if the request falls through.
+            const fetchMethod = req.method;
+            if (fetchMethod) req.method = fromFetchRequestMethod(fetchMethod);
+
             const continueRequest = (error?: unknown): Promise<void> =>
               new Promise((resolve, reject) => {
                 const finish = () => {
@@ -8705,6 +8729,7 @@ export const loadServerActionClient = ${
                 res.once("close", finish);
                 res.once("error", fail);
                 try {
+                  req.method = fetchMethod;
                   next(error);
                   if (res.writableFinished || res.destroyed) finish();
                 } catch (nextError) {

@@ -34,6 +34,7 @@ import {
   staticFileCacheControl,
 } from "./static-file-cache.js";
 import { signalFromNodeResponse } from "./node-response-signal.js";
+import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
@@ -1346,7 +1347,9 @@ function nodeToWebRequest(
     headers.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
   }
 
-  const method = req.method ?? "GET";
+  // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in that
+  // route handler dispatch answers with 405.
+  const method = toFetchRequestMethod(req.method) ?? "GET";
   const hasBody = method !== "GET" && method !== "HEAD";
 
   const init: RequestInit & { duplex?: string } = {
