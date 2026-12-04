@@ -56,15 +56,26 @@ describe("optimize-imports TypeScript barrel", () => {
       expect(code).not.toContain(`from "ts-barrel-shapes"`);
     });
 
-    it(`rewrites imports of TypeScript enums and namespaces (${envName})`, async () => {
+    it(`rewrites imports of TypeScript enums (${envName})`, async () => {
       const code = await transformImport(
         envName,
-        `import { Color, Size, Units } from "ts-barrel-shapes";\nexport { Color, Size, Units };`,
+        `import { Color, Direction, Size } from "ts-barrel-shapes";\nexport { Color, Direction, Size };`,
       );
       expect(code).toContain(
-        `import { Color, Size, Units } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "values.ts"))}`,
+        `import { Color, Direction, Size } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "values.ts"))}`,
       );
       expect(code).not.toContain(`from "ts-barrel-shapes"`);
+    });
+
+    it(`keeps the barrel import of a namespace that a types-only namespace shadows in \`export *\` order (${envName})`, async () => {
+      // `types.ts` comes first and declares a `Units` namespace holding only
+      // types, which TypeScript erases; `values.ts` exports the runtime one.
+      // Rewriting to `types.ts` would import a name that module doesn't export.
+      const code = await transformImport(
+        envName,
+        `import { Color, Units } from "ts-barrel-shapes";\nexport { Color, Units };`,
+      );
+      expect(code).toBe("<import left unchanged>");
     });
   }
 
@@ -78,7 +89,8 @@ describe("optimize-imports TypeScript barrel", () => {
       originalName: name,
     });
     // Types (`Shape`, `Unit`, `PerimeterOptions`) and the `declare enum`
-    // (`Ambient`) have no runtime value; enums and namespaces do.
+    // (`Ambient`) have no runtime value. Enums, `const enum` included, do.
+    // Namespaces (`Units`) are never mapped: a types-only one emits nothing.
     expect(map && Object.fromEntries(map)).toEqual({
       area: {
         source: path.posix.join(PACKAGE_SRC, "area"),
@@ -91,7 +103,7 @@ describe("optimize-imports TypeScript barrel", () => {
         originalName: "perimeter",
       },
       Color: fromValues("Color"),
-      Units: fromValues("Units"),
+      Direction: fromValues("Direction"),
       Size: fromValues("Size"),
     });
   });

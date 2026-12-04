@@ -452,11 +452,11 @@ async function buildExportMapFromFile(
       for (const declaration of node.declarations) {
         collectBindingNames(declaration.id, names);
       }
-    } else if (
-      node.type === "TSEnumDeclaration" ||
-      (node.type === "TSModuleDeclaration" && node.id.type === "Identifier")
-    ) {
-      // TypeScript emits enums and namespaces as runtime bindings.
+    } else if (node.type === "TSEnumDeclaration") {
+      // TypeScript emits every non-ambient enum, `const enum` included, as a
+      // runtime binding. Namespaces are left out on purpose: one holding only
+      // types emits nothing, so mapping it could rewrite an import to a module
+      // without that export. Importing one keeps the whole-barrel import.
       collectBindingNames(node.id, names);
     }
     return names;
@@ -512,7 +512,6 @@ async function buildExportMapFromFile(
       case "ClassDeclaration":
       case "VariableDeclaration":
       case "TSEnumDeclaration":
-      case "TSModuleDeclaration":
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":
