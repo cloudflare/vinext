@@ -107,12 +107,14 @@ import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
 import { createAppPageRscErrorTracker, type AppPageSsrHandler } from "./app-page-stream.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
+import { validateRouterStateTreeHeader } from "./app-router-state-tree-header.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { resolveAppPageTraceOperation } from "./app-page-tracing.js";
@@ -1552,6 +1554,48 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     : null;
   if (fallbackShellResponse) {
     return fallbackShellResponse;
+  }
+
+  // Next.js parses the router state tree header when an RSC request renders
+  // the page, not when its response cache serves a stored entry, and skips it
+  // for a prefetch with PPR (parseRequestHeaders in app-page-runtime.ts's
+  // doRender). An invalid header fails the render.
+  if (
+    options.isRscRequest &&
+    !(
+      options.pprRuntime !== undefined &&
+      options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1"
+    )
+  ) {
+    const routerStateError = validateRouterStateTreeHeader(
+      options.request.headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+    );
+    if (routerStateError) {
+      options.createRscOnErrorHandler(options.cleanPathname, route.pattern)(
+        routerStateError,
+        undefined,
+        undefined,
+      );
+      options.clearRequestContext();
+      return applyIneligibleRouteCachePolicy(
+        new Response("Internal Server Error", { status: 500 }),
+        {
+          isDraftMode,
+          isDynamicError,
+          isForceDynamic,
+          isForceStatic,
+          isPrerender,
+          isProduction: options.isProduction,
+          isProgressiveActionRender: options.isProgressiveActionRender === true,
+          isRscRequest: options.isRscRequest,
+          isStaticEligible,
+          middlewareContext: options.middlewareContext,
+          peekDynamicUsage,
+          revalidateSeconds: currentRevalidateSeconds,
+          scriptNonce: options.scriptNonce,
+        },
+      );
+    }
   }
 
   let interceptConfig: AppPageInterceptSegmentConfig | null = null;
