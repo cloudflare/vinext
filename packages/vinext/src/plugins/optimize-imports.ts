@@ -17,7 +17,12 @@ import fs from "node:fs/promises";
 import path, { toSlash } from "pathslash";
 import MagicString from "magic-string";
 import type { ResolvedNextConfig } from "../config/next-config.js";
-import { collectBindingNames, getAstName, parseProgram } from "./ast-utils.js";
+import {
+  collectBindingNames,
+  getAstName,
+  parseProgram,
+  scriptParserLanguage,
+} from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
@@ -408,7 +413,9 @@ async function buildExportMapFromFile(
 
   let ast: ESTree.Program;
   try {
-    ast = parseProgram(content);
+    // Raw source from disk: TypeScript barrels (e.g. workspace packages that
+    // export `.ts` directly) must be parsed as TypeScript.
+    ast = parseProgram(content, { lang: scriptParserLanguage(filePath) ?? "jsx" });
   } catch {
     return new Map();
   }
@@ -437,6 +444,8 @@ async function buildExportMapFromFile(
   function declarationNames(node: ESTree.Node | null): Set<string> {
     const names = new Set<string>();
     if (!node) return names;
+    // `declare` statements are TypeScript-only and have no runtime binding.
+    if ("declare" in node && node.declare) return names;
     if (node.type === "FunctionDeclaration" || node.type === "ClassDeclaration") {
       collectBindingNames(node.id, names);
     } else if (node.type === "VariableDeclaration") {
@@ -460,6 +469,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ImportDeclaration": {
+        // TypeScript erases type-only imports, so they bind no runtime value.
+        if (node.importKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
         const source = normalizeSource(rawSource);
@@ -470,6 +481,7 @@ async function buildExportMapFromFile(
               break;
             case "ImportSpecifier":
               {
+                if (spec.importKind === "type") break;
                 const name = getAstName(spec.imported);
                 if (name === null) break;
                 importBindings.set(spec.local.name, {
@@ -496,7 +508,7 @@ async function buildExportMapFromFile(
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":
-        recordLocalDeclaration(node.declaration);
+        if (node.exportKind !== "type") recordLocalDeclaration(node.declaration);
         break;
       default:
         break;
@@ -508,6 +520,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ExportAllDeclaration": {
+        // `export type * from` re-exports only types, which TypeScript erases.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
 
@@ -573,11 +587,15 @@ async function buildExportMapFromFile(
       }
 
       case "ExportNamedDeclaration": {
+        // Type-only exports (`export type { T }`, `export interface I {}`,
+        // `export declare const x`) have no runtime value to import.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (rawSource) {
           const source = normalizeSource(rawSource);
           // export { A, B } from "sub-pkg"
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported !== null) {
@@ -591,6 +609,7 @@ async function buildExportMapFromFile(
         } else if (node.specifiers.length > 0) {
           // export { X } — look up X in importBindings
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported === null || local === null) continue;

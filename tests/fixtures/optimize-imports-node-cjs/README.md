@@ -1,4 +1,5 @@
-Barrel packages for `tests/optimize-imports-node-cjs.test.ts`.
+Barrel packages for `tests/optimize-imports-node-cjs.test.ts` and
+`tests/optimize-imports-ts-barrel.test.ts`.
 
 - `node-cjs-icons` is laid out like lucide-react 1.x: `exports["."]` lists
   `module` before a `node` condition that points at a CommonJS build, so the
@@ -16,3 +17,7 @@ icon renders `Icon`, and `Icon` reads `LucideProvider`'s context. The `app/`
 directory renders a provider around an icon from a Server Component and from
 a Client Component, so a rewrite that loads a second copy of `context.mjs`
 loses the provider's color.
+
+`ts-barrel-shapes` is laid out like a workspace package that exports its
+TypeScript source: its barrel `src/index.ts` has `export type`, an inline
+`type` specifier and an `export *` into a `.ts` file with type annotations.
