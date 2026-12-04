@@ -4,7 +4,7 @@
   "name": "vinext/address-pr-review",
   "title": "Address PR review",
   "version": "1.9.0",
-  "description": "Takes a fix's draft pull request to the point where a maintainer only has to review it. Once its checks pass on a head BigBonk wasn't asked about, it asks BigBonk, and asks again when BigBonk says nothing for 15 minutes. Every review from BigBonk, Clanky or a maintainer, the checks finishing, and a conflict with the branch it goes into, is a round in the sandbox that wrote the fix: findings are addressed and answered, reviewers are asked again, and once the head has the approvals it needs and the checks pass, the pull request is ready for review and the issue hears of it. A fix whose bug turns out fixed on its base already is closed, and its issue as fixed; one the maintainers decide against is closed, and its issue stays open.",
+  "description": "Takes a fix's draft pull request to the point where a maintainer only has to review it. Once its checks pass on a head BigBonk wasn't asked about, it asks BigBonk, and asks again when BigBonk says nothing for 15 minutes. Every review from BigBonk, Clanky or a maintainer, the checks finishing, and a conflict with the branch it goes into, is a round in the sandbox that wrote the fix: findings are addressed and answered, reviewers are asked again, and once the head has the approvals it needs and the checks pass, the pull request is ready for review and the issue hears of it. A fix whose bug turns out fixed on its base already is closed, and its issue as fixed; one the maintainers decide against is closed, and its issue stays open. The issue's state is where the fix stands: Change in review while rounds go on, Change ready once its whole stack is ready, and Change stalled when it needs a person.",
   "readme": "README.md",
   "license": "MIT",
   "workflow": {
@@ -180,27 +180,15 @@
         }
       },
       {
-        "id": "fix_ready",
-        "kind": "pulls.state",
-        "name": "Fix ready",
-        "at": [10, 0],
-        "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "fix_ready",
-          "note": "Its reviews approve its head, and the checks pass."
-        }
-      },
-      {
         "id": "stack_ready",
         "kind": "logic.if",
         "name": "Whole stack ready?",
-        "at": [11, 0],
+        "at": [10, 0],
         "config": {
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.fix_ready.outputs.stack_ready",
+              "path": "steps.approvals.outputs.stack_ready",
               "op": "==",
               "value": "true"
             }
@@ -211,40 +199,24 @@
         "id": "say_ready",
         "kind": "issues.comment",
         "name": "Say a fix is ready",
-        "at": [12, 0],
+        "at": [11, 0],
         "config": {
           "target": "issue",
-          "body": "{{#if trigger.issue.confidential}}### A fix is ready for review\n\nA fix is waiting for a maintainer, with the reproduction kept as a regression test. Its reviews approve it and its checks pass.\n\n{{else}}### A fix is ready for review: {{#if steps.fix_ready.outputs.stacked}}{{ steps.fix_ready.outputs.stack }}{{else}}{{ trigger.pull_request.url | ref }}{{/if}}\n\n{{#if steps.fix_ready.outputs.stacked}}A stack of {{ steps.fix_ready.outputs.stack_size }} pull requests fixes this, with the reproduction kept as a regression test. They merge in that order. Every one has the approvals it needs on its head, and its checks pass: they are waiting for a maintainer.{{else}}A pull request fixes this, with the reproduction kept as a regression test. {{ steps.approvals.outputs.approved }} approved its head, and its checks pass: it is waiting for a maintainer.{{/if}}\n\n{{/if}}<sub>Fixed by an AI agent; it may be wrong.{{#if trigger.issue.triage_url}} · [Triage report]({{trigger.issue.triage_url}}){{/if}} · [Run #{{run.number}}]({{run.url}})</sub>",
+          "body": "{{#if trigger.issue.confidential}}### A fix is ready for review\n\nA fix is waiting for a maintainer, with the reproduction kept as a regression test. Its reviews approve it and its checks pass.\n\n{{else}}### A fix is ready for review: {{#if steps.approvals.outputs.stacked}}{{ steps.approvals.outputs.stack }}{{else}}{{ trigger.pull_request.url | ref }}{{/if}}\n\n{{#if steps.approvals.outputs.stacked}}A stack of {{ steps.approvals.outputs.stack_size }} pull requests fixes this, with the reproduction kept as a regression test. They merge in that order. Every one has the approvals it needs on its head, and its checks pass: they are waiting for a maintainer.{{else}}A pull request fixes this, with the reproduction kept as a regression test. {{ steps.approvals.outputs.approved }} approved its head, and its checks pass: it is waiting for a maintainer.{{/if}}\n\n{{/if}}<sub>Fixed by an AI agent; it may be wrong.{{#if trigger.issue.triage_url}} · [Triage report]({{trigger.issue.triage_url}}){{/if}} · [Run #{{run.number}}]({{run.url}})</sub>",
           "mode": "news",
-          "news": "{{#if steps.fix_ready.outputs.stacked}}{{ steps.fix_ready.outputs.stack }}{{else}}{{ trigger.pull_request.url }}{{/if}}"
-        }
-      },
-      {
-        "id": "label_ready",
-        "kind": "issues.label",
-        "name": "Label it ready",
-        "at": [12, 1],
-        "config": {
-          "target": "issue",
-          "labels": ["fix: ready"],
-          "remove": ["fix: in review", "fix: in progress"]
+          "news": "{{#if steps.approvals.outputs.stacked}}{{ steps.approvals.outputs.stack }}{{else}}{{ trigger.pull_request.url }}{{/if}}"
         }
       },
       {
         "id": "awaiting",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Awaiting approval",
         "at": [8, 1.3],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "in_review",
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_ready"],
           "note": "Waiting for {{ steps.approvals.outputs.missing }} to approve its head."
-        },
-        "condition": {
-          "path": "trigger.pull_request.state",
-          "op": "!=",
-          "value": "stalled"
         }
       },
       {
@@ -327,7 +299,7 @@
             {
               "path": "trigger.pull_request.last_posted",
               "op": "matches",
-              "value": "^(first_bonk|ask_bonk_next|ask_bonk_push|bonk_retry)$"
+              "value": "^(first_bonk|ask_bonk_next|ask_bonk_push|bonk_retry|ask_bonk_again)$"
             }
           ]
         }
@@ -397,42 +369,15 @@
         }
       },
       {
-        "id": "was_ready",
-        "kind": "logic.if",
-        "name": "Was it ready?",
+        "id": "reopen",
+        "kind": "issues.state",
+        "name": "Fixing again",
         "at": [5, 6.4],
         "config": {
-          "mode": "all",
-          "conditions": [
-            {
-              "path": "trigger.pull_request.state",
-              "op": "==",
-              "value": "fix_ready"
-            }
-          ]
-        }
-      },
-      {
-        "id": "reopen",
-        "kind": "pulls.state",
-        "name": "Fixing again",
-        "at": [5, 7.6],
-        "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "in_review",
-          "note": "{{#if trigger.conflict.pulls}}It no longer merges into its base, which is being merged in.{{/if}}{{#if trigger.checks.commit}}Its checks failed on {{trigger.checks.commit}}, which are being addressed.{{/if}}{{#if trigger.review.author}}{{ trigger.review.author }} reviewed it with findings, which are being addressed.{{/if}}"
-        }
-      },
-      {
-        "id": "label_reopen",
-        "kind": "issues.label",
-        "name": "Label it in review",
-        "at": [6, 7.6],
-        "config": {
           "target": "issue",
-          "labels": ["fix: in review"],
-          "remove": ["fix: ready", "fix: in progress"]
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_ready"],
+          "note": "{{#if trigger.conflict.pulls}}It no longer merges into its base, which is being merged in.{{/if}}{{#if trigger.checks.commit}}Its checks failed on {{trigger.checks.commit}}, which are being addressed.{{/if}}{{#if trigger.review.author}}{{ trigger.review.author }} reviewed it with findings, which are being addressed.{{/if}}"
         }
       },
       {
@@ -556,25 +501,14 @@
       },
       {
         "id": "back",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Back in review",
         "at": [12, 8.8],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "in_review",
-          "note": "{{ steps.address.outputs.explanation }}"
-        }
-      },
-      {
-        "id": "fixing_again",
-        "kind": "issues.label",
-        "name": "Label it in review",
-        "at": [14, 13.6],
-        "config": {
           "target": "issue",
-          "labels": ["fix: in review"],
-          "remove": ["fix: ready", "fix: in progress"]
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_ready", "ist_change_stalled"],
+          "note": "{{ steps.address.outputs.explanation }}"
         }
       },
       {
@@ -851,14 +785,24 @@
               "value": "0"
             },
             {
-              "path": "trigger.pull_request.state",
+              "path": "trigger.pull_request.posted.ask_bonk_again",
+              "op": "==",
+              "value": "0"
+            },
+            {
+              "path": "trigger.issue.state",
               "op": "!=",
-              "value": "stalled"
+              "value": "ist_change_stalled"
             },
             {
               "path": "trigger.pull_request.mergeable",
               "op": "!=",
               "value": "conflicted"
+            },
+            {
+              "path": "trigger.checks.replayed",
+              "op": "!=",
+              "value": "true"
             }
           ]
         }
@@ -937,7 +881,7 @@
         "name": "BigBonk didn't answer",
         "at": [4, 1.9],
         "config": {
-          "after": ["first_bonk", "ask_bonk_next", "ask_bonk_push", "bonk_retry"],
+          "after": ["first_bonk", "ask_bonk_next", "ask_bonk_push", "bonk_retry", "ask_bonk_again"],
           "from": ["ask-bonk[bot]"],
           "minutes": 15,
           "oneAtATime": true,
@@ -969,9 +913,9 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "trigger.pull_request.state",
+              "path": "trigger.issue.state",
               "op": "==",
-              "value": "in_review"
+              "value": "ist_change_review"
             },
             {
               "path": "trigger.issue.assignees",
@@ -1005,6 +949,23 @@
         "config": {
           "target": "pull_request",
           "reason": "not_planned"
+        }
+      },
+      {
+        "id": "close_stalled",
+        "kind": "issues.state",
+        "name": "Change stalled",
+        "at": [10, 5.9],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.address.outputs.explanation }}"
+        },
+        "condition": {
+          "path": "steps.address.outputs.outcome",
+          "op": "!=",
+          "value": "superseded"
         }
       },
       {
@@ -1047,60 +1008,50 @@
       },
       {
         "id": "stall_review",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Stalled",
         "at": [16, 4.4],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "stalled",
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
           "note": "{{ steps.author.outputs.login | default:BigBonk }} {{#if steps.from_bot.outputs.branch}}replied without reviewing the head, so it neither approved it nor asked for changes. Its reply on the pull request says why.{{else}}was asked again 2 times since the head last moved, and has not reviewed it.{{/if}}"
         }
       },
       {
         "id": "stall_rounds",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Stalled",
         "at": [16, 7.6],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "stalled",
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
           "note": "It took 50 rounds of review without settling."
         }
       },
       {
         "id": "stall_unanswered",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Stalled",
         "at": [16, 10.9],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "stalled",
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
           "note": "The agent left inline comments {{ steps.reply_rest.outputs.unanswered_ids }} without an answer, twice."
         }
       },
       {
         "id": "stall_human",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Stalled",
         "at": [16, 12.9],
         "config": {
-          "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
-          "state": "stalled",
-          "note": "{{ steps.address.outputs.explanation }}{{ steps.answer_rest.outputs.explanation }}{{#if steps.rerun.outputs.spent}} Re-run twice already: {{ steps.rerun.outputs.spent }}.{{/if}}"
-        }
-      },
-      {
-        "id": "done_fixing",
-        "kind": "issues.label",
-        "name": "Done fixing",
-        "at": [17, 7.8],
-        "config": {
           "target": "issue",
-          "remove": ["fix: in review", "fix: ready", "fix: in progress"]
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.address.outputs.explanation }}{{ steps.answer_rest.outputs.explanation }}{{#if steps.rerun.outputs.spent}} Re-run twice already: {{ steps.rerun.outputs.spent }}.{{/if}}"
         }
       },
       {
@@ -1112,36 +1063,7 @@
           "target": "issue",
           "state": "ist_change_ready",
           "onlyFrom": ["ist_change_review", "ist_change_stalled"],
-          "note": ""
-        }
-      },
-      {
-        "id": "to_review",
-        "kind": "issues.state",
-        "name": "Change in review",
-        "at": [12, 9.8],
-        "config": {
-          "target": "issue",
-          "state": "ist_change_review",
-          "onlyFrom": ["ist_change_ready", "ist_change_stalled"],
-          "note": ""
-        }
-      },
-      {
-        "id": "to_stalled",
-        "kind": "issues.state",
-        "name": "Change stalled",
-        "at": [18, 7.8],
-        "config": {
-          "target": "issue",
-          "state": "ist_change_stalled",
-          "onlyFrom": ["ist_change_review", "ist_change_ready"],
-          "note": ""
-        },
-        "condition": {
-          "path": "steps.address.outputs.outcome",
-          "op": "!=",
-          "value": "superseded"
+          "note": "Its reviews approve its head, and the checks pass."
         }
       },
       {
@@ -1176,35 +1098,23 @@
         }
       },
       {
-        "id": "handed_back",
-        "kind": "pulls.state",
-        "name": "In review again",
-        "at": [2, 15.6],
-        "config": {
-          "pull": "{{trigger.state.pulls}}",
-          "approvedBy": "",
-          "state": "in_review",
-          "note": "Moved back to Change in review.{{#if trigger.state.note}} {{trigger.state.note}}{{/if}}"
-        }
-      },
-      {
         "id": "replay",
         "kind": "pulls.replay",
         "name": "Start a round",
-        "at": [3, 15.6],
+        "at": [2, 15.6],
         "config": {
           "pull": "{{trigger.state.pulls}}"
         }
       },
       {
         "id": "stall_replay",
-        "kind": "pulls.state",
+        "kind": "issues.state",
         "name": "Stalled",
-        "at": [4, 15.6],
+        "at": [3, 15.6],
         "config": {
-          "pull": "{{trigger.state.pulls}}",
-          "approvedBy": "",
-          "state": "stalled",
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review"],
           "note": "No round started on its checks when it was moved back."
         },
         "runIf": "always",
@@ -1244,6 +1154,63 @@
           "onlyFrom": ["ist_change_review", "ist_change_ready"],
           "note": "#{{trigger.pull_request.number}} was closed without merging."
         }
+      },
+      {
+        "id": "to_draft",
+        "kind": "github.pull_request",
+        "name": "Back to a draft",
+        "config": {
+          "target": "pull_request",
+          "action": "draft"
+        },
+        "at": [6, 7.6]
+      },
+      {
+        "id": "bonk_again",
+        "kind": "logic.if",
+        "name": "Handed back?",
+        "at": [9, 1.3],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.checks.replayed",
+              "op": "==",
+              "value": "true"
+            },
+            {
+              "path": "trigger.issue.state",
+              "op": "==",
+              "value": "ist_change_review"
+            },
+            {
+              "path": "trigger.pull_request.mergeable",
+              "op": "!=",
+              "value": "conflicted"
+            },
+            {
+              "path": "trigger.issue.assignees",
+              "op": "empty",
+              "value": ""
+            },
+            {
+              "path": "trigger.pull_request.stack_assignees",
+              "op": "empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "ask_bonk_again",
+        "kind": "github.comment",
+        "name": "Ask BigBonk",
+        "at": [10, 1.3],
+        "config": {
+          "target": "pull_request",
+          "body": "/bigbonk review for issues\nPlease review exact head `{{ trigger.pull_request.head_sha }}` without modifying or pushing the branch. Report all actionable findings within your 8-minute time limit.",
+          "mode": "new"
+        }
       }
     ],
     "edges": [
@@ -1257,12 +1224,8 @@
       ["record", "approvals"],
       ["approvals", "checks_pass", "yes"],
       ["checks_pass", "ready", "yes"],
-      ["ready", "fix_ready"],
-      ["fix_ready", "stack_ready"],
       ["stack_ready", "say_ready", "yes"],
-      ["stack_ready", "label_ready", "yes"],
       ["approvals", "awaiting", "no"],
-      ["awaiting", "fixing_again"],
       ["verdict", "bonk_timeout", "no_review"],
       ["bonk_timeout", "bonk_asks", "yes"],
       ["bonk_asks", "bonk_retry", "yes"],
@@ -1276,11 +1239,7 @@
       ["clanky_asks", "stall_review", "no"],
       ["clanky_waits", "from_bot", "no"],
       ["from_bot", "stall_review", "yes"],
-      ["verdict", "was_ready", "findings"],
-      ["was_ready", "reopen", "yes"],
-      ["reopen", "label_reopen"],
-      ["label_reopen", "rounds"],
-      ["was_ready", "rounds", "no"],
+      ["verdict", "reopen", "findings"],
       ["rounds", "address", "yes"],
       ["rounds", "stall_rounds", "no"],
       ["address", "store_address"],
@@ -1315,16 +1274,15 @@
       ["ask_person_q", "request_review", "yes"],
       ["ask_person_q", "reply_person", "yes"],
       ["back", "checks_left"],
-      ["checks_left", "fixing_again", "no"],
       ["checks_left", "stall_human", "yes"],
       ["checks", "checks_current"],
       ["checks_current", "checks_failed", "yes"],
-      ["checks_failed", "was_ready", "yes"],
+      ["checks_failed", "reopen", "yes"],
       ["checks_failed", "approvals", "no"],
       ["checks_failed", "bonk_unasked", "no"],
       ["bonk_unasked", "first_bonk", "yes"],
       ["conflict", "conflict_current"],
-      ["conflict_current", "was_ready", "yes"],
+      ["conflict_current", "reopen", "yes"],
       ["back", "conflict_idle"],
       ["conflict_idle", "approvals", "yes"],
       ["bonk_quiet", "bonk_waiting"],
@@ -1334,21 +1292,17 @@
       ["close_pull", "superseded_q"],
       ["superseded_q", "say_fixed", "yes"],
       ["say_fixed", "close_issue"],
-      ["close_pull", "done_fixing"],
-      ["stall_review", "done_fixing"],
-      ["stall_rounds", "done_fixing"],
-      ["stall_unanswered", "done_fixing"],
-      ["stall_human", "done_fixing"],
       ["stack_ready", "to_ready", "yes"],
-      ["done_fixing", "to_stalled"],
       ["moved_back", "has_pulls", "ist_change_review"],
-      ["has_pulls", "handed_back", "yes"],
-      ["handed_back", "replay"],
       ["replay", "stall_replay"],
-      ["stall_replay", "done_fixing"],
-      ["back", "to_review"],
-      ["awaiting", "to_review"],
-      ["pull_closed", "closed_stalled"]
+      ["pull_closed", "closed_stalled"],
+      ["ready", "stack_ready"],
+      ["close_pull", "close_stalled"],
+      ["has_pulls", "replay", "yes"],
+      ["reopen", "to_draft"],
+      ["to_draft", "rounds"],
+      ["awaiting", "bonk_again"],
+      ["bonk_again", "ask_bonk_again", "yes"]
     ],
     "knobs": [
       {
