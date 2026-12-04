@@ -452,6 +452,12 @@ async function buildExportMapFromFile(
       for (const declaration of node.declarations) {
         collectBindingNames(declaration.id, names);
       }
+    } else if (
+      node.type === "TSEnumDeclaration" ||
+      (node.type === "TSModuleDeclaration" && node.id.type === "Identifier")
+    ) {
+      // TypeScript emits enums and namespaces as runtime bindings.
+      collectBindingNames(node.id, names);
     }
     return names;
   }
@@ -505,6 +511,8 @@ async function buildExportMapFromFile(
       case "FunctionDeclaration":
       case "ClassDeclaration":
       case "VariableDeclaration":
+      case "TSEnumDeclaration":
+      case "TSModuleDeclaration":
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":

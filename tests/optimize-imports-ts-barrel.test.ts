@@ -55,12 +55,30 @@ describe("optimize-imports TypeScript barrel", () => {
       );
       expect(code).not.toContain(`from "ts-barrel-shapes"`);
     });
+
+    it(`rewrites imports of TypeScript enums and namespaces (${envName})`, async () => {
+      const code = await transformImport(
+        envName,
+        `import { Color, Size, Units } from "ts-barrel-shapes";\nexport { Color, Size, Units };`,
+      );
+      expect(code).toContain(
+        `import { Color, Size, Units } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "values.ts"))}`,
+      );
+      expect(code).not.toContain(`from "ts-barrel-shapes"`);
+    });
   }
 
   it("maps only the barrel's runtime exports", async () => {
     const map = await buildBarrelExportMap(path.posix.join(PACKAGE_SRC, "index.ts"), (file) =>
       fs.readFile(file, "utf-8").catch(() => null),
     );
+    const fromValues = (name: string) => ({
+      source: path.posix.join(PACKAGE_SRC, "values.ts"),
+      isNamespace: false,
+      originalName: name,
+    });
+    // Types (`Shape`, `Unit`, `PerimeterOptions`) and the `declare enum`
+    // (`Ambient`) have no runtime value; enums and namespaces do.
     expect(map && Object.fromEntries(map)).toEqual({
       area: {
         source: path.posix.join(PACKAGE_SRC, "area"),
@@ -72,6 +90,9 @@ describe("optimize-imports TypeScript barrel", () => {
         isNamespace: false,
         originalName: "perimeter",
       },
+      Color: fromValues("Color"),
+      Units: fromValues("Units"),
+      Size: fromValues("Size"),
     });
   });
 });
