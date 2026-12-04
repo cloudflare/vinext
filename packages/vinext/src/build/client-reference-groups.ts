@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "pathslash";
-import type { Rollup } from "vite";
-import { parseModuleRecord } from "../plugins/ast-utils.js";
+import { parseSync, type Rollup } from "vite";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
 
 /**
@@ -436,8 +435,9 @@ export async function readClientModuleBindings(options: {
   resolve: (specifier: string) => Promise<string | null>;
 }): Promise<ModuleBindings | undefined> {
   const { code } = options;
-  const record = parseModuleRecord(code, "js");
-  if (!record) return undefined;
+  const parsed = parseSync("file.js", code, { lang: "js" });
+  if (parsed.errors.length) return undefined;
+  const record = parsed.module;
   const specifiers = new Set([
     ...record.staticImports.map((statement) => statement.moduleRequest.value),
     ...record.staticExports.flatMap((statement) =>
@@ -465,17 +465,19 @@ export async function readClientModuleBindings(options: {
   // their own. Their removal also shows which imported bindings the rest of
   // the module never references.
   const exportList = /export\s*[{*]/y;
-  const indirectEntries = record.staticExports
-    .filter(isIndirect)
-    .flatMap((statement) => statement.entries);
-  const ranges = [
-    ...record.staticImports,
-    ...record.staticExports.filter((statement) => {
-      exportList.lastIndex = statement.start;
-      return exportList.test(code);
-    }),
-    ...indirectEntries,
-  ].sort((a, b) => a.start - b.start);
+  // Indirect entries cover only the specifiers. Read the lazy AST only when
+  // the module record lacks the ranges of the enclosing export declarations.
+  const exportRanges = record.staticExports.some(isIndirect)
+    ? parsed.program.body.filter(
+        (node) =>
+          node.type === "ExportAllDeclaration" ||
+          (node.type === "ExportNamedDeclaration" && !node.declaration),
+      )
+    : record.staticExports.filter((statement) => {
+        exportList.lastIndex = statement.start;
+        return exportList.test(code);
+      });
+  const ranges = [...record.staticImports, ...exportRanges].sort((a, b) => a.start - b.start);
   let body = "";
   let offset = 0;
   for (const range of ranges) {
@@ -483,8 +485,6 @@ export async function readClientModuleBindings(options: {
     offset = Math.max(offset, range.end);
   }
   body += code.slice(offset);
-  // Indirect entries cover the specifiers alone, leaving an empty export list.
-  if (indirectEntries.length) body = body.replace(/\bexport\s*\{[\s,]*\};?/g, "");
 
   const reexports: { id: string; exportName: string; importName: string }[] = [];
   // Export names of local bindings, keyed by local name, or for indirect
