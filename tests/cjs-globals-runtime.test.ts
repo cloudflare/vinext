@@ -1137,6 +1137,9 @@ describe("bundled module identity on the Cloudflare development runtime", () => 
     server = await createServer({
       root,
       configFile: false,
+      // node_modules is a symlink shared with other parallel tests: keep the
+      // dep optimizer's output in this fixture.
+      cacheDir: path.join(root, ".vite"),
       plugins: [
         vinext({ appDir: root }),
         identityResourcePlugin(),

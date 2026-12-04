@@ -196,6 +196,9 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
     server = await createServer({
       root,
       configFile: false,
+      // node_modules is a symlink shared with other parallel tests: keep the
+      // dep optimizer's output in this fixture.
+      cacheDir: path.join(root, ".vite"),
       plugins: [
         vinext({ appDir: root }),
         cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
