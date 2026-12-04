@@ -2,19 +2,18 @@
 
 vinext's own copy of Alcora's **Review fixes** (`alcora/review-fixes`), which
 it replaces: its reviewers are vinext's, BigBonk and Clanky, and it asks
-BigBonk for each head's review itself (below), as Fix triaged issues no longer
-does. Alcora takes it
+BigBonk for each head's review itself (below), as Fix triaged bugs doesn't. Alcora takes it
 from this repository as a registry source (**Settings → Registry sources**:
 `https://github.com/cloudflare/vinext`, folder `.alcora`), and a workflow
 installed from `alcora/review-fixes` offers to move to it on its page,
 keeping its runs and history. Raise `version` in `alcora.json` to release a
 change.
 
-Takes a fix's draft pull request, such as one **Fix triaged issues** opened,
+Takes a fix's draft pull request, such as one **Fix triaged bugs** opened,
 to the point where a maintainer only has to review it. Every review or comment
 on it, its checks finishing, and a conflict with the branch it goes into, is a
 round in the sandbox that wrote the fix.
-The issue keeps its **fix: in review** label, which Fix triaged issues gives
+The issue keeps its **fix: in review** label, which Fix triaged bugs gives
 it once the pull request is open, while rounds go on, until the fix is ready,
 when **fix: ready** takes its place, or stalls. A fix that goes back in
 review, such as a ready fix a review has findings on, is **fix: in review**
@@ -23,10 +22,42 @@ kept on through the review. The labels and the comment go
 wherever the issue is kept: on GitHub, or in Alcora. On a confidential issue
 the comment says a fix is ready without linking its pull request.
 
+## The issue's state
+
+The issue's state follows the fix. Once its whole stack is ready, **Change
+ready** moves the issue to Change ready, from Change in review, or from
+Change stalled when an approval makes a stalled fix ready. A later round
+that goes back to work, with the fix **Back in review** or **Awaiting
+approval**, moves it back to Change in review (**Change in review**, only from
+Change ready and Change stalled). When the fix stalls, **Change stalled**
+moves it there from Change in review or Change ready. When someone closes
+one of its pull requests without merging it (**Closed without merging**, a
+GitHub event trigger that takes only tracked pull requests), a second
+**Change stalled** moves it there from the same states, with a note that
+says which pull request; the workflow's own close, after a round, stalls it as
+above. Each moves only from the states named, so a person's move stands.
+
+A person who moves the issue back from Change stalled to Change in review
+(**Moved back to Change in review**, an Issue state changed trigger that
+takes only a person's moves) puts its open pull requests in review again
+(**In review again**), and **Start a round**, a Replay checks step, replays
+their heads' checks: a round starts on them as though they had just finished,
+which works on checks that failed, or, once they pass, sees whether the fix
+is ready. When it starts none and none will, because the checks are still
+running on a head they passed on before, or the run limits refused the
+round, the fix stalls again (**Stalled**), and the issue goes back to Change
+stalled, to be moved back once a round can start.
+
+Fix triaged bugs moves the issue to Change in review once its pull request
+is open: with Fix triaged issues, which doesn't, the issue never reaches the
+states these steps move it from. It needs an Alcora with issue states: the
+Set issue state step, the Issue state changed trigger, Replay checks, and
+GitHub event triggers that take only tracked pull requests.
+
 Its triggers take the tracked pull requests of every workflow by default:
 those a sandbox step opened and kept its sandbox for. **Pull requests opened
 by** on each picks the workflows whose pull requests they take, such as Fix
-triaged issues alone.
+triaged bugs alone.
 
 ## Asking BigBonk
 
@@ -217,15 +248,16 @@ BigBonk is asked once the checks pass on it (above).
 
 A round that needs a person, failed checks the agent finds nothing to change
 for, flaky checks that have been re-run twice already, or 50 rounds without
-settling leave the issue **Fix stalled** too. When the agent stops to ask the
-maintainers questions, the issue shows **Needs an answer** until a member
-answers on its triage page.
+settling stall the fix too, and the issue moves to Change stalled. When the
+agent stops to ask the maintainers questions, the run waits under
+**Questions** at the top of the Inbox until a member answers, and the issue
+stays where it is.
 
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
 Installs `alcora/issue-fix`, `alcora/github-user` and `alcora/classify`. Set
-**Guidance** to the project's rules for fixing, as for Fix triaged issues, such
+**Guidance** to the project's rules for fixing, as for Fix triaged bugs, such
 as `.agents/skills/fix/references/rules.md`.
 
 ## What it expects of the reviewers
