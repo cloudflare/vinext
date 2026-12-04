@@ -465,13 +465,16 @@ export async function readClientModuleBindings(options: {
   // their own. Their removal also shows which imported bindings the rest of
   // the module never references.
   const exportList = /export\s*[{*]/y;
+  const indirectEntries = record.staticExports
+    .filter(isIndirect)
+    .flatMap((statement) => statement.entries);
   const ranges = [
     ...record.staticImports,
     ...record.staticExports.filter((statement) => {
       exportList.lastIndex = statement.start;
       return exportList.test(code);
     }),
-    ...record.staticExports.filter(isIndirect).flatMap((statement) => statement.entries),
+    ...indirectEntries,
   ].sort((a, b) => a.start - b.start);
   let body = "";
   let offset = 0;
@@ -480,11 +483,13 @@ export async function readClientModuleBindings(options: {
     offset = Math.max(offset, range.end);
   }
   body += code.slice(offset);
+  // Indirect entries cover the specifiers alone, leaving an empty export list.
+  if (indirectEntries.length) body = body.replace(/\bexport\s*\{[\s,]*\};?/g, "");
 
   const reexports: { id: string; exportName: string; importName: string }[] = [];
   // Export names of local bindings, keyed by local name, or for indirect
-  // exports by the position of the imported name in the import statement
-  // (their recorded import name is the local name for default imports).
+  // exports by the position of the imported name. A namespace import has no
+  // name position, but each import statement can bind only one namespace.
   const localExports = new Map<string, string[]>();
   const addLocalExport = (key: string, exportName: string) =>
     localExports.set(key, [...(localExports.get(key) ?? []), exportName]);
@@ -493,7 +498,7 @@ export async function readClientModuleBindings(options: {
       const exportName = importedName(entry.exportName.kind, entry.exportName.name);
       const importName = importedName(entry.importName.kind, entry.importName.name);
       if (entry.moduleRequest && isIndirect(statement)) {
-        addLocalExport(`\0${entry.importName.start}`, exportName);
+        addLocalExport(`\0${entry.importName.start ?? statement.start}`, exportName);
       } else if (entry.moduleRequest) {
         reexports.push({ id: ids.get(entry.moduleRequest.value)!, exportName, importName });
       } else if (entry.localName.name !== null) {
@@ -512,8 +517,7 @@ export async function readClientModuleBindings(options: {
       const local = entry.localName.value;
       const exportNames = [
         ...(localExports.get(local) ?? []),
-        ...((entry.importName.start !== null && localExports.get(`\0${entry.importName.start}`)) ||
-          []),
+        ...(localExports.get(`\0${entry.importName.start ?? statement.start}`) ?? []),
       ];
       if (
         exportNames.length > 0 &&

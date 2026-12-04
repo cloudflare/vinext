@@ -787,6 +787,26 @@ describe("measureClientReferenceGroupCosts with module bindings", () => {
     ]);
   });
 
+  it("distinguishes namespace re-exports from each other and from a default import", async () => {
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import logo, * as icons from "./icons.js";',
+        'import * as fonts from "./fonts.js";',
+        "export { icons as Icons, fonts as Fonts };",
+        "export const Logo = logo;",
+      ].join("\n"),
+      importedIds: ["/icons.js", "/fonts.js"],
+      resolve: async (specifier) => specifier.slice(1),
+    });
+
+    expect(bindings?.imports).toContainEqual({ id: "/icons.js", names: new Set(["default"]) });
+    expect(bindings?.reexports).toEqual([
+      { id: "/icons.js", exportName: "Icons", importName: "*" },
+      { id: "/fonts.js", exportName: "Fonts", importName: "*" },
+    ]);
+    expect(bindings?.bytes).toBe(Buffer.byteLength("\n\n\nexport const Logo = logo;"));
+  });
+
   it("keeps imported bindings that the module also uses as plain imports", async () => {
     const bindings = await readClientModuleBindings({
       code: `import { a } from "./a.js";\nexport { a };\nexport const b = () => a();`,
