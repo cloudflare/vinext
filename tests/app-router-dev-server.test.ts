@@ -1393,7 +1393,9 @@ describe("App Router integration", () => {
     const { res, html } = await fetchHtml(baseUrl, "/missing-use-client-test");
     expect(res.status).toBe(500);
     // The error message should be clear and actionable
-    expect(html).toContain("usePathname()");
+    // The react-server next/navigation has no usePathname, like Next.js's
+    // navigation.react-server, and the "is not a function" error is rewritten.
+    expect(html).toContain("usePathname only works in Client Components");
     expect(html).toContain("Client Components");
     expect(html).toContain("use client");
     // Should NOT contain the actual page content (it errored before rendering)

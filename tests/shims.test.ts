@@ -2859,6 +2859,39 @@ describe("next/navigation shim", () => {
   // -------------------------------------------------------------------------
   // react-server re-exports
   // -------------------------------------------------------------------------
+  // Ported from Next.js: test/e2e/app-dir/app-esm-js/index.test.ts
+  // ("should not expose client-only navigation hooks in the react-server layer")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-esm-js/index.test.ts
+  // Next.js's navigation.react-server omits the client hooks entirely.
+  it("navigation.react-server omits the client-only hooks, like Next.js", async () => {
+    const rsc: Record<string, unknown> =
+      await import("../packages/vinext/src/shims/navigation.react-server.js");
+    for (const hook of [
+      "useRouter",
+      "usePathname",
+      "useSearchParams",
+      "useParams",
+      "useSelectedLayoutSegment",
+      "useSelectedLayoutSegments",
+      "useServerInsertedHTML",
+    ]) {
+      expect(hook in rsc, hook).toBe(false);
+    }
+    for (const api of [
+      "redirect",
+      "permanentRedirect",
+      "notFound",
+      "forbidden",
+      "unauthorized",
+      "unstable_rethrow",
+      "unstable_isUnrecognizedActionError",
+      "ReadonlyURLSearchParams",
+      "RedirectType",
+    ]) {
+      expect(api in rsc, api).toBe(true);
+    }
+  });
+
   it("navigation.react-server re-exports unstable_rethrow and stubs unstable_isUnrecognizedActionError", async () => {
     const rsc = await import("../packages/vinext/src/shims/navigation.react-server.js");
     expect(typeof rsc.unstable_rethrow).toBe("function");
