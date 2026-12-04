@@ -316,14 +316,25 @@ test.describe("Pages Router Production Build", () => {
     const match = html.match(/<div id="test-data">([^<]*)<\/div>/);
     expect(match).not.toBeNull();
 
-    const serverData = JSON.parse(decodeHtmlText(match![1])) as { url: string };
+    const serverData = JSON.parse(decodeHtmlText(match![1])) as {
+      url: string;
+      encodedUrl: string;
+    };
     expect(serverData.url).toMatch(/^file:\/\/\//);
     expect(serverData.url).toMatch(/\/pages\/import-meta\.tsx$/);
     expect(serverData.url).not.toContain("/dist/server/entry.js");
+    expect(serverData.encodedUrl).toMatch(/\/lib\/import-meta%20with%20space\.ts$/);
 
+    // Like Turbopack, the browser gets the path from the workspace root (this
+    // repository's, where pnpm-workspace.yaml is), each segment percent-encoded.
+    // Ported from Next.js: test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+    // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
     await page.goto(`${BASE}/import-meta`, { waitUntil: "networkidle" });
     await expect(page.locator("#test-data")).toHaveText(
-      JSON.stringify({ url: "file:///ROOT/pages/import-meta.tsx" }),
+      JSON.stringify({
+        url: "file:///ROOT/tests/fixtures/pages-basic/pages/import-meta.tsx",
+        encodedUrl: "file:///ROOT/tests/fixtures/pages-basic/lib/import-meta%20with%20space.ts",
+      }),
     );
   });
 

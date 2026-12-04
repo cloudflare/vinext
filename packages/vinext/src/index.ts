@@ -402,6 +402,7 @@ import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
+import { findWorkspaceRoot } from "./utils/find-root.js";
 import { createWorkerImageImportsPlugin } from "./plugins/worker-image-imports.js";
 import {
   createWorkerServerOnlyImportsPlugin,
@@ -2324,6 +2325,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesOptimizeEntries: string[] = [];
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
+    // Next.js sets `turbopack.root` to the configured `outputFileTracingRoot`
+    // or `turbopack.root`, else the workspace root it infers.
+    getWorkspaceRoot: (projectRoot) =>
+      nextConfig?.outputFileTracingRoot ?? findWorkspaceRoot(projectRoot),
     createEmittedModuleFileNameResolver(config) {
       if (!hasCloudflarePlugin || !hasAppDir) return undefined;
       // The Cloudflare Worker module registry mounts every emitted server

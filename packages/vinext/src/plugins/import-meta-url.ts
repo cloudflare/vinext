@@ -53,6 +53,13 @@ type RootPaths = {
   root: string;
   canonicalRoot: string;
   excludedRelativePrefixes: string[];
+  /** The directory client `import.meta.url` values are relative to. */
+  canonicalClientUrlRoot: () => string;
+};
+
+type RootPathsOptions = {
+  outputDirs?: string[];
+  getWorkspaceRoot?: (root: string) => string;
 };
 
 type ImportMetaUrlCacheEntry = {
@@ -99,6 +106,11 @@ const SOURCE_IDENTITY_FILTER_RE = new RegExp(
 );
 export function createImportMetaUrlPlugin(options: {
   getRoot: () => string | undefined;
+  /**
+   * The workspace root Turbopack makes client `import.meta.url` values
+   * relative to (`turbopack.root`). Defaults to the project root.
+   */
+  getWorkspaceRoot?: (root: string) => string;
   createEmittedModuleFileNameResolver?: (
     config: ResolvedConfig,
   ) => EmittedModuleFileNameResolver | undefined;
@@ -155,7 +167,10 @@ export function createImportMetaUrlPlugin(options: {
     const root = options.getRoot();
     if (!root) return rootPaths;
     if (!rootPaths || rootPaths.root !== root) {
-      rootPaths = createRootPaths(root, { outputDirs });
+      rootPaths = createRootPaths(root, {
+        outputDirs,
+        getWorkspaceRoot: options.getWorkspaceRoot,
+      });
     }
     return rootPaths;
   }
@@ -172,7 +187,7 @@ export function createImportMetaUrlPlugin(options: {
       ];
       resolveEmittedModuleFileName =
         options.createEmittedModuleFileNameResolver?.(config) ?? ((_, fileName) => fileName);
-      rootPaths = createRootPaths(root, { outputDirs });
+      rootPaths = createRootPaths(root, { outputDirs, getWorkspaceRoot: options.getWorkspaceRoot });
     },
     watchChange() {
       // Package scope and symlink targets can change while a dev server stays
@@ -635,12 +650,19 @@ function isCommonJsDependency(canonicalId: string, allowUnpackaged: boolean): bo
   }
 }
 
-function createRootPaths(root: string, options: { outputDirs?: string[] } = {}): RootPaths {
+function createRootPaths(root: string, options: RootPathsOptions = {}): RootPaths {
   const canonicalRoot = canonicalizeFilePath(root);
+  // Finding the workspace root walks up the filesystem, so only do it for the
+  // first client module that reads import.meta.url.
+  let canonicalClientUrlRoot: string | undefined;
   return {
     root,
     canonicalRoot,
     excludedRelativePrefixes: excludedRelativePrefixes(canonicalRoot, options),
+    canonicalClientUrlRoot: () =>
+      (canonicalClientUrlRoot ??= options.getWorkspaceRoot
+        ? canonicalizeFilePath(options.getWorkspaceRoot(root))
+        : canonicalRoot),
   };
 }
 
@@ -710,14 +732,31 @@ function isExcludedRelativePath(relativePath: string, prefixes: string[]): boole
   );
 }
 
+// Turbopack's `encode_path` (turbopack-ecmascript/src/references/esm/meta.rs)
+// escapes these before its runtime encodes each segment, so they end up
+// encoded twice: `100%.ts` becomes `100%2525.ts`.
+const TURBOPACK_PATH_ESCAPES: Record<string, string> = {
+  "%": "%25",
+  "\\": "%5C",
+  "\n": "%0A",
+  "\r": "%0D",
+  "\t": "%09",
+};
+const TURBOPACK_PATH_ESCAPE_PATTERN = /[%\\\n\r\t]/g;
+
 function importMetaUrlValue(
   canonicalId: string,
   rootPaths: RootPaths,
   environment: ImportMetaUrlEnvironment,
 ): string {
   if (environment === "client") {
-    const relativePath = path.relative(rootPaths.canonicalRoot, canonicalId);
-    return `file:///ROOT/${relativePath}`;
+    // Turbopack doesn't expose build-machine paths to the browser: it names
+    // the module from its root under a placeholder `ROOT` directory and
+    // percent-encodes each segment (`placeholderFileUrl` in its runtime).
+    const relativePath = path
+      .relative(rootPaths.canonicalClientUrlRoot(), canonicalId)
+      .replace(TURBOPACK_PATH_ESCAPE_PATTERN, (char) => TURBOPACK_PATH_ESCAPES[char]);
+    return `file:///ROOT/${relativePath.split("/").map(encodeURIComponent).join("/")}`;
   }
 
   return pathToFileURL(canonicalId).href;

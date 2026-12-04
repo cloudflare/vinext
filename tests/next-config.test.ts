@@ -1332,6 +1332,48 @@ describe("resolveNextConfig image patterns", () => {
   });
 });
 
+describe("resolveNextConfig workspace root", () => {
+  // Next.js: packages/next/src/server/config.ts (v16.4.6) makes a relative root
+  // absolute and prefers outputFileTracingRoot when both are set.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/config.ts
+  it("reads outputFileTracingRoot, else turbopack.root, as an absolute path", async () => {
+    const root = path.resolve("/workspace");
+    expect((await resolveNextConfig({})).outputFileTracingRoot).toBeUndefined();
+    expect((await resolveNextConfig({ turbopack: { root } })).outputFileTracingRoot).toBe(
+      toSlash(root),
+    );
+    expect(
+      (
+        await resolveNextConfig({
+          outputFileTracingRoot: root,
+          turbopack: { root: path.resolve("/other") },
+        })
+      ).outputFileTracingRoot,
+    ).toBe(toSlash(root));
+    expect(
+      (await resolveNextConfig({ turbopack: { root: "relative-root" } })).outputFileTracingRoot,
+    ).toBe(toSlash(path.resolve("relative-root")));
+  });
+
+  // Next.js copies a moved experimental option over the top-level one before
+  // reading it (warnOptionHasBeenMovedOutOfExperimental). It reads the
+  // Turbopack root only from `turbopack.root`, never `experimental.turbo`.
+  it("reads the moved experimental.outputFileTracingRoot over the top-level option", async () => {
+    const root = path.resolve("/workspace");
+    expect(
+      (
+        await resolveNextConfig({
+          outputFileTracingRoot: path.resolve("/other"),
+          experimental: { outputFileTracingRoot: root },
+        })
+      ).outputFileTracingRoot,
+    ).toBe(toSlash(root));
+    expect(
+      (await resolveNextConfig({ experimental: { turbo: { root } } })).outputFileTracingRoot,
+    ).toBeUndefined();
+  });
+});
+
 describe("resolveNextConfig alias extraction", () => {
   it("prefers turbopack resolveExtensions and falls back to webpack extensions", async () => {
     const fallback = await resolveNextConfig({
@@ -2836,6 +2878,7 @@ describe("detectNextIntlConfig", () => {
       skipProxyUrlNormalize: false,
       typescript: {},
       output: "",
+      outputFileTracingRoot: undefined,
       pageExtensions: ["tsx", "ts", "jsx", "js"],
       resolveExtensions: null,
       serverResolveExtensions: null,
