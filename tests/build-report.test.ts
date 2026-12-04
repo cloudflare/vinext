@@ -506,13 +506,8 @@ describe("classifyAppRoute", () => {
     });
   });
 
-  it("classifies revalidate=Infinity page as static", () => {
-    const pagePath = path.join(FIXTURES_APP, "revalidate-infinity-test", "page.tsx");
-    expect(classifyAppRoute(pagePath, null, false)).toEqual({ type: "static" });
-  });
-
   it("classifies revalidate=false page as static", () => {
-    // revalidate = false means "cache indefinitely" — same as Infinity.
+    // revalidate = false means "cache indefinitely".
     const pagePath = path.join(FIXTURES_APP, "revalidate-false-test", "page.tsx");
     expect(classifyAppRoute(pagePath, null, false)).toEqual({ type: "static" });
   });

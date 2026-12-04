@@ -227,7 +227,11 @@ import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-co
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
-import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
+import {
+  invalidateMetadataFileCache,
+  METADATA_FILE_MAP,
+  scanMetadataFiles,
+} from "./server/metadata-routes.js";
 
 import {
   runPagesRequest,
@@ -301,6 +305,13 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  collectAppDefaultSegmentPaths,
+  isAppSegmentConfigFile,
+  MDX_MODULE_ID_RE,
+  REVALIDATE_EXPORT_CANDIDATE_RE,
+  validateAppSegmentRevalidate,
+} from "./plugins/app-segment-revalidate-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
@@ -2455,6 +2466,46 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     modulePath.startsWith(`${pagesDir}/`) ||
     modulePath === canonicalPagesDir ||
     modulePath.startsWith(`${canonicalPagesDir}/`);
+  const validateAppSegmentRevalidateModule = async (
+    code: string,
+    id: string,
+    command: "build" | "serve",
+  ): Promise<void> => {
+    if (!hasAppDir) return;
+    const modulePath = stripViteModuleQuery(id);
+    const check = command === "build" ? "build" : "dev";
+    if (isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      return;
+    }
+    // A `default` file is a segment only where the route graph renders it as
+    // a fallback, as on Next's `__DEFAULT__` branches.
+    if (fileMatcher.isAppDefaultFile(modulePath)) {
+      const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+      if (
+        collectAppDefaultSegmentPaths(routes, (filePath) =>
+          fileMatcher.isAppDefaultFile(filePath),
+        ).has(modulePath)
+      ) {
+        validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      }
+      return;
+    }
+    // Next re-exports a dynamic metadata route's config (sitemap.ts,
+    // robots.ts, icon.tsx, ...) into an App Route, so it's checked too.
+    // `robots` and `manifest` are metadata routes only directly under `app/`,
+    // as in Next's isMetadataRouteFile(), not inside a route group or slot.
+    const metadataRoute = scanMetadataFiles(appDir, fileMatcher.extensions).find(
+      (route) =>
+        route.isDynamic &&
+        route.filePath === modulePath &&
+        (METADATA_FILE_MAP[route.type]?.nestable !== false || path.dirname(modulePath) === appDir),
+    );
+    if (metadataRoute) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check, metadataRoute.servedUrl);
+    }
+  };
+
   const isApiPage = (canonicalId: string): boolean => {
     const relativePath = fileMatcher.stripExtension(canonicalId.slice(canonicalPagesDir.length));
     return relativePath === "/api" || relativePath.startsWith("/api/");
@@ -8768,6 +8819,39 @@ export const loadServerActionClient = ${
             isProxyFile(middlewarePath),
             this.environment?.config?.command === "build",
           );
+          return null;
+        },
+      },
+    },
+    // Next.js rejects an invalid segment `revalidate` while collecting page
+    // data in `next build` and while rendering in dev. Static values are
+    // checked here, so both a build and the dev server report them. Scripts
+    // are read before other transforms; MDX pages after an MDX plugin
+    // (vinext's own or the user's) has compiled them.
+    {
+      name: "vinext:validate-app-segment-revalidate",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: [VIRTUAL_MODULE_ID_RE, MDX_MODULE_ID_RE] },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+          return null;
+        },
+      },
+    },
+    {
+      name: "vinext:validate-app-segment-revalidate-mdx",
+      transform: {
+        order: "post",
+        filter: {
+          id: { include: MDX_MODULE_ID_RE, exclude: VIRTUAL_MODULE_ID_RE },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
           return null;
         },
       },
