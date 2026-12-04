@@ -1198,6 +1198,300 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
     await page.routeWebSocket("**", () => {});
   });
 
+  // Ported from Next.js: test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
+  // ("a component that suspends on data for the new URL", vercel/next.js#99612)
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
+  // The router applies the URL as a Transition, so React keeps showing the
+  // current content until the new content is ready. If it showed the Suspense
+  // fallback instead, the input would be hidden and lose focus.
+  test.describe("a component that suspends on data for the new URL", () => {
+    async function expectInputToKeepFocus(page: Page, value: string) {
+      await expect(page.locator("#input")).toHaveValue(value);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("input");
+    }
+
+    test("keeps showing the current content on replaceState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      // Each keystroke writes the URL with replaceState.
+      await page.locator("#input").pressSequentially("abc");
+      await expect(page.locator("#loaded")).toHaveText("abc");
+      await expectInputToKeepFocus(page, "abc");
+    });
+
+    test("keeps showing the current content on pushState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // Enter writes the URL with pushState.
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#loaded")).toHaveText("pushed");
+      await expectInputToKeepFocus(page, "");
+    });
+
+    test("keeps showing the current content when a state-only write follows", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // A write with no URL changes nothing the router renders, so the URL
+      // still rendering from the first write keeps rendering in its Transition.
+      const showedFallback = await page.evaluate(async () => {
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        window.history.replaceState(null, "", "?q=slow");
+        window.history.replaceState({ meta: true }, "");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("slow");
+      await expectInputToKeepFocus(page, "");
+    });
+
+    test("keeps showing the current content when a hash-only navigation follows", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      const showedFallback = await page.evaluate(async () => {
+        const router = window.next?.router;
+        if (!router) throw new Error("window.next.router is not installed");
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        window.history.replaceState(null, "", "?q=hash");
+        // Changes only the hash, so the URL above keeps rendering.
+        void router.push("#target", { scroll: false });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("hash");
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=hash#target`);
+      await expectInputToKeepFocus(page, "");
+    });
+
+    // Next.js' traverse() restores the entry's URL in a Transition started
+    // during popstate, which React renders synchronously, so URL data that
+    // hasn't loaded shows its fallback there. The traversal still lands on the
+    // entry's URL and renders it.
+    test("renders the entry's URL when a hash-only navigation is traversed back", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.evaluate(() => {
+        const router = window.next?.router;
+        if (!router) throw new Error("window.next.router is not installed");
+        // Still loading when the traversal below lands.
+        window.history.replaceState(null, "", "?q=slow-back");
+        void router.push("#target", { scroll: false });
+        // Back to the entry the first write replaced: only the hash changes.
+        window.history.back();
+      });
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=slow-back`);
+      await expect(page.locator("#loaded")).toHaveText("slow-back");
+    });
+
+    test("renders the entry's URL when a traversal lands on an earlier write", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.evaluate(() => {
+        // Both still loading when the traversal lands on the first.
+        window.history.pushState(null, "", "?q=slow-1");
+        window.history.pushState(null, "", "?q=slow-2");
+        window.history.back();
+      });
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=slow-1`);
+      await expect(page.locator("#loaded")).toHaveText("slow-1");
+    });
+
+    test("keeps showing the current content when the write discards a pending navigation", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      await page.evaluate(() => {
+        const router = window.next?.router;
+        if (!router) throw new Error("window.next.router is not installed");
+        // Its render suspends for 3s.
+        void router.push("/shallow-test/params/slow");
+      });
+      await page.waitForTimeout(500);
+      const showedFallback = await page.evaluate(async () => {
+        let fallback = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) fallback = true;
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+        window.history.replaceState(null, "", "?q=slow-discard");
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        observer.disconnect();
+        return fallback;
+      });
+      expect(showedFallback).toBe(false);
+      await expect(page.locator("#loaded")).toHaveText("slow-discard");
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=slow-discard`);
+      await expectInputToKeepFocus(page, "");
+    });
+
+    test("keeps showing the current content when a Server Action's commit runs a cleanup that writes the URL", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/action-cleanup`);
+      await waitForAppRouterHydration(page);
+      await expect(page.getByTestId("action-cleanup-writer")).toBeVisible();
+      await page.evaluate(() => {
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) {
+            (window as Window & { __showedFallback?: boolean }).__showedFallback = true;
+          }
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+      });
+      await page.getByTestId("action-cleanup-submit").click();
+      await expect(page).toHaveURL(`${BASE}/shallow-test/action-cleanup?q=cleanup`);
+      await expect(page.getByTestId("action-cleanup-loaded")).toHaveText("cleanup");
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __showedFallback?: boolean }).__showedFallback === true,
+        ),
+      ).toBe(false);
+    });
+
+    test("keeps showing the current content when the previous page's cleanup writes the URL", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}/shallow-test/cleanup-write`);
+      await waitForAppRouterHydration(page);
+      await page.evaluate(() => {
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent?.includes("Loading...")) {
+            (window as Window & { __showedFallback?: boolean }).__showedFallback = true;
+          }
+        });
+        observer.observe(document.body, { characterData: true, childList: true, subtree: true });
+      });
+      // The page's layout effect cleanup writes `?q=cleanup` while the
+      // navigation away from it commits.
+      await page.getByTestId("cleanup-write-link").click();
+      await expect(page).toHaveURL(`${BASE}/shallow-test/suspends-on-search-params?q=cleanup`);
+      await expect(page.locator("#loaded")).toHaveText("cleanup");
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __showedFallback?: boolean }).__showedFallback === true,
+        ),
+      ).toBe(false);
+    });
+  });
+
+  test("a shallow replaceState that discards a pending navigation keeps the visible params", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/params/a`);
+    await waitForAppRouterHydration(page);
+    // The navigation's render suspends for 3s on the destination's content.
+    await page.getByTestId("params-slow").click();
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      window.history.replaceState(null, "", "?x=1");
+    });
+    await expect(page).toHaveURL(`${BASE}/shallow-test/params/a?x=1`);
+    // Past the point the discarded navigation would have committed.
+    await page.waitForTimeout(3500);
+    await expect(page.getByTestId("params-id")).toHaveText("id: a");
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowParamsLog?: string[] }).__shallowParamsLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(1);
+    for (const entry of log) expect(entry).toBe("a");
+  });
+
+  test("a shallow replaceState of the current URL keeps the searchParams object", async ({
+    page,
+  }) => {
+    // Next.js memoizes useSearchParams() by the canonical URL, so a write that
+    // keeps it keeps the object, and effects that depend on it don't run.
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    const readEffects = () =>
+      page.evaluate(
+        () =>
+          (window as Window & { __shallowSearchParamsEffects?: number })
+            .__shallowSearchParamsEffects ?? 0,
+      );
+    const effects = await readEffects();
+    await page.evaluate(async () => {
+      window.history.replaceState(null, "", window.location.href);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await page.getByTestId("traversal-rerender").click();
+    await expect(page.getByTestId("traversal-rerender")).toHaveText("rerender 1");
+    expect(await readEffects()).toBe(effects);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+  });
+
+  test("a page re-rendered during a navigation after a traversal back past a shallow pushState reads its own URL", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    // Both entries show the same tree, so the traversal only changes the URL.
+    await page.goBack();
+    await expect(page).toHaveURL(`${BASE}/shallow-test/traversal-log`);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: ");
+    await page.evaluate(() => {
+      (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog = [];
+    });
+    // A navigation still rendering, then an urgent re-render of this page.
+    await page.getByTestId("traversal-slow").click();
+    await page.getByTestId("traversal-rerender").click();
+    await expect(page.getByTestId("traversal-rerender")).toHaveText("rerender 1");
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(0);
+    for (const entry of log) expect(entry).toBe("|");
+  });
+
+  test("a traversal back past a shallow pushState renders the entry's own URL", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test/traversal-log`);
+    await waitForAppRouterHydration(page);
+    await page.getByTestId("traversal-push").click();
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: q=1");
+    await page.getByTestId("traversal-away").click();
+    await expect(page).toHaveURL(`${BASE}/shallow-test`);
+    await page.evaluate(() => {
+      (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog = [];
+    });
+    // Back past the pushed entry, to the one it was written over: both show
+    // the same tree, but this entry has no query.
+    await page.evaluate(() => window.history.go(-2));
+    await expect(page).toHaveURL(`${BASE}/shallow-test/traversal-log`);
+    await expect(page.getByTestId("traversal-search")).toHaveText("search: ");
+    // Every commit of that traversal renders the URL the browser shows.
+    const log = await page.evaluate(
+      () => (window as Window & { __shallowTraversalLog?: string[] }).__shallowTraversalLog ?? [],
+    );
+    expect(log.length).toBeGreaterThan(0);
+    for (const entry of log) expect(entry).toBe("|");
+  });
+
   test("pushState updates useSearchParams", async ({ page }) => {
     await page.goto(`${BASE}/shallow-test`);
 
