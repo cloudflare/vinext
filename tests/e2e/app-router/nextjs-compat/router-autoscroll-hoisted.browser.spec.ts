@@ -103,6 +103,7 @@ import vinext from ${JSON.stringify(pathToFileURL(vinextSource).href)};
 
 export default defineConfig({
   plugins: [vinext({ appDir: import.meta.dirname })],
+  server: { fs: { allow: [".", ${JSON.stringify(path.dirname(vinextSource))}] } },
 });
 `,
   );
