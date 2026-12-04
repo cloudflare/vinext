@@ -36,6 +36,7 @@ import {
   matchRoute,
 } from "./routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "./routing/route-matching.js";
+import { assertParallelRouteDefaults } from "./routing/missing-parallel-route-default.js";
 import {
   generatePagesRequestEntry as _generatePagesRequestEntry,
   generatePagesResponseEntry as _generatePagesResponseEntry,
@@ -6073,6 +6074,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ) {
             recordServerEntryLoad(this.environment?.name, id);
             const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+            if (nextConfig?.looseRouteMatching)
+              assertParallelRouteDefaults(routes, appDir, fileMatcher);
             const metaRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
             const hasServerActions = await resolveHasServerActions(this.environment.config);
             // Check for global-error.tsx at app root
