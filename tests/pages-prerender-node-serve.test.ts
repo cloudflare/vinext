@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import type http from "node:http";
 import path from "node:path";
-import { createBuilder, preview, type PreviewServer } from "vite-plus";
+import { createBuilder, preview, type Plugin, type PreviewServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture } from "./helpers.js";
@@ -38,6 +38,15 @@ describe.each([
     hybrid: true,
     viaPreview: true,
   },
+  // A following plugin moves the plain Pages SSR output; the prerender still
+  // writes its manifest and pages to dist/server.
+  {
+    name: "Pages Router with a custom SSR outDir under vite preview",
+    fixture: "pages-prerender-node-serve",
+    hybrid: false,
+    viaPreview: true,
+    ssrOutDir: "dist/ssr",
+  },
   // The prerender still writes its manifest and pages to dist/server.
   {
     name: "hybrid App and Pages Router with a custom rscOutDir under vite preview",
@@ -48,7 +57,13 @@ describe.each([
   },
 ])(
   "$name: prerendered Pages routes on the Node production server",
-  ({ fixture, hybrid, nextConfig, viaPreview, rscOutDir }) => {
+  ({ fixture, hybrid, nextConfig, viaPreview, rscOutDir, ssrOutDir }) => {
+    const ssrOutDirPlugin: Plugin = {
+      name: "test:ssr-out-dir",
+      configEnvironment(name) {
+        return ssrOutDir && name === "ssr" ? { build: { outDir: ssrOutDir } } : null;
+      },
+    };
     let root: string;
     let server: http.Server | undefined;
     let previewServer: PreviewServer | undefined;
@@ -69,6 +84,7 @@ describe.each([
             nextConfig,
             rscOutDir,
           }),
+          ssrOutDirPlugin,
         ],
       });
       await builder.buildApp();
@@ -76,7 +92,9 @@ describe.each([
       const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
       await runPrerender({
         root,
-        ...(hybrid ? {} : { pagesBundlePath: path.join(root, "dist", "server", "entry.js") }),
+        ...(hybrid
+          ? {}
+          : { pagesBundlePath: path.join(root, ssrOutDir ?? "dist/server", "entry.js") }),
         ...(rscOutDir ? { routeRootConfig: { rscOutDir } } : {}),
         concurrency: 1,
       });
@@ -120,6 +138,7 @@ describe.each([
               nextConfig,
               rscOutDir,
             }),
+            ssrOutDirPlugin,
           ],
           preview: { host: "127.0.0.1", port: 0 },
         });

@@ -9954,6 +9954,9 @@ export const loadServerActionClient = ${
             root,
             environments.ssr?.build.outDir ?? path.join(build.outDir, "server"),
           ),
+          // The prerender writes here whatever the SSR environment's outDir is
+          // (build/run-prerender.ts).
+          prerenderServerDir: path.resolve(root, build.outDir, "server"),
           host: typeof preview.host === "string" ? preview.host : "localhost",
           port: preview.port ?? 4173,
         });
