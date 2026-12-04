@@ -371,8 +371,10 @@ const projectServers = {
     testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
     use: { baseURL: "http://localhost:3030" },
     server: {
+      // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
+      // resolves the TypeScript 7 compiler it needs for declaration files.
       command:
-        "node -e \"fs.accessSync('node_modules')\" && npx vp run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+        "node -e \"fs.accessSync('node_modules')\" && cd ../../../.. && npx vp run vinext#build && cd tests/e2e/sentry-nextjs-16-static/fixture && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
       cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
       port: 3030,
       reuseExistingServer: false,
