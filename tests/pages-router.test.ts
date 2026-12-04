@@ -3028,6 +3028,17 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain('src="https://example.com/analytics.js"');
   });
 
+  // Ported from Next.js: test/e2e/script-loader/script-loader.test.ts
+  // ("priority beforeInteractive")
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/script-loader/script-loader.test.ts
+  it("marks server-rendered beforeInteractive scripts with data-nscript", async () => {
+    const res = await fetch(`${baseUrl}/script-test`);
+    const html = await res.text();
+    expect(html).toMatch(
+      /<script\b[^>]*\bid="test-analytics"[^>]*\bdata-nscript="beforeInteractive"/,
+    );
+  });
+
   // --- next/server ---
 
   it("resolves next/server imports in API routes", async () => {
