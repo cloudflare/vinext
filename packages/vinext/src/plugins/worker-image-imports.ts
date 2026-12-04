@@ -11,6 +11,9 @@ export const WORKER_IMAGE_METADATA_PREFIX = "\0vinext-worker-image-meta:";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const WORKER_IMAGE_METADATA_RE = /^\0vinext-worker-image-meta:/;
 const WORKER_SCRIPT_RE = /\.(?:[cm]?[jt]sx?)$/;
+// Vite dev serves a worker entry from the client environment as
+// `<file>?worker_file&type=<type>`.
+const DEV_WORKER_ENTRY_RE = /\.(?:[cm]?[jt]sx?)\?(?:[^#]*&)?worker_file(?:&|$)/;
 const WORKER_IMAGE_DYNAMIC_IMPORT_RE =
   /import\(\s*["'][^"']+\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?)["']\s*\)/;
 const WORKER_IMAGE_EXTENSION_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?)$/;
@@ -26,6 +29,25 @@ function workerChunkSpecifier(hostFileName: string, targetFileName: string): str
  * top-level vinext:image-imports plugin cannot perform this transform.
  */
 export function createWorkerImageImportsPlugin(options: { deploymentId?: string } = {}): Plugin {
+  return workerImageImportsPlugin(WORKER_SCRIPT_RE, options.deploymentId);
+}
+
+/**
+ * Vite applies `worker.plugins` only when it bundles a worker for a build. In
+ * dev it serves worker modules from the client environment instead, so this
+ * gives dynamic image imports in a worker entry the same StaticImageData
+ * shape there.
+ */
+export function createDevWorkerImageImportsPlugin(): Plugin {
+  return {
+    ...workerImageImportsPlugin(DEV_WORKER_ENTRY_RE),
+    name: "vinext:dev-worker-image-imports",
+    apply: "serve",
+    applyToEnvironment: (environment) => environment.name === "client",
+  };
+}
+
+function workerImageImportsPlugin(scriptIdRe: RegExp, deploymentId?: string): Plugin {
   const dimensionCache = new Map<string, { width: number; height: number }>();
 
   return {
@@ -46,7 +68,8 @@ export function createWorkerImageImportsPlugin(options: { deploymentId?: string 
     load: {
       filter: { id: WORKER_IMAGE_METADATA_RE },
       async handler(id) {
-        const imagePath = id.slice(WORKER_IMAGE_METADATA_PREFIX.length);
+        // Vite dev marks the import as `?import` because it ends in an image extension.
+        const imagePath = stripViteModuleQuery(id.slice(WORKER_IMAGE_METADATA_PREFIX.length));
         this.addWatchFile(imagePath);
 
         let dimensions = dimensionCache.get(imagePath);
@@ -67,7 +90,7 @@ export function createWorkerImageImportsPlugin(options: { deploymentId?: string 
 
     transform: {
       filter: {
-        id: { include: WORKER_SCRIPT_RE, exclude: NODE_MODULES_PATH_RE },
+        id: { include: scriptIdRe, exclude: NODE_MODULES_PATH_RE },
         code: WORKER_IMAGE_DYNAMIC_IMPORT_RE,
       },
       async handler(code, id) {
@@ -115,7 +138,7 @@ export function createWorkerImageImportsPlugin(options: { deploymentId?: string 
     renderChunk: {
       order: "pre",
       handler(code, chunk) {
-        if (!options.deploymentId) return null;
+        if (!deploymentId) return null;
         const chunkSpecifiers = new Set(
           [...chunk.imports, ...chunk.dynamicImports].map((target) =>
             workerChunkSpecifier(chunk.fileName, target),
@@ -142,7 +165,7 @@ export function createWorkerImageImportsPlugin(options: { deploymentId?: string 
           output.overwrite(
             source.start,
             source.end,
-            JSON.stringify(appendDeploymentIdQuery(source.value, options.deploymentId)),
+            JSON.stringify(appendDeploymentIdQuery(source.value, deploymentId)),
           );
           changed = true;
         }
