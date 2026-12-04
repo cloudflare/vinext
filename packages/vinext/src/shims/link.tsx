@@ -387,6 +387,7 @@ function prefetchUrl(
   locale?: string | false,
   owner?: LinkPrefetchInstance,
   shallowPages = false,
+  pagesAsHref?: string,
 ): void {
   if (typeof window === "undefined") return;
   const navigationEpoch = linkPrefetchNavigationEpoch;
@@ -834,7 +835,22 @@ function prefetchUrl(
         // ("route as modal"). Mirrors Next.js's `_bfl` marker write in
         // `prefetch()`; the Next.js deploy tests read
         // `window.next.router.components[<as path>]`. See issue #1526.
-        await markAppRouteDetectedOnPrefetch(fullHref, __basePath, locale);
+        // Next.js's Link prefetches its `as` without the locale, which it
+        // passes as an option.
+        const markerHref =
+          pagesAsHref === undefined
+            ? fullHref
+            : toCanonicalBrowserNavigationHref(
+                getLinkPrefetchHref({
+                  href: pagesAsHref,
+                  basePath: __basePath,
+                  currentOrigin: window.location.origin,
+                }) ?? prefetchHref,
+                window.location.href,
+                __basePath,
+                __trailingSlash,
+              );
+        await markAppRouteDetectedOnPrefetch(markerHref, __basePath, locale);
         if (!dataTarget && !shallowPages) {
           // Legacy fallback: hint the browser to preload the HTML document.
           // Used in dev (no loader map populated) and for routes not in the
@@ -929,6 +945,8 @@ type LinkPrefetchInstance = {
   ownedPrefetches: Set<OwnedLinkPrefetch>;
   /** How many times this Link has left the viewport or unmounted. */
   leaveCount: number;
+  /** The Pages `as` href without the Link's locale, when it differs from `href`. */
+  pagesAsHref?: string;
   pagesRouteHref?: string;
   queuedViewportPrefetch: boolean;
   routerMode: LinkPrefetchRouterMode;
@@ -1114,6 +1132,7 @@ function setVisibleLinkPrefetch(instance: LinkPrefetchInstance, isVisible: boole
         instance.locale,
         undefined,
         instance.shallowPages,
+        instance.pagesAsHref,
       );
     }
     instance.viewportPrefetched = true;
@@ -1370,6 +1389,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   // it once after locale prefixing (for prefetch/navigation paths that bypass
   // basePath) and again after `withBasePath` for the rendered `href` attribute.
   const normalizedHref = normalizePathTrailingSlash(localizedHref, __trailingSlash);
+  // The `as` href without the locale, which Next.js's Link prefetches.
+  const prefetchAsHref = HAS_PAGES_ROUTER
+    ? normalizePathTrailingSlash(isDangerous ? "/" : resolvedHref, __trailingSlash)
+    : normalizedHref;
   const normalizedRouteHref = hasPagesHrefAsPair
     ? normalizePathTrailingSlash(
         applyLocaleToHref(isRouteDangerous ? "/" : prefetchRouteHrefRaw, locale),
@@ -1481,6 +1504,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       mode: prefetchMode,
       ownedPrefetches: new Set(),
       leaveCount: 0,
+      pagesAsHref: prefetchAsHref === normalizedHref ? undefined : prefetchAsHref,
       pagesRouteHref:
         normalizedRouteHref === normalizedHref
           ? undefined
@@ -1511,6 +1535,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     isShallowPagesLink,
     normalizedHref,
     normalizedRouteHref,
+    prefetchAsHref,
     locale,
   ]);
 
@@ -1541,6 +1566,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       locale,
       undefined,
       isShallowPagesLink,
+      prefetchAsHref === normalizedHref ? undefined : prefetchAsHref,
     );
   }, [
     prefetchProp,
@@ -1550,6 +1576,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     prefetchRouterMode,
     normalizedHref,
     normalizedRouteHref,
+    prefetchAsHref,
     locale,
     unstable_dynamicOnHover,
   ]);

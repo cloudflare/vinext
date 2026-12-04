@@ -2067,6 +2067,103 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  // Next.js's `prefetch()` turns `locale: false` into the locale `as` carries,
+  // or the default one, before it runs the client router filter (`_bfl`).
+  it("checks the client router filter for `<Link locale={false}>` with the default locale", async () => {
+    const componentsKey = Symbol.for("vinext.pagesRouter.components");
+    vi.stubEnv("__VINEXT_HAS_PAGES_ROUTER", "true");
+    const result = await renderIsolatedLink({
+      appNavigation: false,
+      href: "/dashboard",
+      nodeEnv: "production",
+      props: { locale: false, prefetch: false },
+      windowOverrides: {
+        location: {
+          href: "https://example.com/fr/current",
+          origin: "https://example.com",
+          pathname: "/fr/current",
+          search: "",
+        },
+        // app/en/dashboard/[id]/page.js
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            patternParts: ["en", "dashboard", ":id"],
+            isDynamic: true,
+          },
+        ],
+        __VINEXT_PAGES_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+        ],
+        __NEXT_DATA__: { buildId: "test-build", page: "/current", props: {}, query: {} },
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: ["en", "fr"],
+      },
+    });
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await vi.waitFor(() =>
+        expect(
+          (globalThis as Record<symbol, Record<string, unknown> | undefined>)[componentsKey]?.[
+            "/en/dashboard"
+          ],
+        ).toEqual({ __appRouter: true }),
+      );
+    } finally {
+      result.restoreNodeEnv();
+      delete (globalThis as Record<symbol, unknown>)[componentsKey];
+    }
+  });
+
+  // Next.js's Link calls `prefetch(href, as, { locale })` with the `as` it was
+  // given, so the client router filter sees `/modal`, not `/fr/modal`.
+  it("checks the client router filter with the `as` path the Link was given", async () => {
+    const componentsKey = Symbol.for("vinext.pagesRouter.components");
+    vi.stubEnv("__VINEXT_HAS_PAGES_ROUTER", "true");
+    const result = await renderIsolatedLink({
+      appNavigation: false,
+      href: "/modal",
+      nodeEnv: "production",
+      props: { prefetch: false },
+      windowOverrides: {
+        location: {
+          href: "https://example.com/fr/current",
+          origin: "https://example.com",
+          pathname: "/fr/current",
+          search: "",
+        },
+        // app/modal/[id]/page.js
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["modal", ":id"], isDynamic: true },
+        ],
+        __VINEXT_PAGES_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["modal"], isDynamic: false },
+        ],
+        __NEXT_DATA__: { buildId: "test-build", page: "/current", props: {}, query: {} },
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: ["en", "fr"],
+      },
+    });
+
+    try {
+      expect(result.capturedAnchorProps.href).toBe("/fr/modal");
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await vi.waitFor(() =>
+        expect(
+          (globalThis as Record<symbol, Record<string, unknown> | undefined>)[componentsKey]?.[
+            "/fr/modal"
+          ],
+        ).toEqual({ __appRouter: true }),
+      );
+    } finally {
+      result.restoreNodeEnv();
+      delete (globalThis as Record<symbol, unknown>)[componentsKey];
+    }
+  });
+
   it("re-prefetches visible links after the prefetch cache is invalidated", async () => {
     const observer = stubIntersectionObserver();
 

@@ -78,6 +78,7 @@ export async function generateClientEntry(
   options: {
     appPrefetchRoutes?: readonly VinextLinkPrefetchRoute[];
     appRouteHandlers?: readonly VinextLinkPrefetchRoute[];
+    clientRouterFilterIntercepts?: readonly string[];
     instrumentationClientPath?: string | null;
     middlewareMatcher?: StaticMiddlewareMatcher | undefined;
     reactPreamble?: boolean;
@@ -90,6 +91,14 @@ export async function generateClientEntry(
   const hasApp = appFilePath !== null;
   const appPrefetchRoutes = options.appPrefetchRoutes ?? [];
   const appRouteHandlers = options.appRouteHandlers ?? [];
+  const clientRouterFilterIntercepts = options.clientRouterFilterIntercepts ?? [];
+  // Static prefixes of the routes that dynamic interception routes intercept,
+  // for the client router filter (see client-router-filter.ts). Only apps
+  // with interception routes emit them.
+  const clientRouterFilterInterceptsScript =
+    clientRouterFilterIntercepts.length > 0
+      ? `window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__ = ${JSON.stringify(clientRouterFilterIntercepts)};\n`
+      : "";
   const pagesPrefetchRoutes: VinextPagesLinkPrefetchRoute[] =
     pageRoutes.map(toPagesLinkPrefetchRoute);
   const pagesSsgPatterns = (
@@ -233,7 +242,7 @@ window.__VINEXT_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(appPrefetchRoutes)};
 // App route handlers with hashed static segments, for the same ownership
 // decisions (see hashed-route-patterns.ts).
 window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(appRouteHandlers)};
-// Pages route manifest, exposed so the App Router runtime can decide when
+${clientRouterFilterInterceptsScript}// Pages route manifest, exposed so the App Router runtime can decide when
 // a soft-navigated URL is actually owned by Pages (and must hard-navigate
 // instead of issuing an RSC request). Set here AND in app-browser-entry.ts
 // so whichever entry runs first emits the Pages manifest.
