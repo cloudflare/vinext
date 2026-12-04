@@ -457,27 +457,29 @@ export async function readClientModuleBindings(options: {
     ids.set(specifier, id);
   }
 
-  // The record lists `import { a } from "./a"; export { a };` as an indirect
-  // export entry on the import statement, located at the `a` specifier.
+  // Oxc records re-exported imports on the import statement, including
+  // namespace imports since https://github.com/oxc-project/oxc/pull/29196.
   const isIndirect = (statement: { start: number }) => code.startsWith("import", statement.start);
 
-  // Import statements and `export { … }` / `export * …` lists emit no code of
-  // their own. Their removal also shows which imported bindings the rest of
-  // the module never references.
-  const exportList = /export\s*[{*]/y;
-  // Indirect entries cover only the specifiers. Read the lazy AST only when
-  // the module record lacks the ranges of the enclosing export declarations.
-  const exportRanges = record.staticExports.some(isIndirect)
-    ? parsed.program.body.filter(
-        (node) =>
-          node.type === "ExportAllDeclaration" ||
-          (node.type === "ExportNamedDeclaration" && !node.declaration),
-      )
-    : record.staticExports.filter((statement) => {
-        exportList.lastIndex = statement.start;
-        return exportList.test(code);
-      });
-  const ranges = [...record.staticImports, ...exportRanges].sort((a, b) => a.start - b.start);
+  // Exclude imports and export lists from both the size and the binding usage check.
+  let ranges: { start: number; end: number }[];
+  if (record.staticExports.some(isIndirect)) {
+    // Only the lazy AST has the full export statements in source order.
+    ranges = parsed.program.body.filter(
+      (node) =>
+        node.type === "ImportDeclaration" ||
+        node.type === "ExportAllDeclaration" ||
+        (node.type === "ExportNamedDeclaration" && !node.declaration),
+    );
+  } else {
+    const exportList = /export\s*[{*]/y;
+    ranges = [...record.staticImports];
+    for (const statement of record.staticExports) {
+      exportList.lastIndex = statement.start;
+      if (exportList.test(code)) ranges.push(statement);
+    }
+    ranges.sort((a, b) => a.start - b.start);
+  }
   let body = "";
   let offset = 0;
   for (const range of ranges) {
@@ -487,18 +489,20 @@ export async function readClientModuleBindings(options: {
   body += code.slice(offset);
 
   const reexports: { id: string; exportName: string; importName: string }[] = [];
-  // Export names of local bindings, keyed by local name, or for indirect
-  // exports by the position of the imported name. A namespace import has no
-  // name position, but each import statement can bind only one namespace.
-  const localExports = new Map<string, string[]>();
-  const addLocalExport = (key: string, exportName: string) =>
-    localExports.set(key, [...(localExports.get(key) ?? []), exportName]);
+  // Local exports use the binding name. Indirect exports use its source offset.
+  // A namespace has no name offset, but is unique within its import statement.
+  const localExports = new Map<string | number, string[]>();
+  function addLocalExport(key: string | number, exportName: string): void {
+    const names = localExports.get(key);
+    if (names) names.push(exportName);
+    else localExports.set(key, [exportName]);
+  }
   for (const statement of record.staticExports) {
     for (const entry of statement.entries) {
       const exportName = importedName(entry.exportName.kind, entry.exportName.name);
       const importName = importedName(entry.importName.kind, entry.importName.name);
       if (entry.moduleRequest && isIndirect(statement)) {
-        addLocalExport(`\0${entry.importName.start ?? statement.start}`, exportName);
+        addLocalExport(entry.importName.start ?? statement.start, exportName);
       } else if (entry.moduleRequest) {
         reexports.push({ id: ids.get(entry.moduleRequest.value)!, exportName, importName });
       } else if (entry.localName.name !== null) {
@@ -517,7 +521,7 @@ export async function readClientModuleBindings(options: {
       const local = entry.localName.value;
       const exportNames = [
         ...(localExports.get(local) ?? []),
-        ...(localExports.get(`\0${entry.importName.start ?? statement.start}`) ?? []),
+        ...(localExports.get(entry.importName.start ?? statement.start) ?? []),
       ];
       if (
         exportNames.length > 0 &&
