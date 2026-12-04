@@ -30,7 +30,11 @@ before any work starts (**Fixing again**, only from Change ready), and
 until its own round makes it **Ready for review** again; so does **Awaiting
 approval** move it, when the head a ready fix had approved has moved on.
 **Back in review**, after a round that changed or answered something, moves
-it back from Change ready or Change stalled. When the fix stalls, a
+it back from Change ready or Change stalled, but not from Change stalled when
+a round on another pull request of its stack stalled it: that one still needs
+a person (**Stalled by another pull request?**, on
+`trigger.issue.moved_by_pull`). Either way, the round goes on to ask the
+reviewers. When the fix stalls, a
 **Stalled** step moves it to Change stalled, from Change in review or Change
 ready, with a note that says why; so does the workflow's own close of a pull
 request the maintainers decided against (**Change stalled**). When someone closes
@@ -200,7 +204,8 @@ and merged up into each branch above it, which the agent pushes; it never
 force-pushes. **Whole stack ready?** holds once every other open pull
 request of the stack is ready for review, with its checks passing on its head
 and its approvals of its head, so the issue hears of the fix once, for the
-whole stack. A fix of one pull request is a stack of one. A pull request a
+whole stack. Once one pull request's round stalls the fix, another's round
+leaves the issue in Change stalled (**Stalled by another pull request?**). A fix of one pull request is a stack of one. A pull request a
 round took up findings, failed checks or a conflict on is a draft until its
 own round makes it ready again (**Back to a draft**), so it holds the stack
 up however it was approved before.
