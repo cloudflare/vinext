@@ -165,7 +165,7 @@ function middlewareExpectedExport(isProxy: boolean): string {
   return isProxy ? "proxy" : "middleware";
 }
 
-function middlewareDisplayPath(filePath: string): string {
+export function middlewareDisplayPath(filePath: string): string {
   const fileName = path.basename(filePath);
   return path.basename(path.dirname(filePath)) === "src" ? `./src/${fileName}` : `./${fileName}`;
 }
