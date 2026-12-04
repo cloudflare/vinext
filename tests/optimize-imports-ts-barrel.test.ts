@@ -56,6 +56,17 @@ describe("optimize-imports TypeScript barrel", () => {
       expect(code).not.toContain(`from "ts-barrel-shapes"`);
     });
 
+    it(`rewrites imports reached through a \`.js\` specifier of an \`export *\` into a .ts file (${envName})`, async () => {
+      const code = await transformImport(
+        envName,
+        `import { area, scale } from "ts-barrel-shapes";\nexport { area, scale };`,
+      );
+      expect(code).toContain(
+        `import { scale } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "scale.ts"))}`,
+      );
+      expect(code).not.toContain(`from "ts-barrel-shapes"`);
+    });
+
     it(`rewrites imports of TypeScript enums (${envName})`, async () => {
       const code = await transformImport(
         envName,
@@ -105,6 +116,11 @@ describe("optimize-imports TypeScript barrel", () => {
       Color: fromValues("Color"),
       Direction: fromValues("Direction"),
       Size: fromValues("Size"),
+      scale: {
+        source: path.posix.join(PACKAGE_SRC, "scale.ts"),
+        isNamespace: false,
+        originalName: "scale",
+      },
     });
   });
 });

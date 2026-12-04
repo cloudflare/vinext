@@ -21,3 +21,5 @@ loses the provider's color.
 `ts-barrel-shapes` is laid out like a workspace package that exports its
 TypeScript source: its barrel `src/index.ts` has `export type`, an inline
 `type` specifier and an `export *` into a `.ts` file with type annotations.
+It also has a NodeNext-style `export * from "./scale.js"` whose target is
+`scale.ts`.

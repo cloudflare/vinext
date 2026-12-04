@@ -546,8 +546,19 @@ async function buildExportMapFromFile(
             // Includes TypeScript-first (.ts/.tsx/.cts/.mts) and JSX (.jsx) extensions
             // for TypeScript-first internal libraries and monorepo packages that may
             // not compile to .js. Also includes .cjs for CommonJS-style re-export files.
+            // A JavaScript extension may name a TypeScript source, as in
+            // NodeNext-style `export * from "./value.js"` next to `value.ts`.
+            // Try the substitutions Vite's resolver does, in its order.
+            const jsExtension = /\.(?:js|mjs|cjs|jsx)$/.exec(subPath)?.[0];
+            const tsSources = jsExtension
+              ? [
+                  subPath.slice(0, -jsExtension.length) + jsExtension.replace("js", "ts"),
+                  ...(jsExtension === ".js" ? [`${subPath.slice(0, -3)}.tsx`] : []),
+                ]
+              : [];
             const candidates = [
               subPath,
+              ...tsSources,
               `${subPath}.js`,
               `${subPath}.mjs`,
               `${subPath}.cjs`,
