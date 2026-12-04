@@ -58,8 +58,11 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 10_000): Promis
 
 function waitForDevUrl(proc: ChildProcess, root: string): Promise<string> {
   let output = "";
-  proc.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-  proc.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+  function capture(chunk: Buffer): void {
+    output += chunk.toString();
+  }
+  proc.stdout?.on("data", capture);
+  proc.stderr?.on("data", capture);
   return waitFor(() => {
     if (proc.exitCode !== null || proc.signalCode !== null) {
       throw new Error(`vinext dev exited before listening: ${output}`);
@@ -671,9 +674,7 @@ export default { plugins: [vinext()] };
 
     expect(result.signal === "SIGTERM" || result.code === 0 || result.code === 143).toBe(true);
     await expect(fetch(appUrl)).rejects.toThrow();
-    if (!HAS_NATIVE_COMMAND_LOCK) {
-      await waitFor(() => (fs.existsSync(getLockfilePath(root)) ? undefined : true));
-    }
+    await waitFor(() => (fs.existsSync(getLockfilePath(root)) ? undefined : true));
   }, 60_000);
 });
 

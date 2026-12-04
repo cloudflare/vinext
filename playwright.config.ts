@@ -1,6 +1,7 @@
 import { defineConfig, type Project } from "@playwright/test";
 
 const appRouterBrowserSpecificTests = "**/app-router/**/*.browser.spec.ts";
+const sentryFixture = "./tests/e2e/sentry-nextjs-16-static/fixture";
 const appRouterServer = {
   command: "npx vp dev --port 4174",
   cwd: "./tests/fixtures/app-basic",
@@ -368,14 +369,19 @@ const projectServers = {
     },
   },
   "sentry-nextjs-16-static": {
-    testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
+    testDir: `${sentryFixture}/tests`,
     use: { baseURL: "http://localhost:3030" },
     server: {
       // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
       // resolves the TypeScript 7 compiler it needs for declaration files.
-      command:
-        "node -e \"fs.accessSync('node_modules')\" && cd ../../../.. && npx vp run vinext#build && cd tests/e2e/sentry-nextjs-16-static/fixture && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
-      cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+      command: [
+        `node -e "fs.accessSync('${sentryFixture}/node_modules')"`,
+        "npx vp run vinext#build",
+        `cd ${sentryFixture}`,
+        "node ../../../../packages/vinext/dist/cli.js build",
+        "node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+      ].join(" && "),
+      cwd: ".",
       port: 3030,
       reuseExistingServer: false,
       timeout: 120_000,
@@ -388,7 +394,7 @@ const projectServers = {
     additionalServers: [
       {
         command: "node event-proxy.mjs",
-        cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+        cwd: sentryFixture,
         port: 3031,
         reuseExistingServer: false,
         timeout: 30_000,

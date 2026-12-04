@@ -7,9 +7,9 @@ import { resolveRuntimeEntryModule } from "../packages/vinext/src/entries/runtim
 import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
 
 async function loadVirtualModuleCode(server: ViteDevServer, id: string): Promise<string> {
-  const resolved = await server.pluginContainer.resolveId(id);
-  expect(resolved?.id).toBe(`\0${id}`);
-  const loaded = await server.pluginContainer.load(resolved!.id);
+  const resolvedId = `\0${id}`;
+  expect((await server.pluginContainer.resolveId(id))?.id).toBe(resolvedId);
+  const loaded = await server.pluginContainer.load(resolvedId);
   return typeof loaded === "string" ? loaded : (loaded?.code ?? "");
 }
 
