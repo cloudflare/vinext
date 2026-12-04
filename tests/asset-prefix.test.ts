@@ -124,6 +124,15 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
+  it("versions stylesheets JavaScript hosts name, like the links the server renders", () => {
+    expect(renderVinextBuiltUrl("_next/static/css/page.css", "", "dpl_123", "js")).toBe(
+      "/_next/static/css/page.css?dpl=dpl_123",
+    );
+    expect(renderVinextBuiltUrl("cdn/_next/static/css/page.css", "/cdn", "dpl_123", "js")).toBe(
+      "/cdn/_next/static/css/page.css?dpl=dpl_123",
+    );
+  });
+
   it("versions worker entries and worker-owned assets without versioning app chunks", () => {
     expect(
       renderVinextBuiltUrl(
@@ -625,9 +634,12 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
-    for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
-      expect(fs.readFileSync(file, "utf8"), file).not.toContain("?dpl=dpl_123");
-    }
+    const clientJavaScript = builtFiles
+      .filter((file) => /\.[cm]?js$/.test(file))
+      .map((file) => fs.readFileSync(file, "utf8"))
+      .join("\n");
+    // Module URLs stay unversioned. Stylesheets have no module identity.
+    expect(clientJavaScript).not.toMatch(/\.[cm]?js\?dpl=/);
     // public/ files are not versioned build assets.
     expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
 
