@@ -136,13 +136,19 @@ export async function createNextIntlFixture({
     if (cloudflare)
       plugins.push('cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } })');
     if (convention === "proxy") plugins.reverse();
+    // Vite 8.4 checks SSR access to client references in the linked vinext build.
+    const vinextDist = await fs.realpath(path.join(localModules, "vinext/dist"));
     await fs.writeFile(
       path.join(root, "vite.config.ts"),
       `
 import { defineConfig } from "vite";
 import vinext from "vinext";
 ${cloudflare ? `import { cloudflare } from ${JSON.stringify(pathToFileURL(pluginPath).href)};` : ""}
-export default defineConfig({ cacheDir: ".vite-cold-start", plugins: [${plugins.join(", ")}] });
+export default defineConfig({
+  cacheDir: ".vite-cold-start",
+  plugins: [${plugins.join(", ")}],
+  server: { fs: { allow: [".", ${JSON.stringify(vinextDist)}] } },
+});
 `,
     );
     return root;
