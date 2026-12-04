@@ -81,6 +81,7 @@ export default {
         // are emitted as strings, so knip cannot trace them statically.
         "src/client/react-instance-bootstrap.ts",
         "src/client/route-announcer.ts",
+        "src/server/app-font-css.ts",
         "src/server/app-middleware.ts",
         "src/server/app-page-dispatch.ts",
         "src/server/app-page-head.ts",
