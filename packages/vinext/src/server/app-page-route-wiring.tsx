@@ -81,6 +81,7 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import {
+  APP_PAGE_DEFAULT_SEGMENT_KEY,
   APP_PAGE_SEGMENT_KEY,
   resolveAppPageChildSegments,
   resolveAppPageSegmentStateKey,
@@ -211,6 +212,8 @@ export type AppPageRouteWiringRoute<
    * Keyed by stable slot id (name + owner path), not necessarily the slot prop name.
    */
   slots?: Readonly<Record<string, AppPageRouteWiringSlot<TModule, TErrorModule>>> | null;
+  /** The page is a `default.tsx`, as the owner's in a whole intercepting route. */
+  pageIsDefault?: boolean;
   childrenSlot?: {
     /** Graph-owned semantic identity; the wire address is derived from ownerTreePath. */
     id: string;
@@ -606,9 +609,33 @@ function resolveAppPageLayoutSegmentProviderSegments(
   routeSegments: readonly string[],
   treePosition: number,
   params: AppPageParams,
+  rendersDefault = false,
 ): string[] {
   const segments = resolveAppPageChildSegments(routeSegments, treePosition, params);
-  return segments.at(-1) === APP_PAGE_SEGMENT_KEY ? segments.slice(0, -1) : segments;
+  const withoutPage = segments.at(-1) === APP_PAGE_SEGMENT_KEY ? segments.slice(0, -1) : segments;
+  // As in Next.js, a default.tsx in the page's place is its own `__DEFAULT__`
+  // segment, so the layouts above it see that segment where the page would be.
+  return rendersDefault ? [...withoutPage, APP_PAGE_DEFAULT_SEGMENT_KEY] : withoutPage;
+}
+
+/**
+ * A named slot's segments as the layout rendering the slot sees them. As in
+ * Next.js, the slot directory is a `(__SLOT__)` segment ahead of the slot
+ * page's own segments, and a slot rendering its default.tsx is one
+ * `__DEFAULT__` segment.
+ */
+function resolveAppPageNamedSlotSegments(
+  slotRouteSegments: readonly string[] | null | undefined,
+  rendersDefault: boolean,
+  params: AppPageParams,
+): string[] {
+  if (slotRouteSegments) {
+    return [
+      APP_PAGE_SLOT_SEGMENT_KEY,
+      ...resolveAppPageLayoutSegmentProviderSegments(slotRouteSegments, 0, params),
+    ];
+  }
+  return rendersDefault ? [APP_PAGE_DEFAULT_SEGMENT_KEY] : [];
 }
 
 function createAppPageErrorEntries<TErrorModule extends AppPageErrorModule>(
@@ -770,7 +797,11 @@ function createAppPageParallelSlotEntries<
       ? resolveAppPageLayoutSegmentProviderSegments(routeSegments, 0, slotParams)
       : [];
     parallelSlots[slotName] = (
-      <LayoutSegmentProvider providerId={slotId} segmentMap={{ children: slotSegments }}>
+      <LayoutSegmentProvider
+        providerId={slotId}
+        segmentMap={{ children: slotSegments }}
+        slotIds={{ children: slotId }}
+      >
         <Slot id={slotId} />
       </LayoutSegmentProvider>
     );
@@ -2083,6 +2114,30 @@ export function buildAppPageElements<
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
       }
+      // As in Next.js, a layout inside the slot sees only the segments below
+      // it. The provider around the whole slot covers its root layout.
+      if (
+        layoutEntriesAtPosition.length > 0 &&
+        treePosition > 0 &&
+        !hasSlotTreeOverride &&
+        slotRouteSegments
+      ) {
+        slotElement = (
+          <LayoutSegmentProvider
+            providerId={`${slotId}:${treePosition}`}
+            segmentMap={{
+              children: resolveAppPageLayoutSegmentProviderSegments(
+                slotRouteSegments,
+                treePosition,
+                slotParams,
+              ),
+            }}
+            slotIds={{ children: slotId }}
+          >
+            {slotElement}
+          </LayoutSegmentProvider>
+        );
+      }
     }
 
     const unalignedBfcacheSegment = nestedBfcacheSegments.find(
@@ -2550,11 +2605,17 @@ export function buildAppPageElements<
       continue;
     }
     const layoutIndex = layoutIndicesByTreePosition.get(treePosition) ?? -1;
+    // A soft navigation can keep a slot's previous page in place of its
+    // default, and the layouts above the children keep that page's segments.
+    const slotIds: Record<string, string> = options.route.childrenSlot
+      ? { children: pageElementId }
+      : {};
     const segmentMap: { children: string[] } & Record<string, string[]> = {
       children: resolveAppPageLayoutSegmentProviderSegments(
         options.route.childrenRouteSegments ?? routeSegments,
         layoutEntry.treePosition,
         options.matchedParams,
+        options.route.childrenSlot?.state === "default" || options.route.pageIsDefault === true,
       ),
     };
     for (const [slotKey, slot] of Object.entries(options.route.slots ?? {})) {
@@ -2568,6 +2629,7 @@ export function buildAppPageElements<
       const hasActiveSlotPage =
         getDefaultExport(slotOverride?.pageModule) !== null || getDefaultExport(slot.page) !== null;
       const slotId = resolveAppPageSlotId(slot, layoutEntry.treePath);
+      slotIds[slotName] = slotId;
       const shouldPreserveMountedSlot =
         !hasActiveSlotPage &&
         options.isRscRequest &&
@@ -2580,13 +2642,15 @@ export function buildAppPageElements<
         continue;
       }
       const slotRouteSegments = slotOverride?.routeSegments ?? slot.routeSegments;
-      segmentMap[slotName] = slotRouteSegments
-        ? resolveAppPageLayoutSegmentProviderSegments(slotRouteSegments, 0, slotParams)
-        : [];
+      segmentMap[slotName] = resolveAppPageNamedSlotSegments(
+        hasActiveSlotPage ? slotRouteSegments : null,
+        !hasActiveSlotPage && getDefaultExport(slot.default) !== null,
+        slotParams,
+      );
     }
 
     routeChildren = (
-      <LayoutSegmentProvider providerId={layoutEntry.id} segmentMap={segmentMap}>
+      <LayoutSegmentProvider providerId={layoutEntry.id} segmentMap={segmentMap} slotIds={slotIds}>
         {layoutHasElement ? (
           <Slot
             id={layoutEntry.id}
