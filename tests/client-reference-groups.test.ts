@@ -787,6 +787,24 @@ describe("measureClientReferenceGroupCosts with module bindings", () => {
     ]);
   });
 
+  it("counts export-like text in literals and comments around indirect exports", async () => {
+    const before = 'const marker = "export {}"; // export { };';
+    const after = "export const label = `export { }`; /* export {}; */";
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import a, { b } from "./a.js";',
+        before,
+        "export { a };",
+        "export { b as B };",
+        after,
+      ].join("\n"),
+      importedIds: ["/a.js"],
+      resolve: async () => "/a.js",
+    });
+
+    expect(bindings?.bytes).toBe(Buffer.byteLength(`\n${before}\n\n\n${after}`));
+  });
+
   it("distinguishes namespace re-exports from each other and from a default import", async () => {
     const bindings = await readClientModuleBindings({
       code: [
