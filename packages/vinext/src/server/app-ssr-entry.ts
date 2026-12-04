@@ -4,6 +4,7 @@ import "./server-globals.js";
 import type { ReactElement, ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import {
+  preinit,
   preinitModule,
   preloadModule,
   type PreinitModuleOptions,
@@ -63,7 +64,10 @@ import {
   createNavigationRuntimeRscMetadataScript,
   createRscEmbedTransform,
   createTickBufferedTransform,
+  removeStylesheetPrecedenceAnchorLink,
   rewriteInlineCssStylesheetLinks,
+  STYLESHEET_PRECEDENCE_ANCHOR,
+  STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH,
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
@@ -602,6 +606,12 @@ export async function handleSsr(
         let flightRoot: PromiseLike<AppWireElements> | null = null;
 
         function VinextFlightRoot(): ReactNode {
+          // Before the payload's client references link any stylesheet, so the
+          // layouts' link ahead of them (see STYLESHEET_PRECEDENCE_ANCHOR).
+          preinit(STYLESHEET_PRECEDENCE_ANCHOR.href, {
+            as: "style",
+            precedence: STYLESHEET_PRECEDENCE_ANCHOR.precedence,
+          });
           // Browsers fetch module scripts at high priority, ahead of the
           // document's own content. Next.js loads these chunks with classic
           // async scripts, which they fetch at low priority, and React
@@ -791,13 +801,18 @@ export async function handleSsr(
           nonce: options?.scriptNonce,
           onHeaders: captureHeaders
             ? (headers: Headers) => {
-                const link = headers.get("Link");
+                const link = removeStylesheetPrecedenceAnchorLink(
+                  headers.get("Link") ?? "",
+                  maxHeadersLength,
+                );
                 if (link) {
                   reactLinkHeader = link;
                 }
               }
             : undefined,
-          maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
+          maxHeadersLength: captureHeaders
+            ? maxHeadersLength + STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH
+            : undefined,
           signal: options?.signal,
           onError(error: unknown) {
             if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
