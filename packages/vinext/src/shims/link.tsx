@@ -1724,6 +1724,9 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
           false,
           undefined,
           clickTransitionTypes,
+          // Next.js reports the Link's prefetch prop as the transition's
+          // prefetch intent (client/app-dir/link.tsx).
+          prefetchProp === false ? "none" : prefetchProp === true ? "full" : "auto",
         ).finally(() => {
           setPending(false);
           if (setter) clearLinkForCurrentNavigation(setter);
