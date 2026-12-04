@@ -62,6 +62,10 @@ export type ClientServerActionDeps = {
     renderedPathAndSearch: string | null,
   ): Promise<unknown>;
   navigationPlanner: typeof import("./navigation-planner.js").navigationPlanner;
+  /** Whether the action may still change what is visible (see the controller). */
+  ownsRouterForServerAction(actionInitiation: ClientServerActionInitiation): boolean;
+  /** Refreshes the current URL once navigations settle, for a revalidation no tree applied. */
+  notifyDiscardedServerActionRevalidation(revalidation: ServerActionRevalidationKind): void;
   performHardNavigation(url: string, historyMode?: "assign" | "replace"): void;
   renderRedirectPayload(
     elements: AppElements,
@@ -76,51 +80,62 @@ export type ClientServerActionDeps = {
   syncServerActionHttpFallbackHead(status: number | null): void;
 };
 
-function resolveActionRedirectTarget(
+// An action's redirect: rendered by the App Router, loaded as a document, or
+// blocked. Resolving it has no side effects; the caller applies it.
+type ActionRedirect =
+  | { kind: "app"; target: ActionRedirectTarget }
+  | { kind: "document"; target: Pick<ActionRedirectTarget, "href" | "type"> }
+  | { kind: "blocked" };
+
+// Relative targets resolve against the URL the action was posted from, as
+// Next.js resolves them against its action queue state's canonicalUrl: a queued
+// action can run on a navigation's destination before that URL commits.
+function resolveActionRedirect(
   response: Response,
   basePath: string,
-  performHardNavigation: ClientServerActionDeps["performHardNavigation"],
-): ActionRedirectTarget | null {
+  actionHref: string,
+): ActionRedirect | null {
   const actionRedirect = response.headers.get(ACTION_REDIRECT_HEADER);
   if (!actionRedirect) return null;
 
   if (isDangerousScheme(actionRedirect)) {
     console.error(DANGEROUS_URL_BLOCK_MESSAGE);
-    return null;
+    return { kind: "blocked" };
   }
 
   const type = response.headers.get(ACTION_REDIRECT_TYPE_HEADER) ?? "push";
   let redirectUrl: URL;
   try {
     if (actionRedirect.startsWith("/") || /^[a-z]+:/i.test(actionRedirect)) {
-      redirectUrl = new URL(actionRedirect, window.location.href);
+      redirectUrl = new URL(actionRedirect, actionHref);
     } else {
-      const baseParsed = new URL(window.location.href);
+      const baseParsed = new URL(actionHref);
       let baseDir = baseParsed.pathname;
       if (!baseDir.endsWith("/")) baseDir += "/";
       redirectUrl = new URL(actionRedirect, `${baseParsed.origin}${baseDir}${baseParsed.search}`);
     }
   } catch {
-    performHardNavigation(actionRedirect);
-    throw new ServerActionRedirectError({ href: actionRedirect, type }, basePath);
+    return { kind: "document", target: { href: actionRedirect, type } };
   }
 
   if (
     redirectUrl.origin !== window.location.origin ||
     (basePath !== "" && !hasBasePath(redirectUrl.pathname, basePath))
   ) {
-    // As in Next.js, the caller's promise rejects with the redirect error
-    // while the document navigates.
-    performHardNavigation(actionRedirect);
-    throw new ServerActionRedirectError({ href: redirectUrl.href, type }, basePath);
+    // The document loads the resolved URL: the browser would resolve a
+    // relative header against the visible URL, not the one the action used.
+    return { kind: "document", target: { href: redirectUrl.href, type } };
   }
   return {
-    href: redirectUrl.href,
-    type,
-    // The target's own render, which a rewrite may give another query.
-    renderedPathAndSearch: parseRenderedPathAndSearchHeader(
-      response.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
-    ),
+    kind: "app",
+    target: {
+      href: redirectUrl.href,
+      type,
+      // The target's own render, which a rewrite may give another query.
+      renderedPathAndSearch: parseRenderedPathAndSearchHeader(
+        response.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
+      ),
+    },
   };
 }
 
@@ -147,6 +162,15 @@ class ServerActionRedirectError extends Error {
     const redirectType = target.type === "push" ? "push" : "replace";
     this.digest = `NEXT_REDIRECT;${redirectType};${redirectHref};307;`;
   }
+}
+
+function evictClientNavigationCachesForRevalidation(
+  revalidation: ServerActionRevalidationKind,
+  deps: ClientServerActionDeps,
+): void {
+  // Like Next.js, `refresh()` alone keeps the static prefetches.
+  if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
+  else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
 }
 
 async function readServerActionReturnValue(
@@ -191,14 +215,32 @@ export async function invokeClientServerAction(
 
   throwOnServerActionNotFound(fetchResponse, id);
 
-  const hasActionRedirect = fetchResponse.headers.has(ACTION_REDIRECT_HEADER);
-  const actionRedirectTarget = resolveActionRedirectTarget(
-    fetchResponse,
-    deps.basePath,
-    (url, historyMode) => deps.performHardNavigation(url, historyMode),
-  );
-  // A redirect to a blocked scheme is dropped.
-  if (hasActionRedirect && !actionRedirectTarget) return undefined;
+  const actionRedirect = resolveActionRedirect(fetchResponse, deps.basePath, actionInitiation.href);
+  if (actionRedirect?.kind === "blocked") return undefined;
+  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
+  // A navigation that superseded the action owns what loads next: as in
+  // Next.js, it discards all of the action's router state, its redirect
+  // included. The action still ran, so data it revalidated is refreshed once
+  // navigations settle. Ownership is checked again before each redirect side
+  // effect, since a navigation can start while the response is read.
+  const isSupersededByNavigation = (): boolean => {
+    if (deps.ownsRouterForServerAction(actionInitiation)) return false;
+    deps.notifyDiscardedServerActionRevalidation(revalidation);
+    return true;
+  };
+  if (actionRedirect !== null && isSupersededByNavigation()) {
+    evictClientNavigationCachesForRevalidation(revalidation, deps);
+    // As in Next.js, the caller still gets the handled redirect error, which
+    // resets its boundary without navigating.
+    throw new ServerActionRedirectError(actionRedirect.target, deps.basePath);
+  }
+  if (actionRedirect?.kind === "document") {
+    // As in Next.js, the caller's promise rejects with the redirect error
+    // while the document navigates.
+    deps.performHardNavigation(actionRedirect.target.href);
+    throw new ServerActionRedirectError(actionRedirect.target, deps.basePath);
+  }
+  const actionRedirectTarget = actionRedirect?.target ?? null;
 
   const actionResultFacts = createServerActionResultFacts({
     actionRedirectHref: actionRedirectTarget?.href ?? null,
@@ -218,7 +260,16 @@ export async function invokeClientServerAction(
       () => deps.clearClientNavigationCaches(),
       (url, historyMode) => deps.performHardNavigation(url, historyMode),
     );
-  if (actionResultDecision.kind === "hardNavigate") {
+  // A superseded incompatible response does not reload the page the action
+  // was posted from either: the navigation's own request runs into the same
+  // mismatch. Without a redirect, the caller still gets the action's value or
+  // error, as in Next.js. Its tree goes to the commit below, whose ownership
+  // check discards it and refreshes what it revalidated; a result without a
+  // tree is refreshed where it returns.
+  if (
+    actionResultDecision.kind === "hardNavigate" &&
+    deps.ownsRouterForServerAction(actionInitiation)
+  ) {
     // A response from another build loads the page as a document. The action
     // still ran, so, as in Next.js, its caller gets its outcome: the redirect
     // error, or its result with the newer build's tree discarded.
@@ -233,21 +284,28 @@ export async function invokeClientServerAction(
         { temporaryReferences },
       );
     } finally {
-      applyHardNavigationDecision();
+      // A navigation that started while the body decoded owns the page now:
+      // the reload is skipped, and what the action revalidated is refreshed
+      // once navigations settle.
+      if (isSupersededByNavigation()) {
+        evictClientNavigationCachesForRevalidation(revalidation, deps);
+      } else {
+        applyHardNavigationDecision();
+      }
     }
     return readServerActionReturnValue(skewedResult, fetchResponse.status);
   }
 
-  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
-  // Like Next.js, `refresh()` alone keeps the static prefetches.
-  if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
-  else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
+  evictClientNavigationCachesForRevalidation(revalidation, deps);
   const invalidResponseError = await readInvalidServerActionResponseError(
     fetchResponse.clone(),
     actionRedirectTarget !== null,
   );
   if (invalidResponseError) throw invalidResponseError;
   if (actionRedirectTarget && !fetchResponseIsRsc) {
+    if (isSupersededByNavigation()) {
+      throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
+    }
     deps.performHardNavigation(actionRedirectTarget.href);
     throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
   }
@@ -272,6 +330,9 @@ export async function invokeClientServerAction(
   }
 
   if (actionRedirectTarget) {
+    if (isSupersededByNavigation()) {
+      throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
+    }
     const redirectRoot = isServerActionResult(result) ? result.root : result;
     if (redirectRoot !== undefined) {
       deps.renderRedirectPayload(
@@ -313,6 +374,10 @@ export async function invokeClientServerAction(
         renderedPathAndSearch,
       );
     }
+    // A forwarded action revalidates without rendering the page. As in
+    // Next.js, which navigates to the current URL when a revalidating
+    // response has no Flight data, refresh it once navigations settle.
+    deps.notifyDiscardedServerActionRevalidation(revalidation);
     return readServerActionReturnValue(result, fetchResponse.status);
   }
 

@@ -126,6 +126,8 @@ export type NavigationRuntimeFunctions = {
   commitAppOwnedHistoryStateWrite?: (
     historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
     previousHistoryState: unknown,
+    /** Whether the write passed a URL, which makes it a navigation. */
+    hasUrl: boolean,
   ) => void;
   /**
    * Called after a raw (non-app-owned) history.pushState/replaceState with a
