@@ -421,6 +421,14 @@ import {
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
+import { createServiceWorkerPlugin } from "./plugins/service-worker.js";
+import {
+  appendHeadersRule,
+  SERVICE_WORKER_CACHE_CONTROL,
+  serviceWorkerAllowedHeader,
+  serviceWorkerHeadersRule,
+  serviceWorkerOutputDir,
+} from "./utils/service-worker.js";
 import {
   consumerEnvironmentConditionFilter,
   getTypeofWindowReplacement,
@@ -2196,6 +2204,7 @@ type NitroSetupContext = {
     exportConditions?: string[];
     ignore?: string[];
     publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
+    routeRules?: Record<string, { headers?: Record<string, string> }>;
     traceDeps?: string[];
   };
   hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
@@ -2584,6 +2593,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // consistent resolution.
   let resolvedRscPath: string | null = null;
   let rscPluginModulePromise: Promise<typeof import("@vitejs/plugin-rsc")> | null = null;
+  // vinext's plugins for every browser worker bundle: Vite's web workers and
+  // vinext's service workers. Next.js compiles both with the client module
+  // options. `mainConfig` is the client config, for service worker builds,
+  // which run outside Vite's worker pipeline.
+  const workerBundlePlugins = (mainConfig?: ResolvedConfig): PluginOption[] => [
+    createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
+    createWorkerServerOnlyImportsPlugin(),
+    ...(rscPluginModulePromise && resolvedRscPath
+      ? [
+          createWorkerUseServerPlugins({
+            rscPluginModule: rscPluginModulePromise,
+            rscPluginPath: resolvedRscPath,
+            mainConfig,
+          }),
+        ]
+      : []),
+  ];
+  // The app's own `worker.plugins`, which service worker builds apply like
+  // Vite's web worker bundles do.
+  let appWorkerPlugins: (() => PluginOption[]) | undefined;
   // Prefer the user's project graph so vinext shares the app's Vite/plugin
   // instances. In source/workspace development, test fixtures may not declare
   // peer deps explicitly, so fall back to vinext's own install location.
@@ -3390,6 +3419,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       >),
 
       async config(config, env) {
+        // Vite still accepts the legacy array form and wraps it the same way.
+        const workerPlugins: unknown = config.worker?.plugins;
+        appWorkerPlugins =
+          typeof workerPlugins === "function"
+            ? (workerPlugins as () => PluginOption[])
+            : Array.isArray(workerPlugins)
+              ? () => workerPlugins as PluginOption[]
+              : undefined;
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
         buildEmptyOutDir =
@@ -4484,18 +4521,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // Vite's config merge appends this factory to both current
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
-            plugins: () => [
-              createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
-              createWorkerServerOnlyImportsPlugin(),
-              ...(rscPluginModulePromise && resolvedRscPath
-                ? [
-                    createWorkerUseServerPlugins({
-                      rscPluginModule: rscPluginModulePromise,
-                      rscPluginPath: resolvedRscPath,
-                    }),
-                  ]
-                : []),
-            ],
+            plugins: () => workerBundlePlugins(),
           },
           // Let OPTIONS requests pass through Vite's CORS middleware to our
           // route handlers so they can set the Allow header and run user-defined
@@ -9619,6 +9645,24 @@ export const loadServerActionClient = ${
           if (!nextConfig) return;
           if (!hasAppDir && !hasPagesDir) return;
 
+          // Nitro's static handler serves compiled service workers in a build.
+          // Give them Next.js's headers through a route rule (as Nitro does for
+          // its own public asset cache headers): revalidated on every use, and
+          // allowed to register at `basePath`, above their own directory. In
+          // dev, vinext's middleware serves them with these headers itself.
+          if (!nitro.options.dev) {
+            const serviceWorkerRoute = `/${serviceWorkerOutputDir(nextConfig.basePath)}**`;
+            const routeRules = (nitro.options.routeRules ??= {});
+            routeRules[serviceWorkerRoute] = {
+              ...routeRules[serviceWorkerRoute],
+              headers: {
+                ...routeRules[serviceWorkerRoute]?.headers,
+                "cache-control": SERVICE_WORKER_CACHE_CONTROL,
+                "service-worker-allowed": serviceWorkerAllowedHeader(nextConfig.basePath),
+              },
+            };
+          }
+
           // Saves each request's raw target before h3 can rewrite req.url. The
           // dev server checks the raw target itself.
           if (!nitro.options.dev) {
@@ -9985,6 +10029,17 @@ export const loadServerActionClient = ${
           // Without this, Cloudflare serves them with max-age=0 which forces
           // unnecessary revalidation on every page load.
           const headersPath = path.join(clientDir, "_headers");
+          // Service workers keep a stable URL across builds, so like Next.js
+          // they are revalidated on every use instead of cached immutably, and
+          // register at `basePath` (above their own directory), which needs
+          // `Service-Worker-Allowed`. The rule follows every other one, so its
+          // `!` detach drops a broader rule's Cache-Control. A user `_headers`
+          // gets it appended, as registration fails without it.
+          const serviceWorkerRule = fs.existsSync(
+            path.join(clientDir, serviceWorkerOutputDir(nextConfig.basePath)),
+          )
+            ? serviceWorkerHeadersRule(nextConfig.basePath)
+            : "";
           if (!fs.existsSync(headersPath)) {
             const assetsDir = envConfig.build?.assetsDir ?? ASSET_PREFIX_URL_DIR;
             const headersContent = [
@@ -9994,7 +10049,11 @@ export const loadServerActionClient = ${
               "",
             ].join("\n");
             fs.mkdirSync(clientDir, { recursive: true });
-            fs.writeFileSync(headersPath, headersContent);
+            fs.writeFileSync(headersPath, headersContent + serviceWorkerRule);
+          } else if (serviceWorkerRule) {
+            const userHeaders = fs.readFileSync(headersPath, "utf8");
+            const merged = appendHeadersRule(userHeaders, serviceWorkerRule);
+            if (merged !== userHeaders) fs.writeFileSync(headersPath, merged);
           }
 
           // Keep Vite build metadata (the `.vite/` manifests) out of the
@@ -10012,6 +10071,15 @@ export const loadServerActionClient = ${
     // Handle `import x from '*.wasm?module'` — see
     // src/plugins/wasm-module-import.ts. Fixes #1351.
     createWasmModuleImportPlugin(),
+    // `navigator.serviceWorker.register(new URL(..., import.meta.url))` —
+    // see src/plugins/service-worker.ts.
+    createServiceWorkerPlugin({
+      getBasePath: () => nextConfig?.basePath ?? "",
+      getWorkerPlugins: (mainConfig) => [
+        ...(appWorkerPlugins?.() ?? []),
+        ...workerBundlePlugins(mainConfig),
+      ],
+    }),
     createOgHarfbuzzPlugin(),
     {
       // @vercel/og WASM patch — universal (workerd + Node.js)
