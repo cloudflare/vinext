@@ -3,9 +3,18 @@
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl.
 // Kept close to upstream formatting so it can be diffed against new releases.
 import {BrowserContext, expect, test as it} from '@playwright/test';
-import {assertLocaleCookieValue, getAlternateLinks} from './utils';
+import {
+  assertLocaleCookieValue,
+  getAlternateLinks,
+  trackLinkPrefetches,
+  waitForHydration,
+  waitForLinkPrefetches
+} from './utils';
 
 const describe = it.describe;
+
+// vinext: record Link prefetches before the test navigates (see utils.ts).
+it.beforeEach(({context}) => trackLinkPrefetches(context));
 
 function getPageLoadTracker(
   context: BrowserContext,
@@ -211,6 +220,7 @@ it('can pass internationalized labels to a client component', async ({
   page
 }) => {
   await page.goto('/en');
+  await waitForHydration(page);
   const element = page.getByTestId('MessagesAsPropsCount');
   await expect(element).toHaveText(/Current count: 0/);
   await element.getByRole('button', {name: 'Increment'}).click();
@@ -219,6 +229,7 @@ it('can pass internationalized labels to a client component', async ({
 
 it('can use next-intl on the client side', async ({page}) => {
   await page.goto('/en');
+  await waitForHydration(page);
   const element = page.getByTestId('MessagesOnClientCounter');
   await expect(element).toHaveText(/Current count: 0/);
   await element.getByRole('button', {name: 'Increment'}).click();
@@ -267,6 +278,7 @@ it('can use `Link` on the server', async ({page}) => {
 
 it('can use `Link` with an object as `href`', async ({page}) => {
   await page.goto('/');
+  await waitForHydration(page);
   const link = page.getByRole('link', {name: 'Go to home with query param'});
   await expect(link).toHaveAttribute('href', '/?test=true');
   await link.click();
@@ -275,16 +287,12 @@ it('can use `Link` with an object as `href`', async ({page}) => {
 
 it('can use `Link` to link to the root of another language', async ({page}) => {
   await page.goto('/');
+  await waitForHydration(page);
   const link = page.getByRole('link', {name: 'Switch to German'});
   await expect(link).toHaveAttribute('href', '/de');
   await link.click();
   await expect(page).toHaveURL('/de');
-  // vinext: let the `/de` page's Link prefetches settle first. next-intl's
-  // middleware syncs `NEXT_LOCALE` on every request, so a `/de/*` prefetch
-  // still in flight after the switch resets the cookie to `de` and races the
-  // redirect to `/`. Real Next.js has the same race (it shows up with ~20ms of
-  // added latency); it just usually wins on Node's faster responses.
-  await page.waitForLoadState('networkidle');
+  await waitForLinkPrefetches(page);
   await page.getByRole('link', {name: 'Zu Englisch wechseln'}).click();
   await expect(page).toHaveURL('/');
 });
@@ -293,6 +301,7 @@ it('uses client-side transitions when using link', async ({context, page}) => {
   const tracker = getPageLoadTracker(context, '/');
 
   await page.goto('/');
+  await waitForHydration(page);
   expect(tracker.numPageLoads).toBe(1);
 
   await page.getByRole('link', {name: 'Nested page'}).click();
@@ -319,6 +328,7 @@ it('keeps the locale cookie updated when changing the locale and uses soft navig
   const tracker = getPageLoadTracker(context, '/');
 
   await page.goto('/');
+  await waitForHydration(page);
   await assertLocaleCookieValue(page, undefined);
   expect(tracker.numPageLoads).toBe(1);
 
@@ -331,6 +341,7 @@ it('keeps the locale cookie updated when changing the locale and uses soft navig
   await assertLocaleCookieValue(page, 'de');
 
   const linkEn = page.getByRole('link', {name: 'Zu Englisch wechseln'});
+  await waitForLinkPrefetches(page);
   await linkEn.hover();
   await assertLocaleCookieValue(page, 'de');
   await linkEn.click();
@@ -560,6 +571,7 @@ it('can navigate between sibling pages that share a parent layout', async ({
   page
 }) => {
   await page.goto('/nested');
+  await waitForHydration(page);
   await page.getByRole('link', {name: 'Client page'}).click();
   await expect(page).toHaveURL('/client');
   await page.getByRole('link', {name: 'Nested page'}).click();
@@ -568,14 +580,17 @@ it('can navigate between sibling pages that share a parent layout', async ({
 
 it('prefixes routes as necessary with the router', async ({page}) => {
   await page.goto('/');
+  await waitForHydration(page);
   await page.getByTestId('ClientRouter-link').click();
   await expect(page).toHaveURL('/nested');
 
   await page.goto('/en');
+  await waitForHydration(page);
   await page.getByTestId('ClientRouter-link').click();
   await expect(page).toHaveURL('/nested');
 
   await page.goto('/de');
+  await waitForHydration(page);
   await page.getByTestId('ClientRouter-link').click();
   await expect(page).toHaveURL('/de/verschachtelt');
 });
@@ -829,8 +844,10 @@ it('can render mdx content', async ({page}) => {
 
 it('can switch the locale with `useRouter`', async ({page}) => {
   await page.goto('/client');
+  await waitForHydration(page);
   await page.getByRole('button', {name: 'Switch to de'}).click();
   await expect(page).toHaveURL('/de/client');
+  await waitForLinkPrefetches(page);
   await page.getByRole('button', {name: 'Switch to en'}).click();
   await expect(page).toHaveURL('/client');
 });
@@ -860,6 +877,7 @@ it.skip('provides a `Link` that works with Radix Primitives', async ({
   page
 }) => {
   await page.goto('/');
+  await waitForHydration(page);
   await page.getByRole('button', {name: 'Toggle dropdown'}).click();
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
@@ -885,6 +903,7 @@ describe('encoding of non-ASCII characters in URLs', () => {
 
   it('can use `Link` to go to an encoded pathname', async ({page}) => {
     await page.goto('/ja/client');
+    await waitForHydration(page);
     const link = page.getByRole('link', {name: 'Go to nested'});
     await expect(link).toHaveAttribute(
       'href',
@@ -897,6 +916,7 @@ describe('encoding of non-ASCII characters in URLs', () => {
 
   it('can use `useRouter` to go to an encoded pathname', async ({page}) => {
     await page.goto('/ja/client');
+    await waitForHydration(page);
     await page
       .getByRole('button', {name: 'Go to nested (with router)'})
       .click();
@@ -908,10 +928,12 @@ describe('encoding of non-ASCII characters in URLs', () => {
 describe('server actions', () => {
   it('can use `getTranslations` in server actions', async ({page}) => {
     await page.goto('/actions');
+    await waitForHydration(page);
     await page.getByPlaceholder('Enter a task').press('Enter');
     await page.getByText('Please enter a task.').waitFor();
 
     await page.goto('/de/actions');
+    await waitForHydration(page);
     await page.getByPlaceholder('Geben Sie eine Aufgabe ein').press('Enter');
     await page.getByText('Bitte geben sie eine Aufgabe ein.').waitFor();
   });

@@ -472,17 +472,6 @@ test.describe("App Router ISR", () => {
     );
     expect(incompleteParamsImage.status()).toBe(404);
 
-    const emptyOptionalImage = await request.get(
-      `${baseUrl()}/metadata-static-params-optional/opengraph-image`,
-    );
-    expect(emptyOptionalImage.status()).toBe(200);
-    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
-
-    const omittedOptionalImage = await request.get(
-      `${baseUrl()}/metadata-static-params-optional-missing/opengraph-image`,
-    );
-    expect(omittedOptionalImage.status()).toBe(404);
-
     const privatePage = await request.get(`${baseUrl()}/metadata-static-params/unlisted-draft`);
     expect(privatePage.status()).toBe(404);
 

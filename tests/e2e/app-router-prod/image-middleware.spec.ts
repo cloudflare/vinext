@@ -58,6 +58,21 @@ test.describe("image optimization endpoint behind middleware", () => {
     }
   });
 
+  // The source pathname decoded once names the file, as for a direct request,
+  // so this source is public/members%20only/private.png, which middleware
+  // doesn't protect, and never public/members only/private.png.
+  test("serves a source whose name holds a literal percent escape", async ({ request }) => {
+    const privatePng = await readPrivatePng(request);
+    const direct = await request.get("/members%2520only/private.png");
+    expect(direct.status()).toBe(200);
+    const literalPng = Buffer.from(await direct.body());
+    expect(literalPng.equals(privatePng)).toBe(false);
+
+    const image = await request.get(imagePath("/_next/image", "/members%2520only/private.png"));
+    expect(image.status()).toBe(200);
+    expect(Buffer.from(await image.body()).equals(literalPng)).toBe(true);
+  });
+
   test("fetches the source without the caller's cookies", async ({ request }) => {
     const privatePng = await readPrivatePng(request);
     const image = await request.get(imagePath("/_next/image", "/members only/private.png"), {

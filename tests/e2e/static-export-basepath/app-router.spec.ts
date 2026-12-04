@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../helpers";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../helpers";
 import type { NavigationRuntime } from "../../../packages/vinext/src/client/navigation-runtime";
 
 const BASE = process.env.VINEXT_E2E_BASE_URL ?? "http://localhost:4203";
@@ -24,7 +24,7 @@ for (const arrival of ["document", "prefetch"] as const) {
         : null;
     await page.goto(`${BASE}${initialPath}`);
     await waitForAppRouterHydration(page);
-    if (prefetched) await (await prefetched).finished();
+    if (prefetched) await waitForResponseEnd(page, await prefetched);
 
     // Await the actual navigation completion, including cache publication, so
     // the next click deterministically exercises the visited-response path.

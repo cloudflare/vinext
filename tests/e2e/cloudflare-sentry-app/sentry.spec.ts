@@ -521,10 +521,12 @@ test.describe("Sentry on Cloudflare Workers App Router", () => {
     );
   });
 
-  test("continues an auto-dynamic App Page trace into the browser", async ({ page, request }) => {
-    await page
-      .context()
-      .addCookies([{ domain: "localhost", name: "fixture", path: "/", value: "present" }]);
+  test("continues an auto-dynamic App Page trace into the browser", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    await page.context().addCookies([{ name: "fixture", url: baseURL!, value: "present" }]);
     await page.goto(`/trace-auto/product-${Date.now()}`);
     await waitForAppRouterHydration(page);
     await expect(page.getByText(/Traced auto-dynamic App Page: .* \(present\)/)).toBeVisible();
