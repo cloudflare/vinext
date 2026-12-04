@@ -131,7 +131,10 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
 
     const resumed = await data("/pages-closed/unlisted");
     expect(resumed.status).toBe(200);
-    await expect(resumed.json()).resolves.toEqual({ pageProps: { rest: ["unlisted"] } });
+    await expect(resumed.json()).resolves.toEqual({
+      pageProps: { rest: ["unlisted"] },
+      __N_SSG: true,
+    });
   });
 
   // The Pages client holds the rejecting page for the path, so a data 404
