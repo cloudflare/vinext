@@ -973,6 +973,294 @@ describe("applyFileBasedMetadata", () => {
     });
   });
 
+  // Next.js's collectMetadata resolves every loader-tree segment's icon, apple,
+  // openGraph and twitter files (resolveStaticMetadata), so a file that a
+  // deeper file of its kind hides still fails the head when it rejects.
+  it.each([
+    ["icon", "icon", "image/png"],
+    ["apple-icon", "apple-icon", "image/png"],
+    ["opengraph-image", "opengraph-image", "image/png"],
+    ["twitter-image", "twitter-image", "image/png"],
+  ] as const)(
+    "fails when an ancestor %s file hidden by a deeper one rejects",
+    async (type, name, contentType) => {
+      const routes: MetadataFileRoute[] = [
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app/blog/${name}.tsx`,
+          routePrefix: "/blog",
+          routeSegments: ["blog"],
+          servedUrl: `/blog/${name}`,
+          contentType,
+          module: {
+            generateImageMetadata: async () => {
+              throw new Error(`${type} boom`);
+            },
+          },
+        },
+        {
+          type,
+          isDynamic: true,
+          filePath: `/tmp/app/blog/post/${name}.tsx`,
+          routePrefix: "/blog/post",
+          routeSegments: ["blog", "post"],
+          servedUrl: `/blog/post/${name}`,
+          contentType,
+          module: { size: { width: 1, height: 1 } },
+        },
+      ];
+
+      await expect(
+        applyFileBasedMetadata(null, "/blog/post", {}, routes, {
+          routeSegments: ["blog", "post"],
+          metadataSources: [{ routeSegments: ["blog", "post"], metadata: null }],
+        }),
+      ).rejects.toThrow(`${type} boom`);
+    },
+  );
+
+  // An unmatched slot renders its default as Next.js's `__DEFAULT__` segment,
+  // which carries none of the slot directory's files.
+  it("never runs a parallel slot's file that the head doesn't show", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("slot boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "icon",
+        isDynamic: true,
+        filePath: "/tmp/app/dashboard/@modal/icon.tsx",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard", "@modal"],
+        servedUrl: "/dashboard/icon",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+    const metadata: Metadata = { icons: { icon: "https://example.com/explicit.png" } };
+
+    const result = await applyFileBasedMetadata(metadata, "/dashboard", {}, routes, {
+      routeSegments: ["dashboard"],
+      metadataSources: [{ routeSegments: ["dashboard"], metadata }],
+    });
+
+    expect(result?.icons).toEqual({ icon: "https://example.com/explicit.png" });
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+  });
+
+  // Next.js's resolveMetadataItems awaits each segment's static metadata
+  // before the next segment's, so an ancestor's rejection wins.
+  it("resolves the branch's files one directory at a time, from the root down", async () => {
+    const deeper = vi.fn(async () => {
+      throw new Error("deeper boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "twitter-image",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/post/twitter-image.tsx",
+        routePrefix: "/blog/post",
+        routeSegments: ["blog", "post"],
+        servedUrl: "/blog/post/twitter-image",
+        contentType: "image/png",
+        module: { generateImageMetadata: deeper },
+      },
+      {
+        type: "icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: () =>
+            new Promise((_, reject) => setTimeout(() => reject(new Error("ancestor boom")), 10)),
+        },
+      },
+    ];
+
+    for (const branchFiles of [true, false]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog/post", {}, routes, {
+          branchFiles,
+          routeSegments: ["blog", "post"],
+          metadataSources: [{ routeSegments: ["blog", "post"], metadata: null }],
+        }),
+      ).rejects.toThrow("ancestor boom");
+    }
+    expect(deeper).not.toHaveBeenCalled();
+  });
+
+  // Next.js's resolveStaticMetadata starts a directory's files with
+  // Promise.all([icon, apple, openGraph, twitter]), so the icon's rejection
+  // wins over an apple icon's, whatever order the scanner found them in.
+  it("starts a directory's files in Next.js's kind order", async () => {
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "apple-icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/apple-icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/apple-icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: async () => {
+            throw new Error("apple boom");
+          },
+        },
+      },
+      {
+        type: "icon",
+        isDynamic: true,
+        filePath: "/tmp/app/blog/icon.tsx",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/icon",
+        contentType: "image/png",
+        module: {
+          generateImageMetadata: async () => {
+            throw new Error("icon boom");
+          },
+        },
+      },
+    ];
+
+    for (const branchFiles of [true, false]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog", {}, routes, {
+          branchFiles,
+          routeSegments: ["blog"],
+          metadataSources: [{ routeSegments: ["blog"], metadata: null }],
+        }),
+      ).rejects.toThrow("icon boom");
+    }
+  });
+
+  // createStaticMetadataFromRoute sorts each kind's files with localeCompare,
+  // so `icon.tsx` starts before `icon1.tsx` whatever the scanner's order.
+  it("starts a kind's files in path order", async () => {
+    const iconRoute = (name: string): MetadataFileRoute => ({
+      type: "icon",
+      isDynamic: true,
+      filePath: `/tmp/app/blog/${name}.tsx`,
+      routePrefix: "/blog",
+      routeSegments: ["blog"],
+      servedUrl: `/blog/${name}`,
+      contentType: "image/png",
+      module: {
+        generateImageMetadata: async () => {
+          throw new Error(`${name} boom`);
+        },
+      },
+    });
+
+    for (const routes of [
+      [iconRoute("icon1"), iconRoute("icon")],
+      [iconRoute("icon"), iconRoute("icon1")],
+    ]) {
+      await expect(
+        applyFileBasedMetadata(null, "/blog", {}, routes, {
+          branchFiles: true,
+          routeSegments: ["blog"],
+          metadataSources: [{ routeSegments: ["blog"], metadata: null }],
+        }),
+      ).rejects.toThrow("icon boom");
+    }
+  });
+
+  // `app/@children/page.tsx` renders `/`; a sibling `app/[...rest]/page.tsx`
+  // renders `/foo`, whose loader tree has no `@children` node.
+  it("runs an @children folder's file only for the route of its own page", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("children boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/@children/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: ["@children"],
+        childrenFolderHasPage: true,
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    await applyFileBasedMetadata(null, "/foo", { rest: ["foo"] }, routes, {
+      branchFiles: true,
+      routeSegments: ["[...rest]"],
+      metadataSources: [{ routeSegments: ["[...rest]"], metadata: null }],
+    });
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+
+    await expect(
+      applyFileBasedMetadata(null, "/", {}, routes, {
+        branchFiles: true,
+        routeSegments: [],
+        metadataSources: [{ routeSegments: [], metadata: null }],
+      }),
+    ).rejects.toThrow("children boom");
+  });
+
+  // app/page.tsx and app/@children/page.tsx both give the route [], but only
+  // the second renders the @children folder: next-app-loader skips an
+  // @children folder once the directory's own page fills `children`.
+  it("doesn't run a page-less @children folder's file for its parent's page", async () => {
+    const generateImageMetadata = vi.fn(async () => {
+      throw new Error("children boom");
+    });
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/@children/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: ["@children"],
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    await applyFileBasedMetadata(null, "/", {}, routes, {
+      branchFiles: true,
+      routeSegments: [],
+      metadataSources: [{ routeSegments: [], metadata: null }],
+    });
+    expect(generateImageMetadata).not.toHaveBeenCalled();
+  });
+
+  it("runs a shown file's generateImageMetadata once", async () => {
+    const generateImageMetadata = vi.fn(async () => [{ id: "a" }]);
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: true,
+        filePath: "/tmp/app/opengraph-image.tsx",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image",
+        contentType: "image/png",
+        module: { generateImageMetadata },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(null, "/", {}, routes, {
+      routeSegments: [],
+      metadataSources: [{ routeSegments: [], metadata: null }],
+    });
+
+    expect(result?.openGraph?.images).toEqual([
+      { url: "http://localhost:3000/opengraph-image/a", type: "image/png" },
+    ]);
+    expect(generateImageMetadata).toHaveBeenCalledTimes(1);
+  });
+
   // Regression for cloudflare/vinext#1493 — covers the full pipeline (file-based
   // metadata + MetadataHead) for the Next.js metadata-dynamic-routes test
   // `should support generate multi images with generateImageMetadata`. With
