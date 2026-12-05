@@ -42,7 +42,7 @@ function globsOf(record: Record<string, string[]>): string[] {
  * root. Files outside the project root that aren't in a package have no place
  * in the output.
  */
-export function outputFileTracingTarget(realRoot: string, realFile: string): string | null {
+function outputFileTracingTarget(realRoot: string, realFile: string): string | null {
   const file = toSlash(realFile);
   const index = file.lastIndexOf("/node_modules/");
   if (index !== -1) {
@@ -109,7 +109,7 @@ export function resolveOutputFileTracing(
   return { includes: [...includes.values()], isExcluded };
 }
 
-export function hasOutputFileTracingConfig(config: OutputFileTracingConfig): boolean {
+function hasOutputFileTracingConfig(config: OutputFileTracingConfig): boolean {
   return (
     Object.keys(config.outputFileTracingIncludes).length > 0 ||
     Object.keys(config.outputFileTracingExcludes).length > 0
