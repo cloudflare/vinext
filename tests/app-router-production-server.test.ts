@@ -2256,7 +2256,8 @@ describe("App Router Production server (startProdServer)", () => {
   it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
     for (const dest of ["image", "font", "manifest", "script", "style"]) {
       for (const method of ["GET", "HEAD"]) {
-        const res = await fetch(`${baseUrl}/web-app-manifest-192x192.png`, {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
           method,
           headers: { "sec-fetch-dest": dest },
         });
@@ -2275,6 +2276,17 @@ describe("App Router Production server (startProdServer)", () => {
       expect(res.status, dest).toBe(404);
       expect(await res.text()).toContain("404 - Page Not Found");
     }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
 
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
@@ -2955,6 +2967,21 @@ describe("App Router Production server (startProdServer)", () => {
 
       const withoutBasePathRes = await fetch(`${tmpBaseUrl}/logo/logo.svg`);
       expect(withoutBasePathRes.status).toBe(404);
+
+      // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the
+      // basePath too (router-server.ts).
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${tmpBaseUrl}/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, method).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
 
       // Next.js serves the image endpoint only under basePath, and middleware
       // runs before it reads a source, which must carry the basePath itself.

@@ -3153,6 +3153,23 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       return notFoundStaticAssetResponse(headers);
     }
 
+    // A subresource (an image, a font...) can't display the not-found page, so
+    // it gets the plain-text 404 without rendering it, as in Next.js's
+    // router-server.ts `isNonHtmlSecFetchDest()` check. Like Next.js, read the
+    // request headers as middleware left them.
+    if (
+      (!filesystemRouteEligible || !match) &&
+      isNonHtmlSubresourceRequest(
+        request.method,
+        (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+      )
+    ) {
+      options.clearRequestContext();
+      const headers = new Headers();
+      mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      return withUnmatchedRouteCacheControl(notFoundStaticAssetResponse(headers));
+    }
+
     if (!filesystemRouteEligible) {
       options.clearRequestContext();
       const headers = new Headers();
@@ -3271,17 +3288,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     };
 
     if (!match) {
-      // A subresource (an image, a font...) can't display the not-found page,
-      // so it gets the plain-text 404 without rendering it, as in Next.js's
-      // router-server.ts `isNonHtmlSecFetchDest()` check.
-      if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
-        options.clearRequestContext();
-        const headers = new Headers();
-        mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
-        return notFoundStaticAssetResponse(headers);
-      }
-
       // Dev-only favicon short-circuit: browsers auto-request /favicon.ico on
       // every page load. Don't compile/render the not-found page for it.
       // Check `canonicalPathname` (the original browser-requested URL) so a

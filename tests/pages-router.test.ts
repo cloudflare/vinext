@@ -1501,7 +1501,8 @@ describe("Pages Router integration", () => {
     // `script` is left out: Vite's dev transform middleware answers it first.
     for (const dest of ["image", "font", "manifest", "style"]) {
       for (const method of ["GET", "HEAD"]) {
-        const res = await fetch(`${baseUrl}/web-app-manifest-192x192.png`, {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
           method,
           headers: { "sec-fetch-dest": dest },
         });
@@ -1520,6 +1521,17 @@ describe("Pages Router integration", () => {
       expect(res.status, dest).toBe(404);
       expect(await res.text()).toContain("404 - Page Not Found");
     }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
 
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
@@ -9285,7 +9297,8 @@ describe("Production server middleware (Pages Router)", () => {
   it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
     for (const dest of ["image", "font", "manifest", "script", "style"]) {
       for (const method of ["GET", "HEAD"]) {
-        const res = await fetch(`${prodUrl}/web-app-manifest-192x192.png`, {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${prodUrl}/subresource-404/missing.png`, {
           method,
           headers: { "sec-fetch-dest": dest },
         });
@@ -9304,6 +9317,17 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.status, dest).toBe(404);
       expect(await res.text()).toContain("404 - Page Not Found");
     }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${prodUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${prodUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
 
     // A matched route is not affected.
     const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });

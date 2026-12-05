@@ -101,6 +101,28 @@ describe.each(["development", "production"] as const)(
       expect(await res.text()).toContain("404 - Page Not Found");
     });
 
+    // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the basePath
+    // too (router-server.ts). In dev, Vite's base middleware answers every
+    // request outside the basePath before vinext sees it.
+    it.runIf(mode === "production")(
+      "returns a plain-text 404 for subresource requests outside the basePath",
+      async () => {
+        for (const method of ["GET", "HEAD"]) {
+          const res = await fetch(`${baseUrl}/missing.png`, {
+            method,
+            headers: { "sec-fetch-dest": "image" },
+            redirect: "manual",
+          });
+          expect(res.status, method).toBe(404);
+          expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+          expect(res.headers.get("cache-control")).toBe(
+            "private, no-cache, no-store, max-age=0, must-revalidate",
+          );
+          expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+        }
+      },
+    );
+
     it("runs middleware for the page's data request", async () => {
       const html = await (await fetch(`${baseUrl}/docs/hello/`)).text();
       const buildId = /"buildId":"([^"]+)"/.exec(html)?.[1];
