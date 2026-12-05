@@ -221,6 +221,23 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
     ]);
   });
 
+  it("ships a directory's files both through a link to it and at its own path", () => {
+    // assets/a links to assets/z; Next.js keeps both paths in the trace.
+    const linkedAssets = path.resolve(
+      import.meta.dirname,
+      "fixtures/nitro-output-file-tracing/linked-assets",
+    );
+    const { includes } = resolveOutputFileTracing(linkedAssets, {
+      outputFileTracingIncludes: { "/": ["./assets"] },
+      outputFileTracingExcludes: {},
+    });
+    const source = fs.realpathSync(path.join(linkedAssets, "assets/z/file.txt"));
+    expect(includes).toEqual([
+      { source, target: "assets/a/file.txt" },
+      { source, target: "assets/z/file.txt" },
+    ]);
+  });
+
   it("places a project file from its root when the root is under node_modules", () => {
     // The linked package directory stands in for an app root at
     // <workspace>/node_modules/<app>.

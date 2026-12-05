@@ -104,7 +104,8 @@ type MatchedFile = { matched: string; source: string };
 function filesAt(
   matched: string,
   isInOutput: (file: string) => boolean,
-  visited = new Set<string>(),
+  /** Real paths of the directories above, to stop at a link cycle. */
+  ancestors: ReadonlySet<string> = new Set(),
 ): MatchedFile[] {
   let source: string;
   let stats: fs.Stats;
@@ -116,12 +117,13 @@ function filesAt(
   }
   if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return [];
   if (stats.isFile()) return [{ matched, source }];
-  if (!stats.isDirectory() || visited.has(source)) return [];
-  visited.add(source);
+  if (!stats.isDirectory() || ancestors.has(source)) return [];
+  // A directory reached through a link and at its own path ships at both.
+  const below = new Set(ancestors).add(source);
   return fs
     .readdirSync(source)
     .sort()
-    .flatMap((name) => filesAt(path.join(matched, name), isInOutput, visited));
+    .flatMap((name) => filesAt(path.join(matched, name), isInOutput, below));
 }
 
 function createExcludeMatcher(root: string, globs: string[]): (target: string) => boolean {
