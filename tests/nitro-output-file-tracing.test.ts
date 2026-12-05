@@ -143,12 +143,23 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
     standaloneDir = emitStandaloneOutput({
       root,
       outDir: path.join(root, "dist"),
-      outputFileTracing: nextConfig,
+      outputFileTracing: {
+        ...nextConfig,
+        outputFileTracingIncludes: {
+          ...nextConfig.outputFileTracingIncludes,
+          // Matches the standalone output too, which is written as it's built.
+          "*": ["./dist/**/*.js"],
+        },
+      },
     }).standaloneDir;
   }, 300_000);
 
   afterAll(() => {
     if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("doesn't include the standalone output in itself", () => {
+    expect(fs.existsSync(path.join(standaloneDir, "dist/standalone"))).toBe(false);
   });
 
   it("ships the included files", () => {

@@ -118,8 +118,22 @@ function createExcludeMatcher(root: string, globs: string[]): (target: string) =
 export function resolveOutputFileTracing(
   root: string,
   config: OutputFileTracingConfig,
+  /**
+   * The output being assembled. Next.js resolves includes before it writes
+   * its output, so they never match it; skip matches inside it the same way.
+   */
+  outputDir?: string,
 ): OutputFileTracing {
   const realRoot = fs.realpathSync(root);
+  const resolvedOutputDir = outputDir === undefined ? undefined : path.resolve(outputDir);
+  const realOutputDir =
+    resolvedOutputDir !== undefined && fs.existsSync(resolvedOutputDir)
+      ? toSlash(fs.realpathSync(resolvedOutputDir))
+      : resolvedOutputDir;
+  const isInOutput = (file: string) =>
+    [resolvedOutputDir, realOutputDir].some(
+      (dir) => dir !== undefined && (file === dir || file.startsWith(`${dir}/`)),
+    );
   const isExcluded = createExcludeMatcher(
     realRoot,
     sharedExcludeGlobs(config.outputFileTracingExcludes),
@@ -135,6 +149,7 @@ export function resolveOutputFileTracing(
       } catch {
         continue;
       }
+      if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) continue;
       // The matched path places the file, as Next.js keeps it in the trace: a
       // workspace package linked into node_modules resolves outside the root.
       // The real path covers a match through a link to elsewhere in the root.
@@ -163,7 +178,7 @@ export type NitroOutputFileTracingContext = {
     node?: boolean;
     static?: boolean;
     preset?: string;
-    output?: { serverDir?: string };
+    output?: { dir?: string; serverDir?: string };
     traceOpts?: {
       hooks?: { tracedPackages?: (packages: NitroTracedPackages) => void | Promise<void> };
     };
@@ -195,7 +210,12 @@ export function registerNitroOutputFileTracing(
     return undefined;
   }
   let tracing: OutputFileTracing | undefined;
-  const resolveTracing = () => (tracing ??= resolveOutputFileTracing(root, config));
+  const resolveTracing = () =>
+    (tracing ??= resolveOutputFileTracing(
+      root,
+      config,
+      options.output?.dir ?? options.output?.serverDir,
+    ));
 
   const tracedVersions = new Map<string, string[]>();
   if (Object.keys(config.outputFileTracingExcludes).length > 0) {
