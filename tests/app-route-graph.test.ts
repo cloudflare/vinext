@@ -641,6 +641,8 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-override/@team/[id]/@children/page.tsx"),
       );
       expect(dynamicTeam?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      // File-based metadata names the folder as it is on disk.
+      expect(dynamicTeam?.folderSegments).toEqual(["[id]", "@children"]);
       expect(dynamicTeam?.configLayoutTreePositions).toEqual([1]);
       expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]"]);
 
@@ -656,6 +658,7 @@ describe("App Router route graph builder", () => {
       // useSelectedLayoutSegments("team") in Next.js 16.4.6 Turbopack shows the
       // @children directory as its virtual (__SLOT__) segment, never as @children.
       expect(realMembersTeam?.routeSegments).toEqual(["members", "(__SLOT__)"]);
+      expect(realMembersTeam?.folderSegments).toEqual(["members", "@children"]);
     });
 
     it("gives each slot of a synthetic route its own segments", async () => {
@@ -671,6 +674,8 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-siblings/@beta/[id]/@children/page.tsx"),
       );
       expect(slot("beta")?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      expect(slot("beta")?.folderSegments).toEqual(["[id]", "@children"]);
+      expect(slot("alpha")?.folderSegments).toBeNull();
     });
 
     it("keeps a slot's direct page over an @children page inside a route group", async () => {
@@ -709,6 +714,7 @@ describe("App Router route graph builder", () => {
             canonical(appDir, "slot-root-children/@team/@children/page.tsx"),
           );
           expect(team("/slot-root-children")?.routeSegments).toEqual(["(__SLOT__)"]);
+          expect(team("/slot-root-children")?.folderSegments).toEqual(["@children"]);
           expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
         } finally {
           spy.mockRestore();
@@ -727,6 +733,7 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-mirror/@team/[id]/@children/page.tsx"),
       );
       expect(team?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      expect(team?.folderSegments).toEqual(["[id]", "@children"]);
     });
 
     // Ported from Next.js:

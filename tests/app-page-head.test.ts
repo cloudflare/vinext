@@ -1061,9 +1061,11 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          layoutDirectories: [],
           layoutModules: [],
           layoutParams: [],
           layoutTreePositions: [],
+          pageDirectory: ["@sidebar", "[member]"],
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
@@ -1257,10 +1259,17 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          // The intercepting page's folders, as deep below the slot as each
+          // one's branch segments reach.
+          layoutDirectories: [
+            ["[locale]", "@modal"],
+            ["[locale]", "@modal", "(.)photos"],
+          ],
           layoutModules: [slotLayout, interceptLayout],
           layoutParams: [{ locale: "en" }, { locale: "en", photo: "42" }],
           layoutsBesidePage: [false, false],
           layoutTreePositions: [0, 2],
+          pageDirectory: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
           pageModule: interceptPage,
           params: { locale: "en", photo: "42", comment: "7" },
           routeSegments: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],

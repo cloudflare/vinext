@@ -31,4 +31,29 @@ describe("file-based opengraph-image is visible in generateMetadata's parent", (
       /<meta[^>]+property="og:image"[^>]+content="https:\/\/example\.com\/child-extra\.png"[^>]*>/,
     );
   }, 120_000);
+
+  // A parallel slot's directory is a loader-tree segment too: its files merge
+  // before the slot's page, replacing those of the directories above it.
+  it("gives a slot page its slot directory's opengraph-image", async () => {
+    const res = await fetch(`${baseUrl}/metadata-parent-file-image/slot`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    // A static image's served name carries its content hash.
+    expect(html).toMatch(
+      /<title>slot-parent-og-images:\/metadata-parent-file-image\/slot\/opengraph-image(?:-\w+)?\.png<\/title>/,
+    );
+  }, 120_000);
+
+  // Next.js's not-found head walks the same segments, merging their files.
+  // A notFound() from generateMetadata() streams, so the response stays a 200.
+  it("gives a not-found boundary its layout directory's opengraph-image", async () => {
+    const res = await fetch(`${baseUrl}/metadata-parent-file-image/missing`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    expect(html).toMatch(
+      /<title>not-found-parent-og-images:\/metadata-parent-file-image\/opengraph-image(?:-\w+)?\.png<\/title>/,
+    );
+  }, 120_000);
 });
