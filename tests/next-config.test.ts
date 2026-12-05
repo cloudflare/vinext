@@ -2235,6 +2235,16 @@ describe("resolveNextConfig serverExternalPackages", () => {
     });
   });
 
+  it("keeps the top-level tracing keys when the legacy ones are null or undefined", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      outputFileTracingExcludes: { "*": ["./excluded/**"] },
+      experimental: { outputFileTracingIncludes: undefined, outputFileTracingExcludes: null },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./top-level/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "*": ["./excluded/**"] });
+  });
+
   it("preserves transpilePackages for default external precedence", async () => {
     const resolved = await resolveNextConfig({
       transpilePackages: ["typescript", "shiki"],

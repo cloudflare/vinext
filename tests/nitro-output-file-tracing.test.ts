@@ -165,6 +165,31 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/dist"))).toBe(false);
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/LICENSE"))).toBe(false);
   });
+
+  it("applies the excludes to the vinext runtime it embeds", () => {
+    expect(fs.existsSync(path.join(standaloneDir, "node_modules/vinext/dist/index.js"))).toBe(true);
+    expect(fs.existsSync(path.join(standaloneDir, "node_modules/vinext/dist/cli.js"))).toBe(false);
+  });
+});
+
+describe("outputFileTracingExcludes route keys", () => {
+  it("applies only the keys that match every route in Next.js", () => {
+    const keys = ["*", "**", "/", "/**", "**/*", "*/**", "/*", "/**/*", "next-server", "/admin"];
+    const { isExcluded } = resolveOutputFileTracing(FIXTURE_DIR, {
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: Object.fromEntries(keys.map((key, i) => [key, [`excluded/${i}`]])),
+    });
+    // picomatch(key, { dot: true, contains: true }) matches "/" and "/a" for
+    // the first six keys only.
+    expect(keys.filter((_key, i) => isExcluded(`excluded/${i}`))).toEqual([
+      "*",
+      "**",
+      "/",
+      "/**",
+      "**/*",
+      "*/**",
+    ]);
+  });
 });
 
 describe("outputFileTracingIncludes through a workspace package link", () => {

@@ -2341,15 +2341,12 @@ export async function resolveNextConfig(
   // Next.js moved these out of experimental in 15 and still reads the old
   // keys, copying them over the top-level ones
   // (warnOptionHasBeenMovedOutOfExperimental in server/config.ts).
+  // Next.js drops null and undefined values from experimental before that.
   const outputFileTracingIncludes = readGlobListRecord(
-    experimental && "outputFileTracingIncludes" in experimental
-      ? experimental.outputFileTracingIncludes
-      : config.outputFileTracingIncludes,
+    experimental?.outputFileTracingIncludes ?? config.outputFileTracingIncludes,
   );
   const outputFileTracingExcludes = readGlobListRecord(
-    experimental && "outputFileTracingExcludes" in experimental
-      ? experimental.outputFileTracingExcludes
-      : config.outputFileTracingExcludes,
+    experimental?.outputFileTracingExcludes ?? config.outputFileTracingExcludes,
   );
   const transpilePackages = readStringArray(config.transpilePackages);
   const turbopackTranspilePackages = [...transpilePackages, ...DEFAULT_TRANSPILED_PACKAGES];

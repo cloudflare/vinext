@@ -38,12 +38,15 @@ function globsOf(record: Record<string, string[]>): string[] {
 }
 
 /**
- * Whether a route key matches every route: picomatch's `contains` matches a
- * key made only of `/`, `*` and `**` anywhere in any route. `next-server` is
- * Next.js's key for the server's own trace, which every route shares.
+ * Route keys that match every route with Next.js's
+ * `picomatch(key, { dot: true, contains: true })`, checked against `/`, nested
+ * and dynamic routes. Other keys made of `/` and `*` don't: `/*` misses `/`.
+ * Nor does Next.js's `next-server` key: a file a route traces still ships.
  */
+const EVERY_ROUTE_KEYS: ReadonlySet<string> = new Set(["*", "**", "/", "/**", "**/*", "*/**"]);
+
 function keyAppliesToEveryRoute(key: string): boolean {
-  return key === "next-server" || /^[/*]+$/.test(key);
+  return EVERY_ROUTE_KEYS.has(key);
 }
 
 function sharedExcludeGlobs(excludes: Record<string, string[]>): string[] {

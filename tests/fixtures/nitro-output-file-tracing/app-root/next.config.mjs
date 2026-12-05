@@ -17,6 +17,8 @@ export default {
       "./node_modules/pathslash/LICENSE",
       "node_modules/pathslash/dist",
       "node_modules/pathslash/package.json",
+      // The server's own runtime files are excludable too, as Next.js's are.
+      "node_modules/vinext/dist/cli.js",
     ],
     // vinext builds one server for every route, so an exclude for one route
     // would also drop the file for /api/lib, which needs it.

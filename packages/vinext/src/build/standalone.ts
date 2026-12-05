@@ -349,17 +349,22 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
   }
   const vinextTargetDir = path.join(standaloneNodeModulesDir, "vinext");
   fs.mkdirSync(vinextTargetDir, { recursive: true });
-  fs.copyFileSync(
-    path.join(vinextPackageRoot, "package.json"),
-    path.join(vinextTargetDir, "package.json"),
-  );
+  // Next.js applies the excludes to its own server's trace too.
+  if (!tracing?.isExcluded("node_modules/vinext/package.json")) {
+    fs.copyFileSync(
+      path.join(vinextPackageRoot, "package.json"),
+      path.join(vinextTargetDir, "package.json"),
+    );
+  }
   fs.cpSync(vinextDistDir, path.join(vinextTargetDir, "dist"), {
     recursive: true,
     dereference: true,
     // Defensive: skip any node_modules/ that may exist inside vinext's dist/.
     filter: (src) => {
       const rel = path.relative(vinextDistDir, src);
-      return !rel.split(path.sep).includes("node_modules");
+      if (rel.split(path.sep).includes("node_modules")) return false;
+      const target = ["node_modules/vinext/dist", ...rel.split(path.sep)].join("/");
+      return rel === "" || !tracing?.isExcluded(target);
     },
   });
   copiedSet.add("vinext");
