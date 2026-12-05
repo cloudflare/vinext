@@ -317,6 +317,33 @@ describe("registerNitroOutputFileTracing", () => {
     }
   });
 
+  it("doesn't include a public directory Nitro writes outside its output directory", () => {
+    // Nitro resolves output.publicDir separately too, and writes the client
+    // assets there before the server build (Netlify: <root>/dist).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nitro-public-dir-"));
+    try {
+      const publicDir = path.join(root, "dist");
+      const serverDir = path.join(root, ".netlify/functions-internal/server");
+      fs.mkdirSync(path.join(publicDir, "assets"), { recursive: true });
+      fs.writeFileSync(path.join(publicDir, "assets/app.js"), "");
+      fs.mkdirSync(serverDir, { recursive: true });
+      const finish = registerNitroOutputFileTracing(
+        {
+          options: {
+            node: true,
+            output: { dir: path.join(root, ".netlify/functions-internal"), serverDir, publicDir },
+          },
+        },
+        root,
+        { outputFileTracingIncludes: { "*": ["./dist/**"] }, outputFileTracingExcludes: {} },
+      );
+      finish?.();
+      expect(fs.readdirSync(serverDir)).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("removes an excluded manifest of every version nf3 traced", async () => {
     // nf3 writes a package traced at several versions under node_modules/.nf3.
     const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nf3-output-"));

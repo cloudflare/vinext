@@ -216,7 +216,7 @@ export type NitroOutputFileTracingContext = {
     node?: boolean;
     static?: boolean;
     preset?: string;
-    output?: { dir?: string; serverDir?: string };
+    output?: { dir?: string; serverDir?: string; publicDir?: string };
     traceOpts?: {
       hooks?: { tracedPackages?: (packages: NitroTracedPackages) => void | Promise<void> };
     };
@@ -252,8 +252,9 @@ export function registerNitroOutputFileTracing(
     (tracing ??= resolveOutputFileTracing(
       root,
       config,
-      // Nitro resolves these separately: serverDir needn't be inside dir.
-      [options.output?.dir, options.output?.serverDir].filter(
+      // Nitro resolves these separately: serverDir and publicDir needn't be
+      // inside dir, and the client assets are in publicDir by now.
+      [options.output?.dir, options.output?.serverDir, options.output?.publicDir].filter(
         (dir): dir is string => dir !== undefined,
       ),
     ));
