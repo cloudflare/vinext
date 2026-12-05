@@ -90,9 +90,12 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
   it("leaves out files matched by outputFileTracingExcludes, included or traced", () => {
     // Nitro traces dist/index.mjs; the excluded dist directory takes it out.
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/dist"))).toBe(false);
+    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(false);
+  });
+
+  it("leaves out an excluded package manifest", () => {
     // nf3 writes a package's manifest whatever its file list says.
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/package.json"))).toBe(false);
-    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(false);
   });
 });
 
