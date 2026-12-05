@@ -12,7 +12,7 @@ import { parseProgram, unwrapExpression } from "./plugins/ast-utils.js";
 import type { ESTree } from "vite";
 import fs from "node:fs";
 import ignore, { type Ignore } from "ignore";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 
 // ── Support status definitions ─────────────────────────────────────────────
 
@@ -1380,9 +1380,9 @@ export function checkConventions(root: string): CheckItem[] {
   const sourceFiles = findSourceFiles(root, scanExts);
   // The project scan doesn't follow symlinks, so rescan a route directory
   // reached through one (the directory itself or a symlinked src/).
-  const realRoot = fs.realpathSync(root);
+  const realRoot = toSlash(fs.realpathSync(root));
   const isThroughSymlink = (dir: string) =>
-    fs.realpathSync(dir) !== path.join(realRoot, path.relative(root, dir));
+    toSlash(fs.realpathSync(dir)) !== path.join(realRoot, path.relative(root, dir));
   const routeFiles = (dir: string) => {
     const files = sourceFiles.filter((file) => file.startsWith(`${dir}/`));
     if (files.length || !isThroughSymlink(dir)) return files;
