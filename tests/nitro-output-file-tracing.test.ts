@@ -179,16 +179,10 @@ describe("outputFileTracingExcludes route keys", () => {
       outputFileTracingIncludes: {},
       outputFileTracingExcludes: Object.fromEntries(keys.map((key, i) => [key, [`excluded/${i}`]])),
     });
-    // picomatch(key, { dot: true, contains: true }) matches "/" and "/a" for
-    // the first six keys only.
-    expect(keys.filter((_key, i) => isExcluded(`excluded/${i}`))).toEqual([
-      "*",
-      "**",
-      "/",
-      "/**",
-      "**/*",
-      "*/**",
-    ]);
+    // With Next.js's picomatch, only these match every route and the shared
+    // next-server and instrumentation traces; "/", "/**" and "*/**" miss the
+    // shared traces, "/*" misses the "/" route.
+    expect(keys.filter((_key, i) => isExcluded(`excluded/${i}`))).toEqual(["*", "**", "**/*"]);
   });
 });
 

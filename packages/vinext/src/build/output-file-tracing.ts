@@ -38,12 +38,14 @@ function globsOf(record: Record<string, string[]>): string[] {
 }
 
 /**
- * Route keys that match every route with Next.js's
- * `picomatch(key, { dot: true, contains: true })`, checked against `/`, nested
- * and dynamic routes. Other keys made of `/` and `*` don't: `/*` misses `/`.
- * Nor does Next.js's `next-server` key: a file a route traces still ships.
+ * Keys that match every trace Next.js copies into its server output: each
+ * route (`picomatch(key, { dot: true, contains: true })`, checked against `/`,
+ * nested and dynamic routes) and the shared `next-server` and
+ * `instrumentation` traces. vinext's one server holds all of them. `/`, `/**`
+ * and `*` + `/**` match every route but not the shared traces, and `/*` misses
+ * the `/` route.
  */
-const EVERY_ROUTE_KEYS: ReadonlySet<string> = new Set(["*", "**", "/", "/**", "**/*", "*/**"]);
+const EVERY_ROUTE_KEYS: ReadonlySet<string> = new Set(["*", "**", "**/*"]);
 
 function keyAppliesToEveryRoute(key: string): boolean {
   return EVERY_ROUTE_KEYS.has(key);
