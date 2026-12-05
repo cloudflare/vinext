@@ -634,6 +634,40 @@ describe("coalesceOnDemandResponse", () => {
     expect(response?.headers.get("x-test")).toBe("1");
   });
 
+  it("preserves a HEAD response when cancelling the unused body rejects", async () => {
+    const bodyError = new Error("render stream failed");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(bodyError);
+      },
+    });
+    const [readBody, unusedBody] = body.tee();
+    await expect(new Response(readBody).text()).rejects.toBe(bodyError);
+
+    const response = await coalesceOnDemandResponse(
+      "coalesce-head-errored-body",
+      "HEAD",
+      async () => new Response(unusedBody, { status: 202, headers: { etag: '"test"' } }),
+    );
+
+    expect(response?.status).toBe(202);
+    expect(response?.headers.get("etag")).toBe('"test"');
+    expect(response?.body).toBeNull();
+  });
+
+  it("still reports errors reading a GET response body", async () => {
+    const bodyError = new Error("render stream failed");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(bodyError);
+      },
+    });
+
+    await expect(
+      coalesceOnDemandResponse("coalesce-get-errored-body", "GET", async () => new Response(body)),
+    ).rejects.toBe(bodyError);
+  });
+
   it.each([204, 205, 304])("copies a bodyless %s response", async (status) => {
     const response = await coalesceOnDemandResponse(
       `coalesce-bodyless-${status}`,
