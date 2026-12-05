@@ -287,6 +287,41 @@ describe("App Router client reference loader", () => {
     );
   });
 
+  // The chunk holding the registering module doesn't run it as it loads, as
+  // with Rolldown's strictExecutionOrder. The host's import of it does.
+  it("runs a hosted module through the host's import, once its stylesheets load", async () => {
+    const { loadChunk } = await loadLoader();
+    const registering = path.join(dir, "hosted-module.mjs");
+    fs.writeFileSync(
+      registering,
+      "export const init = () => { globalThis.__vinextTestHostedRan = true; };\n",
+    );
+    const host = path.join(dir, "host.mjs");
+    fs.writeFileSync(
+      host,
+      [
+        "export default [",
+        "  () => Promise.reject(new Error('wrong import')),",
+        `  () => import(${JSON.stringify(pathToFileURL(registering).href)}).then((m) => (m.init(), m)),`,
+        "];",
+        "",
+      ].join("\n"),
+    );
+    const ran = () =>
+      (globalThis as { __vinextTestHostedRan?: boolean }).__vinextTestHostedRan === true;
+    const load = loadChunk(`h1\n${pathToFileURL(host).href}\n/_next/static/css/hosted.css`);
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatchObject({
+      rel: "stylesheet",
+      href: "https://app.example/_next/static/css/hosted.css",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ran()).toBe(false);
+    links[0]!.listeners.load!();
+    await load;
+    expect(ran()).toBe(true);
+  });
+
   it("rejects a chunk of an unknown kind", async () => {
     const { loadChunk } = await loadLoader();
     await expect(loadChunk("x/_next/static/chunks/a.js")).rejects.toThrow(

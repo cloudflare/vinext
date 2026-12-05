@@ -2,51 +2,103 @@
 
 vinext's own copy of Alcora's **Review fixes** (`alcora/review-fixes`), which
 it replaces: its reviewers are vinext's, BigBonk and Clanky, and it asks
-BigBonk for each head's review itself (below), as Fix triaged issues no longer
-does. Alcora takes it
+BigBonk for each head's review itself (below), as Fix triaged bugs doesn't. Alcora takes it
 from this repository as a registry source (**Settings → Registry sources**:
 `https://github.com/cloudflare/vinext`, folder `.alcora`), and a workflow
 installed from `alcora/review-fixes` offers to move to it on its page,
 keeping its runs and history. Raise `version` in `alcora.json` to release a
 change.
 
-Takes a fix's draft pull request, such as one **Fix triaged issues** opened,
+Takes a fix's draft pull request, such as one **Fix triaged bugs** opened,
 to the point where a maintainer only has to review it. Every review or comment
-on it, and its checks finishing, is a round in the sandbox that wrote the fix.
-The issue keeps its **fix: in progress** label while rounds go on, until the
-fix is ready, when **fix: ready** takes its place, or stalls. A fix that goes
-back in review, such as a ready fix a review has findings on, is **fix: in
-progress** again. The labels and the comment go
+on it, its checks finishing, and a conflict with the branch it goes into, is a
+round in the sandbox that wrote the fix.
+Where the fix stands is the issue's state (below): it sets no state of the
+pull request's own, and puts no labels on the issue. The comment goes
 wherever the issue is kept: on GitHub, or in Alcora. On a confidential issue
 the comment says a fix is ready without linking its pull request.
+
+## The issue's state
+
+The issue's state is where the fix stands, and Set issue state steps move
+it. Once its whole stack is ready, **Change ready** moves the issue to Change
+ready, from Change in review, or from Change stalled when an approval makes a
+stalled fix ready. A round that goes back to work on a ready fix, after
+findings, failed checks or a conflict, moves it back to Change in review
+before any work starts (**Fixing again**, only from Change ready), and
+**Back to a draft** converts its pull request to a draft, which it stays
+until its own round makes it **Ready for review** again; so does **Awaiting
+approval** move it, when the head a ready fix had approved has moved on.
+**Back in review**, after a round that changed or answered something, moves
+it back from Change ready or Change stalled. When the fix stalls, a
+**Stalled** step moves it to Change stalled, from Change in review or Change
+ready, with a note that says why; so does the workflow's own close of a pull
+request the maintainers decided against (**Change stalled**). When someone closes
+one of its pull requests without merging it (**Closed without merging**, a
+GitHub event trigger that takes only tracked pull requests), a second
+**Change stalled** moves it there from the same states, with a note that
+says which pull request. Each moves only from the states named, so a person's
+move stands, and the conditions below read the issue's state as the round
+started (`trigger.issue.state`).
+
+A person who moves the issue back from Change stalled to Change in review
+(**Moved back to Change in review**, an Issue state changed trigger that
+takes only a person's moves) has **Start a round**, a Replay checks step, replay
+their heads' checks: a round starts on them as though they had just finished,
+which works on checks that failed, or, once they pass, sees whether the fix
+is ready. When it starts none and none will, because the checks are still
+running on a head they passed on before, or the run limits refused the
+round, the fix stalls again (**Stalled**), and the issue goes back to Change
+stalled, to be moved back once a round can start.
+
+Fix triaged bugs moves the issue to Change in review once its pull request
+is open: with Fix triaged issues, which doesn't, the issue never reaches the
+states these steps move it from. It needs an Alcora with issue states: the
+Set issue state step, the Issue state changed trigger, Replay checks,
+`trigger.issue.state`, a Check review state that says whether the rest of the
+stack is ready, and GitHub event triggers that take only tracked pull
+requests.
 
 Its triggers take the tracked pull requests of every workflow by default:
 those a sandbox step opened and kept its sandbox for. **Pull requests opened
 by** on each picks the workflows whose pull requests they take, such as Fix
-triaged issues alone.
+triaged bugs alone.
 
 ## Asking BigBonk
 
 **BigBonk not asked about the head?** BigBonk only reviews when asked. When
-the checks pass on a head none of the workflow's BigBonk steps has asked about
-since it moved, and the fix hasn't stalled, **Ask BigBonk** asks it
-(`/bigbonk review for issues`) for that exact head. That is how a new fix gets
+the checks pass on a head none of the workflow's BigBonk steps has asked
+about since it moved, the issue isn't in Change stalled, and GitHub doesn't
+say it conflicts with its base, **Ask BigBonk** asks it (`/bigbonk review for
+issues`) for that exact head. That is how a new fix gets
 its first review, and a head someone else pushed gets one too. A fix whose
 checks fail is fixed first (below), and BigBonk is asked about the push.
+
+**Handed back?** A round that **Start a round** replayed after a person
+moved the fix back (`trigger.checks.replayed`) asks BigBonk again (**Ask
+BigBonk**), when the head still needs an approval, the issue is in Change in
+review, it doesn't conflict, and nobody is assigned, even about a head
+BigBonk was asked about before: moving the fix back asks for another try,
+as after BigBonk timed out twice. **BigBonk not asked about the head?**
+leaves those rounds to it, so BigBonk is asked once.
 
 Clanky isn't asked here: it reviews a push by itself, or says it waits to be
 asked, and is asked then (below).
 
-## An assigned issue
+## An assigned fix
 
-Assigning the issue hands the fix to a person. Each of the three triggers
-lets a round through only while the issue has no assignee, as it is when the
-round starts: **Nobody assigned?** after a review or comment, and the same
-condition in **On the head, nobody assigned?** after checks and **Still in
-review, nobody assigned?** after BigBonk says nothing. A round on an assigned
-issue does nothing, and BigBonk is neither asked nor asked again. Unassigning
-the issue lets the next round go on. It needs an Alcora that gives
-`trigger.issue.assignees`.
+Assigning the issue or its pull request hands the fix to a person. Each of
+the four triggers lets a round through only while neither the issue nor any
+open pull request of its stack has an assignee, as they are when the round
+starts: **Nobody assigned?** after a review or comment, and the same
+conditions in **On the head, nobody assigned?** after checks, **Still
+conflicts, nobody assigned?** after a conflict and **Still in review, nobody
+assigned?** after BigBonk says nothing. The rounds of a stack
+push to every branch of it, so assigning any one of its pull requests takes
+over the whole stack. A round on an assigned fix does nothing, and BigBonk is
+neither asked nor asked again. Unassigning them lets the next round go on. It
+needs an Alcora that gives `trigger.issue.assignees` and
+`trigger.pull_request.stack_assignees`.
 
 ## When BigBonk says nothing
 
@@ -63,7 +115,8 @@ request.
 
 **Still unanswered?** BigBonk may have answered while the round waited for
 the one ahead, and **Still in review, nobody assigned?** leaves a fix alone
-once it is ready, stalled or assigned. Then BigBonk is asked again, as when it
+once its issue is out of Change in review (ready, stalled, or moved by a
+person) or it is assigned. Then BigBonk is asked again, as when it
 says it timed out, within the same cap of 2 times since the head last moved
 (**Asked again fewer than 2 times?**). After that, the fix stalls.
 
@@ -83,16 +136,17 @@ the pull request, and every step of it is in the graph:
    commit they reviewed. **Check review state** then tests the approvals of
    the head as it is now: by default anyone's is enough; list reviewers in
    **Who has to approve it** to need each of them. Once it holds and **Checks
-   pass?** too, the pull request is **Ready for review** and the fix is **Fix
-   ready**. Once **Whole stack ready?** holds, the issue gets one comment
-   saying a fix is ready, and **Label it ready** labels it **fix: ready**.
-   Until then, **Awaiting approval** notes who is missing.
-4. **Findings.** **Was it ready?** A fix that was **Fix ready** is no longer:
-   **Fixing again** puts it back in review, and **Back in progress** labels the
-   issue **fix: in progress** in place of **fix: ready**, before any work
-   starts. **Address it** continues the sandbox and agent that wrote the
-   fix. The review may be of an earlier commit than the head (rounds queue),
-   so the agent is told both, and answers what still applies. Its answers go
+   pass, no conflict?** too, the pull request is **Ready for review**: its
+   checks passed, and GitHub doesn't say it conflicts with its base. Once
+   **Whole stack ready?** holds (Check review state's `stack_ready`), the
+   issue gets one comment saying a fix is ready, and moves to Change ready.
+   Until the head is approved, **Awaiting approval** notes who is missing.
+4. **Findings.** A fix that was ready is no longer: **Fixing again** moves
+   the issue back to Change in review before any work starts, and **Back to
+   a draft** converts the pull request to a draft (one already a draft stays
+   one). **Address it** continues the sandbox and agent that wrote the fix.
+   The review may be of an earlier commit than the head (rounds queue), so
+   the agent is told both, and answers what still applies. Its answers go
    in the review's threads (**Reply in threads**). If it left an inline
    comment without an answer, **Answer the rest** asks it for just those,
    without pushing; left again, the fix stalls. Then the fix is **Back in
@@ -143,38 +197,87 @@ rounds go one at a time, and 50 rounds is for the whole stack. Each round's
 agent is told the stack, with every open branch checked out at its head. A
 finding about code a lower pull request added is fixed on that one's branch,
 and merged up into each branch above it, which the agent pushes; it never
-force-pushes. **Whole stack ready?** holds once every open pull request of
-the stack is **Fix ready**, so the issue hears of the fix once, for the whole
-stack. A fix of one pull request is a stack of one.
+force-pushes. **Whole stack ready?** holds once every other open pull
+request of the stack is ready for review, with its checks passing on its head
+and its approvals of its head, so the issue hears of the fix once, for the
+whole stack. A fix of one pull request is a stack of one. A pull request a
+round took up findings, failed checks or a conflict on is a draft until its
+own round makes it ready again (**Back to a draft**), so it holds the stack
+up however it was approved before.
 
 ## Checks
 
 Checks finishing on the head start a round too. When they failed, a fix
-that was ready goes back in progress first, as after a review's findings
-(**Was it ready?**), and **Address it** works on them as on a review, and BigBonk is asked to review what it
-pushed. When the agent finds every failure was a flake or the
-infrastructure's, it pushes nothing, and **Re-run them** re-runs the failed
+that was ready goes back in review first, as after a review's findings
+(**Fixing again**, **Back to a draft**), and **Address it** works on them
+as on a review, and BigBonk is asked to review what it pushed. When the
+agent finds every failure was a flake or the infrastructure's, it pushes
+nothing, and **Re-run them** re-runs the failed
 jobs of the GitHub Actions workflows that failed, each at most twice; when
 they finish, the checks start the next round as before. That needs the App's
 **Actions: read and write** permission. When they passed, **Check review
 state** decides as it does after an approval.
 
+## A conflict
+
+A pull request that no longer merges into its base starts a round too
+(**Conflicts with its base**, a Pull request conflict trigger), once for its
+stack, on the lowest of its pull requests that conflict. GitHub sends no
+event for a conflict, so Alcora finds it: a push to the base that changes a
+file the pull request changes has Alcora ask GitHub, within about ten
+minutes, once no round for the stack is queued or running. **Still conflicts,
+nobody assigned?** lets the round through unless an earlier round merged the
+base in while it waited, or someone took the fix over. A fix that was ready
+goes back in review first (**Fixing again**). **Address it** merges the base
+into the branch, resolves the conflicts so that the base's changes and the
+fix both hold, merges up into each branch above it in the stack, and pushes;
+it never rebases or force-pushes. The fix is then **Back in review**, nobody
+is answered, and BigBonk is asked to review what it pushed. A conflict the
+agent can't resolve leaves the fix stalled, for a person.
+
+**Conflict, nothing to merge?** When the round finds every branch merges
+already, such as when someone resolved the conflict while it waited, nothing
+was pushed and the head is the one its reviews and checks were for: **Check
+review state** decides again, so a fix that was ready is ready again.
+
+A pull request that conflicts is never made **Ready for review**, and BigBonk
+isn't asked about a head that conflicts: both wait for the round that
+resolves it. It needs an Alcora that has the Pull request conflict trigger
+and gives `trigger.pull_request.mergeable`.
+
+## Fixed already, or not wanted
+
+A round may find that the bug is fixed on the pull request's base already,
+by another change: the agent checks that the reproduction passes there
+without its fix, pushes nothing, and answers that it was superseded. Or the
+maintainers, asked, may decide the pull request should close without
+merging. Either way **Say why it closes** tells the pull request why, and
+**Close it** closes it, with no one asked to review again. When it was
+superseded (**Fixed on its base?**), **Say it was fixed** tells the issue
+what fixed it, and **Close the issue** closes it as completed; otherwise the
+issue stays open, in Change stalled (**Change stalled**), for a person to
+decide what comes next. In a stack, the agent asks a person instead, unless the
+pull request is the only one of its stack still open. It needs
+`alcora/issue-fix` 2.8.0 or later, whose rounds can answer `superseded` and
+`close`.
+
 An approval is only ever for the commit it was given on. After anyone pushes,
-the earlier approvals no longer count, and a fix that was ready goes back to
-in review. Clanky reviews the push, by itself or when it says to ask it;
-BigBonk is asked once the checks pass on it (above).
+the earlier approvals no longer count, and a fix that was ready goes back in
+review at its next round. Clanky reviews the push, by itself or when it says
+to ask it; BigBonk is asked once the checks pass on it (above).
 
 A round that needs a person, failed checks the agent finds nothing to change
 for, flaky checks that have been re-run twice already, or 50 rounds without
-settling leave the issue **Fix stalled** too. When the agent stops to ask the
-maintainers questions, the issue shows **Needs an answer** until a member
-answers on its triage page.
+settling stall the fix too, and the issue moves to Change stalled. When the
+agent stops to ask the maintainers questions, the run waits under
+**Questions** at the top of the Inbox until a member answers, and the issue
+stays where it is.
 
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
 Installs `alcora/issue-fix`, `alcora/github-user` and `alcora/classify`. Set
-**Guidance** to the project's rules for fixing, as for Fix triaged issues, such
+**Guidance** to the project's rules for fixing, as for Fix triaged bugs, such
 as `.agents/skills/fix/references/rules.md`.
 
 ## What it expects of the reviewers

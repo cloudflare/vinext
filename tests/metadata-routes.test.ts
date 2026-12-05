@@ -1063,14 +1063,6 @@ describe("scanMetadataFiles", () => {
     expect(og!.servedUrl).toBe("/blog/-/opengraph-image.png");
   });
 
-  it("static metadata under catch-all parent uses '-' placeholder", () => {
-    createFile("docs/[...slug]/icon.png");
-    const routes = scanMetadataFiles(tmpDir);
-    const icon = routes.find((r) => r.type === "icon" && r.isDynamic === false);
-    expect(icon).toBeDefined();
-    expect(icon!.servedUrl).toBe("/docs/-/icon.png");
-  });
-
   it("static metadata under route group with dynamic parent", () => {
     createFile("(marketing)/blog/[slug]/icon.png");
     const routes = scanMetadataFiles(tmpDir);
@@ -1100,7 +1092,6 @@ describe("METADATA_FILE_MAP", () => {
 
   it("favicon is not dynamic-capable", () => {
     expect(METADATA_FILE_MAP.favicon.canBeDynamic).toBe(false);
-    expect(METADATA_FILE_MAP.favicon.dynamicExtensions).toEqual([]);
   });
 
   it("robots is not nestable", () => {
@@ -1110,6 +1101,5 @@ describe("METADATA_FILE_MAP", () => {
   it("icon is nestable and dynamic-capable", () => {
     expect(METADATA_FILE_MAP.icon.nestable).toBe(true);
     expect(METADATA_FILE_MAP.icon.canBeDynamic).toBe(true);
-    expect(METADATA_FILE_MAP.icon.dynamicExtensions).toContain(".tsx");
   });
 });

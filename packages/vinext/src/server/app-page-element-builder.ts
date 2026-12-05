@@ -18,6 +18,8 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptNotFoundSegments,
+  resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
@@ -575,6 +577,7 @@ export async function buildPageElements<
           pageModule: effectivePageModule ?? null,
           params: effectiveParams,
           routeSegments: opts?.interceptSourcePageSegments ?? route.routeSegments ?? [],
+          slotSegments: resolveSiblingInterceptSlotSegments(opts?.interceptSourcePageSegments),
         },
         ...(opts?.interceptNotFound
           ? {
@@ -585,6 +588,10 @@ export async function buildPageElements<
                 route.routeSegments ??
                 []
               ).slice(0, opts.interceptNotFoundTreePosition ?? 0),
+              notFoundSegments: resolveSiblingInterceptNotFoundSegments(
+                opts.interceptSourcePageSegments,
+                opts.interceptNotFoundTreePosition,
+              ),
               notFoundParams: resolveAppPageBranchParams(
                 opts.interceptNotFoundBranchSegments ??
                   opts.interceptBranchSegments ??
@@ -717,10 +724,12 @@ export async function buildPageElements<
     pageModule: isSiblingIntercept ? null : (effectivePageModule ?? null),
     parallelRoutes,
     params: effectiveParams,
+    pathname: routePath,
     routePath: route.pattern,
     routeSegments: route.routeSegments ?? null,
     searchParams,
     searchParamsObserver: metadataSearchParamsObserver,
+    trailingSlash: options.trailingSlash,
   };
   // The intercepting page's own errors still reach its outlet in the slot.
   const headOptions = retainedSourceHead
@@ -786,7 +795,9 @@ export async function buildPageElements<
                 route,
               },
         ),
+      pathname: routePath,
       routePath: route.pattern,
+      trailingSlash: options.trailingSlash,
     });
     onHeadPrepared?.({ ...recoveredHead, metadataPlacement });
     // Late navigation signals reach the client through the outlet's Flight
@@ -1203,7 +1214,6 @@ export async function buildPageElements<
       searchParams: pageSearchParamsThenable,
       slotOverrides,
       renderMode,
-      trailingSlash: options.trailingSlash,
       wholeInterceptionSource: rendersWholeInterceptingRoute
         ? renderIdentity.interceptionContext
         : null,

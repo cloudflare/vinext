@@ -202,8 +202,20 @@ function generateClientReferenceModule(
 }
 
 /**
- * The browser never loads this module. Its dynamic imports make each client
- * reference module a chunk of its own that only a Flight row names.
+ * The client reference modules the host module imports, in the order of its
+ * default export.
+ */
+export function getClientReferenceHostModuleIds(
+  moduleKeys: ReadonlyMap<string, unknown>,
+): string[] {
+  return [...moduleKeys.keys()].sort();
+}
+
+/**
+ * Its dynamic imports make each client reference module a chunk of its own
+ * that only a Flight row names. The browser loads it only for a module that
+ * isn't its chunk's facade, which only these imports run (see
+ * build/client-reference-chunks.ts).
  */
 function generateClientReferenceChunksModule(moduleIds: readonly string[]): string {
   const imports = moduleIds.map((id) => `  () => import(${JSON.stringify(id.slice(1))}),`);
@@ -620,7 +632,7 @@ export function createRscClientReferenceLoadersPlugin(
           }
           referenceModules.set(
             RESOLVED_CLIENT_REFERENCE_CHUNKS_ID,
-            generateClientReferenceChunksModule([...moduleKeys.keys()].sort()),
+            generateClientReferenceChunksModule(getClientReferenceHostModuleIds(moduleKeys)),
           );
           // Vite drops entry exports in app client builds; keep the imports.
           this.emitFile({

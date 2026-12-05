@@ -40,6 +40,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
 
       - name: Validate benchmark metadata
+        id: validate
         env:
           GITHUB_TOKEN: ${{ github.token }}
           VINEXT_PERF_SOURCE_EVENT: ${{ github.event.workflow_run.event }}
@@ -48,6 +49,7 @@ jobs:
         run: node benchmarks/perf/validate-results.mjs performance-artifact/perf-results.json
 
       - name: Upload to vinext dashboard
+        if: steps.validate.outputs.skip != 'true'
         env:
           COMPAT_INGEST_SECRET: ${{ secrets.COMPAT_INGEST_SECRET }}
           VINEXT_PERF_ARTIFACT_ROOT: ${{ github.workspace }}/performance-artifact
@@ -55,6 +57,7 @@ jobs:
         run: node benchmarks/perf/upload-results.mjs performance-artifact/perf-results.json
 
       - name: Build pull request comment
+        if: steps.validate.outputs.skip != 'true'
         id: comment
         run: |
           node benchmarks/perf/format-pr-comment.mjs \

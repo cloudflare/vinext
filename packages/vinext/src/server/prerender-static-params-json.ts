@@ -11,13 +11,18 @@
  * child generateStaticParams as an own property. A present `undefined` is
  * sent as a marker. An object value, which no valid param has, is sent as
  * another marker that reads back as an empty object: still invalid, without
- * running the user object's `toJSON` or carrying it through JSON. Every
- * property is read once, as `JSON.stringify` does.
+ * running the user object's `toJSON` or carrying it through JSON. A function
+ * or symbol, which `JSON.stringify` would drop, and a bigint, which it would
+ * throw on, are sent as markers too, so Next.js's check reports "received
+ * function", "received symbol" or "received bigint". Every property is read
+ * once, as `JSON.stringify` does.
  */
 
 const MARKER_KEY = "__vinextParam";
 
-type ParamMarker = { [MARKER_KEY]: "undefined" | "object" };
+type ParamMarker =
+  | { [MARKER_KEY]: "undefined" | "object" | "function" | "symbol" }
+  | { [MARKER_KEY]: "bigint"; value: string };
 
 function isObjectValue(value: unknown): value is object {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -26,12 +31,30 @@ function isObjectValue(value: unknown): value is object {
 function encodeValue(value: unknown): unknown {
   if (value === undefined) return { [MARKER_KEY]: "undefined" } satisfies ParamMarker;
   if (isObjectValue(value)) return { [MARKER_KEY]: "object" } satisfies ParamMarker;
+  if (typeof value === "function") return { [MARKER_KEY]: "function" } satisfies ParamMarker;
+  if (typeof value === "symbol") return { [MARKER_KEY]: "symbol" } satisfies ParamMarker;
+  if (typeof value === "bigint") {
+    return { [MARKER_KEY]: "bigint", value: value.toString() } satisfies ParamMarker;
+  }
   return value;
 }
 
 function decodeValue(value: unknown): unknown {
   if (!isObjectValue(value)) return value;
-  return Reflect.get(value, MARKER_KEY) === "undefined" ? undefined : {};
+  switch (Reflect.get(value, MARKER_KEY)) {
+    case "undefined":
+      return undefined;
+    case "function":
+      return () => {};
+    case "symbol":
+      return Symbol();
+    case "bigint": {
+      const digits = Reflect.get(value, "value");
+      return typeof digits === "string" && /^-?\d+$/.test(digits) ? BigInt(digits) : {};
+    }
+    default:
+      return {};
+  }
 }
 
 function mapParamValues(params: unknown, map: (value: unknown) => unknown): unknown {

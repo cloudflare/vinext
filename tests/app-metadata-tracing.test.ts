@@ -97,15 +97,24 @@ describe("App metadata tracing", () => {
     ).toEqual(["/dashboard/layout", "/dashboard/members/page"]);
   });
 
-  it("uses the owner route for an inactive nested slot layout span", async () => {
+  // An unmatched slot is Next.js's bare `__DEFAULT__` loader-tree node, which
+  // carries none of the slot directory's modules, so its layout's
+  // generateMetadata() never runs and records no span.
+  it("records no span for an inactive nested slot's layout", async () => {
     recordedDescriptors.length = 0;
+    let calls = 0;
     const [input] = resolveActiveParallelRouteHeadInputs({
       layoutTreePositions: [0, 1],
       params: {},
       routeSegments: ["dashboard", "settings"],
       slots: {
         sidebar: {
-          layout: { generateMetadata: async () => null },
+          layout: {
+            generateMetadata: async () => {
+              calls++;
+              return null;
+            },
+          },
           layoutIndex: 1,
         },
       },
@@ -125,6 +134,7 @@ describe("App metadata tracing", () => {
       recordedDescriptors
         .filter(({ type }) => type === "ResolveMetadata.generateMetadata")
         .map(({ attributes }) => attributes["next.page"]),
-    ).toEqual(["/dashboard/layout"]);
+    ).toEqual([]);
+    expect(calls).toBe(0);
   });
 });

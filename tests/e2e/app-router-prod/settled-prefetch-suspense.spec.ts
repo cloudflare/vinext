@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../helpers";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../helpers";
 
 const ROUTE = "/search-transition-suspense";
 const PREFETCHED_ROUTE = `${ROUTE}/prefetched`;
@@ -37,7 +37,7 @@ test("keeps the page on screen when a settled prefetch is still resolving", asyn
 
   await page.goto(ROUTE);
   await waitForAppRouterHydration(page);
-  await (await prefetchResponse).finished();
+  await waitForResponseEnd(page, await prefetchResponse);
   await prefetchedModuleRequest;
   // Preparation is CPU-local once the prefetch body settles.
   await page.waitForTimeout(50);
