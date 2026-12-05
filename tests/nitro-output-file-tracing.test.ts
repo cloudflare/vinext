@@ -4,7 +4,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createBuilder, type PluginOption } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
 import {
@@ -236,6 +236,22 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
       { source, target: "assets/a/file.txt" },
       { source, target: "assets/z/file.txt" },
     ]);
+  });
+
+  it("reads each file once when a broad glob also matches the directories above it", () => {
+    // ./assets/** matches assets, assets/nested and the file itself.
+    const file = path.join(FIXTURE_DIR, "assets/nested/runtime.txt");
+    const realpath = vi.spyOn(fs, "realpathSync");
+    try {
+      const { includes } = resolveOutputFileTracing(FIXTURE_DIR, {
+        outputFileTracingIncludes: { "/": ["./assets/**", "./assets"] },
+        outputFileTracingExcludes: {},
+      });
+      expect(includes).toEqual([{ source: file, target: "assets/nested/runtime.txt" }]);
+      expect(realpath.mock.calls.filter(([p]) => p === file)).toHaveLength(1);
+    } finally {
+      realpath.mockRestore();
+    }
   });
 
   it("places a project file from its root when the root is under node_modules", () => {

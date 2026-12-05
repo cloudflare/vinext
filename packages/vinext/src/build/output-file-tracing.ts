@@ -97,33 +97,43 @@ function outputFileTracingTarget(root: string, filePath: string): string | null 
 type MatchedFile = { matched: string; source: string };
 
 /**
- * The files at an include match: the file itself, or every file below a
- * matched directory, links included. Turbopack matches each include glob and
+ * Visits the files at an include match: the file itself, or every file below
+ * a matched directory, links included. Turbopack matches each include glob and
  * `<glob>/**` (`include_glob_pattern` in crates/next-api/src/nft.rs).
  */
-function filesAt(
+function visitFilesAt(
   matched: string,
   isInOutput: (file: string) => boolean,
+  /**
+   * Paths already visited, from any glob: a broad glob also matches every
+   * directory above a file, and each is walked only once.
+   */
+  visited: Set<string>,
+  visit: (file: MatchedFile) => void,
   /** Real paths of the directories above, to stop at a link cycle. */
   ancestors: ReadonlySet<string> = new Set(),
-): MatchedFile[] {
+): void {
+  if (visited.has(matched)) return;
+  visited.add(matched);
   let source: string;
   let stats: fs.Stats;
   try {
     source = fs.realpathSync(matched);
     stats = fs.statSync(source);
   } catch {
-    return [];
+    return;
   }
-  if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return [];
-  if (stats.isFile()) return [{ matched, source }];
-  if (!stats.isDirectory() || ancestors.has(source)) return [];
+  if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return;
+  if (stats.isFile()) {
+    visit({ matched, source });
+    return;
+  }
+  if (!stats.isDirectory() || ancestors.has(source)) return;
   // A directory reached through a link and at its own path ships at both.
   const below = new Set(ancestors).add(source);
-  return fs
-    .readdirSync(source)
-    .sort()
-    .flatMap((name) => filesAt(path.join(matched, name), isInOutput, below));
+  for (const name of fs.readdirSync(source).sort()) {
+    visitFilesAt(path.join(matched, name), isInOutput, visited, visit, below);
+  }
 }
 
 function createExcludeMatcher(root: string, globs: string[]): (target: string) => boolean {
@@ -170,19 +180,20 @@ export function resolveOutputFileTracing(
     sharedExcludeGlobs(config.outputFileTracingExcludes),
   );
   const includes = new Map<string, OutputFileTracingFile>();
+  const include = ({ matched, source }: MatchedFile) => {
+    // The matched path places the file, as Next.js keeps it in the trace: a
+    // workspace package linked into node_modules resolves outside the root.
+    // The real path covers a match through a link to elsewhere in the root.
+    const target =
+      outputFileTracingTarget(path.resolve(root), matched) ??
+      outputFileTracingTarget(realRoot, source);
+    if (target === null || isExcluded(target) || includes.has(target)) return;
+    includes.set(target, { source, target });
+  };
+  const visited = new Set<string>();
   for (const glob of globsOf(config.outputFileTracingIncludes)) {
-    const matches = fs.globSync(toSlash(glob), { cwd: root });
-    for (const { matched, source } of matches.flatMap((match) =>
-      filesAt(path.resolve(root, match), isInOutput),
-    )) {
-      // The matched path places the file, as Next.js keeps it in the trace: a
-      // workspace package linked into node_modules resolves outside the root.
-      // The real path covers a match through a link to elsewhere in the root.
-      const target =
-        outputFileTracingTarget(path.resolve(root), matched) ??
-        outputFileTracingTarget(realRoot, source);
-      if (target === null || isExcluded(target) || includes.has(target)) continue;
-      includes.set(target, { source, target });
+    for (const match of fs.globSync(toSlash(glob), { cwd: root })) {
+      visitFilesAt(path.resolve(root, match), isInOutput, visited, include);
     }
   }
   return { includes: [...includes.values()], isExcluded };
