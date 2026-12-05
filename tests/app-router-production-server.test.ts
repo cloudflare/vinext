@@ -2251,6 +2251,37 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}/web-app-manifest-192x192.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Next.js skips the compression middleware entirely for `compress: false`
   // (server/lib/router-server.ts).
   it("does not compress responses when next.config sets compress: false", async () => {

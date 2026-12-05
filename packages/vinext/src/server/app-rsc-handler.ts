@@ -133,6 +133,7 @@ import {
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import {
   badRequestResponse,
+  isNonHtmlSubresourceRequest,
   notFoundResponse,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
@@ -3270,6 +3271,17 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     };
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the not-found page,
+      // so it gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check.
+      if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+        options.clearRequestContext();
+        const headers = new Headers();
+        mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        return notFoundStaticAssetResponse(headers);
+      }
+
       // Dev-only favicon short-circuit: browsers auto-request /favicon.ico on
       // every page load. Don't compile/render the not-found page for it.
       // Check `canonicalPathname` (the original browser-requested URL) so a

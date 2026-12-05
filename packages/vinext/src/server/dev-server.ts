@@ -59,6 +59,7 @@ import {
   resolvePagesI18nRequest,
 } from "./pages-i18n.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import { isNonHtmlSubresourceRequest } from "./http-error-responses.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
@@ -837,6 +838,20 @@ export function createSSRHandler(
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
         res.end("{}");
+        return;
+      }
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        res.removeHeader("content-encoding");
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        });
+        res.end("Not Found");
         return;
       }
       // No route matched — try to render custom 404 page
