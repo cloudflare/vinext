@@ -5,6 +5,7 @@ import {
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
   routePattern,
+  routePatternParamNames,
   routePatternParts,
   withoutInterceptionMarker,
 } from "../packages/vinext/src/routing/route-pattern.js";
@@ -239,5 +240,18 @@ describe("withoutInterceptionMarker", () => {
     expect(withoutInterceptionMarker("[id]")).toBe("[id]");
     expect(withoutInterceptionMarker("(group)")).toBe("(group)");
     expect(withoutInterceptionMarker("photo")).toBe("photo");
+  });
+});
+
+describe("routePatternParamNames", () => {
+  // The params fillRoutePatternSegments fills, marker-prefixed and dotted
+  // names included, so a metadata file is handed exactly its own params.
+  it("names every param the pattern fills", () => {
+    expect(
+      routePatternParamNames(
+        "/members/(...)[id]/[variant.id]/[...rest]/[[...opt]]/(.)photos/opengraph-image",
+      ),
+    ).toEqual(["id", "variant.id", "rest", "opt"]);
+    expect(routePatternParamNames("/opengraph-image")).toEqual([]);
   });
 });

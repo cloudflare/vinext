@@ -381,6 +381,62 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(1);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  it("rejects TRACE with 405 on runtimes whose Request can carry it", async () => {
+    // workerd delivers TRACE to the Worker; Node's Request constructor refuses
+    // it, so stand in for a workerd Request.
+    const request = new Request("https://example.com/api/status");
+    Object.defineProperty(request, "method", { value: "TRACE" });
+    let clearCount = 0;
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/status",
+      clearRequestContext() {
+        clearCount += 1;
+      },
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        throw new Error("TRACE should not read route cache");
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("TRACE should not write route cache");
+      },
+      middlewareContext: {
+        headers: new Headers([["x-middleware", "present"]]),
+        status: null,
+      },
+      middlewareRequestHeaders: null,
+      params: {},
+      request,
+      route: {
+        pattern: "/api/status",
+        routeHandler: {
+          GET() {
+            throw new Error("GET should not run for TRACE");
+          },
+        },
+        routeSegments: ["api", "status"],
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("TRACE should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBeNull();
+    expect(response.headers.get("x-middleware")).toBe("present");
+    await expect(response.text()).resolves.toBe("");
+    expect(clearCount).toBe(1);
+  });
+
   it("handles framework-generated OPTIONS responses and unsupported methods at the dispatch boundary", async () => {
     const route = {
       pattern: "/api/demo",
@@ -469,6 +525,61 @@ describe("app route handler dispatch", () => {
     expect(unsupportedResponse.headers.get("x-middleware-delete")).toBe("present");
     await expect(unsupportedResponse.text()).resolves.toBe("");
     expect(clearCount).toBe(2);
+  });
+
+  it("cancels a streaming GET body when answering an auto-implemented HEAD", async () => {
+    // A HEAD request to a route that exports only GET runs GET. The stream it
+    // returns is never sent, so it must be cancelled rather than left with a
+    // producer that keeps running after the HEAD response has completed.
+    const cancel = vi.fn();
+    const route = {
+      pattern: "/api/stream",
+      routeHandler: {
+        dynamic: "force-dynamic",
+        GET() {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(16).fill(65));
+            },
+            cancel,
+          });
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        },
+      },
+      routeSegments: ["api", "stream"],
+    };
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/stream",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        return null;
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("force-dynamic HEAD should not write route cache");
+      },
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: {},
+      request: new Request("https://example.com/api/stream", { method: "HEAD" }),
+      route,
+      scheduleBackgroundRegeneration() {
+        throw new Error("force-dynamic HEAD should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(response.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("reads eligible ISR route handler responses before executing user code", async () => {
@@ -688,6 +799,31 @@ describe("app route handler dispatch", () => {
       expect(development.handlerCalls).toEqual([]);
     });
 
+    // Next.js's app-route template answers the dynamicParams 404 before the
+    // forbidden-method 405. On Node, TRACE arrives under its Fetch stand-in.
+    it("answers an unlisted param with 404 before the TRACE 405", async () => {
+      const generateStaticParams = () => [{ slug: "listed" }];
+      const unlisted = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "unlisted" },
+        pathname: "/posts/unlisted",
+        pattern: "/posts/:slug",
+      });
+      expect((await unlisted.response).status).toBe(404);
+      expect(unlisted.handlerCalls).toEqual([]);
+
+      const listed = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "listed" },
+        pathname: "/posts/listed",
+        pattern: "/posts/:slug",
+      });
+      expect((await listed.response).status).toBe(405);
+      expect(listed.handlerCalls).toEqual([]);
+    });
+
     it("admits a listed param named __proto__", async () => {
       const ownProto = (value: string) =>
         JSON.parse(`{"__proto__":${JSON.stringify(value)}}`) as Record<string, string>;
@@ -785,14 +921,21 @@ describe("app route handler dispatch", () => {
       });
     });
 
+    // Next.js runs a route handler's generator in a generate-static-params
+    // work unit with no root params, so a root param getter fails there.
     it("runs generateStaticParams without the request's root params", async () => {
+      let rootParamError: unknown;
       const result = await runWithRequestContext(
         createRequestContext({ rootParams: { lang: "fr" } }),
         async () => {
           const closed = dispatchClosedRoute({
             async generateStaticParams() {
-              const lang = await getRootParam("lang");
-              return lang ? [{ lang }] : [];
+              try {
+                return [{ lang: await getRootParam("lang") }];
+              } catch (error) {
+                rootParamError = error;
+                return [];
+              }
             },
             params: { lang: "fr" },
             pathname: "/fr/data",
@@ -802,6 +945,9 @@ describe("app route handler dispatch", () => {
         },
       );
       expect(result).toEqual({ status: 404, handlerCalls: [] });
+      expect(String(rootParamError)).toContain(
+        "Route /[lang]/data used `import('next/root-params').lang()` inside `generateStaticParams`, but the `lang` parameter was not provided",
+      );
     });
 
     it("keeps generateStaticParams' fetch state out of the request", async () => {

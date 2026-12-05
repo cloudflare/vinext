@@ -651,7 +651,7 @@ describe("applyConfigHeadersToHeaderRecord", () => {
 describe("resolvePublicFileRoute", () => {
   it("signals GET public files and preserves middleware headers/status", () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: {
         headers: new Headers({
           "content-encoding": "gzip",
@@ -668,7 +668,7 @@ describe("resolvePublicFileRoute", () => {
 
     expect(response).not.toBeNull();
     expect(response!.status).toBe(203);
-    expect(readStaticFileSignal(response!)).toBe("%2Flogo.svg");
+    expect(readStaticFileSignal(response!)).toBe("/logo.svg");
     expect(response!.headers.get("x-vinext-static-file")).toBeNull();
     expect(response!.headers.get("x-from-middleware")).toBe("1");
   });
@@ -679,7 +679,7 @@ describe("resolvePublicFileRoute", () => {
       headers: { accept: "*/*", cookie, "if-none-match": '"original"', range: "bytes=0-1" },
     });
     const response = resolvePublicFileRoute({
-      cleanPathname: "/video.mp4",
+      pathname: "/video.mp4",
       middlewareContext: {
         headers: new Headers({ "x-from-middleware": "1" }),
         // NextResponse.next({ request: { headers } }) with Range deleted.
@@ -702,7 +702,7 @@ describe("resolvePublicFileRoute", () => {
     // transport's response headers.
     expect([...serialized.headers].join("").length).toBeLessThan(200);
     const restored = await restoreStaticFileSignalFromTransport(serialized, "token");
-    expect(readStaticFileSignal(restored)).toBe("%2Fvideo.mp4");
+    expect(readStaticFileSignal(restored)).toBe("/video.mp4");
     expect(Object.fromEntries(readStaticFileSignalRequestHeaders(restored)!)).toEqual(expected);
     expect(restored.headers.has("x-vinext-stage-static-file-request-headers")).toBe(false);
     expect(restored.headers.get("x-from-middleware")).toBe("1");
@@ -734,13 +734,13 @@ describe("resolvePublicFileRoute", () => {
       serializeStaticFileSignalForTransport(signal, "token"),
       "token",
     );
-    expect(readStaticFileSignal(restored)).toBe("%2Flogo.svg");
+    expect(readStaticFileSignal(restored)).toBe("/logo.svg");
     expect(restored.headers.has("x-vinext-stage-static-file-request-headers")).toBe(false);
   });
 
   it("leaves the asset request headers alone when middleware overrides none", async () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: { headers: null, requestHeaders: null, status: null },
       publicFiles: new Set(["/logo.svg"]),
       request: new Request("https://example.com/logo.svg"),
@@ -756,7 +756,7 @@ describe("resolvePublicFileRoute", () => {
   it("rejects transported request headers without the stage token", async () => {
     const forged = new Response("[]", {
       headers: {
-        "x-vinext-stage-static-file": "token:%2Flogo.svg",
+        "x-vinext-stage-static-file": "token:/logo.svg",
         "x-vinext-stage-static-file-request-headers": "other:200",
       },
     });
@@ -770,7 +770,7 @@ describe("resolvePublicFileRoute", () => {
     const middlewareContext = { headers: null, status: null };
 
     const mutationResponse = resolvePublicFileRoute({
-      cleanPathname: "/logo.svg",
+      pathname: "/logo.svg",
       middlewareContext: {
         headers: new Headers({ "x-from-middleware": "1" }),
         status: null,
@@ -789,7 +789,7 @@ describe("resolvePublicFileRoute", () => {
     // A `.rsc` public file is an ordinary static file.
     expect(
       resolvePublicFileRoute({
-        cleanPathname: "/about.rsc",
+        pathname: "/about.rsc",
         middlewareContext,
         publicFiles,
         request: new Request("https://example.com/about.rsc"),
@@ -797,7 +797,7 @@ describe("resolvePublicFileRoute", () => {
     ).not.toBeNull();
     expect(
       resolvePublicFileRoute({
-        cleanPathname: "/missing.svg",
+        pathname: "/missing.svg",
         middlewareContext,
         publicFiles,
         request: new Request("https://example.com/missing.svg"),
@@ -805,9 +805,23 @@ describe("resolvePublicFileRoute", () => {
     ).toBeNull();
   });
 
-  it("matches decoded request pathnames against decoded public-file keys", () => {
+  // Next.js drops one trailing slash before it looks a public file up
+  // (packages/next/src/server/lib/router-utils/filesystem.ts), which a
+  // request reaches with skipTrailingSlashRedirect.
+  it("signals a public file for a pathname with a trailing slash", () => {
     const response = resolvePublicFileRoute({
-      cleanPathname: "/hello copy.txt",
+      pathname: "/logo.svg/",
+      middlewareContext: { headers: null, status: null },
+      publicFiles: new Set(["/logo.svg"]),
+      request: new Request("https://example.com/logo.svg/"),
+    });
+
+    expect(readStaticFileSignal(response!)).toBe("/logo.svg");
+  });
+
+  it("matches encoded request pathnames against decoded public-file keys", () => {
+    const response = resolvePublicFileRoute({
+      pathname: "/hello%20copy.txt",
       middlewareContext: { headers: null, status: null },
       publicFiles: new Set(["/hello copy.txt"]),
       request: new Request("https://example.com/hello%20copy.txt", { method: "POST" }),
@@ -824,7 +838,7 @@ describe("resolvePublicFileRoute", () => {
     });
 
     expect(response.status).toBe(202);
-    expect(readStaticFileSignal(response)).toBe("%2Frobots.txt");
+    expect(readStaticFileSignal(response)).toBe("/robots.txt");
     expect(response.headers.get("x-vinext-static-file")).toBeNull();
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
@@ -832,7 +846,7 @@ describe("resolvePublicFileRoute", () => {
   it("authenticates static file signals across standards-only transports", async () => {
     const token = "request-stage-token";
     const serialized = serializeStaticFileSignalForTransport(
-      createStaticFileSignal("/stage asset.txt", {
+      createStaticFileSignal("/stage%20asset.txt", {
         headers: new Headers({
           "content-encoding": "gzip",
           "content-length": "999",
@@ -854,7 +868,7 @@ describe("resolvePublicFileRoute", () => {
     expect(restored.status).toBe(203);
     expect(restored.headers.get("x-from-middleware")).toBe("1");
     expect(restored.headers.get("x-vinext-stage-static-file")).toBeNull();
-    expect(readStaticFileSignal(restored)).toBe("%2Fstage%20asset.txt");
+    expect(readStaticFileSignal(restored)).toBe("/stage%20asset.txt");
 
     const forged = await restoreStaticFileSignalFromTransport(
       new Response("route handler", {

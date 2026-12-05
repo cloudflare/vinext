@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import {
+  linkFixtureNodeModules,
+  waitForAppRouterHydration,
+  waitForResponseEnd,
+} from "../../helpers";
 
 type FullPrefetchState = {
   release: (() => void) | null;
@@ -22,21 +26,6 @@ type FullPrefetchWindow = Window & {
 const requireFromVinextPackage = createRequire(
   path.resolve(process.cwd(), "packages/vinext/package.json"),
 );
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-
-  await fs.mkdir(targetNodeModules, { recursive: true });
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
-}
 
 async function writeFixture(fixtureRoot: string): Promise<void> {
   const appDir = path.join(fixtureRoot, "app");
@@ -282,7 +271,7 @@ test("a settled prepared prefetch commits without refetching the page", async ({
     });
     await page.goto(baseUrl);
     await waitForAppRouterHydration(page);
-    await (await settledFullResponse).finished();
+    await waitForResponseEnd(page, await settledFullResponse);
     // Preparation is CPU-local once the full response body settles.
     await page.waitForTimeout(50);
     const targetRequests: string[] = [];

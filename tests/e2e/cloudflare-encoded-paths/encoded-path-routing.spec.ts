@@ -65,6 +65,19 @@ test("does not serve a middleware-protected public file through a double-encoded
   expect(alias.body).not.toContain("members-only public file");
 });
 
+// Verified against Next.js 16.2.7 `next start` (webpack and Turbopack): the
+// pathname decoded once names the file, so the double-encoded spelling serves
+// public/members%20only/twin.txt, a file of its own that middleware doesn't
+// protect, and never public/members only/twin.txt.
+test("serves a public file whose name holds a literal percent escape", async () => {
+  const direct = await getRawPath("/members%20only/twin.txt");
+  expect(direct.status).toBe(403);
+
+  const literal = await getRawPath("/members%2520only/twin.txt");
+  expect(literal.status).toBe(200);
+  expect(literal.body).toBe("literal percent twin\n");
+});
+
 test("keeps direct and middleware-rewritten Worker App Page params canonical", async ({
   request,
 }) => {
