@@ -1025,6 +1025,11 @@ async function mergeSegmentSocialImages(
       route.routeSegments.length > segment.afterDepth &&
       routeSegmentsApply(segment.routeSegments, route.routeSegments),
   );
+  // Each directory of the range is a segment of its own, walked from the top,
+  // and all of its icon, apple and social image files run, shown or not, as
+  // Next.js's resolveStaticMetadata starts them in one Promise.all: the first
+  // of them to reject is the segment's error, and no deeper directory's run.
+  await resolveSegmentFilesInOrder(routes, params, options.headDataCache ?? new Map());
   const kinds = [
     ["openGraph", hasOpenGraphImages(segment.metadata)],
     ["twitter", hasTwitterImages(segment.metadata)],
@@ -1061,6 +1066,33 @@ async function mergeSegmentSocialImages(
   }
   return nextMetadata;
 }
+
+/** A segment range's files, one directory at a time, the shallower first. */
+async function resolveSegmentFilesInOrder(
+  routes: readonly MetadataFileRoute[],
+  params: AppPageParams,
+  cache: FileMetadataHeadDataCache,
+): Promise<void> {
+  const kindOrder = (route: MetadataFileRoute) => IMAGE_ROUTE_KIND_ORDER.indexOf(route.type);
+  const directories = new Map<string, { depth: number; routes: MetadataFileRoute[] }>();
+  for (const route of routes) {
+    if (kindOrder(route) === -1) continue;
+    const segments = route.routeSegments ?? [];
+    const key = JSON.stringify(segments);
+    const directory = directories.get(key) ?? { depth: segments.length, routes: [] };
+    directory.routes.push(route);
+    directories.set(key, directory);
+  }
+  for (const directory of [...directories.values()].sort(
+    (left, right) => left.depth - right.depth,
+  )) {
+    const inKindOrder = directory.routes.sort((left, right) => kindOrder(left) - kindOrder(right));
+    await Promise.all(inKindOrder.map((route) => resolveRouteHeadData(route, params, cache)));
+  }
+}
+
+/** The order Next.js's resolveStaticMetadata starts an item's files in. */
+const IMAGE_ROUTE_KIND_ORDER = ["icon", "apple-icon", "opengraph-image", "twitter-image"];
 
 export async function applyFileBasedMetadata(
   metadata: Metadata | null,
