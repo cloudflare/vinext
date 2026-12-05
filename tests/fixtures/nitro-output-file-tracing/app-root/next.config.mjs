@@ -13,10 +13,13 @@ export default {
   // build this app: dropping the package's dist shows that a directory glob
   // drops the traced files below it, as in Next.js.
   outputFileTracingExcludes: {
-    "/api/lib": [
+    "*": [
       "./node_modules/pathslash/LICENSE",
       "node_modules/pathslash/dist",
       "node_modules/pathslash/package.json",
     ],
+    // vinext builds one server for every route, so an exclude for one route
+    // would also drop the file for /api/lib, which needs it.
+    "/admin": ["./node_modules/pathslash/README.md"],
   },
 };

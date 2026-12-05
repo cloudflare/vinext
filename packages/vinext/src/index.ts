@@ -2203,9 +2203,7 @@ type NitroSetupContext = {
       publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
       traceDeps?: string[];
     };
-  hooks: NitroOutputFileTracingContext["hooks"] & {
-    callHook(name: string, ...args: unknown[]): Promise<unknown>;
-  };
+  hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
 
 function createServerEnvironmentFileNameResolver(
@@ -2303,6 +2301,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
+  let finishNitroOutputFileTracing: (() => void) | undefined;
   // Whether vinext's Nitro runtime plugin runs requests for public files
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
@@ -9583,6 +9582,13 @@ export const loadServerActionClient = ${
           force: true,
         });
       },
+      // nf3 has copied the traced packages by now (Nitro traces them in
+      // buildEnd), and Nitro's compiled hooks, which presets use to package
+      // the server directory, haven't run yet.
+      writeBundle() {
+        if (this.environment?.name !== "nitro" || this.environment.mode !== "build") return;
+        finishNitroOutputFileTracing?.();
+      },
       nitro: {
         setup: (nitro: NitroSetupContext) => {
           nitroOptions = nitro.options;
@@ -9650,9 +9656,7 @@ export const loadServerActionClient = ${
 
           // Nitro's file trace misses files a package only reads at runtime;
           // outputFileTracingIncludes/Excludes name them, as in Next.js.
-          if (!nitro.options.dev && nitroHostRuntime === "node") {
-            registerNitroOutputFileTracing(nitro, root, nextConfig);
-          }
+          finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
         },
       },
     } as Plugin & {

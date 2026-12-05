@@ -2338,12 +2338,18 @@ export async function resolveNextConfig(
     experimental?.serverComponentsExternalPackages,
   );
   const serverExternalPackages = topLevelServerExternalPackages ?? legacyServerComponentsExternal;
-  // Next.js moved these out of experimental in 15 and still reads the old keys.
+  // Next.js moved these out of experimental in 15 and still reads the old
+  // keys, copying them over the top-level ones
+  // (warnOptionHasBeenMovedOutOfExperimental in server/config.ts).
   const outputFileTracingIncludes = readGlobListRecord(
-    config.outputFileTracingIncludes ?? experimental?.outputFileTracingIncludes,
+    experimental && "outputFileTracingIncludes" in experimental
+      ? experimental.outputFileTracingIncludes
+      : config.outputFileTracingIncludes,
   );
   const outputFileTracingExcludes = readGlobListRecord(
-    config.outputFileTracingExcludes ?? experimental?.outputFileTracingExcludes,
+    experimental && "outputFileTracingExcludes" in experimental
+      ? experimental.outputFileTracingExcludes
+      : config.outputFileTracingExcludes,
   );
   const transpilePackages = readStringArray(config.transpilePackages);
   const turbopackTranspilePackages = [...transpilePackages, ...DEFAULT_TRANSPILED_PACKAGES];

@@ -2213,13 +2213,23 @@ describe("resolveNextConfig serverExternalPackages", () => {
   it("reads outputFileTracingIncludes and outputFileTracingExcludes", async () => {
     const resolved = await resolveNextConfig({
       outputFileTracingIncludes: { "/": ["./node_modules/@types/node/**"], "/empty": [] },
+      outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+  });
+
+  it("lets the legacy experimental tracing keys win, as Next.js copies them over", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
       experimental: {
-        outputFileTracingIncludes: { "/legacy": ["./ignored/**"] },
+        outputFileTracingIncludes: { "/legacy": ["./legacy/**"] },
         outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
       },
     });
-    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
-    // Next.js still reads the keys it moved out of experimental.
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/legacy": ["./legacy/**"] });
     expect(resolved.outputFileTracingExcludes).toEqual({
       "*": ["node_modules/@swc/core-linux-x64-gnu"],
     });

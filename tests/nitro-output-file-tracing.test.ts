@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -6,7 +7,10 @@ import { createBuilder, type PluginOption } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
-import { resolveOutputFileTracing } from "../packages/vinext/src/build/output-file-tracing.js";
+import {
+  registerNitroOutputFileTracing,
+  resolveOutputFileTracing,
+} from "../packages/vinext/src/build/output-file-tracing.js";
 import { loadNextConfig, resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import { createIsolatedFixture } from "./helpers.js";
 
@@ -25,6 +29,7 @@ const NITRO_FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-router-nit
 describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExcludes", () => {
   let root: string;
   let serverDir: string;
+  let includedBeforeCompiledHooks = false;
 
   beforeAll(async () => {
     root = await createIsolatedFixture(FIXTURE_DIR, "vinext-nitro-tracing-");
@@ -41,6 +46,19 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
           preset: "node-server",
           serveStatic: false,
           buildDir: path.join(root, ".nitro"),
+          hooks: {
+            // Presets package the server directory from their compiled hooks
+            // (Vercel copies it into each function), which Nitro adds before
+            // vinext's setup runs, as it adds these.
+            compiled(nitroInstance: { options: { output: { serverDir: string } } }) {
+              includedBeforeCompiledHooks = fs.existsSync(
+                path.join(
+                  nitroInstance.options.output.serverDir,
+                  "node_modules/pathslash/README.md",
+                ),
+              );
+            },
+          },
           traceOpts: {
             hooks: {
               // An app's own hook puts an excluded file back; excludes run
@@ -73,6 +91,15 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
     const tracedDeps = JSON.parse(fs.readFileSync(path.join(serverDir, "package.json"), "utf8"))
       .dependencies as Record<string, string>;
     expect(tracedDeps).toHaveProperty("pathslash");
+  });
+
+  it("ships the included files before Nitro's compiled hooks run", () => {
+    expect(includedBeforeCompiledHooks).toBe(true);
+  });
+
+  it("ignores an exclude keyed to one route, since every route shares the server", () => {
+    // next.config excludes README.md for /admin only; /api/lib reads it.
+    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/README.md"))).toBe(true);
   });
 
   it("ships the package files matched by outputFileTracingIncludes", () => {
@@ -153,5 +180,47 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
         target: "node_modules/vinext/package.json",
       },
     ]);
+  });
+});
+
+describe("registerNitroOutputFileTracing", () => {
+  const config = {
+    outputFileTracingIncludes: {},
+    outputFileTracingExcludes: { "*": ["node_modules/multi/package.json"] },
+  };
+
+  it("leaves Nitro builds that don't produce a Node server alone", () => {
+    for (const options of [{ node: false }, { static: true }, { dev: true }]) {
+      expect(registerNitroOutputFileTracing({ options }, FIXTURE_DIR, config)).toBeUndefined();
+    }
+  });
+
+  it("removes an excluded manifest of every version nf3 traced", async () => {
+    // nf3 writes a package traced at several versions under node_modules/.nf3.
+    const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nf3-output-"));
+    try {
+      for (const version of ["1.0.0", "2.0.0"]) {
+        const dir = path.join(serverDir, "node_modules/.nf3", `multi@${version}`);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "package.json"), "{}");
+        fs.writeFileSync(path.join(dir, "index.js"), "");
+      }
+      const options: Parameters<typeof registerNitroOutputFileTracing>[0]["options"] = {
+        node: true,
+        output: { serverDir },
+      };
+      const finish = registerNitroOutputFileTracing({ options }, FIXTURE_DIR, config);
+      await options.traceOpts?.hooks?.tracedPackages?.({
+        multi: { versions: { "1.0.0": { files: [] }, "2.0.0": { files: [] } } },
+      });
+      finish?.();
+      for (const version of ["1.0.0", "2.0.0"]) {
+        const dir = path.join(serverDir, "node_modules/.nf3", `multi@${version}`);
+        expect(fs.existsSync(path.join(dir, "package.json"))).toBe(false);
+        expect(fs.existsSync(path.join(dir, "index.js"))).toBe(true);
+      }
+    } finally {
+      fs.rmSync(serverDir, { recursive: true, force: true });
+    }
   });
 });
