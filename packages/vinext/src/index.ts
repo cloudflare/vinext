@@ -307,6 +307,7 @@ import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-me
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
 import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
+import { createDevRouteRescan } from "./routing/dev-route-rescan.js";
 import { generateRouteTypes } from "./typegen.js";
 import {
   mergeOptimizeDepsExclude,
@@ -7217,7 +7218,6 @@ export const loadServerActionClient = ${
           invalidateAppRouteManifestModule();
         }
 
-        let hybridRouteValidation: Promise<void> = Promise.resolve();
         let hybridRouteValidationError: Error | null = null;
         function sendHybridRouteValidationError(error: Error) {
           server.ws.send({
@@ -7229,42 +7229,35 @@ export const loadServerActionClient = ${
           if (hybridRouteValidationError)
             sendHybridRouteValidationError(hybridRouteValidationError);
         });
-        function revalidateHybridRoutes() {
-          if (!hasAppDir || !hasPagesDir) return;
-          hybridRouteValidation = hybridRouteValidation
-            .catch(() => {})
-            .then(async () => {
-              const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
-                appRouter(appDir, nextConfig?.pageExtensions, fileMatcher),
-                pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
-                apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
-              ]);
-              validateHybridRouteConflicts(
-                [...pageRoutes, ...apiRoutes].map((route) => ({
+        async function revalidateHybridRoutes() {
+          try {
+            const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
+              appRouter(appDir, nextConfig?.pageExtensions, fileMatcher),
+              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+            ]);
+            validateHybridRouteConflicts(
+              [...pageRoutes, ...apiRoutes].map((route) => ({
+                ...route,
+                sourcePath: path.relative(root, route.filePath),
+              })),
+              appRoutes
+                .filter((route) => route.pagePath !== null || route.routePath !== null)
+                .map((route) => ({
                   ...route,
-                  sourcePath: path.relative(root, route.filePath),
+                  sourcePath: path.relative(root, route.pagePath ?? route.routePath!),
                 })),
-                appRoutes
-                  .filter((route) => route.pagePath !== null || route.routePath !== null)
-                  .map((route) => ({
-                    ...route,
-                    sourcePath: path.relative(root, route.pagePath ?? route.routePath!),
-                  })),
-              );
-              if (hybridRouteValidationError) {
-                hybridRouteValidationError = null;
-                server.ws.send({ type: "full-reload" });
-              }
-            })
-            .catch((error) => {
-              const err = error instanceof Error ? error : new Error(String(error));
-              hybridRouteValidationError = err;
-              sendHybridRouteValidationError(err);
-            });
+            );
+            if (hybridRouteValidationError) {
+              hybridRouteValidationError = null;
+              server.ws.send({ type: "full-reload" });
+            }
+          } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            hybridRouteValidationError = err;
+            sendHybridRouteValidationError(err);
+          }
         }
-
-        let appRouteTypeGeneration: Promise<void> | null = null;
-        let appRouteTypeGenerationPending = false;
 
         function isPagesAppFile(filePath: string): boolean {
           const relativePath = path.relative(pagesDir, filePath);
@@ -7299,31 +7292,20 @@ export const loadServerActionClient = ${
           );
         }
 
-        async function drainAppRouteTypeGeneration() {
-          while (appRouteTypeGenerationPending) {
-            appRouteTypeGenerationPending = false;
+        let routeTypesDirty = true;
+        const rescanRoutes = createDevRouteRescan(async () => {
+          if (routeTypesDirty) {
+            routeTypesDirty = false;
             try {
               await writeRouteTypes();
             } catch (error) {
               warnRouteTypeGenerationFailure(error);
             }
           }
-        }
+          if (hasAppDir && hasPagesDir) await revalidateHybridRoutes();
+        });
 
-        function regenerateAppRouteTypes() {
-          appRouteTypeGenerationPending = true;
-          if (appRouteTypeGeneration) return;
-
-          appRouteTypeGeneration = drainAppRouteTypeGeneration().finally(() => {
-            appRouteTypeGeneration = null;
-            // A watcher event may have arrived after the drain loop's final
-            // check but before this finally runs; restart the loop if so.
-            if (appRouteTypeGenerationPending) regenerateAppRouteTypes();
-          });
-        }
-
-        regenerateAppRouteTypes();
-        revalidateHybridRoutes();
+        void rescanRoutes();
 
         // Node throws on unhandled 'error' events on sockets. When a browser
         // drops the connection mid-response (common in dev: HMR triggers a
@@ -7415,7 +7397,7 @@ export const loadServerActionClient = ${
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
-            regenerateAppRouteTypes();
+            routeTypesDirty = true;
             routeChanged = true;
           }
           if (routeChanged) {
@@ -7423,7 +7405,7 @@ export const loadServerActionClient = ${
             if (hasPagesDir) invalidatePagesHydrationProxies();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
-            revalidateHybridRoutes();
+            if (hasAppDir) void rescanRoutes();
           }
         });
         server.watcher.on("change", (filePath: string) => {
@@ -7479,7 +7461,7 @@ export const loadServerActionClient = ${
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
-            regenerateAppRouteTypes();
+            routeTypesDirty = true;
             routeChanged = true;
           }
           if (routeChanged) {
@@ -7487,7 +7469,7 @@ export const loadServerActionClient = ${
             if (hasPagesDir) invalidatePagesHydrationProxies();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
-            revalidateHybridRoutes();
+            if (hasAppDir) void rescanRoutes();
           }
         });
 
