@@ -114,6 +114,12 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
     );
   });
 
+  it("ships the files below a directory an include matches", () => {
+    expect(fs.readFileSync(path.join(serverDir, "assets/nested/runtime.txt"), "utf8")).toBe(
+      "asset read with fs at runtime\n",
+    );
+  });
+
   it("leaves out files matched by outputFileTracingExcludes, included or traced", () => {
     // Nitro traces dist/index.mjs; the excluded dist directory takes it out.
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/dist"))).toBe(false);
@@ -167,6 +173,9 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
     expect(fs.readFileSync(path.join(standaloneDir, "data/content.txt"), "utf8")).toBe(
       "data read with fs at runtime\n",
     );
+    expect(fs.readFileSync(path.join(standaloneDir, "assets/nested/runtime.txt"), "utf8")).toBe(
+      "asset read with fs at runtime\n",
+    );
   });
 
   it("leaves out the excluded files", () => {
@@ -209,6 +218,19 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
         source: fs.realpathSync(path.join(NITRO_FIXTURE, "node_modules/vinext/package.json")),
         target: "node_modules/vinext/package.json",
       },
+    ]);
+  });
+
+  it("places a project file from its root when the root is under node_modules", () => {
+    // The linked package directory stands in for an app root at
+    // <workspace>/node_modules/<app>.
+    const linkedRoot = path.join(NITRO_FIXTURE, "node_modules/vinext");
+    const { includes } = resolveOutputFileTracing(linkedRoot, {
+      outputFileTracingIncludes: { "/": ["./package.json"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes).toEqual([
+      { source: fs.realpathSync(path.join(linkedRoot, "package.json")), target: "package.json" },
     ]);
   });
 });

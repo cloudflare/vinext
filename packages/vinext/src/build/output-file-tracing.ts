@@ -74,23 +74,54 @@ function sharedExcludeGlobs(excludes: Record<string, string[]>): string[] {
  */
 function outputFileTracingTarget(root: string, filePath: string): string | null {
   const file = toSlash(filePath);
-  const index = file.lastIndexOf("/node_modules/");
-  if (index !== -1) {
-    const subpath = file.slice(index + "/node_modules/".length);
-    const segments = subpath.split("/");
-    const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
-    if (segments.length > nameLength) return `node_modules/${subpath}`;
-  }
   const relative = path.relative(root, file);
-  if (
+  const inRoot = !(
     relative === "" ||
     relative === ".." ||
     relative.startsWith("../") ||
     path.isAbsolute(relative)
-  ) {
-    return null;
+  );
+  // Below the root, only its own path can place a package file: the root
+  // itself may sit under a node_modules directory.
+  const placed = inRoot ? `/${relative}` : file;
+  const index = placed.lastIndexOf("/node_modules/");
+  if (index !== -1) {
+    const subpath = placed.slice(index + "/node_modules/".length);
+    const segments = subpath.split("/");
+    const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
+    if (segments.length > nameLength) return `node_modules/${subpath}`;
   }
-  return relative;
+  return inRoot ? relative : null;
+}
+
+type MatchedFile = { matched: string; source: string };
+
+/**
+ * The files at an include match: the file itself, or every file below a
+ * matched directory, links included. Turbopack matches each include glob and
+ * `<glob>/**` (`include_glob_pattern` in crates/next-api/src/nft.rs).
+ */
+function filesAt(
+  matched: string,
+  isInOutput: (file: string) => boolean,
+  visited = new Set<string>(),
+): MatchedFile[] {
+  let source: string;
+  let stats: fs.Stats;
+  try {
+    source = fs.realpathSync(matched);
+    stats = fs.statSync(source);
+  } catch {
+    return [];
+  }
+  if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return [];
+  if (stats.isFile()) return [{ matched, source }];
+  if (!stats.isDirectory() || visited.has(source)) return [];
+  visited.add(source);
+  return fs
+    .readdirSync(source)
+    .sort()
+    .flatMap((name) => filesAt(path.join(matched, name), isInOutput, visited));
 }
 
 function createExcludeMatcher(root: string, globs: string[]): (target: string) => boolean {
@@ -138,16 +169,10 @@ export function resolveOutputFileTracing(
   );
   const includes = new Map<string, OutputFileTracingFile>();
   for (const glob of globsOf(config.outputFileTracingIncludes)) {
-    for (const match of fs.globSync(toSlash(glob), { cwd: root })) {
-      const matched = path.resolve(root, match);
-      let source: string;
-      try {
-        source = fs.realpathSync(matched);
-        if (!fs.statSync(source).isFile()) continue;
-      } catch {
-        continue;
-      }
-      if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) continue;
+    const matches = fs.globSync(toSlash(glob), { cwd: root });
+    for (const { matched, source } of matches.flatMap((match) =>
+      filesAt(path.resolve(root, match), isInOutput),
+    )) {
       // The matched path places the file, as Next.js keeps it in the trace: a
       // workspace package linked into node_modules resolves outside the root.
       // The real path covers a match through a link to elsewhere in the root.

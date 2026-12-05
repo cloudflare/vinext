@@ -7,6 +7,8 @@ export default {
       "./node_modules/pathslash/*.md",
       "./node_modules/pathslash/LICENSE",
       "./data/*.txt",
+      // Matches the assets/nested directory, which ships with what's below it.
+      "./assets/*",
     ],
   },
   // Applied after the includes, and to the traced files too. The tests only
