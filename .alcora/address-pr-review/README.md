@@ -34,14 +34,14 @@ it back from Change ready.
 
 A stall is its pull request's, and the issue's state says it. When the fix
 stalls, a **Stalled** step, a Record PR state step, marks the pull request
-stalled, with a note that says why, and **Change stalled**, a Set issue state
-step after it, moves the issue there from Change in review or Change ready,
+stalled, with a note that says why, and **Change stalled**, one Set issue state
+step after all four, moves the issue there from Change in review or Change ready,
 with that note. Every round that goes back to work takes its own pull
 request's stall off before the agent starts (**Not stalled**), and so do an
 approval (**Record approval**) and a pull request that is ready (**Not
 stalled**, after **Ready for review**). Each of those steps says whether any
-open pull request of the issue is still stalled (its `stalled` output); when
-none is, **None stalled?** passes, and **Change in review** moves the issue
+open pull request of the issue is still stalled (its `stalled` output); after
+any of them, **None stalled?** passes when none is, and **Change in review** moves the issue
 back from Change stalled. So in a stack, the issue stays in Change stalled
 while any of its pull requests is stalled, whichever pull request's round
 finishes. The workflow's own close of a pull request the maintainers decided
