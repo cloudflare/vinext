@@ -668,14 +668,15 @@ export function createPagesPageHandler(
     let renderAsPath = asPath;
 
     if (!match) {
-      if (isDataReq) {
-        return buildNextDataNotFoundResponse();
-      }
       // A subresource (an image, a font...) can't display the 404 page, so it
       // gets the plain-text 404 without rendering it, as in Next.js's
-      // router-server.ts `isNonHtmlSecFetchDest()` check.
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
       if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
         return notFoundStaticAssetResponse();
+      }
+      if (isDataReq) {
+        return buildNextDataNotFoundResponse();
       }
       if (!renderErrorPageOnMiss) {
         return buildDefaultPagesNotFoundResponse();

@@ -1533,6 +1533,19 @@ describe("Pages Router integration", () => {
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
 
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${baseUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
     expect(matched.status).toBe(200);
@@ -9328,6 +9341,19 @@ describe("Production server middleware (Pages Router)", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${prodUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
 
     // A matched route is not affected.
     const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });

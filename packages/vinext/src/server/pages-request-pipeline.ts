@@ -1319,12 +1319,15 @@ export async function runPagesRequest(
     }
 
     const matchedPathHeaders = { ...middlewareHeaders };
+    // Next.js answers a subresource's data miss with the plain-text 404 before
+    // its middleware soft miss, as the handler did.
     if (
       (isDataReq || isDataRequest) &&
       deps.hasMiddleware &&
       !renderPageMatch &&
       response.status === 404 &&
-      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404)
+      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404) &&
+      !isPlainTextNotFound()
     ) {
       const headers = new Headers(response.headers);
       headers.set("content-type", "application/json");

@@ -823,6 +823,21 @@ export function createSSRHandler(
       : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        res.removeHeader("content-encoding");
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        });
+        res.end("Not Found");
+        return;
+      }
       if (isDataReq) {
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.
@@ -838,20 +853,6 @@ export function createSSRHandler(
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
         res.end("{}");
-        return;
-      }
-      // A subresource (an image, a font...) can't display the 404 page, so it
-      // gets the plain-text 404 without rendering it, as in Next.js's
-      // router-server.ts `isNonHtmlSecFetchDest()` check.
-      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
-        res.removeHeader("content-encoding");
-        res.removeHeader("content-length");
-        res.removeHeader("transfer-encoding");
-        res.writeHead(404, {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
-        });
-        res.end("Not Found");
         return;
       }
       // No route matched — try to render custom 404 page
