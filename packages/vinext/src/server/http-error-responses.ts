@@ -105,6 +105,53 @@ export function notFoundStaticAssetResponse(headers?: HeadersInit): Response {
 }
 
 /**
+ * `Sec-Fetch-Dest` values for subresource requests that can never render an
+ * HTML response. Excludes destinations that can display HTML (`document`,
+ * `iframe`, etc.) and `empty` (`fetch()`/XHR, including RSC requests).
+ *
+ * @see packages/next/src/server/lib/is-non-html-sec-fetch-dest.ts in `.nextjs-ref`
+ */
+const NON_HTML_SEC_FETCH_DESTS: ReadonlySet<string> = new Set([
+  "audio",
+  "audioworklet",
+  "font",
+  "image",
+  "json",
+  "manifest",
+  "paintworklet",
+  "report",
+  "script",
+  "serviceworker",
+  "sharedworker",
+  "style",
+  "track",
+  "video",
+  "webidentity",
+  "worker",
+  "xslt",
+]);
+
+/**
+ * Whether a route miss should get the plain-text `"Not Found"` 404 instead of
+ * the rendered not-found page: a GET or HEAD whose `Sec-Fetch-Dest` names a
+ * subresource that can't display HTML (an image, a font, a manifest...).
+ * Next.js checks this in router-server.ts before rendering the 404 route,
+ * and answers with the same response as an invalid `_next/static/*` path.
+ *
+ * @see packages/next/src/server/lib/router-server.ts in `.nextjs-ref`
+ */
+export function isNonHtmlSubresourceRequest(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+): boolean {
+  return (
+    (method === "GET" || method === "HEAD") &&
+    typeof secFetchDest === "string" &&
+    NON_HTML_SEC_FETCH_DESTS.has(secFetchDest)
+  );
+}
+
+/**
  * Build a 405 Method Not Allowed plain-text response with the `Allow` header set.
  *
  * `allowedMethods` is rendered as the comma-separated `Allow` header value.

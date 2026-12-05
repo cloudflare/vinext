@@ -284,6 +284,12 @@ const nextConfig = {
         source: "/vinext-image.jxl",
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
       },
+      // Used by Vitest: pages-router.test.ts. An unmatched path's 404 keeps
+      // its never-cache policy over this rule.
+      {
+        source: "/subresource-404/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
+      },
       {
         source: "/storage-policy/short-browser",
         headers: [{ key: "Cache-Control", value: "public, max-age=1" }],
