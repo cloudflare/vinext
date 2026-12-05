@@ -42,8 +42,8 @@ function globsOf(record: Record<string, string[]>): string[] {
  * root. Files outside the project root that aren't in a package have no place
  * in the output.
  */
-function outputFileTracingTarget(realRoot: string, realFile: string): string | null {
-  const file = toSlash(realFile);
+function outputFileTracingTarget(root: string, filePath: string): string | null {
+  const file = toSlash(filePath);
   const index = file.lastIndexOf("/node_modules/");
   if (index !== -1) {
     const subpath = file.slice(index + "/node_modules/".length);
@@ -51,7 +51,7 @@ function outputFileTracingTarget(realRoot: string, realFile: string): string | n
     const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
     if (segments.length > nameLength) return `node_modules/${subpath}`;
   }
-  const relative = path.relative(realRoot, file);
+  const relative = path.relative(root, file);
   if (
     relative === "" ||
     relative === ".." ||
@@ -94,14 +94,20 @@ export function resolveOutputFileTracing(
   const includes = new Map<string, OutputFileTracingFile>();
   for (const glob of globsOf(config.outputFileTracingIncludes)) {
     for (const match of fs.globSync(toSlash(glob), { cwd: root })) {
+      const matched = path.resolve(root, match);
       let source: string;
       try {
-        source = fs.realpathSync(path.resolve(root, match));
+        source = fs.realpathSync(matched);
         if (!fs.statSync(source).isFile()) continue;
       } catch {
         continue;
       }
-      const target = outputFileTracingTarget(realRoot, source);
+      // The matched path places the file, as Next.js keeps it in the trace: a
+      // workspace package linked into node_modules resolves outside the root.
+      // The real path covers a match through a link to elsewhere in the root.
+      const target =
+        outputFileTracingTarget(path.resolve(root), matched) ??
+        outputFileTracingTarget(realRoot, source);
       if (target === null || isExcluded(target) || includes.has(target)) continue;
       includes.set(target, { source, target });
     }
@@ -145,13 +151,17 @@ export function registerNitroOutputFileTracing(
   let tracing: OutputFileTracing | undefined;
   const resolveTracing = () => (tracing ??= resolveOutputFileTracing(root, config));
 
+  const tracedPackageNames = new Set<string>();
   if (Object.keys(config.outputFileTracingExcludes).length > 0) {
     const traceHooks = ((nitro.options.traceOpts ??= {}).hooks ??= {});
     const appHook = traceHooks.tracedPackages;
     traceHooks.tracedPackages = async (packages) => {
+      // Excludes run last, as in Next.js, so files an app hook adds still go.
+      await appHook?.(packages);
       const { isExcluded } = resolveTracing();
       const realRoot = fs.realpathSync(root);
-      for (const pkg of Object.values(packages)) {
+      for (const [name, pkg] of Object.entries(packages)) {
+        tracedPackageNames.add(name);
         for (const version of Object.values(pkg.versions)) {
           version.files = version.files.filter((file) => {
             const target = outputFileTracingTarget(realRoot, file);
@@ -159,13 +169,24 @@ export function registerNitroOutputFileTracing(
           });
         }
       }
-      await appHook?.(packages);
     };
   }
 
   nitro.hooks.hook("compiled", () => {
     const serverDir = nitro.options.output?.serverDir;
-    if (serverDir) copyOutputFileTracingIncludes(serverDir, resolveTracing().includes);
+    if (!serverDir) return;
+    const { includes, isExcluded } = resolveTracing();
+    // nf3 writes each package's package.json whatever its file list says.
+    for (const name of tracedPackageNames) {
+      const target = `node_modules/${name}/package.json`;
+      if (!isExcluded(target)) continue;
+      const packageDir = path.join(serverDir, "node_modules", name);
+      fs.rmSync(path.join(serverDir, target), { force: true });
+      if (fs.existsSync(packageDir) && fs.readdirSync(packageDir).length === 0) {
+        fs.rmSync(packageDir, { recursive: true, force: true });
+      }
+    }
+    copyOutputFileTracingIncludes(serverDir, includes);
   });
 }
 

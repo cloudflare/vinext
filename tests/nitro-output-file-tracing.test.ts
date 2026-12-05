@@ -6,6 +6,7 @@ import { createBuilder, type PluginOption } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
+import { resolveOutputFileTracing } from "../packages/vinext/src/build/output-file-tracing.js";
 import { loadNextConfig, resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import { createIsolatedFixture } from "./helpers.js";
 
@@ -36,7 +37,27 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
       configFile: false,
       plugins: [
         vinext({ appDir: root }),
-        nitro({ preset: "node-server", serveStatic: false, buildDir: path.join(root, ".nitro") }),
+        nitro({
+          preset: "node-server",
+          serveStatic: false,
+          buildDir: path.join(root, ".nitro"),
+          traceOpts: {
+            hooks: {
+              // An app's own hook puts an excluded file back; excludes run
+              // after it, as Next.js applies them last.
+              tracedPackages(
+                packages: Record<string, { versions: Record<string, { files: string[] }> }>,
+              ) {
+                const excluded = fs.realpathSync(
+                  path.join(root, "node_modules/pathslash/dist/index.mjs"),
+                );
+                for (const version of Object.values(packages.pathslash?.versions ?? {})) {
+                  version.files.push(excluded);
+                }
+              },
+            },
+          },
+        }),
       ],
       logLevel: "error",
     });
@@ -49,7 +70,9 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
   });
 
   it("externalizes the server-external package into the Nitro output", () => {
-    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/package.json"))).toBe(true);
+    const tracedDeps = JSON.parse(fs.readFileSync(path.join(serverDir, "package.json"), "utf8"))
+      .dependencies as Record<string, string>;
+    expect(tracedDeps).toHaveProperty("pathslash");
   });
 
   it("ships the package files matched by outputFileTracingIncludes", () => {
@@ -67,6 +90,8 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
   it("leaves out files matched by outputFileTracingExcludes, included or traced", () => {
     // Nitro traces dist/index.mjs; the excluded dist directory takes it out.
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/dist"))).toBe(false);
+    // nf3 writes a package's manifest whatever its file list says.
+    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/package.json"))).toBe(false);
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(false);
   });
 });
@@ -105,9 +130,25 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
 
   it("leaves out the excluded files", () => {
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/package.json"))).toBe(
-      true,
+      false,
     );
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/dist"))).toBe(false);
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/LICENSE"))).toBe(false);
+  });
+});
+
+describe("outputFileTracingIncludes through a workspace package link", () => {
+  it("places the file at its node_modules path, not where the link resolves", () => {
+    // node_modules/vinext links to packages/vinext, outside the fixture root.
+    const { includes } = resolveOutputFileTracing(NITRO_FIXTURE, {
+      outputFileTracingIncludes: { "/": ["./node_modules/vinext/package.json"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes).toEqual([
+      {
+        source: fs.realpathSync(path.join(NITRO_FIXTURE, "node_modules/vinext/package.json")),
+        target: "node_modules/vinext/package.json",
+      },
+    ]);
   });
 });

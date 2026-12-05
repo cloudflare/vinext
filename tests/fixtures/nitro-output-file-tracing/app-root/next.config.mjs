@@ -13,6 +13,10 @@ export default {
   // build this app: dropping the package's dist shows that a directory glob
   // drops the traced files below it, as in Next.js.
   outputFileTracingExcludes: {
-    "/api/lib": ["./node_modules/pathslash/LICENSE", "node_modules/pathslash/dist"],
+    "/api/lib": [
+      "./node_modules/pathslash/LICENSE",
+      "node_modules/pathslash/dist",
+      "node_modules/pathslash/package.json",
+    ],
   },
 };
