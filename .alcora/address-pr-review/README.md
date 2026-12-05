@@ -32,25 +32,25 @@ approval** move it, when the head a ready fix had approved has moved on.
 **Back in review**, after a round that changed or answered something, moves
 it back from Change ready.
 
-A stall is its pull request's. When the fix stalls, a **Stalled** step, a
-Record approval step, marks the pull request stalled, with a note that says
-why, and the issue follows its pull requests: it moves to Change stalled from
-Change in review or Change ready once any of them is stalled, with that note.
-Every round that goes back to work takes its own pull request's stall off
-before the agent starts (**Not stalled**), and so does an approval (**Record
-approval**) and a pull request that is ready (**Not stalled**, after **Ready
-for review**); once none of them is stalled, the issue moves back to Change in
-review, out of a stall they moved it to. So in a stack, the issue stays in
-Change stalled while any of its pull requests is stalled, whichever pull
-request's round finishes. The workflow's own close of a pull request the
-maintainers decided against moves the issue to Change stalled itself
-(**Change stalled**). When someone closes one of its pull requests without
-merging it (**Closed without merging**, a GitHub event trigger that takes only
-tracked pull requests), a second **Change stalled** moves it there from the
-same states, with a note that says which pull request. Each moves only from
-the states named, and a stall its pull requests didn't make stays when they
-come out of theirs, so a person's move stands; the conditions below read the
-issue's state as the round started (`trigger.issue.state`).
+A stall is its pull request's, and the issue's state says it. When the fix
+stalls, a **Stalled** step, a Record PR state step, marks the pull request
+stalled, with a note that says why, and **Change stalled**, a Set issue state
+step after it, moves the issue there from Change in review or Change ready,
+with that note. Every round that goes back to work takes its own pull
+request's stall off before the agent starts (**Not stalled**), and so do an
+approval (**Record approval**) and a pull request that is ready (**Not
+stalled**, after **Ready for review**). Each of those steps says whether any
+open pull request of the issue is still stalled (its `stalled` output); when
+none is, **None stalled?** passes, and **Change in review** moves the issue
+back from Change stalled. So in a stack, the issue stays in Change stalled
+while any of its pull requests is stalled, whichever pull request's round
+finishes. The workflow's own close of a pull request the maintainers decided
+against moves the issue to Change stalled itself (**Change stalled**). When
+someone closes one of its pull requests without merging it (**Closed without
+merging**, a GitHub event trigger that takes only tracked pull requests), a
+another **Change stalled** moves it there from the same states, with a note
+that says which pull request. Each moves only from the states named; the
+conditions below read the issue's state as the round started (`trigger.issue.state`).
 
 A person who moves the issue out of Change stalled takes its pull requests'
 stalls off. One who moves it back from Change stalled to Change in review
@@ -150,7 +150,9 @@ the pull request, and every step of it is in the graph:
    **Who has to approve it** to need each of them. Once it holds and **Checks
    pass, no conflict?** too, the pull request is **Ready for review**: its
    checks passed, and GitHub doesn't say it conflicts with its base, and its
-   stall comes off (**Not stalled**). Once
+   stall comes off (**Not stalled**). Until the rest of its stack is ready, the
+   issue comes out of Change stalled once none of its pull requests is
+   (**None stalled?**, then **Change in review**). Once
    **Whole stack ready?** holds (Check review state's `stack_ready`), the
    issue gets one comment saying a fix is ready, and moves to Change ready.
    Until the head is approved, **Awaiting approval** notes who is missing.

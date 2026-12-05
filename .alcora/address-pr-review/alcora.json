@@ -139,6 +139,34 @@
         }
       },
       {
+        "id": "record_q",
+        "kind": "logic.if",
+        "name": "None stalled?",
+        "at": [7, -1],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.record.outputs.stalled",
+              "op": "==",
+              "value": "false"
+            }
+          ]
+        }
+      },
+      {
+        "id": "record_back",
+        "kind": "issues.state",
+        "name": "Change in review",
+        "at": [8, -1],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_stalled"],
+          "note": "None of its pull requests is stalled."
+        }
+      },
+      {
         "id": "approvals",
         "kind": "pulls.approved",
         "name": "Check review state",
@@ -205,6 +233,34 @@
               "value": "true"
             }
           ]
+        }
+      },
+      {
+        "id": "ready_q",
+        "kind": "logic.if",
+        "name": "None stalled?",
+        "at": [12, 1.1],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.unstall_ready.outputs.stalled",
+              "op": "==",
+              "value": "false"
+            }
+          ]
+        }
+      },
+      {
+        "id": "ready_back",
+        "kind": "issues.state",
+        "name": "Change in review",
+        "at": [13, 1.1],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_stalled"],
+          "note": "None of its pull requests is stalled."
         }
       },
       {
@@ -418,6 +474,34 @@
           "approvedBy": "",
           "state": "not_stalled",
           "note": ""
+        }
+      },
+      {
+        "id": "unstall_q",
+        "kind": "logic.if",
+        "name": "None stalled?",
+        "at": [8, 7.85],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.unstall.outputs.stalled",
+              "op": "==",
+              "value": "false"
+            }
+          ]
+        }
+      },
+      {
+        "id": "unstall_back",
+        "kind": "issues.state",
+        "name": "Change in review",
+        "at": [9, 7.85],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_stalled"],
+          "note": "None of its pull requests is stalled."
         }
       },
       {
@@ -1043,6 +1127,18 @@
         }
       },
       {
+        "id": "to_stall_review",
+        "kind": "issues.state",
+        "name": "Change stalled",
+        "at": [18, 4.4],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.stall_review.outputs.note }}"
+        }
+      },
+      {
         "id": "stall_rounds",
         "kind": "pulls.state",
         "name": "Stalled",
@@ -1052,6 +1148,18 @@
           "approvedBy": "",
           "state": "stalled",
           "note": "It took 50 rounds of review without settling."
+        }
+      },
+      {
+        "id": "to_stall_rounds",
+        "kind": "issues.state",
+        "name": "Change stalled",
+        "at": [18, 7.6],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.stall_rounds.outputs.note }}"
         }
       },
       {
@@ -1067,6 +1175,18 @@
         }
       },
       {
+        "id": "to_stall_unanswered",
+        "kind": "issues.state",
+        "name": "Change stalled",
+        "at": [18, 10.9],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.stall_unanswered.outputs.note }}"
+        }
+      },
+      {
         "id": "stall_human",
         "kind": "pulls.state",
         "name": "Stalled",
@@ -1076,6 +1196,18 @@
           "approvedBy": "",
           "state": "stalled",
           "note": "{{ steps.address.outputs.explanation }}{{ steps.answer_rest.outputs.explanation }}{{#if steps.rerun.outputs.spent}} Re-run twice already: {{ steps.rerun.outputs.spent }}.{{/if}}"
+        }
+      },
+      {
+        "id": "to_stall_human",
+        "kind": "issues.state",
+        "name": "Change stalled",
+        "at": [18, 12.9],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_review", "ist_change_ready"],
+          "note": "{{ steps.stall_human.outputs.note }}"
         }
       },
       {
@@ -1328,7 +1460,17 @@
       ["reopen", "to_draft"],
       ["to_draft", "rounds"],
       ["awaiting", "bonk_again"],
-      ["bonk_again", "ask_bonk_again", "yes"]
+      ["bonk_again", "ask_bonk_again", "yes"],
+      ["stall_review", "to_stall_review"],
+      ["stall_rounds", "to_stall_rounds"],
+      ["stall_unanswered", "to_stall_unanswered"],
+      ["stall_human", "to_stall_human"],
+      ["record", "record_q"],
+      ["record_q", "record_back", "yes"],
+      ["unstall", "unstall_q"],
+      ["unstall_q", "unstall_back", "yes"],
+      ["stack_ready", "ready_q", "no"],
+      ["ready_q", "ready_back", "yes"]
     ],
     "knobs": [
       {
