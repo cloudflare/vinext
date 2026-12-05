@@ -2222,6 +2222,7 @@ describe("resolveNextConfig serverExternalPackages", () => {
   });
 
   it("lets the legacy experimental tracing keys win, as Next.js copies them over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const resolved = await resolveNextConfig({
       outputFileTracingIncludes: { "/": ["./top-level/**"] },
       experimental: {
@@ -2233,9 +2234,15 @@ describe("resolveNextConfig serverExternalPackages", () => {
     expect(resolved.outputFileTracingExcludes).toEqual({
       "*": ["node_modules/@swc/core-linux-x64-gnu"],
     });
+    // warnOptionHasBeenMovedOutOfExperimental in Next.js's server/config.ts.
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.outputFileTracingIncludes` has been moved to `outputFileTracingIncludes`. Please update your next.config.js file accordingly.",
+      "`experimental.outputFileTracingExcludes` has been moved to `outputFileTracingExcludes`. Please update your next.config.js file accordingly.",
+    ]);
   });
 
   it("keeps the top-level tracing keys when the legacy ones are null or undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const resolved = await resolveNextConfig({
       outputFileTracingIncludes: { "/": ["./top-level/**"] },
       outputFileTracingExcludes: { "*": ["./excluded/**"] },
@@ -2243,6 +2250,7 @@ describe("resolveNextConfig serverExternalPackages", () => {
     });
     expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./top-level/**"] });
     expect(resolved.outputFileTracingExcludes).toEqual({ "*": ["./excluded/**"] });
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("preserves transpilePackages for default external precedence", async () => {

@@ -1156,7 +1156,13 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   }
   // Next.js drops nullish nested values before warning about a moved key.
   const experimental = readOptionalRecord(config.experimental);
-  for (const key of ["skipTrailingSlashRedirect", "cacheComponents", "cacheLife"] as const) {
+  for (const key of [
+    "skipTrailingSlashRedirect",
+    "cacheComponents",
+    "cacheLife",
+    "outputFileTracingIncludes",
+    "outputFileTracingExcludes",
+  ] as const) {
     if (experimental?.[key] != null) {
       warnConfigOnce(
         `\`experimental.${key}\` has been moved to \`${key}\`. Please update your ${configFileName} file accordingly.`,
