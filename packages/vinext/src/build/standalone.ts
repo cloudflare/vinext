@@ -8,6 +8,11 @@ import { createRequire } from "node:module";
 import { assertOutputDirIsSafe } from "./clean-output.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
+import {
+  copyOutputFileTracingIncludes,
+  resolveOutputFileTracing,
+  type OutputFileTracing,
+} from "./output-file-tracing.js";
 
 type PackageJson = {
   name?: string;
@@ -19,6 +24,11 @@ type PackageJson = {
 type StandaloneBuildOptions = {
   root: string;
   outDir: string;
+  /** `outputFileTracingIncludes` / `outputFileTracingExcludes` from next.config. */
+  outputFileTracing?: {
+    outputFileTracingIncludes: Record<string, string[]>;
+    outputFileTracingExcludes: Record<string, string[]>;
+  };
   /**
    * Test hook: override vinext package root used for embedding runtime files.
    */
@@ -124,6 +134,7 @@ function copyPackageAndRuntimeDeps(
   targetNodeModulesDir: string,
   initialPackages: string[],
   alreadyCopied?: Set<string>,
+  isExcluded: OutputFileTracing["isExcluded"] = () => false,
 ): string[] {
   // Returns the full set of package names in `copied` after the BFS completes —
   // including any entries that were already in `alreadyCopied` before this call.
@@ -168,7 +179,9 @@ function copyPackageAndRuntimeDeps(
       // "not_node_modules_v2") is not accidentally filtered out.
       filter: (src) => {
         const rel = path.relative(packageRoot, src);
-        return !rel.split(path.sep).includes("node_modules");
+        if (rel.split(path.sep).includes("node_modules")) return false;
+        const target = ["node_modules", entry.packageName, ...rel.split(path.sep)].join("/");
+        return rel === "" || !isExcluded(target);
       },
     });
 
@@ -302,6 +315,10 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
 
   fs.mkdirSync(standaloneNodeModulesDir, { recursive: true });
 
+  const tracing = options.outputFileTracing
+    ? resolveOutputFileTracing(root, options.outputFileTracing)
+    : undefined;
+
   // Seed from the manifest written by vinext:server-externals-manifest during
   // the production build. This is the authoritative list of packages the server
   // bundle actually imports at runtime — determined by the bundler's own graph,
@@ -316,7 +333,13 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
     (name) => name !== "vinext",
   );
   const copiedSet = new Set<string>();
-  copyPackageAndRuntimeDeps(root, standaloneNodeModulesDir, initialPackages, copiedSet);
+  copyPackageAndRuntimeDeps(
+    root,
+    standaloneNodeModulesDir,
+    initialPackages,
+    copiedSet,
+    tracing?.isExcluded,
+  );
 
   // Always embed the exact vinext runtime that produced this build.
   const vinextPackageRoot = resolveVinextPackageRoot(options.vinextPackageRoot);
@@ -352,10 +375,14 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
     standaloneNodeModulesDir,
     vinextRuntimeDeps,
     copiedSet,
+    tracing?.isExcluded,
   );
 
   writeStandaloneServerEntry(path.join(standaloneDir, "server.js"));
   writeStandalonePackageJson(path.join(standaloneDir, "package.json"));
+  // Next.js copies a route's traced files, includes and all, into the
+  // standalone directory at their paths from the project root.
+  if (tracing) copyOutputFileTracingIncludes(standaloneDir, tracing.includes);
 
   return {
     standaloneDir,

@@ -2210,6 +2210,21 @@ describe("resolveNextConfig serverExternalPackages", () => {
     expect(resolved.serverExternalPackages).toEqual(["payload"]);
   });
 
+  it("reads outputFileTracingIncludes and outputFileTracingExcludes", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./node_modules/@types/node/**"], "/empty": [] },
+      experimental: {
+        outputFileTracingIncludes: { "/legacy": ["./ignored/**"] },
+        outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+      },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
+    // Next.js still reads the keys it moved out of experimental.
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+  });
+
   it("preserves transpilePackages for default external precedence", async () => {
     const resolved = await resolveNextConfig({
       transpilePackages: ["typescript", "shiki"],
@@ -2865,6 +2880,8 @@ describe("detectNextIntlConfig", () => {
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       hashSalt: "",

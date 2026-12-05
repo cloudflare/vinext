@@ -457,6 +457,13 @@ export type NextConfig = {
    * `experimental.serverComponentsExternalPackages`).
    */
   serverExternalPackages?: string[];
+  /**
+   * Extra files to ship with the server output, as globs relative to the
+   * project root, keyed by route glob.
+   */
+  outputFileTracingIncludes?: Record<string, string[]>;
+  /** Files to leave out of the server output, keyed by route glob. */
+  outputFileTracingExcludes?: Record<string, string[]>;
   /** Webpack config (ignored — we use Vite) */
   webpack?: unknown;
   /**
@@ -648,6 +655,14 @@ export type ResolvedNextConfig = {
    * `experimental.serverComponentsExternalPackages` in next.config.
    */
   serverExternalPackages: string[];
+  /**
+   * `outputFileTracingIncludes` (or its legacy `experimental` key): globs
+   * relative to the project root, keyed by route glob, of files a server
+   * output (Nitro, `output: "standalone"`) ships beyond the traced ones.
+   */
+  outputFileTracingIncludes: Record<string, string[]>;
+  /** `outputFileTracingExcludes`: globs of files a server output leaves out. */
+  outputFileTracingExcludes: Record<string, string[]>;
   /** Enable sourcemaps for prerender error stack traces. Defaults to true. */
   enablePrerenderSourceMaps: boolean;
   /**
@@ -1584,6 +1599,16 @@ function readStringArray(value: unknown): string[] {
     : [];
 }
 
+function readGlobListRecord(value: unknown): Record<string, string[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result: Record<string, string[]> = {};
+  for (const [key, globs] of Object.entries(value)) {
+    const list = readStringArray(globs);
+    if (list.length > 0) result[key] = list;
+  }
+  return result;
+}
+
 /**
  * Convert lightningcss feature names from `experimental.lightningCssFeatures`
  * into a numeric bitmask consumable by the `lightningcss` `transform()` /
@@ -2052,6 +2077,8 @@ export async function resolveNextConfig(
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       enablePrerenderSourceMaps: true,
@@ -2311,6 +2338,13 @@ export async function resolveNextConfig(
     experimental?.serverComponentsExternalPackages,
   );
   const serverExternalPackages = topLevelServerExternalPackages ?? legacyServerComponentsExternal;
+  // Next.js moved these out of experimental in 15 and still reads the old keys.
+  const outputFileTracingIncludes = readGlobListRecord(
+    config.outputFileTracingIncludes ?? experimental?.outputFileTracingIncludes,
+  );
+  const outputFileTracingExcludes = readGlobListRecord(
+    config.outputFileTracingExcludes ?? experimental?.outputFileTracingExcludes,
+  );
   const transpilePackages = readStringArray(config.transpilePackages);
   const turbopackTranspilePackages = [...transpilePackages, ...DEFAULT_TRANSPILED_PACKAGES];
 
@@ -2507,6 +2541,8 @@ export async function resolveNextConfig(
         : DEFAULT_REACT_MAX_HEADERS_LENGTH,
     htmlLimitedBots,
     serverExternalPackages,
+    outputFileTracingIncludes,
+    outputFileTracingExcludes,
     cacheHandler,
     cacheMaxMemorySize,
     enablePrerenderSourceMaps: config.enablePrerenderSourceMaps ?? true,

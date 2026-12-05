@@ -216,6 +216,10 @@ import {
   type NitroPublicFilesOptions,
 } from "./build/nitro-public-files.js";
 import {
+  registerNitroOutputFileTracing,
+  type NitroOutputFileTracingContext,
+} from "./build/output-file-tracing.js";
+import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
 } from "./build/next-client-runtime-manifests.js";
@@ -2191,14 +2195,17 @@ type InternalUserConfig = UserConfig & {
 };
 
 type NitroSetupContext = {
-  options: NitroPublicFilesOptions & {
-    buildDir?: string;
-    exportConditions?: string[];
-    ignore?: string[];
-    publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
-    traceDeps?: string[];
+  options: NitroPublicFilesOptions &
+    NitroOutputFileTracingContext["options"] & {
+      buildDir?: string;
+      exportConditions?: string[];
+      ignore?: string[];
+      publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
+      traceDeps?: string[];
+    };
+  hooks: NitroOutputFileTracingContext["hooks"] & {
+    callHook(name: string, ...args: unknown[]): Promise<unknown>;
   };
-  hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
 
 function createServerEnvironmentFileNameResolver(
@@ -9639,6 +9646,12 @@ export const loadServerActionClient = ${
             nitro.options.traceDeps = [
               ...new Set([...(nitro.options.traceDeps ?? []), ...resolvedServerExternalPackages]),
             ];
+          }
+
+          // Nitro's file trace misses files a package only reads at runtime;
+          // outputFileTracingIncludes/Excludes name them, as in Next.js.
+          if (!nitro.options.dev && nitroHostRuntime === "node") {
+            registerNitroOutputFileTracing(nitro, root, nextConfig);
           }
         },
       },
