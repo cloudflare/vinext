@@ -34,6 +34,7 @@ import {
   staticFileCacheControl,
 } from "./static-file-cache.js";
 import { signalFromNodeResponse } from "./node-response-signal.js";
+import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
@@ -1346,7 +1347,9 @@ function nodeToWebRequest(
     headers.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
   }
 
-  const method = req.method ?? "GET";
+  // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in that
+  // route handler dispatch answers with 405.
+  const method = toFetchRequestMethod(req.method) ?? "GET";
   const hasBody = method !== "GET" && method !== "HEAD";
 
   const init: RequestInit & { duplex?: string } = {
@@ -1485,9 +1488,9 @@ export async function startProdServer(options: ProdServerOptions = {}) {
   // Symbol.for guard inside installSocketErrorBackstop, so index.ts may
   // already have installed it. A real production server opts into
   // Next.js's log-and-keep-serving handling of uncaught errors
-  // (router-server.ts); build-time prerender servers keep the re-throw
-  // semantics, and must not set the sticky flag when they run inside
-  // the build process.
+  // (router-server.ts). Build-time prerender servers get the prerender
+  // handling, which `VINEXT_PRERENDER` selects, and must not set the
+  // sticky flag when they run inside the build process.
   installSocketErrorBackstop({ runningServer: options.purpose !== "prerender" });
 
   // Like `vinext start` and `next start`, default to production so React and
@@ -2105,18 +2108,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
       if (sourceSignal !== null) {
-        let sourcePath = sourceSignal;
-        try {
-          sourcePath = decodeURIComponent(sourceSignal);
-        } catch {
-          // Serve the encoded form, as the static-file signal branch does.
-        }
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(sourcePath)) {
+        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();
           return;
         }
-        if (await serveSource(sourcePath, sourceResponse.headers.get("Cache-Control"))) return;
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
     }
     sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
@@ -2260,13 +2258,6 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
       const staticFileSignal = readStaticFileSignal(response);
       if (staticFileSignal) {
-        let staticFilePath = "/";
-        try {
-          staticFilePath = decodeURIComponent(staticFileSignal);
-        } catch {
-          staticFilePath = staticFileSignal;
-        }
-
         const staticResponseHeaders = omitHeadersCaseInsensitive(
           mergeResponseHeaders({}, response),
           OMIT_STATIC_RESPONSE_HEADERS,
@@ -2276,7 +2267,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           req,
           res,
           clientDir,
-          staticFilePath,
+          // The signal is the file's URL pathname, which tryServeStatic decodes.
+          staticFileSignal,
           compress,
           staticCache,
           staticResponseHeaders,

@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { responseStoreAdapter } from "../packages/cloudflare/src/cache/response-store-adapter.js";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -158,7 +158,7 @@ describe.each(BUILDS)("WebSocket upgrades on the Workers runtime in $name", (bui
         // root/node_modules links to the fixture's shared node_modules.
         cacheDir: path.join(root, ".vite"),
         configFile: false,
-        plugins: plugins(),
+        plugins: [...plugins(), sourceVinextWorkerDeps()],
         server: { host: "127.0.0.1", port: 0 },
         logLevel: "silent",
       });

@@ -2233,7 +2233,10 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("virtual:vinext-cacheability-manifest");
     expect(code).toContain('dispatchPagesResponseStage(stageRequest, "api")');
     expect(code).toContain(
-      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true)',
+      "const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;",
+    );
+    expect(code).toContain(
+      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined)',
     );
     expect(code).toContain("buildId: process.env.__VINEXT_BUILD_ID ?? null");
     expect(code).toContain("return __dispatchAppRequestStage(request, ctx, dispatchResponseStage");
@@ -2334,9 +2337,12 @@ describe("App Router entry templates", () => {
       ]);
       const serializedRoutes = code.match(/^const __routes = (.+);$/m)?.[1];
       expect(serializedRoutes).toBeDefined();
+      type Intercept = { forceDynamic: boolean; targetPattern: string };
       const routes = JSON.parse(serializedRoutes!) as Array<{
         forceDynamic: boolean;
         pattern: string;
+        siblingIntercepts?: Intercept[];
+        slots?: Record<string, { intercepts: Intercept[] }>;
       }>;
 
       expect(
@@ -2345,9 +2351,22 @@ describe("App Router entry templates", () => {
         "/api": true,
         "/layout": true,
         "/page": true,
-        "/sibling-intercept": true,
-        "/slot-intercept": true,
+        // An interceptor's config applies only to the render it intercepts.
+        "/sibling-intercept": false,
+        "/slot-intercept": false,
         "/static": false,
+      });
+      const interceptForceDynamic = Object.fromEntries(
+        routes.flatMap((route) =>
+          [
+            ...Object.values(route.slots ?? {}).flatMap((slot) => slot.intercepts),
+            ...(route.siblingIntercepts ?? []),
+          ].map((intercept) => [intercept.targetPattern, intercept.forceDynamic]),
+        ),
+      );
+      expect(interceptForceDynamic).toEqual({
+        "/sibling-intercept/photo": true,
+        "/slot-intercept/photo": true,
       });
     } finally {
       fs.rmSync(tmpDir, { force: true, recursive: true });

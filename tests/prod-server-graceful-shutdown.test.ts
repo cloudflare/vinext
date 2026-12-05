@@ -21,6 +21,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/
 import vinext from "../packages/vinext/src/index.js";
 import { pathToFileURL } from "node:url";
 import { createIsolatedFixture } from "./helpers.js";
+import { sendSignal, signalSelf, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const FIXTURES_DIR = path.resolve(import.meta.dirname, "./fixtures");
@@ -75,11 +76,10 @@ async function startServer(
 ): Promise<StartedServer> {
   const childEnv = { ...process.env, ...env };
   Reflect.deleteProperty(childEnv, "NODE_ENV");
-  const child = spawn(
-    process.execPath,
-    [CLI_PATH, "start", "--port", "0", "--hostname", "127.0.0.1"],
-    { cwd: fixtureDir, env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const child = spawnNode([CLI_PATH, "start", "--port", "0", "--hostname", "127.0.0.1"], {
+    cwd: fixtureDir,
+    env: childEnv,
+  });
   children.push(child);
   const exited = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
 
@@ -161,7 +161,7 @@ describe("vinext start graceful shutdown (App Router)", () => {
     pending.catch(() => {});
     // Let the request reach the server before the signal.
     await new Promise((resolve) => setTimeout(resolve, 100));
-    server.child.kill("SIGTERM");
+    sendSignal(server.child, "SIGTERM");
 
     await waitForConnectionRefused(server.port);
     expect(await pending).toEqual({ status: 200, body: '{"hello":"world"}' });
@@ -170,7 +170,7 @@ describe("vinext start graceful shutdown (App Router)", () => {
 
   it("stops accepting new requests when shutting down", async () => {
     const server = await startServer(fixtureDir);
-    server.child.kill("SIGTERM");
+    sendSignal(server.child, "SIGTERM");
 
     await waitForConnectionRefused(server.port);
     expect(await server.exited).toEqual([143, null]);
@@ -186,7 +186,7 @@ describe("vinext start graceful shutdown (App Router)", () => {
       expect((await request(server.port, "/")).status).toBe(200);
       await waitForOutput(server, "[after] starting sleep");
 
-      server.child.kill(signal);
+      sendSignal(server.child, signal);
 
       expect(await server.exited).toEqual([code, null]);
       expect(server.output()).toContain("[after] finished sleep");
@@ -202,7 +202,7 @@ describe("vinext start graceful shutdown (App Router)", () => {
       console.log = (...args) => {
         log(...args);
         if (String(args[0]).includes("Production server running")) {
-          process.kill(process.pid, "SIGTERM");
+          ${signalSelf("SIGTERM")};
         }
       };
       const { startProdServer } = await import(${JSON.stringify(PROD_SERVER_MODULE_URL)});
@@ -223,9 +223,12 @@ describe("vinext start graceful shutdown (App Router)", () => {
   // https://nextjs.org/docs/pages/guides/self-hosting#manual-graceful-shutdowns
   it("leaves the signals to the app when NEXT_MANUAL_SIG_HANDLE is set", async () => {
     const server = await startServer(fixtureDir, { NEXT_MANUAL_SIG_HANDLE: "true" });
-    server.child.kill("SIGTERM");
+    sendSignal(server.child, "SIGTERM");
 
-    expect(await server.exited).toEqual([null, "SIGTERM"]);
+    // A process that kills itself on Windows exits with code 1.
+    expect(await server.exited).toEqual(
+      process.platform === "win32" ? [1, null] : [null, "SIGTERM"],
+    );
   }, 30_000);
 });
 
@@ -252,7 +255,7 @@ describe("vinext start graceful shutdown (Pages Router)", () => {
     }
     expect(server.output()).not.toContain("[gsp] end 2");
 
-    server.child.kill("SIGTERM");
+    sendSignal(server.child, "SIGTERM");
 
     expect(await server.exited).toEqual([143, null]);
     expect(server.output()).toContain("[gsp] end 2");
@@ -278,7 +281,7 @@ describe("vinext start graceful shutdown (Pages Router)", () => {
     // Let the server see the disconnect.
     await new Promise((resolve) => setTimeout(resolve, 200));
 
-    server.child.kill("SIGTERM");
+    sendSignal(server.child, "SIGTERM");
 
     const exit = await Promise.race([
       server.exited,
@@ -303,7 +306,7 @@ describe("production server shutdown lifecycle", () => {
       };
       await listen();
       ${body}
-      process.kill(process.pid, "SIGTERM");
+      ${signalSelf("SIGTERM")};
     `;
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
       stdio: ["ignore", "pipe", "pipe"],

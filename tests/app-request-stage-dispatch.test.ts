@@ -222,7 +222,7 @@ describe("App request-stage dispatch", () => {
     );
     expect(handleRequest).not.toHaveBeenCalled();
     expect(isStaticFileSignal(response)).toBe(true);
-    expect(readStaticFileSignal(response)).toBe(encodeURIComponent("/public/logo.svg"));
+    expect(readStaticFileSignal(response)).toBe("/public/logo.svg");
     expect(response.headers.has("x-vinext-stage-static-file")).toBe(false);
   });
 
@@ -258,7 +258,7 @@ describe("App request-stage dispatch", () => {
     expect(Reflect.get(stageRequest, "cf")).toBe(cf);
     expect(stageRequest.headers.get("cookie")).toBe("__prerender_bypass=draft-secret");
     expect(props).toMatchObject({ headRequest: true, kind: "app-full-request" });
-    expect(readStaticFileSignal(response)).toBe(encodeURIComponent("/logo.svg"));
+    expect(readStaticFileSignal(response)).toBe("/logo.svg");
     expect(readStaticFileSignalRequestHeaders(response)?.get("if-none-match")).toBe('"v1"');
   });
 

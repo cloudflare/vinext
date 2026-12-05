@@ -74,6 +74,19 @@ describe("app route handler response helpers", () => {
     await expect(result.text()).resolves.toBe("hello");
   });
 
+  it("keeps a redirect's own status over middleware's", () => {
+    // Next.js sets middleware's status before the handler runs; the handler's
+    // redirect sets its 307/308 afterwards.
+    const result = applyRouteHandlerMiddlewareContext(
+      new Response(null, { status: 308, headers: { location: "/about" } }),
+      { headers: new Headers({ "x-middleware": "mw" }), status: 404 },
+    );
+
+    expect(result.status).toBe(308);
+    expect(result.headers.get("location")).toBe("/about");
+    expect(result.headers.get("x-middleware")).toBe("mw");
+  });
+
   it("merges Vary and places middleware Set-Cookie before the response's own", async () => {
     const response = new Response("hello", {
       status: 200,
@@ -354,6 +367,28 @@ describe("app route handler response helpers", () => {
     expect(result.statusText).toBe("Accepted");
     expect(result.headers.getSetCookie?.()).toEqual(["a=1; Path=/", "draft=1; Path=/"]);
     await expect(result.text()).resolves.toBe("");
+  });
+
+  it("cancels the GET body it drops for an auto-implemented HEAD", () => {
+    // Auto-HEAD runs GET, so the handler's stream producer has already
+    // started. Dropping the body without cancelling it leaves the producer
+    // running (and queueing) after the HEAD response has completed.
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(16).fill(65));
+      },
+      cancel,
+    });
+
+    const result = finalizeRouteHandlerResponse(new Response(body), {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: true,
+    });
+
+    expect(result.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("drops a returned response's framing headers", async () => {
