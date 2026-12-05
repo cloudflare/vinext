@@ -51,6 +51,8 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
+import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
   buildAppPageSpecialErrorResponse,
@@ -785,6 +787,8 @@ type AppPageInterceptStaticParams = {
   revalidateSeconds: number | null;
   rootParamNames: readonly string[];
   routeSegments: readonly string[];
+  /** The interception's own route, which its root param errors name. */
+  staticParamsRoutePattern: string;
 };
 
 /**
@@ -846,6 +850,11 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
     // The interception renders below the source's root layout.
     rootParamNames: configRoute.rootParamNames ?? [],
     routeSegments: config.routeSegments,
+    // Next.js renders an interception as its own page, and names it as
+    // normalizeAppPath does: without groups and slots, with the marker.
+    staticParamsRoutePattern: filesystemRoutePattern(
+      config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
+    ),
   };
   if (interceptState.kind === "source-route") {
     return { ...options, interceptState, interceptStaticParams };
@@ -1082,9 +1091,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       !isNeverStoredPath;
     // A render that can never be stored and, in production, is never sent
     // with static cache headers. Only it may skip the layouts a navigation's
-    // client holds.
+    // client holds. A path the Workers Cache manifest gives no state is never
+    // stored either.
     const isUncacheableRender =
-      !(isCacheEligibleRender && isRenderStaticEligible) && routeTreeOnlyPrefetchShell;
+      (isNeverStoredPath || !(isCacheEligibleRender && isRenderStaticEligible)) &&
+      routeTreeOnlyPrefetchShell;
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that

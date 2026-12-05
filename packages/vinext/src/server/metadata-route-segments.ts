@@ -1,6 +1,6 @@
 import type { MetadataFileRoute } from "./metadata-routes.js";
 
-function routeSegmentsApply(
+export function routeSegmentsApply(
   routeSegments: readonly string[],
   routePrefixSegments: readonly string[],
 ): boolean {

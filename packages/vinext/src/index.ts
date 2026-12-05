@@ -35,6 +35,7 @@ import {
   invalidateRouteCache,
   matchRoute,
 } from "./routing/pages-router.js";
+import { matchRouteWithTrieRawPathnameExcluding } from "./routing/route-matching.js";
 import {
   generatePagesRequestEntry as _generatePagesRequestEntry,
   generatePagesResponseEntry as _generatePagesResponseEntry,
@@ -54,7 +55,9 @@ import {
   buildViteResolveExtensions,
   normalizeViteResolveExtensions,
   createValidFileMatcher,
+  routeSourceOptimizeEntries,
   findFileWithExts,
+  findRouteFileWithExts,
 } from "./routing/file-matcher.js";
 import { createSSRHandler } from "./server/dev-server.js";
 import { handleApiRoute } from "./server/api-handler.js";
@@ -146,7 +149,7 @@ import {
   type NextConfigInput,
   type ResolvedNextConfig,
 } from "./config/next-config.js";
-import { loadDotenv } from "./config/dotenv.js";
+import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
@@ -218,16 +221,18 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
+import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { traceFrameworkRequest } from "./server/request-tracing.js";
+import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
 
 import {
   runPagesRequest,
   type PagesPipelineDeps,
+  type PagesPipelineResult,
   type MiddlewareResult,
 } from "./server/pages-request-pipeline.js";
 import {
@@ -259,8 +264,14 @@ import {
 } from "./utils/asset-prefix.js";
 import {
   assertNoPublicDirAssetConflict,
+  assertNoPublicPageConflicts,
   assertNoPublicNextRequestConflict,
 } from "./build/public-dir-conflict.js";
+import {
+  getTypeScriptVersionWarning,
+  isTypeScriptIntentFile,
+  type TypeScriptVersionCheck,
+} from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
@@ -281,6 +292,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
+import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -289,6 +302,7 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
@@ -400,6 +414,7 @@ import {
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
+import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
@@ -440,7 +455,12 @@ import {
 } from "./utils/vite-cli-invocation.js";
 import { resolvePluginReactPath } from "./utils/plugin-react-version.js";
 import { assertPluginRscVersion, needsAppReactServerDom } from "./utils/plugin-rsc-version.js";
-import { getReactUpgradeDeps, reactUpgradeRequiredMessage } from "./utils/react-version.js";
+import {
+  getReactUpgradeDeps,
+  reactViewTransitionExports,
+  type ViewTransitionApiName,
+  reactUpgradeRequiredMessage,
+} from "./utils/react-version.js";
 import {
   canonicalizeFilePath,
   isPathInside,
@@ -645,9 +665,12 @@ function scopeRscPlugin(plugin: Plugin): Plugin {
 // previous CLI contract that project dotenv values are available while that
 // config is evaluated. The plugin hook loads again later for custom envDir.
 const earlyViteCliInvocation = getViteCliInvocation();
-// The values the early pass loaded, so the config hook can replace them when
-// Vite's resolved envDir is another directory.
-let earlyDotenv: { dir: string; env: Record<string, string> } | undefined;
+// The directory the early pass loaded, so the config hook can replace its
+// values when Vite's resolved envDir is another directory.
+let earlyDotenv: { dir: string } | undefined;
+// Whether a config hook has loaded dotenv in this process, so a dev server
+// restart replaces what was loaded.
+let configHookLoadedDotenv = false;
 const viteCliBuildConfigNodeEnv =
   earlyViteCliInvocation?.command === "build" && process.env.NODE_ENV === "test"
     ? "test"
@@ -664,11 +687,8 @@ if (earlyViteCliInvocation) {
           : "development",
     );
   }
-  earlyDotenv = {
-    dir: path.resolve(earlyViteCliInvocation.root),
-    env: loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode })
-      .loadedEnv,
-  };
+  loadDotenv({ root: earlyViteCliInvocation.root, mode: earlyViteCliInvocation.mode });
+  earlyDotenv = { dir: path.resolve(earlyViteCliInvocation.root) };
 }
 
 // Install the process-level error backstop at module load.
@@ -1108,13 +1128,42 @@ function resolveTsconfigExtends(configPath: string, specifier: string): string |
   return null;
 }
 
+// A later `paths` target of a key: `prefix` + the `*` match + `suffix`, or a
+// fixed path (a target without `*`, which ignores the match).
+type TsconfigPathFallback = { prefix: string; suffix: string } | { fixed: string };
+
 type MaterializedTsconfigPathAliases = {
   // Trailing `/*` patterns, keyed by prefix: match the prefix and paths below it.
   vite: Record<string, string>;
   // Keys without `*`: TypeScript matches them only against the exact specifier.
   viteExact: Record<string, string>;
+  // Later targets of a `vite` / `viteExact` key, tried in order when its
+  // replacement doesn't resolve.
+  viteFallbacks: Record<string, TsconfigPathFallback[]>;
+  viteExactFallbacks: Record<string, TsconfigPathFallback[]>;
+  // `vite` / `viteExact`-shaped keys whose every target is a declaration file.
+  // Like Next.js they still win key selection over broader keys, but no target
+  // replaces the specifier, so it resolves as written.
+  vitePassThrough: string[];
+  viteExactPassThrough: string[];
   sass: SassTsconfigPathAlias[];
+  // Every `paths` key the config (or its `extends` chain) declares, including
+  // keys that materialize nothing, so a child key replaces an inherited one.
+  declaredKeys: string[];
 };
+
+function emptyTsconfigPathAliases(): MaterializedTsconfigPathAliases {
+  return {
+    vite: {},
+    viteExact: {},
+    viteFallbacks: {},
+    viteExactFallbacks: {},
+    vitePassThrough: [],
+    viteExactPassThrough: [],
+    sass: [],
+    declaredKeys: [],
+  };
+}
 
 function mergeSassTsconfigPathAliases(
   ...groups: readonly (readonly SassTsconfigPathAlias[])[]
@@ -1126,6 +1175,29 @@ function mergeSassTsconfigPathAliases(
     }
   }
   return [...merged.values()];
+}
+
+// The `prefix/*` form Vite aliases can represent.
+function isTrailingWildcardPattern(value: string): boolean {
+  return value.length > 2 && value.endsWith("/*") && value.indexOf("*") === value.length - 1;
+}
+
+function toTsconfigPathFallback(
+  target: string,
+  baseUrl: string,
+  projectRoot: string,
+): TsconfigPathFallback {
+  const star = target.indexOf("*");
+  if (star < 0) {
+    return { fixed: toViteAliasReplacement(path.resolve(baseUrl, target), projectRoot) };
+  }
+  const head = target.slice(0, star);
+  // path.resolve drops the trailing separator the `*` match follows.
+  const resolvedHead = toViteAliasReplacement(path.resolve(baseUrl, head || "."), projectRoot);
+  return {
+    prefix: head === "" || head.endsWith("/") ? `${resolvedHead}/` : resolvedHead,
+    suffix: target.slice(star + 1),
+  };
 }
 
 function hasZeroOrOneAsterisk(value: string): boolean {
@@ -1140,15 +1212,36 @@ function materializeTsconfigPathAliases(
 ): MaterializedTsconfigPathAliases {
   const vite: Record<string, string> = {};
   const viteExact: Record<string, string> = {};
+  const viteFallbacks: Record<string, TsconfigPathFallback[]> = {};
+  const viteExactFallbacks: Record<string, TsconfigPathFallback[]> = {};
+  const vitePassThrough: string[] = [];
+  const viteExactPassThrough: string[] = [];
   const sass: SassTsconfigPathAlias[] = [];
 
   for (const [find, rawTargets] of Object.entries(pathsConfig)) {
-    const targets = Array.isArray(rawTargets)
-      ? rawTargets.filter((value): value is string => typeof value === "string")
-      : typeof rawTargets === "string"
-        ? [rawTargets]
-        : [];
-    if (targets.length === 0) continue;
+    // Next.js never resolves a `paths` target to a declaration file
+    // (Turbopack's turbopack-resolve/src/typescript.rs drops them; webpack's
+    // jsconfig-paths-plugin.ts skips them).
+    // Targets are user paths, which may use native separators on Windows.
+    const declaredTargets = (
+      Array.isArray(rawTargets)
+        ? rawTargets.filter((value): value is string => typeof value === "string")
+        : typeof rawTargets === "string"
+          ? [rawTargets]
+          : []
+    ).map((target) => toSlash(target));
+    const targets = declaredTargets.filter((target) => !target.endsWith(".d.ts"));
+    if (targets.length === 0) {
+      // Next.js selects the key before dropping its declaration targets, so a
+      // broader key never handles the specifier (webpack's
+      // jsconfig-paths-plugin.ts then resolves it as written).
+      if (declaredTargets.length > 0) {
+        if (!find.includes("*")) viteExactPassThrough.push(find);
+        else if (isTrailingWildcardPattern(find)) vitePassThrough.push(find.slice(0, -2));
+        if (find.length > 0 && hasZeroOrOneAsterisk(find)) sass.push({ find, replacements: [] });
+      }
+      continue;
+    }
 
     // Sass can preserve the full TypeScript path-mapping contract: exact keys,
     // one `*` anywhere in a pattern, and ordered replacement fallbacks.
@@ -1166,30 +1259,48 @@ function materializeTsconfigPathAliases(
     }
 
     // Vite aliases can only represent exact mappings and the common trailing
-    // `/*` prefix form. Keep the existing first-target materialization for JS
-    // transforms; Sass uses the richer representation above.
+    // `/*` prefix form. The first target becomes the alias replacement, and
+    // every later target becomes an ordered fallback: Next.js tries each target
+    // in order and uses the first that resolves. Sass uses the richer
+    // representation above.
     const target = targets[0]!;
 
     if (find.includes("*") || target.includes("*")) {
-      if (!find.endsWith("/*") || !target.endsWith("/*")) continue;
-      if (find.indexOf("*") !== find.length - 1 || target.indexOf("*") !== target.length - 1) {
-        continue;
-      }
+      if (!isTrailingWildcardPattern(find) || !isTrailingWildcardPattern(target)) continue;
 
       const aliasKey = find.slice(0, -2);
-      const targetDir = target.slice(0, -2);
-      if (!aliasKey || !targetDir) continue;
-
-      const replacement = path.resolve(baseUrl, targetDir);
-      vite[aliasKey] = toViteAliasReplacement(replacement, projectRoot);
+      vite[aliasKey] = toViteAliasReplacement(
+        path.resolve(baseUrl, target.slice(0, -2)),
+        projectRoot,
+      );
+      // Like the `*` key, a target substitutes the match only where it has a
+      // `*` itself, so fixed targets stay in order too.
+      const fallbacks = targets
+        .slice(1)
+        .map((value) => toTsconfigPathFallback(value, baseUrl, projectRoot));
+      if (fallbacks.length > 0) viteFallbacks[aliasKey] = fallbacks;
       continue;
     }
 
-    const replacement = path.resolve(baseUrl, target);
-    viteExact[find] = toViteAliasReplacement(replacement, projectRoot);
+    // An exact key has no `*` match, so its targets are fixed paths (a literal
+    // `*` in one stays as written).
+    viteExact[find] = toViteAliasReplacement(path.resolve(baseUrl, target), projectRoot);
+    const fallbacks = targets.slice(1).map((value) => ({
+      fixed: toViteAliasReplacement(path.resolve(baseUrl, value), projectRoot),
+    }));
+    if (fallbacks.length > 0) viteExactFallbacks[find] = fallbacks;
   }
 
-  return { vite, viteExact, sass };
+  return {
+    vite,
+    viteExact,
+    viteFallbacks,
+    viteExactFallbacks,
+    vitePassThrough,
+    viteExactPassThrough,
+    sass,
+    declaredKeys: Object.keys(pathsConfig),
+  };
 }
 
 function toViteAliasReplacement(absolutePath: string, projectRoot: string): string {
@@ -1244,32 +1355,42 @@ function resolveSwcHelpersAlias(root: string): string | undefined {
 function loadTsconfigPathAliases(
   configPath: string,
   projectRoot: string,
-  seen = new Set<string>(),
+  activeConfigs = new Set<string>(),
 ): MaterializedTsconfigPathAliases {
   const normalizedPath = tryRealpathSync(configPath) ?? configPath;
-  if (seen.has(normalizedPath)) return { vite: {}, viteExact: {}, sass: [] };
-  seen.add(normalizedPath);
+  // `activeConfigs` holds only the configs on the current `extends` chain, so
+  // it breaks cycles while a config shared by several parents (`[B, C]` both
+  // extending `D`) is still applied through each of them.
+  if (activeConfigs.has(normalizedPath)) return emptyTsconfigPathAliases();
+  activeConfigs.add(normalizedPath);
+  try {
+    return readTsconfigPathAliases(normalizedPath, projectRoot, activeConfigs);
+  } finally {
+    activeConfigs.delete(normalizedPath);
+  }
+}
 
+function readTsconfigPathAliases(
+  normalizedPath: string,
+  projectRoot: string,
+  activeConfigs: Set<string>,
+): MaterializedTsconfigPathAliases {
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(normalizedPath, "utf-8"));
   } catch {
-    return { vite: {}, viteExact: {}, sass: [] };
+    return emptyTsconfigPathAliases();
   }
-  if (!parsed) return { vite: {}, viteExact: {}, sass: [] };
+  if (!parsed) return emptyTsconfigPathAliases();
 
-  let aliases: MaterializedTsconfigPathAliases = { vite: {}, viteExact: {}, sass: [] };
+  let aliases = emptyTsconfigPathAliases();
   // `extends` may be a string or (TypeScript 5.0+) an array; iterate parents in
   // order so later entries override earlier ones (matching Next.js).
   for (const extendsSpecifier of normalizeTsconfigExtends(parsed.extends)) {
     const extendedPath = resolveTsconfigExtends(normalizedPath, extendsSpecifier);
     if (extendedPath) {
-      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, seen);
-      aliases = {
-        vite: { ...aliases.vite, ...parent.vite },
-        viteExact: { ...aliases.viteExact, ...parent.viteExact },
-        sass: mergeSassTsconfigPathAliases(aliases.sass, parent.sass),
-      };
+      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, activeConfigs);
+      aliases = mergeTsconfigPathAliases(aliases, parent);
     }
   }
 
@@ -1283,10 +1404,50 @@ function loadTsconfigPathAliases(
   const resolvedBaseUrl = path.resolve(path.dirname(normalizedPath), baseUrl);
 
   const own = materializeTsconfigPathAliases(pathsConfig, resolvedBaseUrl, projectRoot);
+  return mergeTsconfigPathAliases(aliases, own);
+}
+
+function mergeTsconfigPathAliases(
+  base: MaterializedTsconfigPathAliases,
+  override: MaterializedTsconfigPathAliases,
+): MaterializedTsconfigPathAliases {
+  // A key `override` declares replaces the inherited key entirely (targets,
+  // fallbacks and Sass entry), even when it materializes nothing itself, e.g.
+  // when all of its targets are declaration files.
+  const declared = new Set(override.declaredKeys);
+  const declaredPrefixes = new Set(
+    override.declaredKeys.filter(isTrailingWildcardPattern).map((find) => find.slice(0, -2)),
+  );
+  const withoutKeys = <T>(record: Record<string, T>, keys: ReadonlySet<string>) =>
+    Object.fromEntries(Object.entries(record).filter(([find]) => !keys.has(find)));
   return {
-    vite: { ...aliases.vite, ...own.vite },
-    viteExact: { ...aliases.viteExact, ...own.viteExact },
-    sass: mergeSassTsconfigPathAliases(aliases.sass, own.sass),
+    vite: { ...withoutKeys(base.vite, declaredPrefixes), ...override.vite },
+    viteExact: { ...withoutKeys(base.viteExact, declared), ...override.viteExact },
+    viteFallbacks: {
+      ...withoutKeys(base.viteFallbacks, declaredPrefixes),
+      ...override.viteFallbacks,
+    },
+    viteExactFallbacks: {
+      ...withoutKeys(base.viteExactFallbacks, declared),
+      ...override.viteExactFallbacks,
+    },
+    vitePassThrough: [
+      ...new Set([
+        ...base.vitePassThrough.filter((find) => !declaredPrefixes.has(find)),
+        ...override.vitePassThrough,
+      ]),
+    ],
+    viteExactPassThrough: [
+      ...new Set([
+        ...base.viteExactPassThrough.filter((find) => !declared.has(find)),
+        ...override.viteExactPassThrough,
+      ]),
+    ],
+    sass: mergeSassTsconfigPathAliases(
+      base.sass.filter((alias) => !declared.has(alias.find)),
+      override.sass,
+    ),
+    declaredKeys: [...new Set([...base.declaredKeys, ...override.declaredKeys])],
   };
 }
 
@@ -1372,14 +1533,16 @@ function sortTsconfigAliasesBySpecificity(aliases: Record<string, string>): Reco
 function resolveTsconfigAliases(
   projectRoot: string,
   configuredPath?: string,
+  // Re-read the config files instead of using (and then replace) the cache.
+  fresh = false,
 ): ResolvedTsconfigPathAliases {
   const configPath = configuredPath ? path.resolve(projectRoot, configuredPath) : undefined;
   const cacheKey = configPath ?? projectRoot;
-  if (_tsconfigAliasCache.has(cacheKey)) {
+  if (!fresh && _tsconfigAliasCache.has(cacheKey)) {
     return _tsconfigAliasCache.get(cacheKey)!;
   }
 
-  let aliases: ResolvedTsconfigPathAliases = { vite: {}, viteExact: {}, sass: [] };
+  let aliases: ResolvedTsconfigPathAliases = emptyTsconfigPathAliases();
   for (const candidate of configPath
     ? [configPath]
     : TSCONFIG_FILES.map((name) => path.join(projectRoot, name))) {
@@ -1439,21 +1602,57 @@ function isStylesheetImporter(importer: string | undefined): boolean {
  * including for `import "@/styles/globals.css"` from a layout), and Vite's
  * glob/dynamic-import transforms — which require blind prefix replacement
  * because their patterns never exist on disk — keep working.
+ *
+ * `fallbacks` are the key's later `paths` targets. Like Next.js, when the
+ * alias replacement doesn't resolve, each fallback replaces it in order and
+ * the first that resolves wins.
  */
-// `ResolverFunction` is typed with rolldown's synchronous resolveId signature,
-// but the alias plugin awaits resolver results, so an async resolver is fine —
-// hence the cast.
-const tsconfigAliasCustomResolver = async function (
-  this: { resolve: ResolveFromImporter },
-  updatedId: string,
-  importer: string | undefined,
-  options?: { skipSelf?: boolean },
-) {
-  if (isStylesheetImporter(importer)) return null;
-  // Mirror the alias plugin's default resolution for every other importer.
-  const resolved = await this.resolve(updatedId, importer, { ...options, skipSelf: true });
-  return resolved ?? { id: updatedId };
-} as unknown as ResolverFunction;
+const QUERY_OR_HASH_RE = /[?#]/;
+
+function createTsconfigAliasCustomResolver(
+  replacement: string,
+  fallbacks: readonly TsconfigPathFallback[] = [],
+): ResolverFunction {
+  // `ResolverFunction` is typed with rolldown's synchronous resolveId signature,
+  // but the alias plugin awaits resolver results, so an async resolver is fine —
+  // hence the cast.
+  return async function (
+    this: { resolve: ResolveFromImporter },
+    updatedId: string,
+    importer: string | undefined,
+    options?: { skipSelf?: boolean },
+  ) {
+    if (isStylesheetImporter(importer)) return null;
+    // Mirror the alias plugin's default resolution for every other importer.
+    const resolveOptions = { ...options, skipSelf: true };
+    const resolved = await this.resolve(updatedId, importer, resolveOptions);
+    if (resolved) return resolved;
+    // The alias plugin replaced the matched key with `replacement`, so the
+    // rest of the id is `/` + the part the `*` matched, then any query/hash,
+    // which every candidate keeps (`?raw`, `?url`).
+    if (updatedId.startsWith(replacement)) {
+      const rest = updatedId.slice(replacement.length);
+      const postfixStart = rest.search(QUERY_OR_HASH_RE);
+      const matched = postfixStart < 0 ? rest : rest.slice(0, postfixStart);
+      const postfix = postfixStart < 0 ? "" : rest.slice(postfixStart);
+      for (const fallback of fallbacks) {
+        let candidate: string;
+        if ("fixed" in fallback) candidate = fallback.fixed;
+        else if (matched.startsWith("/")) {
+          candidate = fallback.prefix + matched.slice(1) + fallback.suffix;
+        } else continue;
+        const fallbackResolved = await this.resolve(candidate + postfix, importer, resolveOptions);
+        if (fallbackResolved) return fallbackResolved;
+      }
+    }
+    return { id: updatedId };
+  } as unknown as ResolverFunction;
+}
+
+// A `paths` key whose every target is a declaration file (see
+// `vitePassThrough`): returning null hands the specifier, as written, to the
+// rest of Vite's resolution, after the broader keys this entry shadows.
+const resolveTsconfigPassThrough = (() => null) as unknown as ResolverFunction;
 
 // Vite's alias plugin matching: a RegExp is tested, a string matches the id
 // itself or a path below it.
@@ -1466,6 +1665,12 @@ function aliasFindMatches(find: string | RegExp, id: string): boolean {
   const matches = find.test(id);
   find.lastIndex = lastIndex;
   return matches;
+}
+
+// Vite tests alias finds against the full importee, so an exact key ends at
+// the specifier or before its query/hash (`key?raw`, `key#hash`).
+function exactTsconfigKeyFind(find: string): RegExp {
+  return new RegExp(`^${escapeRegExp(find)}(?=[?#]|$)`);
 }
 
 /**
@@ -1484,27 +1689,59 @@ function buildResolveAliasEntries(
   tsconfigPathAliases: Record<string, string>,
   tsconfigExactPathAliases: Record<string, string>,
   explicitAliases: Record<string, string>,
+  tsconfigPathFallbacks: Record<string, TsconfigPathFallback[]> = {},
+  tsconfigExactPathFallbacks: Record<string, TsconfigPathFallback[]> = {},
+  tsconfigPassThrough: readonly string[] = [],
+  tsconfigExactPassThrough: readonly string[] = [],
 ): Alias[] {
-  const exactEntries: Alias[] = Object.entries(tsconfigExactPathAliases)
-    .filter(([find]) => !Object.hasOwn(explicitAliases, find))
-    .map(([find, replacement]) => ({
-      find: new RegExp(`^${escapeRegExp(find)}$`),
-      replacement,
-      customResolver: tsconfigAliasCustomResolver,
-    }));
+  const exactEntries: Alias[] = [
+    ...Object.entries(tsconfigExactPathAliases)
+      .filter(([find]) => !Object.hasOwn(explicitAliases, find))
+      .map(([find, replacement]) => ({
+        find: exactTsconfigKeyFind(find),
+        replacement,
+        customResolver: createTsconfigAliasCustomResolver(
+          replacement,
+          tsconfigExactPathFallbacks[find],
+        ),
+      })),
+    ...tsconfigExactPassThrough
+      .filter((find) => !Object.hasOwn(explicitAliases, find))
+      .map((find) => ({
+        find: exactTsconfigKeyFind(find),
+        replacement: find,
+        customResolver: resolveTsconfigPassThrough,
+      })),
+  ];
+  const passThrough = new Set(tsconfigPassThrough);
   return [
     ...exactEntries,
     ...Object.entries(aliasMap).map(([find, replacement]) =>
-      Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
-        ? { find, replacement, customResolver: tsconfigAliasCustomResolver }
-        : { find, replacement },
+      passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
+        ? {
+            // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
+            // `foo`, which a string find would also match.
+            find: new RegExp(`^${escapeRegExp(find)}/`),
+            replacement: `${find}/`,
+            customResolver: resolveTsconfigPassThrough,
+          }
+        : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+          ? {
+              find,
+              replacement,
+              customResolver: createTsconfigAliasCustomResolver(
+                replacement,
+                tsconfigPathFallbacks[find],
+              ),
+            }
+          : { find, replacement },
     ),
   ];
 }
 
 // Vite 8 logs a deprecation warning when `resolve.alias` contains a
 // `customResolver`. vinext uses one deliberately (see
-// `tsconfigAliasCustomResolver`): the aliases must stay in `resolve.alias`
+// `createTsconfigAliasCustomResolver`): the aliases must stay in `resolve.alias`
 // for Vite's glob/dynamic-import transforms and internal resolvers, but must
 // not apply inside stylesheet resolution — and only a `customResolver` can
 // observe the importer there. Filter the warning so every project with
@@ -1996,8 +2233,10 @@ function createServerEnvironmentFileNameResolver(
 
 export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const internalOptions = options as InternalVinextOptions;
-  const { supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding } =
-    assertSupportedViteVersion();
+  const {
+    supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
+    supportsTopLevelTsconfig: canPassTsconfigToVite,
+  } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
   const reservedDevCliInvocation = reserveViteCliDevInvocation();
@@ -2006,6 +2245,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     (output) => output !== undefined,
   );
   let root: string;
+  const projectReactViewTransitionExports = new Map<
+    "default" | "react-server",
+    ReadonlySet<ViewTransitionApiName>
+  >();
   let pagesDir: string;
   let canonicalPagesDir: string;
   let appDir: string;
@@ -2015,6 +2258,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
+  // Set while the TypeScript version warning may still apply: Next's dev
+  // server checks again when the first TypeScript file or tsconfig appears.
+  let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
   let middlewarePath: string | null = null;
   let canonicalMiddlewarePath: string | null = null;
   let instrumentationPath: string | null = null;
@@ -2067,6 +2313,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let registerNodeOpenTelemetryLoader = false;
   let pagesTsconfigAliases: Record<string, string> = {};
   let pagesTsconfigExactAliases: Record<string, string> = {};
+  // The config Next.js reads compiler options from (build/load-jsconfig.ts).
+  let nextTsconfig: NextTsconfig | null = null;
+  let loadNextTsconfigForRoot: (() => NextTsconfig) | null = null;
+  let tsconfigPathAliasesChanged: (() => boolean) | null = null;
   let pagesBundledPackages = new Set<string>();
   let isServeCommand = false;
   let buildEmptyOutDir: boolean | undefined;
@@ -2895,16 +3145,65 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         });
       },
     },
+    {
+      // Fetch forbids TRACE, TRACK and CONNECT, so the dev handlers would
+      // throw building their Request. Carry them under a stand-in method that
+      // route handler dispatch answers with 405. workerd receives TRACE itself.
+      name: "vinext:dev-fetch-forbidden-method",
+      apply: "serve",
+      enforce: "pre",
+      configureServer(server) {
+        if (!hasAppDir || hasCloudflarePlugin) return;
+        server.middlewares.use((req, _res, next) => {
+          req.method = toFetchRequestMethod(req.method);
+          next();
+        });
+      },
+    },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
-    // Vite 8+ supports this natively via resolve.tsconfigPaths.
+    // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
+    // it reads the config vinext passes as Vite's `tsconfig`. This restarts
+    // dev when that config changes in a way vinext or Vite only reads at
+    // startup.
+    createNextTsconfigWatchPlugin({
+      current: () => nextTsconfig,
+      load: () => loadNextTsconfigForRoot?.() ?? null,
+      pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
+    }),
     createStyledJsxPlugin(earlyBaseDir),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,
     // React Fast Refresh + JSX transform for client components.
     reactPluginPromise,
+    // Next.js inlines `process.env.NEXT_RUNTIME` with webpack's DefinePlugin,
+    // which skips dependencies in branches the constant makes unreachable, so
+    // `if (process.env.NEXT_RUNTIME === "nodejs") ... else require("x")` never
+    // resolves `x`. vite-plugin-commonjs hoists every require() to a top-level
+    // import before Vite's define runs, so fold those comparisons first. The
+    // values match the `process.env.NEXT_RUNTIME` defines set above and in
+    // `vinext:compiler-define-server`.
+    {
+      name: "vinext:next-runtime-fold",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { include: /\.[cm]?[jt]sx?(?:\?|$)/, exclude: /\/node_modules\// },
+          code: /\bNEXT_RUNTIME\b/,
+        },
+        handler(code, id) {
+          const isClient =
+            this.environment.name === "client" || this.environment.config.consumer === "client";
+          return replaceConsumerEnvironmentConditions(
+            code,
+            { nextRuntime: isClient ? "" : "nodejs" },
+            id,
+          );
+        },
+      },
+    },
     // Next.js ignores requests without any statically known path component
     // during graph analysis and leaves a deterministic runtime failure.
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
@@ -2930,6 +3229,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // files actually loaded through a bundled SSR graph are converted on
     // demand instead of requiring Vite's environment-wide dependency crawl.
     commonJsPlugin,
+    // Keep a converted module's hashbang and directives ahead of the blocks
+    // vite-plugin-commonjs prepends. Runs right after it.
+    commonJsProloguePlugin,
     {
       name: "vinext:global-not-found-css-isolation",
       apply: "build",
@@ -3133,6 +3435,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const userResolve = config.resolve as UserResolveConfigWithTsconfigPaths | undefined;
         let tsconfigPathAliases: Record<string, string> = {};
         let tsconfigExactPathAliases: Record<string, string> = {};
+        let tsconfigPathFallbacks: Record<string, TsconfigPathFallback[]> = {};
+        let tsconfigExactPathFallbacks: Record<string, TsconfigPathFallback[]> = {};
+        let tsconfigPassThrough: string[] = [];
+        let tsconfigExactPassThrough: string[] = [];
         let sassTsconfigPathAliases: SassTsconfigPathAlias[] = [];
         const swcHelpersAlias = resolveSwcHelpersAlias(root);
 
@@ -3157,12 +3463,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveProjectDir(earlyDotenv.dir, config.resolve?.preserveSymlinks))
         ) {
           // Values the early pass read from another directory must not shadow
-          // this envDir's. Variables set before vinext loaded stay.
-          for (const [key, value] of Object.entries(earlyDotenv.env)) {
-            if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
-          }
+          // this envDir's. Variables set before vinext loaded stay. Unloading
+          // also forgets them, so a later runtime assignment isn't taken for one.
+          unloadDotenv();
           earlyDotenv = undefined;
         }
+        if (configHookLoadedDotenv && env.command === "serve" && !env.isPreview) {
+          // Vite restarts the dev server when a .env file or the envDir
+          // changes, running this hook again. Like @next/env on a reload, drop
+          // everything loaded from dotenv files so far (including the early
+          // pass's and the CLI's), or it would shadow the new values as if set
+          // before vinext loaded. Dotenv is process-global: other dev servers
+          // in this process share what this one loads.
+          unloadDotenv();
+        }
+        configHookLoadedDotenv = true;
         if (envDir) loadDotenv({ root: envDir, mode });
         // Build output always receives production defines. Preserve the
         // explicit NODE_ENV=test config-time behavior supported by the previous
@@ -3280,6 +3595,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
           }
+          if (env?.isPreview !== true && !internalOptions.__skipBuildLifecycle) {
+            // Like next build and next dev (not next start, so `vite preview`
+            // skips it). The nested hybrid Pages build skips it too, since the
+            // main build already printed it.
+            const pageFileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+            typeScriptVersionCheck = {
+              root,
+              tsconfigPath: nextConfig.typescript.tsconfigPath,
+              intentDirs: [hasPagesDir ? pagesDir : null, hasAppDir ? appDir : null].filter(
+                (dir): dir is string => dir !== null,
+              ),
+              isPageFile: (filePath) => pageFileMatcher.isPageFile(filePath),
+            };
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
+          }
         }
         if (rscPluginPromise) {
           // Like Next.js, closure arguments of Server Actions and "use cache"
@@ -3305,17 +3639,56 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ? nextConfig.typescript.tsconfigPath
             : undefined
           : undefined;
-        const resolvedTsconfigAliases = resolveTsconfigAliases(root, configuredTsconfigPath);
+        // Next.js reads compiler options from one config: typescript.tsconfigPath
+        // (else tsconfig.json) when it exists, else jsconfig.json
+        // (build/load-jsconfig.ts). `paths` come from that config too.
+        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
+        nextTsconfig = loadNextTsconfigForRoot();
+        const aliasesFor = (selected: NextTsconfig, fresh?: boolean) =>
+          resolveTsconfigAliases(root, selected.configPath ?? configuredTsconfigPath, fresh);
+        const resolvedTsconfigAliases = aliasesFor(nextTsconfig);
         tsconfigPathAliases = resolvedTsconfigAliases.vite;
         tsconfigExactPathAliases = resolvedTsconfigAliases.viteExact;
+        tsconfigPathFallbacks = resolvedTsconfigAliases.viteFallbacks;
+        tsconfigExactPathFallbacks = resolvedTsconfigAliases.viteExactFallbacks;
+        tsconfigPassThrough = resolvedTsconfigAliases.vitePassThrough;
+        tsconfigExactPassThrough = resolvedTsconfigAliases.viteExactPassThrough;
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Vite's native option discovers tsconfig.json and cannot receive Next's
-        // typescript.tsconfigPath. Only auto-enable it for the default config;
-        // an explicit user resolve.tsconfigPaths value remains untouched.
+        // Vite discovers only tsconfig.json, so any other selected config is
+        // passed as Vite's top-level `tsconfig`, which its native
+        // resolve.tsconfigPaths (paths and baseUrl) and transforms read. An
+        // explicit user `tsconfig` or resolve.tsconfigPaths value remains
+        // untouched. Vite before 8.3 has no `tsconfig` option, so there only
+        // the materialized `paths` aliases apply.
+        const nextTsconfigForVite =
+          canPassTsconfigToVite &&
+          config.tsconfig === undefined &&
+          nextTsconfig.configPath !== null &&
+          nextTsconfig.configPath !== path.join(root, "tsconfig.json")
+            ? nextTsconfig.configPath
+            : undefined;
+        // With a configured tsconfigPath and no file to read, Next.js reads no
+        // config, while Vite would discover tsconfig.json. Before Vite 8.3,
+        // native discovery would read tsconfig.json in place of any
+        // configured path.
         const shouldAutoEnableNativeTsconfigPaths =
-          userResolve?.tsconfigPaths === undefined && configuredTsconfigPath === undefined;
+          userResolve?.tsconfigPaths === undefined &&
+          (configuredTsconfigPath === undefined ||
+            (canPassTsconfigToVite && nextTsconfig.configPath !== null));
+        // Refreshes the alias cache for the config selected now, so a dev
+        // restart reads the edited paths, and compares with the latest state
+        // so every transition is seen.
+        let tsconfigAliasesSnapshot = JSON.stringify(resolvedTsconfigAliases);
+        tsconfigPathAliasesChanged = () => {
+          const next = JSON.stringify(
+            aliasesFor(loadNextTsconfig(root, configuredTsconfigPath), true),
+          );
+          const changed = next !== tsconfigAliasesSnapshot;
+          tsconfigAliasesSnapshot = next;
+          return changed;
+        };
 
         // tsconfig-derived alias entries carry a customResolver, which Vite 8
         // reports as deprecated during config resolution. Filter that warning
@@ -3324,7 +3697,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // from deep-cloning the logger and flattening its hasWarned getter.
         if (
           Object.keys(tsconfigPathAliases).length > 0 ||
-          Object.keys(tsconfigExactPathAliases).length > 0
+          Object.keys(tsconfigExactPathAliases).length > 0 ||
+          tsconfigPassThrough.length > 0 ||
+          tsconfigExactPassThrough.length > 0
         ) {
           config.customLogger = suppressAliasCustomResolverDeprecationWarning(
             config.customLogger ??
@@ -3351,6 +3726,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : randomBytes(16).toString("hex");
         }
         fileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+        // Next checks from next build and next dev, not next start, so
+        // `vite preview` of a built app skips it.
+        if (nextConfig.nextScriptWorkers && env?.isPreview !== true) {
+          assertPartytownInstalled(root);
+        }
         globalNotFoundCssIsolationPath =
           env?.command === "build" && nextConfig.globalNotFound
             ? findFileWithExts(appDir, "global-not-found", fileMatcher)
@@ -3963,6 +4343,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
 
         const viteConfig: UserConfig = {
+          ...(nextTsconfigForVite ? { tsconfig: nextTsconfigForVite } : {}),
           // Vite resolves `root` after every config hook. Hand it the root
           // resolved above, so a later plugin enabling resolve.preserveSymlinks
           // cannot leave Vite on the symlinked path while vinext uses the real one.
@@ -4189,18 +4570,29 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // Materialize simple tsconfig/jsconfig path aliases into resolve.alias
             // so Vite can transform import.meta.glob("@/...") and import(`@/...`).
             // tsconfig-derived entries carry a customResolver that keeps them out
-            // of stylesheet resolution (see tsconfigAliasCustomResolver).
+            // of stylesheet resolution (see createTsconfigAliasCustomResolver).
             alias: [
               ...userAliasEntries,
               ...buildResolveAliasEntries(
                 {
                   ...(swcHelpersAlias ? { "@swc/helpers/_": swcHelpersAlias } : {}),
-                  ...tsconfigPathAliases,
+                  // Pass-through keys shadow the broader keys they're more
+                  // specific than, so they sort in with them.
+                  ...(tsconfigPassThrough.length > 0
+                    ? sortTsconfigAliasesBySpecificity({
+                        ...tsconfigPathAliases,
+                        ...Object.fromEntries(tsconfigPassThrough.map((find) => [find, find])),
+                      })
+                    : tsconfigPathAliases),
                   ...tsconfigOverridingAliases,
                 },
                 tsconfigPathAliases,
                 tsconfigExactPathAliases,
                 tsconfigOverridingAliases,
+                tsconfigPathFallbacks,
+                tsconfigExactPathFallbacks,
+                tsconfigPassThrough,
+                tsconfigExactPassThrough,
               ),
             ],
             // Dedupe React packages to prevent dual-instance errors.
@@ -4270,14 +4662,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ...(nextConfig.assetPrefix || nextConfig.deploymentId
             ? {
                 experimental: {
+                  // Vite also calls this for public/ files (e.g. `url(/icon.svg)`
+                  // in CSS). Those are not emitted under `_next/static`, and
+                  // Next.js never applies `assetPrefix` or `?dpl=` to them:
+                  // return undefined so Vite keeps its `base + url` default.
                   renderBuiltUrl: (filename: string, context) =>
-                    renderVinextBuiltUrl(
-                      filename,
-                      nextConfig.assetPrefix,
-                      nextConfig.deploymentId,
-                      context.hostType,
-                      context.hostId,
-                    ),
+                    context.type === "public"
+                      ? undefined
+                      : renderVinextBuiltUrl(
+                          filename,
+                          nextConfig.assetPrefix,
+                          nextConfig.deploymentId,
+                          context.hostType,
+                          context.hostId,
+                        ),
                 },
               }
             : {}),
@@ -4460,14 +4858,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // vite-plugin-commonjs's pre-bundle plugin runs in this optimizer.
             // The alias plugin would inline excluded shims into App Router deps.
             plugins: hasAppDir
-              ? [commonJsEsmFacadeOptimizeDepsPlugin]
-              : [depOptimizeAliasPlugin, commonJsEsmFacadeOptimizeDepsPlugin],
+              ? [commonJsProloguePlugin, commonJsEsmFacadeOptimizeDepsPlugin]
+              : [
+                  depOptimizeAliasPlugin,
+                  commonJsProloguePlugin,
+                  commonJsEsmFacadeOptimizeDepsPlugin,
+                ],
           },
         };
         pagesOptimizeEntries = !hasAppDir
           ? [
               ...(hasPagesDir
-                ? [toRelativeFileEntry(root, pagesDir) + "/**/*.{tsx,ts,jsx,js}"]
+                ? routeSourceOptimizeEntries(toRelativeFileEntry(root, pagesDir))
                 : []),
               ...[instrumentationPath, instrumentationClientPath].flatMap((entry) =>
                 entry ? [toRelativeFileEntry(root, entry)] : [],
@@ -4495,7 +4897,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // "Invalid hook call" from duplicate React instances).
           // The entries must be relative to the project root.
           const relAppDir = path.relative(root, appDir);
-          const appEntries = [`${relAppDir}/**/*.{tsx,ts,jsx,js}`];
+          const appEntries = routeSourceOptimizeEntries(relAppDir);
           const explicitInstrumentationEntries = [
             instrumentationPath,
             instrumentationClientPath,
@@ -4505,7 +4907,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // rsc. Without these, each dependency only pages/ imports is found on
           // the first request for its page, re-optimizing and reloading.
           const ssrAndClientOptimizeEntries = hasPagesDir
-            ? [...optimizeEntries, toRelativeFileEntry(root, pagesDir) + "/**/*.{tsx,ts,jsx,js}"]
+            ? [
+                ...optimizeEntries,
+                ...routeSourceOptimizeEntries(toRelativeFileEntry(root, pagesDir)),
+              ]
             : optimizeEntries;
           const additionalRscOptimizeIncludes: string[] = [];
           if (
@@ -5164,6 +5569,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveAssetsDir(nextConfig.assetPrefix ?? ""),
           };
           assertNoPublicDirAssetConflict(publicDirConflictOptions);
+
+          if (hasPagesDir) {
+            const [pageRoutes, apiRoutes] = await Promise.all([
+              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+            ]);
+            assertNoPublicPageConflicts({
+              publicDir: config.publicDir === "" ? null : config.publicDir,
+              pagesDir,
+              pageFiles: [
+                ...[...pageRoutes, ...apiRoutes].map((route) => route.filePath),
+                ...["_app", "_document", "_error"].flatMap(
+                  (name) => findRouteFileWithExts(pagesDir, name, fileMatcher) ?? [],
+                ),
+              ],
+              stripExtension: (file) => fileMatcher.stripExtension(file),
+            });
+          }
         }
 
         // When the user sets `ssr.external: true`, strip React entries from
@@ -5609,7 +6032,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               crossOrigin: nextConfig?.crossOrigin ?? "",
             };
             const ssrManifest: Record<string, string[]> = {};
-            const appFilePath = findFileWithExts(pagesDir, "_app", fileMatcher);
+            const appFilePath = findRouteFileWithExts(pagesDir, "_app", fileMatcher);
             const pagesRoutes = await pagesRouter(
               pagesDir,
               nextConfig?.pageExtensions,
@@ -5659,7 +6082,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ) {
             recordServerEntryLoad(this.environment?.name, id);
             const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
-            const metaRoutes = scanMetadataFiles(appDir);
+            const metaRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
             const hasServerActions = await resolveHasServerActions(this.environment.config);
             // Check for global-error.tsx at app root
             const globalErrorPath = findFileWithExts(appDir, "global-error", fileMatcher);
@@ -6467,7 +6890,8 @@ export const loadServerActionClient = ${
     mdxConfigProxyPlugin,
     createCssModuleImportCompatibilityPlugin({ compiledMdx: true }),
     // Shim React canary/experimental APIs (ViewTransition, addTransitionType)
-    // that exist in Next.js's bundled React canary but not in stable React 19.
+    // that exist in Next.js's bundled React canary but not in a React that
+    // predates them (React 19.2 exports both).
     // Provides graceful no-op fallbacks so projects using these APIs degrade
     // instead of crashing with "does not provide an export named 'ViewTransition'".
     {
@@ -6506,6 +6930,27 @@ export const loadServerActionClient = ${
           code: /import\s*\{[^}]*(ViewTransition|addTransitionType)[^}]*\}\s*from\s*['"]react['"]/,
         },
         handler(code) {
+          // A React that exports both APIs needs no shim. The rewrite would only
+          // cost exports: in dev, Vite cannot interop the shim's
+          // `export * from "react"` against React's CommonJS build on the
+          // server, so `Suspense` imported beside `ViewTransition` was undefined.
+          // The RSC environment resolves React's `react-server` entry, which has
+          // `ViewTransition` but no `addTransitionType`: keep the shim for the
+          // names this module imports that its React lacks.
+          const condition = this.environment.config.resolve.conditions.includes("react-server")
+            ? "react-server"
+            : "default";
+          let exported = projectReactViewTransitionExports.get(condition);
+          if (!exported) {
+            exported = reactViewTransitionExports(root, condition);
+            projectReactViewTransitionExports.set(condition, exported);
+          }
+          const requested = new Set<ViewTransitionApiName>();
+          for (const match of code.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]react['"]/g)) {
+            if (/\bViewTransition\b/.test(match[1])) requested.add("ViewTransition");
+            if (/\baddTransitionType\b/.test(match[1])) requested.add("addTransitionType");
+          }
+          if ([...requested].every((name) => exported.has(name))) return null;
           // Rewrite all `from "react"` / `from 'react'` to use the canary shim.
           // This is safe because the virtual module re-exports everything from
           // react, so non-canary imports continue to work.
@@ -6948,6 +7393,13 @@ export const loadServerActionClient = ${
         }
 
         server.watcher.on("add", (filePath: string) => {
+          if (typeScriptVersionCheck && isTypeScriptIntentFile(filePath, typeScriptVersionCheck)) {
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
+          }
           invalidatePagesModuleDependencies(filePath, "create");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, true);
@@ -7353,7 +7805,8 @@ export const loadServerActionClient = ${
                       : undefined;
 
                 logRequest({
-                  method: req.method ?? "GET",
+                  // Log TRACE, not the stand-in a Fetch Request carries it as.
+                  method: fromFetchRequestMethod(req.method ?? "GET"),
                   url,
                   status: res.statusCode,
                   totalMs,
@@ -7653,7 +8106,7 @@ export const loadServerActionClient = ${
               // SSR read req directly). The pipeline only needs the body when
               // proxying external rewrites; that case is handled via
               // proxyNodeReqExternal in pipelineDeps below.
-              const method = req.method ?? "GET";
+              const method = toFetchRequestMethod(req.method) ?? "GET";
               const webRequest = new Request(new URL(routeUrl, requestOrigin), {
                 method,
                 headers: nodeRequestHeaders,
@@ -7703,7 +8156,7 @@ export const loadServerActionClient = ${
                         );
                       }
                       const middlewareRequest = new Request(middlewareRequestUrl, {
-                        method: req.method,
+                        method: toFetchRequestMethod(req.method),
                         headers: nodeRequestHeaders,
                         signal: webRequest.signal,
                       });
@@ -7815,7 +8268,7 @@ export const loadServerActionClient = ${
                   const devAppRoutes = await getDevAppRoutes();
                   return matchAppRoute(apiUrl, devAppRoutes);
                 },
-                matchPageRoute: (resolvedPathname, request) => {
+                matchPageRoute: (resolvedPathname, request, excludedPatterns) => {
                   const routeUrl = nextConfig?.i18n
                     ? resolvePagesI18nRequest(
                         resolvedPathname,
@@ -7826,7 +8279,13 @@ export const loadServerActionClient = ${
                         nextConfig.trailingSlash ?? false,
                       ).url
                     : resolvedPathname;
-                  const m = matchRoute(routeUrl, devPageRoutes);
+                  const m = excludedPatterns
+                    ? matchRouteWithTrieRawPathnameExcluding(
+                        routeUrl,
+                        devPageRoutes,
+                        excludedPatterns,
+                      )
+                    : matchRoute(routeUrl, devPageRoutes);
                   return m
                     ? {
                         route: {
@@ -7842,7 +8301,9 @@ export const loadServerActionClient = ${
                 // body-less; this override builds a proper request using the
                 // pipeline's current headers (post-middleware) + Node req body.
                 proxyExternal: async (currentRequest: Request, externalUrl: string) => {
-                  const externalMethod = req.method ?? "GET";
+                  // fetch() can't send TRACE; proxyExternalRequest answers
+                  // its stand-in with 405.
+                  const externalMethod = toFetchRequestMethod(req.method) ?? "GET";
                   const hasBody = externalMethod !== "GET" && externalMethod !== "HEAD";
                   const externalInit: RequestInit & { duplex?: string } = {
                     method: externalMethod,
@@ -7915,236 +8376,313 @@ export const loadServerActionClient = ${
                 // handleApi and renderPage are omitted — pipeline emits intents
               };
 
-              const pipelineResult = await runPagesRequest(webRequest, pipelineDeps);
-
-              if (pipelineResult.type === "response") {
-                await writeWebResponseToNodeRes(res, pipelineResult.response);
-                return;
-              }
-
-              if (pipelineResult.type === "next") {
-                return next();
-              }
-
-              // `handled` means an adapter wrote the response directly, including
-              // Vite's filesystem middleware for rewritten public/static files.
-              if (pipelineResult.type === "handled") {
-                return;
-              }
-
-              // For render/api intents: flush staged middleware headers and
-              // apply request header mutations before calling SSR/API handlers.
-              const forEachStagedHeader = (visit: (key: string, value: string) => void) => {
-                for (const [key, value] of Object.entries(pipelineResult.stagedHeaders)) {
-                  if (Array.isArray(value)) {
-                    for (const item of value) visit(key, item);
-                  } else {
-                    visit(key, value);
-                  }
+              const handlePipelineResult = async (
+                pipelineResult: PagesPipelineResult,
+              ): Promise<void> => {
+                if (pipelineResult.type === "response") {
+                  await writeWebResponseToNodeRes(res, pipelineResult.response);
+                  return;
                 }
-              };
 
-              const flushStagedHeaders = () => {
-                forEachStagedHeader((key, value) => res.appendHeader(key, value));
-              };
+                if (pipelineResult.type === "next") {
+                  return next();
+                }
 
-              // Apply post-middleware request headers to req.headers so the
-              // SSR/API handler sees middleware-modified cookies/headers.
-              const flushRequestHeaders = () => {
-                applyRequestHeadersToNodeRequest(pipelineResult.requestHeaders);
-              };
+                // `handled` means an adapter wrote the response directly, including
+                // Vite's filesystem middleware for rewritten public/static files.
+                if (pipelineResult.type === "handled") {
+                  return;
+                }
 
-              const forwardInternalApiRewriteToApp = (apiUrl: string) => {
-                const responseHeaders: [string, string][] = [];
-                forEachStagedHeader((key, value) => responseHeaders.push([key, value]));
-                const requestHeaders = new Headers();
-                encodeMiddlewareRequestHeaders(requestHeaders, pipelineResult.requestHeaders);
+                // For render/api intents: flush staged middleware headers and
+                // apply request header mutations before calling SSR/API handlers.
+                const forEachStagedHeader = (visit: (key: string, value: string) => void) => {
+                  for (const [key, value] of Object.entries(pipelineResult.stagedHeaders)) {
+                    if (Array.isArray(value)) {
+                      for (const item of value) visit(key, item);
+                    } else {
+                      visit(key, value);
+                    }
+                  }
+                };
 
-                // The Pages pipeline already ran middleware and evaluated the
-                // fallback rule against its request-header overrides. Carry
-                // both pieces of state into the App RSC plugin: reapplying the
-                // rule from the original request can lose its has/missing
-                // match, while mutating req.url would lose the public URL that
-                // App route handlers expose through request.url.
-                flushRequestHeaders();
-                setForwardedMiddlewareContext(
-                  req,
-                  devForwardedMiddlewareContextKey,
-                  JSON.stringify({
-                    h: responseHeaders,
-                    q: [...requestHeaders],
-                    s: pipelineResult.middlewareStatus ?? null,
-                    r: apiUrl,
-                  }),
-                );
-              };
+                const flushStagedHeaders = () => {
+                  forEachStagedHeader((key, value) => res.appendHeader(key, value));
+                };
 
-              if (pipelineResult.type === "api") {
-                const devApiRoutes = await getDevApiRoutes();
-                // Only flush staged middleware headers / mutate req.headers when a
-                // pages API route actually matches — mirroring the original
-                // `if (apiMatch)` gate. On a miss we must NOT touch res or req.headers
-                // before falling through to next(): an unconditional flushRequestHeaders()
-                // deletes all req.headers and repopulates them from the body-less pipeline
-                // request, wiping the hybrid app+pages middleware context
-                // (VINEXT_MW_CTX_HEADER) that the app RSC plugin reads.
-                const apiMatch = matchRoute(pipelineResult.apiUrl, devApiRoutes);
-                if (apiMatch && hasAppDir && appDir) {
-                  const devAppRoutes = await getDevAppRoutes();
-                  const appMatch = matchAppRoute(pipelineResult.apiUrl, devAppRoutes);
-                  if (
-                    appMatch &&
-                    !pagesRouteHasPriorityOverAppRoute(apiMatch.route, appMatch.route)
-                  ) {
+                // Apply post-middleware request headers to req.headers so the
+                // SSR/API handler sees middleware-modified cookies/headers.
+                const flushRequestHeaders = () => {
+                  applyRequestHeadersToNodeRequest(pipelineResult.requestHeaders);
+                };
+
+                const forwardInternalApiRewriteToApp = (apiUrl: string) => {
+                  const responseHeaders: [string, string][] = [];
+                  forEachStagedHeader((key, value) => responseHeaders.push([key, value]));
+                  const requestHeaders = new Headers();
+                  encodeMiddlewareRequestHeaders(requestHeaders, pipelineResult.requestHeaders);
+
+                  // The Pages pipeline already ran middleware and evaluated the
+                  // fallback rule against its request-header overrides. Carry
+                  // both pieces of state into the App RSC plugin: reapplying the
+                  // rule from the original request can lose its has/missing
+                  // match, while mutating req.url would lose the public URL that
+                  // App route handlers expose through request.url.
+                  flushRequestHeaders();
+                  setForwardedMiddlewareContext(
+                    req,
+                    devForwardedMiddlewareContextKey,
+                    JSON.stringify({
+                      h: responseHeaders,
+                      q: [...requestHeaders],
+                      s: pipelineResult.middlewareStatus ?? null,
+                      r: apiUrl,
+                    }),
+                  );
+                };
+
+                if (pipelineResult.type === "api") {
+                  const devApiRoutes = await getDevApiRoutes();
+                  // Only flush staged middleware headers / mutate req.headers when a
+                  // pages API route actually matches — mirroring the original
+                  // `if (apiMatch)` gate. On a miss we must NOT touch res or req.headers
+                  // before falling through to next(): an unconditional flushRequestHeaders()
+                  // deletes all req.headers and repopulates them from the body-less pipeline
+                  // request, wiping the hybrid app+pages middleware context
+                  // (VINEXT_MW_CTX_HEADER) that the app RSC plugin reads.
+                  const apiMatch = matchRoute(pipelineResult.apiUrl, devApiRoutes);
+                  if (apiMatch && hasAppDir && appDir) {
+                    const devAppRoutes = await getDevAppRoutes();
+                    const appMatch = matchAppRoute(pipelineResult.apiUrl, devAppRoutes);
+                    if (
+                      appMatch &&
+                      !pagesRouteHasPriorityOverAppRoute(apiMatch.route, appMatch.route)
+                    ) {
+                      return next();
+                    }
+                  }
+                  if (apiMatch) {
+                    flushStagedHeaders();
+                    flushRequestHeaders();
+                    if (pipelineResult.middlewareStatus !== undefined) {
+                      req.__vinextMiddlewareStatus = pipelineResult.middlewareStatus;
+                    }
+                  }
+                  const handled = await handleApiRoute(
+                    getPagesRunner(),
+                    req,
+                    res,
+                    pipelineResult.apiUrl,
+                    devApiRoutes,
+                    {
+                      basePath: nextConfig?.basePath,
+                      i18n: nextConfig?.i18n,
+                      trustedRevalidateOrigin: getTrustedDevRevalidateOrigin(),
+                      allowedRevalidateHeaderKeys: nextConfig?.allowedRevalidateHeaderKeys,
+                      trailingSlash: nextConfig?.trailingSlash,
+                      skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect,
+                      requestPathname: originalUrlHadBasePath
+                        ? restoreBasePath(routeUrl.split("?")[0], bp)
+                        : routeUrl.split("?")[0],
+                    },
+                  );
+                  if (handled) return;
+
+                  // No API route matched — if app dir exists, let the RSC plugin handle it
+                  // (app/api/* route handlers live there). Otherwise hard-404.
+                  if (hasAppDir) {
+                    // Only a next.config rewrite should override App's route
+                    // resolution. Locale stripping is API lookup normalization,
+                    // not an internal rewrite to forward to the RSC plugin.
+                    if (pipelineResult.configRewriteFired) {
+                      forwardInternalApiRewriteToApp(pipelineResult.apiUrl);
+                    }
                     return next();
                   }
+
+                  res.statusCode = 404;
+                  res.end("404 - API route not found");
+                  return;
                 }
-                if (apiMatch) {
+
+                // pipelineResult.type === "render"
+                {
+                  const routes = await pagesRouter(
+                    pagesDir,
+                    nextConfig?.pageExtensions,
+                    fileMatcher,
+                  );
+                  // Hybrid app+pages dev: if the resolved URL matches no pages route
+                  // and an app/ dir exists, defer to the RSC plugin (app routes live
+                  // there). If both routers match, apply Next.js's merged route
+                  // precedence before choosing which plugin owns the request.
+                  const resolvedPathname = pipelineResult.resolvedUrl
+                    .split("#", 1)[0]
+                    .split("?", 1)[0];
+                  // Routes a `fallback: false` page rejected stay out of the match.
+                  const noFallbackRoutes = pipelineResult.renderOptions?.noFallbackRoutes;
+                  const renderMatch = noFallbackRoutes?.length
+                    ? matchRouteWithTrieRawPathnameExcluding(
+                        resolvedPathname,
+                        routes,
+                        new Set(noFallbackRoutes),
+                      )
+                    : matchRoute(resolvedPathname, routes);
+                  if (hasAppDir && appDir) {
+                    if (!renderMatch) {
+                      return next();
+                    }
+                    const appRoutes = await appRouter(
+                      appDir,
+                      nextConfig?.pageExtensions,
+                      fileMatcher,
+                    );
+                    const appMatch = matchAppRoute(resolvedPathname, appRoutes);
+                    if (
+                      appMatch &&
+                      !pagesRouteHasPriorityOverAppRoute(renderMatch.route, appMatch.route)
+                    ) {
+                      return next();
+                    }
+                  }
+                  // Hybrid requests have already been handed to App routing above.
+                  // Only an unmatched resolved static path gets the canonical 404.
+                  if (
+                    !renderMatch &&
+                    isNextStaticPath(
+                      resolvedPathname,
+                      "",
+                      assetPrefixPathname(nextConfig?.assetPrefix ?? ""),
+                    )
+                  ) {
+                    const headers = new Headers();
+                    forEachStagedHeader((key, value) => headers.append(key, value));
+                    await writeWebResponseToNodeRes(res, notFoundStaticAssetResponse(headers));
+                    return;
+                  }
+                  if (!cachedSSRHandler || cachedSSRHandler.routes !== routes) {
+                    cachedSSRHandler = {
+                      routes,
+                      handler: createSSRHandler(
+                        server,
+                        getPagesRunner(),
+                        routes,
+                        pagesDir,
+                        nextConfig?.i18n,
+                        fileMatcher,
+                        nextConfig?.basePath ?? "",
+                        nextConfig?.trailingSlash ?? false,
+                        middlewarePath !== null,
+                        (nextConfig?.rewrites.beforeFiles.length ?? 0) > 0 ||
+                          (nextConfig?.rewrites.afterFiles.length ?? 0) > 0 ||
+                          (nextConfig?.rewrites.fallback.length ?? 0) > 0,
+                        nextConfig?.clientTraceMetadata,
+                        nextConfig?.htmlLimitedBots,
+                        nextConfig?.reactStrictMode === true,
+                        nextConfig?.expireTime,
+                        nextConfig?.crossOrigin,
+                        devBuildId,
+                        middlewarePath
+                          ? compileClientMiddlewareMatchers(
+                              extractMiddlewareMatcherConfig(middlewarePath),
+                            )
+                          : undefined,
+                        classifyDevPageRoute,
+                        (files) => {
+                          const environment = server.environments["ssr"];
+                          if (!environment) return Promise.resolve(null);
+                          // No module has loaded a font, so none is any page's:
+                          // skip the walk on each request.
+                          if (fontOwnerKeys.size === 0) return Promise.resolve([]);
+                          return collectDevPagesFontOwners(environment, files, {
+                            canonicalizeModuleId: canonicalize,
+                            isOwner: (id) => fontOwnerKeys.has(fontOwnerKey(root, id)),
+                            ownerKey: (id) => fontOwnerKey(root, id),
+                          });
+                        },
+                      ),
+                    };
+                  }
+                  const resumeAfterNoFallback = pipelineResult.resumeAfterNoFallback;
+                  // Values other connect middleware set before the staged
+                  // headers, which a resumed result keeps. Copied, because
+                  // appendHeader() grows a stored array in place.
+                  const headersBeforeFlush = resumeAfterNoFallback
+                    ? Object.keys(pipelineResult.stagedHeaders).map((key) => {
+                        const value = res.getHeader(key);
+                        return [key, Array.isArray(value) ? [...value] : value] as const;
+                      })
+                    : undefined;
+                  // A hybrid app hands a rejected path to the RSC plugin, which
+                  // reads the request as middleware left it.
+                  const requestBeforeFlush =
+                    resumeAfterNoFallback && hasAppDir
+                      ? {
+                          headers: { ...req.headers },
+                          middlewareStatus: req.__vinextMiddlewareStatus,
+                          rawHeaders: [...req.rawHeaders],
+                          url: req.url,
+                        }
+                      : undefined;
                   flushStagedHeaders();
                   flushRequestHeaders();
                   if (pipelineResult.middlewareStatus !== undefined) {
                     req.__vinextMiddlewareStatus = pipelineResult.middlewareStatus;
                   }
-                }
-                const handled = await handleApiRoute(
-                  getPagesRunner(),
-                  req,
-                  res,
-                  pipelineResult.apiUrl,
-                  devApiRoutes,
-                  {
-                    basePath: nextConfig?.basePath,
-                    i18n: nextConfig?.i18n,
-                    trustedRevalidateOrigin: getTrustedDevRevalidateOrigin(),
-                    allowedRevalidateHeaderKeys: nextConfig?.allowedRevalidateHeaderKeys,
-                    trailingSlash: nextConfig?.trailingSlash,
-                    skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect,
-                    requestPathname: originalUrlHadBasePath
-                      ? restoreBasePath(routeUrl.split("?")[0], bp)
-                      : routeUrl.split("?")[0],
-                  },
-                );
-                if (handled) return;
-
-                // No API route matched — if app dir exists, let the RSC plugin handle it
-                // (app/api/* route handlers live there). Otherwise hard-404.
-                if (hasAppDir) {
-                  // Only a next.config rewrite should override App's route
-                  // resolution. Locale stripping is API lookup normalization,
-                  // not an internal rewrite to forward to the RSC plugin.
-                  if (pipelineResult.configRewriteFired) {
-                    forwardInternalApiRewriteToApp(pipelineResult.apiUrl);
-                  }
-                  return next();
-                }
-
-                res.statusCode = 404;
-                res.end("404 - API route not found");
-                return;
-              }
-
-              // pipelineResult.type === "render"
-              {
-                const routes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
-                // Hybrid app+pages dev: if the resolved URL matches no pages route
-                // and an app/ dir exists, defer to the RSC plugin (app routes live
-                // there). If both routers match, apply Next.js's merged route
-                // precedence before choosing which plugin owns the request.
-                const resolvedPathname = pipelineResult.resolvedUrl
-                  .split("#", 1)[0]
-                  .split("?", 1)[0];
-                const renderMatch = matchRoute(resolvedPathname, routes);
-                if (hasAppDir && appDir) {
-                  if (!renderMatch) {
-                    return next();
-                  }
-                  const appRoutes = await appRouter(
-                    appDir,
-                    nextConfig?.pageExtensions,
-                    fileMatcher,
-                  );
-                  const appMatch = matchAppRoute(resolvedPathname, appRoutes);
-                  if (
-                    appMatch &&
-                    !pagesRouteHasPriorityOverAppRoute(renderMatch.route, appMatch.route)
-                  ) {
-                    return next();
-                  }
-                }
-                // Hybrid requests have already been handed to App routing above.
-                // Only an unmatched resolved static path gets the canonical 404.
-                if (
-                  !renderMatch &&
-                  isNextStaticPath(
-                    resolvedPathname,
-                    "",
-                    assetPrefixPathname(nextConfig?.assetPrefix ?? ""),
-                  )
-                ) {
-                  const headers = new Headers();
-                  forEachStagedHeader((key, value) => headers.append(key, value));
-                  await writeWebResponseToNodeRes(res, notFoundStaticAssetResponse(headers));
-                  return;
-                }
-                if (!cachedSSRHandler || cachedSSRHandler.routes !== routes) {
-                  cachedSSRHandler = {
-                    routes,
-                    handler: createSSRHandler(
-                      server,
-                      getPagesRunner(),
-                      routes,
-                      pagesDir,
-                      nextConfig?.i18n,
-                      fileMatcher,
-                      nextConfig?.basePath ?? "",
-                      nextConfig?.trailingSlash ?? false,
-                      middlewarePath !== null,
-                      (nextConfig?.rewrites.beforeFiles.length ?? 0) > 0 ||
-                        (nextConfig?.rewrites.afterFiles.length ?? 0) > 0 ||
-                        (nextConfig?.rewrites.fallback.length ?? 0) > 0,
-                      nextConfig?.clientTraceMetadata,
-                      nextConfig?.htmlLimitedBots,
-                      nextConfig?.reactStrictMode === true,
-                      nextConfig?.expireTime,
-                      nextConfig?.crossOrigin,
-                      devBuildId,
-                      middlewarePath
-                        ? compileClientMiddlewareMatchers(
-                            extractMiddlewareMatcherConfig(middlewarePath),
-                          )
+                  // Update req.url to the resolved URL so SSR sees the post-mw path
+                  req.url = pipelineResult.resolvedUrl;
+                  await cachedSSRHandler.handler(
+                    req,
+                    res,
+                    pipelineResult.resolvedUrl,
+                    req.__vinextMiddlewareStatus,
+                    pipelineResult.isDataReq,
+                    originalRequestUrl,
+                    {
+                      excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
+                      resume: resumeAfterNoFallback
+                        ? async (pattern) => {
+                            // The next result flushes its own headers, and
+                            // may answer before this returns.
+                            for (const [key, value] of headersBeforeFlush ?? []) {
+                              if (value === undefined) res.removeHeader(key);
+                              else res.setHeader(key, value);
+                            }
+                            if (requestBeforeFlush) {
+                              // The next matching route may belong to either
+                              // router, so App routing goes on from here, as
+                              // in production: its Pages bridge renders the
+                              // rejecting page again and skips it.
+                              for (const key of Object.keys(req.headers)) delete req.headers[key];
+                              Object.assign(req.headers, requestBeforeFlush.headers);
+                              req.rawHeaders.splice(
+                                0,
+                                req.rawHeaders.length,
+                                ...requestBeforeFlush.rawHeaders,
+                              );
+                              req.__vinextMiddlewareStatus = requestBeforeFlush.middlewareStatus;
+                              req.url = requestBeforeFlush.url;
+                              // The rejecting page no longer owns the request,
+                              // even when an App route answers without the
+                              // bridge rendering that page again.
+                              resetFrameworkRequestRoute();
+                              await next();
+                              return true;
+                            }
+                            const resumed = await resumeAfterNoFallback(pattern);
+                            if (!resumed) {
+                              flushStagedHeaders();
+                              return false;
+                            }
+                            await handlePipelineResult(resumed);
+                            return true;
+                          }
                         : undefined,
-                      classifyDevPageRoute,
-                      (files) => {
-                        const environment = server.environments["ssr"];
-                        if (!environment) return Promise.resolve(null);
-                        // No module has loaded a font, so none is any page's:
-                        // skip the walk on each request.
-                        if (fontOwnerKeys.size === 0) return Promise.resolve([]);
-                        return collectDevPagesFontOwners(environment, files, {
-                          canonicalizeModuleId: canonicalize,
-                          isOwner: (id) => fontOwnerKeys.has(fontOwnerKey(root, id)),
-                          ownerKey: (id) => fontOwnerKey(root, id),
-                        });
-                      },
-                    ),
-                  };
+                    },
+                  );
                 }
-                flushStagedHeaders();
-                flushRequestHeaders();
-                if (pipelineResult.middlewareStatus !== undefined) {
-                  req.__vinextMiddlewareStatus = pipelineResult.middlewareStatus;
-                }
-                // Update req.url to the resolved URL so SSR sees the post-mw path
-                req.url = pipelineResult.resolvedUrl;
-                await cachedSSRHandler.handler(
-                  req,
-                  res,
-                  pipelineResult.resolvedUrl,
-                  req.__vinextMiddlewareStatus,
-                  pipelineResult.isDataReq,
-                  originalRequestUrl,
-                );
-              }
+              };
+              await handlePipelineResult(await runPagesRequest(webRequest, pipelineDeps));
             } catch (e) {
               return next(e);
             }
@@ -8177,6 +8715,11 @@ export const loadServerActionClient = ${
               traceHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
             }
 
+            // The Pages handler reads the Node request itself: give it the real
+            // method back, and the Fetch stand-in if the request falls through.
+            const fetchMethod = req.method;
+            if (fetchMethod) req.method = fromFetchRequestMethod(fetchMethod);
+
             const continueRequest = (error?: unknown): Promise<void> =>
               new Promise((resolve, reject) => {
                 const finish = () => {
@@ -8195,6 +8738,7 @@ export const loadServerActionClient = ${
                 res.once("close", finish);
                 res.once("error", fail);
                 try {
+                  req.method = fetchMethod;
                   next(error);
                   if (res.writableFinished || res.destroyed) finish();
                 } catch (nextError) {
@@ -8231,6 +8775,7 @@ export const loadServerActionClient = ${
             modulePath,
             middlewarePath,
             isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
           );
           return null;
         },
@@ -8822,12 +9367,15 @@ export const loadServerActionClient = ${
         if (!hasPagesDir) return { appFile: null, pages: [] };
         const pages = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
         return {
-          appFile: findFileWithExts(pagesDir, "_app", fileMatcher),
+          appFile: findRouteFileWithExts(pagesDir, "_app", fileMatcher),
           pages: [
             ...pages.map((route) => ({ pattern: route.pattern, filePath: route.filePath })),
             // The error page renders as a page of its own, like Next.js' `/_error`
             // entry, with only `_app`'s fonts when the app has no custom one.
-            { pattern: "/_error", filePath: findFileWithExts(pagesDir, "_error", fileMatcher) },
+            {
+              pattern: "/_error",
+              filePath: findRouteFileWithExts(pagesDir, "_error", fileMatcher),
+            },
           ],
         };
       },
