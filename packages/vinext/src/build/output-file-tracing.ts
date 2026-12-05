@@ -114,7 +114,6 @@ function visitFilesAt(
   ancestors: ReadonlySet<string> = new Set(),
 ): void {
   if (visited.has(matched)) return;
-  visited.add(matched);
   let source: string;
   let stats: fs.Stats;
   try {
@@ -125,10 +124,13 @@ function visitFilesAt(
   }
   if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return;
   if (stats.isFile()) {
+    visited.add(matched);
     visit({ matched, source });
     return;
   }
+  // A link this walk stops at as a cycle stays open to a glob matching it.
   if (!stats.isDirectory() || ancestors.has(source)) return;
+  visited.add(matched);
   // A directory reached through a link and at its own path ships at both.
   const below = new Set(ancestors).add(source);
   for (const name of fs.readdirSync(source).sort()) {

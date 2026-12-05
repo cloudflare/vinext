@@ -238,6 +238,24 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
     ]);
   });
 
+  it("ships a link a broad glob matches even when a walk stopped at it as a cycle", () => {
+    // assets/z/loop links to assets/z. Walking assets stops at the loop, but
+    // ./assets/** also matches assets/z/loop itself, which ships its files.
+    const linkedAssets = path.resolve(
+      import.meta.dirname,
+      "fixtures/nitro-output-file-tracing/linked-assets",
+    );
+    const { includes } = resolveOutputFileTracing(linkedAssets, {
+      outputFileTracingIncludes: { "/": ["./assets/**"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes.map(({ target }) => target).sort()).toEqual([
+      "assets/a/file.txt",
+      "assets/z/file.txt",
+      "assets/z/loop/file.txt",
+    ]);
+  });
+
   it("reads each file once when a broad glob also matches the directories above it", () => {
     // ./assets/** matches assets, assets/nested and the file itself.
     const file = path.join(FIXTURE_DIR, "assets/nested/runtime.txt");
