@@ -347,6 +347,7 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
     const standalone = emitStandaloneOutput({
       root: context.root,
       outDir: resolveBuildOutDir(context),
+      outputFileTracing: context.nextConfig,
     });
     const standaloneDir = path.relative(context.root, standalone.standaloneDir);
     console.log(`  Generated standalone output in ${standaloneDir}/`);

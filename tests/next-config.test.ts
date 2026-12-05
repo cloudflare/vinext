@@ -2210,6 +2210,49 @@ describe("resolveNextConfig serverExternalPackages", () => {
     expect(resolved.serverExternalPackages).toEqual(["payload"]);
   });
 
+  it("reads outputFileTracingIncludes and outputFileTracingExcludes", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./node_modules/@types/node/**"], "/empty": [] },
+      outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+  });
+
+  it("lets the legacy experimental tracing keys win, as Next.js copies them over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      experimental: {
+        outputFileTracingIncludes: { "/legacy": ["./legacy/**"] },
+        outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+      },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/legacy": ["./legacy/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+    // warnOptionHasBeenMovedOutOfExperimental in Next.js's server/config.ts.
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.outputFileTracingIncludes` has been moved to `outputFileTracingIncludes`. Please update your next.config.js file accordingly.",
+      "`experimental.outputFileTracingExcludes` has been moved to `outputFileTracingExcludes`. Please update your next.config.js file accordingly.",
+    ]);
+  });
+
+  it("keeps the top-level tracing keys when the legacy ones are null or undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      outputFileTracingExcludes: { "*": ["./excluded/**"] },
+      experimental: { outputFileTracingIncludes: undefined, outputFileTracingExcludes: null },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./top-level/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "*": ["./excluded/**"] });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("preserves transpilePackages for default external precedence", async () => {
     const resolved = await resolveNextConfig({
       transpilePackages: ["typescript", "shiki"],
@@ -2865,6 +2908,8 @@ describe("detectNextIntlConfig", () => {
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       hashSalt: "",

@@ -216,6 +216,10 @@ import {
   type NitroPublicFilesOptions,
 } from "./build/nitro-public-files.js";
 import {
+  registerNitroOutputFileTracing,
+  type NitroOutputFileTracingContext,
+} from "./build/output-file-tracing.js";
+import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
 } from "./build/next-client-runtime-manifests.js";
@@ -2191,13 +2195,14 @@ type InternalUserConfig = UserConfig & {
 };
 
 type NitroSetupContext = {
-  options: NitroPublicFilesOptions & {
-    buildDir?: string;
-    exportConditions?: string[];
-    ignore?: string[];
-    publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
-    traceDeps?: string[];
-  };
+  options: NitroPublicFilesOptions &
+    NitroOutputFileTracingContext["options"] & {
+      buildDir?: string;
+      exportConditions?: string[];
+      ignore?: string[];
+      publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
+      traceDeps?: string[];
+    };
   hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
 
@@ -2296,6 +2301,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
+  let finishNitroOutputFileTracing: (() => void) | undefined;
   // Whether vinext's Nitro runtime plugin runs requests for public files
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
@@ -9576,6 +9582,13 @@ export const loadServerActionClient = ${
           force: true,
         });
       },
+      // nf3 has copied the traced packages by now (Nitro traces them in
+      // buildEnd), and Nitro's compiled hooks, which presets use to package
+      // the server directory, haven't run yet.
+      writeBundle() {
+        if (this.environment?.name !== "nitro" || this.environment.mode !== "build") return;
+        finishNitroOutputFileTracing?.();
+      },
       nitro: {
         setup: (nitro: NitroSetupContext) => {
           nitroOptions = nitro.options;
@@ -9640,6 +9653,10 @@ export const loadServerActionClient = ${
               ...new Set([...(nitro.options.traceDeps ?? []), ...resolvedServerExternalPackages]),
             ];
           }
+
+          // Nitro's file trace misses files a package only reads at runtime;
+          // outputFileTracingIncludes/Excludes name them, as in Next.js.
+          finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
         },
       },
     } as Plugin & {
