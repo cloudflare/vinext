@@ -277,7 +277,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     // ── App Router phase ──────────────────────────────────────────────────────
     if (appDir) {
       const routes = await appRouter(appDir, config.pageExtensions);
-      const metadataRoutes = scanMetadataFiles(appDir);
+      const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 
       // We don't know the exact render-queue size until prerenderApp starts, so
       // use the progress callback's `total` to update our combined total on the
@@ -347,6 +347,13 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
+    }
+
+    // Close the shared server before checking it, so a render worker that
+    // exited on its own after the last response still fails the build.
+    if (sharedProdServer) {
+      await sharedProdServer.close();
+      sharedProdServer.assertHealthy();
     }
   } finally {
     try {

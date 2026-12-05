@@ -629,6 +629,8 @@ export type ResolvedNextConfig = {
   turbopackTranspilePackages: string[];
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
+  /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
+  nextScriptWorkers: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound: boolean;
   /** Parsed body size limit for server actions in bytes (from experimental.serverActions.bodySizeLimit). Defaults to 1MB. */
@@ -2046,6 +2048,7 @@ export async function resolveNextConfig(
       transpilePackages: [],
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
       inlineCss: false,
+      nextScriptWorkers: false,
       globalNotFound: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
@@ -2263,6 +2266,7 @@ export async function resolveNextConfig(
     ? rawOptimize.filter((x): x is string => typeof x === "string")
     : [];
   const inlineCss = experimental?.inlineCss === true;
+  const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
@@ -2496,6 +2500,7 @@ export async function resolveNextConfig(
     transpilePackages,
     turbopackTranspilePackages,
     inlineCss,
+    nextScriptWorkers,
     globalNotFound,
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
