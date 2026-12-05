@@ -119,21 +119,19 @@ export function resolveOutputFileTracing(
   root: string,
   config: OutputFileTracingConfig,
   /**
-   * The output being assembled. Next.js resolves includes before it writes
-   * its output, so they never match it; skip matches inside it the same way.
+   * The directories of the output being assembled. Next.js resolves includes
+   * before it writes its output, so they never match it; skip matches inside
+   * them the same way.
    */
-  outputDir?: string,
+  outputDirs: readonly string[] = [],
 ): OutputFileTracing {
   const realRoot = fs.realpathSync(root);
-  const resolvedOutputDir = outputDir === undefined ? undefined : path.resolve(outputDir);
-  const realOutputDir =
-    resolvedOutputDir !== undefined && fs.existsSync(resolvedOutputDir)
-      ? toSlash(fs.realpathSync(resolvedOutputDir))
-      : resolvedOutputDir;
+  const skippedDirs = outputDirs.flatMap((dir) => {
+    const resolved = path.resolve(dir);
+    return fs.existsSync(resolved) ? [resolved, toSlash(fs.realpathSync(resolved))] : [resolved];
+  });
   const isInOutput = (file: string) =>
-    [resolvedOutputDir, realOutputDir].some(
-      (dir) => dir !== undefined && (file === dir || file.startsWith(`${dir}/`)),
-    );
+    skippedDirs.some((dir) => file === dir || file.startsWith(`${dir}/`));
   const isExcluded = createExcludeMatcher(
     realRoot,
     sharedExcludeGlobs(config.outputFileTracingExcludes),
@@ -214,7 +212,10 @@ export function registerNitroOutputFileTracing(
     (tracing ??= resolveOutputFileTracing(
       root,
       config,
-      options.output?.dir ?? options.output?.serverDir,
+      // Nitro resolves these separately: serverDir needn't be inside dir.
+      [options.output?.dir, options.output?.serverDir].filter(
+        (dir): dir is string => dir !== undefined,
+      ),
     ));
 
   const tracedVersions = new Map<string, string[]>();

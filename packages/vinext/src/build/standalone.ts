@@ -316,7 +316,7 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
   fs.mkdirSync(standaloneNodeModulesDir, { recursive: true });
 
   const tracing = options.outputFileTracing
-    ? resolveOutputFileTracing(root, options.outputFileTracing, standaloneDir)
+    ? resolveOutputFileTracing(root, options.outputFileTracing, [standaloneDir])
     : undefined;
 
   // Seed from the manifest written by vinext:server-externals-manifest during

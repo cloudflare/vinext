@@ -225,6 +225,25 @@ describe("registerNitroOutputFileTracing", () => {
     }
   });
 
+  it("doesn't include a server directory Nitro writes outside its output directory", () => {
+    // Nitro resolves output.dir and output.serverDir separately.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nitro-server-dir-"));
+    try {
+      const serverDir = path.join(root, "server");
+      fs.mkdirSync(serverDir);
+      fs.writeFileSync(path.join(serverDir, "index.mjs"), "");
+      const finish = registerNitroOutputFileTracing(
+        { options: { node: true, output: { dir: path.join(root, ".output"), serverDir } } },
+        root,
+        { outputFileTracingIncludes: { "*": ["./**/*.mjs"] }, outputFileTracingExcludes: {} },
+      );
+      finish?.();
+      expect(fs.readdirSync(serverDir)).toEqual(["index.mjs"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("removes an excluded manifest of every version nf3 traced", async () => {
     // nf3 writes a package traced at several versions under node_modules/.nf3.
     const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nf3-output-"));
