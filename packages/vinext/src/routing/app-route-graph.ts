@@ -1356,8 +1356,10 @@ function discoverSlotSubRoutes(
     for (const route of routes) {
       if (!route.pagePath || route === parentRoute) continue;
       const relativePageDir = path.relative(parentPageDir, path.dirname(route.pagePath));
+      // A layout-only parent (e.g. the ghost of a layout whose page is a
+      // separate route) still owns the page in its own directory.
       if (
-        relativePageDir === "" ||
+        (relativePageDir === "" && parentRoute.pagePath) ||
         relativePageDir === ".." ||
         relativePageDir.startsWith(`..${path.sep}`) ||
         path.isAbsolute(relativePageDir)
