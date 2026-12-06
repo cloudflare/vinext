@@ -160,6 +160,28 @@ describe("server entry import URL resolution", () => {
     expect(chunk.state.ready).toBe(true);
   });
 
+  it("refreshes the output root's build values for a rebuilt nested entry", async () => {
+    // The entry reads the value on call: the Vitest module runner returns the
+    // cached entry for its `?t=` import, so a top-level read would not rerun.
+    const dir = makeTmpDir();
+    const fixtureDir = path.resolve(import.meta.dirname, "fixtures/prod-server-nested-entry");
+    fs.cpSync(fixtureDir, dir, { recursive: true });
+    const serverDir = path.join(dir, "server");
+    const entryPath = path.join(serverDir, "entries", "index.js");
+
+    expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
+
+    // Rebuild to the same path: only the fixed-name leaf's values change.
+    fs.copyFileSync(
+      path.join(dir, "rebuild", "__vinext_build_values.js"),
+      path.join(serverDir, "__vinext_build_values.js"),
+    );
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(entryPath, later, later);
+
+    expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("second");
+  });
+
   it("rebinds require relative to each ESM server entry", async () => {
     function writeEntry(value: string): string {
       const dir = makeTmpDir();

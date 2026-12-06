@@ -257,16 +257,19 @@ function createServerEntryRequire(entryPath: string): ServerEntryRequire {
 /**
  * A rebuild keeps the per-build values module's fixed file name, so a
  * cache-busted entry still links the module instance the process loaded for
- * the previous build. Load the rebuilt file under the same query and copy its
- * values into that instance before the entry reads them.
+ * the previous build. Load the rebuilt file under a query of its own mtime and
+ * copy its values into that instance before the entry reads them. The build
+ * emits it at the output root, which a manifest-resolved entry can sit below.
  */
-async function refreshBuildValuesModule(entryUrl: URL): Promise<void> {
-  const url = new URL(BUILD_VALUES_MODULE, entryUrl);
-  if (!fs.existsSync(url)) return;
-  const [current, rebuilt] = await Promise.all([
-    import(url.href),
-    import(url.href + entryUrl.search),
-  ]);
+async function refreshBuildValuesModule(outputRoot: string): Promise<void> {
+  const leafPath = path.join(outputRoot, BUILD_VALUES_MODULE);
+  if (!fs.existsSync(leafPath)) return;
+  // Chunks link the leaf by its real path, as they do the entry.
+  const canonicalLeafPath = fs.realpathSync.native(leafPath);
+  const href = pathToFileURL(canonicalLeafPath).href;
+  const version = fs.statSync(canonicalLeafPath).mtimeMs;
+  const current = await import(href);
+  const rebuilt = await import(`${href}?vinext-build-values=${version}`);
   const target: Record<string, unknown> = current[BUILD_VALUES_EXPORT];
   const source: Record<string, unknown> = rebuilt[BUILD_VALUES_EXPORT];
   if (target === source) return;
@@ -274,11 +277,15 @@ async function refreshBuildValuesModule(entryUrl: URL): Promise<void> {
   Object.assign(target, source);
 }
 
-// oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
-export async function importServerEntryModule(entryPath: string): Promise<any> {
+export async function importServerEntryModule(
+  entryPath: string,
+  /** The server output root the entry was built into. */
+  outputRoot: string = path.dirname(entryPath),
+  // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
+): Promise<any> {
   const entryRequire = createServerEntryRequire(entryPath);
   const entryUrl = resolveServerEntryImportUrl(entryPath);
-  if (new URL(entryUrl).search) await refreshBuildValuesModule(new URL(entryUrl));
+  if (new URL(entryUrl).search) await refreshBuildValuesModule(outputRoot);
   return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }
 
@@ -1927,7 +1934,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   // URL so lazy chunks that import the entry back resolve to the same module
   // instance, and only cache-busts when this function runs again after a
   // rebuild to the same path (e.g. across test describe blocks).
-  const rscModule = await importServerEntryModule(rscEntryPath);
+  const rscModule = await importServerEntryModule(rscEntryPath, serverDir);
   const rscEntryRequire = createServerEntryRequire(rscEntryPath);
   const rscHandler = resolveAppRouterHandler(rscModule.default);
   const workerEntry =
@@ -2467,7 +2474,7 @@ async function createPagesRouterRequestHandler(
   // file:// URL so lazy chunks that import the entry back resolve to the same
   // module instance, and only cache-busts when this function runs again after
   // a rebuild to the same output path.
-  const serverEntry = await importServerEntryModule(serverEntryPath);
+  const serverEntry = await importServerEntryModule(serverEntryPath, serverDir);
   const serverEntryRequire = createServerEntryRequire(serverEntryPath);
   const {
     renderPage,
