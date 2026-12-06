@@ -291,6 +291,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createEmotionMdxPlugin, createEmotionPlugin } from "./plugins/emotion.js";
+import { createNextSwcLoader } from "./plugins/next-swc.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
@@ -2565,6 +2567,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const autoRsc = options.rsc !== false;
   const earlyRoot = earlyViteCliInvocation?.root ?? process.cwd();
   const earlyBaseDir = path.resolve(earlyRoot, options.appDir ?? ".");
+  const nextSwcLoader = createNextSwcLoader(earlyBaseDir, {
+    getTsconfigPath: () => nextConfig?.typescript.tsconfigPath,
+  });
+  const emotionPluginOptions = {
+    loader: nextSwcLoader,
+    getEmotion: () => nextConfig?.emotion,
+    getTranspilePackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+  };
   const earlyAppDirExists =
     !options.disableAppRouter &&
     (fs.existsSync(path.join(earlyBaseDir, "app")) ||
@@ -3163,10 +3173,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       load: () => loadNextTsconfigForRoot?.() ?? null,
       pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
     }),
-    createStyledJsxPlugin(earlyBaseDir),
+    // `compiler.emotion` runs before styled-jsx: a module that uses both goes
+    // through Next.js's SWC transform once, with both transforms.
+    createEmotionPlugin(emotionPluginOptions),
+    createStyledJsxPlugin(earlyBaseDir, { loader: nextSwcLoader }),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,
+    // Post-ordered, so it sees MDX compiled to JavaScript by either vinext's
+    // MDX plugin or the app's own.
+    createEmotionMdxPlugin(emotionPluginOptions),
     // React Fast Refresh + JSX transform for client components.
     reactPluginPromise,
     // Next.js inlines `process.env.NEXT_RUNTIME` with webpack's DefinePlugin,

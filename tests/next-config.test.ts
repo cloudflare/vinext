@@ -2616,6 +2616,71 @@ describe("resolveNextConfig clientTraceMetadata", () => {
   });
 });
 
+describe("resolveNextConfig compiler.emotion", () => {
+  it("resolves a missing option to `false`", async () => {
+    expect((await resolveNextConfig({})).emotion).toBe(false);
+    expect((await resolveNextConfig({ compiler: { emotion: false } })).emotion).toBe(false);
+  });
+
+  it("resolves `true` to `true`", async () => {
+    expect((await resolveNextConfig({ compiler: { emotion: true } })).emotion).toBe(true);
+  });
+
+  it("copies a legacy experimental.emotion over compiler.emotion, as Next.js does", async () => {
+    // Next.js: warnOptionHasBeenMovedOutOfExperimental(result, "emotion", "compiler.emotion")
+    expect((await resolveNextConfig({ experimental: { emotion: true } })).emotion).toBe(true);
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: { autoLabel: "never" } },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toEqual({ autoLabel: "never" });
+    // Next.js checks that the key is present (`in`), whatever its value.
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: undefined },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toBe(false);
+  });
+
+  it("keeps the emotion options as Next.js passes them to SWC", async () => {
+    const resolved = await resolveNextConfig({
+      compiler: {
+        emotion: {
+          autoLabel: "always",
+          labelFormat: "[local]",
+          importMap: {
+            "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+          },
+          sourceMap: false,
+          // @ts-expect-error invalid on purpose
+          extra: true,
+        },
+      },
+    });
+    expect(resolved.emotion).toEqual({
+      autoLabel: "always",
+      labelFormat: "[local]",
+      importMap: {
+        "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+      },
+      sourceMap: false,
+    });
+    const invalid = await resolveNextConfig({
+      // @ts-expect-error invalid on purpose
+      compiler: { emotion: { autoLabel: "sometimes", labelFormat: 1 } },
+    });
+    // Next.js ignores an unknown autoLabel but passes labelFormat to SWC as
+    // written, where SWC rejects it.
+    expect(invalid.emotion).toEqual({ labelFormat: 1 });
+  });
+});
+
 describe("resolveNextConfig removeConsole", () => {
   it("resolves `compiler: { removeConsole: true }` to `true`", async () => {
     const resolved = await resolveNextConfig({ compiler: { removeConsole: true } });
@@ -2876,6 +2941,7 @@ describe("detectNextIntlConfig", () => {
       deploymentId: undefined,
       sassOptions: null,
       removeConsole: false,
+      emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
       reactStrictMode: null,
