@@ -221,11 +221,6 @@
               "value": "false"
             },
             {
-              "path": "steps.unstall.outputs.stalled",
-              "op": "==",
-              "value": "false"
-            },
-            {
               "path": "steps.unstall_ready.outputs.stalled",
               "op": "==",
               "value": "false"
@@ -450,12 +445,40 @@
         "id": "unstall",
         "kind": "pulls.state",
         "name": "Not stalled",
-        "at": [7, 8],
+        "at": [7, 8.8],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
           "approvedBy": "",
           "state": "not_stalled",
           "note": ""
+        }
+      },
+      {
+        "id": "unstall_q",
+        "kind": "logic.if",
+        "name": "None stalled?",
+        "at": [8, 7.9],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.unstall.outputs.stalled",
+              "op": "==",
+              "value": "false"
+            }
+          ]
+        }
+      },
+      {
+        "id": "unstall_back",
+        "kind": "issues.state",
+        "name": "Change in review",
+        "at": [9, 7.9],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_stalled"],
+          "note": "None of its pull requests is stalled."
         }
       },
       {
@@ -1316,6 +1339,8 @@
       ["verdict", "reopen", "findings"],
       ["rounds", "unstall", "yes"],
       ["unstall", "address"],
+      ["unstall", "unstall_q"],
+      ["unstall_q", "unstall_back", "yes"],
       ["rounds", "stall_rounds", "no"],
       ["address", "store_address"],
       ["address", "reply", "changed"],
@@ -1384,7 +1409,6 @@
       ["stall_unanswered", "to_stalled"],
       ["stall_human", "to_stalled"],
       ["record", "none_stalled"],
-      ["unstall", "none_stalled"],
       ["stack_ready", "none_stalled", "no"],
       ["none_stalled", "unstalled", "yes"]
     ],

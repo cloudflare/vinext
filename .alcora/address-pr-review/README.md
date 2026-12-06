@@ -40,9 +40,10 @@ with that note. Every round that goes back to work takes its own pull
 request's stall off before the agent starts (**Not stalled**), and so do an
 approval (**Record approval**) and a pull request that is ready (**Not
 stalled**, after **Ready for review**). Each of those steps says whether any
-open pull request of the issue is still stalled (its `stalled` output); after
-any of them, **None stalled?** passes when none is, and **Change in review** moves the issue
-back from Change stalled. So in a stack, the issue stays in Change stalled
+open pull request of the issue is still stalled (its `stalled` output), and
+**None stalled?** passes when none is, and **Change in review** moves the issue
+back from Change stalled. The round's has its own pair, so that the issue moves
+before the agent starts; the approval and the ready pull request share one. So in a stack, the issue stays in Change stalled
 while any of its pull requests is stalled, whichever pull request's round
 finishes. The workflow's own close of a pull request the maintainers decided
 against moves the issue to Change stalled itself (**Change stalled**). When
