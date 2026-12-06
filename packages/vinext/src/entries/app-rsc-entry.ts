@@ -552,7 +552,7 @@ __registerCdnPurgeRoutes(${JSON.stringify(purgeRoutes)});`;
 
 /** Generate the module-free App request stage used by multi-stage Worker outputs. */
 export function generateAppRequestRscEntry(
-  appDir: string,
+  _appDir: string,
   routes: AppRoute[],
   middlewarePath?: string | null,
   metadataRoutes?: MetadataFileRoute[],
@@ -562,7 +562,6 @@ export function generateAppRequestRscEntry(
   config?: AppRouterConfig,
   instrumentationPath?: string | null,
 ): string {
-  void appDir;
   const bp = basePath ?? "";
   const ts = trailingSlash ?? false;
   const hasPagesDir = config?.hasPagesDir ?? false;
