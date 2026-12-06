@@ -90,6 +90,9 @@ export default {
         "src/server/app-route-module-loader.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
+        // Read by the styled-jsx server wrapper that plugins/styled-jsx.ts
+        // generates (`useStyledJsxCollector`).
+        "src/shims/internal/styled-jsx-collector.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module
         // by the generated hydration entries (import "vinext/instrumentation-client"),
         // so its public surface (clientInstrumentationHooks, getClientInstrumentationHooks)
