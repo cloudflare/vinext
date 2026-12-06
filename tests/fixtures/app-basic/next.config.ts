@@ -353,6 +353,12 @@ const nextConfig: NextConfig = {
       ],
       afterFiles: [
         externalHeadersRewrite("after-files"),
+        // Used by E2E: app-router-prod/pages-prefetch-as-app-route.spec.ts — a
+        // config rewrite onto the Pages route the client router filter flags.
+        {
+          source: "/prefetch-flagged-pretty",
+          destination: "/prefetch-flagged-prefix",
+        },
         // Used by E2E: app-router-encoded-basepath-i18n (see beforeFiles).
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
