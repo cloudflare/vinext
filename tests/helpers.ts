@@ -51,6 +51,57 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    generateBundle: (this: unknown, options: unknown, bundle: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    valuesPlugin.generateBundle.call(
+      {
+        environment: { name: "rsc", config: { consumer: "server" } },
+        emitFile: (file: { source: string }) => {
+          source = file.source;
+        },
+      },
+      {},
+      { "index.js": { type: "chunk", fileName: "index.js", code: "__vinext_build_values" } },
+    );
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^__vinext_build_values\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
+
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
 
