@@ -33,14 +33,15 @@ approval** move it, when the head a ready fix had approved has moved on.
 it back from Change ready.
 
 A stall is its pull request's, and the issue's state says it. When the fix
-stalls, a **Stalled** step, a Record PR state step, marks the pull request
-stalled, with a note that says why, and **Change stalled**, one Set issue state
+stalls, a **Stalled** step, a Mark pull request stalled step, marks the pull
+request stalled, with a note that says why, and **Change stalled**, one Set issue state
 step after all four, moves the issue there from Change in review or Change ready,
 with that note. Every round that goes back to work takes its own pull
 request's stall off before the agent starts (**Not stalled**), and so do an
-approval (**Record approval**) and a pull request that is ready (**Not
-stalled**, after **Ready for review**). Each of those steps says whether any
-open pull request of the issue is still stalled (its `stalled` output), and
+approval (**Not stalled**, after **Record approval**) and a pull request that
+is ready (**Not stalled**, after **Ready for review**). Each of those steps
+says whether any open pull request of the issue is still stalled (its
+`issue_stalled` output), and
 **None stalled?** passes when none is, and **Change in review** moves the issue
 back from Change stalled. The round's has its own pair, so that the issue moves
 before the agent starts; the approval and the ready pull request share one. So in a stack, the issue stays in Change stalled
@@ -48,7 +49,7 @@ while any of its pull requests is stalled, whichever pull request's round
 finishes. The workflow's own close of a pull request the maintainers decided
 against moves the issue to Change stalled itself (**Change stalled**). When
 someone closes one of its pull requests without merging it (**Closed without
-merging**, a GitHub event trigger that takes only tracked pull requests),
+merging**, a Pull request trigger that takes only tracked pull requests),
 another **Change stalled** moves it there from the same states, with a note
 that says which pull request. Each moves only from the states named; the
 conditions below read the issue's state as the round started (`trigger.issue.state`).
@@ -65,12 +66,12 @@ round, the fix stalls again (**Stalled**), and the issue goes back to Change
 stalled, to be moved back once a round can start.
 
 Fix triaged bugs moves the issue to Change in review once its pull request
-is open: with Fix triaged issues, which doesn't, the issue never reaches the
-states these steps move it from. It needs an Alcora with issue states: the
-Set issue state step, the Issue state changed trigger, Replay checks,
-`trigger.issue.state`, a Check review state that says whether the rest of the
-stack is ready, and GitHub event triggers that take only tracked pull
-requests.
+is open: without it, the issue never reaches the states these steps move it
+from. It needs an Alcora with issue states and the pull request steps: the
+Set issue state step, the Issue state changed trigger, Replay checks, Record
+approval and Mark pull request stalled, `trigger.issue.state`, a Check
+approvals step that says whether the rest of the stack is ready, and Pull request
+triggers that take only tracked pull requests.
 
 Its triggers take the tracked pull requests of every workflow by default:
 those a sandbox step opened and kept its sandbox for. **Pull requests opened
@@ -146,7 +147,8 @@ the pull request, and every step of it is in the graph:
    included, goes to **What did they say?**, which sorts it: an approval,
    findings (questions included), or not a review at all.
 3. **An approval.** **Record approval** records that the author approved the
-   commit they reviewed, and takes a stall off the pull request. **Check review state** then tests the approvals of
+   commit they reviewed, and **Not stalled** takes a stall off the pull request.
+   **Check review state** then tests the approvals of
    the head as it is now: by default anyone's is enough; list reviewers in
    **Who has to approve it** to need each of them. Once it holds and **Checks
    pass, no conflict?** too, the pull request is **Ready for review**: its
@@ -294,7 +296,7 @@ stays where it is.
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
-Installs `alcora/issue-fix`, `alcora/github-user` and `alcora/classify`. Set
+Installs `alcora/issue-fix`, `alcora/repository-user` and `alcora/classify`. Set
 **Guidance** to the project's rules for fixing, as for Fix triaged bugs, such
 as `.agents/skills/fix/references/rules.md`.
 
