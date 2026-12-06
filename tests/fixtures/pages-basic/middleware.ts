@@ -243,6 +243,16 @@ export function middleware(request: NextRequest) {
     return NextResponse.rewrite(target);
   }
 
+  // Ported from Next.js: test/e2e/middleware-rewrites/app/middleware.js
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  if (url.pathname === "/node-api-rewrite/bar") {
+    const target = request.nextUrl.clone();
+    target.pathname = "/api/request-url/bar/";
+    target.searchParams.set("added", "1");
+    target.searchParams.set("extra", "2");
+    return NextResponse.rewrite(target);
+  }
+
   if (url.pathname.startsWith("/edge-api-rewrite/")) {
     const id = url.pathname.slice("/edge-api-rewrite/".length);
     const target = request.nextUrl.clone();
