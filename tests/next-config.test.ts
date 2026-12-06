@@ -2834,6 +2834,7 @@ describe("detectNextIntlConfig", () => {
       skipTrailingSlashRedirect: false,
       compress: true,
       skipProxyUrlNormalize: false,
+      looseRouteMatching: false,
       typescript: {},
       output: "",
       pageExtensions: ["tsx", "ts", "jsx", "js"],
