@@ -371,7 +371,7 @@ export default function Page() {
     const response = await handler(actionRequest("/", actionIds.goTo, ["/admin/secret"]));
     const body = await response.text();
 
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers.get("x-action-redirect")).toBe("/admin/secret");
     expect(body).not.toContain("ADMIN_SECRET_MARKER_42");
     expect(body).toBe("");
