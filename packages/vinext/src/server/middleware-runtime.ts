@@ -1,7 +1,10 @@
 import "./server-globals.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { normalizeHost } from "../config/request-context.js";
-import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import {
+  canonicalizeLocalDestination,
+  normalizePathnameForRouteMatchStrict,
+} from "../routing/utils.js";
 import path from "pathslash";
 import {
   getRequestExecutionContext,
@@ -800,11 +803,15 @@ async function executeMiddlewareModule(
         // but callers (pages pipeline, App Router handler) always operate on
         // basePath-stripped paths. This mirrors the Next.js behavior where the
         // rewrite target is normalized via getNextPathnameInfo before routing.
-        rewriteHadBasePath =
-          !options.basePath || hasBasePath(rewriteParsed.pathname, options.basePath);
+        //
+        // Routed like a request to it, whose unreserved escapes are decoded
+        // at the request boundary, so a rewrite to `/%64ocs/%61bout` is
+        // `/docs/about`, basePath included.
+        const canonicalPathname = canonicalizeLocalDestination(rewriteParsed.pathname);
+        rewriteHadBasePath = !options.basePath || hasBasePath(canonicalPathname, options.basePath);
         const rewritePathname = options.basePath
-          ? stripBasePath(rewriteParsed.pathname, options.basePath)
-          : rewriteParsed.pathname;
+          ? stripBasePath(canonicalPathname, options.basePath)
+          : canonicalPathname;
         rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params
