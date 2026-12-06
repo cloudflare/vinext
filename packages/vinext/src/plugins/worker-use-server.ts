@@ -76,6 +76,11 @@ function withPositionedError<T>(
 export async function createWorkerUseServerPlugins(options: {
   rscPluginModule: Promise<RscPluginModule>;
   rscPluginPath: string;
+  /**
+   * The app's client config, for worker bundles built outside Vite's worker
+   * pipeline (service workers), whose configs carry no `mainConfig`.
+   */
+  mainConfig?: ResolvedConfig;
 }): Promise<Plugin[]> {
   const rscRequire = createRequire(options.rscPluginPath);
   const importRscModule = (specifier: string) =>
@@ -93,7 +98,9 @@ export async function createWorkerUseServerPlugins(options: {
     async configResolved(config) {
       // Worker configs keep the parent config on `mainConfig`; that is where
       // @vitejs/plugin-rsc's plugin API (and its reference manager) lives.
-      const mainConfig = (config as ResolvedConfig & { mainConfig?: ResolvedConfig }).mainConfig;
+      const mainConfig =
+        options.mainConfig ??
+        (config as ResolvedConfig & { mainConfig?: ResolvedConfig }).mainConfig;
       manager = (await options.rscPluginModule).getPluginApi(mainConfig ?? config)?.manager;
       useCacheApi = (
         (mainConfig ?? config).plugins.find((plugin) => plugin.name === USE_CACHE_PLUGIN_NAME) as
