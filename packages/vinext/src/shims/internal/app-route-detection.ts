@@ -204,7 +204,8 @@ async function matchesClientRouterFilter(
  * client router filter (see `client-router-filter.ts`), directly or after a
  * config rewrite. `href` is the `as` URL with the basePath and, as Next.js's
  * Link passes it to `prefetch()`, without the locale the Link renders: that
- * goes in `locale`. No-op without App routes or when the URL is external.
+ * goes in `locale`. No-op when the filter is empty (no App routes and no
+ * filter redirects) or the URL is external.
  *
  * As in Next.js, an existing entry under the key is never replaced. Next.js
  * keeps the route info of every rendered Pages route under its route, so the
@@ -223,7 +224,8 @@ export async function markAppRouteDetectedOnPrefetch(
   if (
     !window.__VINEXT_LINK_PREFETCH_ROUTES__?.length &&
     !window.__VINEXT_APP_ROUTE_HANDLERS__?.length &&
-    !window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__?.length
+    !window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__?.length &&
+    !window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__?.length
   ) {
     return;
   }

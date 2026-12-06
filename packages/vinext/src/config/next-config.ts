@@ -20,6 +20,7 @@ import { type CacheLifeConfig, resolveCacheLifeProfiles } from "../utils/cache-l
 import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
+import { parsePathPattern, type PathToken } from "../utils/path-to-regexp.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
@@ -597,6 +598,14 @@ export type ResolvedNextConfig = {
    */
   prefetchInlining: PrefetchInliningConfig;
   redirects: NextRedirect[];
+  /**
+   * Redirect sources the Pages Router's client router filter holds, set only
+   * with `experimental.clientRouterFilterRedirects`. Like Next.js
+   * (`createClientRouterFilter`), these are the sources of the user's own
+   * redirects, before i18n and basePath processing, that have no params,
+   * without a trailing slash.
+   */
+  clientRouterFilterRedirects: string[];
   rewrites: {
     beforeFiles: NextRewrite[];
     afterFiles: NextRewrite[];
@@ -1927,6 +1936,26 @@ function validateConfigConditions(
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 /**
+ * The static redirect sources Next.js adds to the client router filter's
+ * static set (`createClientRouterFilter` in
+ * packages/next/src/lib/create-client-router-filter.ts): a source whose
+ * path-to-regexp tokens are all strings, with one trailing slash removed.
+ */
+function resolveClientRouterFilterRedirects(redirects: ReadonlyArray<NextRedirect>): string[] {
+  const paths = new Set<string>();
+  for (const { source } of redirects) {
+    let tokens: PathToken[] = [];
+    try {
+      tokens = parsePathPattern(source);
+    } catch {}
+    if (tokens.every((token) => typeof token === "string")) {
+      paths.add(source.replace(/\/$/, "") || "/");
+    }
+  }
+  return [...paths];
+}
+
+/**
  * Fail config loading on a redirect without a valid status, with the rules of
  * Next.js's checkRedirect (load-custom-routes.ts): `statusCode` must be one of
  * the redirect statuses, and `permanent` a boolean when it is absent.
@@ -2030,6 +2059,7 @@ export async function resolveNextConfig(
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
+      clientRouterFilterRedirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
       images: undefined,
@@ -2406,6 +2436,13 @@ export async function resolveNextConfig(
   const cacheMaxMemorySize: number | undefined =
     typeof config.cacheMaxMemorySize === "number" ? config.cacheMaxMemorySize : undefined;
 
+  // Before the i18n processing below: Next.js feeds `_originalRedirects`, the
+  // redirects as the user returned them, to the client router filter.
+  const clientRouterFilterRedirects =
+    experimental?.clientRouterFilter !== false && experimental?.clientRouterFilterRedirects === true
+      ? resolveClientRouterFilterRedirects(redirects)
+      : [];
+
   // Apply Next.js i18n locale-prefix transformation to redirects, rewrites,
   // and headers.
   // When i18n is configured and a rule does NOT carry `locale: false`, the
@@ -2477,6 +2514,7 @@ export async function resolveNextConfig(
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
     redirects,
+    clientRouterFilterRedirects,
     rewrites,
     headers,
     images,
