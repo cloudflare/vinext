@@ -1223,6 +1223,9 @@ function discoverSlotSubRoutes(
   // O(1) lookup for existing routes by pattern — avoids O(n) routes.find() per sub-path per parent.
   // Updated as new synthetic routes are pushed so that later parents can see earlier synthetic entries.
   const routesByPattern = new Map<string, AppRoute>(routes.map((r) => [r.pattern, r]));
+  // The folder of the slot owner each synthetic route came from, which decides
+  // between competing route groups the way a page's own folder does.
+  const syntheticRouteGroupDirs = new Map<AppRoute, string>();
 
   const applySlotSubPages = (route: AppRoute, slotPages: Map<string, SlotSubPage>): void => {
     route.parallelSlots = route.parallelSlots.map((slot) => {
@@ -1407,7 +1410,17 @@ function discoverSlotSubRoutes(
       const pattern = joinRoutePattern(parentRoute.pattern, subUrlPath);
 
       const existingRoute = routesByPattern.get(pattern);
-      if (existingRoute) {
+      // A route group's slot page can take the URL from a page, or another
+      // group's slot page, in a sibling folder that sorts after the group.
+      const existingDir = existingRoute
+        ? (syntheticRouteGroupDirs.get(existingRoute) ??
+          (existingRoute.pagePath ? path.dirname(existingRoute.pagePath) : null))
+        : null;
+      const replacedRoute =
+        existingRoute && existingDir !== null && slotGroupPrecedesDir(parentPageDir, existingDir)
+          ? existingRoute
+          : null;
+      if (existingRoute && !replacedRoute) {
         if (existingRoute.routePath && !existingRoute.pagePath) {
           throw new Error(
             `You cannot have two routes that resolve to the same path ("${pattern}").`,
@@ -1432,8 +1445,9 @@ function discoverSlotSubRoutes(
       // Scan routesByPattern (not just the original routes array) so synthetic
       // routes created earlier in this loop are also visible.
       const syntheticParts = [...parentRoute.patternParts, ...urlParts];
-      const hasStructuralConflict = Array.from(routesByPattern.values()).some((r) =>
-        patternsStructurallyEquivalent(r.patternParts, syntheticParts),
+      const hasStructuralConflict = Array.from(routesByPattern.values()).some(
+        (r) =>
+          r !== replacedRoute && patternsStructurallyEquivalent(r.patternParts, syntheticParts),
       );
       if (hasStructuralConflict) continue;
 
@@ -1526,12 +1540,49 @@ function discoverSlotSubRoutes(
         patternParts: [...parentRoute.patternParts, ...urlParts],
         siblingIntercepts: [],
       };
+      if (replacedRoute) {
+        // Its own slots' deeper sub-routes are still found: the parent loop
+        // walks allParents, a copy taken before this pass changed routes.
+        for (const list of [routes, syntheticRoutes]) {
+          const index = list.findIndex((route) => route === replacedRoute);
+          if (index >= 0) list.splice(index, 1);
+        }
+      }
       syntheticRoutes.push(newRoute);
       routesByPattern.set(pattern, newRoute);
+      syntheticRouteGroupDirs.set(newRoute, parentPageDir);
     }
   }
 
   return syntheticRoutes;
+}
+
+/**
+ * Whether a slot page under the slot owner's folder `groupDir` fills a URL
+ * before the page at the same URL in `pageDir`, a folder in a sibling branch. Next.js
+ * 16.4.6 Turbopack reads a folder's subfolders in name order and the first one
+ * with a page for the URL becomes `children`; a later sibling never replaces
+ * it, the folder's own page comes first, and an `@children` folder always
+ * overwrites `children` (app_structure.rs). webpack keeps the page; vinext
+ * follows Turbopack.
+ */
+function slotGroupPrecedesDir(groupDir: string, pageDir: string): boolean {
+  // Walk up to the folder both branches share, through ordinary folders too:
+  // `(a)/shared` and `(z)/shared/foo` part at `(a)` and `(z)`.
+  let dir = groupDir;
+  for (;;) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    const relative = path.relative(parent, pageDir);
+    if (!relative) return false;
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      const pageBranch = relative.split(path.sep)[0];
+      if (pageBranch !== path.basename(dir)) {
+        return pageBranch !== "@children" && compareFolderNames(path.basename(dir), pageBranch) < 0;
+      }
+    }
+    dir = parent;
+  }
 }
 
 /**
