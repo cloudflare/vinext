@@ -3876,6 +3876,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             JSON.stringify(nextConfig.images?.qualities ?? null),
           );
         }
+        // Next.js's default loader rejects a local source with a query string
+        // unless images.localPatterns is set. A loader file or the "custom"
+        // loader replaces the default loader, so the check never runs, and
+        // next/legacy/image builds "imgix", "cloudinary" and "akamai" URLs
+        // with its own loaders. vinext ignores images.loader and loaderFile,
+        // and renders next/legacy/image through next/image, so it skips the
+        // check for either. That lets next/image with a built-in loader, and
+        // next/legacy/image with a loader file, render where Next.js throws,
+        // rather than throw where it renders.
+        {
+          const images = nextConfig.images ?? {};
+          const loader: unknown = Reflect.get(images, "loader");
+          defines["process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY"] = JSON.stringify(
+            String(
+              images.localPatterns !== undefined ||
+                Boolean(Reflect.get(images, "loaderFile")) ||
+                (loader !== undefined && loader !== "default"),
+            ),
+          );
+        }
         // Expose dangerouslyAllowSVG flag for the image shim's auto-skip logic.
         // When false (default), .svg sources bypass the optimization endpoint.
         defines["process.env.__VINEXT_IMAGE_DANGEROUSLY_ALLOW_SVG"] = JSON.stringify(

@@ -65,6 +65,8 @@ const __imageQualities: number[] | null = (() => {
     return null;
   }
 })();
+// Whether a local source may have a query string (see imageOptimizationUrl).
+const __allowLocalQuery = process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY === "true";
 /**
  * Whether dangerouslyAllowSVG is enabled in next.config.js.
  * When false (default), .svg sources auto-skip the optimization endpoint
@@ -311,6 +313,27 @@ function findClosestQuality(quality: number): number {
 export function imageOptimizationUrl(src: string, width: number, quality: number = 75): string {
   const q = findClosestQuality(quality);
   const source = extractLocalDeploymentId(src);
+  // Next.js's default loader (shared/lib/image-loader.ts) throws for a local
+  // source with a query string when images.localPatterns is unset, which
+  // Next.js resolves to `[{ pathname: "**", search: "" }]`. The loader sees
+  // localPatterns only where its config carries them (prepareImageConfig in
+  // shared/lib/image-config.ts): in dev, and in production while the Image
+  // component renders on the server. Production browser bundles and
+  // getImageProps read the inlined options, which omit them.
+  // vinext ignores images.loaderFile and images.loader, so their apps reach
+  // this loader where Next.js may not run it; the define skips the check for
+  // them (see index.ts).
+  if (
+    !__allowLocalQuery &&
+    (__isDev || (typeof window === "undefined" && !__buildingGetImageProps)) &&
+    source.src.startsWith("/") &&
+    source.src.includes("?")
+  ) {
+    throw new Error(
+      `Image with src "${source.src}" is using a query string which is not configured in images.localPatterns.` +
+        `\nRead more: https://nextjs.org/docs/messages/next-image-unconfigured-localpatterns`,
+    );
+  }
   const deploymentQuery =
     source.src.startsWith("/") && source.deploymentId ? `&dpl=${source.deploymentId}` : "";
   return `${__imageEndpoint}?url=${encodeURIComponent(source.src)}&w=${width}&q=${q}${deploymentQuery}`;
@@ -385,11 +408,25 @@ export function generateImageAttributes(
   };
 }
 
+// Whether getImageProps is building URLs (synchronously; see
+// imageOptimizationUrl).
+let __buildingGetImageProps = false;
+
 /**
  * getImageProps — for advanced use cases (picture elements, background images).
  * Returns the props that would be passed to the underlying <img> element.
  */
 export function getImageProps(props: ImageProps): { props: ImgProps } {
+  const previous = __buildingGetImageProps;
+  __buildingGetImageProps = true;
+  try {
+    return buildImageProps(props);
+  } finally {
+    __buildingGetImageProps = previous;
+  }
+}
+
+function buildImageProps(props: ImageProps): { props: ImgProps } {
   const {
     src: srcProp,
     alt,
