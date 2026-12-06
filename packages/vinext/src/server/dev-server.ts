@@ -59,6 +59,7 @@ import {
   resolvePagesI18nRequest,
 } from "./pages-i18n.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import { isNonHtmlSubresourceRequest } from "./http-error-responses.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
@@ -822,6 +823,21 @@ export function createSSRHandler(
       : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        res.removeHeader("content-encoding");
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        });
+        res.end("Not Found");
+        return;
+      }
       if (isDataReq) {
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.

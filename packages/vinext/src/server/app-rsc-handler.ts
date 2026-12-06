@@ -133,6 +133,7 @@ import {
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import {
   badRequestResponse,
+  isNonHtmlSubresourceRequest,
   notFoundResponse,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
@@ -3150,6 +3151,23 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       return notFoundStaticAssetResponse(headers);
+    }
+
+    // A subresource (an image, a font...) can't display the not-found page, so
+    // it gets the plain-text 404 without rendering it, as in Next.js's
+    // router-server.ts `isNonHtmlSecFetchDest()` check. Like Next.js, read the
+    // request headers as middleware left them.
+    if (
+      (!filesystemRouteEligible || !match) &&
+      isNonHtmlSubresourceRequest(
+        request.method,
+        (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+      )
+    ) {
+      options.clearRequestContext();
+      const headers = new Headers();
+      mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      return withUnmatchedRouteCacheControl(notFoundStaticAssetResponse(headers));
     }
 
     if (!filesystemRouteEligible) {
