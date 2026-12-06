@@ -81,11 +81,11 @@ describe("server chunk names across identical builds", () => {
     for (const dir of fixtureDirs) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  async function isolatedFixture(): Promise<string> {
+  async function isolatedFixture(filter?: (src: string) => boolean): Promise<string> {
     const dir = await createIsolatedFixture(
       FIXTURE_SOURCE_DIR,
       "vinext-chunk-stability-",
-      undefined,
+      filter,
       NODE_MODULES_DIR,
     );
     fixtureDirs.push(dir);
@@ -136,8 +136,64 @@ describe("server chunk names across identical builds", () => {
       const pages = await fetch(new URL("/legacy", baseUrl));
       expect(pages.status).toBe(200);
       expect(await pages.text()).toContain("legacy");
+
+      // User code can neither shadow the binding the build values are read
+      // through, nor stop the import with text that looks like it.
+      const buildId = JSON.parse(values.slice(values.indexOf("{"), values.lastIndexOf("}") + 1))
+        .__VINEXT_BUILD_ID as string;
+      for (const [route, count] of [
+        ["/shadowed", 1],
+        ["/quoted", 2],
+      ] as const) {
+        const response = await fetch(new URL(route, baseUrl));
+        const main = /<main>(.*?)<\/main>/.exec(await response.text())?.[1];
+        expect.soft({ route, status: response.status, main }).toEqual({
+          route,
+          status: 200,
+          main: `build:${buildId}:${count}`,
+        });
+      }
     } finally {
       httpServer.close();
     }
+  }, 300_000);
+
+  // prod-server imports a rebuilt entry with a cache-busting query, but the
+  // entry's import of the fixed-name leaf module resolves to the instance the
+  // process loaded for the previous build. A Pages Router build is used: an
+  // App Router entry can't be evaluated twice in one process, since React
+  // allows one RSC renderer at a time.
+  it("serves the values of a Pages rebuild to the same output path in one process", async () => {
+    const root = await isolatedFixture(
+      (src) => path.relative(FIXTURE_SOURCE_DIR, src).split(path.sep)[0] !== "app",
+    );
+    expect(fs.existsSync(path.join(root, "app"))).toBe(false);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const renderedBuildIds: string[] = [];
+    const leafBuildIds: string[] = [];
+    for (let build = 0; build < 2; build++) {
+      const values = (await buildOnce(root, false)).get("__vinext_build_values.js") ?? "";
+      leafBuildIds.push(
+        JSON.parse(values.slice(values.indexOf("{"), values.lastIndexOf("}") + 1))
+          .__VINEXT_BUILD_ID,
+      );
+      const { server: httpServer } = await startProdServer({
+        port: 0,
+        host: "127.0.0.1",
+        outDir: path.join(root, "dist"),
+        noCompression: true,
+      });
+      try {
+        const address = httpServer.address();
+        const port = typeof address === "object" && address ? address.port : 0;
+        const response = await fetch(`http://127.0.0.1:${port}/legacy`);
+        const buildId = /"buildId":"([^"]+)"/.exec(await response.text())?.[1];
+        renderedBuildIds.push(buildId ?? `status ${response.status}`);
+      } finally {
+        httpServer.close();
+      }
+    }
+    expect(leafBuildIds[0]).not.toBe(leafBuildIds[1]);
+    expect(renderedBuildIds).toEqual(leafBuildIds);
   }, 300_000);
 });

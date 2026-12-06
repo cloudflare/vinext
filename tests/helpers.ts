@@ -69,26 +69,24 @@ export function serverDefinesWithBuildValues(plugins: readonly unknown[]): Serve
       | undefined;
   const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
   const valuesPlugin = byName("vinext:build-values-module") as {
-    generateBundle: (this: unknown, options: unknown, bundle: unknown) => void;
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
   };
   const readValues = (): Record<string, string> => {
     let source = "";
-    valuesPlugin.generateBundle.call(
-      {
-        environment: { name: "rsc", config: { consumer: "server" } },
-        emitFile: (file: { source: string }) => {
-          source = file.source;
-        },
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
       },
-      {},
-      {
-        "index.js": {
-          type: "chunk",
-          fileName: "index.js",
-          code: 'import "./__vinext_build_values.js";',
-        },
-      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
     );
+    valuesPlugin.generateBundle.call(context);
     return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
   };
   return {
@@ -99,7 +97,7 @@ export function serverDefinesWithBuildValues(plugins: readonly unknown[]): Serve
       const values = readValues();
       const define = Object.fromEntries(
         Object.entries(result.define).map(([key, value]) => {
-          const name = /^__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
           return [key, name === undefined ? value : JSON.stringify(values[name])];
         }),
       );

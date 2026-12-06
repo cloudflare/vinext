@@ -27,6 +27,7 @@ import fsp from "node:fs/promises";
 import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
+import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -185,7 +186,8 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * import the entry by bare path still resolve to the FIRST build's cache
  * entry, so freshness and single-instance only hold together on the first
  * import of a path. Production processes import each entry path exactly
- * once and always get both.
+ * once and always get both. {@link importServerEntryModule} refreshes the
+ * fixed-name per-build values module itself.
  *
  * The entry is imported via its canonical real path: the bundler
  * canonicalizes module ids with fs.realpathSync.native, so chunks evaluate
@@ -252,13 +254,32 @@ function createServerEntryRequire(entryPath: string): ServerEntryRequire {
   return createRequire(pathToFileURL(entryPath));
 }
 
+/**
+ * A rebuild keeps the per-build values module's fixed file name, so a
+ * cache-busted entry still links the module instance the process loaded for
+ * the previous build. Load the rebuilt file under the same query and copy its
+ * values into that instance before the entry reads them.
+ */
+async function refreshBuildValuesModule(entryUrl: URL): Promise<void> {
+  const url = new URL(BUILD_VALUES_MODULE, entryUrl);
+  if (!fs.existsSync(url)) return;
+  const [current, rebuilt] = await Promise.all([
+    import(url.href),
+    import(url.href + entryUrl.search),
+  ]);
+  const target: Record<string, unknown> = current[BUILD_VALUES_EXPORT];
+  const source: Record<string, unknown> = rebuilt[BUILD_VALUES_EXPORT];
+  if (target === source) return;
+  for (const key of Object.keys(target)) delete target[key];
+  Object.assign(target, source);
+}
+
 // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
 export async function importServerEntryModule(entryPath: string): Promise<any> {
   const entryRequire = createServerEntryRequire(entryPath);
-  return runWithServerEntryRequire(
-    entryRequire,
-    () => import(resolveServerEntryImportUrl(entryPath)),
-  );
+  const entryUrl = resolveServerEntryImportUrl(entryPath);
+  if (new URL(entryUrl).search) await refreshBuildValuesModule(new URL(entryUrl));
+  return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */

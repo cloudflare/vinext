@@ -452,7 +452,6 @@ import {
   buildValuesModuleSource,
   createBuildValueDefines,
   importBuildValues,
-  importsBuildValuesModule,
 } from "./build/build-values-module.js";
 import {
   claimViteCliBuildInvocation,
@@ -2397,6 +2396,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Authenticates the middleware context hybrid dev forwards to the App Router.
   const devForwardedMiddlewareContextKey = randomBytes(32).toString("hex");
   let previewBuildCredentials: PreviewBuildCredentials | undefined;
+  // Server environments whose rendered chunks import the build values leaf
+  // module, so generateBundle emits it there.
+  const environmentsImportingBuildValues = new WeakSet<object>();
   // Server values that differ on every build. Builds read them from one leaf
   // module (see build/build-values-module.ts) so they rename no other chunk.
   const getPerBuildServerValues = (): Record<string, string> => {
@@ -6788,15 +6790,15 @@ export const loadServerActionClient = ${
 
       renderChunk(code, chunk) {
         if (!this.environment || !isServerEnvironment(this.environment)) return null;
-        return importBuildValues(code, chunk.fileName);
+        const result = importBuildValues(code, chunk.fileName);
+        if (result) environmentsImportingBuildValues.add(this.environment);
+        return result;
       },
 
-      generateBundle(_options, bundle) {
-        if (!this.environment || !isServerEnvironment(this.environment)) return;
-        const importsBuildValues = Object.values(bundle).some(
-          (output) => output.type === "chunk" && importsBuildValuesModule(output.code),
-        );
-        if (!importsBuildValues) return;
+      generateBundle() {
+        if (!this.environment || !environmentsImportingBuildValues.delete(this.environment)) {
+          return;
+        }
         this.emitFile({
           type: "asset",
           fileName: BUILD_VALUES_MODULE,
