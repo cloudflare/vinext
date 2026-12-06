@@ -310,6 +310,36 @@ describe("compiler.define forwarding to Vite", () => {
     }
   }, 15000);
 
+  it("throws when a compiler define collides with a server-only per-build value", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const fixtureDir = path.resolve(
+      import.meta.dirname,
+      "fixtures/compiler-define-build-value-collisions",
+    );
+    for (const [option, key] of [
+      ["define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
+      ["defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+    ] as const) {
+      const plugins = vinext() as VinextPlugin[];
+      const mainPlugin = plugins.find(
+        (p) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      await expect(
+        mainPlugin!.config!(
+          {
+            root: path.join(fixtureDir, option === "define" ? "define" : "define-server"),
+            build: {},
+            plugins: [],
+            optimizeDeps: {},
+          },
+          { command: "build" },
+        ),
+      ).rejects.toThrow(
+        `The \`compiler.${option}\` option is configured to replace the \`${key}\``,
+      );
+    }
+  }, 15000);
+
   it("throws when `compiler.defineServer` collides with `compiler.define` or a built-in", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     const plugins = vinext() as VinextPlugin[];

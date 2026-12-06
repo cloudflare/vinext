@@ -451,7 +451,9 @@ import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
   createBuildValueDefines,
+  DRAFT_MODE_SECRET_REFERENCE,
   importBuildValues,
+  PRERENDER_SECRET_REFERENCE,
 } from "./build/build-values-module.js";
 import {
   claimViteCliBuildInvocation,
@@ -4016,8 +4018,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // throw, instead of silently overwriting. Mirrors the check in
         // packages/next/src/build/define-env.ts.
         // See: https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#define
+        // Server-only internal defines that have no client placeholder above.
+        const serverOnlyDefines = new Set([
+          DRAFT_MODE_SECRET_REFERENCE,
+          PRERENDER_SECRET_REFERENCE,
+        ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
-          if (key in defines || key === "process.browser") {
+          if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
             throw new Error(
               `The \`compiler.define\` option is configured to replace the \`${key}\` variable. ` +
                 `This variable is either part of a built-in or is already configured.`,
@@ -4032,7 +4039,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // mode predictable: misconfigured projects fail at config resolution
         // instead of producing subtly wrong output.
         for (const key of Object.keys(nextConfig.compilerDefineServer)) {
-          if (key in defines || key === "process.browser") {
+          if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
             throw new Error(
               `The \`compiler.defineServer\` option is configured to replace the \`${key}\` variable. ` +
                 `This variable is either part of a built-in or is already configured.`,

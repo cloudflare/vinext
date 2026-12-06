@@ -29,7 +29,13 @@ export { BUILD_VALUES_MODULE };
  */
 const BUILD_VALUES_META_PROPERTY = "__vinextBuildValues";
 const BUILD_VALUES_READ = `import.meta.${BUILD_VALUES_META_PROPERTY}`;
-const IDENTIFIER_PART = /[$\u200c\u200d\p{ID_Continue}]/u;
+// Sticky and Unicode-aware, so it reads the whole code point at lastIndex.
+const IDENTIFIER_PART = /[$\u200c\u200d\p{ID_Continue}]/uy;
+
+function continuesIdentifier(code: string, index: number): boolean {
+  IDENTIFIER_PART.lastIndex = index;
+  return IDENTIFIER_PART.test(code);
+}
 
 // Generated server entries read their per-build values through the same
 // server defines, so no literal ends up in the entry's chunks.
@@ -79,7 +85,7 @@ export function importBuildValues(
   const reads = record.importMetas.filter(
     ({ end }) =>
       code.startsWith(`.${BUILD_VALUES_META_PROPERTY}`, end) &&
-      !IDENTIFIER_PART.test(code.charAt(end + BUILD_VALUES_META_PROPERTY.length + 1)),
+      !continuesIdentifier(code, end + BUILD_VALUES_META_PROPERTY.length + 1),
   );
   if (reads.length === 0) return null;
 
