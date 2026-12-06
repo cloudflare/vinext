@@ -395,13 +395,30 @@ function _emptyParams(): Record<string, string> {
   return Object.create(null) as Record<string, string>;
 }
 
+function _getSafeHasParamName(condition: HasCondition): string {
+  // Mirrors Next.js matchHas/getSafeParamName: header keys are lowercased
+  // before keeping only ASCII letters; query/cookie keys keep case.
+  const key = condition.type === "header" ? condition.key.toLowerCase() : condition.key;
+  return key.replace(/[^A-Za-z]/g, "");
+}
+
 function _matchConditionValue(
   actualValue: string,
-  expectedValue: string | undefined,
+  condition: HasCondition,
 ): Record<string, string> | null {
+  const expectedValue = condition.value;
   // Next.js treats an omitted or empty condition value as a presence check.
-  // Its matchHas helper also requires the actual value to be non-empty.
-  if (!expectedValue) return actualValue ? _emptyParams() : null;
+  // Its matchHas helper also requires the actual value to be non-empty, and
+  // captures the matched value under the sanitized key (except for host).
+  if (!expectedValue) {
+    if (!actualValue) return null;
+    const params = _emptyParams();
+    if (condition.type !== "host") {
+      const paramName = _getSafeHasParamName(condition);
+      if (paramName) params[paramName] = actualValue;
+    }
+    return params;
+  }
 
   const re = _cachedConditionRegex(expectedValue);
   if (re) {
@@ -413,6 +430,8 @@ function _matchConditionValue(
       for (const [key, value] of Object.entries(match.groups)) {
         if (value !== undefined) params[key] = value;
       }
+    } else if (condition.type === "host" && match[0]) {
+      params.host = match[0];
     }
     return params;
   }
@@ -432,28 +451,35 @@ function matchSingleCondition(
     case "header": {
       const headerValue = ctx.headers.get(condition.key);
       if (headerValue === null) return null;
-      return _matchConditionValue(headerValue, condition.value);
+      return _matchConditionValue(headerValue, condition);
     }
     case "cookie": {
       if (!Object.hasOwn(ctx.cookies, condition.key)) return null;
       const cookieValue = ctx.cookies[condition.key];
-      return _matchConditionValue(cookieValue, condition.value);
+      return _matchConditionValue(cookieValue, condition);
     }
     case "query": {
       const queryValues = ctx.query.getAll(condition.key);
       if (queryValues.length === 0) return null;
       // Next.js checks presence against the parsed value, and a duplicate key
-      // is a truthy array even when its values are empty.
-      if (!condition.value && queryValues.length > 1) return _emptyParams();
+      // is a truthy array even when its values are empty. Capture the first
+      // value when non-empty to stay consistent with `#5094` and
+      // `URLSearchParams.get()`.
+      if (!condition.value && queryValues.length > 1) {
+        const params = _emptyParams();
+        const paramName = _getSafeHasParamName(condition);
+        if (paramName && queryValues[0]) params[paramName] = queryValues[0];
+        return params;
+      }
       // A value condition tests the first duplicate, the one
       // `URLSearchParams.get()` returns to middleware, route handlers and
       // `request.nextUrl`, so the condition and the destination agree on
       // which value the request carries. This deliberately differs from
       // Next.js `matchHas`, which tests the last duplicate value.
-      return _matchConditionValue(queryValues[0], condition.value);
+      return _matchConditionValue(queryValues[0], condition);
     }
     case "host": {
-      if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition.value);
+      if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition);
       return ctx.host === condition.key ? _emptyParams() : null;
     }
     default:
