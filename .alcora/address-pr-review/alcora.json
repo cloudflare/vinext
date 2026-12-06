@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/address-pr-review",
   "title": "Address PR review",
-  "version": "1.10.0",
+  "version": "2.0.0",
   "description": "Takes a fix's draft pull request to the point where a maintainer only has to review it. Once its checks pass on a head BigBonk wasn't asked about, it asks BigBonk, and asks again when BigBonk says nothing for 15 minutes. Every review from BigBonk, Clanky or a maintainer, the checks finishing, and a conflict with the branch it goes into, is a round in the sandbox that wrote the fix: findings are addressed and answered, reviewers are asked again, and once the head has the approvals it needs and the checks pass, the pull request is ready for review and the issue hears of it. A fix whose bug turns out fixed on its base already is closed, and its issue as fixed; one the maintainers decide against is closed, and its issue stays open. The issue's state is where the fix stands: Change in review while rounds go on, Change ready once its whole stack is ready, and Change stalled when it needs a person.",
   "readme": "README.md",
   "license": "MIT",
@@ -19,7 +19,7 @@
         "config": {
           "on": "all",
           "windowSeconds": 30,
-          "oneAtATime": true,
+          "concurrency": "queue",
           "openedBy": []
         }
       },
@@ -46,7 +46,7 @@
       },
       {
         "id": "author",
-        "kind": "alcora/github-user",
+        "kind": "alcora/repository-user",
         "name": "Who posted it",
         "at": [2, 0],
         "config": {
@@ -128,19 +128,28 @@
       },
       {
         "id": "record",
-        "kind": "pulls.state",
+        "kind": "pulls.approve",
         "name": "Record approval",
         "at": [6, 0],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "{{steps.author.outputs.login}}",
+          "approvedBy": "{{steps.author.outputs.login}}"
+        }
+      },
+      {
+        "id": "record_stall",
+        "kind": "pulls.stall",
+        "name": "Not stalled",
+        "at": [6.5, 0.9],
+        "config": {
+          "pull": "{{trigger.pull_request.number}}",
           "state": "not_stalled",
           "note": ""
         }
       },
       {
         "id": "approvals",
-        "kind": "pulls.approved",
+        "kind": "pulls.check_approvals",
         "name": "Check review state",
         "at": [7, 0],
         "config": {
@@ -171,7 +180,7 @@
       },
       {
         "id": "ready",
-        "kind": "github.pull_request",
+        "kind": "pulls.update",
         "name": "Ready for review",
         "at": [9, 0],
         "config": {
@@ -181,12 +190,11 @@
       },
       {
         "id": "unstall_ready",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Not stalled",
         "at": [10, 0],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "not_stalled",
           "note": ""
         }
@@ -216,12 +224,12 @@
           "mode": "any",
           "conditions": [
             {
-              "path": "steps.record.outputs.stalled",
+              "path": "steps.record_stall.outputs.issue_stalled",
               "op": "==",
               "value": "false"
             },
             {
-              "path": "steps.unstall_ready.outputs.stalled",
+              "path": "steps.unstall_ready.outputs.issue_stalled",
               "op": "==",
               "value": "false"
             }
@@ -303,7 +311,7 @@
       },
       {
         "id": "bonk_retry",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask BigBonk again",
         "at": [8, 2.5],
         "config": {
@@ -388,7 +396,7 @@
       },
       {
         "id": "clanky_start",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask Clanky again",
         "at": [8, 5.1],
         "config": {
@@ -443,12 +451,11 @@
       },
       {
         "id": "unstall",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Not stalled",
         "at": [7, 8.8],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "not_stalled",
           "note": ""
         }
@@ -462,7 +469,7 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.unstall.outputs.stalled",
+              "path": "steps.unstall.outputs.issue_stalled",
               "op": "==",
               "value": "false"
             }
@@ -496,29 +503,22 @@
           },
           "questionExpiry": "3d",
           "guidance": "",
-          "prompt": "{{#if trigger.review.author}}{{trigger.review.author}} reviewed pull request #{{trigger.pull_request.number}} ({{trigger.review.url}}){{#if trigger.review.commit}} at {{trigger.review.commit}}{{/if}}, and its branch is at {{trigger.pull_request.head_sha}} now. Address what still applies, and answer every finding and every inline comment: what you did about it, or why nothing.\n\n{{trigger.review.body | default:(The review has no text of its own.)}}{{#if trigger.review.comments}}\n\nInline comments, each with its id:\n{{trigger.review.comments}}{{/if}}{{/if}}{{#if trigger.checks.commit}}The checks failed on pull request #{{trigger.pull_request.number}} at {{trigger.checks.commit}}: {{trigger.checks.failed}}. Fix what your change broke. Flaky checks can be re-run: when every failure is a flake or the infrastructure's, answer `flaky`, and the workflow re-runs them.\n\n{{trigger.checks.details}}{{/if}}{{#if trigger.conflict.pulls}}Pull request #{{trigger.pull_request.number}} no longer merges into {{trigger.conflict.base}}: it conflicts with what was pushed there since. In conflict, lowest in its stack first: {{trigger.conflict.pulls}}.{{#if trigger.conflict.files}} Changed on a base, and in its pull request too: {{trigger.conflict.files}}.{{/if}}\n\nFor each of them, fetch the branch it goes into and merge it into the pull request's branch, resolving the conflicts so that what the base changed and the fix both hold. Then merge each branch up into the one above it in the stack, run the tests, and push every branch you changed. Never rebase or force-push. Leave a branch that merges already as it is; when none needs a merge, answer `no_change`. Leave `reply` empty: no one is waiting for an answer.{{/if}}\n\nThe workflow closes pull requests: when the bug is fixed on its base already, answer `superseded`, and when the maintainers decided that this pull request should close, answer `close`."
-        }
-      },
-      {
-        "id": "store_address",
-        "kind": "artifacts.store",
-        "name": "Keep files",
-        "at": [8, 10.5],
-        "config": {
-          "from": "address",
-          "artifacts": []
+          "prompt": "{{#if trigger.review.author}}{{trigger.review.author}} reviewed pull request #{{trigger.pull_request.number}} ({{trigger.review.url}}){{#if trigger.review.commit}} at {{trigger.review.commit}}{{/if}}, and its branch is at {{trigger.pull_request.head_sha}} now. Address what still applies, and answer every finding and every inline comment: what you did about it, or why nothing.\n\n{{trigger.review.body | default:(The review has no text of its own.)}}{{#if trigger.review.comments}}\n\nInline comments, each with its id:\n{{trigger.review.comments}}{{/if}}{{/if}}{{#if trigger.checks.commit}}The checks failed on pull request #{{trigger.pull_request.number}} at {{trigger.checks.commit}}: {{trigger.checks.failed}}. Fix what your change broke. Flaky checks can be re-run: when every failure is a flake or the infrastructure's, answer `flaky`, and the workflow re-runs them.\n\n{{trigger.checks.details}}{{/if}}{{#if trigger.conflict.pulls}}Pull request #{{trigger.pull_request.number}} no longer merges into {{trigger.conflict.base}}: it conflicts with what was pushed there since. In conflict, lowest in its stack first: {{trigger.conflict.pulls}}.{{#if trigger.conflict.files}} Changed on a base, and in its pull request too: {{trigger.conflict.files}}.{{/if}}\n\nFor each of them, fetch the branch it goes into and merge it into the pull request's branch, resolving the conflicts so that what the base changed and the fix both hold. Then merge each branch up into the one above it in the stack, run the tests, and push every branch you changed. Never rebase or force-push. Leave a branch that merges already as it is; when none needs a merge, answer `no_change`. Leave `reply` empty: no one is waiting for an answer.{{/if}}\n\nThe workflow closes pull requests: when the bug is fixed on its base already, answer `superseded`, and when the maintainers decided that this pull request should close, answer `close`.",
+          "outputFiles": {
+            "keep": "all"
+          }
         }
       },
       {
         "id": "rerun",
-        "kind": "github.rerun",
+        "kind": "pulls.rerun_checks",
         "name": "Re-run them",
         "at": [8, 11.5],
         "config": {}
       },
       {
         "id": "reply",
-        "kind": "github.reply",
+        "kind": "pulls.reply",
         "name": "Reply in threads",
         "at": [9, 8.8],
         "config": {
@@ -561,7 +561,7 @@
       },
       {
         "id": "reply_rest",
-        "kind": "github.reply",
+        "kind": "pulls.reply",
         "name": "Reply in threads",
         "at": [11, 10.3],
         "config": {
@@ -614,7 +614,7 @@
       },
       {
         "id": "ask_bonk_next",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask BigBonk",
         "at": [15, 7.8],
         "config": {
@@ -672,7 +672,7 @@
       },
       {
         "id": "answer_push",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Answer them",
         "at": [16, 9.1],
         "config": {
@@ -683,7 +683,7 @@
       },
       {
         "id": "ask_bonk_push",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask BigBonk",
         "at": [16, 9.8],
         "config": {
@@ -715,7 +715,7 @@
       },
       {
         "id": "ask_clanky",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask Clanky",
         "at": [15, 10.3],
         "config": {
@@ -742,7 +742,7 @@
       },
       {
         "id": "request_review",
-        "kind": "github.request_review",
+        "kind": "pulls.request_review",
         "name": "Request a review",
         "at": [15, 11.6],
         "config": {
@@ -752,7 +752,7 @@
       },
       {
         "id": "reply_person",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Answer them",
         "at": [15, 12.3],
         "config": {
@@ -795,7 +795,7 @@
         "config": {
           "on": "all",
           "ignore": [],
-          "oneAtATime": true,
+          "concurrency": "queue",
           "openedBy": []
         }
       },
@@ -894,7 +894,7 @@
       },
       {
         "id": "first_bonk",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask BigBonk",
         "at": [5, 12.6],
         "config": {
@@ -909,7 +909,7 @@
         "name": "Conflicts with its base",
         "at": [1, 6.4],
         "config": {
-          "oneAtATime": true,
+          "concurrency": "queue",
           "openedBy": []
         }
       },
@@ -969,7 +969,7 @@
           "after": ["first_bonk", "ask_bonk_next", "ask_bonk_push", "bonk_retry", "ask_bonk_again"],
           "from": ["ask-bonk[bot]"],
           "minutes": 15,
-          "oneAtATime": true,
+          "concurrency": "queue",
           "openedBy": []
         }
       },
@@ -1017,7 +1017,7 @@
       },
       {
         "id": "close_answer",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Say why it closes",
         "at": [9, 6.9],
         "config": {
@@ -1028,12 +1028,11 @@
       },
       {
         "id": "close_pull",
-        "kind": "github.close",
+        "kind": "pulls.close",
         "name": "Close it",
         "at": [10, 6.9],
         "config": {
-          "target": "pull_request",
-          "reason": "not_planned"
+          "target": "pull_request"
         }
       },
       {
@@ -1093,48 +1092,44 @@
       },
       {
         "id": "stall_review",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Stalled",
         "at": [17, 4.4],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "stalled",
           "note": "{{ steps.author.outputs.login | default:BigBonk }} {{#if steps.from_bot.outputs.branch}}replied without reviewing the head, so it neither approved it nor asked for changes. Its reply on the pull request says why.{{else}}was asked again 2 times since the head last moved, and has not reviewed it.{{/if}}"
         }
       },
       {
         "id": "stall_rounds",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Stalled",
         "at": [17, 7.6],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "stalled",
           "note": "It took 50 rounds of review without settling."
         }
       },
       {
         "id": "stall_unanswered",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Stalled",
         "at": [17, 10.9],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "stalled",
           "note": "The agent left inline comments {{ steps.reply_rest.outputs.unanswered_ids }} without an answer, twice."
         }
       },
       {
         "id": "stall_human",
-        "kind": "pulls.state",
+        "kind": "pulls.stall",
         "name": "Stalled",
         "at": [17, 12.9],
         "config": {
           "pull": "{{trigger.pull_request.number}}",
-          "approvedBy": "",
           "state": "stalled",
           "note": "{{ steps.address.outputs.explanation }}{{ steps.answer_rest.outputs.explanation }}{{#if steps.rerun.outputs.spent}} Re-run twice already: {{ steps.rerun.outputs.spent }}.{{/if}}"
         }
@@ -1175,7 +1170,7 @@
           "source": "any",
           "movedBy": "person",
           "start": "auto",
-          "cancelOlder": false
+          "concurrency": "parallel"
         }
       },
       {
@@ -1223,21 +1218,19 @@
       },
       {
         "id": "pull_closed",
-        "kind": "trigger.github",
+        "kind": "trigger.pull_request",
         "name": "Closed without merging",
         "at": [0, 17.6],
         "config": {
-          "event": "pull_request",
-          "branches": [],
+          "of": "tracked",
           "paths": [],
           "actions": ["closed"],
           "labels": [],
           "ignoreBots": false,
-          "cancelOlder": false,
+          "concurrency": "parallel",
           "check": false,
           "checkName": "",
-          "checkFailOn": "",
-          "tracked": true
+          "checkFailOn": "blocked"
         }
       },
       {
@@ -1254,7 +1247,7 @@
       },
       {
         "id": "to_draft",
-        "kind": "github.pull_request",
+        "kind": "pulls.update",
         "name": "Back to a draft",
         "config": {
           "target": "pull_request",
@@ -1300,7 +1293,7 @@
       },
       {
         "id": "ask_bonk_again",
-        "kind": "github.comment",
+        "kind": "pulls.comment",
         "name": "Ask BigBonk",
         "at": [10, 1.3],
         "config": {
@@ -1318,7 +1311,8 @@
       ["gh_approved", "record", "yes"],
       ["gh_approved", "verdict", "no"],
       ["verdict", "record", "approved"],
-      ["record", "approvals"],
+      ["record", "record_stall"],
+      ["record_stall", "approvals"],
       ["approvals", "checks_pass", "yes"],
       ["checks_pass", "ready", "yes"],
       ["stack_ready", "say_ready", "yes"],
@@ -1342,7 +1336,6 @@
       ["unstall", "unstall_q"],
       ["unstall_q", "unstall_back", "yes"],
       ["rounds", "stall_rounds", "no"],
-      ["address", "store_address"],
       ["address", "reply", "changed"],
       ["address", "reply", "no_change"],
       ["address", "rerun", "flaky"],
@@ -1408,7 +1401,7 @@
       ["stall_rounds", "to_stalled"],
       ["stall_unanswered", "to_stalled"],
       ["stall_human", "to_stalled"],
-      ["record", "none_stalled"],
+      ["record_stall", "none_stalled"],
       ["stack_ready", "none_stalled", "no"],
       ["none_stalled", "unstalled", "yes"]
     ],
@@ -1437,7 +1430,7 @@
     ],
     "dependencies": {
       "alcora/issue-fix": "^2.8.0",
-      "alcora/github-user": "^1.0.0",
+      "alcora/repository-user": "^1.0.0",
       "alcora/classify": "^1.1.0"
     },
     "replaces": ["alcora/review-fixes"]
