@@ -17,7 +17,7 @@ test.describe("interception-dynamic-segment", () => {
     // Client navigation — modal slot should show intercepted content
     await expect(page.locator("#modal")).toContainText("intercepted");
     await expect(page.locator("#modal-segment")).toHaveText("modal segment: 1");
-    await expect(page.locator("#modal-segments")).toHaveText("modal segments: foo|1");
+    await expect(page.locator("#modal-segments")).toHaveText("modal segments: (__SLOT__)|foo|1");
     // The catch-all fallback should NOT be visible during interception
     await expect(page.locator("#modal")).not.toContainText("catch-all");
   });
@@ -71,8 +71,13 @@ test.describe("interception-dynamic-segment", () => {
 
     // Modal slot shows intercepted sidebar content
     await expect(page.locator("#modal")).toContainText("Intercepted test-nested sidebar");
+    // Next.js 16.4.6 keeps the static interception marker and adds the nested
+    // @sidebar slot's segment: "(__SLOT__)|(.)test-nested|(__SLOT__)". vinext
+    // drops the marker and doesn't render a slot nested inside a slot.
     await expect(page.locator("#modal-segment")).toHaveText("modal segment: test-nested");
-    await expect(page.locator("#modal-segments")).toHaveText("modal segments: test-nested");
+    await expect(page.locator("#modal-segments")).toHaveText(
+      "modal segments: (__SLOT__)|test-nested",
+    );
     // Children slot should still contain the home page content
     await expect(page.locator("#children")).toContainText("CHILDREN SLOT");
   });
@@ -85,7 +90,11 @@ test.describe("interception-dynamic-segment", () => {
 
     await expect(page.locator("#modal")).toContainText("Intercepted sub target 42");
     await expect(page.locator("#modal-segment")).toHaveText("modal segment: 42");
-    await expect(page.locator("#modal-segments")).toHaveText("modal segments: sub|target|42");
+    // Next.js 16.4.6 keeps the static interception marker:
+    // "(__SLOT__)|sub|(.)target|42". vinext drops it.
+    await expect(page.locator("#modal-segments")).toHaveText(
+      "modal segments: (__SLOT__)|sub|target|42",
+    );
     await expect(page.locator("#children")).toContainText("/sub/target/42");
   });
 
