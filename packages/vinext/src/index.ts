@@ -290,6 +290,7 @@ import {
   createInstrumentationServerTransformPlugin,
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
+import { createTurbopackLoadersPlugin, turbopackRuleApplies } from "./plugins/turbopack-loaders.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
@@ -2799,12 +2800,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return mdxDelegatePromise;
   }
 
+  const turbopackLoadersPlugin = createTurbopackLoadersPlugin({
+    getRoot: () => root,
+    getRules: () => nextConfig.turbopackRules,
+    getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
+  });
+
   const mdxProxyPlugin: Plugin = {
     name: "vinext:mdx",
     enforce: "pre",
     transform: {
       filter: { id: { include: /\.mdx$/i, exclude: /\?/ } },
       async handler(code, id, options) {
+        // A `turbopack.rules` rule already made this module a script.
+        if (turbopackLoadersPlugin.api.retypedModule(this.environment, id)) return null;
         const delegate = mdxDelegate ?? (await ensureMdxDelegate("on-demand"));
         if (delegate?.transform) {
           const hook = delegate.transform;
@@ -6853,6 +6862,7 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
+    turbopackLoadersPlugin,
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",
@@ -9273,6 +9283,19 @@ export const loadServerActionClient = ${
             const absImagePath = toSlash(resolvedImage.split("?", 1)[0]);
 
             if (!fs.existsSync(absImagePath)) continue;
+            // A `turbopack.rules` loader produces this module instead.
+            if (
+              nextConfig?.turbopackRules.length &&
+              turbopackRuleApplies(
+                nextConfig.turbopackRules,
+                root,
+                absImagePath,
+                this.environment,
+                nextConfig.turbopackTranspilePackages,
+              )
+            ) {
+              continue;
+            }
             imageImports.add(absImagePath);
 
             // Replace the single import with two:

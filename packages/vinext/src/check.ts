@@ -260,7 +260,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "typescript.tsconfigPath": { status: "supported" },
   turbopack: {
     status: "partial",
-    detail: "resolveAlias and resolveExtensions are honoured; rules (loaders) are ignored",
+    detail:
+      "resolveAlias, resolveExtensions and rules (webpack loaders) are honoured; rule module types and this.importModule are not supported",
   },
   instrumentationClientInject: { status: "supported" },
   webpack: {
