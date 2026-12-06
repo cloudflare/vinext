@@ -233,6 +233,69 @@ function computeLegacyRscCacheBustingSearchParam(headers: Headers): string {
   return input === null ? "" : fnv1a64(input);
 }
 
+// Ported from Next.js: hexHash in packages/next/src/shared/lib/hash.ts.
+function nextHexHash(input: string): string {
+  let hash = 5381;
+  for (let i = 0; i < input.length; i++) {
+    hash = ((hash << 5) + hash + input.charCodeAt(i)) & 0xffffffff;
+  }
+  return (hash >>> 0).toString(36).slice(0, 5);
+}
+
+/**
+ * Next.js's own `_rsc` hash input (createCacheBustingSearchParamInput in
+ * packages/next/src/shared/lib/router/utils/cache-busting-search-param.ts),
+ * which a Next.js client computes. It is accepted only where it names exactly
+ * the header set vinext's layout would: no vinext-only selector header, and no
+ * value whose `,` or literal `0` could be read in another position or as an
+ * absent header.
+ */
+function createNextCacheBustingInput(headers: Headers): string | null {
+  if (
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER) ||
+    headers.has(VINEXT_RSC_STATE_FINGERPRINT_HEADER) ||
+    normalizeRenderModeHeaderValue(headers.get(VINEXT_RSC_RENDER_MODE_HEADER)) !== null
+  ) {
+    return null;
+  }
+  const rawPrefetch = headers.get(NEXT_ROUTER_PREFETCH_HEADER);
+  // Next.js recognizes only these prefetch values and drops any other.
+  const prefetch =
+    rawPrefetch === "1" || rawPrefetch === "2" || rawPrefetch === "3" ? rawPrefetch : null;
+  const values = [
+    headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+    headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+    headers.get(NEXT_URL_HEADER),
+  ];
+  if (prefetch === null && values.every((value) => value === null)) return null;
+  if (values.some((value) => value !== null && (value === "0" || value.includes(",")))) {
+    return null;
+  }
+  return [prefetch ?? "0", ...values.map((value) => value ?? "0")].join(",");
+}
+
+/**
+ * Whether `_rsc` is the hash a Next.js client computes for these headers: the
+ * truncated SHA-256 or, from a client without Web Crypto, the legacy hexHash.
+ * Next.js's server accepts both (base-server.ts).
+ */
+async function matchesNextRscCacheBustingSearchParam(
+  headers: Headers,
+  actualHash: string,
+): Promise<boolean> {
+  const input = createNextCacheBustingInput(headers);
+  if (input === null) return false;
+  if (actualHash === nextHexHash(input)) return true;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return false;
+  const digest = await subtle.digest("SHA-256", textEncoder.encode(input));
+  return (
+    actualHash === encodeBase64Url(new Uint8Array(digest).subarray(0, CACHE_BUSTING_DIGEST_BYTES))
+  );
+}
+
 function getSearchPairsWithoutRscCacheBusting(url: URL): string[] {
   const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   return rawQuery
@@ -557,7 +620,8 @@ export async function resolveInvalidRscCacheBustingRequest(
   if (
     actualHash !== null &&
     (actualHash === expectedHash ||
-      actualHash === computeLegacyRscCacheBustingSearchParam(options.request.headers))
+      actualHash === computeLegacyRscCacheBustingSearchParam(options.request.headers) ||
+      (await matchesNextRscCacheBustingSearchParam(options.request.headers, actualHash)))
   ) {
     return null;
   }
