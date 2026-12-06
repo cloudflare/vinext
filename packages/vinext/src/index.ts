@@ -9923,17 +9923,28 @@ export const loadServerActionClient = ${
       },
     },
     // `vite preview` for plain Node Pages Router builds. App Router builds use
-    // @vitejs/plugin-rsc's preview handler, and Cloudflare and Nitro builds
+    // @vitejs/plugin-rsc's preview handler (for hybrid builds this plugin only
+    // installs the prerendered Pages reader), and Cloudflare and Nitro builds
     // their own plugins. Like plugin-rsc's, this handler runs after Vite's
     // preview middleware (proxy, compression, `base`, static files), so it
     // only handles the requests Vite doesn't serve.
     {
       name: "vinext:preview-server",
       async configurePreviewServer(server) {
-        if (hasAppDir || hasCloudflarePlugin || hasNitroPlugin) return;
+        if (hasCloudflarePlugin || hasNitroPlugin) return;
         if (nextConfig?.output === "export") return;
-        const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const { build, environments, preview, root } = server.config;
+        if (hasAppDir) {
+          // plugin-rsc serves the hybrid build; let its memory cache read the
+          // prerendered Pages routes, as `vinext start` does.
+          if (!hasPagesDir) return;
+          // The prerender writes its manifest and pages to <build.outDir>/server
+          // whatever `rscOutDir` says (build/run-prerender.ts).
+          const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
+          installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
+          return;
+        }
+        const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const handler = await createPagesPreviewHandler({
           clientDir: path.resolve(
             root,
@@ -9943,6 +9954,9 @@ export const loadServerActionClient = ${
             root,
             environments.ssr?.build.outDir ?? path.join(build.outDir, "server"),
           ),
+          // The prerender writes here whatever the SSR environment's outDir is
+          // (build/run-prerender.ts).
+          prerenderServerDir: path.resolve(root, build.outDir, "server"),
           host: typeof preview.host === "string" ? preview.host : "localhost",
           port: preview.port ?? 4173,
         });
