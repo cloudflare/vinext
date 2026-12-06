@@ -26473,6 +26473,107 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
+  // `locale: false` takes the locale from the `as` path, as Next.js's
+  // `prefetch()` does.
+  it.each([
+    ["/ssg", { locale: "fr" as const }],
+    ["/fr/ssg", { locale: false as const }],
+    // Next.js's `parseRelativeUrl` reads a same-origin absolute URL as relative
+    ["http://localhost/fr/ssg", { locale: false as const }],
+  ])(
+    "prefetches SSG data for the locale passed to Router.prefetch (as %s)",
+    async (as, options) => {
+      const previousWindow = (globalThis as any).window;
+      const originalDocument = (globalThis as any).document;
+      const originalFetch = globalThis.fetch;
+
+      const { win, buildId } = createDataNavWindow({
+        loaders: {
+          "/": vi.fn(async () => makePageModule("home")),
+          "/ssg": vi.fn(async () => makePageModule("ssg")),
+        },
+        locale: "en",
+        ssgPatterns: ["/ssg"],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALE__ = "en";
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      (globalThis as any).window = win;
+      (globalThis as any).document = {
+        createElement: () => ({ rel: "", as: "", href: "" }),
+        head: { appendChild: vi.fn() },
+      };
+      vi.resetModules();
+
+      const fetchMock = vi.fn(
+        async (_url: any, _init: any) =>
+          new Response(JSON.stringify({ pageProps: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      );
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+        await Router.prefetch("/ssg", as, options);
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+        expect(String(fetchMock.mock.calls[0][0])).toBe(`/_next/data/${buildId}/fr/ssg.json`);
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        (globalThis as any).document = originalDocument;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("keeps an external URL external with locale: false", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/ssg": vi.fn(async () => makePageModule("ssg")),
+      },
+      locale: "en",
+      ssgPatterns: ["/ssg"],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALE__ = "en";
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      createElement: () => ({ rel: "", as: "", href: "" }),
+      head: { appendChild: vi.fn() },
+    };
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      // Stripping the locale must not turn it into the same-origin `/ssg`.
+      await Router.prefetch("https://other.example/fr/ssg", undefined, { locale: false });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      (globalThis as any).document = originalDocument;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
   it("uses an explicit default locale for middleware data after a locale switch", async () => {
     const previousWindow = (globalThis as any).window;
     const { win, buildId } = createDataNavWindow({
