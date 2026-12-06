@@ -399,6 +399,13 @@ import {
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
+  CODEMOD_COMMENT_EXCLUDED_ID_RE,
+  CODEMOD_COMMENT_MODULE_ID_RE,
+  CODEMOD_ERROR_COMMENT_RE,
+  findCodemodCommentError,
+} from "./plugins/codemod-comments.js";
+import { isForeignNodeModule } from "./utils/package-name.js";
+import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
@@ -3027,6 +3034,29 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
+    // Like Next's SWC lint_codemod_comments transform (webpack and Turbopack),
+    // an unresolved `@next-codemod-error` comment in app code (including
+    // `transpilePackages`) fails the build and shows as an error in dev.
+    // Listed first among vinext's transforms, with a hook-level `order:
+    // "pre"` (which Vite runs before other pre transforms), so it reads the
+    // original source.
+    {
+      name: "vinext:lint-codemod-comments",
+      enforce: "pre",
+      transform: {
+        order: "pre",
+        filter: {
+          id: { include: CODEMOD_COMMENT_MODULE_ID_RE, exclude: CODEMOD_COMMENT_EXCLUDED_ID_RE },
+          code: CODEMOD_ERROR_COMMENT_RE,
+        },
+        handler(code, id) {
+          if (isForeignNodeModule(id, nextConfig?.turbopackTranspilePackages ?? [])) return null;
+          const error = findCodemodCommentError(code, id);
+          if (error) this.error(error.message, error.start);
+          return null;
+        },
+      },
+    },
     {
       // The main config hook runs early (enforce: "pre") and derives the
       // default output directories from the `build.outDir` it sees then. A
