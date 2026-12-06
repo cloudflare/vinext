@@ -16,4 +16,18 @@ test.describe("next/script", () => {
       .poll(() => page.evaluate(() => Reflect.get(window, "__vinextScriptDedupeExecutions")))
       .toBe(1);
   });
+
+  // Ported from Next.js: test/e2e/script-loader/script-loader.test.ts
+  // ("priority afterInteractive", "priority lazyOnload")
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/script-loader/script-loader.test.ts
+  // A custom Document's <NextScript /> renders its scripts without a wrapper,
+  // so scripts loaded after hydration are siblings that follow __NEXT_DATA__.
+  for (const id of ["placement-after-interactive", "placement-lazy-onload"]) {
+    test(`appends ${id} after __NEXT_DATA__`, async ({ page }) => {
+      await page.goto(`${BASE}/script-placement`);
+      await expect(page.getByRole("heading", { name: "Script Placement" })).toBeVisible();
+
+      await expect.poll(() => page.locator(`#__NEXT_DATA__ ~ script#${id}`).count()).toBe(1);
+    });
+  }
 });
