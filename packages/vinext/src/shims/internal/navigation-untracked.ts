@@ -11,6 +11,7 @@
 import {
   getClientNavigationState,
   getNavigationContext,
+  readsClientNavigationRenderSnapshot,
   useClientNavigationRenderSnapshot,
 } from "../navigation.js";
 import { getPagesNavigationContext } from "./pages-router-accessor.js";
@@ -39,11 +40,11 @@ function getPathnameSnapshot(): string | null {
  * shell — vinext does not yet implement fallback-route-param detection, so this
  * path is not currently reachable.
  *
- * Client: prefers the render snapshot **only during an active navigation**
- * transition (`navigationSnapshotActiveCount > 0`) so the hook returns the
- * pending URL, not the stale committed one. After commit, falls back to the
- * cached pathname so user `pushState`/`replaceState` calls are immediately
- * reflected.
+ * Client: prefers the render snapshot **only while it is pending**: during a
+ * navigation transition, or a raw `pushState`/`replaceState` render that
+ * hasn't committed (see `readsClientNavigationRenderSnapshot`), so the hook
+ * returns the pending URL, not the stale committed one. Otherwise it reads the
+ * cached pathname.
  *
  * Used by `unstable_catchError` error boundaries to avoid unnecessary re-renders.
  *
@@ -58,7 +59,7 @@ export function useUntrackedPathname(): string | null {
     return pagesCtx ? pagesCtx.pathname : "/";
   }
   const renderSnapshot = useClientNavigationRenderSnapshot();
-  if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
+  if (readsClientNavigationRenderSnapshot(renderSnapshot)) {
     return renderSnapshot.pathname;
   }
   const pagesCtx = getPagesNavigationContext();
