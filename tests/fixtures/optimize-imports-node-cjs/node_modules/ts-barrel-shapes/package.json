@@ -1,0 +1,9 @@
+{
+  "name": "ts-barrel-shapes",
+  "version": "1.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}
