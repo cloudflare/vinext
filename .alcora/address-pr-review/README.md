@@ -48,7 +48,7 @@ while any of its pull requests is stalled, whichever pull request's round
 finishes. The workflow's own close of a pull request the maintainers decided
 against moves the issue to Change stalled itself (**Change stalled**). When
 someone closes one of its pull requests without merging it (**Closed without
-merging**, a GitHub event trigger that takes only tracked pull requests), a
+merging**, a GitHub event trigger that takes only tracked pull requests),
 another **Change stalled** moves it there from the same states, with a note
 that says which pull request. Each moves only from the states named; the
 conditions below read the issue's state as the round started (`trigger.issue.state`).
