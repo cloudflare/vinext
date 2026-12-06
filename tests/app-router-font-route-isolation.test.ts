@@ -27,16 +27,42 @@ afterAll(() => {
   fs.rmSync(nodeModulesLink, { recursive: true, force: true });
 });
 
+// Match file names (`font-a.<hash>.woff2`), not CSS like `font-display`.
+const pick = (text: string) => FONTS.filter((font) => text.includes(`${font}.`));
+
+async function stylesheet(baseUrl: string, href: string) {
+  // A dev server answers a stylesheet request with CSS, not a module.
+  const res = await fetch(new URL(href.replaceAll("&amp;", "&"), baseUrl), {
+    headers: { accept: "text/css" },
+  });
+  expect(res.status).toBe(200);
+  return res.text();
+}
+
+// The font CSS a document carries: the inline rules of client components'
+// fonts, and the stylesheets it links, as Next.js links font CSS.
+async function documentCss(baseUrl: string, html: string) {
+  const inline = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? "";
+  const hrefs = [...html.matchAll(/<link rel="stylesheet"[^>]*?href="([^"]+)"/g)].map((m) => m[1]);
+  const linked = await Promise.all(hrefs.map((href) => stylesheet(baseUrl, href)));
+  return { inline, hrefs, css: [inline, ...linked].join("\n") };
+}
+
+// The font stylesheets an RSC payload links.
+function payloadStylesheets(payload: string) {
+  return [...payload.matchAll(/"stylesheets":(\[[^\]]*\])/g)].flatMap(
+    (m) => JSON.parse(m[1]) as string[],
+  );
+}
+
 async function fontsOf(baseUrl: string, pathname: string, status = 200) {
   const res = await fetch(`${baseUrl}${pathname}`);
   expect(res.status).toBe(status);
   const html = await res.text();
-  const style = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? "";
+  const { css } = await documentCss(baseUrl, html);
   const preloads = [...html.matchAll(/<link rel="preload"[^>]*as="font"[^>]*>/g)].join("\n");
   const link = res.headers.get("link") ?? "";
-  // Match file names (`font-a.<hash>.woff2`), not CSS like `font-display`.
-  const pick = (text: string) => FONTS.filter((font) => text.includes(`${font}.`));
-  return { pathname, style: pick(style), preloads: pick(preloads), link: pick(link) };
+  return { pathname, css: pick(css), preloads: pick(preloads), link: pick(link) };
 }
 
 async function fontsInOrder(baseUrl: string) {
@@ -52,7 +78,16 @@ async function fontsInOrder(baseUrl: string) {
   return observed;
 }
 
-// The RSC payload of a client navigation carries the font rules of the
+// The fonts an RSC payload carries: its preloads, and the CSS of the
+// stylesheets it links.
+async function payloadFonts(baseUrl: string, payload: string) {
+  const linked = await Promise.all(
+    payloadStylesheets(payload).map((href) => stylesheet(baseUrl, href)),
+  );
+  return pick([payload, ...linked].join("\n"));
+}
+
+// The RSC payload of a client navigation carries the font CSS of the
 // route's server components, which never run in the browser. A client
 // component loads its own fonts there, so `/d`'s payload has none.
 async function payloadFontsInOrder(baseUrl: string) {
@@ -61,10 +96,42 @@ async function payloadFontsInOrder(baseUrl: string) {
     const res = await fetchRsc(baseUrl, pathname);
     expect(res.status).toBe(200);
     const payload = await res.text();
-    observed.push({ pathname, fonts: FONTS.filter((font) => payload.includes(`${font}.`)) });
+    observed.push({ pathname, fonts: await payloadFonts(baseUrl, payload) });
   }
   return observed;
 }
+
+// Issue #4975: a server component's font CSS is a CSS module, as in Next.js,
+// so the document links it and its inline flight data carries the href, not
+// the rules. A navigation payload links the same stylesheet again, which the
+// document already has, instead of resending the root layout's rules.
+async function fontCssReferences(baseUrl: string) {
+  const html = await (await fetch(`${baseUrl}/`)).text();
+  const document = await documentCss(baseUrl, html);
+  const rootHref = (
+    await Promise.all(
+      document.hrefs.map(async (href) => ({ href, css: await stylesheet(baseUrl, href) })),
+    )
+  ).find(({ css }) => /@font-face[^}]*font-root\./.test(css))?.href;
+  const payload = await (await fetchRsc(baseUrl, "/b")).text();
+  return {
+    fontFaceInDocument: html.split("@font-face").length - 1,
+    fontFaceRulesLinked: document.css.match(/@font-face\s*\{[^}]*\}/g)?.length ?? 0,
+    rootStylesheetLinked: rootHref !== undefined,
+    fontFaceInPayload: payload.split("@font-face").length - 1,
+    payloadLinksRootStylesheet:
+      rootHref !== undefined && payloadStylesheets(payload).includes(rootHref),
+  };
+}
+
+const EXPECTED_FONT_CSS_REFERENCES = {
+  fontFaceInDocument: 0,
+  // The root layout's rule and `(a)`'s.
+  fontFaceRulesLinked: 2,
+  rootStylesheetLinked: true,
+  fontFaceInPayload: 0,
+  payloadLinksRootStylesheet: true,
+};
 
 // `/b`'s `@modal` slot intercepts `/b/x` and `/b/y`, each with a font of its
 // own. A soft navigation from `/b` renders one of them, and its payload
@@ -78,7 +145,7 @@ async function interceptPayloadFonts(baseUrl: string) {
     expect(res.status).toBe(200);
     const payload = await res.text();
     expect(payload).toContain(`Modal ${pathname.slice(-1).toUpperCase()}`);
-    observed.push({ pathname, fonts: FONTS.filter((font) => payload.includes(`${font}.`)) });
+    observed.push({ pathname, fonts: await payloadFonts(baseUrl, payload) });
   }
   return observed;
 }
@@ -100,7 +167,7 @@ const EXPECTED_PAYLOADS = [
 
 const own = (pathname: string, font: string) => ({
   pathname,
-  style: ["font-root", font],
+  css: ["font-root", font],
   preloads: ["font-root", font],
   link: ["font-root", font],
 });
@@ -114,7 +181,7 @@ const EXPECTED = [
   own("/", "font-a"),
   // A route-miss 404 renders global-not-found on its own, without the root
   // layout, so it carries only global-not-found's font.
-  { pathname: "/missing", style: ["font-gnf"], preloads: ["font-gnf"], link: ["font-gnf"] },
+  { pathname: "/missing", css: ["font-gnf"], preloads: ["font-gnf"], link: ["font-gnf"] },
 ];
 
 describe("App Router next/font is scoped to the requested route (production)", () => {
@@ -158,6 +225,10 @@ describe("App Router next/font is scoped to the requested route (production)", (
   it("sends only the rendered intercepting route's fonts with its payload", async () => {
     expect(await interceptPayloadFonts(baseUrl)).toEqual(EXPECTED_INTERCEPT_PAYLOADS);
   });
+
+  it("links server font CSS from the document and payloads instead of carrying its rules", async () => {
+    expect(await fontCssReferences(baseUrl)).toEqual(EXPECTED_FONT_CSS_REFERENCES);
+  });
 });
 
 describe("App Router next/font is scoped to the requested route (dev)", () => {
@@ -182,6 +253,10 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   it("sends only the rendered intercepting route's fonts with its payload", async () => {
     expect(await interceptPayloadFonts(baseUrl)).toEqual(EXPECTED_INTERCEPT_PAYLOADS);
+  });
+
+  it("links server font CSS from the document and payloads instead of carrying its rules", async () => {
+    expect(await fontCssReferences(baseUrl)).toEqual(EXPECTED_FONT_CSS_REFERENCES);
   });
 });
 

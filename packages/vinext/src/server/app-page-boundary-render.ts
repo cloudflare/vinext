@@ -10,6 +10,7 @@ import {
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
 import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
+import { RouteFontsInsertion } from "vinext/shims/route-fonts";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { stripBasePath } from "../utils/base-path.js";
@@ -213,6 +214,13 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
   getFontLinks: () => string[];
   getFontPreloads: () => AppPageFontPreload[];
   getFontStyles: () => string[];
+  /**
+   * The stylesheets of the render's server font CSS modules, which the
+   * boundary's document and payload link (see `plugins/font-css.ts`).
+   */
+  getFontStylesheets?: () => Promise<string[]>;
+  /** next.config's `crossOrigin` for those stylesheets. */
+  fontCrossOrigin?: "anonymous" | "use-credentials";
   getNavigationContext: () => NavigationContext | null;
   globalErrorModule?: TModule | null;
   /**
@@ -546,8 +554,23 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
 ): Promise<Response> {
   const requestUrl = new URL(options.requestUrl);
   const pathname = requestUrl.pathname;
+  const fontStylesheets = (await options.getFontStylesheets?.()) ?? [];
   const payload = createAppPageBoundaryRscPayload({
-    element: options.element,
+    element:
+      fontStylesheets.length > 0
+        ? createElement(
+            Fragment,
+            null,
+            createElement(RouteFontsInsertion, {
+              styles: [],
+              preloads: [],
+              links: [],
+              stylesheets: fontStylesheets,
+              crossOrigin: options.fontCrossOrigin,
+            }),
+            options.element,
+          )
+        : options.element,
     layoutModules: options.layoutModules,
     pathname,
     rootLayoutTreePath: options.rootLayoutTreePath,

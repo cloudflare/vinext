@@ -1,6 +1,8 @@
 import { ASSET_PREFIX_URL_DIR, resolveAssetUrlPrefix, resolveAssetsDir } from "./asset-prefix.js";
 import { appendDeploymentIdQuery } from "./deployment-id.js";
 
+const FONT_FILE_RE = /\.(?:woff2?|ttf|otf|eot)$/i;
+
 export function renderVinextBuiltUrl(
   filename: string,
   assetPrefix: string,
@@ -24,7 +26,10 @@ export function renderVinextBuiltUrl(
   // splitting React/RSC singleton state across duplicate module graphs.
   const workerPath = `${ASSET_PREFIX_URL_DIR}/workers/`;
   const belongsToWorkerGraph = filename.includes(workerPath) || hostId?.includes(workerPath);
-  return hostType === "js" && !belongsToWorkerGraph
-    ? url
-    : appendDeploymentIdQuery(url, deploymentId);
+  if (hostType === "js" && !belongsToWorkerGraph) return url;
+  // A font file is a content-hashed immutable asset, and its preload names it
+  // with no deployment query: a stylesheet's `url()` must name it the same
+  // way, or the browser fetches it twice. next/font CSS is such a stylesheet.
+  if (hostType === "css" && FONT_FILE_RE.test(filename.split(/[?#]/)[0])) return url;
+  return appendDeploymentIdQuery(url, deploymentId);
 }
