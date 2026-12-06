@@ -81,7 +81,13 @@ export function serverDefinesWithBuildValues(plugins: readonly unknown[]): Serve
         },
       },
       {},
-      { "index.js": { type: "chunk", fileName: "index.js", code: "__vinext_build_values" } },
+      {
+        "index.js": {
+          type: "chunk",
+          fileName: "index.js",
+          code: 'import "./__vinext_build_values.js";',
+        },
+      },
     );
     return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
   };
@@ -93,7 +99,7 @@ export function serverDefinesWithBuildValues(plugins: readonly unknown[]): Serve
       const values = readValues();
       const define = Object.fromEntries(
         Object.entries(result.define).map(([key, value]) => {
-          const name = /^__vinext_build_values\.(\w+)$/.exec(value)?.[1];
+          const name = /^__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
           return [key, name === undefined ? value : JSON.stringify(values[name])];
         }),
       );

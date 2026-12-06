@@ -452,7 +452,7 @@ import {
   buildValuesModuleSource,
   createBuildValueDefines,
   importBuildValues,
-  readsBuildValues,
+  importsBuildValuesModule,
 } from "./build/build-values-module.js";
 import {
   claimViteCliBuildInvocation,
@@ -6794,7 +6794,7 @@ export const loadServerActionClient = ${
       generateBundle(_options, bundle) {
         if (!this.environment || !isServerEnvironment(this.environment)) return;
         const importsBuildValues = Object.values(bundle).some(
-          (output) => output.type === "chunk" && readsBuildValues(output.code),
+          (output) => output.type === "chunk" && importsBuildValuesModule(output.code),
         );
         if (!importsBuildValues) return;
         this.emitFile({
