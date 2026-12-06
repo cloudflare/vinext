@@ -255,11 +255,18 @@ function createServerEntryRequire(entryPath: string): ServerEntryRequire {
 }
 
 /**
- * A rebuild keeps the per-build values module's fixed file name, so a
- * cache-busted entry still links the module instance the process loaded for
- * the previous build. Load the rebuilt file under a query of its own mtime and
- * copy its values into that instance before the entry reads them. The build
- * emits it at the output root, which a manifest-resolved entry can sit below.
+ * mtime of the per-build values module each output root's leaf URL was last
+ * loaded or refreshed from in this process, tracked apart from the entry's.
+ */
+const buildValuesModuleMtimes = new Map<string, number>();
+
+/**
+ * A rebuild keeps the per-build values module's fixed file name, so the
+ * process keeps the module instance it loaded for the previous build, whether
+ * or not the entry itself changed. When the leaf's mtime changed since it was
+ * last loaded, load the rebuilt file under a query of its own mtime and copy
+ * its values into that instance before the entry reads them. The build emits
+ * it at the output root, which a manifest-resolved entry can sit below.
  */
 async function refreshBuildValuesModule(outputRoot: string): Promise<void> {
   const leafPath = path.join(outputRoot, BUILD_VALUES_MODULE);
@@ -268,6 +275,10 @@ async function refreshBuildValuesModule(outputRoot: string): Promise<void> {
   const canonicalLeafPath = fs.realpathSync.native(leafPath);
   const href = pathToFileURL(canonicalLeafPath).href;
   const version = fs.statSync(canonicalLeafPath).mtimeMs;
+  const loadedVersion = buildValuesModuleMtimes.get(href);
+  buildValuesModuleMtimes.set(href, version);
+  // First load: the entry links the leaf's current file through its bare URL.
+  if (loadedVersion === undefined || loadedVersion === version) return;
   const current = await import(href);
   const rebuilt = await import(`${href}?vinext-build-values=${version}`);
   const target: Record<string, unknown> = current[BUILD_VALUES_EXPORT];
@@ -285,7 +296,7 @@ export async function importServerEntryModule(
 ): Promise<any> {
   const entryRequire = createServerEntryRequire(entryPath);
   const entryUrl = resolveServerEntryImportUrl(entryPath);
-  if (new URL(entryUrl).search) await refreshBuildValuesModule(outputRoot);
+  await refreshBuildValuesModule(outputRoot);
   return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }
 

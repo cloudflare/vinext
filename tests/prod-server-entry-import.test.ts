@@ -171,13 +171,12 @@ describe("server entry import URL resolution", () => {
 
     expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
 
-    // Rebuild to the same path: only the fixed-name leaf's values change.
-    fs.copyFileSync(
-      path.join(dir, "rebuild", "__vinext_build_values.js"),
-      path.join(serverDir, "__vinext_build_values.js"),
-    );
+    // Rebuild to the same path: only the fixed-name leaf changes. The entry
+    // keeps its bytes and mtime, so its import URL stays bare.
+    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    fs.copyFileSync(path.join(dir, "rebuild", "__vinext_build_values.js"), leafPath);
     const later = new Date(Date.now() + 60_000);
-    fs.utimesSync(entryPath, later, later);
+    fs.utimesSync(leafPath, later, later);
 
     expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("second");
   });
