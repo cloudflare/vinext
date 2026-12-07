@@ -2175,7 +2175,12 @@ function registerServerActionCallback(): void {
               // A retired redirect render drops what its action revalidated, and
               // the tree left visible can be the source page's: refresh once
               // navigations settle, as for an action discarded before its render.
-              onDiscarded: () => scheduleDiscardedServerActionRefresh(revalidation),
+              // A render retired while its payload is still loading can wait on
+              // it indefinitely, so its hold ends with the retirement.
+              onDiscarded: () => {
+                scheduleDiscardedServerActionRefresh(revalidation);
+                releaseRefreshHold();
+              },
               operationLane: resolveServerActionOperationLane(revalidation),
               params: {},
               payload,

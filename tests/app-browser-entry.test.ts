@@ -6199,6 +6199,52 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("reports an action redirect render retired while its payload loads as discarded at once", async () => {
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, stateRef } = createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+
+    try {
+      // The redirect render waits on its payload (a source-page request, a
+      // client module) when a navigation retires it.
+      let resolvePayload!: (elements: AppElements) => void;
+      const payload = new Promise<AppElements>((resolve) => {
+        resolvePayload = resolve;
+      });
+      const onDiscarded = vi.fn();
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: payload,
+        onDiscarded,
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      });
+      controller.retireSupersededActionRedirectRenders(visibleState);
+      controller.beginNavigation();
+
+      // It is discarded with the retirement, not once the payload settles.
+      await vi.waitFor(() => expect(onDiscarded).toHaveBeenCalledTimes(1));
+
+      resolvePayload(createResolvedElements("route:/target", "/"));
+      await expect(rendered).resolves.toBe("no-commit");
+      expect(onDiscarded).toHaveBeenCalledTimes(1);
+      expect(stateRef.current.routeId).toBe("route:/settings");
+    } finally {
+      detach();
+    }
+  });
+
   it("leaves a committed same-URL action tree alone on a raw history write", async () => {
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),

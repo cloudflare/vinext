@@ -139,8 +139,9 @@ type BrowserNavigationPayloadOptions = {
   nextElements: Promise<AppElements> | AppElements;
   onCommittedState?: (state: AppRouterState) => void;
   /**
-   * Runs when the render settles without committing: it was not approved, or
-   * a navigation, a later commit or a raw history write retired it. An action
+   * Runs once when the render settles without committing: it was not
+   * approved, or a navigation, a later commit or a raw history write retired
+   * it, then even while its payload is still being prepared. An action
    * redirect's render refreshes for what its action revalidated here.
    */
   onDiscarded?: () => void;
@@ -1301,13 +1302,20 @@ export function createAppBrowserNavigationController(
   async function renderNavigationPayload(
     options: BrowserNavigationPayloadOptions,
   ): Promise<NavigationPayloadOutcome> {
-    const outcome = await renderNavigationPayloadOutcome(options);
-    if (outcome === "no-commit") options.onDiscarded?.();
+    let discarded = false;
+    const notifyDiscarded = () => {
+      if (discarded) return;
+      discarded = true;
+      options.onDiscarded?.();
+    };
+    const outcome = await renderNavigationPayloadOutcome(options, notifyDiscarded);
+    if (outcome === "no-commit") notifyDiscarded();
     return outcome;
   }
 
   async function renderNavigationPayloadOutcome(
     options: BrowserNavigationPayloadOptions,
+    notifyDiscarded: () => void,
   ): Promise<NavigationPayloadOutcome> {
     // Approval reads the RouteManifest. Without it the commit cannot be
     // classified: the navigation that still owns the router loads as a
@@ -1340,7 +1348,13 @@ export function createAppBrowserNavigationController(
       pendingNavigationCommits.set(renderId, {
         committedState: null,
         onCommittedState: options.onCommittedState,
-        resolve,
+        // A retirement or a later commit settles the render here, possibly
+        // while its payload is still being prepared: it is discarded now, not
+        // once that preparation returns.
+        resolve: (didCommit) => {
+          if (!didCommit) notifyDiscarded();
+          resolve(didCommit);
+        },
         targetHref: options.targetHref,
       });
     });
