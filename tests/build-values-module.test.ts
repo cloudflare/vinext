@@ -18,4 +18,11 @@ describe("importBuildValues", () => {
     const code = "export const value = import.meta.__vinextBuildValues\u{10400};\n";
     expect(importBuildValues(code, "index.js")).toBeNull();
   });
+
+  it("leaves a longer property that continues with a Unicode escape", () => {
+    for (const escape of ["\\u0061", "\\u{61}"]) {
+      const code = `export const value = import.meta.__vinextBuildValues${escape};\n`;
+      expect(importBuildValues(code, "index.js")).toBeNull();
+    }
+  });
 });

@@ -30,7 +30,9 @@ export { BUILD_VALUES_MODULE };
 const BUILD_VALUES_META_PROPERTY = "__vinextBuildValues";
 const BUILD_VALUES_READ = `import.meta.${BUILD_VALUES_META_PROPERTY}`;
 // Sticky and Unicode-aware, so it reads the whole code point at lastIndex.
-const IDENTIFIER_PART = /[$\u200c\u200d\p{ID_Continue}]/uy;
+// Outside strings, a backslash after a name can only be a Unicode escape
+// (`\u0061`, `\u{61}`) continuing it.
+const IDENTIFIER_PART = /[$\\\u200c\u200d\p{ID_Continue}]/uy;
 
 function continuesIdentifier(code: string, index: number): boolean {
   IDENTIFIER_PART.lastIndex = index;
