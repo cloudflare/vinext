@@ -1,0 +1,464 @@
+{
+  "schemaVersion": 2,
+  "type": "workflow",
+  "name": "vinext/merge-ready-fix",
+  "title": "Merge ready fix",
+  "version": "0.16.0",
+  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
+  "readme": "README.md",
+  "license": "MIT",
+  "workflow": {
+    "category": "Pull requests",
+    "icon": "pullRequest",
+    "nodes": [
+      {
+        "id": "ready",
+        "kind": "trigger.issue_state",
+        "name": "Change ready",
+        "at": [0, 0.0],
+        "config": {
+          "to": ["ist_change_ready"],
+          "from": [],
+          "kinds": [],
+          "source": "any",
+          "movedBy": "workflow",
+          "start": "auto",
+          "cancelOlder": true
+        }
+      },
+      {
+        "id": "check",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state",
+        "at": [1, 0.0],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
+        "id": "unassigned",
+        "kind": "logic.if",
+        "name": "Nobody assigned, in Change ready?",
+        "at": [2, 0.0],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.check.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.check.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            }
+          ]
+        }
+      },
+      {
+        "id": "into_main",
+        "kind": "logic.if",
+        "name": "Into main?",
+        "at": [3, 0.0],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "==",
+              "value": "main",
+              "each": "all",
+              "field": "base"
+            }
+          ]
+        }
+      },
+      {
+        "id": "confidential",
+        "kind": "logic.if",
+        "name": "Confidential?",
+        "at": [4, 0.0],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.issue.confidential",
+              "op": "==",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_author",
+        "kind": "logic.if",
+        "name": "Any author outside the trusted roles?",
+        "at": [5, 0.0],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "not_one_of",
+              "value": "OWNER, MEMBER, COLLABORATOR",
+              "each": "any",
+              "field": "author_role"
+            },
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "not_one_of",
+              "value": "alcora-dev[bot]",
+              "each": "any",
+              "field": "author"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_breaking",
+        "kind": "logic.if",
+        "name": "Marked as a breaking change?",
+        "at": [6, 0.0],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "matches",
+              "value": "^[a-z]+(\\([^)]*\\))?!:",
+              "each": "any",
+              "field": "title"
+            }
+          ]
+        }
+      },
+      {
+        "id": "count",
+        "kind": "alcora/count-changes-by-path",
+        "name": "Count changes by path",
+        "at": [0, 1.6],
+        "config": {
+          "pulls": "{{steps.check.outputs.pulls}}",
+          "groups": "tests: tests/**, **/*.test.*, **/*.spec.*, **/fixtures/**, **/e2e/**\ndocs: docs/**, **/*.md, **/*.mdx\nguarded: .github/**, .changeset/**, patches/**, scripts/**, .alcora/**, pnpm-workspace.yaml, **/.npmrc"
+        }
+      },
+      {
+        "id": "is_guarded",
+        "kind": "logic.if",
+        "name": "Touches CI, release or the merge workflow?",
+        "at": [1, 1.6],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.count.outputs.groups",
+              "op": ">",
+              "value": "0",
+              "field": "guarded.files"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_big",
+        "kind": "logic.if",
+        "name": "Over 300 source lines, or not counted whole?",
+        "at": [2, 1.6],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.count.outputs.unmatched",
+              "op": ">",
+              "value": "300",
+              "field": "lines"
+            },
+            {
+              "path": "steps.count.outputs.complete",
+              "op": "is_false",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "judge",
+        "kind": "sandbox.skill",
+        "name": "Judge the change",
+        "at": [3, 1.6],
+        "config": {
+          "skill": "vinext/merge-judge",
+          "instance": "standard-1",
+          "harness": "claude-code",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "start": "checkout",
+          "ref": "main",
+          "guidance": "AGENTS.md",
+          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>",
+          "pull": "{{steps.check.outputs.pulls}}"
+        }
+      },
+      {
+        "id": "adds_dep",
+        "kind": "logic.if",
+        "name": "Adds a dependency?",
+        "at": [4, 1.6],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.dependencies_added",
+              "op": "not_empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "has_concerns",
+        "kind": "logic.if",
+        "name": "Raised a concern?",
+        "at": [5, 1.6],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.concern_count",
+              "op": ">",
+              "value": "0"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_kind",
+        "kind": "logic.if",
+        "name": "A parity fix, a bug fix, or tests and docs?",
+        "at": [6, 1.6],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.kind",
+              "op": "==",
+              "value": "parity_fix"
+            },
+            {
+              "path": "steps.judge.outputs.kind",
+              "op": "==",
+              "value": "bug_fix"
+            },
+            {
+              "path": "steps.judge.outputs.kind",
+              "op": "==",
+              "value": "tests_docs"
+            }
+          ]
+        }
+      },
+      {
+        "id": "in_scope",
+        "kind": "logic.if",
+        "name": "Kept to its issue?",
+        "at": [0, 3.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.scope",
+              "op": "==",
+              "value": "contained"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_proved",
+        "kind": "logic.if",
+        "name": "Proved by a test?",
+        "at": [1, 3.2],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.tested",
+              "op": "==",
+              "value": "true"
+            },
+            {
+              "path": "steps.judge.outputs.kind",
+              "op": "==",
+              "value": "tests_docs"
+            }
+          ]
+        }
+      },
+      {
+        "id": "shows_next",
+        "kind": "logic.if",
+        "name": "Shows the Next.js behaviour it matches?",
+        "at": [2, 3.2],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.next_reference",
+              "op": "==",
+              "value": "true"
+            },
+            {
+              "path": "steps.judge.outputs.kind",
+              "op": "!=",
+              "value": "parity_fix"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_sure",
+        "kind": "logic.if",
+        "name": "Judge sure?",
+        "at": [3, 3.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge.outputs.confidence",
+              "op": "==",
+              "value": "high"
+            }
+          ]
+        }
+      },
+      {
+        "id": "again",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state again",
+        "at": [4, 3.2],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
+        "id": "still_free",
+        "kind": "logic.if",
+        "name": "Still nobody assigned, in Change ready?",
+        "at": [5, 3.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.again.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.again.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.again.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            }
+          ]
+        }
+      },
+      {
+        "id": "merge",
+        "kind": "pulls.merge",
+        "name": "Merge changes",
+        "at": [6, 3.2],
+        "config": {
+          "issue": "{{trigger.issue.id}}",
+          "pulls": "{{steps.check.outputs.pulls}}"
+        }
+      },
+      {
+        "id": "is_partial",
+        "kind": "logic.if",
+        "name": "Merged only part of it?",
+        "at": [0, 4.8],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.merge.outputs.partial",
+              "op": "is_true",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "stall_partial",
+        "kind": "issues.state",
+        "name": "Stalled part way",
+        "at": [1, 4.8],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_stalled",
+          "onlyFrom": ["ist_change_ready", "ist_change_review"],
+          "note": "Merged only part of the change: {{steps.merge.outputs.problem}}"
+        },
+        "condition": {
+          "path": "steps.merge.outputs.partial",
+          "op": "==",
+          "value": "true"
+        }
+      }
+    ],
+    "edges": [
+      ["ready", "check"],
+      ["check", "unassigned", "yes"],
+      ["unassigned", "into_main", "yes"],
+      ["into_main", "confidential", "yes"],
+      ["confidential", "is_author", "no"],
+      ["is_author", "is_breaking", "no"],
+      ["is_breaking", "count", "no"],
+      ["count", "is_guarded"],
+      ["is_guarded", "is_big", "no"],
+      ["is_big", "judge", "no"],
+      ["judge", "adds_dep"],
+      ["adds_dep", "has_concerns", "no"],
+      ["has_concerns", "is_kind", "no"],
+      ["is_kind", "in_scope", "yes"],
+      ["in_scope", "is_proved", "yes"],
+      ["is_proved", "shows_next", "yes"],
+      ["shows_next", "is_sure", "yes"],
+      ["is_sure", "again", "yes"],
+      ["again", "still_free", "yes"],
+      ["still_free", "merge", "yes"],
+      ["merge", "is_partial", "not_merged"],
+      ["is_partial", "stall_partial", "yes"]
+    ],
+    "knobs": [
+      {
+        "key": "guidance",
+        "label": "Guidance",
+        "help": "The project's rules the judge reads, from the repository, such as AGENTS.md.",
+        "targets": [["judge", "guidance"]]
+      }
+    ],
+    "dependencies": {
+      "alcora/count-changes-by-path": "^1.0.0",
+      "vinext/merge-judge": "^0.4.0"
+    }
+  }
+}
