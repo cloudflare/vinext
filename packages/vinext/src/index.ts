@@ -6699,6 +6699,28 @@ export const loadServerActionClient = ${
       },
     },
     {
+      // Emit the Cloudflare Worker build's Vite manifest
+      // (`<serverDir>/.vite/manifest.json`). `vinext-cloudflare deploy
+      // --warm-cache` walks it to check the Worker statically imports the
+      // cacheability manifest, and `resolveBuiltRscEntryPath` uses it to find
+      // the App handler when a custom Worker entry owns index.js.
+      // @cloudflare/vite-plugin 1.x and the 2.0 betas enabled it for the entry
+      // Worker; 2.0.0-rc.9 no longer does, so vinext sets it itself. Only the
+      // Worker environment gets it: `rsc` for the App Router, the Worker
+      // environment the Cloudflare plugin names for the Pages Router. An
+      // explicit user or plugin choice is kept.
+      name: "vinext:cloudflare-worker-manifest",
+      apply: "build",
+
+      configEnvironment(name, config) {
+        if (!hasCloudflarePlugin) return null;
+        if (name === "client" || config.consumer === "client") return null;
+        if (hasAppDir && name !== "rsc") return null;
+        if (config.build?.manifest !== undefined) return null;
+        return { build: { manifest: true } };
+      },
+    },
+    {
       name: "vinext:server-conditions",
       enforce: "post",
 
