@@ -30,8 +30,8 @@ const PULL_FIELDS = new Set([
   "author_role",
 ]);
 
-describe("The judge's answer", () => {
-  it("keeps an answer the questions know", () => {
+void describe("The judge's answer", () => {
+  void it("keeps an answer the questions know", () => {
     const out = normalize({
       kind: "parity_fix",
       scope: "contained",
@@ -48,7 +48,7 @@ describe("The judge's answer", () => {
     assert.match(out.report, /^Fine\.\n\n_Kind parity_fix, scope contained, tested/);
   });
 
-  it("reads anything else as the answer that sends the fix to a person", () => {
+  void it("reads anything else as the answer that sends the fix to a person", () => {
     const out = normalize({
       kind: "trivial",
       scope: "small",
@@ -65,7 +65,7 @@ describe("The judge's answer", () => {
     assert.match(out.concerns[0].evidence, /^made_up: @⁠james look$/);
   });
 
-  it("keeps at most 20 concerns, and says how many it left out", () => {
+  void it("keeps at most 20 concerns, and says how many it left out", () => {
     const out = normalize({
       kind: "bug_fix",
       scope: "contained",
@@ -75,7 +75,7 @@ describe("The judge's answer", () => {
     assert.match(out.concerns.at(-1).evidence, /5 more concerns left out/);
   });
 
-  it("knows the same values as the skill's outputs and its instructions", () => {
+  void it("knows the same values as the skill's outputs and its instructions", () => {
     const values = (name) =>
       judgeSpec.skill.outputs.find((o) => o.name === name).values.map((v) => v.value);
     assert.deepEqual(values("kind"), KINDS);
@@ -84,7 +84,7 @@ describe("The judge's answer", () => {
     for (const id of [...KINDS, ...CONCERNS]) assert.ok(instructions.includes(`\`${id}\``), id);
   });
 
-  it("diffs each pull request against its own merge base, and lists the dependencies they add", () => {
+  void it("diffs each pull request against its own merge base, and lists the dependencies they add", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "merge-judge-prepare-"));
     const git = (...args) =>
       execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
@@ -144,7 +144,7 @@ describe("The judge's answer", () => {
   });
 });
 
-describe("The workflow's questions", () => {
+void describe("The workflow's questions", () => {
   const judgeOutputs = Object.fromEntries(judgeSpec.skill.outputs.map((o) => [o.name, o]));
   /** Each step between Check merge state and the judge, and the branch that goes on. */
   const GATES = [
@@ -157,7 +157,7 @@ describe("The workflow's questions", () => {
     ["is_big", "no"],
   ];
 
-  it("checks the issue's merge state, then holds at each fact in turn before the judge", () => {
+  void it("checks the issue's merge state, then holds at each fact in turn before the judge", () => {
     // Only a workflow's move (Address PR review's, once the head is approved) starts it.
     assert.equal(node("ready").config.movedBy, "workflow");
     assert.equal(next("ready", undefined), "unassigned");
@@ -178,7 +178,7 @@ describe("The workflow's questions", () => {
     assert.equal(next("check", "no"), undefined);
   });
 
-  it("asks of every pull request what Check merge state lists, with lists tested item by item", () => {
+  void it("asks of every pull request what Check merge state lists, with lists tested item by item", () => {
     for (const id of ["into_main", "is_author", "is_breaking"])
       for (const c of node(id).config.conditions) {
         assert.equal(c.path, "steps.check.outputs.pulls", id);
@@ -206,7 +206,7 @@ describe("The workflow's questions", () => {
     assert.ok(!breaking.test("fix(router): keep x!") && !breaking.test("fix: a!b"));
   });
 
-  it("counts source lines apart from tests, fixtures and docs, and holds CI and release files", () => {
+  void it("counts source lines apart from tests, fixtures and docs, and holds CI and release files", () => {
     const count = node("count");
     assert.equal(count.kind, "alcora/count-changes-by-path");
     assert.equal(count.config.pulls, "{{steps.check.outputs.pulls}}");
@@ -231,7 +231,7 @@ describe("The workflow's questions", () => {
     assert.ok(workflow.dependencies["alcora/count-changes-by-path"]);
   });
 
-  it("merges only when no dependency is added and every one of the judge's answers needs no person", () => {
+  void it("merges only when no dependency is added and every one of the judge's answers needs no person", () => {
     const line = [];
     const on = { adds_dep: "no", has_concerns: "no" };
     for (let at = next("judge", undefined); at !== "merge"; at = next(at, on[at] ?? "yes")) {
@@ -273,7 +273,7 @@ describe("The workflow's questions", () => {
     assert.ok(judgeOutputs.dependencies_added.default.length > 0);
   });
 
-  it("gives the judge the pull requests Check merge state read, with a prompt from steps that exist", () => {
+  void it("gives the judge the pull requests Check merge state read, with a prompt from steps that exist", () => {
     const judge = node("judge").config;
     assert.equal(judge.pull, "{{steps.check.outputs.pulls}}");
     assert.equal(judge.base, undefined);
@@ -285,7 +285,7 @@ describe("The workflow's questions", () => {
       assert.ok(steps.has(id), id);
   });
 
-  it("posts nothing, merges what Check merge state read, and stalls a change merged part way", () => {
+  void it("posts nothing, merges what Check merge state read, and stalls a change merged part way", () => {
     assert.deepEqual(
       workflow.nodes.filter((n) => /comment/.test(n.kind)).map((n) => n.id),
       [],
