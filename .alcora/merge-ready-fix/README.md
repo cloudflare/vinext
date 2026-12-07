@@ -20,9 +20,11 @@ question about the pull requests is asked of every one of them.
 
 It needs:
 
-- an Alcora with **Check merge state** (`pulls.mergeable`), **Merge
-  changes** (`pulls.merge`), If conditions over lists (`each`, `field`), and
-  a Sandbox step's **Pull requests** (`pull`);
+- an Alcora with **Check merge state** (`pulls.mergeable`) that reads who
+  is assigned and the issue's state (its `issue` output and each pull
+  request's `assignees`), **Merge changes** (`pulls.merge`), If conditions
+  over lists (`each`, `field`), and a Sandbox step's **Pull requests**
+  (`pull`);
 - the registry's **Count changes by path** (`alcora/count-changes-by-path`).
   Installing the workflow installs it.
 
@@ -32,18 +34,19 @@ It needs:
    approved and its checks pass) moves the issue there. A person's move
    doesn't start it, so a hand move can't skip review. A newer move cancels
    a run still going.
-2. **Nobody assigned?** An assigned issue belongs to a person, so nothing
-   happens.
-3. **Check merge state** reads the issue's open pull requests as they are
-   now:
+2. **Check merge state** reads the issue and its open pull requests as they
+   are now:
    - each is out of draft;
    - its checks passed;
    - its forge says it merges.
 
    When the change can't merge now, the run ends there. Its `pulls` (each
-   one's number, repository, head, base, title, author and author's role)
-   are what the rest asks about and merges.
+   one's number, repository, head, base, title, author, author's role and
+   assignees) are what the rest asks about and merges.
 
+3. **Nobody assigned, in Change ready?** Assigning the issue or any of its
+   pull requests hands the change to a person, so nothing happens. Neither
+   does it when the issue has left Change ready.
 4. **Into main?** Every pull request goes into `main`. The rubric is
    `main`'s.
 5. **Confidential?** A confidential change is never judged and never merges
@@ -99,11 +102,16 @@ It needs:
     - _Shows the Next.js behaviour it matches?_ Yes (only a parity fix needs
       one).
     - _Judge sure?_ Yes: its confidence is high.
-13. **Merge changes** squash-merges exactly the pull requests Check merge
-    state read, at those heads, bases and titles. When the change is held up
-    now, or an open pull request isn't one of them, nothing merges. A stack
-    merges as one where GitHub stacks it, otherwise each in turn from the
-    bottom.
+13. **Check merge state again**, once the judge is done, and **Still nobody
+    assigned, in Change ready?** asks step 3's question of what it reads
+    now. A person who took the change over, or moved its issue, while the
+    judge ran stops the merge here. It ends the run too when the change
+    can't merge now.
+14. **Merge changes** squash-merges exactly the pull requests the first
+    Check merge state read, the ones the judge read, at those heads, bases
+    and titles. When the change is held up now, or an open pull request
+    isn't one of them, nothing merges. A stack merges as one where GitHub
+    stacks it, otherwise each in turn from the bottom.
     - **Merged:** Alcora closes the issue once the change is in.
     - **Queued:** the merge queue finishes it later.
     - **Not merged:** the issue stays in Change ready. If only part of it
@@ -129,8 +137,8 @@ tests, docs or guarded, change Count changes by path's groups.
   is held.
 - Breaking is read from titles alone.
 - Examples count as source.
-- Merge changes doesn't check again that the issue is still unassigned and
-  in Change ready when it merges.
+- A takeover in the moment between step 13's question and the merge isn't
+  seen.
 
 ## Not done here
 

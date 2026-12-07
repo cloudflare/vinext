@@ -28,6 +28,7 @@ const PULL_FIELDS = new Set([
   "title",
   "author",
   "author_role",
+  "assignees",
 ]);
 
 void describe("The judge's answer", () => {
@@ -196,10 +197,10 @@ void describe("The workflow's questions", () => {
   void it("checks the issue's merge state, then holds at each fact in turn before the judge", () => {
     // Only a workflow's move (Address PR review's, once the head is approved) starts it.
     assert.equal(node("ready").config.movedBy, "workflow");
-    assert.equal(next("ready", undefined), "unassigned");
-    assert.equal(next("unassigned", "yes"), "check");
+    assert.equal(next("ready", undefined), "check");
     assert.equal(node("check").config.issue, "{{trigger.issue.id}}");
-    let at = next("check", "yes");
+    assert.equal(next("check", "yes"), "unassigned");
+    let at = next("unassigned", "yes");
     for (const [id, on] of GATES) {
       assert.equal(at, id);
       if (on)
@@ -212,6 +213,31 @@ void describe("The workflow's questions", () => {
     }
     assert.equal(at, "judge");
     assert.equal(next("check", "no"), undefined);
+  });
+
+  void it("asks whether a person has taken the change over, as Check merge state reads it, before judging and again before merging", () => {
+    for (const [check, gate] of [
+      ["check", "unassigned"],
+      ["again", "still_free"],
+    ]) {
+      assert.equal(node(check).kind, "pulls.mergeable");
+      assert.equal(node(check).config.issue, "{{trigger.issue.id}}");
+      assert.equal(node(gate).config.mode, "all");
+      assert.deepEqual(
+        node(gate).config.conditions.map((c) => [c.path, c.field, c.op, c.value, c.each]),
+        [
+          [`steps.${check}.outputs.issue`, "assignees", "empty", "", undefined],
+          [`steps.${check}.outputs.issue`, "state", "==", "ist_change_ready", undefined],
+          [`steps.${check}.outputs.pulls`, "assignees", "empty", "", "all"],
+        ],
+      );
+      assert.deepEqual(
+        workflow.edges.filter((e) => e[0] === gate).map((e) => e[2]),
+        ["yes"],
+        `${gate} holds on its other branch`,
+      );
+    }
+    assert.equal(next("again", "no"), undefined);
   });
 
   void it("asks of every pull request what Check merge state lists, with lists tested item by item", () => {
@@ -270,8 +296,8 @@ void describe("The workflow's questions", () => {
   void it("merges only when no dependency is added and every one of the judge's answers needs no person", () => {
     const line = [];
     const on = { adds_dep: "no", has_concerns: "no" };
-    for (let at = next("judge", undefined); at !== "merge"; at = next(at, on[at] ?? "yes")) {
-      assert.ok(at, "the line ends before Merge changes");
+    for (let at = next("judge", undefined); at !== "again"; at = next(at, on[at] ?? "yes")) {
+      assert.ok(at, "the line ends before Check merge state again");
       line.push(at);
       assert.equal(
         workflow.edges.filter((e) => e[0] === at).length,
@@ -321,14 +347,14 @@ void describe("The workflow's questions", () => {
       assert.ok(steps.has(id), id);
   });
 
-  void it("posts nothing, merges what Check merge state read, and stalls a change merged part way", () => {
+  void it("posts nothing, merges what the first Check merge state read, and stalls a change merged part way", () => {
     assert.deepEqual(
       workflow.nodes.filter((n) => /comment/.test(n.kind)).map((n) => n.id),
       [],
     );
     assert.deepEqual(
       workflow.edges.filter((e) => e[1] === "merge"),
-      [["is_sure", "merge", "yes"]],
+      [["still_free", "merge", "yes"]],
     );
     assert.deepEqual(node("merge").config, {
       issue: "{{trigger.issue.id}}",
@@ -338,6 +364,8 @@ void describe("The workflow's questions", () => {
       workflow.edges.filter((e) => e[0] === "merge"),
       [["merge", "is_partial", "not_merged"]],
     );
+    assert.equal(next("is_sure", "yes"), "again");
+    assert.equal(next("again", "yes"), "still_free");
     assert.equal(next("is_partial", "yes"), "stall_partial");
     assert.match(node("stall_partial").config.note, /steps\.merge\.outputs\.problem/);
   });

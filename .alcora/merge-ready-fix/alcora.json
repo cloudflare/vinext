@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -27,28 +27,42 @@
         }
       },
       {
+        "id": "check",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state",
+        "at": [1, 0.0],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
         "id": "unassigned",
         "kind": "logic.if",
-        "name": "Nobody assigned?",
-        "at": [1, 0.0],
+        "name": "Nobody assigned, in Change ready?",
+        "at": [2, 0.0],
         "config": {
           "mode": "all",
           "conditions": [
             {
-              "path": "trigger.issue.assignees",
+              "path": "steps.check.outputs.issue",
               "op": "empty",
-              "value": ""
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.check.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
             }
           ]
-        }
-      },
-      {
-        "id": "check",
-        "kind": "pulls.mergeable",
-        "name": "Check merge state",
-        "at": [2, 0.0],
-        "config": {
-          "issue": "{{trigger.issue.id}}"
         }
       },
       {
@@ -328,10 +342,49 @@
         }
       },
       {
+        "id": "again",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state again",
+        "at": [4, 3.2],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
+        "id": "still_free",
+        "kind": "logic.if",
+        "name": "Still nobody assigned, in Change ready?",
+        "at": [5, 3.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.again.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.again.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.again.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            }
+          ]
+        }
+      },
+      {
         "id": "merge",
         "kind": "pulls.merge",
         "name": "Merge changes",
-        "at": [4, 3.2],
+        "at": [6, 3.2],
         "config": {
           "issue": "{{trigger.issue.id}}",
           "pulls": "{{steps.check.outputs.pulls}}"
@@ -341,7 +394,7 @@
         "id": "is_partial",
         "kind": "logic.if",
         "name": "Merged only part of it?",
-        "at": [5, 3.2],
+        "at": [0, 4.8],
         "config": {
           "mode": "all",
           "conditions": [
@@ -357,7 +410,7 @@
         "id": "stall_partial",
         "kind": "issues.state",
         "name": "Stalled part way",
-        "at": [6, 3.2],
+        "at": [1, 4.8],
         "config": {
           "target": "issue",
           "state": "ist_change_stalled",
@@ -372,9 +425,9 @@
       }
     ],
     "edges": [
-      ["ready", "unassigned"],
-      ["unassigned", "check", "yes"],
-      ["check", "into_main", "yes"],
+      ["ready", "check"],
+      ["check", "unassigned", "yes"],
+      ["unassigned", "into_main", "yes"],
       ["into_main", "confidential", "yes"],
       ["confidential", "is_author", "no"],
       ["is_author", "is_breaking", "no"],
@@ -389,7 +442,9 @@
       ["in_scope", "is_proved", "yes"],
       ["is_proved", "shows_next", "yes"],
       ["shows_next", "is_sure", "yes"],
-      ["is_sure", "merge", "yes"],
+      ["is_sure", "again", "yes"],
+      ["again", "still_free", "yes"],
+      ["still_free", "merge", "yes"],
       ["merge", "is_partial", "not_merged"],
       ["is_partial", "stall_partial", "yes"]
     ],
