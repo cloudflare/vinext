@@ -133,14 +133,6 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     });
   }
 
-  // `nextUrl` keeps the basePath, which a rewrite destination needs to
-  // resolve when the fixture is built with one.
-  if (pathname === "/%61dmin") {
-    const target = request.nextUrl.clone();
-    target.pathname = "/admin";
-    return NextResponse.rewrite(target);
-  }
-
   // Without a basePath, these unprefixed destinations resolve. Behind one,
   // they resolve nothing, as in Next.js.
   if (pathname === "/middleware-rewrite-unprefixed/page") {
@@ -762,7 +754,6 @@ export const config = {
     "/_vinext/image",
     "/middleware-image-rewrite",
     "/admin",
-    "/%61dmin",
     "/encoded-parity/middleware/:path*",
     "/encoded-parity/rewrite-any/:path*",
     "/mw-rewrite-slot-refresh/:path*",

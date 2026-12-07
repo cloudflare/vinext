@@ -264,6 +264,17 @@ describe("images.localPatterns parity", () => {
     }
   });
 
+  it("matches patterns against the canonical pathname of an unreserved escape", async () => {
+    // vinext routes `/%70hotos/team.png` as `/photos/team.png`, so its pattern
+    // check sees that same pathname.
+    const options = { localPatterns: [{ pathname: "/photos/**", search: "" }] };
+    expect(await parse("/%70hotos/team.png", options)).not.toBeNull();
+    expect(await parse("/photos/te%61m.png", options)).not.toBeNull();
+    for (const source of ["/%64ownloads/poster.png", "/photos/%2E%2E/downloads/poster.png"]) {
+      expect(await parse(source, options), source).toBeNull();
+    }
+  });
+
   it("rejects a query string on any local source when unset", async () => {
     expect(await parse("/downloads/poster.png")).not.toBeNull();
     expect(await parse("/photos/../downloads/poster.png")).not.toBeNull();

@@ -30,6 +30,20 @@ function sendFramed(
   });
 }
 
+// fetch() and Playwright's request context refuse TRACE, so send it raw.
+function sendMethod(method: string, path: string): Promise<{ body: string; status: number }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "localhost", port: 4176, path, method }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolve({ body, status: res.statusCode ?? 0 }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 test.describe("Cloudflare Workers API Routes", () => {
   test("GET /api/hello returns JSON", async ({ request }) => {
     const response = await request.get(`${BASE}/api/hello`);
@@ -105,5 +119,14 @@ test.describe("Cloudflare Workers API Routes", () => {
         .map(({ value }) => value),
     ).toEqual(["edge-session=abc123; Path=/; HttpOnly"]);
     expect(response.headers()["x-middleware-set-cookie"]).toBeUndefined();
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  test("a route handler answers TRACE with 405", async () => {
+    const response = await sendMethod("TRACE", "/api/hello");
+
+    expect(response.status).toBe(405);
+    expect(response.body).toBe("");
   });
 });

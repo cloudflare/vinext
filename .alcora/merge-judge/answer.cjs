@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+/**
+ * Takes the judge's answer from its transcript: the last ```json block of its
+ * final message, which it has only when it finished. Writes answer.json, whose
+ * fields are the step's outputs the workflow's questions test. What isn't one
+ * of the answer's values reads as the answer that sends the fix to a person:
+ * kind `other`, scope `beyond`, not tested, no Next.js reference, confidence
+ * `low`, and a concern for each part it got wrong, a missing concerns list too.
+ *
+ *   node answer.cjs --transcript <judge.jsonl> --out <dir>
+ *
+ * Exits 1 when the judge didn't finish or its last block isn't JSON.
+ */
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+
+const KINDS = [
+  "parity_fix",
+  "bug_fix",
+  "tests_docs",
+  "refactor",
+  "perf",
+  "feature",
+  "behaviour_change",
+  "security",
+  "other",
+];
+const SCOPES = ["contained", "beyond"];
+const CONFIDENCE = ["high", "medium", "low"];
+const CONCERNS = [
+  "diverges_from_next",
+  "contract_change",
+  "startup_or_hot_path_cost",
+  "hidden_state_or_heuristics",
+  "extra_machinery",
+  "test_hooks_or_internal_apis",
+  "patches_dependencies",
+  "generated_fixtures",
+  "parity_gap_left",
+  "cache_semantics",
+  "other",
+];
+const MAX_CONCERNS = 20;
+
+function fail(message) {
+  console.error(`answer: ${message}`);
+  process.exit(1);
+}
+
+/** Text on one line, cut short, with `@` before a name mentioning nobody. */
+const oneLine = (text, n) =>
+  String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, n)
+    .replace(/@(?=[A-Za-z0-9])/g, "@\u2060");
+
+/** The answer as the step's outputs: every value one the questions know, or the one that sends the fix to a person. */
+function normalize(answer) {
+  const concerns = [];
+  const add = (id, evidence) =>
+    concerns.push({ id, evidence: oneLine(evidence, 600) || "No evidence given." });
+  // Not answering is a concern: no list, or an entry that isn't one.
+  const given = Array.isArray(answer.concerns) ? answer.concerns : [];
+  if (!Array.isArray(answer.concerns))
+    add(
+      "other",
+      `The judge gave no list of concerns (${oneLine(JSON.stringify(answer.concerns ?? null), 80)}).`,
+    );
+  for (const c of given.slice(0, MAX_CONCERNS)) {
+    if (!c || (typeof c !== "object" && typeof c !== "string")) {
+      add("other", `The judge gave a concern that isn't one (${oneLine(JSON.stringify(c), 80)}).`);
+      continue;
+    }
+    const item = typeof c === "object" ? c : { evidence: c };
+    const known = CONCERNS.includes(item.id);
+    add(
+      known ? item.id : "other",
+      known || !item.id ? item.evidence : `${item.id}: ${item.evidence ?? ""}`,
+    );
+  }
+  if (given.length > MAX_CONCERNS)
+    add("other", `${given.length - MAX_CONCERNS} more concerns left out`);
+  const kind = KINDS.includes(answer.kind) ? answer.kind : "other";
+  const scope = SCOPES.includes(answer.scope) ? answer.scope : "beyond";
+  const confidence = CONFIDENCE.includes(answer.confidence) ? answer.confidence : "low";
+  if (!KINDS.includes(answer.kind))
+    add(
+      "other",
+      `The judge gave no kind the workflow knows (${oneLine(answer.kind, 80) || "none"}).`,
+    );
+  if (!SCOPES.includes(answer.scope))
+    add(
+      "other",
+      `The judge gave no scope the workflow knows (${oneLine(answer.scope, 80) || "none"}).`,
+    );
+  const report = String(answer.report ?? "").trim();
+  return {
+    kind,
+    scope,
+    tested: answer.tested === true,
+    next_reference: answer.next_reference === true,
+    concerns,
+    concern_count: concerns.length,
+    confidence,
+    report: [
+      report.replace(/@(?=[A-Za-z0-9])/g, "@\u2060") || "_The judge wrote no report._",
+      "",
+      `_Kind \`${kind}\`, scope \`${scope}\`, ${answer.tested === true ? "tested" : "not tested"}, ${answer.next_reference === true ? "Next.js reference shown" : "no Next.js reference"}, ${concerns.length} concern(s)${concerns.length ? ` (${[...new Set(concerns.map((c) => `\`${c.id}\``))].join(", ")})` : ""}, confidence \`${confidence}\`. Judged by an AI agent from untrusted pull requests, so it may be wrong._`,
+    ].join("\n"),
+  };
+}
+
+module.exports = { normalize, KINDS, SCOPES, CONCERNS };
+
+if (require.main === module) {
+  const argv = process.argv.slice(2);
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 2) opts[argv[i].replace(/^--/, "")] = argv[i + 1];
+  if (!opts.transcript || !opts.out) fail("--transcript and --out are required");
+
+  // The agent's final answer: the text of its `result` message. A run that
+  // stopped (an error, or its budget spent) has none worth reading.
+  let result = null;
+  for (const line of fs.readFileSync(opts.transcript, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const message = JSON.parse(line);
+      if (message.type === "result") result = message;
+    } catch {}
+  }
+  if (!result) fail("the judge's transcript has no result: it didn't finish");
+  if (result.is_error || result.subtype !== "success" || typeof result.result !== "string")
+    fail(`the judge didn't finish (${result.subtype ?? "an error"})`);
+
+  // The last ```json block, which has to parse. An earlier one isn't taken
+  // instead, as it may be text the judge quoted from a pull request.
+  const last = [...result.result.matchAll(/```json\s*\n([\s\S]*?)```/g)].at(-1);
+  let answer = null;
+  try {
+    answer = last ? JSON.parse(last[1]) : null;
+  } catch {}
+  if (!answer || typeof answer !== "object" || Array.isArray(answer))
+    fail("the judge's last ```json block isn't an answer");
+
+  const out = normalize(answer);
+  fs.writeFileSync(path.join(opts.out, "answer.json"), `${JSON.stringify(out, null, 2)}\n`);
+  console.log(
+    `${out.kind}, ${out.scope}, ${out.concern_count} concern(s), confidence ${out.confidence}`,
+  );
+}

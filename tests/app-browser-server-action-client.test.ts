@@ -331,7 +331,11 @@ describe("app browser server action client", () => {
 
   // Ported from Next.js: test/e2e/app-dir/app-basepath/index.test.ts
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/app-basepath/index.test.ts
-  it("hard navigates for same-origin action redirects outside basePath", async () => {
+  it.each([
+    "https://example.com/outsideBasePath",
+    // A same-origin target is followed with its canonical pathname.
+    "/%6FutsideBasePath",
+  ])("hard navigates for same-origin action redirects outside basePath (%s)", async (target) => {
     const elements = normalizeAppElements(
       AppElementsWire.createMetadataEntries({
         interception: null,
@@ -377,7 +381,7 @@ describe("app browser server action client", () => {
         new Response(null, {
           status: 303,
           headers: {
-            [ACTION_REDIRECT_HEADER]: "https://example.com/outsideBasePath",
+            [ACTION_REDIRECT_HEADER]: target,
             "content-type": "text/plain",
           },
         }),
@@ -406,6 +410,7 @@ describe("app browser server action client", () => {
       handled: true,
     });
 
+    // The document loads the resolved, canonical URL.
     expect(performHardNavigation).toHaveBeenCalledWith("https://example.com/outsideBasePath");
     expect(renderRedirectPayload).not.toHaveBeenCalled();
   });

@@ -16,7 +16,7 @@ import {
   matchRouteWithTrieRawPathname,
 } from "../../routing/route-matching.js";
 import { matchRoutePatternPrefix, matchRoutePatternRaw } from "../../routing/route-pattern.js";
-import { splitPathSegments } from "../../routing/utils.js";
+import { decodePercentEncodedUnreserved, splitPathSegments } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
 
 declare global {
@@ -74,7 +74,9 @@ function toSameOriginRouteHref(href: string): string | null {
 
   if (url.origin !== window.location.origin) return null;
 
-  return `${stripBasePath(url.pathname, __basePath)}${url.search}`;
+  // The canonical pathname, as the server routes it: `/%70hotos/1` is `/photos/1`.
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  return `${stripBasePath(pathname, __basePath)}${url.search}`;
 }
 
 /** Href that cannot be prefetched: no request, nothing reusable. */
@@ -121,9 +123,9 @@ function resolveRendersDynamically(
   pathname: string,
 ): boolean {
   if (interceptionContext !== null && route.intercepts) {
-    // Raw segments, as the server's intercept gate matches the still-encoded
-    // target and source: `/%70hotos/1` isn't `/photos/:id`, and `/%61dmin`
-    // doesn't claim an `/admin` intercept.
+    // Raw segments of the canonical target and context, as the server's
+    // intercept gate matches them: unreserved escapes are already decoded, and
+    // a reserved one such as `%2F` is never a separator.
     const pathParts = splitPathSegments(pathname);
     const contextParts = splitPathSegments(interceptionContext);
     const matching = route.intercepts.filter(
@@ -206,7 +208,8 @@ export function resolveAutoAppRoutePrefetch(
   const rendersDynamically = resolveRendersDynamically(
     routes,
     route,
-    interceptionContext,
+    // The server canonicalizes the interception-context header the same way.
+    interceptionContext === null ? null : decodePercentEncodedUnreserved(interceptionContext),
     routeUrl.pathname,
   );
   const cacheForNavigation =

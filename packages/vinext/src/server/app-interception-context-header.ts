@@ -1,3 +1,4 @@
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { restoreBasePath } from "../utils/base-path.js";
 
 /**
@@ -65,5 +66,8 @@ export function normalizeInterceptionContextHeader(raw: string | null | undefine
   if (!stripped.startsWith("/")) return null;
   // Raw whitespace is not legitimate inside a pathname.
   if (/\s/.test(stripped)) return null;
-  return stripped;
+  // The source is matched as a direct request to it would be, whose pathname
+  // has its unreserved escapes decoded at the request boundary, so `/%66eed`
+  // reaches middleware and source matching as `/feed` here too.
+  return decodePercentEncodedUnreserved(stripped);
 }
