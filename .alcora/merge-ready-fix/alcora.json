@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -74,11 +74,10 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.check.outputs.pulls",
+              "path": "steps.check.outputs.into",
               "op": "==",
               "value": "main",
-              "each": "all",
-              "field": "base"
+              "each": "all"
             }
           ]
         }
@@ -92,9 +91,10 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "trigger.issue.confidential",
-              "op": "==",
-              "value": "true"
+              "path": "steps.check.outputs.issue",
+              "op": "is_true",
+              "value": "",
+              "field": "confidential"
             }
           ]
         }
@@ -353,7 +353,7 @@
       {
         "id": "still_free",
         "kind": "logic.if",
-        "name": "Still nobody assigned, in Change ready?",
+        "name": "Still nobody assigned, in Change ready, not confidential?",
         "at": [5, 3.2],
         "config": {
           "mode": "all",
@@ -369,6 +369,12 @@
               "op": "==",
               "value": "ist_change_ready",
               "field": "state"
+            },
+            {
+              "path": "steps.again.outputs.issue",
+              "op": "is_false",
+              "value": "",
+              "field": "confidential"
             },
             {
               "path": "steps.again.outputs.pulls",
@@ -458,7 +464,7 @@
     ],
     "dependencies": {
       "alcora/count-changes-by-path": "^1.0.0",
-      "vinext/merge-judge": "^0.4.0"
+      "vinext/merge-judge": "^0.4.1"
     }
   }
 }

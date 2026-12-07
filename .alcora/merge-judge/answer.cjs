@@ -107,7 +107,7 @@ function normalize(answer) {
     report: [
       report.replace(/@(?=[A-Za-z0-9])/g, "@\u2060") || "_The judge wrote no report._",
       "",
-      `_Kind ${kind}, scope ${scope}, ${answer.tested === true ? "tested" : "not tested"}, ${answer.next_reference === true ? "Next.js reference shown" : "no Next.js reference"}, ${concerns.length} concern(s), confidence ${confidence}. Judged by an AI agent from untrusted pull requests, so it may be wrong._`,
+      `_Kind \`${kind}\`, scope \`${scope}\`, ${answer.tested === true ? "tested" : "not tested"}, ${answer.next_reference === true ? "Next.js reference shown" : "no Next.js reference"}, ${concerns.length} concern(s)${concerns.length ? ` (${[...new Set(concerns.map((c) => `\`${c.id}\``))].join(", ")})` : ""}, confidence \`${confidence}\`. Judged by an AI agent from untrusted pull requests, so it may be wrong._`,
     ].join("\n"),
   };
 }
