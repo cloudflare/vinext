@@ -174,20 +174,22 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.redirected).toBe(false);
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61` and `%6F` are RFC 3986 unreserved characters, decoded at the request
+  // boundary so an encoded alias cannot skip a rule its decoded spelling takes.
+  // Reserved escapes keep their raw identity (resolve-routes.ts curPathname).
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
 
-  it("does not match a percent-encoded redirect source alias", async () => {
+  it("matches a percent-encoded unreserved redirect source alias", async () => {
     const res = await fetch(`${baseUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias", async () => {
+  it("matches a percent-encoded unreserved header source alias", async () => {
     const res = await fetch(`${baseUrl}/%61bout`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-page-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-page-header")).toBe("about-page");
   });
 
   it("encoded slashes stay within a single segment for config header matching", async () => {
@@ -195,9 +197,9 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.headers.get("x-custom-header")).toBeNull();
   });
 
-  it("does not match a percent-encoded rewrite source alias", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias", async () => {
     const res = await fetch(`${baseUrl}/rewrite-%61bout`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 });

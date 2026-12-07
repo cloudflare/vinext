@@ -5,6 +5,7 @@ import {
 } from "@vitejs/plugin-rsc/browser";
 import { parseRenderedPathAndSearchHeader } from "vinext/shims/app-router-navigation";
 import { DANGEROUS_URL_BLOCK_MESSAGE, isDangerousScheme } from "vinext/shims/url-safety";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import {
   createServerActionResultFacts,
   isServerActionResult,
@@ -105,6 +106,11 @@ function resolveActionRedirectTarget(
     throw new ServerActionRedirectError({ href: actionRedirect, type }, basePath);
   }
 
+  // A same-origin target is followed and committed with its canonical
+  // pathname, as a navigation to it is.
+  if (redirectUrl.origin === window.location.origin) {
+    redirectUrl.pathname = decodePercentEncodedUnreserved(redirectUrl.pathname);
+  }
   if (
     redirectUrl.origin !== window.location.origin ||
     (basePath !== "" && !hasBasePath(redirectUrl.pathname, basePath))
