@@ -46,7 +46,9 @@ void describe("The judge's answer", () => {
       [out.kind, out.scope, out.tested, out.next_reference, out.concern_count, out.confidence],
       ["parity_fix", "contained", true, true, 0, "high"],
     );
-    assert.match(out.report, /^Fine\.\n\n_Kind parity_fix, scope contained, tested/);
+    // Values in backticks, so an underscore in `parity_fix` doesn't end the italics.
+    assert.match(out.report, /^Fine\.\n\n_Kind `parity_fix`, scope `contained`, tested/);
+    assert.match(out.report, /0 concern\(s\), confidence `high`\./);
   });
 
   void it("reads anything else as the answer that sends the fix to a person", () => {
@@ -64,6 +66,7 @@ void describe("The judge's answer", () => {
     assert.equal(out.concern_count, 3);
     assert.ok(out.concerns.every((c) => c.id === "other"));
     assert.match(out.concerns[0].evidence, /^made_up: @⁠james look$/);
+    assert.match(out.report, /3 concern\(s\) \(`other`\), confidence `low`/);
   });
 
   void it("reads a missing or broken list of concerns as a concern", () => {
@@ -82,6 +85,44 @@ void describe("The judge's answer", () => {
         "plain words",
       ],
     );
+  });
+
+  void it("takes the last json block of a finished judge, and fails a judge that didn't finish", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "merge-judge-answer-"));
+    const script = path.join(here, "../merge-judge/answer.cjs");
+    const fence = "`".repeat(3);
+    const block = (value) => `${fence}json\n${JSON.stringify(value)}\n${fence}`;
+    /** Runs answer.cjs on a transcript of these messages: its answer.json, or what it failed with. */
+    const run = (...messages) => {
+      const transcript = path.join(dir, "judge.jsonl");
+      writeFileSync(transcript, `${messages.map((m) => JSON.stringify(m)).join("\n")}\nnot json\n`);
+      rmSync(path.join(dir, "answer.json"), { force: true });
+      try {
+        execFileSync("node", [script, "--transcript", transcript, "--out", dir], { stdio: "pipe" });
+        return JSON.parse(readFileSync(path.join(dir, "answer.json"), "utf8"));
+      } catch (error) {
+        return { failed: String(error.stderr) };
+      }
+    };
+    const done = (text) => ({ type: "result", subtype: "success", is_error: false, result: text });
+    try {
+      // A block quoted from a pull request earlier doesn't count; the last one does.
+      const quoted = block({ kind: "parity_fix", scope: "contained", confidence: "high" });
+      const own = block({ kind: "feature", scope: "contained", concerns: [], confidence: "high" });
+      assert.equal(run(done("draft"), done(`${quoted}\n\nMy answer:\n${own}`)).kind, "feature");
+      assert.match(run({ type: "assistant" }).failed, /has no result/);
+      assert.match(
+        run({ type: "result", subtype: "error_max_turns", is_error: true }).failed,
+        /didn't finish \(error_max_turns\)/,
+      );
+      assert.match(
+        run(done(`${own}\n${fence}json\n{ not json\n${fence}`)).failed,
+        /isn't an answer/,
+      );
+      assert.match(run(done(block([1]))).failed, /isn't an answer/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   void it("keeps at most 20 concerns, and says how many it left out", () => {
@@ -180,6 +221,42 @@ void describe("The judge's answer", () => {
         "#12 package.json: g (pnpm.overrides)",
         "#13 tests/fixtures/x/package.json: c (devDependencies)",
       ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("cuts the diffs at the last whole file that fits, and says so", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "merge-judge-cut-"));
+    const git = (...args) =>
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+        cwd: dir,
+        encoding: "utf8",
+      }).trim();
+    const out = path.join(dir, ".out");
+    try {
+      git("init", "-q", "-b", "main");
+      writeFileSync(path.join(dir, "keep.txt"), "x\n");
+      git("add", ".");
+      git("commit", "-qm", "base");
+      git("update-ref", "refs/alcora/pulls/7/merge-base", "HEAD");
+      // Two files of 120,000 characters each: the first fits in 200,000, the second doesn't.
+      const big = `${"y".repeat(99)}\n`.repeat(1200);
+      writeFileSync(path.join(dir, "a.txt"), big);
+      writeFileSync(path.join(dir, "b.txt"), big);
+      git("add", ".");
+      git("commit", "-qm", "seven");
+      git("update-ref", "refs/alcora/pulls/7/head", "HEAD");
+      mkdirSync(out);
+      execFileSync("node", [path.join(here, "../merge-judge/prepare.cjs"), "--out", out], {
+        cwd: dir,
+      });
+      const change = readFileSync(path.join(out, "change.md"), "utf8");
+      assert.match(change, /a\.txt \| 1200 \+/);
+      assert.match(change, /b\.txt \| 1200 \+/);
+      assert.match(change, /diff --git a\/a\.txt/);
+      assert.doesNotMatch(change, /diff --git a\/b\.txt/);
+      assert.match(change, /stops at the last whole file that does/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

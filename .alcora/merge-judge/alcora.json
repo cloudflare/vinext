@@ -3,7 +3,7 @@
   "type": "skill",
   "name": "vinext/merge-judge",
   "title": "Merge judge (vinext)",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, and never reaches the forge; the workflow's questions decide from its answer.",
   "readme": "README.md",
   "license": "MIT",

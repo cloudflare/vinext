@@ -27,7 +27,13 @@ You have:
 - **The checkout** of the branch the pull requests go into, in
   `/workspace/repo`, not their heads: read the code around the change with
   Read, Grep and Glob, and take what the change adds or edits from its diff.
-  You can't run anything, and you don't reach GitHub.
+  You can't run anything, and you don't reach GitHub. Its dependencies
+  aren't installed, so you can't read their code. The checks that passed
+  ran the tests against them: don't doubt what a test shows because you
+  can't read a dependency it uses. A test that models a dependency version
+  the workspace doesn't pin (by stripping what the newer one no longer sets,
+  say) is proof when, under that model, it fails without the fix. What you
+  couldn't read goes in the report, not in a concern or in `confidence`.
 
 ## What stays fixed
 
@@ -148,7 +154,11 @@ goes to them however small it is.
 - `cache_semantics`: changes what is cached, for how long, or under which
   key, or what invalidates it, or how it behaves with Cloudflare cache
   warming (without `prerender`).
-- `other`: anything else a maintainer would want to see first, said plainly.
+- `other`: anything else in the change itself a maintainer would want to see
+  first, said plainly. Not your doubts about its proof (that is `tested`),
+  not what you couldn't check (say it in the report), and not a description
+  that says less than the code does while the code stays within the issue
+  (that is `scope`).
 
 A concern the reviews already argued out and the maintainer accepted, in a
 comment you can point to, isn't one: say so in the report instead.
@@ -157,7 +167,9 @@ comment you can point to, isn't one: say so in the report instead.
 
 - `high`: you read the whole change and everything it touches that matters,
   and each answer above has evidence.
-- `medium`: one answer rests on something you couldn't check.
+- `medium`: one answer rests on something you couldn't check that the
+  passing checks don't cover either. A dependency you couldn't read, when a
+  passing test uses it, isn't that.
 - `low`: the diff was cut over code that matters, the change is too spread
   out to follow, or you couldn't tell what kind it is.
 
