@@ -228,13 +228,23 @@ void describe("The workflow's questions", () => {
       assert.equal(node(check).kind, "pulls.mergeable");
       assert.equal(node(check).config.issue, "{{trigger.issue.id}}");
       assert.equal(node(gate).config.mode, "all");
+      const asked = [
+        [`steps.${check}.outputs.issue`, "assignees", "empty", "", undefined],
+        [`steps.${check}.outputs.issue`, "state", "==", "ist_change_ready", undefined],
+        [`steps.${check}.outputs.pulls`, "assignees", "empty", "", "all"],
+      ];
+      // Before the judge, Confidential? asks it; before the merge, the same If does.
+      if (check === "again")
+        asked.splice(2, 0, [
+          `steps.${check}.outputs.issue`,
+          "confidential",
+          "is_false",
+          "",
+          undefined,
+        ]);
       assert.deepEqual(
         node(gate).config.conditions.map((c) => [c.path, c.field, c.op, c.value, c.each]),
-        [
-          [`steps.${check}.outputs.issue`, "assignees", "empty", "", undefined],
-          [`steps.${check}.outputs.issue`, "state", "==", "ist_change_ready", undefined],
-          [`steps.${check}.outputs.pulls`, "assignees", "empty", "", "all"],
-        ],
+        asked,
       );
       assert.deepEqual(
         workflow.edges.filter((e) => e[0] === gate).map((e) => e[2]),
@@ -246,19 +256,30 @@ void describe("The workflow's questions", () => {
   });
 
   void it("asks of every pull request what Check merge state lists, with lists tested item by item", () => {
-    for (const id of ["into_main", "is_author", "is_breaking"])
+    for (const id of ["is_author", "is_breaking"])
       for (const c of node(id).config.conditions) {
         assert.equal(c.path, "steps.check.outputs.pulls", id);
         assert.ok(PULL_FIELDS.has(c.field), `${id} ${c.field}`);
         assert.ok(["any", "all"].includes(c.each), id);
       }
-    assert.deepEqual(node("into_main").config.conditions[0], {
-      path: "steps.check.outputs.pulls",
-      op: "==",
-      value: "main",
-      each: "all",
-      field: "base",
-    });
+    // A stack's upper pull requests go into the one below; `into` is where the change ends up.
+    assert.deepEqual(node("into_main").config.conditions, [
+      { path: "steps.check.outputs.into", op: "==", value: "main", each: "all" },
+    ]);
+    // A stack of two, as Check merge state reads it: the top goes into the bottom's branch.
+    const stack = {
+      into: ["main"],
+      pulls: [
+        { number: 1, base: "main" },
+        { number: 2, base: "t3/fix-1" },
+      ],
+    };
+    const [into] = node("into_main").config.conditions;
+    assert.ok(stack[into.path.split(".").at(-1)].every((branch) => branch === into.value));
+    assert.ok(!stack.pulls.every((pull) => pull.base === "main"));
+    assert.deepEqual(node("confidential").config.conditions, [
+      { path: "steps.check.outputs.issue", op: "is_true", value: "", field: "confidential" },
+    ]);
     const author = node("is_author").config;
     assert.equal(author.mode, "all");
     assert.deepEqual(

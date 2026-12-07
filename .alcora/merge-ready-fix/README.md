@@ -21,8 +21,9 @@ question about the pull requests is asked of every one of them.
 It needs:
 
 - an Alcora with **Check merge state** (`pulls.mergeable`) that reads who
-  is assigned and the issue's state (its `issue` output and each pull
-  request's `assignees`), **Merge changes** (`pulls.merge`), If conditions
+  is assigned, the issue's state and whether it is confidential (its
+  `issue` output and each pull request's `assignees`), and where the change
+  ends up (`into`), **Merge changes** (`pulls.merge`), If conditions
   over lists (`each`, `field`), and a Sandbox step's **Pull requests**
   (`pull`);
 - the registry's **Count changes by path** (`alcora/count-changes-by-path`).
@@ -42,15 +43,17 @@ It needs:
 
    When the change can't merge now, the run ends there. Its `pulls` (each
    one's number, repository, head, base, title, author, author's role and
-   assignees) are what the rest asks about and merges.
+   assignees), the branches the change ends up in (`into`) and the issue as
+   it is now are what the rest asks about and merges.
 
 3. **Nobody assigned, in Change ready?** Assigning the issue or any of its
    pull requests hands the change to a person, so nothing happens. Neither
    does it when the issue has left Change ready.
-4. **Into main?** Every pull request goes into `main`. The rubric is
-   `main`'s.
+4. **Into main?** The change ends up in `main`: a stack's bottom goes into
+   it, and separate pull requests each do. The rubric is `main`'s.
 5. **Confidential?** A confidential change is never judged and never merges
-   by itself.
+   by itself. It is read when Check merge state runs, not when the run
+   started.
 6. **Any author outside the trusted roles?** Held when any pull request's
    author is neither `OWNER`, `MEMBER` nor `COLLABORATOR`, and isn't
    `alcora-dev[bot]`.
@@ -103,9 +106,9 @@ It needs:
       one).
     - _Judge sure?_ Yes: its confidence is high.
 13. **Check merge state again**, once the judge is done, and **Still nobody
-    assigned, in Change ready?** asks step 3's question of what it reads
-    now. A person who took the change over, or moved its issue, while the
-    judge ran stops the merge here. It ends the run too when the change
+    assigned, in Change ready, not confidential?** asks steps 3 and 5 of
+    what it reads now. A person who took the change over, moved its issue
+    or made it confidential while the judge ran stops the merge here. It ends the run too when the change
     can't merge now.
 14. **Merge changes** squash-merges exactly the pull requests the first
     Check merge state read, the ones the judge read, at those heads, bases
