@@ -166,15 +166,16 @@ describe("server entry import URL resolution", () => {
     fs.cpSync(fixtureDir, dir, { recursive: true });
     const serverDir = path.join(dir, "server");
     const entryPath = path.join(serverDir, "entries", "index.js");
+    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    const buildTime = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(leafPath, buildTime, buildTime);
 
     expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
 
-    // Rebuild to the same path: only the fixed-name leaf changes. The entry
-    // keeps its bytes and mtime.
-    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    // Rebuild to the same path: only the fixed-name leaf's contents change.
+    // The entry keeps its bytes and mtime, and the leaf keeps its mtime too.
     fs.copyFileSync(path.join(dir, "rebuild", "__vinext_build_values.js"), leafPath);
-    const later = new Date(Date.now() + 60_000);
-    fs.utimesSync(leafPath, later, later);
+    fs.utimesSync(leafPath, buildTime, buildTime);
 
     // Concurrent imports after the rebuild all wait for the refresh.
     const builds = await Promise.all(
@@ -184,8 +185,6 @@ describe("server entry import URL resolution", () => {
     );
     expect(builds).toEqual(["second", "second"]);
     // The entry is evaluated again, so its top-level reads see the new values.
-    const url = resolveServerEntryImportUrl(entryPath, fs.statSync(leafPath).mtimeMs);
-    expect(url).toContain("?t=");
     expect((await importServerEntryModule(entryPath, serverDir)).buildId).toBe("second");
   });
 

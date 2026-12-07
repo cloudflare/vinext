@@ -18,6 +18,7 @@
  * - dist/server/ssr/index.js — SSR entry (imported by RSC entry at runtime)
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, pipeline } from "node:stream";
@@ -139,13 +140,13 @@ import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
- * mtimes of the build each bare (query-less) server-entry URL was first
- * imported from in this process: the entry's, and that of the per-build
- * values module at its output root. Node's ESM cache pins a bare URL to that
+ * The build each bare (query-less) server-entry URL was first imported from
+ * in this process: the entry's mtime, and the content version of the
+ * per-build values module at its output root. Node's ESM cache pins a bare URL to that
  * build forever, so rebuilds to the same path must be detected and loaded
  * through a cache-busted URL instead.
  */
-const bareServerEntryBuilds = new Map<string, { mtime: number; buildValuesMtime?: number }>();
+const bareServerEntryBuilds = new Map<string, { mtime: number; buildValuesVersion?: string }>();
 
 function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: number } {
   // The catch only covers realpathSync.native failing on filesystems that
@@ -202,23 +203,23 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
 export function resolveServerEntryImportUrl(
   entryPath: string,
   /**
-   * mtime of the per-build values module the entry reads. A rebuild can
-   * change only that module, and the entry's top-level reads of its values
-   * must then run again too.
+   * Content version of the per-build values module the entry reads. A
+   * rebuild can change only that module, and the entry's top-level reads of
+   * its values must then run again too.
    */
-  buildValuesMtime?: number,
+  buildValuesVersion?: string,
 ): string {
   const { href, mtime } = resolveCanonicalServerEntry(entryPath);
   const bare = bareServerEntryBuilds.get(href);
   if (bare === undefined) {
-    bareServerEntryBuilds.set(href, { mtime, buildValuesMtime });
+    bareServerEntryBuilds.set(href, { mtime, buildValuesVersion });
     return href;
   }
-  bare.buildValuesMtime ??= buildValuesMtime;
-  if (bare.buildValuesMtime === buildValuesMtime || buildValuesMtime === undefined) {
+  bare.buildValuesVersion ??= buildValuesVersion;
+  if (bare.buildValuesVersion === buildValuesVersion || buildValuesVersion === undefined) {
     return bare.mtime === mtime ? href : `${href}?t=${mtime}`;
   }
-  return `${href}?t=${mtime}-${buildValuesMtime}`;
+  return `${href}?t=${mtime}-${buildValuesVersion}`;
 }
 
 export function rememberCurrentServerEntryImportMtime(entryPath: string): void {
@@ -269,38 +270,41 @@ function createServerEntryRequire(entryPath: string): ServerEntryRequire {
   return createRequire(pathToFileURL(entryPath));
 }
 
-/** mtime of the per-build values module each leaf URL was last loaded from. */
-const loadedBuildValuesMtimes = new Map<string, number>();
+/** Content version of the per-build values module each leaf URL was last loaded from. */
+const loadedBuildValuesVersions = new Map<string, string>();
 /** The latest refresh of each leaf URL, so concurrent imports run one at a time. */
-const buildValuesRefreshes = new Map<string, Promise<number>>();
+const buildValuesRefreshes = new Map<string, Promise<string>>();
 
 /**
  * A rebuild keeps the per-build values module's fixed file name, so the
  * process keeps the module instance it loaded for the previous build, whether
- * or not the entry itself changed. When the leaf's mtime changed since it was
- * last loaded, load the rebuilt file under a query of its own mtime and copy
+ * or not the entry itself changed. When the leaf's contents changed since it
+ * was last loaded, load the rebuilt file under a query of their hash and copy
  * its values into that instance before the entry reads them. The build emits
  * it at the output root, which a manifest-resolved entry can sit below.
  *
- * Returns the leaf's mtime, or undefined when the output has no leaf.
+ * The version is derived from the contents, not the mtime, which a copy can
+ * keep or a filesystem's timestamp resolution can repeat.
+ *
+ * Returns the leaf's content version, or undefined when the output has no leaf.
  */
-async function refreshBuildValuesModule(outputRoot: string): Promise<number | undefined> {
+async function refreshBuildValuesModule(outputRoot: string): Promise<string | undefined> {
   const leafPath = path.join(outputRoot, BUILD_VALUES_MODULE);
   if (!fs.existsSync(leafPath)) return undefined;
   // Chunks link the leaf by its real path, as they do the entry.
   const canonicalLeafPath = fs.realpathSync.native(leafPath);
   const href = pathToFileURL(canonicalLeafPath).href;
   const previous = buildValuesRefreshes.get(href);
-  const refresh = (previous ?? Promise.resolve(0))
-    .catch(() => 0)
+  const refresh = (previous ?? Promise.resolve(""))
+    .catch(() => "")
     .then(() => syncBuildValuesModule(href, canonicalLeafPath));
   buildValuesRefreshes.set(href, refresh);
   return refresh;
 }
 
-async function syncBuildValuesModule(href: string, leafPath: string): Promise<number> {
-  const version = fs.statSync(leafPath).mtimeMs;
-  const loadedVersion = loadedBuildValuesMtimes.get(href);
+async function syncBuildValuesModule(href: string, leafPath: string): Promise<string> {
+  const version = createHash("sha256").update(fs.readFileSync(leafPath)).digest("hex").slice(0, 16);
+  const loadedVersion = loadedBuildValuesVersions.get(href);
   // On first load the entry links the leaf's current file through its bare URL.
   if (loadedVersion !== undefined && loadedVersion !== version) {
     const current = await import(href);
@@ -313,7 +317,7 @@ async function syncBuildValuesModule(href: string, leafPath: string): Promise<nu
     }
   }
   // Published only once the values are in place, so a failed refresh retries.
-  loadedBuildValuesMtimes.set(href, version);
+  loadedBuildValuesVersions.set(href, version);
   return version;
 }
 
@@ -324,8 +328,8 @@ export async function importServerEntryModule(
   // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
 ): Promise<any> {
   const entryRequire = createServerEntryRequire(entryPath);
-  const buildValuesMtime = await refreshBuildValuesModule(outputRoot);
-  const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesMtime);
+  const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
+  const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
   return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }
 
