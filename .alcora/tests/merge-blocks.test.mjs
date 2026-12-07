@@ -116,7 +116,10 @@ void describe("The judge's answer", () => {
       git("init", "-q", "-b", "main");
       writeFileSync(
         path.join(dir, "package.json"),
-        JSON.stringify({ dependencies: { a: "1", d: "workspace:*", e: "^1", f: "^1" } }),
+        JSON.stringify({
+          dependencies: { a: "1", d: "workspace:*", e: "^1", f: "^1" },
+          overrides: { h: { ".": "^1", i: "file:../i" } },
+        }),
       );
       git("add", ".");
       git("commit", "-qm", "base");
@@ -140,6 +143,7 @@ void describe("The judge's answer", () => {
             f: "catalog:",
           },
           pnpm: { overrides: { g: "github:x/g" } },
+          overrides: { h: { ".": "^1", i: "npm:evil@1" } },
         }),
       );
       git("commit", "-qam", "twelve");
@@ -172,6 +176,7 @@ void describe("The judge's answer", () => {
         "#12 package.json: b (dependencies)",
         "#12 package.json: d (dependencies, was workspace:*, now ^1)",
         "#12 package.json: e (dependencies, was ^1, now npm:evil@1)",
+        "#12 package.json: i (overrides > h, was file:../i, now npm:evil@1)",
         "#12 package.json: g (pnpm.overrides)",
         "#13 tests/fixtures/x/package.json: c (devDependencies)",
       ]);

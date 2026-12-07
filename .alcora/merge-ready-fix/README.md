@@ -136,6 +136,9 @@ tests, docs or guarded, change Count changes by path's groups.
   round. So a change of one bot pull request and one member pull request
   is held.
 - Breaking is read from titles alone.
+- New dependencies are read from `package.json` files alone. A change to
+  `pnpm-lock.yaml` with no matching `package.json` change, one that adds or
+  redirects a package only in the lockfile, isn't seen.
 - Examples count as source.
 - A takeover in the moment between step 13's question and the merge isn't
   seen.

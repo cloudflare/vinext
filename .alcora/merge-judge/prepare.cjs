@@ -78,13 +78,28 @@ const entries = (pkg) => [
   ...FIELDS.flatMap((field) =>
     Object.entries(pkg?.[field] ?? {}).map(([name, spec]) => ({ name, field, spec })),
   ),
-  ...OVERRIDES.flatMap((keys) => {
-    const value = keys.reduce((at, key) => at?.[key], pkg);
-    return value && typeof value === "object"
-      ? Object.entries(value).map(([name, spec]) => ({ name, field: keys.join("."), spec }))
-      : [];
-  }),
+  ...OVERRIDES.flatMap((keys) =>
+    overridden(
+      keys.reduce((at, key) => at?.[key], pkg),
+      keys.join("."),
+    ),
+  ),
 ];
+/** An overrides object's specs, nested ones too: npm's `{ parent: { ".": spec, child: spec } }`. */
+const overridden = (value, field) =>
+  value && typeof value === "object"
+    ? Object.entries(value).flatMap(([name, spec]) =>
+        spec && typeof spec === "object"
+          ? [
+              ...(spec["."] === undefined ? [] : [{ name, field, spec: spec["."] }]),
+              ...overridden(
+                Object.fromEntries(Object.entries(spec).filter(([key]) => key !== ".")),
+                `${field} > ${name}`,
+              ),
+            ]
+          : [{ name, field, spec }],
+      )
+    : [];
 const manifest = (ref, file) => {
   try {
     return JSON.parse(git(["show", `${ref}:${file}`], true));

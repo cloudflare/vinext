@@ -20,7 +20,8 @@ none of its earlier questions sent to a person.
   at its merge base, in any dependency field or its overrides. A version
   bump isn't one, nor a `workspace:`, `file:` or `link:` package. A package
   moved off its workspace, to another package by an `npm:` alias, or to a
-  git or URL source is. When the check didn't run, it isn't empty.
+  git or URL source is. It reads `package.json` files alone, not the
+  lockfile. When the check didn't run, it isn't empty.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.
