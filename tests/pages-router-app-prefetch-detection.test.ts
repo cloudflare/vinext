@@ -802,3 +802,90 @@ describe("Pages Router prefetch marker follows Next.js's client router filter", 
     await vi.waitFor(() => expect(fakeWindow.location.assign).toHaveBeenCalledWith("/pretty"));
   });
 });
+
+// Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+// With `experimental.clientRouterFilterRedirects`, the static filter also holds
+// the static redirect sources (packages/next/src/lib/create-client-router-filter.ts).
+describe("Pages Router prefetch marker covers client router filter redirects", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  function installI18nApp(
+    appRoutes: Array<{
+      canPrefetchLoadingShell: boolean;
+      patternParts: string[];
+      isDynamic: boolean;
+    }>,
+  ): FakeWindow {
+    const fakeWindow = installFakeBrowserGlobals(appRoutes);
+    const pagesWindow = fakeWindow as FakeWindow & Record<string, unknown>;
+    pagesWindow.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = [
+      { canPrefetchLoadingShell: false, patternParts: [], isDynamic: false },
+      { canPrefetchLoadingShell: false, patternParts: ["legacy"], isDynamic: false },
+    ];
+    pagesWindow.__VINEXT_PAGE_LOADERS__ = {
+      "/": () => Promise.resolve({}),
+      "/legacy": () => Promise.resolve({}),
+    };
+    pagesWindow.__VINEXT_PAGE_PATTERNS__ = ["/", "/legacy"];
+    pagesWindow.__VINEXT_PAGES_SSG_PATTERNS__ = [];
+    pagesWindow.__VINEXT_PAGES_SSP_PATTERNS__ = [];
+    pagesWindow.__NEXT_DATA__ = { buildId: "test-build", page: "/", props: {}, query: {} };
+    pagesWindow.__VINEXT_LOCALES__ = ["en", "fr"];
+    pagesWindow.__VINEXT_DEFAULT_LOCALE__ = "en";
+    pagesWindow.__VINEXT_LOCALE__ = "en";
+    // French-only redirect `{ source: "/fr/legacy", locale: false }`
+    pagesWindow.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ["/fr/legacy"];
+    return fakeWindow;
+  }
+
+  const dashboard = {
+    canPrefetchLoadingShell: false,
+    patternParts: ["dashboard"],
+    isDynamic: false,
+  };
+
+  it("marks the locale-prefixed path a static redirect source matches", async () => {
+    installI18nApp([dashboard]);
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/legacy", "/legacy", { locale: "fr" });
+    expect(Router.components["/fr/legacy"]).toEqual({ __appRouter: true });
+
+    // the English URL is not a redirect source
+    await Router.prefetch("/legacy");
+    expect(Router.components["/en/legacy"]).toBeUndefined();
+    expect(Router.components["/legacy"]).toBeUndefined();
+  });
+
+  it("marks the locale-prefixed `<Link>` URL", async () => {
+    installI18nApp([dashboard]);
+    const { getPagesRouterComponentsMap, markAppRouteDetectedOnPrefetch } =
+      await import("../packages/vinext/src/shims/internal/app-route-detection.js");
+
+    await markAppRouteDetectedOnPrefetch("/fr/legacy", "", "fr");
+
+    expect(getPagesRouterComponentsMap()["/fr/legacy"]).toEqual({ __appRouter: true });
+  });
+
+  it("marks redirect sources without App routes", async () => {
+    installI18nApp([]);
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+    await Router.prefetch("/legacy", "/legacy", { locale: "fr" });
+
+    expect(Router.components["/fr/legacy"]).toEqual({ __appRouter: true });
+  });
+
+  it("keeps the English navigation client-side after the French prefetch", async () => {
+    const fakeWindow = installI18nApp([dashboard]);
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/legacy", "/legacy", { locale: "fr" });
+    expect(Router.components["/fr/legacy"]).toEqual({ __appRouter: true });
+
+    void Router.push("/legacy");
+    expect(fakeWindow.location.assign).not.toHaveBeenCalled();
+  });
+});

@@ -3241,6 +3241,47 @@ describe("Pages Router entry template", () => {
     }
   });
 
+  // Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  it("publishes client router filter redirects only with experimental.clientRouterFilterRedirects", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-filter-redirects-"));
+    const pagesDir = path.join(tmpDir, "pages");
+
+    try {
+      fs.mkdirSync(pagesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pagesDir, "index.tsx"),
+        "export default function Page() { return null; }",
+      );
+      const redirects = async () => [
+        { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+      ];
+      const i18n = { locales: ["en", "fr"], defaultLocale: "en" };
+
+      const enabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({
+          i18n,
+          experimental: { clientRouterFilterRedirects: true },
+          redirects,
+        }),
+        createValidFileMatcher(),
+      );
+      expect(enabled).toContain(
+        'window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ["/fr/legacy"];\n',
+      );
+
+      const disabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({ i18n, redirects }),
+        createValidFileMatcher(),
+      );
+      expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("embeds the build-time public-file inventory", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-public-entry-"));
     const pagesDir = path.join(tmpDir, "pages");
