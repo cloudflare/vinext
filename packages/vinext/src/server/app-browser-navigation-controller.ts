@@ -138,6 +138,12 @@ type BrowserNavigationPayloadOptions = {
   navId: number;
   nextElements: Promise<AppElements> | AppElements;
   onCommittedState?: (state: AppRouterState) => void;
+  /**
+   * Runs when the render settles without committing: it was not approved, or
+   * a navigation, a later commit or a raw history write retired it. An action
+   * redirect's render refreshes for what its action revalidated here.
+   */
+  onDiscarded?: () => void;
   operationLane: OperationLane;
   params: Record<string, string | string[]>;
   payloadOrigin: AppNavigationPayloadOrigin;
@@ -1293,6 +1299,14 @@ export function createAppBrowserNavigationController(
   }
 
   async function renderNavigationPayload(
+    options: BrowserNavigationPayloadOptions,
+  ): Promise<NavigationPayloadOutcome> {
+    const outcome = await renderNavigationPayloadOutcome(options);
+    if (outcome === "no-commit") options.onDiscarded?.();
+    return outcome;
+  }
+
+  async function renderNavigationPayloadOutcome(
     options: BrowserNavigationPayloadOptions,
   ): Promise<NavigationPayloadOutcome> {
     // Approval reads the RouteManifest. Without it the commit cannot be

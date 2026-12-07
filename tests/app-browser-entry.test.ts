@@ -6142,6 +6142,63 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("reports a retired action redirect render as discarded when the superseding navigation renders nothing", async () => {
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, stateRef } = createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+
+    try {
+      const redirectOptions = {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      } as const;
+
+      // A redirect render that commits is not discarded.
+      const committedDiscarded = vi.fn();
+      const committed = renderCurrentStateNavigationPayload(controller, {
+        ...redirectOptions,
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target", "/")),
+        onDiscarded: committedDiscarded,
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/target"));
+      controller.beginNavigationRenderCommit(stateRef.current.renderId);
+      controller.commitNavigationRender(stateRef.current.renderId);
+      await expect(committed).resolves.toBe("committed");
+      expect(committedDiscarded).not.toHaveBeenCalled();
+      const committedState = stateRef.current;
+
+      // A suspended redirect render is retired by a navigation that never
+      // commits anything visible (a blocked streamed redirect).
+      const onDiscarded = vi.fn();
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        ...redirectOptions,
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target/next", "/")),
+        onDiscarded,
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/target/next"));
+
+      controller.retireSupersededActionRedirectRenders(committedState);
+      controller.beginNavigation();
+      await expect(rendered).resolves.toBe("no-commit");
+      expect(onDiscarded).toHaveBeenCalledTimes(1);
+    } finally {
+      detach();
+    }
+  });
+
   it("leaves a committed same-URL action tree alone on a raw history write", async () => {
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),

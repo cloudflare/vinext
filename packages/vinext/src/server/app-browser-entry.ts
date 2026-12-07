@@ -979,6 +979,7 @@ type RenderNavigationPayloadOptions = {
   navigationSnapshot: ClientNavigationRenderSnapshot;
   navId: number;
   onCommittedState?: (state: AppRouterState) => void;
+  onDiscarded?: () => void;
   operationLane?: OperationLane;
   params: Record<string, string | string[]>;
   payload: Promise<AppElements> | AppElements;
@@ -1010,6 +1011,7 @@ async function renderNavigationPayload(
     navId: options.navId,
     nextElements: options.payload,
     onCommittedState: options.onCommittedState,
+    onDiscarded: options.onDiscarded,
     operationLane: options.operationLane ?? "navigation",
     params: options.params,
     payloadOrigin: options.payloadOrigin,
@@ -2091,6 +2093,12 @@ function registerServerActionCallback(): void {
     return result.finally(() => discardedServerActionRefreshScheduler.markNavigationSettled());
   });
 
+  function scheduleDiscardedServerActionRefresh(revalidation: ServerActionRevalidationKind): void {
+    if (shouldScheduleRefreshForDiscardedServerAction(revalidation)) {
+      discardedServerActionRefreshScheduler.schedule(revalidation);
+    }
+  }
+
   function callServer(id: string, args: unknown[]): Promise<unknown> {
     // Like Next.js's action queue, an action dispatched while a navigation is
     // pending is sent once that navigation's state is known, from its
@@ -2112,11 +2120,7 @@ function registerServerActionCallback(): void {
           clientRscCompatibilityId,
           commitSameUrlNavigatePayload,
           navigationPlanner,
-          notifyDiscardedServerActionRevalidation(revalidation) {
-            if (shouldScheduleRefreshForDiscardedServerAction(revalidation)) {
-              discardedServerActionRefreshScheduler.schedule(revalidation);
-            }
-          },
+          notifyDiscardedServerActionRevalidation: scheduleDiscardedServerActionRefresh,
           ownsRouterForServerAction: (initiation) =>
             browserNavigationController.ownsRouterForServerAction(initiation.navigationId),
           performHardNavigation: (url, historyMode) =>
@@ -2168,6 +2172,10 @@ function registerServerActionCallback(): void {
                 target.renderedPathAndSearch,
               ),
               navId: actionInitiation.navigationId,
+              // A retired redirect render drops what its action revalidated, and
+              // the tree left visible can be the source page's: refresh once
+              // navigations settle, as for an action discarded before its render.
+              onDiscarded: () => scheduleDiscardedServerActionRefresh(revalidation),
               operationLane: resolveServerActionOperationLane(revalidation),
               params: {},
               payload,
@@ -2187,6 +2195,8 @@ function registerServerActionCallback(): void {
                   browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
                 ) {
                   browserNavigationController.performHardNavigation(target.href);
+                } else {
+                  scheduleDiscardedServerActionRefresh(revalidation);
                 }
               })
               .finally(releaseRefreshHold);
