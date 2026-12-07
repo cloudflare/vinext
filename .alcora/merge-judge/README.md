@@ -16,9 +16,11 @@ none of its earlier questions sent to a person.
   prompt, fenced as untrusted, and the checkout of the branch they go into
   (Read, Grep and Glob; it can't run anything).
 - **What it finds without the model:** `dependencies_added`, each package a
-  `package.json` lists at a head and not at its merge base, in any
-  dependency field. A version bump isn't one, nor a `workspace:`, `file:`
-  or `link:` package. When the check didn't run, it isn't empty.
+  `package.json` takes from a source at a head that it didn't take it from
+  at its merge base, in any dependency field or its overrides. A version
+  bump isn't one, nor a `workspace:`, `file:` or `link:` package. A package
+  moved off its workspace, to another package by an `npm:` alias, or to a
+  git or URL source is. When the check didn't run, it isn't empty.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.

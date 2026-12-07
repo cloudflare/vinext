@@ -5,7 +5,7 @@
  * fields are the step's outputs the workflow's questions test. What isn't one
  * of the answer's values reads as the answer that sends the fix to a person:
  * kind `other`, scope `beyond`, not tested, no Next.js reference, confidence
- * `low`, and a concern for each part it got wrong.
+ * `low`, and a concern for each part it got wrong, a missing concerns list too.
  *
  *   node answer.cjs --transcript <judge.jsonl> --out <dir>
  *
@@ -61,13 +61,18 @@ function normalize(answer) {
   const concerns = [];
   const add = (id, evidence) =>
     concerns.push({ id, evidence: oneLine(evidence, 600) || "No evidence given." });
-  const given = Array.isArray(answer.concerns)
-    ? answer.concerns
-    : answer.concerns
-      ? [answer.concerns]
-      : [];
+  // Not answering is a concern: no list, or an entry that isn't one.
+  const given = Array.isArray(answer.concerns) ? answer.concerns : [];
+  if (!Array.isArray(answer.concerns))
+    add(
+      "other",
+      `The judge gave no list of concerns (${oneLine(JSON.stringify(answer.concerns ?? null), 80)}).`,
+    );
   for (const c of given.slice(0, MAX_CONCERNS)) {
-    if (!c) continue;
+    if (!c || (typeof c !== "object" && typeof c !== "string")) {
+      add("other", `The judge gave a concern that isn't one (${oneLine(JSON.stringify(c), 80)}).`);
+      continue;
+    }
     const item = typeof c === "object" ? c : { evidence: c };
     const known = CONCERNS.includes(item.id);
     add(

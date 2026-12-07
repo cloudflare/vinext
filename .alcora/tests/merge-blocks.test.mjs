@@ -65,6 +65,24 @@ void describe("The judge's answer", () => {
     assert.match(out.concerns[0].evidence, /^made_up: @⁠james look$/);
   });
 
+  void it("reads a missing or broken list of concerns as a concern", () => {
+    const sure = { kind: "bug_fix", scope: "contained", tested: true, confidence: "high" };
+    for (const concerns of [undefined, null, "none", {}]) {
+      const out = normalize({ ...sure, concerns });
+      assert.equal(out.concern_count, 1, JSON.stringify(concerns));
+      assert.match(out.concerns[0].evidence, /^The judge gave no list of concerns/);
+    }
+    const out = normalize({ ...sure, concerns: [null, 3, "plain words"] });
+    assert.deepEqual(
+      out.concerns.map((c) => c.evidence),
+      [
+        "The judge gave a concern that isn't one (null).",
+        "The judge gave a concern that isn't one (3).",
+        "plain words",
+      ],
+    );
+  });
+
   void it("keeps at most 20 concerns, and says how many it left out", () => {
     const out = normalize({
       kind: "bug_fix",
@@ -95,7 +113,10 @@ void describe("The judge's answer", () => {
     const out = path.join(dir, ".out");
     try {
       git("init", "-q", "-b", "main");
-      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { a: "1" } }));
+      writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({ dependencies: { a: "1", d: "workspace:*", e: "^1", f: "^1" } }),
+      );
       git("add", ".");
       git("commit", "-qm", "base");
       const base = git("rev-parse", "HEAD");
@@ -103,10 +124,22 @@ void describe("The judge's answer", () => {
         () => execFileSync("node", [script, "--out", dir], { cwd: dir, stdio: "pipe" }),
         /no pull requests/,
       );
-      // #12 bumps a, adds b and a workspace package; #13, stacked on it, adds c to a fixture.
+      // #12 bumps a, adds b and a workspace package, moves d off its workspace,
+      // e to an alias, f to a catalog, and overrides g; #13, stacked on it,
+      // adds c to a fixture.
       writeFileSync(
         path.join(dir, "package.json"),
-        JSON.stringify({ dependencies: { a: "2", b: "1", own: "workspace:*" } }),
+        JSON.stringify({
+          dependencies: {
+            a: "2",
+            b: "1",
+            own: "workspace:*",
+            d: "^1",
+            e: "npm:evil@1",
+            f: "catalog:",
+          },
+          pnpm: { overrides: { g: "github:x/g" } },
+        }),
       );
       git("commit", "-qam", "twelve");
       const twelve = git("rev-parse", "HEAD");
@@ -136,6 +169,9 @@ void describe("The judge's answer", () => {
       assert.doesNotMatch(change.slice(change.indexOf("## #13")), /"b":"1"/);
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "deps.json"), "utf8")).added, [
         "#12 package.json: b (dependencies)",
+        "#12 package.json: d (dependencies, was workspace:*, now ^1)",
+        "#12 package.json: e (dependencies, was ^1, now npm:evil@1)",
+        "#12 package.json: g (pnpm.overrides)",
         "#13 tests/fixtures/x/package.json: c (devDependencies)",
       ]);
     } finally {

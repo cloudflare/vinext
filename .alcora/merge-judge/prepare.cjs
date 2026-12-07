@@ -5,7 +5,7 @@
  * fetched as `refs/alcora/pulls/<number>/head` and `.../merge-base`), its
  * diffstat and diff against its own merge base, so a stack's layers and
  * separate pull requests read the same way; and the dependencies their
- * package.json files add (deps.json), which the workflow checks itself. It
+ * package.json files add, or take from a new source (deps.json), which the workflow checks itself. It
  * runs no code from the repository: git with no external diff and no text
  * conversion.
  *
@@ -55,11 +55,36 @@ if (pulls.length === 0)
 const diff = (pull, ...args) =>
   git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, pull.base, pull.head]);
 
-// New dependencies: names a package.json lists at the head and didn't at its
-// merge base, in any of its dependency fields. A version bump isn't one, nor
-// a workspace, file or link package.
+// New dependencies: a package.json naming a source of code at the head that
+// it didn't name for that package at its merge base, in any of its dependency
+// fields or overrides. A version bump keeps its source; a workspace, file or
+// link package has none. Moving a package off its workspace, to another
+// package by an `npm:` alias, or to a git or URL source is one.
 const FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+const OVERRIDES = [["overrides"], ["resolutions"], ["pnpm", "overrides"]];
 const LOCAL = /^(workspace|file|link):/;
+const ALIAS = /^npm:((?:@[^/@]+\/)?[^@]+)/;
+/** Where a spec takes its code from: null when it's local, the registry's package for a version, range, tag or catalog (pnpm-workspace.yaml is guarded), else the spec itself. */
+const source = (name, spec) => {
+  const text = String(spec ?? "").trim();
+  if (LOCAL.test(text)) return null;
+  const alias = ALIAS.exec(text);
+  if (alias) return `npm:${alias[1]}`;
+  if (text.startsWith("catalog:") || !/[:/]/.test(text)) return `npm:${name}`;
+  return text;
+};
+/** Each dependency's name, field and spec, overrides included. */
+const entries = (pkg) => [
+  ...FIELDS.flatMap((field) =>
+    Object.entries(pkg?.[field] ?? {}).map(([name, spec]) => ({ name, field, spec })),
+  ),
+  ...OVERRIDES.flatMap((keys) => {
+    const value = keys.reduce((at, key) => at?.[key], pkg);
+    return value && typeof value === "object"
+      ? Object.entries(value).map(([name, spec]) => ({ name, field: keys.join("."), spec }))
+      : [];
+  }),
+];
 const manifest = (ref, file) => {
   try {
     return JSON.parse(git(["show", `${ref}:${file}`], true));
@@ -77,11 +102,20 @@ for (const pull of pulls) {
       added.push(`#${pull.number} ${file}: not JSON at its head`);
       continue;
     }
-    const had = new Set(FIELDS.flatMap((field) => Object.keys(before[field] ?? {})));
-    for (const field of FIELDS)
-      for (const [name, spec] of Object.entries(after[field] ?? {}))
-        if (!had.has(name) && !LOCAL.test(String(spec)))
-          added.push(`#${pull.number} ${file}: ${name} (${field})`);
+    const had = new Map();
+    for (const { name, spec } of entries(before)) {
+      if (!had.has(name)) had.set(name, { specs: [], sources: new Set() });
+      had.get(name).specs.push(String(spec));
+      had.get(name).sources.add(source(name, spec));
+    }
+    for (const { name, field, spec } of entries(after)) {
+      const from = source(name, spec);
+      const was = had.get(name);
+      if (from === null || was?.sources.has(from)) continue;
+      added.push(
+        `#${pull.number} ${file}: ${name} (${field}${was ? `, was ${was.specs.join(" or ")}, now ${spec}` : ""})`,
+      );
+    }
   }
 }
 fs.writeFileSync(path.join(opts.out, "deps.json"), `${JSON.stringify({ added }, null, 2)}\n`);

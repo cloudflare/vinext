@@ -239,7 +239,7 @@
       },
       {
         "name": "dependencies_added",
-        "label": "New dependencies (#pull package.json: name (field)), found without the model",
+        "label": "New dependencies or dependency sources (#pull package.json: name (field)), found without the model",
         "type": "list",
         "default": ["The dependency check did not run."],
         "from": {
