@@ -650,10 +650,11 @@ export function createAppBrowserNavigationController(
     if (pendingUserNavigationId === null) {
       // Like Next.js's ACTION_RESTORE, the write still discards server actions
       // in flight: their trees and redirects must not land over its URL.
-      // An action render React is committing right now (the write comes from
-      // its layout effects) is already visible, so it stays, and the restore
-      // sets its tree, not the previous one.
-      const committing = readCommittingActionRender();
+      // A render React is committing right now (an action's or an HMR
+      // update's: the write comes from its layout effects) is already
+      // visible, so it stays, and the restore sets its tree, not the
+      // previous one.
+      const committing = readCommittingRender();
       const keptRenderId = committing?.renderId ?? null;
       const retiresActionRender = hasUncommittedActionRender(keptRenderId);
       activeNavigationId += 1;
@@ -707,7 +708,7 @@ export function createAppBrowserNavigationController(
    */
   function retireSupersededActionRedirectRenders(visibleState: AppRouterState | null): void {
     if (pendingUserNavigationId !== null) return;
-    const committing = readCommittingActionRender();
+    const committing = readCommittingRender();
     const keptRenderId = committing?.renderId ?? null;
     let retiresRedirectRender = false;
     for (const renderId of pendingNavigationCommits.keys()) {
@@ -718,11 +719,11 @@ export function createAppBrowserNavigationController(
   }
 
   /**
-   * The internal action redirect's render or same-URL action tree that React
-   * is committing right now (between its insertion and layout effects), with
-   * the state it commits.
+   * The render React is committing right now (between its insertion and layout
+   * effects), with the state it commits: an internal action redirect's render,
+   * a same-URL action tree, or a render neither tracks (an HMR update).
    */
-  function readCommittingActionRender(): {
+  function readCommittingRender(): {
     renderId: number;
     state: AppRouterState | null;
   } | null {
@@ -732,7 +733,9 @@ export function createAppBrowserNavigationController(
     if (pendingCommit) return { renderId, state: pendingCommit.committedState };
     const sameUrlActionRender = pendingSameUrlActionRenders.get(renderId);
     if (sameUrlActionRender) return { renderId, state: sameUrlActionRender.state };
-    return null;
+    // Another render is already visible too: it stays. The state ref holds
+    // it, as it moves during render.
+    return { renderId, state: browserRouterStateRef?.current ?? null };
   }
 
   /**

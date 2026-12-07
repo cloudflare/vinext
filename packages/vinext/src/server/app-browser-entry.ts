@@ -3511,6 +3511,9 @@ function bootstrapHydration(
   // Exposed through one typed runtime seam so next/navigation, Link, Form, and
   // the browser entry share a single App Router capability contract.
   registerNavigationRuntimeFunctions({
+    beginDocumentNavigation: () => {
+      void holdRefreshesForDocumentLoad();
+    },
     clearNavigationCaches: clearClientNavigationCaches,
     commitHashNavigation: (href, historyUpdateMode, scroll) => {
       // Like a new navigation, a same-document history change shows that a

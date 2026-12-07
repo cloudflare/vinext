@@ -1612,6 +1612,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         // we have to take over because the browser's default click navigation
         // pushes to history rather than replacing the current entry.
         // See `.nextjs-ref/packages/next/src/client/link.tsx` `linkClicked`.
+        getNavigationRuntime()?.functions.beginDocumentNavigation?.();
         if (replace) {
           e.preventDefault();
           window.location.replace(resolvedHref);
@@ -1700,6 +1701,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       hasAppNavigationRuntime &&
       ["pages", "document"].includes(hybridOwner ?? "")
     ) {
+      getNavigationRuntime()?.functions.beginDocumentNavigation?.();
       if (replace) {
         window.location.replace(absoluteFullHref);
       } else {

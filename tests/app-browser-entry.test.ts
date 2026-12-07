@@ -6131,6 +6131,57 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  it("keeps a committing HMR update and retires a suspended action render on a raw history write", async () => {
+    // An action redirect's render is suspended while an HMR update commits,
+    // and one of its layout effects writes history.
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    const { controller, detach, setBrowserRouterState, stateRef } =
+      createControllerHarness(visibleState);
+    stubWindow("https://example.com/settings");
+
+    try {
+      const onDiscarded = vi.fn();
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target", "/")),
+        onDiscarded,
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/target"));
+
+      await controller.hmrReplaceTree(
+        Promise.resolve(createResolvedElements("route:/settings", "/")),
+        visibleState.navigationSnapshot,
+      );
+      const hmrState = stateRef.current;
+      expect(hmrState.renderId).not.toBe(visibleState.renderId);
+
+      // React commits the HMR update; a layout effect writes history.
+      controller.beginNavigationRenderCommit(hmrState.renderId);
+      setBrowserRouterState.mockClear();
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+      expect(setBrowserRouterState).toHaveBeenLastCalledWith(hmrState);
+      expect(controller.getBrowserRouterState()).toBe(hmrState);
+      await expect(rendered).resolves.toBe("no-commit");
+      expect(onDiscarded).toHaveBeenCalledTimes(1);
+      controller.commitNavigationRender(hmrState.renderId);
+    } finally {
+      detach();
+    }
+  });
+
   it("retires a dispatched action redirect render when a navigation starts", async () => {
     const visibleState = createState({
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
