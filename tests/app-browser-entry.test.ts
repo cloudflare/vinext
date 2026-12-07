@@ -14,6 +14,7 @@ import {
 import { BailoutToCSRError } from "../packages/vinext/src/shims/navigation-errors.js";
 import { applyServerActionResultDecision } from "../packages/vinext/src/server/app-browser-server-action-navigation.js";
 import {
+  createActionRedirectRenderDiscard,
   createDiscardedServerActionRefreshScheduler,
   createServerActionInitiationSnapshot,
   createServerActionResultFacts,
@@ -1631,6 +1632,43 @@ describe("app browser entry navigation scheduling", () => {
     while (queued.length > 0) queued.shift()?.();
     expect(runRefresh).toHaveBeenCalledTimes(2);
     expect(runRefresh).toHaveBeenLastCalledWith("staticAndDynamic");
+  });
+
+  it("refreshes once for an action redirect render whose retirement and aborted payload both discard it", () => {
+    const queued: Array<() => void> = [];
+    const flush = () => {
+      while (queued.length > 0) queued.shift()?.();
+    };
+    // The refresh is a navigation: it holds refreshes until it settles.
+    const runRefresh = vi.fn(() => scheduler.markNavigationStart());
+    const scheduler = createDiscardedServerActionRefreshScheduler({
+      queueTask(callback) {
+        queued.push(callback);
+      },
+      runRefresh,
+    });
+
+    // The redirect render holds refreshes while it is pending.
+    scheduler.markNavigationStart();
+    const releaseRefreshHold = vi.fn(() => scheduler.markNavigationSettled());
+    const discard = createActionRedirectRenderDiscard({
+      releaseRefreshHold,
+      scheduleRefresh: () => scheduler.schedule("staticAndDynamic"),
+    });
+
+    // A raw history write retires the render while its source-page request is
+    // pending: the refresh runs, and aborts that request.
+    discard();
+    flush();
+    expect(runRefresh).toHaveBeenCalledTimes(1);
+    // The aborted payload rejects the render, which reports the discard again.
+    discard();
+    flush();
+    // Once the refresh settles, no second one follows it.
+    scheduler.markNavigationSettled();
+    flush();
+    expect(runRefresh).toHaveBeenCalledTimes(1);
+    expect(releaseRefreshHold).toHaveBeenCalledTimes(1);
   });
 
   it("does not expose a per-navigation transition override at the controller boundary", () => {
@@ -6194,6 +6232,55 @@ describe("app browser navigation controller", () => {
       controller.beginNavigation();
       await expect(rendered).resolves.toBe("no-commit");
       expect(onDiscarded).toHaveBeenCalledTimes(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it("reports an action redirect render retired while the route manifest loads as discarded at once", async () => {
+    const visibleState = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+      routeId: "route:/settings",
+    });
+    let resolveManifestLoad!: (loaded: boolean) => void;
+    const manifestLoad = new Promise<boolean>((resolve) => {
+      resolveManifestLoad = resolve;
+    });
+    let manifestLoaded = false;
+    void manifestLoad.then(() => {
+      manifestLoaded = true;
+    });
+    const { controller, detach, stateRef } = createControllerHarness(visibleState, {
+      loadRouteManifest: () => (manifestLoaded ? null : manifestLoad),
+    });
+    stubWindow("https://example.com/settings");
+
+    try {
+      const onDiscarded = vi.fn();
+      const rendered = renderCurrentStateNavigationPayload(controller, {
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/target", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/target", "/")),
+        onDiscarded,
+        operationLane: "navigation",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/target",
+      });
+
+      // A raw history write retires it before the manifest has loaded.
+      expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+      await vi.waitFor(() => expect(onDiscarded).toHaveBeenCalledTimes(1));
+
+      resolveManifestLoad(true);
+      await expect(rendered).resolves.toBe("no-commit");
+      expect(onDiscarded).toHaveBeenCalledTimes(1);
+      expect(stateRef.current.routeId).toBe("route:/settings");
     } finally {
       detach();
     }

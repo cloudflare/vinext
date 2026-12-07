@@ -254,3 +254,22 @@ export function createDiscardedServerActionRefreshScheduler(
     },
   };
 }
+
+/**
+ * The discard of an action redirect's render: it refreshes for what the action
+ * revalidated and ends the render's refresh hold, once. A retirement and the
+ * rejection of the payload it aborts (a refresh aborts a pending source-page
+ * request) both report it, and a second refresh would run after the first.
+ */
+export function createActionRedirectRenderDiscard(options: {
+  releaseRefreshHold: () => void;
+  scheduleRefresh: () => void;
+}): () => void {
+  let discarded = false;
+  return () => {
+    if (discarded) return;
+    discarded = true;
+    options.scheduleRefresh();
+    options.releaseRefreshHold();
+  };
+}

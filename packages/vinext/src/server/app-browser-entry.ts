@@ -111,6 +111,7 @@ import {
 } from "./app-browser-interception-context.js";
 import { getRouteMissInterceptionSourceHref } from "./app-interception-context-header.js";
 import {
+  createActionRedirectRenderDiscard,
   createDiscardedServerActionRefreshScheduler,
   createServerActionInitiationSnapshot,
   shouldScheduleRefreshForDiscardedServerAction,
@@ -2140,6 +2141,10 @@ function registerServerActionCallback(): void {
             // revalidation refreshes, which would supersede it, until it settles
             // or a document load replaces it.
             const releaseRefreshHold = holdRefreshesForRedirectRender();
+            const discardRedirectRender = createActionRedirectRenderDiscard({
+              releaseRefreshHold,
+              scheduleRefresh: () => scheduleDiscardedServerActionRefresh(revalidation),
+            });
             // The redirect's render intercepts from the context the action
             // sent, like a navigation's, and fetches the source page beneath
             // it when the current state doesn't show that page.
@@ -2177,10 +2182,7 @@ function registerServerActionCallback(): void {
               // navigations settle, as for an action discarded before its render.
               // A render retired while its payload is still loading can wait on
               // it indefinitely, so its hold ends with the retirement.
-              onDiscarded: () => {
-                scheduleDiscardedServerActionRefresh(revalidation);
-                releaseRefreshHold();
-              },
+              onDiscarded: discardRedirectRender,
               operationLane: resolveServerActionOperationLane(revalidation),
               params: {},
               payload,
@@ -2201,7 +2203,7 @@ function registerServerActionCallback(): void {
                 ) {
                   browserNavigationController.performHardNavigation(target.href);
                 } else {
-                  scheduleDiscardedServerActionRefresh(revalidation);
+                  discardRedirectRender();
                 }
               })
               .finally(releaseRefreshHold);

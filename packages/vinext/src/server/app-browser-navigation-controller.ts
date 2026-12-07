@@ -1317,11 +1317,34 @@ export function createAppBrowserNavigationController(
     options: BrowserNavigationPayloadOptions,
     notifyDiscarded: () => void,
   ): Promise<NavigationPayloadOutcome> {
+    // The render is pending from the start, before the RouteManifest and its
+    // payload load, so a navigation or a raw history write that supersedes it
+    // during either wait retires it.
+    const renderId = allocateRenderId();
+    let resolveCommitted: ((committed: boolean) => void) | undefined;
+    const committed = new Promise<boolean>((resolve) => {
+      resolveCommitted = resolve;
+      pendingNavigationCommits.set(renderId, {
+        committedState: null,
+        onCommittedState: options.onCommittedState,
+        // A retirement or a later commit settles the render here, possibly
+        // while it is still being prepared: it is discarded now, not once that
+        // preparation returns.
+        resolve: (didCommit) => {
+          if (!didCommit) notifyDiscarded();
+          resolve(didCommit);
+        },
+        targetHref: options.targetHref,
+      });
+    });
+
     // Approval reads the RouteManifest. Without it the commit cannot be
     // classified: the navigation that still owns the router loads as a
     // document instead, and a superseded one commits nothing.
     const routeManifestLoad = loadRouteManifest();
     if (routeManifestLoad !== null && !(await routeManifestLoad)) {
+      pendingNavigationCommits.delete(renderId);
+      resolveCommitted?.(false);
       settlePendingBrowserRouterState(options.pendingRouterState);
       consumeAppRouterScrollIntent(options.scrollIntent ?? null);
       if (isCurrentNavigation(options.navId)) {
@@ -1337,27 +1360,10 @@ export function createAppBrowserNavigationController(
       pendingUserNavigationLane = options.operationLane;
     }
 
-    const renderId = allocateRenderId();
     const failureTarget = getAppNavigationFailureTarget(options.targetHref);
     if (failureTarget) {
       pendingNavigationFailureTargets.set(renderId, failureTarget);
     }
-    let resolveCommitted: ((committed: boolean) => void) | undefined;
-    const committed = new Promise<boolean>((resolve) => {
-      resolveCommitted = resolve;
-      pendingNavigationCommits.set(renderId, {
-        committedState: null,
-        onCommittedState: options.onCommittedState,
-        // A retirement or a later commit settles the render here, possibly
-        // while its payload is still being prepared: it is discarded now, not
-        // once that preparation returns.
-        resolve: (didCommit) => {
-          if (!didCommit) notifyDiscarded();
-          resolve(didCommit);
-        },
-        targetHref: options.targetHref,
-      });
-    });
 
     try {
       // Preparation is historical: identities and the started commit version
