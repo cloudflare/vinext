@@ -40,9 +40,14 @@
  * Issue: https://github.com/cloudflare/vinext/issues/1526
  */
 import type { VinextLinkPrefetchRoute } from "../../client/vinext-next-data.js";
-import { stripBasePath, removeTrailingSlash } from "../../utils/base-path.js";
+import {
+  hasBasePath,
+  removeTrailingSlash,
+  restoreBasePath,
+  stripBasePath,
+} from "../../utils/base-path.js";
 import { getLocalePathPrefix } from "../../utils/domain-locale.js";
-import { getPagesRouterComponentsMap } from "./pages-router-components.js";
+import { getPagesRouterComponentsMap, hasRenderedPagesRoute } from "./pages-router-components.js";
 
 declare global {
   // oxlint-disable-next-line typescript-eslint/consistent-type-definitions
@@ -83,6 +88,18 @@ function addMarkerLocale(path: string, locale: string | undefined): string {
 }
 
 /**
+ * Port of Next.js's `removeLocale` (`client/remove-locale.ts`): strips the
+ * `locale` prefix from `path` when it has one.
+ */
+function removeMarkerLocale(path: string, locale: string | undefined): string {
+  if (!locale) return path;
+  const lower = path.toLowerCase();
+  const prefix = `/${locale.toLowerCase()}`;
+  if (lower === prefix) return "/";
+  return lower.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path;
+}
+
+/**
  * Key under which a prefetch stores the `{ __appRouter: true }` marker, and
  * under which a navigation looks it up again.
  *
@@ -103,20 +120,7 @@ export function getAppRouterMarkerKey(
   pathname: string,
   locale: string | false | undefined,
 ): string {
-  const locales = typeof window === "undefined" ? undefined : window.__VINEXT_LOCALES__;
-  let path = pathname;
-  let effectiveLocale: string | undefined;
-  if (locales?.length) {
-    const detectedLocale = getLocalePathPrefix(path, locales);
-    if (detectedLocale) {
-      path = path.slice(detectedLocale.length + 1) || "/";
-    }
-    effectiveLocale =
-      detectedLocale ??
-      (locale === false
-        ? window.__VINEXT_DEFAULT_LOCALE__
-        : locale || window.__VINEXT_LOCALE__ || undefined);
-  }
+  const { path, locale: effectiveLocale } = normalizeMarkerPath(pathname, locale);
   return removeTrailingSlash(addMarkerLocale(removeTrailingSlash(path), effectiveLocale));
 }
 
@@ -127,12 +131,86 @@ export function hasAppRouterMarker(key: string): boolean {
 }
 
 /**
+ * Split a basePath-free pathname into its path without a locale prefix and
+ * the effective locale (`undefined` without i18n), as Next.js reads them for
+ * the marker key and the client router filter.
+ */
+function normalizeMarkerPath(
+  pathname: string,
+  locale: string | false | undefined,
+): { locale: string | undefined; path: string } {
+  const locales = typeof window === "undefined" ? undefined : window.__VINEXT_LOCALES__;
+  if (!locales?.length) return { locale: undefined, path: pathname };
+  const detectedLocale = getLocalePathPrefix(pathname, locales);
+  return {
+    locale:
+      detectedLocale ??
+      (locale === false
+        ? window.__VINEXT_DEFAULT_LOCALE__
+        : locale || window.__VINEXT_LOCALE__ || undefined),
+    path: detectedLocale ? pathname.slice(detectedLocale.length + 1) || "/" : pathname,
+  };
+}
+
+/** Whether a prefetch has stored any `{ __appRouter: true }` marker. */
+export function hasAppRouterMarkers(): boolean {
+  const components = getPagesRouterComponentsMap();
+  for (const key in components) {
+    if (hasAppRouterMarker(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * Port of `Router._bfl(as, resolvedAs, locale, true)` as `prefetch()` calls
+ * it: each basePath-free path is checked as it is, and as
+ * `addBasePath(addLocale(path, locale || this.locale))`, unless it is the
+ * current `asPath` (which has no locale).
+ */
+async function matchesClientRouterFilter(
+  pathnames: readonly (string | null)[],
+  locale: string | false | undefined,
+  basePath: string,
+): Promise<boolean> {
+  const { matchesClientRouterFilterPath } = await import("./client-router-filter.js");
+  const current = normalizeMarkerPath(
+    stripBasePath(window.location.pathname, basePath),
+    undefined,
+  ).path;
+  const currentAsPath = removeTrailingSlash(current);
+  const filterLocale = window.__VINEXT_LOCALES__?.length
+    ? locale || window.__VINEXT_LOCALE__ || undefined
+    : undefined;
+  for (const pathname of pathnames) {
+    if (pathname === null) continue;
+    const asNoSlash = removeTrailingSlash(pathname);
+    if (asNoSlash === currentAsPath) continue;
+    const asNoSlashLocale = removeTrailingSlash(
+      restoreBasePath(addMarkerLocale(asNoSlash, filterLocale), basePath),
+    );
+    if (
+      matchesClientRouterFilterPath(asNoSlash) ||
+      matchesClientRouterFilterPath(asNoSlashLocale)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Record `components[key] = { __appRouter: true }` on the shared Pages Router
- * map when the prefetched `as` URL matches an App Router route. `href` is the
- * browser URL, with the basePath. No-op when the manifest is absent, the URL
- * is external, or no App route matches.
+ * map when the prefetched `as` URL is an App Router route, or matches Next.js's
+ * client router filter (see `client-router-filter.ts`), directly or after a
+ * config rewrite. `href` is the `as` URL with the basePath and, as Next.js's
+ * Link passes it to `prefetch()`, without the locale the Link renders: that
+ * goes in `locale`. No-op without App routes or when the URL is external.
  *
- * As in Next.js, an existing entry under the key is never replaced.
+ * As in Next.js, an existing entry under the key is never replaced. Next.js
+ * keeps the route info of every rendered Pages route under its route, so the
+ * current page's route counts as one: a filter match on it (the page was
+ * reached through a rewrite and prefetches its canonical URL) must not break
+ * its hash-only and shallow navigations.
  */
 export async function markAppRouteDetectedOnPrefetch(
   href: string,
@@ -140,14 +218,59 @@ export async function markAppRouteDetectedOnPrefetch(
   locale?: string | false,
 ): Promise<void> {
   if (typeof window === "undefined") return;
-  if (!window.__VINEXT_LINK_PREFETCH_ROUTES__?.length) return;
-  const { resolveHybridClientRouteOwner } = await import("./hybrid-client-route-owner.js");
-  if (resolveHybridClientRouteOwner(href, basePath) !== "app") return;
-
-  const pathname = resolveSameOriginPathname(href, basePath);
+  // Route handlers are App routes too: Next.js builds the filter from every
+  // App path, `route.ts` and interception routes included.
+  if (
+    !window.__VINEXT_LINK_PREFETCH_ROUTES__?.length &&
+    !window.__VINEXT_APP_ROUTE_HANDLERS__?.length &&
+    !window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__?.length
+  ) {
+    return;
+  }
+  let pathname = resolveSameOriginPathname(href, basePath);
   if (pathname === null) return;
+  // Like Next.js's `isLocalURL`, a URL outside the basePath isn't local.
+  if (basePath && !hasBasePath(new URL(href, window.location.href).pathname, basePath)) return;
+  // Next.js's `prefetch()` turns `locale: false` into the locale `as` carries
+  // (removed from `as`), or the default one, before `_bfl`. `<Link
+  // locale={false}>` passes `false` straight here.
+  const locales = window.__VINEXT_LOCALES__;
+  if (locale === false && locales?.length) {
+    const detectedLocale = getLocalePathPrefix(pathname, locales);
+    if (detectedLocale) pathname = pathname.slice(detectedLocale.length + 1) || "/";
+    locale = detectedLocale ?? window.__VINEXT_DEFAULT_LOCALE__;
+  }
 
+  const { resolveHybridClientRewrite, resolveHybridClientRouteOwner } =
+    await import("./hybrid-client-route-owner.js");
+  if (resolveHybridClientRouteOwner(href, basePath) !== "app") {
+    // Like Next.js's `prefetch()`, rewrites see `as` with the current locale,
+    // which is removed from the result again.
+    const currentLocale = locales?.length ? window.__VINEXT_LOCALE__ : undefined;
+    const rewriteUrl = new URL(href, window.location.href);
+    rewriteUrl.pathname = restoreBasePath(addMarkerLocale(pathname, currentLocale), basePath);
+    const rewrite = resolveHybridClientRewrite(rewriteUrl.pathname + rewriteUrl.search, basePath);
+    // Next.js's `prefetch()` returns before `_bfl` when a rewrite sends `as`
+    // to an external URL. The client can't tell those apart from rewrites
+    // with server-only conditions, so it skips both.
+    if (rewrite?.kind === "document") return;
+    const rewrittenPathname =
+      rewrite === null ? null : resolveSameOriginPathname(rewrite.href, basePath);
+    const resolvedPathname =
+      rewrittenPathname === null ? null : removeMarkerLocale(rewrittenPathname, currentLocale);
+    if (!(await matchesClientRouterFilter([pathname, resolvedPathname], locale, basePath))) {
+      return;
+    }
+  }
+
+  // Next.js only writes the marker where `components[key]` is empty, and
+  // `components` holds the route info of every Pages route it has rendered:
+  // the current one, and each one navigated away from.
   const key = getAppRouterMarkerKey(pathname, locale);
   const components = getPagesRouterComponentsMap();
-  if (components[key] === undefined) components[key] = { __appRouter: true };
+  const currentRoute = window.__NEXT_DATA__?.page;
+  if (components[key] !== undefined) return;
+  if (currentRoute !== undefined && removeTrailingSlash(currentRoute) === key) return;
+  if (hasRenderedPagesRoute(key)) return;
+  components[key] = { __appRouter: true };
 }

@@ -40,3 +40,46 @@ test("keeps shallow navigation on the page after prefetching the link", async ({
   expect(await page.evaluate(() => (window as any).beforeNav)).toBe(1);
   expect(new URL(page.url()).search).toBe("?tab=b");
 });
+
+// `/prefetch-flagged-prefix` is a Pages route and the static prefix of the App
+// route `app/prefetch-flagged-prefix/[id]`, so the dynamic client router filter
+// flags it.
+async function hoverFlaggedLink(page: Page): Promise<void> {
+  await page.goto("/prefetch-as-app-route");
+  await page.waitForFunction(() => Boolean((window as any).__VINEXT_ROOT__));
+  await page.evaluate(() => ((window as any).beforeNav = 1));
+  await page.locator("#flagged-link").hover();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as any).next.router.components["/prefetch-flagged-prefix"]?.__appRouter,
+      ),
+    )
+    .toBe(true);
+}
+
+test("hard-navigates when the flagged `href` route is pushed with another `as`", async ({
+  page,
+}) => {
+  await hoverFlaggedLink(page);
+
+  await page.locator("#push-pretty").click();
+  await expect(page.locator("#flagged-page")).toHaveText(
+    "hello from pages/prefetch-flagged-prefix",
+  );
+
+  expect(await page.evaluate(() => (window as any).beforeNav)).toBeUndefined();
+  expect(new URL(page.url()).pathname).toBe("/prefetch-flagged-pretty");
+});
+
+test("hard-navigates when a config rewrite resolves to the flagged route", async ({ page }) => {
+  await hoverFlaggedLink(page);
+
+  await page.locator("#push-pretty-rewrite").click();
+  await expect(page.locator("#flagged-page")).toHaveText(
+    "hello from pages/prefetch-flagged-prefix",
+  );
+
+  expect(await page.evaluate(() => (window as any).beforeNav)).toBeUndefined();
+  expect(new URL(page.url()).pathname).toBe("/prefetch-flagged-pretty");
+});
