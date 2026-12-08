@@ -2091,7 +2091,7 @@ describe("dev static paths", () => {
     const check = runWithRequestContext(createRequestContext({}), () =>
       checkAppPageRouteDynamicParams({
         hasGenerateStaticParams: true,
-        generateStaticParams() {
+        async generateStaticParams() {
           after(async () => {
             await new Promise((resolve) => setTimeout(resolve, 5));
             throw new Error(message);

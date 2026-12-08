@@ -249,13 +249,15 @@ describe("revalidatesSharedPagesPage", () => {
     ).toBe(false);
   });
 
-  it("leaves an unstable_onlyGenerated revalidation to the purge", () => {
+  // The transport answers whether the page was generated from what it holds
+  // under that GET's identity (pages-handler.ts:553, v16.4.6).
+  it("gives an unstable_onlyGenerated revalidation the GET's identity too", () => {
     expect(
       revalidatesSharedPagesPage({
         authorizeOnDemandRevalidate: authorize,
         request: revalidation({ [PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER]: "1" }),
         routeDataKind: "static",
       }),
-    ).toBe(false);
+    ).toBe(true);
   });
 });
