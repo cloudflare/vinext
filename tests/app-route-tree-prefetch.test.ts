@@ -1,7 +1,15 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  PREFETCH_HINT_PREFETCH_DISABLED,
+  PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE,
+  configureRouteTreePrefetch,
+  createRouteTreePrefetch,
+  createRouteTreePrefetchFromSegmentSizes,
   createRouteTreePrefetchResponse,
+  describeAppRouteSegmentBundles,
   describeAppRouteSegmentKeys,
+  readBuildPrefetchHints,
+  recordBuildPrefetchHints,
   isRouteTreePrefetchRequest,
   measureAppRouteTreePrefetchSizes,
   type AppRouteTreePrefetchRoute,
@@ -69,7 +77,8 @@ function collectNodes(
   const name = hasParent
     ? `${slotPrefix}"${node.name}"${headInlined ? " (+metadata)" : ""}`
     : "root";
-  const tag = inlinedIntoChild ? "inlined" : "outlined";
+  const prefetchDisabled = (node.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED) !== 0;
+  const tag = prefetchDisabled ? "dynamic" : inlinedIntoChild ? "inlined" : "outlined";
   const connector = hasParent ? (isLast ? "`-- " : "|-- ") : "";
   lines.push(`${tag} ${prefix}${connector}${name}`);
 
@@ -501,5 +510,258 @@ describe("route tree prefetch skeleton", () => {
 
     const without = await (await createRouteTreePrefetchResponse(route)).text();
     expect(without.indexOf("\n")).toBe(without.length - 1);
+  });
+});
+
+// Next.js derives a segment's own hints from its layout, else its page
+// (create-transport-tree-from-loader-tree.ts computeSegmentPrefetchHints,
+// v16.4.6), and a prefetch-disabled segment is a pass-through of the inlining
+// chain (collect-segment-data.tsx:579-800).
+describe("route tree segment config hints", () => {
+  const passthroughRoute: AppRouteTreePrefetchRoute = {
+    layoutTreePositions: [0, 1, 2],
+    layouts: [
+      smallModule,
+      { default() {}, instant: false, prefetch: "force-disabled" },
+      smallModule,
+    ],
+    page: smallModule,
+    routeSegments: ["test-instant-false-passthrough", "inner"],
+  };
+
+  // prefetch-inlining.test.ts "instant false passthrough".
+  it("inlines static parents through a prefetch-disabled layout", async () => {
+    const tree = await createRouteTreePrefetch(passthroughRoute, {
+      measuredSizes: measuredSizes([1, 1, 1]),
+    });
+    expect(renderInliningTree(tree)).toBe(
+      [
+        "inlined root",
+        'dynamic `-- "test-instant-false-passthrough"',
+        'inlined     `-- "inner"',
+        'outlined         `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+  });
+
+  it("propagates SubtreeHasInstantFalse to every ancestor only", async () => {
+    const tree = await createRouteTreePrefetch(passthroughRoute, {
+      measuredSizes: measuredSizes([1, 1, 1]),
+    });
+    const layout = tree.slots!.children;
+    const inner = layout.slots!.children;
+    expect(tree.prefetchHints & PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE).not.toBe(0);
+    expect(layout.prefetchHints & PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE).not.toBe(0);
+    expect(inner.prefetchHints & PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE).toBe(0);
+    // `instant = false` alone doesn't disable prefetching.
+    const instantOnly = await createRouteTreePrefetch(
+      { ...passthroughRoute, layouts: [smallModule, { default() {}, instant: false }, smallModule] },
+      { measuredSizes: measuredSizes([1, 1, 1]) },
+    );
+    expect(instantOnly.slots!.children.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED).toBe(0);
+  });
+
+  it("reads a page's config for the page segment", async () => {
+    const tree = await createRouteTreePrefetch({
+      layoutTreePositions: [0],
+      layouts: [smallModule],
+      page: { default() {}, prefetch: "force-disabled" },
+      routeSegments: [],
+    });
+    expect(tree.slots!.children.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED).not.toBe(0);
+    expect(tree.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED).toBe(0);
+  });
+});
+
+// getMissingPrefetchHintPolicy (create-transport-tree-from-loader-tree.ts:28-46,
+// v16.4.6): with no build tree for a route, Cache Components disables
+// prefetching of every segment, and without it no inlining bit is set.
+describe("route tree without a build tree", () => {
+  const route: AppRouteTreePrefetchRoute = {
+    layoutTreePositions: [0, 1],
+    layouts: [smallModule, smallModule],
+    page: smallModule,
+    pattern: "/no-build-tree",
+    routeSegments: ["no-build-tree"],
+  };
+  const every = (node: TreePrefetch, test: (hints: number) => boolean): boolean =>
+    test(node.prefetchHints) &&
+    Object.values(node.slots ?? {}).every((child) => every(child, test));
+
+  afterEach(() => configureRouteTreePrefetch(null));
+
+  it("disables every segment under Cache Components", async () => {
+    configureRouteTreePrefetch({
+      cacheComponents: true,
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    const tree = await createRouteTreePrefetch(route);
+    expect(every(tree, (hints) => (hints & PREFETCH_HINT_PREFETCH_DISABLED) !== 0)).toBe(true);
+  });
+
+  it("sets no inlining or disable bit without Cache Components", async () => {
+    configureRouteTreePrefetch({
+      cacheComponents: false,
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    const tree = await createRouteTreePrefetch(route);
+    expect(every(tree, (hints) => hints === 0)).toBe(true);
+  });
+
+  it("disables nothing with inlining off", async () => {
+    configureRouteTreePrefetch({ cacheComponents: true, prefetchInlining: false });
+    const tree = await createRouteTreePrefetch(route);
+    expect(every(tree, (hints) => (hints & PREFETCH_HINT_PREFETCH_DISABLED) === 0)).toBe(true);
+  });
+
+  it("serves the build's tree for the route's pattern before any policy", async () => {
+    configureRouteTreePrefetch({
+      cacheComponents: true,
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    const precomputed: TreePrefetch = { name: "", param: null, prefetchHints: 0, slots: null };
+    const previous = globalThis.__VINEXT_PREFETCH_HINTS__;
+    globalThis.__VINEXT_PREFETCH_HINTS__ = { "/no-build-tree": precomputed };
+    try {
+      expect(await createRouteTreePrefetch(route)).toEqual(precomputed);
+    } finally {
+      globalThis.__VINEXT_PREFETCH_HINTS__ = previous;
+    }
+  });
+});
+
+describe("createRouteTreePrefetchFromSegmentSizes", () => {
+  const route: AppRouteTreePrefetchRoute = {
+    layoutTreePositions: [0, 1, 2],
+    layouts: [smallModule, smallModule, smallModule],
+    page: smallModule,
+    routeSegments: ["test-restart", "[slug]"],
+  };
+  const inlining = { maxBundleSize: 10240, maxSize: 2048 };
+
+  it("computes the hints from each segment's response size by its request header", async () => {
+    const tree = await createRouteTreePrefetchFromSegmentSizes(
+      route,
+      new Map([
+        ["/_head", 1],
+        ["/_index", 1],
+        ["/test-restart", 4096],
+        ["/test-restart/$d$slug", 1],
+        ["/test-restart/$d$slug/__PAGE__", 1],
+      ]),
+      { prefetchInlining: inlining },
+    );
+    expect(renderInliningTree(tree)).toBe(
+      [
+        "inlined root",
+        'outlined `-- "test-restart"',
+        'inlined     `-- "slug"',
+        'outlined         `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+  });
+
+  it("never inlines a segment without a size, and outlines a head without one", async () => {
+    const tree = await createRouteTreePrefetchFromSegmentSizes(route, new Map(), {
+      prefetchInlining: inlining,
+    });
+    expect(tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+    expect(renderInliningTree(tree)).not.toContain("inlined");
+  });
+
+  it("sets no inlining bit with inlining off", async () => {
+    const tree = await createRouteTreePrefetchFromSegmentSizes(
+      route,
+      new Map([["/_index", 1]]),
+      { prefetchInlining: false },
+    );
+    expect(tree.prefetchHints).toBe(0);
+  });
+});
+
+describe("describeAppRouteSegmentBundles", () => {
+  const leaf = (name: string, prefetchHints: number): TreePrefetch => ({
+    name,
+    param: null,
+    prefetchHints,
+    slots: null,
+  });
+  const node = (name: string, prefetchHints: number, child: TreePrefetch): TreePrefetch => ({
+    name,
+    param: null,
+    prefetchHints,
+    slots: { children: child },
+  });
+
+  it("puts an inlined chain in the response of the segment that ends it", () => {
+    const tree = node(
+      "",
+      InlinedIntoChild,
+      node("a", ParentInlinedIntoSelf | InlinedIntoChild, leaf("__PAGE__", ParentInlinedIntoSelf)),
+    );
+    const { bundleOf, responses } = describeAppRouteSegmentBundles(tree, {
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    expect([...responses]).toEqual(["/a/__PAGE__"]);
+    expect(bundleOf.get("/_index")).toBe("/a/__PAGE__");
+    expect(bundleOf.get("/a")).toBe("/a/__PAGE__");
+  });
+
+  it("gives a disabled segment no data and passes the chain through it", () => {
+    const tree = node(
+      "",
+      InlinedIntoChild,
+      node(
+        "a",
+        ParentInlinedIntoSelf | InlinedIntoChild | PREFETCH_HINT_PREFETCH_DISABLED,
+        leaf("__PAGE__", ParentInlinedIntoSelf),
+      ),
+    );
+    const { bundleOf, responses } = describeAppRouteSegmentBundles(tree, {
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    expect([...responses]).toEqual(["/a/__PAGE__"]);
+    expect(bundleOf.get("/a")).toBeNull();
+    expect(bundleOf.get("/_index")).toBe("/a/__PAGE__");
+  });
+
+  it("ignores the inlining bits with inlining off", () => {
+    const tree = node("", InlinedIntoChild, leaf("__PAGE__", ParentInlinedIntoSelf));
+    const { bundleOf } = describeAppRouteSegmentBundles(tree, { prefetchInlining: false });
+    expect(bundleOf.get("/_index")).toBe("/_index");
+    expect(bundleOf.get("/__PAGE__")).toBe("/__PAGE__");
+  });
+
+  it("leaves each segment of a chain no descendant ended a response of its own", () => {
+    const tree = node("", InlinedIntoChild, leaf("__PAGE__", 0));
+    const { bundleOf } = describeAppRouteSegmentBundles(tree, {
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+    expect(bundleOf.get("/_index")).toBe("/_index");
+  });
+});
+
+describe("recordBuildPrefetchHints", () => {
+  it("keeps the first measurement for a pattern", async () => {
+    const tree: TreePrefetch = { name: "", param: null, prefetchHints: 0, slots: null };
+    const second = vi.fn(async () => null);
+    await expect(recordBuildPrefetchHints("/record-first", async () => tree)).resolves.toBe(tree);
+    await expect(recordBuildPrefetchHints("/record-first", second)).resolves.toBe(tree);
+    expect(second).not.toHaveBeenCalled();
+    await expect(readBuildPrefetchHints("/record-first")).resolves.toBe(tree);
+    expect(readBuildPrefetchHints("/record-none")).toBeUndefined();
+  });
+
+  it("records no tree when the measurement fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        recordBuildPrefetchHints("/record-error", async () => {
+          throw new Error("boom");
+        }),
+      ).resolves.toBeNull();
+    } finally {
+      error.mockRestore();
+    }
   });
 });

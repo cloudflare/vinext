@@ -1,5 +1,6 @@
 import {
   beginPprFallbackShellFinalRender,
+  cutOffPprFallbackShellFinalRender,
   createPprFallbackShellState,
   getPprFallbackShellState,
   preparePprFallbackShellFinalRender,
@@ -695,6 +696,7 @@ export async function seedActionRerenderFromOwnShell(
 
 export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
   beginFinalRender: beginPprFallbackShellFinalRender,
+  cutOffFinalRender: cutOffPprFallbackShellFinalRender,
   getState: getPprFallbackShellState,
   run(shell, fn) {
     return runWithPprFallbackShellState(createPprFallbackShellState(shell), fn);

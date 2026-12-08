@@ -130,6 +130,7 @@ export function trackSyncIO(expression: string, type: SyncIOApiType): void {
       // A render that already aborted (sync IO earlier, or its end) needs no
       // second error.
       if (!controller || controller.signal.aborted) return;
+      if (workUnitStore.isSyncIOTracked && !workUnitStore.isSyncIOTracked()) return;
       const stage = workUnitStore.stagedRendering;
       if (stage && !stage.shouldTrackSyncInterrupt()) return;
       const route = getSyncIORoute(workUnitStore.route);

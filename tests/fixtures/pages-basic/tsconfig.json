@@ -8,7 +8,21 @@
     "skipLibCheck": true,
     "paths": {
       "@/*": ["./*"]
-    }
+    },
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": true,
+    "noEmit": true,
+    "incremental": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true
   },
-  "include": ["next-env.d.ts", "pages", "components", "*.ts"]
+  "include": ["next-env.d.ts", "pages", "components", "*.ts"],
+  "exclude": [
+    "node_modules"
+  ]
 }

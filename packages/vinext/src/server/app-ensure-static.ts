@@ -14,6 +14,7 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/segment-config/ensure-static.ts
  */
 import { isUnknownRecord } from "../utils/record.js";
+import { EMPTY_GENERATE_STATIC_PARAMS_MESSAGE } from "vinext/shims/internal/empty-generate-static-params-error";
 
 export type EnsureStatic = "auto" | "shell" | "prefetch" | "navigation" | false;
 
@@ -306,13 +307,15 @@ export function createIncompleteStaticParamsErrorInStaticRoute(
   );
 }
 
-/** The message Next.js gives every Cache Components route with an empty generateStaticParams. */
-export function createEmptyStaticParamsError(): Error {
-  return new Error(
-    "When using Cache Components, all `generateStaticParams` functions must return at least one result. " +
-      "This is to ensure that we can perform build-time validation that there is no other dynamic accesses that would cause a runtime error.\n\n" +
-      "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params",
-  );
+/**
+ * The error Next.js gives every Cache Components route with an empty
+ * generateStaticParams. With the compiler-injected factory of the segment
+ * whose generator returned none, its stack points at the user's
+ * generateStaticParams, as the build's log and dev's overlay show it
+ * (shared/lib/errors/empty-generate-static-params-error.ts).
+ */
+export function createEmptyStaticParamsError(createError?: () => Error): Error {
+  return createError?.() ?? new Error(EMPTY_GENERATE_STATIC_PARAMS_MESSAGE);
 }
 
 /**

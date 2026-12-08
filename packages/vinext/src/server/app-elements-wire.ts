@@ -50,6 +50,15 @@ export const APP_DYNAMIC_STALE_TIME_KEY = "__dynamicStaleTime";
  */
 export const APP_STATIC_STAGE_BYTE_LENGTH_KEY = "__staticStageByteLength";
 export const APP_SHELL_BYTE_LENGTH_KEY = "__shellByteLength";
+/**
+ * A runtime prefetch's Next.js `w` (app-render.tsx:757-759 and 1966-1973,
+ * v16.4.6): a promise of whether the request's session data (cookies(),
+ * headers()) unblocked content in the shell, so the shell is the requester's
+ * own. Its `a` is {@link APP_SHELL_BYTE_LENGTH_KEY}: where the session shell
+ * ends in the response, or null when the link's data (params, search params)
+ * added nothing after it and the whole response is the shell.
+ */
+export const APP_SHELL_USED_SESSION_DATA_KEY = "__shellUsedSessionData";
 export const APP_INTERCEPTION_KEY = "__interception";
 export const APP_INTERCEPTION_CONTEXT_KEY = "__interceptionContext";
 export const APP_LAYOUT_IDS_KEY = "__layoutIds";

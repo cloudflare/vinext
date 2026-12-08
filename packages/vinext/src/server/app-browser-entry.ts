@@ -232,6 +232,7 @@ import {
   writeCommittedPayloadIntoSegmentCache,
 } from "vinext/shims/internal/app-segment-navigation";
 import { toAppPathname } from "vinext/shims/internal/app-segment-fetch";
+import { writeStaticStageIntoSegmentCache } from "vinext/shims/internal/app-segment-staged";
 import {
   createNavigationStateTree,
   fillSkippedLayoutsFromSegmentCache,
@@ -1691,6 +1692,25 @@ function AppRouterRedirectBridge({ children }: { children?: React.ReactNode }) {
   return children ?? null;
 }
 
+/**
+ * A stage's bytes decoded as a closed prefix: the rows it lacks halt (they
+ * suspend) instead of rejecting, as Next.js decodes a stage with
+ * allowPartialStream (fetch-server-response.ts:586-599, v16.4.6).
+ */
+function decodeClosedStage(bytes: Uint8Array): Promise<AppElements> {
+  return decodeAppElementsPromise(
+    createFromReadableStream<AppWireElements>(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      }),
+      { unstable_allowPartialStream: true } as Parameters<typeof createFromReadableStream>[1],
+    ),
+  );
+}
+
 function decodeAppElementsPromise(payload: Promise<AppWireElements>): Promise<AppElements> {
   // Wrap in Promise.resolve() because createFromReadableStream() returns a
   // React Flight thenable whose .then() returns undefined (not a new Promise).
@@ -2490,7 +2510,15 @@ function bootstrapHydration(
 ): void {
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
-  const [reactBranch, cacheBranch] = rscStream.tee();
+  const [reactBranch, bufferedBranch] = rscStream.tee();
+  // A dynamic document's payload is staged like a navigation's
+  // (app-render.tsx:2215-2216, v16.4.6): with cachedNavigations, a third
+  // reader cuts its static stage for the segment cache, as Next.js does from
+  // the initial RSC payload (app-router-state.ts:555-570).
+  const [cacheBranch, staticStageBranch] =
+    String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) === "true"
+      ? bufferedBranch.tee()
+      : [bufferedBranch, null];
   const initialNavigationSnapshot = withLateRenderedSearch(
     createClientNavigationRenderSnapshot(
       window.location.href,
@@ -2520,6 +2548,17 @@ function bootstrapHydration(
     return elements;
   });
   const initialParams = initialNavigationSnapshot.params;
+  if (staticStageBranch !== null) {
+    void writeStaticStageIntoSegmentCache({
+      body: staticStageBranch,
+      decodeStage: decodeClosedStage,
+      elements: root,
+      fallbackTtlMs: PREFETCH_CACHE_TTL,
+      href: window.location.pathname + window.location.search,
+      interceptionContext: null,
+      params: initialParams,
+    });
+  }
   const initialCacheBuffer = new Response(cacheBranch).arrayBuffer();
   void Promise.all([root, initialCacheBuffer])
     .then(async ([elements, buffer]) => {
@@ -3646,7 +3685,17 @@ function bootstrapHydration(
           // narrowing only.
           return;
         }
-        const [reactBranch, cacheBranch] = navBody.tee();
+        const [reactBranch, bufferedBranch] = navBody.tee();
+        // With cachedNavigations, a third reader cuts the response's static
+        // stage for the segment cache, as Next.js tees its navigation body
+        // (fetch-server-response.ts:403-412). A settled prefetch's payload
+        // is what commits then, so the response is never decoded.
+        const [cacheBranch, staticStageBranch] =
+          String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) === "true" &&
+          !prefetchedElements &&
+          requestInterceptionContext === null
+            ? bufferedBranch.tee()
+            : [bufferedBranch, null];
         const reactResponse = stripRscCompletionMetadataResponse(
           new Response(reactBranch, {
             status: navResponse.status,
@@ -3666,6 +3715,22 @@ function bootstrapHydration(
           : decodeAppElementsPromise(
               createFromFetch<AppWireElements>(Promise.resolve(reactResponse)),
             );
+        if (staticStageBranch !== null) {
+          const stageBody = stripRscCompletionMetadataResponse(
+            new Response(staticStageBranch, { headers: navResponse.headers }),
+          ).body;
+          if (stageBody) {
+            void writeStaticStageIntoSegmentCache({
+              body: stageBody,
+              decodeStage: decodeClosedStage,
+              elements: rscPayload,
+              fallbackTtlMs: PREFETCH_CACHE_TTL,
+              href: currentHref,
+              interceptionContext: requestInterceptionContext,
+              params: navParams,
+            });
+          }
+        }
 
         // The server's answer is authoritative even if a newer navigation
         // supersedes this one or a skipped-layout retry follows. Once it shows

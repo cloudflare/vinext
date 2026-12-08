@@ -6,7 +6,11 @@ import {
   type AppPageElementVaryParams,
   type AppSegmentFlightPrerender,
 } from "../packages/vinext/src/server/app-segment-data.js";
-import type { AppRouteTreePrefetchRoute } from "../packages/vinext/src/server/app-route-tree-prefetch.js";
+import {
+  createRouteTreePrefetch,
+  readBuildPrefetchHints,
+  type AppRouteTreePrefetchRoute,
+} from "../packages/vinext/src/server/app-route-tree-prefetch.js";
 
 // The collector re-encodes each segment's elements with the build's Flight
 // prerender. Here a JSON encoding stands in for it: the tests read what each
@@ -166,5 +170,126 @@ describe("collectAppPageSegmentData", () => {
         route,
       }),
     ).resolves.toBeNull();
+  });
+});
+
+// Next.js bundles each segment's static prefetch data as the route's tree
+// says (collect-segment-data.tsx:1005-1110, v16.4.6), with the tree its
+// collectPrefetchHints computes from the gzip size of every segment's
+// response at build time (:560-800).
+describe("collectAppPageSegmentData prefetch inlining", () => {
+  const ParentInlinedIntoSelf = 0b100000;
+  const InlinedIntoChild = 0b1000000;
+  const inlining = { maxBundleSize: 10240, maxSize: 2048 };
+
+  it("measures the route's tree on its first page and bundles a small chain into the page", async () => {
+    const measured = { ...route, pattern: "/measured-chain/:slug" };
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => payloadFor("hello"),
+      measurePrefetchHints: true,
+      params: { slug: "hello" },
+      prefetchInlining: inlining,
+      prerender: jsonPrerender,
+      route: measured,
+    });
+    const tree = await readBuildPrefetchHints("/measured-chain/:slug");
+    expect(tree).not.toBeNull();
+    expect((tree!.prefetchHints & InlinedIntoChild) !== 0).toBe(true);
+    const page = tree!.slots?.children?.slots?.children?.slots?.children;
+    expect(page?.name).toBe("__PAGE__");
+    expect((page!.prefetchHints & ParentInlinedIntoSelf) !== 0).toBe(true);
+
+    // Every ancestor rides in the page's response, which holds their elements.
+    expect(Object.keys(segments ?? {}).sort()).toEqual([
+      "/_head",
+      "/_tree",
+      "/blog/$d$slug/__PAGE__",
+    ]);
+    const body = text(segments?.["/blog/$d$slug/__PAGE__"]);
+    expect(body).toContain('"className":"root"');
+    expect(body).toContain("post layout");
+    expect(body).toContain("post hello");
+
+    // A later page of the route is bundled by the same tree.
+    const first = readBuildPrefetchHints("/measured-chain/:slug");
+    await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => payloadFor("world"),
+      measurePrefetchHints: true,
+      params: { slug: "world" },
+      prefetchInlining: inlining,
+      prerender: jsonPrerender,
+      route: measured,
+    });
+    expect(readBuildPrefetchHints("/measured-chain/:slug")).toBe(first);
+  });
+
+  it("records no build tree for a route whose layout output is a whole hole", async () => {
+    const holed = { ...route, pattern: "/holed-layout/:slug" };
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => ({
+        ...payloadFor("hello"),
+        [slugLayoutId]: { status: "pending", then() {} },
+      }),
+      measurePrefetchHints: true,
+      params: { slug: "hello" },
+      prefetchInlining: inlining,
+      prerender: jsonPrerender,
+      route: holed,
+    });
+    await expect(readBuildPrefetchHints("/holed-layout/:slug")).resolves.toBeNull();
+    // Without Cache Components the runtime tree has no inlining bit: every
+    // segment keeps its own response.
+    expect(Object.keys(segments ?? {})).toEqual(
+      expect.arrayContaining(["/_index", "/blog", "/blog/$d$slug", "/blog/$d$slug/__PAGE__"]),
+    );
+  });
+
+  it("emits nothing for a prefetch-disabled segment and inlines its parents through it", async () => {
+    const disabled: AppRouteTreePrefetchRoute = {
+      ...route,
+      layouts: [{ default() {} }, { default() {}, prefetch: "force-disabled" }],
+      pattern: "/disabled-layout/:slug",
+    };
+    const hintTree = await createRouteTreePrefetch(disabled, {
+      measuredSizes: { head: 1, layouts: [1, 1], page: 1, slots: {} },
+      prefetchInlining: inlining,
+    });
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => payloadFor("hello"),
+      hintTree,
+      params: { slug: "hello" },
+      prefetchInlining: inlining,
+      prerender: jsonPrerender,
+      route: disabled,
+    });
+    expect(segments?.["/blog/$d$slug"]).toBeUndefined();
+    const body = text(segments?.["/blog/$d$slug/__PAGE__"]);
+    expect(body).toContain("post hello");
+    expect(body).toContain('"className":"root"');
+    expect(body).not.toContain("post layout");
+  });
+
+  it("keeps every segment its own response with inlining off", async () => {
+    const hintTree = await createRouteTreePrefetch(route, {
+      measuredSizes: { head: 1, layouts: [1, 1], page: 1, slots: {} },
+      prefetchInlining: inlining,
+    });
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => payloadFor("hello"),
+      hintTree,
+      params: { slug: "hello" },
+      prefetchInlining: false,
+      prerender: jsonPrerender,
+      route,
+    });
+    expect(Object.keys(segments ?? {}).sort()).toEqual([
+      "/_head",
+      "/_index",
+      "/_tree",
+      "/blog",
+      "/blog/$d$slug",
+      "/blog/$d$slug/__PAGE__",
+    ]);
+    expect(text(segments?.["/blog/$d$slug/__PAGE__"])).not.toContain('"className":"root"');
   });
 });

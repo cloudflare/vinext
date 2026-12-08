@@ -433,6 +433,12 @@ type PrerenderAppOptions = {
    * server. Defaults to the parent of `serverDir` for standalone callers.
    */
   buildOutDir?: string;
+  /**
+   * Keeps only the ESM of an MDX segment, so its `instant` export decides
+   * whether the route may block (utils/mdx-scan.ts `loadMdxEsmReader`).
+   * Without one, an MDX segment exports none.
+   */
+  readMdxEsm?: ((source: string) => string) | null;
 } & PrerenderOptions;
 
 // ─── Internal option extensions ───────────────────────────────────────────────
@@ -2159,7 +2165,7 @@ export async function prerenderApp({
         config.cacheComponents === true &&
         mode !== "export" &&
         route.pagePath &&
-        isAppPageRouteAllowedToBlock(route)
+        isAppPageRouteAllowedToBlock(route, options.readMdxEsm ?? null)
       ) {
         blockingAllowedPatterns.add(route.pattern);
       }

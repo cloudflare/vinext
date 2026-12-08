@@ -25,6 +25,8 @@ import {
 } from "vinext/shims/root-params";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRouteSegmentFetchCache } from "./app-segment-config.js";
+import { readEmptyGenerateStaticParamsErrorFactory } from "vinext/shims/internal/empty-generate-static-params-error";
+import { createEmptyStaticParamsError } from "./app-ensure-static.js";
 import {
   loadAppInterceptLayouts,
   loadAppInterceptNotFound,
@@ -47,6 +49,12 @@ export type GenerateStaticParamsSource = {
    * receives the complete params object produced by the sources before it.
    */
   chained?: true;
+  /**
+   * The compiler-injected factory whose error points at the user's
+   * generateStaticParams, thrown when it returns no result under Cache
+   * Components (Next.js build/segment-config/app/app-segments.ts:102-109).
+   */
+  createEmptyParamsError?: () => Error;
   /** The `fetchCache` of the segment that exports the generator. */
   fetchCache?: FetchCacheMode;
   generateStaticParams: GenerateStaticParams;
@@ -411,17 +419,24 @@ export function resolveAppPageGenerateStaticParamsSources(
   options: ResolveAppPageGenerateStaticParamsSourcesOptions,
 ): GenerateStaticParamsSource[] {
   const sources: GenerateStaticParamsSource[] = [];
-  const segmentFetchCache = (module: GenerateStaticParamsModule): { fetchCache?: FetchCacheMode } =>
-    options.fetchCachePerSource && isRouteSegmentFetchCache(module.fetchCache)
-      ? { fetchCache: module.fetchCache }
-      : {};
+  const segmentSourceFields = (
+    module: GenerateStaticParamsModule,
+  ): { createEmptyParamsError?: () => Error; fetchCache?: FetchCacheMode } => {
+    const createEmptyParamsError = readEmptyGenerateStaticParamsErrorFactory(module);
+    return {
+      ...(createEmptyParamsError ? { createEmptyParamsError } : {}),
+      ...(options.fetchCachePerSource && isRouteSegmentFetchCache(module.fetchCache)
+        ? { fetchCache: module.fetchCache }
+        : {}),
+    };
+  };
 
   options.layouts?.forEach((layout, index) => {
     if (typeof layout?.generateStaticParams !== "function") return;
 
     sources.push({
       chained: true,
-      ...segmentFetchCache(layout),
+      ...segmentSourceFields(layout),
       generateStaticParams: layout.generateStaticParams,
       parentParamNames: collectParentParamNames(
         options.routeSegments,
@@ -436,7 +451,7 @@ export function resolveAppPageGenerateStaticParamsSources(
   if (typeof options.page?.generateStaticParams === "function") {
     sources.push({
       chained: true,
-      ...segmentFetchCache(options.page),
+      ...segmentSourceFields(options.page),
       generateStaticParams: options.page.generateStaticParams,
       parentParamNames: collectParentParamNames(
         options.routeSegments,
@@ -466,7 +481,7 @@ export function resolveAppPageGenerateStaticParamsSources(
     ) => {
       if (typeof module?.generateStaticParams !== "function") return;
       sources.push({
-        ...segmentFetchCache(module),
+        ...segmentSourceFields(module),
         generateStaticParams: module.generateStaticParams,
         independentChain,
         ...(Object.keys(paramAliases).length > 0 ? { paramAliases } : {}),
@@ -669,6 +684,91 @@ async function generateIndependentStaticParams(
   }
 
   return { staticParams: rows.map((row) => row.params), validated };
+}
+
+/**
+ * Like Next.js's static paths of a Cache Components route, every generator
+ * must give each parent combination at least one result. The first that
+ * returns none throws its segment's error, which the compiler points at the
+ * user's generateStaticParams (build/static-paths/app.ts:739-819, throwing at
+ * :795 and :812). The build checks this as it collects paths. Dev checks each
+ * request, as Next.js's dev server builds a route's static paths for it, so
+ * the error reaches the overlay with the user's code frame.
+ *
+ * The primary chain runs as `generateChainedStaticParams` does and a parallel
+ * branch as `generateIndependentStaticParams` does, over every combination.
+ */
+export async function assertAppPageStaticParamsNotEmpty(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "rootParamNames" | "routePattern"
+  >,
+): Promise<void> {
+  const sources = normalizeGenerateStaticParams(options.generateStaticParams);
+  const rootParams = toGenerateStaticParamsRootParams(options);
+  const resultsOf = (source: GenerateStaticParamsSource, result: unknown) => {
+    if (Array.isArray(result) && result.length === 0) {
+      throw createEmptyStaticParamsError(source.createEmptyParamsError);
+    }
+    return Array.isArray(result)
+      ? result.filter(
+          (item): item is Record<string, unknown> =>
+            item !== null && typeof item === "object" && !Array.isArray(item),
+        )
+      : [];
+  };
+
+  let primaryRows: Record<string, unknown>[] = [{}];
+  for (const source of sources) {
+    if (source.independentChain !== undefined) continue;
+    applySourceFetchCache(source);
+    const nextRows: Record<string, unknown>[] = [];
+    for (const parent of primaryRows) {
+      const result = await callGenerateStaticParams(
+        source,
+        parent as AppPageParams,
+        parent,
+        rootParams,
+      );
+      for (const item of resultsOf(source, result)) nextRows.push({ ...parent, ...item });
+    }
+    primaryRows = nextRows;
+  }
+
+  const branches = new Map<number, GenerateStaticParamsSource[]>();
+  for (const source of sources) {
+    if (source.independentChain === undefined) continue;
+    const branch = branches.get(source.independentChain) ?? [];
+    branch.push(source);
+    branches.set(source.independentChain, branch);
+  }
+  for (const branch of branches.values()) {
+    let rows = primaryRows.map((params) => ({ params, branchParams: {} }));
+    for (const source of branch) {
+      applySourceFetchCache(source);
+      const nextRows: typeof rows = [];
+      for (const parent of rows) {
+        const sourceParams = remapRouteParams(parent.params as AppPageParams, source);
+        const branchParams = remapRouteParams(parent.branchParams as AppPageParams, source);
+        const result = await callGenerateStaticParams(
+          source,
+          { ...pickRouteParams(sourceParams, source.parentParamNames), ...branchParams },
+          parent.params,
+          rootParams,
+        );
+        resultsOf(source, result);
+        for (const routeResult of Array.isArray(result)
+          ? remapStaticParamsToRouteParams(result, source)
+          : []) {
+          nextRows.push({
+            params: { ...parent.params, ...routeResult },
+            branchParams: { ...parent.branchParams, ...routeResult },
+          });
+        }
+      }
+      rows = nextRows;
+    }
+  }
 }
 
 function isStaticParamsRowConsistentWithRequest(

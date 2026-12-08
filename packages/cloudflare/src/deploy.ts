@@ -118,6 +118,14 @@ import {
   type WranglerVersionTraffic,
 } from "./version-deploy.js";
 import { buildVersionAnnotationArgs, resolveVersionAnnotations } from "./version-annotations.js";
+import {
+  assertSkewProtectionRequirements,
+  buildWranglerVarArgs,
+  readBuildOutputSkewProtectionTarget,
+  resolveSkewProtectionVar,
+  VINEXT_SKEW_PROTECTION_VAR,
+  writeBuildOutputSkewProtectionVar,
+} from "./skew-protection.js";
 import { readKvPrerenderOutput, uploadKvPrerenderOutput } from "./cache/kv-prerender-output.js";
 import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
@@ -211,6 +219,14 @@ export type DeployOptions = {
   tprLimit?: number;
   /** TPR: analytics lookback window in hours (default: 24) */
   tprWindow?: number;
+  /** Route requests from older deployments to the Worker version that served them */
+  skewProtection?: boolean;
+  /** Skew protection: most recent Worker versions kept routable (default: 20) */
+  skewProtectionMaxVersions?: number;
+  /** Skew protection: oldest Worker version kept routable, in days (default: 7) */
+  skewProtectionMaxAgeDays?: number;
+  /** Worker variables added to the uploaded version (Wrangler `--var`) */
+  vars?: Readonly<Record<string, string>>;
 };
 
 export type DeploymentTool = "cf" | "wrangler";
@@ -228,7 +244,9 @@ type ProjectWranglerApi = {
       useRedirectIfAvailable: true;
     },
   ): {
+    account_id?: string;
     configPath?: string;
+    preview_urls?: boolean;
     version_metadata?: { binding: string };
   };
 };
@@ -395,6 +413,9 @@ const deployArgOptions = {
   "tpr-coverage": { type: "string" },
   "tpr-limit": { type: "string" },
   "tpr-window": { type: "string" },
+  "skew-protection": { type: "boolean", default: false },
+  "skew-protection-max-versions": { type: "string" },
+  "skew-protection-max-age-days": { type: "string" },
 } as const;
 
 export function parseDeployArgs(args: string[]) {
@@ -565,6 +586,21 @@ export function parseDeployArgs(args: string[]) {
       "traffic-aware-window",
       values["traffic-aware-window"] ?? values["tpr-window"],
     ),
+    skewProtection: values["skew-protection"],
+    skewProtectionMaxVersions:
+      values["skew-protection-max-versions"] === undefined
+        ? undefined
+        : parsePositiveIntegerArg(
+            values["skew-protection-max-versions"],
+            "--skew-protection-max-versions",
+          ),
+    skewProtectionMaxAgeDays:
+      values["skew-protection-max-age-days"] === undefined
+        ? undefined
+        : parsePositiveIntegerArg(
+            values["skew-protection-max-age-days"],
+            "--skew-protection-max-age-days",
+          ),
   };
 }
 
@@ -642,6 +678,78 @@ async function loadProjectWranglerApi(root: string): Promise<ProjectWranglerApi>
     );
   }
   return (await import(/* @vite-ignore */ pathToFileURL(wranglerPath).href)) as ProjectWranglerApi;
+}
+
+/**
+ * Skew protection's requirements as the Wrangler config states them for the
+ * deployed environment: Preview URLs (`preview_urls`, false by default), the
+ * account and the Worker's name.
+ */
+async function readWranglerSkewProtectionTarget(
+  root: string,
+  options: Pick<DeployOptions, "config" | "env" | "name" | "preview">,
+): Promise<{ accountId: string | undefined; previewUrls: boolean; workerName: string | undefined }> {
+  const env = options.env || (options.preview ? "preview" : undefined);
+  const wrangler = await loadProjectWranglerApi(root);
+  const previousCwd = process.cwd();
+  try {
+    // Wrangler resolves its generated deploy redirect relative to cwd.
+    process.chdir(root);
+    const config = wrangler.unstable_readConfig(
+      { config: options.config, env },
+      { hideWarnings: true, preserveOriginalMain: true, useRedirectIfAvailable: true },
+    );
+    return {
+      accountId: config.account_id || undefined,
+      previewUrls: config.preview_urls === true,
+      workerName: resolveWorkerNameForVersionOverride(
+        parseWranglerConfig(root, options.config),
+        options,
+      ),
+    };
+  } finally {
+    process.chdir(previousCwd);
+  }
+}
+
+/**
+ * The Worker variable skew protection needs on the version this deploy
+ * uploads, after checking every requirement. OpenNext's
+ * `getDeploymentMapping` (src/cli/commands/skew-protection.ts).
+ */
+async function prepareSkewProtection(
+  root: string,
+  deploymentTool: DeploymentTool,
+  deploymentId: string | undefined,
+  options: Pick<
+    DeployOptions,
+    "config" | "env" | "name" | "preview" | "skewProtectionMaxVersions" | "skewProtectionMaxAgeDays"
+  >,
+): Promise<string> {
+  const target =
+    deploymentTool === "cf"
+      ? { ...readBuildOutputSkewProtectionTarget(root), workerName: readBuildOutputWorkerName(root) }
+      : await readWranglerSkewProtectionTarget(root, options);
+  const requirements = {
+    deploymentId,
+    previewUrls: target.previewUrls,
+    apiToken: process.env.CLOUDFLARE_API_TOKEN || undefined,
+    accountId: process.env.CLOUDFLARE_ACCOUNT_ID || target.accountId,
+    workerName: target.workerName,
+    configHint:
+      deploymentTool === "cf"
+        ? "`previewUrls: true` in cloudflare.config.ts"
+        : '`"preview_urls": true` in your Wrangler config',
+  };
+  assertSkewProtectionRequirements(requirements);
+  console.log("\n  Skew protection: reading the Worker's recent versions...");
+  return resolveSkewProtectionVar({
+    api: { accountId: requirements.accountId, apiToken: requirements.apiToken },
+    deploymentId: requirements.deploymentId,
+    workerName: requirements.workerName,
+    maxVersions: options.skewProtectionMaxVersions,
+    maxAgeDays: options.skewProtectionMaxAgeDays,
+  });
 }
 
 export function resolveViteBuildMode(
@@ -744,7 +852,7 @@ export function validateWranglerEnvName(env: string): string {
 }
 
 export function buildWranglerDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag" | "vars">,
 ): WranglerDeployArgs {
   const args = ["deploy"];
   const env = options.env || (options.preview ? "preview" : undefined);
@@ -757,6 +865,7 @@ export function buildWranglerDeployArgs(
   if (env) {
     args.push("--env", validateWranglerEnvName(env));
   }
+  args.push(...buildWranglerVarArgs(options.vars));
   args.push(...buildVersionAnnotationArgs(options));
   return { args, env };
 }
@@ -930,7 +1039,7 @@ export function buildNodeCliInvocation(
 
 export function buildWranglerInvocation(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag" | "vars">,
   nodeExecutable: string = process.execPath,
 ): { file: string; args: string[]; env: string | undefined } {
   const wranglerBin = resolveWranglerBin(root);
@@ -947,7 +1056,7 @@ export async function runWranglerDeploy(
   root: string,
   options: Pick<
     DeployOptions,
-    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag" | "vars"
   > & {
     promote?: boolean;
   },
@@ -1181,6 +1290,7 @@ type CdnWarmDeployOptions = Pick<
   | "verbose"
   | "message"
   | "tag"
+  | "vars"
   | "warmCdnTarget"
   | "warmCdnHeaders"
   | "warmCdnConcurrency"
@@ -2389,6 +2499,7 @@ function assertPreviewDeployOptions(options: DeployOptions): void {
     warmCdnCertify: options.warmCdnCertify,
     warmCdnPromote: options.warmCdnPromote === false,
     experimentalTPR: options.experimentalTPR,
+    skewProtection: options.skewProtection,
   })
     .filter(([, isSet]) => isSet)
     .map(([option]) => option);
@@ -2686,12 +2797,30 @@ export async function deploy(options: DeployOptions): Promise<void> {
   if (tpr?.skipped) console.log(`  TPR: Skipped (${tpr.skipped})`);
   const tprRoutes = tpr?.routes ?? [];
   const tprMetadataCandidates = tpr?.metadataCandidates ?? [];
+  // Skew protection: the version this deploy uploads carries which Worker
+  // version serves each recent deploymentId. OpenNext passes it with
+  // `--var CF_DEPLOYMENT_MAPPING:...` (src/cli/commands/deploy.ts and
+  // upload.ts); cf uploads the Build Output config, so it goes in there.
+  let skewProtectionVars: Record<string, string> | undefined;
+  if (options.skewProtection && nextConfig.output === "export") {
+    console.warn(
+      "\n  Warning: --skew-protection is ignored for a static export: no Worker serves its requests.",
+    );
+  } else if (options.skewProtection) {
+    const value = await prepareSkewProtection(root, deploymentTool, nextConfig.deploymentId, {
+      ...options,
+      env: deployEnv,
+    });
+    if (deploymentTool === "cf") writeBuildOutputSkewProtectionVar(root, value);
+    else skewProtectionVars = { [VINEXT_SKEW_PROTECTION_VAR]: value };
+  }
   const wranglerOptions = {
     env: deploymentTool === "cf" ? viteMode : deployEnv,
     name: deploymentTool === "cf" ? readBuildOutputWorkerName(root) : options.name,
     config: options.config,
     verbose: options.verbose,
     deploymentTool,
+    vars: skewProtectionVars,
     ...versionAnnotations,
   };
   let shouldWarmTpr = tprRoutes.length + tprMetadataCandidates.length > 0;

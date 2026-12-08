@@ -1019,7 +1019,9 @@ function groupPrerenderResults(
             : "app"
         : null;
     // A skipped or failed route has no router: it is found under either.
-    const keys = router ? [`${router}\0${result.route}`] : [`app\0${result.route}`, `pages\0${result.route}`];
+    const keys = router
+      ? [`${router}\0${result.route}`]
+      : [`app\0${result.route}`, `pages\0${result.route}`];
     for (const key of keys) {
       let entry = grouped.get(key);
       if (!entry) {

@@ -98,10 +98,12 @@ export const EXPORT_MARKER = "export-marker.json";
 export const EXPORT_DETAIL = "export-detail.json";
 export const PREFETCH_HINTS = "prefetch-hints.json";
 export const PRERENDER_MANIFEST = "prerender-manifest.json";
+export const PREVIEW_PROPS_MANIFEST = "preview-props.json";
 export const ROUTES_MANIFEST = "routes-manifest.json";
 export const IMAGES_MANIFEST = "images-manifest.json";
 export const SERVER_FILES_MANIFEST = "required-server-files";
 export const DEV_CLIENT_PAGES_MANIFEST = "_devPagesManifest.json";
+export const REQUEST_INSIGHTS_DEV_ENDPOINT = "/_next/development/request-insights";
 export const MIDDLEWARE_MANIFEST = "middleware-manifest.json";
 export const TURBOPACK_CLIENT_MIDDLEWARE_MANIFEST = "_clientMiddlewareManifest.js";
 export const TURBOPACK_CLIENT_BUILD_MANIFEST = "client-build-manifest.json";
@@ -257,7 +259,9 @@ export default {
   PHASE_TEST,
   PREFETCH_HINTS,
   PRERENDER_MANIFEST,
+  PREVIEW_PROPS_MANIFEST,
   REACT_LOADABLE_MANIFEST,
+  REQUEST_INSIGHTS_DEV_ENDPOINT,
   ROUTES_MANIFEST,
   RSC_MODULE_TYPES,
   SERVER_DIRECTORY,

@@ -12,6 +12,7 @@
 import type { AsyncLocalStorage } from "node:async_hooks";
 import { getOrCreateAls } from "./als-registry.js";
 import type { StagedRenderingController } from "./staged-rendering.js";
+import type { StagedPrerenderCacheTasks } from "./staged-prerender-cache-tasks.js";
 
 // ── WorkUnitStore discriminated union ───────────────────────────────────
 
@@ -25,6 +26,12 @@ export type RequestStore = {
   readonly stagedRendering?: StagedRenderingController | null;
   /** Aborted on sync IO in an abortable staged render (Next.js's validation render). */
   readonly controller?: AbortController;
+  /**
+   * In a staged render, the params the build's prerender left to the
+   * fallback shell for this path, which resolve after the static stage
+   * (Next.js's `requestStore.stagedFallbackParams`).
+   */
+  readonly stagedFallbackParams?: ReadonlySet<string> | null;
 };
 
 export type PrerenderStore = {
@@ -51,6 +58,19 @@ export type PrerenderStore = {
    * with it, as Next.js's `throwIfSyncIOUsed`.
    */
   readonly onSyncIO?: (error: Error) => void;
+  /**
+   * Whether sync IO still counts. vinext's first Cache Components prerender
+   * resolves `connection()` and request data instead of leaving holes, so
+   * once it turned dynamic, sync IO after them isn't the static render's;
+   * the shell rendered next decides. Next.js has no such render.
+   */
+  readonly isSyncIOTracked?: () => boolean;
+  /**
+   * The "use cache" and cached fetch reads a staged prerender waits for
+   * before its task boundary cuts it off, as vinext's reads can outlast the
+   * microtasks Next.js's prefilled ones resolve in.
+   */
+  readonly cacheTasks?: StagedPrerenderCacheTasks;
 };
 
 export type CacheStore = {

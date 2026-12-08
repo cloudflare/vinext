@@ -19,6 +19,7 @@ import {
   VINEXT_PRERENDER_READINESS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { finalizePagesPreviewResponse } from "../packages/vinext/src/server/pages-page-handler.js";
+import { getCloudflarePlatform } from "../packages/vinext/src/shims/request-context.js";
 
 const stages = vi.hoisted(() => ({
   api: vi.fn(),
@@ -1022,5 +1023,86 @@ describe("Pages response stage props", () => {
     expect(isPagesResponseStageProps(props({ noFallbackRoutes: [1] }))).toBe(false);
     expect(isPagesResponseStageProps(props({ noFallbackRoutes: "/[slug]" }))).toBe(false);
     expect(isPagesResponseStageProps(props({ reportNoFallback: "yes" }))).toBe(false);
+  });
+});
+
+describe("Pages response stage Cloudflare platform", () => {
+  function pageProps() {
+    return {
+      buildId: "test-build",
+      cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/geo" },
+      kind: "pages-page" as const,
+      protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+      requestHost: "example.com",
+      renderOptions: null,
+      resolvedUrl: "/geo",
+      sharedAcrossHosts: false,
+      stagedHeaders: null,
+    };
+  }
+
+  /** A response-stage request the way the Workers Cache adapter restores it: `cf` behind an accessor. */
+  function restoredRequest(cf: unknown) {
+    const request = new Request("https://example.com/geo");
+    let reads = 0;
+    Object.defineProperty(request, "cf", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reads++;
+        return cf;
+      },
+    });
+    return { reads: () => reads, request };
+  }
+
+  beforeEach(() => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    stages.renderPage.mockReset();
+  });
+
+  it("gives a Worker response stage the client's cf and the bindings, reading cf only when asked", async () => {
+    const cf = { colo: "GRU", country: "BR" };
+    const env = { KV: "binding" };
+    const { reads, request } = restoredRequest(cf);
+    let seen: { cf: unknown; env: unknown; readsBeforeCf: number } | null = null;
+    stages.renderPage.mockImplementation(async () => {
+      const platform = getCloudflarePlatform();
+      const readsBeforeCf = reads();
+      seen = { env: platform?.env, readsBeforeCf, cf: platform?.cf };
+      return new Response("geo");
+    });
+
+    await handleResponseStage(
+      request,
+      env,
+      { hostRuntime: "worker", waitUntil() {}, passThroughOnException() {} },
+      pageProps(),
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    // Reading the platform must not read `cf`: the Workers Cache adapter keeps
+    // a response out of the shared cache once the application reads it.
+    expect(seen).toEqual({ cf, env, readsBeforeCf: 0 });
+  });
+
+  it("gives a Node host's response stage no Cloudflare platform", async () => {
+    let platform: unknown = "unset";
+    stages.renderPage.mockImplementation(async () => {
+      platform = getCloudflarePlatform();
+      return new Response("geo");
+    });
+
+    await handleResponseStage(
+      restoredRequest({ country: "BR" }).request,
+      { KV: "binding" },
+      { waitUntil() {} },
+      pageProps(),
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    expect(platform).toBeNull();
   });
 });

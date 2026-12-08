@@ -151,9 +151,23 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
   it("omits prefetch-inlining measurement code from ordinary RSC entries", () => {
     const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false);
 
-    expect(code).not.toContain("app-route-tree-prefetch.js");
+    // With inlining off the build still writes each route's tree (no
+    // inlining bits), but nothing is measured.
     expect(code).not.toContain("app-prefetch-hints-flight.js");
-    expect(code).not.toContain("__collectPrefetchHints");
+    expect(code).not.toContain("__measureAppRouteTreePrefetchSizes");
+    expect(code).toContain("prefetchInlining: false });");
+  });
+
+  it("configures every route tree with the app's config", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false, {
+      cacheComponents: true,
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+
+    expect(code).toContain(
+      '__configureRouteTreePrefetch({\n  cacheComponents: true,\n  prefetchInlining: {"maxBundleSize":10240,"maxSize":2048},\n});',
+    );
+    expect(code).toContain("const __collected = __readBuildPrefetchHints(pattern);");
   });
 
   it("routes hybrid Pages API misses through the Pages server entry", () => {

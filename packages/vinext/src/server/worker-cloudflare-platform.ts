@@ -21,11 +21,12 @@ import { getCloudflarePlatform, runWithCloudflarePlatform } from "vinext/shims/r
 export function withCloudflarePlatform<T>(
   request: Request,
   env: unknown,
-  ctx: { hostRuntime?: "node" | "worker" } | undefined,
+  ctx: object | undefined,
   run: () => T,
   defaultHostRuntime: "node" | "worker" = "worker",
 ): T {
-  if ((ctx?.hostRuntime ?? defaultHostRuntime) === "node") return run();
+  const hostRuntime = ctx === undefined ? undefined : Reflect.get(ctx, "hostRuntime");
+  if ((hostRuntime ?? defaultHostRuntime) === "node") return run();
   const enclosing = getCloudflarePlatform();
   return runWithCloudflarePlatform(
     {

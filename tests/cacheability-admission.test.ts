@@ -1472,6 +1472,36 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toContain("changed from static to dynamic");
   });
 
+  // Next.js fails on the render's `cacheControl.revalidate === 0`
+  // (build/templates/app-page-runtime.ts in 16.4.6), which a zero cacheLife
+  // gives with no dynamic API used.
+  it("rejects a static App page whose render's revalidate reached 0", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(new Response("static"), {
+        consumeDynamicUsage: () => false,
+        consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+        getPageTags: () => ["/page"],
+        getRequestCacheLife: () => ({ revalidate: 0 }),
+        isStaticEligible: true,
+        revalidateSeconds: 60,
+      }),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    await expect(response.text()).resolves.toContain("changed from static to dynamic");
+  });
+
   it.each<{ name: string; observation?: AppPageRenderObservationState; admitted: boolean }>([
     {
       name: "left searchParams unread",

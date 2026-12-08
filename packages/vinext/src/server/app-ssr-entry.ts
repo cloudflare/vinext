@@ -119,6 +119,8 @@ import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-ren
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
+import { runWithClientSyncIOTracking } from "./app-ssr-sync-io.js";
 import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
@@ -980,6 +982,8 @@ export async function handleSsr(
           if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
             return undefined;
           }
+          // Sync IO's abort of a prerender is the render's own, not a failure.
+          if (isPrerenderInterruptedError(error)) return undefined;
 
           errorMetaRenderer.capture(error);
 
@@ -1149,7 +1153,10 @@ export async function handleSsr(
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
             pprSuspenseAboveBody = false;
-            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
+            // Like Next.js's client prerender, sync IO in a Client Component
+            // aborts the shell, leaving its boundary to the browser.
+            const pendingHtml = runWithClientSyncIOTracking(htmlAbortController, undefined, () =>
+              runWithStreamedClientReferences(streamedReferences, () =>
               prerender(root, {
                 ...renderOptions,
                 signal: htmlAbortController.signal,
@@ -1169,6 +1176,7 @@ export async function handleSsr(
                   return handleRenderError(renderError);
                 },
               }),
+              ),
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
             // are still loading. A next/dynamic() without `loading` whose import
@@ -1223,11 +1231,23 @@ export async function handleSsr(
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
-            streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
-            );
+            // A Cache Components prerender's document, as Next.js's client
+            // prerender: sync IO in a Client Component aborts the render, and
+            // its Suspense boundary renders in the browser.
+            const clientSyncIOController =
+              options?.isStaticGeneration === true && options.waitForAllReady === true
+                ? new AbortController()
+                : null;
+            const renderDocument = (signal: AbortSignal | undefined) =>
+              runWithStreamedClientReferences(streamedReferences, () =>
+                renderToReadableStream(ssrRoot, {
+                  ...renderOptions,
+                  signal,
+                }),
+              );
+            streamingHtmlStream = await (clientSyncIOController
+              ? runWithClientSyncIOTracking(clientSyncIOController, renderSignal, renderDocument)
+              : renderDocument(renderSignal));
             renderComplete = streamingHtmlStream.allReady;
 
             if (options?.waitForAllReady === true) {

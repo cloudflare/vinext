@@ -10,6 +10,7 @@ import {
 } from "./deploy.js";
 import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
 import { buildVersionAnnotationArgs } from "./version-annotations.js";
+import { buildWranglerVarArgs } from "./skew-protection.js";
 import { parseCdnWarmupDeploymentUrl } from "./worker-deployment-url.js";
 import { parseWorkersDevUrl } from "./workers-dev-url.js";
 
@@ -144,7 +145,7 @@ export function parseWranglerVersionUploadOutput(output: string): WranglerVersio
 export function buildWranglerVersionUploadArgs(
   options: Pick<
     DeployOptions,
-    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag" | "vars"
   > & {
     previewAlias?: string;
   },
@@ -163,6 +164,7 @@ export function buildWranglerVersionUploadArgs(
   if (options.previewAlias) {
     args.push("--preview-alias", options.previewAlias);
   }
+  args.push(...buildWranglerVarArgs(options.vars));
   args.push(...buildVersionAnnotationArgs(options));
   return { args, env };
 }
@@ -452,7 +454,7 @@ export function runWranglerVersionUpload(
   root: string,
   options: Pick<
     DeployOptions,
-    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag" | "vars"
   > & {
     previewAlias?: string;
   },

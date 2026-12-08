@@ -70,4 +70,56 @@ describe("getCloudflareContext", () => {
       }),
     );
   });
+
+  it("reads the request's cf only when the application reads it", async () => {
+    // The Workers Cache adapter restores the client's cf behind an accessor
+    // and keeps a staged response out of the shared cache once it is read.
+    let reads = 0;
+    const request = new Request("https://app.example/page");
+    Object.defineProperty(request, "cf", {
+      get() {
+        reads++;
+        return cf;
+      },
+    });
+    const env = { DB: {} };
+    const ctx = makeCtx("worker");
+
+    await withCloudflarePlatform(request, env, ctx, () =>
+      runWithExecutionContext(ctx, () => {
+        const context = getCloudflareContext();
+        expect(context.env).toBe(env);
+        expect(reads).toBe(0);
+        expect(context.cf).toBe(cf);
+        expect(reads).toBe(1);
+      }),
+    );
+  });
+
+  it("keeps the enclosing request's cf in a nested scope whose request has none", async () => {
+    const env = { DB: {} };
+    const ctx = makeCtx();
+
+    await withCloudflarePlatform(workerRequest(), env, ctx, () =>
+      withCloudflarePlatform(new Request("https://app.example/rebuilt"), env, ctx, () =>
+        runWithExecutionContext(ctx, () => {
+          expect(getCloudflareContext().cf).toBe(cf);
+        }),
+      ),
+    );
+  });
+
+  it("gives a multi-stage handler's context without a host runtime no bindings", () => {
+    const ctx = makeCtx();
+    void withCloudflarePlatform(
+      workerRequest(),
+      { NITRO: true },
+      ctx,
+      () =>
+        runWithExecutionContext(ctx, () => {
+          expect(() => getCloudflareContext()).toThrow(/outside a Cloudflare Worker request/);
+        }),
+      "node",
+    );
+  });
 });

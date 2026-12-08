@@ -62,6 +62,7 @@ import {
   type AppPageRscRenderStatus,
 } from "./app-page-rsc-render-status.js";
 import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
+import { appPageRenderTurnedDynamic } from "./app-page-static-to-dynamic.js";
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
 type AppPageRscCacheKeyBuilder = (
@@ -275,20 +276,47 @@ function finalizePendingCacheStateHeaders(
   setCacheStateHeaders(headers, "MISS");
 }
 
+/**
+ * The completed render's revalidate, as Next.js collects it into the render's
+ * `cacheControl`: the route's, lowered by the cacheLife the render resolved
+ * (a `"use cache"` scope's, or a `cacheLife()` call's).
+ */
+function resolveAppPageRenderRevalidate(options: {
+  requestCacheLife?: AppPageRequestCacheLife | null;
+  revalidateSeconds: number | null;
+}): number | null {
+  const { requestCacheLife, revalidateSeconds } = options;
+  if (requestCacheLife?.revalidate === undefined) return revalidateSeconds;
+  return revalidateSeconds === null
+    ? requestCacheLife.revalidate
+    : Math.min(revalidateSeconds, requestCacheLife.revalidate);
+}
+
+/**
+ * Whether a render without dynamic API use still turned dynamic: Next.js's
+ * runtime fails a page its build generated statically once the render's
+ * `cacheControl.revalidate` is 0 (build/templates/app-page-runtime.ts in
+ * 16.4.6, lines 1142-1163), which a zero cacheLife propagated from a
+ * `"use cache"` scope gives without any dynamic API. Its build lists such a
+ * page as dynamic, as one that used a dynamic API.
+ */
+function renderRevalidateReachedZero(options: {
+  requestCacheLife?: AppPageRequestCacheLife | null;
+  revalidateSeconds: number | null;
+}): boolean {
+  return appPageRenderTurnedDynamic({
+    revalidate: resolveAppPageRenderRevalidate(options),
+    usedDynamicApi: false,
+  });
+}
+
 function resolveAppPageCacheControl(options: {
   expireSeconds?: number;
   requestCacheLife?: AppPageRequestCacheLife | null;
   revalidateSeconds: number | null;
 }): CacheControlMetadata | null {
-  let revalidateSeconds = options.revalidateSeconds;
+  const revalidateSeconds = resolveAppPageRenderRevalidate(options);
   const requestCacheLife = options.requestCacheLife;
-
-  if (requestCacheLife?.revalidate !== undefined) {
-    revalidateSeconds =
-      revalidateSeconds === null
-        ? requestCacheLife.revalidate
-        : Math.min(revalidateSeconds, requestCacheLife.revalidate);
-  }
   const expireSeconds =
     requestCacheLife?.expire ?? resolveRouteExpireSeconds(revalidateSeconds, options.expireSeconds);
 
@@ -355,9 +383,10 @@ function finalizeEvaluatedAppPageResponse(
 
   const admit = (renderStatus?: AppPageRscRenderStatus): void => {
     const observationState = options.consumeRenderObservationState?.();
+    const requestCacheLife = options.getRequestCacheLife?.();
     const cacheControl = resolveAppPageCacheControl({
       expireSeconds: options.expireSeconds,
-      requestCacheLife: options.getRequestCacheLife?.(),
+      requestCacheLife,
       revalidateSeconds: options.revalidateSeconds,
     });
     const outcome: RouteCacheabilityOutcome = cacheControl
@@ -370,7 +399,14 @@ function finalizeEvaluatedAppPageResponse(
           ...(cacheControl.stale !== undefined ? { staleTimeSeconds: cacheControl.stale } : {}),
           tags: options.getPageTags(),
         }
-      : { cacheable: false, reason: "render did not produce a cache policy" };
+      : renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ? // Turned dynamic as a dynamic API use does: the probe lists the
+          // route dynamic, and a static candidate's render fails.
+          { cacheable: false, dynamicUsage: true, reason: "render revalidate reached 0" }
+        : { cacheable: false, reason: "render did not produce a cache policy" };
     const storedStatus = renderStatus ? null : (options.resolveStoredStatus?.() ?? null);
     const admitted = renderStatus
       ? applyRscRenderStatus(outcome, renderStatus)
@@ -551,12 +587,23 @@ export function finalizeAppPageHtmlCacheResponse(
         return;
       }
 
+      const requestCacheLife = options.getRequestCacheLife?.();
       const cacheControl = resolveAppPageCacheControl({
         expireSeconds: options.expireSeconds,
-        requestCacheLife: options.getRequestCacheLife?.(),
+        requestCacheLife,
         revalidateSeconds: options.revalidateSeconds,
       });
       if (!cacheControl) {
+        if (
+          renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ) {
+          options.isrDebug?.("HTML cache write skipped (render revalidate reached 0)", htmlKey);
+          if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
+          return;
+        }
         options.isrDebug?.("HTML cache write skipped (no cache policy)", htmlKey);
         return;
       }
@@ -754,12 +801,23 @@ export function scheduleAppPageRscCacheWrite(
         decideStore("render-error");
         return;
       }
+      const requestCacheLife = options.getRequestCacheLife?.();
       const cacheControl = resolveAppPageCacheControl({
         expireSeconds: options.expireSeconds,
-        requestCacheLife: options.getRequestCacheLife?.(),
+        requestCacheLife,
         revalidateSeconds: options.revalidateSeconds,
       });
       if (!cacheControl) {
+        if (
+          renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ) {
+          options.isrDebug?.("RSC cache write skipped (render revalidate reached 0)", rscKey);
+          if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
+          return;
+        }
         options.isrDebug?.("RSC cache write skipped (no cache policy)", rscKey);
         return;
       }

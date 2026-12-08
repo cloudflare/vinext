@@ -12,14 +12,22 @@
  * still renders it whole).
  */
 
-import type { AppElements } from "../../server/app-elements.js";
-import { APP_STATIC_STAGE_BYTE_LENGTH_KEY } from "../../server/app-elements-wire.js";
+import { APP_ROUTE_KEY, type AppElements } from "../../server/app-elements.js";
 import {
+  APP_SHELL_BYTE_LENGTH_KEY,
+  APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+} from "../../server/app-elements-wire.js";
+import {
+  describeRouteTreeSegments,
   getSegmentCache,
+  placeAppElement,
+  readAppElementsRouteTree,
   readRouteEntry,
   writeElementsIntoSegmentCache,
+  type RouteEntry,
   type SegmentCache,
 } from "./app-segment-cache.js";
+import { writeRouteEntryFromTree } from "./app-segment-fetch.js";
 
 /**
  * The first `byteLength` bytes of `body`, as one chunk, ported from Next.js's
@@ -126,11 +134,7 @@ export async function writeStaticStageIntoSegmentCache(options: {
     const bytes = await readStageBytes(options.body, byteLength);
     const stage = await settleBeforeNextTask(options.decodeStage(bytes));
     if (stage === null || cache.generation !== generation) return false;
-    const url = new URL(options.href, "http://n");
-    const route = readRouteEntry(
-      { nextUrl: null, pathname: url.pathname, search: url.search },
-      cache,
-    );
+    const route = readOrWriteStageRouteEntry(stage, options.href, options.fallbackTtlMs, cache);
     const written = writeElementsIntoSegmentCache(stage, {
       cache,
       fallbackTtlMs: options.fallbackTtlMs,
@@ -138,7 +142,10 @@ export async function writeStaticStageIntoSegmentCache(options: {
       isPartial: true,
       params: options.params,
       rootParamNames: route?.rootParamNames ?? [],
-      strategy: "navigation",
+      // Static content, as Next.js writes the stage (FetchStrategy.PPR,
+      // segment-cache/cache.ts:3972-3974): a runtime prefetch of the same
+      // segment then wins over it.
+      strategy: "static",
       tree: route?.tree ?? null,
       url: options.href,
     });
@@ -147,4 +154,37 @@ export async function writeStaticStageIntoSegmentCache(options: {
     cancel();
     return false;
   }
+}
+
+/**
+ * The URL's route entry, written from the stage when the cache has none (no
+ * prefetch of the URL brought its `/_tree`): the next navigation assembles
+ * from it, as Next.js's navigation response fills its route cache entry
+ * along with the segments. The skeleton is the stage's route-level entries,
+ * those no segment of its tree holds.
+ */
+function readOrWriteStageRouteEntry(
+  stage: AppElements,
+  href: string,
+  fallbackTtlMs: number,
+  cache: SegmentCache,
+): RouteEntry | null {
+  const url = new URL(href, "http://n");
+  const key = { nextUrl: null, pathname: url.pathname, search: url.search };
+  const existing = readRouteEntry(key, cache);
+  if (existing !== null) return existing;
+  const tree = readAppElementsRouteTree(stage);
+  const routeId = stage[APP_ROUTE_KEY];
+  if (tree === null || typeof routeId !== "string") return null;
+  const described = describeRouteTreeSegments(tree);
+  const skeleton: Record<string, unknown> = {};
+  for (const [id, value] of Object.entries(stage)) {
+    // The byte lengths belong to this response only.
+    if (id === APP_STATIC_STAGE_BYTE_LENGTH_KEY || id === APP_SHELL_BYTE_LENGTH_KEY) continue;
+    if (placeAppElement(id, routeId, described) === null) skeleton[id] = value;
+  }
+  return writeRouteEntryFromTree(
+    { buildId: null, skeleton: skeleton as AppElements, staleTime: -1, tree },
+    { cache, couldBeIntercepted: false, fallbackTtlMs, key },
+  );
 }

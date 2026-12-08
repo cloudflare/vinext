@@ -2,6 +2,7 @@
 
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
@@ -262,5 +263,13 @@ export function handleResponseStage(
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions,
 ): Promise<Response> {
-  return renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options);
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    ctx,
+    () => renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options),
+    "node",
+  );
 }

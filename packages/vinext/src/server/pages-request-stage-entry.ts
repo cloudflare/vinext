@@ -43,6 +43,8 @@ import { createStaticAssetRequest } from "./worker-utils.js";
 import { hasBasePath, stripBasePath } from "../utils/base-path.js";
 import { isNextDataPathname } from "./pages-data-route.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
@@ -262,16 +264,26 @@ export function handleRequestStage(
   ctx: PagesWorkerExecutionContext | undefined,
   dispatchResponseStage: DispatchWorkerResponseStage,
 ): Promise<Response> {
+  const skewed = maybeGetSkewProtectionResponse(request, env, ctx, "node");
+  if (skewed) return skewed;
   const originalRequest = request;
-  return handleRequest(
+  // Middleware reads getCloudflareContext() here, as in a single-stage Worker.
+  return withCloudflarePlatform(
     request,
     env,
     ctx,
-    (stageRequest, props, options) => dispatchResponseStage(stageRequest, props, options),
-    false,
+    () =>
+      handleRequest(
+        request,
+        env,
+        ctx,
+        (stageRequest, props, options) => dispatchResponseStage(stageRequest, props, options),
+        false,
+        "node",
+        ctx?.assets,
+      ).then((response) => applyCdnResponseIdentityHeaders(response, originalRequest)),
     "node",
-    ctx?.assets,
-  ).then((response) => applyCdnResponseIdentityHeaders(response, originalRequest));
+  );
 }
 
 /** Preserve the direct single-entry Worker path without retaining it in request-only builds. */

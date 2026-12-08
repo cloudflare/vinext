@@ -330,4 +330,62 @@ test.describe("App Router segment-cache prefetch inlining", () => {
     );
     expect(shippedRsc).not.toContain("__vinextPrefetchHead");
   });
+
+  // Ported from Next.js prefetch-inlining.test.ts ("instant false
+  // passthrough"): a layout with `prefetch = 'force-disabled'` is a
+  // transparent pass-through, so its static parents inline through it into
+  // the static child below, and its own dynamic content is in no prefetch
+  // response.
+  test("inlines static parents through a prefetch-disabled layout", async ({
+    prefetchInliningApp,
+  }) => {
+    const pathname = "/test-instant-false-passthrough/inner";
+    const data = await fetchRouteTreePrefetch(
+      prefetchInliningApp.baseUrl,
+      pathname,
+      prefetchInliningApp.buildId,
+    );
+    expect(renderInliningTree(data.tree)).toBe(
+      [
+        "inlined root",
+        'dynamic `-- "test-instant-false-passthrough"',
+        'inlined     `-- "inner"',
+        'outlined         `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+
+    // The page's response carries the chain inlined into it: the root and
+    // the inner layout, never the disabled layout's content.
+    const response = await fetch(`${prefetchInliningApp.baseUrl}${pathname}`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/test-instant-false-passthrough/inner/__PAGE__",
+      },
+    });
+    const body = await response.text();
+    expect(body).toContain("page-instant-false-passthrough");
+    expect(body).not.toContain("layout-instant-false-passthrough");
+  });
+
+  // Ported from Next.js prefetch-inlining.test.ts ("instant false at root"):
+  // the route has no build tree, so the runtime policy under Cache Components
+  // marks every segment unprefetchable and the client prefetches no segment
+  // data.
+  test("treats every segment as unprefetchable when a disabled root layout leaves no build tree", async ({
+    prefetchInliningApp,
+  }) => {
+    const data = await fetchRouteTreePrefetch(
+      prefetchInliningApp.baseUrl,
+      "/test-instant-false-root",
+      prefetchInliningApp.buildId,
+    );
+    expect(renderInliningTree(data.tree)).toBe(
+      [
+        "dynamic root",
+        'dynamic `-- "test-instant-false-root"',
+        'dynamic     `-- "__PAGE__"',
+      ].join("\n"),
+    );
+  });
 });

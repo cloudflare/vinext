@@ -795,14 +795,14 @@ describe("app page render lifecycle", () => {
   it("sends a staged navigation's static stage byte length with its payload, like Next.js", async () => {
     // Next.js: generateStagedDynamicFlightRenderResultNode
     // (app-render.tsx:953-1131) sends `l` and `a` (app-render.tsx:751-755).
-    const renderStaged = async (stagesNavigation: boolean) => {
+    const renderStaged = async (stagesNavigation: boolean, isRscRequest = true) => {
       const common = createCommonOptions();
       const { element, gate } = createGatedElements(["layout:/"]);
       let sent: Record<string, unknown> | null = null;
       const response = await renderAppPageLifecycle({
         ...common.options,
         element,
-        isRscRequest: true,
+        isRscRequest,
         stagesNavigation,
         renderToReadableStream(outgoing) {
           sent = outgoing as Record<string, unknown>;
@@ -810,7 +810,8 @@ describe("app page render lifecycle", () => {
           return createStream(["flight-data"]);
         },
       });
-      await expect(response.text()).resolves.toContain("flight-data");
+      const body = await response.text();
+      if (isRscRequest) expect(body).toContain("flight-data");
       return sent as Record<string, unknown> | null;
     };
 
@@ -818,6 +819,11 @@ describe("app page render lifecycle", () => {
     // The whole payload was written in the shell's static stage.
     await expect(staged?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
     await expect(staged?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    // A dynamic document's initial payload carries them too
+    // (app-render.tsx:2215-2216).
+    const document = await renderStaged(true, false);
+    await expect(document?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
 
     const unstaged = await renderStaged(false);
     expect(unstaged).not.toBeNull();
@@ -1205,6 +1211,63 @@ describe("app page render lifecycle", () => {
       expect(response.status).toBe(500);
       await expect(response.text()).resolves.toBe("");
       expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // Next.js fails on the render's `cacheControl.revalidate === 0`, not on a
+    // dynamic API: a `"use cache"` scope whose cacheLife revalidates after 0
+    // lowers the render's revalidate to 0 with no dynamic API used
+    // (server/use-cache/use-cache-wrapper.ts propagates it to the
+    // prerender-legacy store, app-render.tsx collects it).
+    it("fails the MISS of a listed route whose render's revalidate reached 0", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "static", getRequestCacheLife: () => ({ revalidate: 0 }) },
+        false,
+      );
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("answers the RSC MISS of a listed route whose render's revalidate reached 0 with a 500", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        getRequestCacheLife: () => ({ revalidate: 0 }),
+        isProduction: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // An unlisted route turned dynamic at build: its render streams as it
+    // rendered, unstored.
+    it("streams the MISS of an unlisted route whose render's revalidate reached 0", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "dynamic", getRequestCacheLife: () => ({ revalidate: 0 }) },
+        false,
+      );
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      expect(common.isrSet).not.toHaveBeenCalled();
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
     });
 
     // A PPR route's shell expects its dynamic holes, and an unlisted route

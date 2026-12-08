@@ -5,6 +5,7 @@ import {
   runWithPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import { runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   RenderStage,
   StagedRenderingController,
@@ -67,6 +68,108 @@ describe("makeThenableParams", () => {
 
     // Outside a staged render, the same thenable resolves at once.
     await expect(searchParams).resolves.toEqual({ q: "x" });
+  });
+
+  it("resolves fallback params after the static stage of a staged navigation, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:546-590) chains params
+    // holding a fallback route param off `sharedParamsParent`
+    // (runtimeUrlData); app-page-runtime.ts:1680-1705 sets them.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const fallback = makeThenableParams({ locale: "en", slug: "new-post" });
+    const generated = makeThenableParams({ locale: "en" });
+    const settled: string[] = [];
+    workUnitAsyncStorage.run(
+      { type: "request", stagedRendering: controller, stagedFallbackParams: new Set(["slug"]) },
+      () => {
+        void fallback.then(() => settled.push("fallback"));
+        void generated.then(() => settled.push("generated"));
+      },
+    );
+
+    controller.advanceStage(RenderStage.Static);
+    await delay(0);
+    expect(settled).toEqual(["generated"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled).toEqual(["generated", "fallback"]);
+  });
+
+  it("resolves params at the runtime URL stage of a runtime prerender, like Next.js", async () => {
+    // Next.js: createRuntimePrerenderParams (params.ts:410-459) and
+    // createRuntimePrerenderSearchParams (search-params.ts:237-274): the
+    // session shell before `runtimeUrlData` is the same for every URL; root
+    // params and no params resolve at once.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.PrefetchRuntime,
+    });
+    const params = makeThenableParams({ lang: "en", slug: "post" });
+    const rootOnly = makeThenableParams({ lang: "en" });
+    const searchParams = makeThenableParams({ q: "x" }, undefined, { isSearchParams: true });
+    const noParams = makeThenableParams({});
+    const settled: string[] = [];
+    runWithRootParamsScope({ lang: "en" }, () =>
+      workUnitAsyncStorage.run(
+        {
+          type: "prerender-runtime",
+          renderSignal: new AbortController().signal,
+          stagedRendering: controller,
+        },
+        () => {
+          void params.then(() => settled.push("params"));
+          void rootOnly.then(() => settled.push("rootOnly"));
+          void searchParams.then(() => settled.push("searchParams"));
+          void noParams.then(() => settled.push("noParams"));
+        },
+      ),
+    );
+
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "rootOnly"]);
+
+    controller.advanceStage(RenderStage.ShellRuntime);
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "rootOnly"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "params", "rootOnly", "searchParams"]);
+  });
+
+  it("leaves params to a hole in a runtime prerender that ends at the session shell", async () => {
+    // Next.js: an App Shell (finalStage ShellRuntime) never reaches
+    // `runtimeUrlData`, so params.ts:440-450 returns a hanging promise.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.ShellRuntime,
+    });
+    const params = makeThenableParams({ slug: "post" });
+    let settled = false;
+    workUnitAsyncStorage.run(
+      {
+        type: "prerender-runtime",
+        renderSignal: new AbortController().signal,
+        stagedRendering: controller,
+      },
+      () => {
+        void params.then(() => {
+          settled = true;
+        });
+      },
+    );
+    controller.advanceStage(RenderStage.ShellRuntime);
+    await delay(10);
+    expect(settled).toBe(false);
   });
 
   it("reads a param named constructor synchronously, like Next.js", async () => {

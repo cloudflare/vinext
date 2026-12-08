@@ -32,6 +32,7 @@ import { pagesRouter, apiRouter } from "../routing/pages-router.js";
 import { appRouter } from "../routing/app-router.js";
 import { scanMetadataFiles } from "../server/metadata-routes.js";
 import { findDir } from "../utils/project.js";
+import { loadMdxEsmReader, pageExtensionsIncludeMdx } from "../utils/mdx-scan.js";
 import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js";
 import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
 import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-server-pool.js";
@@ -392,6 +393,12 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         serverDir,
         buildOutDir,
         clientDir,
+        // An MDX segment's `instant` decides whether its Cache Components
+        // route may block, as the browser entry's instant config reads it.
+        readMdxEsm:
+          config.cacheComponents === true && pageExtensionsIncludeMdx(config.pageExtensions ?? [])
+            ? await loadMdxEsmReader(root)
+            : null,
         // For hybrid builds pass the shared prod server via internal field.
         // prerenderApp will use it instead of starting its own.
         ...(sharedProdServer ? { _prodServer: sharedProdServer } : {}),

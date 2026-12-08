@@ -36,6 +36,7 @@ import rscHandler, {
 } from "virtual:vinext-rsc-entry";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -111,6 +112,8 @@ export default {
     env?: WorkerAssetEnv,
     ctx?: ExecutionContextLike & VinextRequestStageContext,
   ): Promise<Response> {
+    const skewed = maybeGetSkewProtectionResponse(request, env, ctx);
+    if (skewed) return skewed;
     const handleFetch = async () => {
       const receivedAt = getRequestReceivedTime();
       await __ensureInstrumentation(ctx);

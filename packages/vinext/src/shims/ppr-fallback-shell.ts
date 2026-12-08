@@ -1,5 +1,7 @@
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import { trackStagedPrerenderCacheTask } from "./internal/staged-prerender-cache-tasks.js";
+import type { StagedRenderingController } from "./internal/staged-rendering.js";
 
 export type PprFallbackShellState = {
   abortController: AbortController;
@@ -38,7 +40,20 @@ export type PprFallbackShellState = {
   pendingAbortCleanup: (() => void) | null;
   pendingCacheReadyCleanup: (() => void) | null;
   pendingCacheTasks: number;
+  /**
+   * The final render's task-boundary check, put off until its cache reads
+   * settle (see `cutOffPprFallbackShellFinalRender`). Returns whether the
+   * render completed.
+   */
+  pendingTaskCutoff: (() => boolean) | null;
   phase: "warmup" | "final";
+  /**
+   * A runtime prefetch's render stages (app-runtime-prerender-stages.ts).
+   * The abort waits for their final stage, as Next.js aborts a runtime
+   * prerender only once its last stage ran (app-render.tsx:2030-2043, v16.4.6):
+   * what the shell's stages render must not become a hole.
+   */
+  stagedRendering: StagedRenderingController | null;
   /**
    * How far the render goes, as Next.js's render stages: `shell` is an App
    * Shell, which leaves out what follows `prefetch()` and `navigation()` and
@@ -153,6 +168,11 @@ function scheduleCacheReadyIfSettled(state: PprFallbackShellState): void {
     state.pendingCacheReadyCleanup = null;
     resolveCacheReadyIfSettled(state);
     if (state.phase === "final") {
+      const isComplete = state.pendingTaskCutoff;
+      if (isComplete !== null) {
+        state.pendingTaskCutoff = null;
+        cutOffPprFallbackShellFinalRender(state, isComplete);
+      }
       scheduleAbortIfReady(state);
     }
   });
@@ -167,6 +187,20 @@ function scheduleAbortIfReady(state: PprFallbackShellState): void {
     state.pendingCacheReadyCleanup !== null ||
     state.isAbortScheduled
   ) {
+    return;
+  }
+  const stages = state.stagedRendering;
+  if (stages?.finalStage != null && stages.currentStage < stages.finalStage) {
+    state.isAbortScheduled = true;
+    stages.waitForStage(stages.finalStage).then(
+      () => {
+        state.isAbortScheduled = false;
+        scheduleAbortIfReady(state);
+      },
+      () => {
+        state.isAbortScheduled = false;
+      },
+    );
     return;
   }
 
@@ -228,7 +262,9 @@ export function createPprFallbackShellState(
     pendingAbortCleanup: null,
     pendingCacheReadyCleanup: null,
     pendingCacheTasks: 0,
+    pendingTaskCutoff: null,
     phase: "warmup",
+    stagedRendering: null,
     prefetchStage:
       options.prefetchStage ?? (options.isRuntimePrefetch === true ? "prefetch" : "navigation"),
     routePattern: options.routePattern,
@@ -295,8 +331,10 @@ export function trackPprFallbackShellCacheTask<T>(
   cacheVariant: string,
 ): Promise<T> {
   const state = getPprFallbackShellState();
+  // Outside a shell, a staged prerender's task boundary still waits for it.
+  if (state === null) return trackStagedPrerenderCacheTask(fn);
   // A runtime prefetch renders private caches, so the shell waits for them.
-  if (state === null || (cacheVariant === "private" && !state.isRuntimePrefetch)) {
+  if (cacheVariant === "private" && !state.isRuntimePrefetch) {
     return fn();
   }
 
@@ -520,12 +558,36 @@ export function preparePprFallbackShellFinalRender(state: PprFallbackShellState)
   state.isFinalRenderStarted = false;
   state.isAbortScheduled = false;
   state.pendingCacheTasks = 0;
+  state.pendingTaskCutoff = null;
   state.phase = "final";
 }
 
 export function beginPprFallbackShellFinalRender(state: PprFallbackShellState): void {
   if (state.phase !== "final") return;
   state.isFinalRenderStarted = true;
+  scheduleAbortIfReady(state);
+}
+
+/**
+ * The final render's task boundary, as Next.js's final prerender: once its
+ * render stages ran (staged-rendering.ts), whatever the render still waits on
+ * is a hole and the render is aborted. `isComplete` tells whether it finished.
+ *
+ * Next.js's cache reads resolve before that boundary, from the resume data
+ * cache the warmup filled. vinext's can take tasks, so while any is pending
+ * the check waits for them to settle, and runs then.
+ */
+export function cutOffPprFallbackShellFinalRender(
+  state: PprFallbackShellState,
+  isComplete: () => boolean,
+): void {
+  if (state.phase !== "final" || state.reactAbortController.signal.aborted) return;
+  if (isComplete()) return;
+  if (state.pendingCacheTasks > 0 || state.pendingCacheReadyCleanup !== null) {
+    state.pendingTaskCutoff = isComplete;
+    return;
+  }
+  markPprFallbackShellDynamicBoundaryForState(state);
   scheduleAbortIfReady(state);
 }
 

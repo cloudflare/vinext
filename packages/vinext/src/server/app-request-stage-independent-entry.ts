@@ -43,6 +43,7 @@ import { readTrustedPrerenderStateFromHeaders } from "./prerender-route-params.j
 import { badRequestResponse } from "./http-error-responses.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
 import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
@@ -78,6 +79,8 @@ export function handleRequestStage(
   ctx: AppRequestStageContext | undefined,
   dispatchResponseStage: DispatchAppWorkerResponseStage,
 ): Promise<Response> {
+  const skewed = maybeGetSkewProtectionResponse(request, env, ctx, "node");
+  if (skewed) return skewed;
   const originalRequest = request;
   const handleStage = async () => {
     const receivedAt = getRequestReceivedTime();

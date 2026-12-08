@@ -23,6 +23,8 @@ import {
   detectRequestTimeApiUsage,
   formatBuildReport,
   printBuildReport,
+  type ReportPageInfo,
+  type RouteRow,
 } from "../packages/vinext/src/build/report.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
 import { invalidateRouteCache } from "../packages/vinext/src/routing/pages-router.js";
@@ -592,7 +594,7 @@ describe("buildReportRows", () => {
     expect(buildReportRows({})).toEqual([]);
   });
 
-  it("sorts routes by path (filesystem order)", () => {
+  it("sorts routes by page path, as Next.js's filterAndSortList does", () => {
     const pageRoutes = [
       {
         pattern: "/ssr",
@@ -626,181 +628,299 @@ describe("buildReportRows", () => {
       },
     ];
     const rows = buildReportRows({ pageRoutes, apiRoutes });
-    const patterns = rows.map((r) => r.pattern);
-    // Alphabetical path order: /, /api/hello, /isr-test, /ssr
-    expect(patterns).toEqual(["/", "/api/hello", "/isr-test", "/ssr"]);
+    expect(rows.map((row) => row.page)).toEqual(["/", "/api/hello", "/isr-test", "/ssr"]);
   });
 
-  it("sorts routes with mixed types alphabetically by path", () => {
+  it("lists Next.js's built-in pages: /_not-found, a Pages-only /404 and a custom /_app", () => {
     const pageRoutes = [
       {
-        pattern: "/zzz",
-        patternParts: [],
+        pattern: "/",
+        patternParts: ["/"],
         filePath: path.join(FIXTURES_PAGES, "index.tsx"),
         isDynamic: false,
         params: [],
       },
-      {
-        pattern: "/aaa",
-        patternParts: [],
-        filePath: path.join(FIXTURES_PAGES, "about.tsx"),
-        isDynamic: false,
-        params: [],
-      },
     ];
-    const rows = buildReportRows({ pageRoutes });
-    expect(rows[0].pattern).toBe("/aaa");
-    expect(rows[1].pattern).toBe("/zzz");
+    expect(
+      buildReportRows({ pageRoutes, hasCustomApp: true, listsPages404: true }).map(
+        (row) => row.page,
+      ),
+    ).toEqual(["/", "/_app", "/404"]);
+    expect(buildReportRows({ pageRoutes }).map((row) => row.page)).toEqual(["/"]);
+    expect(buildReportRows({ appRoutes: [] }).map((row) => row.page)).toEqual(["/_not-found"]);
   });
 
-  it("classifies layout-only parallel-slot app routes from their render entry", async () => {
+  it("classifies a Pages page from its data fetching, as Next.js's build does", () => {
+    const route = (name: string) => ({
+      pattern: `/${name}`,
+      patternParts: [`/${name}`],
+      filePath: path.join(FIXTURES_PAGES, `${name}.tsx`),
+      isDynamic: false,
+      params: [],
+    });
+    const rows = buildReportRows({ pageRoutes: [route("isr-test"), route("ssr")] });
+    // getStaticProps with `revalidate: 1`: SSG, expiring after expireTime.
+    expect(rows[0].info).toMatchObject({
+      isStatic: false,
+      isSSG: true,
+      initialCacheControl: { revalidate: 1, expire: 31536000 },
+    });
+    // getServerSideProps: on demand.
+    expect(rows[1].info).toMatchObject({ isStatic: false, isSSG: false });
+    expect(
+      buildReportRows({ pageRoutes: [route("isr-test")], expireTime: 600 })[0].info
+        .initialCacheControl,
+    ).toEqual({ revalidate: 1, expire: 600 });
+  });
+
+  it("lists layout-only parallel-slot app routes as static, as Next.js does", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(FIXTURES_APP);
     const rows = buildReportRows({ appRoutes: routes });
 
-    expect(rows.find((row) => row.pattern === "/parallel-nested/home")).toMatchObject({
-      pattern: "/parallel-nested/home",
-      type: "unknown",
-    });
-    expect(rows.find((row) => row.pattern === "/slot-collision")).toMatchObject({
-      pattern: "/slot-collision",
-      type: "unknown",
-    });
+    expect(rows.find((row) => row.page === "/parallel-nested/home")?.info.isStatic).toBe(true);
+    expect(rows.find((row) => row.page === "/slot-collision")?.info.isStatic).toBe(true);
   });
 });
 
 // ─── formatBuildReport ────────────────────────────────────────────────────────
 
+/** A row whose page info only sets what the test is about. */
+function reportRow(page: string, info: Partial<ReportPageInfo> = {}): RouteRow {
+  return {
+    page,
+    info: { isStatic: false, isSSG: false, isRoutePPREnabled: false, ssgPageRoutes: null, ...info },
+  };
+}
+
 describe("formatBuildReport", () => {
-  it("returns empty string for empty rows", () => {
-    expect(formatBuildReport([])).toBe("");
+  it("prints Next.js's tree, Revalidate and Expire columns and legend for a Pages build", () => {
+    // packages/next/src/build/utils.ts printTreeView: the columns are
+    // text-table aligned, Revalidate and Expire right-aligned, and the legend
+    // names getStaticProps when there is no App Router.
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/api/hello"),
+        reportRow("/isr-test", {
+          isSSG: true,
+          initialCacheControl: { revalidate: 1, expire: 31536000 },
+        }),
+        reportRow("/ssr"),
+      ],
+    });
+
+    expect(out.split("\n")).toEqual([
+      "Route (pages)   Revalidate  Expire",
+      "┌ ○ /",
+      "├ ƒ /api/hello",
+      "├ ● /isr-test           1s      1y",
+      "└ ƒ /ssr",
+      "",
+      "○  (Static)   prerendered as static content",
+      "●  (SSG)      prerendered as static HTML (uses getStaticProps)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+    expect(out).not.toContain("(60s)");
+    expect(out).not.toContain("?");
   });
 
-  it("includes router label in header", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows, "pages")).toContain("Route (pages)");
-    expect(formatBuildReport(rows, "app")).toContain("Route (app)");
+  it("leaves out the Revalidate and Expire columns when no page has them", () => {
+    const out = formatBuildReport({ app: [reportRow("/", { isStatic: true })] });
+    expect(out.split("\n")[0]).toBe("Route (app)");
   });
 
-  it("uses ○ symbol for static routes", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows)).toContain("○");
+  it("formats cache lifetimes as Next.js's humanReadableTimeRounded does", () => {
+    const cellsOf = (revalidate: number, expire: number) =>
+      formatBuildReport({
+        pages: [reportRow("/a", { isSSG: true, initialCacheControl: { revalidate, expire } })],
+      })
+        .split("\n")[1]
+        .split(/ {2,}/);
+    expect(cellsOf(60, 31536000)).toEqual(["─ ● /a", "1m", "1y"]);
+    expect(cellsOf(3600, 86400)).toEqual(["─ ● /a", "1h", "1d"]);
+    // Weeks and days that aren't whole fall back to a smaller exact unit.
+    expect(cellsOf(864000, 120)).toEqual(["─ ● /a", "10d", "2m"]);
+    // Anything else rounds, marked with ≈.
+    expect(cellsOf(100, 31536000)).toEqual(["─ ● /a", "≈2m", "1y"]);
   });
 
-  it("prints ISR routes with Next.js's static symbol, not ◐", () => {
-    // ◐ is Next.js's Partial Prerender (build/utils.ts getTreeViewSymbol).
-    const rows = [{ pattern: "/blog", type: "isr" as const, revalidate: 60 }];
-    expect(formatBuildReport(rows)).toContain("─ ○ /blog");
-    expect(formatBuildReport(rows)).not.toContain("◐");
-  });
-
-  it("uses ◐ symbol for partially prerendered routes", () => {
-    const rows = [{ pattern: "/:dyn", type: "ppr" as const }];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("◐ /[dyn]");
-    expect(out).toContain(
-      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+  it("uses ┌ for the first row, ├ for the middle ones, └ for the last, ─ alone", () => {
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/about", { isStatic: true }),
+        reportRow("/contact", { isStatic: true }),
+      ],
+    });
+    expect(out.split("\n").slice(1, 4)).toEqual(["┌ ○ /", "├ ○ /about", "└ ○ /contact"]);
+    expect(formatBuildReport({ pages: [reportRow("/", { isStatic: true })] })).toContain(
+      "─ ○ /",
     );
   });
 
-  it("uses ƒ symbol for dynamic (SSR) routes", () => {
-    const rows = [{ pattern: "/dashboard", type: "ssr" as const }];
-    expect(formatBuildReport(rows)).toContain("ƒ");
+  it("prints Next.js's symbols: edge and dynamic ƒ, ISR ○, and the Cache Components ones", () => {
+    const symbolOf = (info: Partial<ReportPageInfo>) =>
+      formatBuildReport({ app: [reportRow("/x", info)] })
+        .split("\n")[1]
+        .slice(2, 3);
+    expect(symbolOf({})).toBe("ƒ");
+    expect(symbolOf({ isStatic: true, isEdgeRuntime: true })).toBe("ƒ");
+    expect(
+      symbolOf({ isStatic: true, initialCacheControl: { revalidate: 60, expire: 31536000 } }),
+    ).toBe("○");
+    const ppr = { isRoutePPREnabled: true, isStatic: true, isSSG: true };
+    expect(symbolOf({ ...ppr, hasPostponed: false })).toBe("○");
+    expect(symbolOf({ ...ppr, hasPostponed: true })).toBe("◐");
+    expect(symbolOf({ ...ppr, hasEmptyStaticShell: true })).toBe("ƒ");
+    expect(symbolOf({ ...ppr, isDynamicAppRoute: true, hasPostponed: false })).toBe("ƒ");
   });
 
-  it("prints API routes as dynamic, like Next.js", () => {
-    const rows = [{ pattern: "/api/hello", type: "api" as const }];
-    expect(formatBuildReport(rows)).toContain("─ ƒ /api/hello");
-    expect(formatBuildReport(rows)).not.toContain("λ");
+  it("prints a custom /_app without a symbol", () => {
+    const out = formatBuildReport({
+      pages: [reportRow("/", { isStatic: true }), reportRow("/_app", { isStatic: true })],
+    });
+    expect(out.split("\n")[2]).toBe("└   /_app");
   });
 
-  it("includes ISR revalidate interval in seconds", () => {
-    const rows = [{ pattern: "/blog", type: "isr" as const, revalidate: 60 }];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("60s");
+  it("prints the App Router tree before the Pages Router's, separated by a blank row", () => {
+    const out = formatBuildReport({
+      app: [reportRow("/", { isStatic: true }), reportRow("/_not-found", { isStatic: true })],
+      pages: [reportRow("/legacy")],
+    });
+    expect(out.split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /",
+      "└ ○ /_not-found",
+      "",
+      "Route (pages)",
+      "─ ƒ /legacy",
+      "",
+      "○  (Static)   prerendered as static content",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
   });
 
-  it("uses ┌ for first row, ├ for middle rows, └ for last row", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/about", type: "static" as const },
-      { pattern: "/contact", type: "static" as const },
-    ];
-    const out = formatBuildReport(rows);
-    const tableLines = out.split("\n").filter((l) => l.includes("○"));
-    expect(tableLines[0]).toContain("┌");
-    expect(tableLines[1]).toContain("├");
-    expect(tableLines[2]).toContain("└");
-  });
-
-  it("uses - for a single-route table (not └)", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("─ ○ /");
-  });
-
-  it("prints Next.js's legend rows for only the symbols that appear", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/api/x", type: "api" as const },
-    ];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("○  (Static)   prerendered as static content");
-    expect(out).toContain("ƒ  (Dynamic)  server-rendered on demand");
-    expect(out).not.toContain("(SSG)");
-    expect(out).not.toContain("(Partial Prerender)");
+  it("prints the Proxy (Middleware) row when the build has middleware", () => {
+    const out = formatBuildReport(
+      { pages: [reportRow("/", { isStatic: true })] },
+      { hasMiddleware: true },
+    );
+    expect(out.split("\n")).toEqual([
+      "Route (pages)",
+      "─ ○ /",
+      "",
+      "ƒ Proxy (Middleware)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "",
+    ]);
   });
 
   it("orders the legend as Next.js does: Static, SSG, Partial Prerender, Dynamic", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/blog", type: "isr" as const, revalidate: 60 },
-      { pattern: "/dash", type: "ssr" as const },
-      { pattern: "/docs/:slug", type: "static" as const, prerenderedPaths: ["/docs/a"] },
-      { pattern: "/shell/:id", type: "ppr" as const },
-    ];
-    const out = formatBuildReport(rows);
-    const legend = out.split("\n").filter((line) => /^ {2}[○●◐ƒ] {2}\(/.test(line));
-    expect(legend.map((line) => line.trim().slice(0, 1))).toEqual(["○", "●", "◐", "ƒ"]);
-    expect(out).toContain("(uses generateStaticParams)");
-    expect(formatBuildReport(rows, "pages")).toContain("(uses getStaticProps)");
-  });
-
-  it("does not print unknown note when no unknown routes", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows)).not.toContain("could not be classified");
-  });
-
-  it("prints explanatory note when unknown routes are present", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/about", type: "unknown" as const },
-    ];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("?  (Unknown)");
-    expect(out).toContain("could not be classified");
-    expect(out).toContain("future release");
-  });
-
-  it("produces the full expected format for a mixed set of routes", () => {
-    // rows are pre-sorted by path (as buildReportRows would produce)
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/api/posts", type: "api" as const },
-      { pattern: "/blog/:slug", type: "isr" as const, revalidate: 60 },
-      { pattern: "/dashboard", type: "ssr" as const },
-    ];
-    const out = formatBuildReport(rows, "pages");
-    expect(out.split("\n").map((line) => line.trimEnd())).toEqual([
-      "  Route (pages)",
-      "  ┌ ○ /",
-      "  ├ ƒ /api/posts",
-      "  ├ ○ /blog/[slug]  (60s)",
-      "  └ ƒ /dashboard",
-      "",
-      "  ○  (Static)   prerendered as static content",
-      "  ƒ  (Dynamic)  server-rendered on demand",
+    const out = formatBuildReport({
+      app: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/dash"),
+        reportRow("/docs/[slug]", { isSSG: true }),
+        reportRow("/shell/[id]", {
+          isRoutePPREnabled: true,
+          isStatic: true,
+          isSSG: true,
+          hasPostponed: true,
+        }),
+      ],
+    });
+    const legend = out.split("\n").filter((line) => /^[○●◐ƒ] {2}\(/.test(line));
+    expect(legend).toEqual([
+      "○  (Static)             prerendered as static content",
+      "●  (SSG)                prerendered as static HTML (uses generateStaticParams)",
+      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+      "ƒ  (Dynamic)            server-rendered on demand",
     ]);
+  });
+
+  it("prints a page with generated paths as their header, with a Next.js-style preview", () => {
+    const ssg = (paths: string[]): Partial<ReportPageInfo> => ({
+      isSSG: true,
+      ssgPageRoutes: paths,
+    });
+    const out = formatBuildReport({
+      app: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/blog/[slug]", ssg(["/blog/a", "/blog/b", "/blog/c", "/blog/d", "/blog/e"])),
+        reportRow("/docs/[slug]", ssg(["/a", "/b", "/c", "/d"])),
+      ],
+    });
+
+    expect(out.split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /",
+      "├   /blog/[slug]",
+      "│ ├ ● /blog/a",
+      "│ ├ ● /blog/b",
+      "│ ├ ● /blog/c",
+      "│ └ ● [+2 more paths]",
+      "└   /docs/[slug]",
+      "  ├ ● /a",
+      "  ├ ● /b",
+      "  ├ ● /c",
+      "  └ ● /d",
+      "",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
+      "",
+    ]);
+  });
+
+  it("prints a generated path with its own symbol and cache columns", () => {
+    const row: RouteRow = {
+      ...reportRow("/blog/[slug]", {
+        isSSG: true,
+        ssgPageRoutes: ["/blog/a", "/blog/b"],
+        initialCacheControl: { revalidate: 60, expire: 31536000 },
+      }),
+      pathInfos: new Map([
+        [
+          "/blog/a",
+          {
+            isStatic: false,
+            isSSG: true,
+            isRoutePPREnabled: false,
+            ssgPageRoutes: null,
+            initialCacheControl: { revalidate: 60, expire: 31536000 },
+          },
+        ],
+      ]),
+    };
+    expect(formatBuildReport({ app: [row] }).split("\n").slice(0, 4)).toEqual([
+      "Route (app)       Revalidate  Expire",
+      "─   /blog/[slug]          1m      1y",
+      "  ├ ● /blog/a             1m      1y",
+      // A path without info of its own takes the page's symbol, and no columns.
+      "  └ ● /blog/b",
+    ]);
+  });
+
+  it("prints an ƒ row before a page whose generated paths partly turned dynamic", () => {
+    const out = formatBuildReport({
+      app: [
+        {
+          ...reportRow("/blog/[slug]", { isSSG: true, ssgPageRoutes: ["/blog/a"] }),
+          hasGSPAndRevalidateZero: true,
+        },
+      ],
+    });
+    expect(out.split("\n").slice(0, 4)).toEqual([
+      "Route (app)",
+      "─ ƒ /blog/[slug]",
+      "─   /blog/[slug]",
+      "  └ ● /blog/a",
+    ]);
+    expect(out).toContain("ƒ  (Dynamic)  server-rendered on demand");
   });
 });
 
@@ -991,7 +1111,7 @@ describe("detectRequestTimeApiUsage", () => {
   });
 });
 
-describe("buildReportRows with prerender details", () => {
+describe("buildReportRows from the build's prerender results", () => {
   let tmpRoot: string;
 
   afterEach(async () => {
@@ -1010,55 +1130,95 @@ describe("buildReportRows with prerender details", () => {
     return appRouter(appDir);
   }
 
-  it("reports an unclassified route as dynamic when its page or layout reads request data", async () => {
-    const appRoutes = await appRoutesFor({
-      "layout.tsx": "export default function Root({ children }) { return children; }",
-      "page.tsx": "export default function Home() { return null; }",
-      "account/page.tsx": `import { cookies } from "next/headers";\nexport default async function Account() { await cookies(); return null; }`,
-      "search/page.tsx": "export default function Search({ searchParams }) { return null; }",
-      "admin/layout.tsx": `import { headers } from "next/headers";\nexport default function Admin({ children }) { return children; }`,
-      "admin/page.tsx": "export default function AdminHome() { return null; }",
-    });
-    const rows = buildReportRows({ appRoutes });
-    const typeOf = (pattern: string) => rows.find((row) => row.pattern === pattern)?.type;
-
-    expect(typeOf("/")).toBe("unknown");
-    expect(typeOf("/account")).toBe("ssr");
-    expect(typeOf("/search")).toBe("ssr");
-    expect(typeOf("/admin")).toBe("ssr");
+  const rendered = (route: string, extra: object = {}) => ({
+    route,
+    status: "rendered" as const,
+    outputFiles: [],
+    revalidate: false as const,
+    router: "app" as const,
+    ...extra,
   });
 
-  it("lists the paths the prerender generated for a dynamic route", async () => {
+  const ROOT_LAYOUT = "export default function Root({ children }) { return children; }";
+  const BLOG_WITH_PARAMS =
+    "export function generateStaticParams() { return []; }\nexport default function Post() { return null; }";
+
+  it("prints the paths a dynamic route generated, with their Revalidate and Expire", async () => {
     const appRoutes = await appRoutesFor({
-      "layout.tsx": "export default function Root({ children }) { return children; }",
-      "blog/[slug]/page.tsx":
-        "export function generateStaticParams() { return []; }\nexport default function Post() { return null; }",
+      "layout.tsx": ROOT_LAYOUT,
+      "page.tsx": "export default function Home() { return null; }",
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
     });
-    const rendered = (route: string, extra: object = {}) => ({
-      route,
-      status: "rendered" as const,
-      outputFiles: [],
-      revalidate: false as const,
-      router: "app" as const,
-      ...extra,
+    const isr = { revalidate: 60 };
+    const rows = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [
+          rendered("/"),
+          ...["a", "b", "c", "d", "e"].map((slug) =>
+            rendered("/blog/:slug", { path: `/blog/${slug}`, ...isr }),
+          ),
+        ],
+      },
+    });
+
+    expect(formatBuildReport({ app: rows }).split("\n")).toEqual([
+      "Route (app)            Revalidate  Expire",
+      "┌ ○ /",
+      "├ ○ /_not-found",
+      "└   /blog/[slug]               1m      1y",
+      "  ├ ● /blog/a                  1m      1y",
+      "  ├ ● /blog/b                  1m      1y",
+      "  ├ ● /blog/c                  1m      1y",
+      "  └ ● [+2 more paths]",
+      "",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
+      "",
+    ]);
+  });
+
+  it("prints a route whose generated paths partly turned dynamic as Next.js does", async () => {
+    // packages/next/src/build/index.ts drops a generated path whose render
+    // reached revalidate 0 from the page's list, and marks the page
+    // hasGSPAndRevalidateZero while other paths stayed static.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
     });
     const rows = buildReportRows({
       appRoutes,
       prerenderResult: {
         routes: [
           rendered("/blog/:slug", { path: "/blog/a" }),
-          rendered("/blog/:slug", { path: "/blog/b" }),
-          rendered("/blog/:slug", { path: "/blog/[slug]", fallback: true }),
+          { route: "/blog/:slug", status: "skipped", reason: "dynamic", path: "/blog/b" },
         ],
       },
     });
 
-    expect(rows.find((row) => row.pattern === "/blog/:slug")).toEqual({
-      pattern: "/blog/:slug",
-      type: "static",
-      revalidate: undefined,
-      prerenderedPaths: ["/blog/a", "/blog/b"],
+    expect(formatBuildReport({ app: rows }).split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /_not-found",
+      "└ ƒ /blog/[slug]",
+      "└   /blog/[slug]",
+      "  └ ● /blog/a",
+      "",
+      "",
+      "○  (Static)   prerendered as static content",
+      "●  (SSG)      prerendered as static HTML (uses generateStaticParams)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+
+    // When every generated path turned dynamic, the page is dynamic.
+    const allDynamic = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [{ route: "/blog/:slug", status: "skipped", reason: "dynamic", path: "/blog/b" }],
+      },
     });
+    expect(formatBuildReport({ app: allDynamic })).toMatch(/^└ ƒ \/blog\/\[slug\]$/m);
   });
 
   it("reports a route whose Cache Components shell postponed as a partial prerender", async () => {
@@ -1066,79 +1226,116 @@ describe("buildReportRows with prerender details", () => {
     // "◐ /[dyn]" for a dynamic route without generateStaticParams, whose
     // fallback shell postpones, and "○" for the static pages beside it.
     const appRoutes = await appRoutesFor({
-      "layout.tsx": "export default function Root({ children }) { return children; }",
+      "layout.tsx": ROOT_LAYOUT,
       "server/page.tsx": "export default function Server() { return null; }",
       "[dyn]/page.tsx": "export default function Dyn() { return null; }",
       "partial/page.tsx": "export default function Partial() { return null; }",
+      "empty/page.tsx": "export default function Empty() { return null; }",
     });
     const rows = buildReportRows({
       appRoutes,
+      cacheComponents: true,
       prerenderResult: {
         routes: [
-          {
-            route: "/server",
-            status: "rendered",
-            outputFiles: [],
-            revalidate: false,
-            router: "app",
-          },
-          {
-            route: "/:dyn",
-            status: "rendered",
-            outputFiles: [],
-            revalidate: false,
-            router: "app",
-            path: "/[dyn]",
-            fallback: true,
-          },
-          {
-            route: "/partial",
-            status: "skipped",
-            reason: "dynamic",
-            postponedShell: {} as never,
-          },
+          rendered("/server"),
+          rendered("/:dyn", { path: "/[dyn]", fallback: true }),
+          { route: "/partial", status: "skipped", reason: "dynamic", postponedShell: {} as never },
+          { route: "/empty", status: "skipped", reason: "dynamic" },
         ],
       },
     });
-    const typeOf = (pattern: string) => rows.find((row) => row.pattern === pattern)?.type;
+    const out = formatBuildReport({ app: rows });
 
-    expect(typeOf("/server")).toBe("static");
-    expect(typeOf("/:dyn")).toBe("ppr");
-    expect(typeOf("/partial")).toBe("ppr");
-    const out = formatBuildReport(rows);
-    expect(out).toContain("○ /server");
-    expect(out).toContain("◐ /[dyn]");
+    expect(out).toMatch(/^[┌├└─] ○ \/server$/m);
+    expect(out).toMatch(/^[┌├└─] ◐ \/\[dyn\]$/m);
+    expect(out).toMatch(/^[┌├└─] ◐ \/partial$/m);
+    // A shell that rendered nothing static is on demand.
+    expect(out).toMatch(/^[┌├└─] ƒ \/empty$/m);
+    expect(out).toContain(
+      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+    );
+  });
+
+  it("classifies a route without prerender results from its source", async () => {
+    // A build without a prerender phase has no results: a page is listed from
+    // its segment config and the request-time APIs its page or layouts read.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "page.tsx": "export default function Home() { return null; }",
+      "account/page.tsx": `import { cookies } from "next/headers";\nexport default async function Account() { await cookies(); return null; }`,
+      "search/page.tsx": "export default function Search({ searchParams }) { return null; }",
+      "admin/layout.tsx": `import { headers } from "next/headers";\nexport default function Admin({ children }) { return children; }`,
+      "admin/page.tsx": "export default function AdminHome() { return null; }",
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
+      "forced/[slug]/page.tsx": `export const dynamic = "force-dynamic";\n${BLOG_WITH_PARAMS}`,
+      "item/[id]/page.tsx": "export default function Item() { return null; }",
+      "isr/page.tsx":
+        "export const revalidate = 120;\nexport default function Isr() { return null; }",
+    });
+    const rows = buildReportRows({ appRoutes });
+    const lineOf = (page: string) =>
+      formatBuildReport({ app: rows })
+        .split("\n")
+        .find((line) => line.slice(4).split(/ {2,}/)[0] === page);
+
+    expect(lineOf("/")?.slice(2, 3)).toBe("○");
+    expect(lineOf("/account")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/search")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/admin")?.slice(2, 3)).toBe("ƒ");
+    // generateStaticParams, its paths unknown without a prerender.
+    expect(lineOf("/blog/[slug]")?.slice(2, 3)).toBe("●");
+    expect(lineOf("/forced/[slug]")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/item/[id]")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/isr")?.split(/ {2,}/).slice(1)).toEqual(["2m", "1y"]);
   });
 });
 
-describe("formatBuildReport with generated paths", () => {
-  it("prints a static route with generated paths as SSG with a Next.js-style preview", () => {
-    const out = formatBuildReport([
-      { pattern: "/", type: "static" },
-      {
-        pattern: "/blog/:slug",
-        type: "static",
-        prerenderedPaths: ["/blog/a", "/blog/b", "/blog/c", "/blog/d", "/blog/e"],
-      },
-      { pattern: "/docs/:slug", type: "static", prerenderedPaths: ["/a", "/b", "/c", "/d"] },
-    ]);
+describe("printBuildReport prints Next.js's built-in pages", () => {
+  let tmpRoot: string;
 
-    expect(out.split("\n").map((line) => line.trimEnd())).toEqual([
-      "  Route (app)",
-      "  ┌ ○ /",
-      "  ├ ● /blog/[slug]",
-      "  │ ├ /blog/a",
-      "  │ ├ /blog/b",
-      "  │ ├ /blog/c",
-      "  │ └ [+2 more paths]",
-      "  └ ● /docs/[slug]",
-      "    ├ /a",
-      "    ├ /b",
-      "    ├ /c",
-      "    └ /d",
+  afterEach(async () => {
+    invalidateRouteCache(path.join(tmpRoot, "pages"));
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("lists a Pages-only build's /404 and its custom /_app", async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-builtins-"));
+    const pagesDir = path.join(tmpRoot, "pages");
+    await fs.mkdir(pagesDir, { recursive: true });
+    await fs.writeFile(
+      path.join(pagesDir, "index.tsx"),
+      "export default function Page() { return <div>home</div>; }",
+    );
+    await fs.writeFile(
+      path.join(pagesDir, "_app.tsx"),
+      "export default function App({ Component, pageProps }) { return <Component {...pageProps} />; }",
+    );
+
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (msg: string) => lines.push(msg);
+    try {
+      invalidateRouteCache(pagesDir);
+      await printBuildReport({
+        root: tmpRoot,
+        pageExtensions: ["tsx", "ts", "jsx", "js"],
+        hasMiddleware: true,
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(lines.join("\n").split("\n")).toEqual([
       "",
-      "  ○  (Static)  prerendered as static content",
-      "  ●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
+      "Route (pages)",
+      "┌ ○ /",
+      "├   /_app",
+      "└ ○ /404",
+      "",
+      "ƒ Proxy (Middleware)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "",
     ]);
   });
 });

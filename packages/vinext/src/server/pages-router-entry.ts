@@ -30,6 +30,7 @@ import { notFoundResponse } from "./http-error-responses.js";
 import { isSrvxAbsoluteFormTarget } from "./srvx-request-target.js";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 
 // @ts-expect-error -- virtual modules resolved by vinext at build time
 import { __ensureInstrumentation as ensureRequestStageInstrumentation } from "virtual:vinext-pages-request-entry";
@@ -140,6 +141,8 @@ export default {
     // Nitro's Node server takes request.url's origin from an absolute-form
     // request target, which `vinext start` 404s before routing.
     if (isSrvxAbsoluteFormTarget(request)) return Promise.resolve(notFoundResponse());
+    const skewed = maybeGetSkewProtectionResponse(request, env, ctx);
+    if (skewed) return skewed;
     // Node hosts such as srvx keep a fragment sent on the request line. The
     // request stage canonicalizes the pathname after CDN validation, which
     // receives the request as sent.

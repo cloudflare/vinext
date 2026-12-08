@@ -110,6 +110,10 @@
       "types": "./dist/server/prerendered-pages-entries.d.ts",
       "import": "./dist/server/prerendered-pages-entries.js"
     },
+    "./internal/server/skew-protection": {
+      "types": "./dist/server/skew-protection.d.ts",
+      "import": "./dist/server/skew-protection.js"
+    },
     "./internal/server/seed-cache": {
       "types": "./dist/server/seed-cache.d.ts",
       "import": "./dist/server/seed-cache.js"

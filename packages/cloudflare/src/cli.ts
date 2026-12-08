@@ -83,6 +83,9 @@ async function deployCommand(): Promise<void> {
     tprCoverage: parsed.tprCoverage,
     tprLimit: parsed.tprLimit,
     tprWindow: parsed.tprWindow,
+    skewProtection: parsed.skewProtection,
+    skewProtectionMaxVersions: parsed.skewProtectionMaxVersions,
+    skewProtectionMaxAgeDays: parsed.skewProtectionMaxAgeDays,
   });
 }
 

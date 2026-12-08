@@ -25,7 +25,18 @@ const layout =
   "export default function Layout({ children }: { children: React.ReactNode }) { return children; }\n";
 const page = "export default async function Page() { return null; }\n";
 
-async function allowedToBlock(files: Record<string, string>, pattern: string): Promise<boolean> {
+// The ESM lines of an MDX source, as utils/mdx-scan.ts's reader keeps them.
+const readMdxEsm = (source: string) =>
+  source
+    .split("\n")
+    .filter((line) => /^(?:import|export)\s/.test(line))
+    .join("\n");
+
+async function allowedToBlock(
+  files: Record<string, string>,
+  pattern: string,
+  mdxReader: ((source: string) => string) | null = null,
+): Promise<boolean> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-blocking-shell-"));
   try {
     for (const [file, code] of Object.entries(files)) {
@@ -33,11 +44,11 @@ async function allowedToBlock(files: Record<string, string>, pattern: string): P
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, code);
     }
-    const route = (await appRouter(path.join(root, "app"))).find(
+    const route = (await appRouter(path.join(root, "app"), ["tsx", "mdx"])).find(
       (candidate) => candidate.pattern === pattern,
     );
     if (!route) throw new Error(`no route ${pattern}`);
-    return isAppPageRouteAllowedToBlock(route);
+    return isAppPageRouteAllowedToBlock(route, mdxReader);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -82,6 +93,16 @@ describe("isAppPageRouteAllowedToBlock", () => {
         "/blocking",
       ),
     ).toBe(false);
+  });
+
+  it("reads an MDX page's `instant` from its ESM", async () => {
+    const files = {
+      "layout.tsx": layout,
+      "blocking/page.mdx": "export const instant = false\n\n# Blocking\n",
+    };
+    expect(await allowedToBlock(files, "/blocking", readMdxEsm)).toBe(true);
+    // Without the MDX parser, which an MDX page can't build without either.
+    expect(await allowedToBlock(files, "/blocking")).toBe(false);
   });
 
   it("lets a parallel slot's `instant = false` allow blocking", async () => {

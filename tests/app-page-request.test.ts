@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { revalidatePath } from "../packages/vinext/src/shims/cache.js";
 import { resolveAppPageSpecialError } from "../packages/vinext/src/server/app-page-execution.js";
 import {
+  assertAppPageStaticParamsNotEmpty,
   buildAppPageElement,
   resolveAppPageActionRerenderTarget,
   resolveAppPageIntercept,
@@ -2009,5 +2010,71 @@ describe("resolveAppPageClosedParamNames", () => {
     expect(
       resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false, ...config }),
     ).toEqual([]);
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/empty-generate-static-params (dev
+// redbox) and build/static-paths/app.ts:739-819, which throws the
+// compiler-injected `__next_create_empty_gsp_error` of the first generator
+// that returns no result for a parent combination.
+describe("assertAppPageStaticParamsNotEmpty", () => {
+  const anchored = (name: string) => () => {
+    const error = new Error("When using Cache Components");
+    error.name = name;
+    return error;
+  };
+  const check = (options: Parameters<typeof resolveAppPageGenerateStaticParamsSources>[0]) =>
+    assertAppPageStaticParamsNotEmpty({
+      generateStaticParams: resolveAppPageGenerateStaticParamsSources(options),
+      routePattern: "/:lang/:slug",
+    });
+
+  it("throws the page's own anchored error for an empty result", async () => {
+    await expect(
+      check({
+        page: {
+          generateStaticParams: async () => [],
+          __next_create_empty_gsp_error: anchored("PageError"),
+        } as never,
+        routeSegments: ["[slug]"],
+      }),
+    ).rejects.toMatchObject({ name: "PageError" });
+  });
+
+  it("names the child whose result is empty for one of its parents", async () => {
+    await expect(
+      check({
+        layouts: [
+          {
+            generateStaticParams: async () => [{ lang: "en" }, { lang: "de" }],
+            __next_create_empty_gsp_error: anchored("LayoutError"),
+          } as never,
+        ],
+        layoutTreePositions: [1],
+        page: {
+          generateStaticParams: async ({ params }: { params: Record<string, unknown> }) =>
+            params.lang === "de" ? [] : [{ slug: "a" }],
+          __next_create_empty_gsp_error: anchored("PageError"),
+        } as never,
+        routeSegments: ["[lang]", "[slug]"],
+      }),
+    ).rejects.toMatchObject({ name: "PageError" });
+  });
+
+  it("throws Next.js's message when the segment has no factory", async () => {
+    await expect(
+      check({ page: { generateStaticParams: async () => [] }, routeSegments: ["[slug]"] }),
+    ).rejects.toThrow(
+      "When using Cache Components, all `generateStaticParams` functions must return at least one result.",
+    );
+  });
+
+  it("passes generators that each return a result", async () => {
+    await expect(
+      check({
+        page: { generateStaticParams: async () => [{ slug: "a" }] },
+        routeSegments: ["[slug]"],
+      }),
+    ).resolves.toBeUndefined();
   });
 });

@@ -15,6 +15,7 @@ import {
   type StagedRenderingController,
 } from "./internal/staged-rendering.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { getCurrentRootParams } from "./root-params.js";
 
 function hasParamProperty<T extends Record<string, unknown>>(obj: T, prop: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(obj, prop);
@@ -184,12 +185,11 @@ function createVaryingParams<T extends Record<string, unknown>>(
  * their data kind's stage, as Next.js's `createStagedRenderParamsImpl`
  * (server/request/params.ts:546-590, v16.4.6) and
  * `createStagedRenderSearchParams` (server/request/search-params.ts:324-345)
- * do: search params at `runtimeUrlData`, after the static stage the client
- * caches; params at `staticUrlData.static`, inside it; no params at once.
- * Next.js also moves fallback params (not from `generateStaticParams`) to
- * `runtimeUrlData`; a request render here doesn't know which params those are,
- * and the client keys the static stage by URL, so they stay in it. Null
- * when nothing waits. Synchronous access still reads the values at once.
+ * do: search params, and params the build left to the route's fallback
+ * shell for this path (`stagedFallbackParams`), at `runtimeUrlData`, after the
+ * static stage the client caches; other params at `staticUrlData.static`,
+ * inside it; no params at once. Null when nothing waits. Synchronous access
+ * still reads the values at once.
  */
 function createStagedParamsPromise<T extends Record<string, unknown>>(
   stagedRendering: StagedRenderingController,
@@ -197,7 +197,14 @@ function createStagedParamsPromise<T extends Record<string, unknown>>(
   /** The plain values: `value` may be a vary proxy, whose enumeration records. */
   plain: Record<string, unknown>,
   options: ThenableParamsOptions | undefined,
+  /** Whether the render is a runtime prerender (a runtime prefetch). */
+  isRuntimePrerender = false,
+  /** The request store's `stagedFallbackParams`. */
+  stagedFallbackParams: ReadonlySet<string> | null = null,
 ): Promise<T> | null {
+  if (isRuntimePrerender) {
+    return createRuntimePrerenderParamsPromise(stagedRendering, value, plain, options);
+  }
   if (options?.isSearchParams) {
     return stagedRendering.delayUntilStage(
       RENDER_STAGES_BY_DATA_KIND.runtimeUrlData,
@@ -205,12 +212,53 @@ function createStagedParamsPromise<T extends Record<string, unknown>>(
       value,
     );
   }
-  if (Object.keys(plain).length === 0) return null;
+  const names = Object.keys(plain);
+  if (names.length === 0) return null;
+  if (stagedFallbackParams && names.some((name) => stagedFallbackParams.has(name))) {
+    return stagedRendering.delayUntilStage(
+      RENDER_STAGES_BY_DATA_KIND.runtimeUrlData,
+      "params",
+      value,
+    );
+  }
   return stagedRendering.delayUntilStage(
     RENDER_STAGES_BY_DATA_KIND.staticUrlData.static,
     "params",
     value,
   );
+}
+
+/**
+ * In a runtime prerender, as Next.js's `createRuntimePrerenderParams`
+ * (server/request/params.ts:410-459, v16.4.6) and
+ * `createRuntimePrerenderSearchParams` (search-params.ts:237-274): params
+ * and search params resolve at `runtimeUrlData`, so the session shell before
+ * it is the same for every URL of the route. Root params, which a shell may
+ * hold, and no params resolve at once. A render that ends before
+ * `runtimeUrlData` (an App Shell) leaves them to a hole.
+ */
+function createRuntimePrerenderParamsPromise<T extends Record<string, unknown>>(
+  stagedRendering: StagedRenderingController,
+  value: T,
+  plain: Record<string, unknown>,
+  options: ThenableParamsOptions | undefined,
+): Promise<T> | null {
+  const isSearchParams = options?.isSearchParams === true;
+  if (!isSearchParams) {
+    const names = Object.keys(plain);
+    if (names.length === 0) return null;
+    const rootParams = getCurrentRootParams();
+    if (rootParams && names.every((name) => Object.hasOwn(rootParams, name))) return null;
+  }
+  const stage = RENDER_STAGES_BY_DATA_KIND.runtimeUrlData;
+  if (stagedRendering.finalStage !== null && stagedRendering.finalStage < stage) {
+    const shellState = getPprFallbackShellState();
+    const expression = isSearchParams ? "`searchParams`" : "`params`";
+    return shellState
+      ? createPprFallbackShellSuspensePromiseForState<T>(shellState, expression)
+      : new Promise<T>(() => {});
+  }
+  return stagedRendering.delayUntilStage(stage, isSearchParams ? "searchParams" : "params", value);
 }
 
 function createThenableParams<T extends Record<string, unknown>>(
@@ -303,12 +351,22 @@ function createThenableParams<T extends Record<string, unknown>>(
   let stagedPromise: { controller: object; promise: Promise<T> | null } | null = null;
   function getAwaitedPromise(): Promise<T> {
     const store = workUnitAsyncStorage.getStore();
-    const stagedRendering = store?.type === "request" ? store.stagedRendering : null;
+    const stagedRendering =
+      store?.type === "request" || store?.type === "prerender-runtime"
+        ? store.stagedRendering
+        : null;
     if (!stagedRendering) return promise;
     if (stagedPromise?.controller !== stagedRendering) {
       stagedPromise = {
         controller: stagedRendering,
-        promise: createStagedParamsPromise(stagedRendering, resolvedParams, plain, options),
+        promise: createStagedParamsPromise(
+          stagedRendering,
+          resolvedParams,
+          plain,
+          options,
+          store?.type === "prerender-runtime",
+          store?.type === "request" ? (store.stagedFallbackParams ?? null) : null,
+        ),
       };
     }
     return stagedPromise.promise ?? promise;

@@ -378,14 +378,19 @@ function readInstantConfig(
 }
 
 /**
- * A segment's `instant` export: false, another value, or none. An unreadable
- * source exports none.
+ * A segment's `instant` export: false, another value, or none. An MDX
+ * segment's is read from its ESM. An unreadable source exports none, as does
+ * an MDX one without the MDX parser, which can't build either.
  */
-function readSegmentInstant(filePath: string | null | undefined): "false" | "set" | null {
+function readSegmentInstant(
+  filePath: string | null | undefined,
+  readMdxEsm: ((source: string) => string) | null,
+): "false" | "set" | null {
   if (!filePath) return null;
   let code: string;
   try {
     code = fs.readFileSync(filePath, "utf8");
+    if (filePath.toLowerCase().endsWith(".mdx")) code = readMdxEsm?.(code) ?? "";
   } catch {
     return null;
   }
@@ -402,17 +407,20 @@ function readSegmentInstant(filePath: string | null | undefined): "false" | "set
  * looks at its children and parallel slots, any of which may allow it. So a
  * page's `instant = false` under a layout's `instant = true` still requires
  * the shell (test/e2e/app-dir/instant-validation-static-shells).
- *
- * MDX segments are read as exporting no `instant`.
  */
-export function isAppPageRouteAllowedToBlock(route: AppRoute): boolean {
+export function isAppPageRouteAllowedToBlock(
+  route: AppRoute,
+  readMdxEsm: ((source: string) => string) | null,
+): boolean {
+  const readSegment = (filePath: string | null | undefined) =>
+    readSegmentInstant(filePath, readMdxEsm);
   const slotChainAllows = (slot: AppRoute["parallelSlots"][number]): boolean => {
     for (const filePath of [
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
       slot.pagePath ?? slot.defaultPath,
     ]) {
-      const instant = readSegmentInstant(filePath);
+      const instant = readSegment(filePath);
       if (instant !== null) return instant === "false";
     }
     return false;
@@ -420,10 +428,10 @@ export function isAppPageRouteAllowedToBlock(route: AppRoute): boolean {
   const innermost = route.layouts.length - 1;
   const fromLayout = (index: number): boolean => {
     if (index > innermost) {
-      const instant = readSegmentInstant(route.pagePath);
+      const instant = readSegment(route.pagePath);
       return instant === "false";
     }
-    const instant = readSegmentInstant(route.layouts[index]);
+    const instant = readSegment(route.layouts[index]);
     if (instant !== null) return instant === "false";
     if (fromLayout(index + 1)) return true;
     return route.parallelSlots.some(

@@ -99,6 +99,7 @@ import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js"
 import type { AppPageFallbackRouteHead, AppPagePreparedRouteHead } from "./app-page-head.js";
 import {
   type AppPageInterceptState,
+  assertAppPageStaticParamsNotEmpty,
   buildAppPageElement,
   checkAppPageRouteDynamicParams,
   markInterceptionSourceRender,
@@ -478,6 +479,8 @@ function resolveAppPageRouteBoundaryModule(
 
 export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
   beginFinalRender(state: AppPagePprState): void;
+  /** The final render's task boundary: leaves what is still pending out (see ppr-fallback-shell.ts). */
+  cutOffFinalRender?(state: AppPagePprState, isComplete: () => boolean): void;
   getState(): AppPagePprState | null;
   run<T>(shell: NonNullable<DispatchAppPageOptions<TRoute>["pprFallbackShell"]>, fn: () => T): T;
   /** Run a shell's one render, which stops at its holes once its caches settle. */
@@ -1547,8 +1550,26 @@ async function resolveStaticShellFallbackParamNames<TRoute extends AppPageDispat
   rootParamNames: ReadonlySet<string>,
   isGeneratedPath: boolean,
 ): Promise<string[]> {
+  return (await resolveFallbackShellParams(options, rootParamNames, isGeneratedPath))
+    .fallbackParamNames;
+}
+
+/**
+ * The fallback shell a path the build didn't generate falls under: its
+ * fallback params, and the generated params it was derived from.
+ */
+async function resolveFallbackShellParams<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  rootParamNames: ReadonlySet<string>,
+  isGeneratedPath: boolean,
+): Promise<{
+  fallbackParamNames: string[];
+  params: AppPageParams;
+  staticParams: readonly Record<string, unknown>[];
+}> {
   const route = options.route as TRoute & ParamMatchingRoute;
-  if (isGeneratedPath || route.params.length === 0) return [];
+  const none = { fallbackParamNames: [], params: options.params, staticParams: [] };
+  if (isGeneratedPath || route.params.length === 0) return none;
   const { hasGeneratedStaticParamsFor, resolveAppPageGeneratedStaticParams } =
     await loadAppPageRequest();
   const params = options.staticParamsValidationParams ?? options.params;
@@ -1568,7 +1589,7 @@ async function resolveStaticShellFallbackParamNames<TRoute extends AppPageDispat
     }),
   );
   // A generated path has its own prerender, rendered with its params.
-  if (generated?.isGenerated) return [];
+  if (generated?.isGenerated) return none;
   const staticParams = generated?.staticParams ?? [];
   const knownParamNames: string[] = [];
   // Root params stay concrete, so only the others are matched against the
@@ -1578,9 +1599,120 @@ async function resolveStaticShellFallbackParamNames<TRoute extends AppPageDispat
     if (!hasGeneratedStaticParamsFor(params, staticParams, [...knownParamNames, name])) break;
     knownParamNames.push(name);
   }
-  return route.params.filter(
-    (name) => !rootParamNames.has(name) && !knownParamNames.includes(name),
+  return {
+    fallbackParamNames: route.params.filter(
+      (name) => !rootParamNames.has(name) && !knownParamNames.includes(name),
+    ),
+    params,
+    staticParams,
+  };
+}
+
+/**
+ * The params of a staged render that resolve after its static stage, as
+ * Next.js's `getStagedFallbackParams` (server/request/fallback-params.ts:56-86,
+ * v16.4.6): the fallback shell's fallback params, less those that can still
+ * be prerendered (`remainingPrerenderableParams`, build/static-paths/app.ts:
+ * 437-466, 1049-1062) when the shell may be empty (`throwOnEmptyStaticShell`
+ * false, app.ts:557-636). A param stays prerenderable while generateStaticParams
+ * produced it or `unstable_paramMatching` makes it `blocking` or `fallback`
+ * (or a later param does), up to the first one that isn't. The shell may be
+ * empty when a generated path extends it, or when an explicit `fallback`
+ * boundary above it already validated a shell; the shell starting at that
+ * boundary must not be. Next.js also lets a shell with more fallback params
+ * than another at the same node be empty; vinext derives one shell per node,
+ * so that case doesn't arise.
+ */
+async function resolveStagedFallbackParamNames<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  rootParamNames: ReadonlySet<string>,
+  isGeneratedPath: boolean,
+  paramMatching: ParamMatching | null,
+): Promise<string[]> {
+  const { fallbackParamNames, params, staticParams } = await resolveFallbackShellParams(
+    options,
+    rootParamNames,
+    isGeneratedPath,
   );
+  return selectStagedFallbackParamNames({
+    fallbackParamNames,
+    paramMatching,
+    params,
+    routeParamNames: (options.route as TRoute & ParamMatchingRoute).params,
+    staticParams,
+  });
+}
+
+/** The pure part of resolveStagedFallbackParamNames, exported for its tests. */
+export function selectStagedFallbackParamNames(input: {
+  fallbackParamNames: readonly string[];
+  paramMatching: ParamMatching | null;
+  params: AppPageParams;
+  routeParamNames: readonly string[];
+  staticParams: readonly Record<string, unknown>[];
+}): string[] {
+  const { fallbackParamNames, paramMatching, params, routeParamNames, staticParams } = input;
+  if (fallbackParamNames.length === 0) return [];
+  const fallback = new Set(fallbackParamNames);
+  const knownParamNames = routeParamNames.filter((name) => !fallback.has(name));
+
+  // remainingPrerenderableParams (app.ts:437-466, 1028-1062).
+  const generatedParamNames = new Set(staticParams.flatMap((entry) => Object.keys(entry)));
+  let lastConfiguredIndex = -1;
+  for (const [index, name] of routeParamNames.entries()) {
+    const mode = paramMatching?.[name];
+    if (mode === "blocking" || mode === "fallback") lastConfiguredIndex = index;
+  }
+  const remaining: string[] = [];
+  for (const [index, name] of routeParamNames.entries()) {
+    if (!fallback.has(name)) continue;
+    const mode = paramMatching?.[name];
+    const isPrerenderable =
+      mode === "blocking" ||
+      mode === "fallback" ||
+      (mode === undefined && (index < lastConfiguredIndex || generatedParamNames.has(name)));
+    if (!isPrerenderable) break;
+    remaining.push(name);
+  }
+  if (remaining.length === 0) return [...fallbackParamNames];
+
+  // throwOnEmptyStaticShell (app.ts:557-636).
+  const firstFallbackIndex = routeParamNames.indexOf(fallbackParamNames[0]!);
+  const explicitFallbackIndex = routeParamNames.findIndex(
+    (name) => paramMatching?.[name] === "fallback",
+  );
+  let throwOnEmptyStaticShell: boolean;
+  if (explicitFallbackIndex !== -1 && firstFallbackIndex === explicitFallbackIndex) {
+    throwOnEmptyStaticShell = true;
+  } else if (explicitFallbackIndex !== -1 && firstFallbackIndex > explicitFallbackIndex) {
+    throwOnEmptyStaticShell = false;
+  } else {
+    const nextParamName = routeParamNames[firstFallbackIndex]!;
+    const hasChildren = staticParams.some(
+      (entry) =>
+        Object.hasOwn(entry, nextParamName) &&
+        hasGeneratedStaticParamsForKnown(params, entry, knownParamNames),
+    );
+    throwOnEmptyStaticShell = !hasChildren;
+  }
+  if (throwOnEmptyStaticShell) return [...fallbackParamNames];
+  return fallbackParamNames.filter((name) => !remaining.includes(name));
+}
+
+function hasGeneratedStaticParamsForKnown(
+  params: AppPageParams,
+  entry: Record<string, unknown>,
+  knownParamNames: readonly string[],
+): boolean {
+  return knownParamNames.every((name) => {
+    const value = entry[name];
+    const requested = params[name];
+    return Array.isArray(requested)
+      ? Array.isArray(value) &&
+          value.length === requested.length &&
+          value.every((item, index) => String(item) === requested[index])
+      : value !== undefined && String(value) === requested;
+  });
 }
 
 /**
@@ -1882,6 +2014,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Like Next.js, an `ensureStatic = "navigation"` page is only ever served
   // from a full static prerender: no fallback shell, no resume, and an RSC
   // request reads the stored payload too.
+  if (options.pprRuntime !== undefined && !options.isProduction && route.isDynamic) {
+    // Next.js's dev server builds a Cache Components route's static paths
+    // for each request, so a generator that returns nothing fails it with
+    // the error the compiler pointed at the user's code
+    // (build/static-paths/app.ts:795, :812). The build checks it as it
+    // collects paths.
+    await assertAppPageStaticParamsNotEmpty({
+      generateStaticParams: options.generateStaticParams,
+      rootParamNames: route.rootParamNames ?? [],
+      routePattern: route.pattern,
+    });
+  }
   const isEnsureStaticNavigation =
     options.pprRuntime !== undefined && isEnsureStaticNavigationRoute(route);
   if (isEnsureStaticNavigation && !options.isProduction && route.isDynamic) {
@@ -3144,6 +3288,34 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     options.isProduction &&
     !isPrerender &&
     (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION;
+  // Next.js stages that render under Cache Components with
+  // `cachedNavigations` (app-render.tsx:3040, v16.4.6), and the initial
+  // payload of a document it renders dynamically, so the client caches its
+  // static stage while it hydrates (app-render.tsx:3892-4060, 2215-2216). A
+  // document resuming a stored shell sends that shell's payload instead.
+  const isDynamicDocumentRender =
+    !options.isRscRequest &&
+    options.isProduction &&
+    !isPrerender &&
+    options.pprRuntime !== undefined &&
+    options.pprFallbackShell === undefined &&
+    pprShellResume === undefined;
+  const stagesNavigation =
+    (isStreamedDynamicRscRequest || isDynamicDocumentRender) &&
+    String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) === "true" &&
+    options.isProgressiveActionRender !== true;
+  // Its params the build left to the route's fallback shell for this path
+  // resolve after the static stage, as Next.js's `stagedFallbackParams`
+  // (app-page-runtime.ts:1680-1705, v16.4.6: none for a prerendered path,
+  // else getStagedFallbackParams of the fallback prerender).
+  const stagedFallbackParamNames = stagesNavigation
+    ? await resolveStagedFallbackParamNames(
+        options,
+        new Set(Object.keys(options.rootParams ?? {})),
+        options.renderedConcreteUrlPaths?.has(options.cleanPathname) === true,
+        paramMatchingAdmission?.paramMatching ?? null,
+      )
+    : [];
   if (staticGeneration !== undefined) {
     getCdnCacheAdapter().captureStaticGeneration?.(
       staticGeneration === "static" && !isStreamedDynamicRscRequest,
@@ -3209,12 +3381,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // which Next.js answers from its own prerendered segments. Only a
     // production navigation's dynamic render is never stored.
     isDynamicRscRequest: isStreamedDynamicRscRequest,
-    // Next.js stages that render under Cache Components with
-    // `cachedNavigations` (app-render.tsx:3040, v16.4.6).
-    stagesNavigation:
-      isStreamedDynamicRscRequest &&
-      String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) === "true" &&
-      options.isProgressiveActionRender !== true,
+    stagesNavigation,
+    stagedFallbackParamNames,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.
@@ -3241,6 +3409,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           options.pprRuntime!.beginFinalRender(activeFallbackShellState);
         }
       : undefined,
+    cutOffPprFallbackShell:
+      activeFallbackShellState && options.pprRuntime?.cutOffFinalRender
+        ? (isComplete) => {
+            options.pprRuntime!.cutOffFinalRender!(activeFallbackShellState, isComplete);
+          }
+        : undefined,
     isPprFallbackShellPartial: activeFallbackShellState
       ? () => activeFallbackShellState.hasDynamicBoundary
       : undefined,
