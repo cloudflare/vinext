@@ -438,8 +438,7 @@ describe("conditional package exports", () => {
 // our production build, so dev must hand the same shape to the require().
 describe("CJS __importDefault(require()) of an ESM module", () => {
   let root: string;
-  let server: ViteDevServer;
-  let devBaseUrl: string;
+  let devHtml: Awaited<ReturnType<typeof fetchHtml>>;
   let prodServer: Server;
   let prodBaseUrl: string;
   let buildOutDir: string;
@@ -487,7 +486,15 @@ exports.InlineScript = InlineScript;
 `,
       ),
     ]);
-    ({ server, baseUrl: devBaseUrl } = await startFixtureServer(root));
+    // Fetch the dev page before building: the build sets NODE_ENV to
+    // "production" for the rest of the process, and the dev server would then
+    // pair React's development build with react-dom's production renderer.
+    const dev = await startFixtureServer(root);
+    try {
+      devHtml = await fetchHtml(dev.baseUrl, "/");
+    } finally {
+      await dev.server.close();
+    }
 
     const rscBundlePath = await buildAppFixture(root);
     buildOutDir = path.dirname(path.dirname(rscBundlePath));
@@ -506,7 +513,6 @@ exports.InlineScript = InlineScript;
   }, 120000);
 
   afterAll(async () => {
-    await server?.close();
     await new Promise<void>((resolve, reject) => {
       if (!prodServer) return resolve();
       prodServer.close((error) => (error ? reject(error) : resolve()));
@@ -516,12 +522,14 @@ exports.InlineScript = InlineScript;
   });
 
   it.each([
-    ["dev", () => devBaseUrl],
-    ["production", () => prodBaseUrl],
-  ])("renders next/script as the default export in %s", async (_mode, baseUrl) => {
-    const { res, html } = await fetchHtml(baseUrl(), "/");
+    ["dev", () => Promise.resolve(devHtml)],
+    ["production", () => fetchHtml(prodBaseUrl, "/")],
+  ])("renders next/script as the default export in %s", async (_mode, load) => {
+    const { res, html } = await load();
     expect(res.status).toBe(200);
     expect(visibleTextByTestId(html, "cjs-import-default")).toBe("page");
-    expect(html).toContain('window.__CJS_NEXT_SCRIPT = "ok"');
+    expect(html).toContain("cjs-next-script");
+    // The beforeInteractive script carries its body as a JSON string.
+    expect(html).toMatch(/window\.__CJS_NEXT_SCRIPT = (?:"ok"|\\"ok\\")/);
   });
 });
