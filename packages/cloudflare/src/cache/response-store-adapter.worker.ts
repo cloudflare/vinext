@@ -97,6 +97,8 @@ const ROUTE_REVALIDATOR_ID = "vinext:response";
 /** Leads the revalidator args of a page part whose render stores both parts. */
 const PAGE_PARTS_REVALIDATOR_ARG = "vinext:page-parts";
 const RESPONSE_STORE_KEY_PARAM = "__workers_response_store";
+/** A replay header name: replay headers are stored lowercase. */
+const SEGMENT_PREFETCH_HEADER = "next-router-segment-prefetch";
 const AGE_BASIS_HEADER = "X-Workers-Response-Store-Age-Basis";
 const STORED_WITHOUT_ETAG_HEADER = "X-Vinext-Response-Store-Without-ETag";
 const WARMUP_USER_AGENT = "vinext-cloudflare-cdn-warm";
@@ -379,19 +381,46 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
   };
 }
 
+/**
+ * The URL a stored invocation is keyed by. The Cache API ignores `Vary`, so the
+ * router headers that pick an RSC representation (`RSC`, `Next-Router-Prefetch`,
+ * `Next-Router-Segment-Prefetch`, the others in `VINEXT_RSC_VARY_HEADER`) are
+ * in the key with their values, as the invocation's replay headers. That makes
+ * `_rsc`, a hash of those same headers, redundant, and `dpl` never selects a
+ * response, so both leave the key. A segment prefetch is keyed by its pathname
+ * and headers only (`SEGMENT_PREFETCH_CACHE_KEY_HEADERS`,
+ * server/app-segment-data.ts): no query selects segment data.
+ *
+ * `x-deployment-id` stays out too: keys are isolated per Worker version, so a
+ * client of an older deployment never shares this version's entries.
+ */
+function cacheKeyUrl(invocation: StoredInvocation): URL {
+  const url = new URL(invocation.request.url);
+  const isSegmentPrefetch = invocation.request.headers.some(
+    ([name]) => name.toLowerCase() === SEGMENT_PREFETCH_HEADER,
+  );
+  if (isSegmentPrefetch) {
+    url.search = "";
+  } else {
+    url.searchParams.delete("_rsc");
+    url.searchParams.delete("dpl");
+  }
+  return url;
+}
+
 async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
   // The stored loopback request includes transport headers that change on every
   // edge invocation; only stable response-stage selectors belong in the key.
+  const url = cacheKeyUrl(invocation);
   const identity = JSON.stringify([
     invocation.request.method,
-    invocation.request.url,
+    url.toString(),
     invocation.props,
     invocation.request.headers,
   ]);
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)),
   );
-  const url = new URL(invocation.request.url);
   url.searchParams.set(
     RESPONSE_STORE_KEY_PARAM,
     `v1.${[...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`,
@@ -1044,11 +1073,15 @@ const handler = {
         // Next.js sends an App page it stores as what it stored, so the page
         // waits for admission and sends a copy of the admitted body: for a
         // document, the one without this request's client trace metadata.
-        // Only a page whose render declared a shared policy waits, as Next.js
-        // buffers only a page it generates statically; any other streams, as
-        // Next.js streams a dynamic one, since admission needs the whole body.
+        // Only a page Next.js generates statically waits, as it buffers only
+        // such a page; any other streams, as Next.js streams a dynamic one,
+        // since admission needs the whole body. The build's prerender (or
+        // cacheability) manifest tells which; without one, a page whose render
+        // declared a shared policy stands in.
         const sendsStoredPage =
-          !capture.notModified && isAppPageStage(props) && isCacheable(rendered, stageRequest);
+          !capture.notModified &&
+          isAppPageStage(props) &&
+          (capture.staticGeneration ?? isCacheable(rendered, stageRequest));
         const admission = sendsStoredPage
           ? capture.admittedResponse.then((admitted) => [admitted, admitted.clone()] as const)
           : undefined;

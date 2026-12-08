@@ -68,6 +68,7 @@ import {
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
@@ -96,8 +97,15 @@ import {
   getOutputPath,
   getPostponedOutputPath,
   getRscOutputPath,
+  getSegmentOutputPath,
+  getStaticShellRscOutputPath,
   PagePathMismatchError,
 } from "../utils/prerender-output-paths.js";
+import type {
+  PrerenderManifestPostponedShell,
+  PrerenderManifestSegments,
+} from "../server/prerender-manifest.js";
+import { parseSegmentPrefetchHeader } from "../server/app-segment-request-key.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 import type { PrerenderableMetadataRoute } from "../server/metadata-route-response.js";
@@ -278,6 +286,8 @@ export type PrerenderRouteResult =
       fallback?: boolean;
       /** Build-time segment prefetch hints (the route's first measured path wins). */
       prefetchHints?: TreePrefetch;
+      /** The per-segment prefetch responses written for this path. */
+      segments?: PrerenderManifestSegments;
     }
   | {
       route: string;
@@ -285,6 +295,14 @@ export type PrerenderRouteResult =
       reason: "ssr" | "dynamic" | "no-static-params" | "empty-static-params" | "api" | "internal";
       /** Hints measured from a dynamic Cache Components render that is not stored. */
       prefetchHints?: TreePrefetch;
+      /**
+       * A dynamic Cache Components page's static shell segments, which are
+       * stored though the page isn't; `path` names the concrete path.
+       */
+      segments?: PrerenderManifestSegments;
+      path?: string;
+      /** The partial page a dynamic Cache Components path's own shell stored. */
+      postponedShell?: PrerenderManifestPostponedShell;
     }
   | {
       route: string;
@@ -2665,6 +2683,98 @@ export async function prerenderApp({
         // generated param decides which URLs are admissible, not that the
         // render output is reusable.
         const isDynamicRender = htmlCacheControl.includes("no-store");
+        // Like Next.js, which stores the static HTML and `postponed` state of
+        // every partially static route, generated paths and a special error's
+        // shell included (server/app-render/app-render.tsx), a dynamic Cache
+        // Components path renders its own shell too: the same render a request
+        // runs to produce it after a dynamic render (`renderAppPageFallbackShell`
+        // with no fallback params), asked for through the prerender route
+        // params with an empty `fallbackParamNames`. Its HTML and resume state
+        // are written as a fallback shell's are, and seeded under the path's
+        // own key, where a request finds and resumes it.
+        const renderPostponedShell = async (): Promise<PrerenderManifestPostponedShell | null> => {
+          if (
+            !isDynamicRender ||
+            isFallback ||
+            config.cacheComponents !== true ||
+            mode === "export"
+          ) {
+            return null;
+          }
+          const shellHeaders = new Headers(htmlHeaders);
+          shellHeaders.set(
+            VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
+            serializePrerenderRouteParamsHeader({
+              fallbackParamNames: [],
+              params: prerenderRouteParams?.params ?? {},
+              routePattern,
+            })!,
+          );
+          const shellRequest = new Request(`http://localhost${requestPath}`, {
+            headers: shellHeaders,
+          });
+          const response = await runWithHeadersContext(
+            headersContextFromRequest(shellRequest),
+            () => rscHandler(shellRequest),
+          );
+          const isSpecialError =
+            mode !== "export" && readPrerenderSpecialErrorHeader(response.headers) !== null;
+          // A shell that can't be prerendered, or failed, isn't stored, as a
+          // request producing it stores none: its requests render blocking.
+          if (
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1" ||
+            !(response.ok || isSpecialError) ||
+            (response.headers.get("cache-control") ?? "").includes("no-store")
+          ) {
+            await response.body?.cancel();
+            return null;
+          }
+          const shell = splitAppPprFallbackShellState(await response.text());
+          const state = hasAppPprFallbackShellPrelude(shell.html)
+            ? parseAppPprShellState(shell.state ?? undefined)
+            : null;
+          // Without a prelude there are no holes to resume: its requests
+          // render the page, as they do today.
+          if (state === null) return null;
+          const shellOutputPath = getOutputPath(urlPath, config.trailingSlash, "");
+          const shellFullPath = resolvePrerenderOutputFile(outDir, shellOutputPath);
+          fs.mkdirSync(path.dirname(shellFullPath), { recursive: true });
+          fs.writeFileSync(shellFullPath, markAppPprDynamicFallbackShellHtml(shell.html), "utf-8");
+          fs.writeFileSync(
+            resolvePrerenderOutputFile(outDir, getPostponedOutputPath(urlPath)),
+            formatAppPprShellState({
+              prelude: state.prelude,
+              postponed: state.postponed,
+              resumeDataCache: state.resumeDataCache,
+              // A path's own shell keeps every param, so it records none.
+              generated: null,
+            }),
+            "utf-8",
+          );
+          const shellCacheLife = readPrerenderCacheLifeHeader(response.headers);
+          const shellCacheControl = resolveRenderedCacheControl(
+            shellCacheLife ?? {},
+            response.headers.get("cache-control") ?? "",
+            config.expireTime,
+          );
+          const shellRevalidate =
+            typeof revalidate === "number"
+              ? shellCacheControl.revalidate === undefined
+                ? revalidate
+                : Math.min(revalidate, shellCacheControl.revalidate)
+              : (shellCacheControl.revalidate ?? revalidate);
+          const shellStale = resolveClientStaleTimeSeconds(shellCacheLife);
+          const shellTags = readPrerenderCacheTagsHeader(response.headers);
+          const shellLink = readPrerenderLinkHeader(response.headers);
+          return {
+            revalidate: shellRevalidate,
+            ...(typeof shellRevalidate === "number" ? { expire: shellCacheControl.expire } : {}),
+            ...(shellStale === undefined ? {} : { stale: shellStale }),
+            ...(shellTags.length > 0 ? { tags: shellTags } : {}),
+            ...(shellLink ? { headers: { link: shellLink } } : {}),
+            ...(isSpecialError ? { responseStatus: response.status } : {}),
+          };
+        };
         if (isDynamicRender) {
           // Like Next.js, an `ensureStatic = "navigation"` page that needs
           // request-time data, even behind Suspense, fails the build.
@@ -2677,9 +2787,16 @@ export async function prerenderApp({
             };
           }
           // Only a Cache Components render with cached data goes on, to have
-          // its prefetch hints measured; it is still not stored.
+          // its prefetch hints measured; it is still not stored. Its own
+          // shell, when it has one, is.
           if (htmlRender.html === null || isFallback || htmlRender.isSpecialError) {
-            return { route: routePattern, status: "skipped", reason: "dynamic" };
+            const postponedShell = await renderPostponedShell();
+            return {
+              route: routePattern,
+              status: "skipped",
+              reason: "dynamic",
+              ...(postponedShell ? { postponedShell, path: urlPath } : {}),
+            };
           }
         }
 
@@ -2768,12 +2885,33 @@ export async function prerenderApp({
           }
         }
 
+        // A dynamic page's own payload is a request's, so only a Cache
+        // Components page, whose static shell is not, has segments then.
+        const segments =
+          isFallback ||
+          htmlRender.isSpecialError ||
+          (isDynamicRender && config.cacheComponents !== true)
+            ? undefined
+            : await writePrerenderSegmentData({
+                rscHandler,
+                urlPath,
+                routePattern,
+                rscData,
+                cacheComponents: config.cacheComponents === true,
+                outDir,
+                exportBasePath: mode === "export" ? (config.basePath ?? "") : null,
+              });
+
         if (isDynamicRender) {
+          const postponedShell = await renderPostponedShell();
           return {
             route: routePattern,
             status: "skipped",
             reason: "dynamic",
             ...(prefetchHints ? { prefetchHints } : {}),
+            ...(segments || postponedShell ? { path: urlPath } : {}),
+            ...(segments ? { segments } : {}),
+            ...(postponedShell ? { postponedShell } : {}),
           };
         }
 
@@ -2869,6 +3007,7 @@ export async function prerenderApp({
           ...(urlPath !== routePattern ? { path: urlPath } : {}),
           ...(isFallback ? { fallback: true } : {}),
           ...(prefetchHints ? { prefetchHints } : {}),
+          ...(segments ? { segments } : {}),
         };
       } catch (e) {
         recordRenderError(e);
@@ -2995,6 +3134,156 @@ export async function prerenderApp({
   }
 }
 
+type PrerenderSegmentDataResponse =
+  | {
+      entry: "static-shell";
+      value: {
+        rscData: string;
+        headers?: Record<string, string | string[]> | null;
+        segmentData: Record<string, string>;
+      };
+      cacheControl: { revalidate: number | false; expire?: number; stale?: number };
+      tags?: string[];
+    }
+  | { entry: "rsc"; segmentData: Record<string, string> };
+
+function isBase64Record(value: unknown): value is Record<string, string> {
+  return (
+    isUnknownRecord(value) && Object.values(value).every((item) => typeof item === "string")
+  );
+}
+
+function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentDataResponse {
+  if (isUnknownRecord(value) && value.entry === "rsc" && isBase64Record(value.segmentData)) {
+    return { entry: "rsc", segmentData: value.segmentData };
+  }
+  if (
+    isUnknownRecord(value) &&
+    value.entry === "static-shell" &&
+    isUnknownRecord(value.value) &&
+    typeof value.value.rscData === "string" &&
+    isBase64Record(value.value.segmentData) &&
+    isUnknownRecord(value.cacheControl) &&
+    (typeof value.cacheControl.revalidate === "number" || value.cacheControl.revalidate === false)
+  ) {
+    const { expire, stale } = value.cacheControl;
+    const headers = value.value.headers;
+    return {
+      entry: "static-shell",
+      value: {
+        rscData: value.value.rscData,
+        segmentData: value.value.segmentData,
+        ...(isUnknownRecord(headers) ? { headers: headers as Record<string, string | string[]> } : {}),
+      },
+      cacheControl: {
+        revalidate: value.cacheControl.revalidate,
+        ...(typeof expire === "number" ? { expire } : {}),
+        ...(typeof stale === "number" ? { stale } : {}),
+      },
+      ...(Array.isArray(value.tags)
+        ? { tags: value.tags.filter((tag): tag is string => typeof tag === "string") }
+        : {}),
+    };
+  }
+  throw new Error("unexpected segment data response");
+}
+
+/**
+ * Split a prerendered page into its per-segment prefetch responses, as
+ * Next.js's build writes `<route>.segments/` beside the page's `.rsc`
+ * (export/routes/app-page.ts, collectSegmentData). The prerender server runs
+ * the same collector a request does (server/app-segment-data.ts): a Cache
+ * Components page answers with its static shell and the shell's segments, any
+ * other static page with the segments of the payload sent to it. A 404 means
+ * the path has none (a dynamic page without a shell, a rewrite, a redirect).
+ *
+ * Each response is written as a file, and the returned manifest entry tells
+ * the seeders which entry they join. Fallback shells have none here: their
+ * segments are produced and stored on the first request.
+ */
+async function writePrerenderSegmentData(options: {
+  rscHandler: (request: Request) => Promise<Response>;
+  urlPath: string;
+  routePattern: string;
+  /** The page's payload, sent for a page without Cache Components. */
+  rscData: Uint8Array | null;
+  cacheComponents: boolean;
+  outDir: string;
+  /** Export output is served as files under the basePath, and has no static shell entry. */
+  exportBasePath: string | null;
+}): Promise<PrerenderManifestSegments | undefined> {
+  if (!options.cacheComponents && options.rscData === null) return undefined;
+  const search = new URLSearchParams({ pathname: options.urlPath, pattern: options.routePattern });
+  const response = await options.rscHandler(
+    new Request(`http://localhost${VINEXT_PRERENDER_SEGMENT_DATA_PATH}?${search}`, {
+      method: "POST",
+      ...(options.cacheComponents || options.rscData === null
+        ? {}
+        : {
+            body: options.rscData.slice().buffer,
+            headers: { "content-type": "application/octet-stream" },
+          }),
+    }),
+  );
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return undefined;
+  }
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(
+      `[vinext] prerenderApp: segment data collection returned ${response.status} for ${options.urlPath}: ${detail}`,
+    );
+  }
+  let data: PrerenderSegmentDataResponse;
+  try {
+    data = parsePrerenderSegmentDataResponse(await response.json());
+  } catch (error) {
+    throw new Error(
+      `[vinext] prerenderApp: segment data collection for ${options.urlPath} returned ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  const segmentData = data.entry === "rsc" ? data.segmentData : data.value.segmentData;
+  const keys = Object.keys(segmentData);
+  for (const key of keys) {
+    // A key is a header value the client sends; one that isn't could name a
+    // file outside the route's directory.
+    if (parseSegmentPrefetchHeader(key) === null) {
+      throw new Error(
+        `[vinext] prerenderApp: segment data for ${options.urlPath} has an invalid key ${JSON.stringify(key)}`,
+      );
+    }
+  }
+  const basePath = options.exportBasePath?.replace(/^\/+|\/+$/g, "") ?? "";
+  const prefix = basePath === "" ? "" : `${basePath}/`;
+  const writeFile = (relativePath: string, bytes: Uint8Array) => {
+    const fullPath = resolvePrerenderOutputFile(options.outDir, prefix + relativePath);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, bytes);
+  };
+  for (const key of keys) {
+    writeFile(
+      getSegmentOutputPath(options.urlPath, key),
+      Buffer.from(segmentData[key]!, "base64"),
+    );
+  }
+  if (data.entry === "rsc") return { entry: "rsc", keys };
+  if (options.exportBasePath !== null) return undefined;
+  writeFile(getStaticShellRscOutputPath(options.urlPath), Buffer.from(data.value.rscData, "base64"));
+  return {
+    entry: "static-shell",
+    keys,
+    revalidate: data.cacheControl.revalidate,
+    ...(data.cacheControl.expire === undefined ? {} : { expire: data.cacheControl.expire }),
+    ...(data.cacheControl.stale === undefined ? {} : { stale: data.cacheControl.stale }),
+    ...(data.tags && data.tags.length > 0 ? { tags: data.tags } : {}),
+    ...(data.value.headers ? { headers: data.value.headers } : {}),
+  };
+}
+
 /** Reads the special-error marker: the page's stored headers, or null. */
 function readPrerenderSpecialErrorHeader(headers: Headers): { location: string | null } | null {
   const value = headers.get(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER);
@@ -3043,10 +3332,19 @@ export function writePrerenderIndex(
         ...(r.locale ? { locale: r.locale } : {}),
         ...(r.path ? { path: r.path } : {}),
         ...(r.fallback ? { fallback: true } : {}),
+        ...(r.segments ? { segments: r.segments } : {}),
       };
     }
     if (r.status === "skipped") {
-      return { route: r.route, status: r.status, reason: r.reason };
+      return {
+        route: r.route,
+        status: r.status,
+        reason: r.reason,
+        // A dynamic Cache Components page still has its static shell's segments.
+        ...(r.segments ? { path: r.path, segments: r.segments } : {}),
+        // And its own shell, with the postponed state a request resumes.
+        ...(r.postponedShell ? { path: r.path, postponedShell: r.postponedShell } : {}),
+      };
     }
     return { route: r.route, status: r.status, error: r.error };
   });

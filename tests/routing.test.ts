@@ -1332,6 +1332,53 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // A folder of an intercepting route that holds the page's next @slot keeps
+  // its `children` in Next.js's loader tree without a layout, and
+  // getSelectedLayoutSegmentPath (shared/lib/segment.ts:36-69) walks into it.
+  it("records the layout-less folders on an intercept's path that declare children", async () => {
+    await withTempDir("vinext-app-intercept-branch-children-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const withPage = path.join(appDir, "@modal", "(.)open");
+      const withDefault = path.join(appDir, "@modal", "(.)menu");
+      const undeclared = path.join(appDir, "@modal", "(.)bare");
+      for (const dir of [
+        path.join(withPage, "@info", "deeper"),
+        path.join(withPage, "deeper"),
+        path.join(withDefault, "@info", "deeper"),
+        path.join(undeclared, "@info", "deeper"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "@modal", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(withPage, "@info", "deeper", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(withPage, "deeper", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(withDefault, "@info", "deeper", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(withDefault, "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(undeclared, "@info", "deeper", "page.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const intercepts = routes
+        .find((route) => route.pattern === "/")!
+        .parallelSlots.find((slot) => slot.name === "modal")!.interceptingRoutes;
+      const branchChildrenOf = (pagePath: string) =>
+        intercepts.find((ir) => path.relative(appDir, ir.pagePath) === pagePath)!.branchChildren;
+
+      // `(.)open` has no layout; its children renders deeper/page.tsx.
+      expect(branchChildrenOf("@modal/(.)open/@info/deeper/page.tsx")).toEqual([
+        { depth: 1, isDefault: false },
+      ]);
+      // `(.)menu` declares children with its default only.
+      expect(branchChildrenOf("@modal/(.)menu/@info/deeper/page.tsx")).toEqual([
+        { depth: 1, isDefault: true },
+      ]);
+      // `(.)bare` declares no children: the walk follows @info.
+      expect(branchChildrenOf("@modal/(.)bare/@info/deeper/page.tsx")).toEqual([]);
+    });
+  });
+
   // Next.js renders a slot's sub-route like any route tree, so a layout in it
   // gets its own slots beside the slot's page. Ported from
   // test/e2e/app-dir/parallel-routes-and-interception ("should match parallel
@@ -2587,7 +2634,9 @@ describe("matchAppRoute - URL matching", () => {
 
   // The page and the slot-only URL must share the layout's children slot, so
   // a soft navigation between them can keep the page in that slot.
-  it("binds a layout's own page to the children slot its slot-only URLs leave unmatched", async () => {
+  // The slot-only URL renders the children default.tsx that strict route
+  // matching (Next.js 16.4.6) requires there.
+  it("binds a layout's own page to the children slot its slot-only URLs give their default", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(APP_FIXTURE_DIR);
     const pageRoute = routes.find((r) => r.pattern === "/slot-subpage-children");
@@ -2598,26 +2647,35 @@ describe("matchAppRoute - URL matching", () => {
       ownerTreePath: "/slot-subpage-children",
       state: "active",
     });
+    expect(drawerRoute?.pagePath).toBe(
+      canonical(path.join(APP_FIXTURE_DIR, "slot-subpage-children", "default.tsx")),
+    );
     expect(drawerRoute?.childrenSlot).toMatchObject({
       id: "slot:children:/slot-subpage-children",
-      state: "unmatched",
+      state: "default",
       synthetic: true,
     });
   });
 
-  // A layout-only route whose own slot page matches its URL leaves the
-  // children slot its ordinary pages fill unmatched, as a slot sub-route does.
-  it("binds a layout-only slot route's ordinary pages to the children slot it leaves unmatched", async () => {
+  // A layout-only route whose own slot page matches its URL renders its
+  // default.tsx in the children slot its ordinary pages fill, as a slot
+  // sub-route does. That default is the route's page, and it must not take
+  // the children slot as an active page would, or a soft navigation from an
+  // ordinary page would replace that page instead of keeping it
+  // (reuseActiveSegmentInDefaultSlot in Next.js's render-tree.ts).
+  it("binds a layout-only slot route's ordinary pages to the children slot it gives its default", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(APP_FIXTURE_DIR);
     const layoutRoute = routes.find((r) => r.pattern === "/layout-declared-children");
     const otherRoute = routes.find((r) => r.pattern === "/layout-declared-children/other");
 
-    expect(layoutRoute?.pagePath).toBeNull();
+    expect(layoutRoute?.pagePath).toBe(
+      canonical(path.join(APP_FIXTURE_DIR, "layout-declared-children", "default.tsx")),
+    );
     expect(layoutRoute?.childrenSlot).toEqual({
       id: "slot:children:/layout-declared-children",
       ownerTreePath: "/layout-declared-children",
-      state: "unmatched",
+      state: "default",
       synthetic: true,
       declared: true,
     });
@@ -2625,6 +2683,41 @@ describe("matchAppRoute - URL matching", () => {
       id: "slot:children:/layout-declared-children",
       ownerTreePath: "/layout-declared-children",
       state: "active",
+    });
+  });
+
+  // Without that default (only valid under `deprecated.looseRouteMatching`),
+  // the children slot is unmatched there and Next.js renders its built-in
+  // default, which calls notFound().
+  it("binds a layout-only slot route's ordinary pages to the children slot it leaves unmatched", async () => {
+    await withTempDir("vinext-app-layout-declared-children-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      await mkdir(path.join(appDir, "box", "other"), { recursive: true });
+      await mkdir(path.join(appDir, "box", "@panel"), { recursive: true });
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "box", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "box", "other", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "box", "@panel", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "box", "@panel", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const layoutRoute = routes.find((r) => r.pattern === "/box");
+      const otherRoute = routes.find((r) => r.pattern === "/box/other");
+
+      expect(layoutRoute?.pagePath).toBeNull();
+      expect(layoutRoute?.childrenSlot).toEqual({
+        id: "slot:children:/box",
+        ownerTreePath: "/box",
+        state: "unmatched",
+        synthetic: true,
+        declared: true,
+      });
+      expect(otherRoute?.childrenSlot).toEqual({
+        id: "slot:children:/box",
+        ownerTreePath: "/box",
+        state: "active",
+      });
     });
   });
 

@@ -26,7 +26,56 @@ export type PrerenderManifestRoute = {
   locale?: string;
   routeSegments?: string[];
   tags?: string[];
+  /** The path's per-segment prefetch responses the build wrote, if any. */
+  segments?: PrerenderManifestSegments;
+  /** The partial page the build stored for a dynamic Cache Components path, if any. */
+  postponedShell?: PrerenderManifestPostponedShell;
 };
+
+/**
+ * A dynamic Cache Components path's own shell: the static HTML its build render
+ * produced up to its dynamic holes, written as the path's `.html` file, and the
+ * state a request resumes those holes from, its `.postponed` file. Like Next.js,
+ * which stores the HTML and `postponed` state of every partially static route
+ * (app-render.tsx, a special error's shell with its status included), it is
+ * seeded under the path's own key, where a request finds a path's own shell,
+ * and regenerates like one. The route itself stays `skipped`/`dynamic`: its
+ * requests resume, never serve a complete stored page.
+ */
+export type PrerenderManifestPostponedShell = {
+  revalidate: number | false;
+  expire?: number;
+  stale?: number;
+  tags?: string[];
+  headers?: Record<string, string | string[]>;
+  /** The status of a special error (notFound, forbidden, unauthorized) the shell renders. */
+  responseStatus?: number;
+};
+
+/**
+ * Where a path's per-segment prefetch responses (`segmentData`) are seeded,
+ * and which ones the build wrote as `<route>.segments<key>.segment.rsc`
+ * (utils/prerender-output-paths.ts `getSegmentOutputPath`), so seeders read
+ * them without listing directories.
+ *
+ * - `rsc`: a page without Cache Components. They join the path's RSC entry,
+ *   with its lifetime and tags.
+ * - `static-shell`: a Cache Components page. They join its static shell entry
+ *   (`appIsrStaticShellRscKey`), whose payload is the route's
+ *   `.static-shell.rsc` file. The shell has its own lifetime, tags and
+ *   headers, and exists for a page whose render is dynamic too.
+ */
+export type PrerenderManifestSegments =
+  | { entry: "rsc"; keys: string[] }
+  | {
+      entry: "static-shell";
+      keys: string[];
+      revalidate: number | false;
+      expire?: number;
+      stale?: number;
+      tags?: string[];
+      headers?: Record<string, string | string[]>;
+    };
 
 export type PrerenderManifest = {
   buildId?: string;

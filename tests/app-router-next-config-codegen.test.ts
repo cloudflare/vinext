@@ -144,7 +144,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
 
     expect(code).toContain('prefetchInlining: {"maxBundleSize":9007199254740991,"maxSize":512}');
     expect(code).toContain("app-route-tree-prefetch.js");
-    expect(code).toContain("createFromReadableStream as _createFromReadableStream");
+    expect(code).toContain("app-prefetch-hints-flight.js");
     expect(code).toContain("collectPrefetchHints: __collectPrefetchHints");
   });
 
@@ -152,7 +152,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false);
 
     expect(code).not.toContain("app-route-tree-prefetch.js");
-    expect(code).not.toContain("createFromReadableStream as _createFromReadableStream");
+    expect(code).not.toContain("app-prefetch-hints-flight.js");
     expect(code).not.toContain("__collectPrefetchHints");
   });
 

@@ -10,7 +10,6 @@ import {
   getSegmentParam,
   parseSegmentPrefetchHeader,
   parseSegmentRequestKeyPart,
-  segmentPrefetchFilePath,
   toSegmentPrefetchHeader,
 } from "../packages/vinext/src/server/app-segment-request-key.js";
 
@@ -198,13 +197,5 @@ describe("Next-Router-Segment-Prefetch header", () => {
     expect(parseSegmentPrefetchHeader("$d$x")).toBeNull();
     expect(parseSegmentPrefetchHeader("/[teamSlug]")).toBeNull();
     expect(parseSegmentPrefetchHeader("/%5BteamSlug%5D")).toBeNull();
-  });
-
-  it("names the build file the deploy suite derives from the request", () => {
-    // vary-params-base-dynamic: `${pathname}.segments${header}.segment.rsc`.
-    expect(segmentPrefetchFilePath("/acme/dashboard", "/$d$teamSlug")).toBe(
-      "/acme/dashboard.segments/$d$teamSlug.segment.rsc",
-    );
-    expect(segmentPrefetchFilePath("/", "/_tree")).toBe("/index.segments/_tree.segment.rsc");
   });
 });

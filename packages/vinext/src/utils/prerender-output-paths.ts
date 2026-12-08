@@ -82,6 +82,32 @@ export function getPostponedOutputPath(urlPath: string): string {
   return toOutputUrlPath(urlPath).replace(/^\//, "") + ".postponed";
 }
 
+/**
+ * Determine the payload path of a Cache Components page's static shell, the
+ * RSC payload its per-segment responses were split from. It is seeded as the
+ * static shell entry's `rscData` (`appIsrStaticShellRscKey`).
+ */
+export function getStaticShellRscOutputPath(urlPath: string): string {
+  if (urlPath === "/") return "index.static-shell.rsc";
+  return toOutputUrlPath(urlPath).replace(/^\//, "") + ".static-shell.rsc";
+}
+
+/**
+ * Determine the file of one per-segment prefetch response, Next.js's
+ * `<route>.segments<key>.segment.rsc` layout beside the route's `.rsc`
+ * (the deploy suite's `vary-params-base-dynamic` derives it from the request). The route
+ * part goes through the same mapping as the `.rsc` file, so `/index` and `/`
+ * never share a directory. `segmentKey` is the `Next-Router-Segment-Prefetch`
+ * value (`/_tree`, `/_index`, `/$d$slug/__PAGE__`, ...); a key with a `.` or
+ * `..` part throws a {@link PagePathMismatchError}.
+ */
+export function getSegmentOutputPath(urlPath: string, segmentKey: string): string {
+  const base = urlPath === "/" ? "/index" : toOutputUrlPath(urlPath);
+  const filePath = `${base}.segments${segmentKey}.segment.rsc`;
+  toOutputUrlPath(filePath);
+  return filePath.replace(/^\//, "");
+}
+
 /** Determine the binary artifact path for a prerendered App Route response. */
 export function getAppRouteOutputPath(urlPath: string): string {
   if (urlPath === "/") return "index.route";

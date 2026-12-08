@@ -48,6 +48,8 @@ import {
 import { applyResponseStagePolicyHeaders } from "./response-stage-policy.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { generatesETags } from "./http-conditional.js";
+import { resolveAppPageStaticGeneration } from "./app-page-static-generation.js";
+import { isPrerenderedAppRoutePattern } from "./pregenerated-concrete-paths.js";
 import {
   failedPrerenderResponse,
   readAppPageConditionalRequest,
@@ -876,6 +878,20 @@ async function finalizeWorkerCacheabilityAdmission(
     if (!manifestRoute || !manifestRouteState) {
       return responseWithCachePolicy(response, response.body, null, browserCacheControl);
     }
+  }
+  // Next.js buffers and stores a page only when its prerender manifest lists
+  // the route (`isSSG`, build/templates/app-page-runtime.ts), and streams any
+  // other. When the build's prerender list was loaded, it decides here as it
+  // does for the render: a route it leaves out streams unadmitted, whatever
+  // state the cacheability manifest gives its path. Without that list, the
+  // cacheability manifest checked above is the fallback; its `runtime-check`
+  // state still admits, since it is what lets an on-demand ISR path in.
+  if (
+    state.route.kind === "app-page" &&
+    isPrerenderedAppRoutePattern(pageRoute.pattern) !== undefined &&
+    resolveAppPageStaticGeneration(pageRoute.pattern) === "dynamic"
+  ) {
+    return responseWithCachePolicy(response, response.body, null, browserCacheControl);
   }
 
   if (state.forcedDynamicReason) {

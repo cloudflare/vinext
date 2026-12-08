@@ -678,12 +678,27 @@ function validateCacheEntry(raw: unknown): KVCacheEntry | null {
  */
 function restoreArrayBuffers(value: SerializedIncrementalCacheValue): IncrementalCacheValue | null {
   if (value.kind === "APP_PAGE") {
-    if (typeof value.rscData === "string") {
-      const decoded = safeBase64ToArrayBuffer(value.rscData);
+    const { segmentData: storedSegmentData, ...page } = value;
+    let rscData: ArrayBuffer | undefined;
+    if (typeof page.rscData === "string") {
+      const decoded = safeBase64ToArrayBuffer(page.rscData);
       if (!decoded) return null;
-      return { ...value, rscData: decoded };
+      rscData = decoded;
     }
-    return value as IncrementalCacheValue;
+    // Every segment response decodes, or the entry is corrupted: a page
+    // served with part of its segments would fetch the rest against a
+    // different render.
+    let segmentData: Record<string, ArrayBuffer> | undefined;
+    if (storedSegmentData !== undefined) {
+      if (storedSegmentData === null || typeof storedSegmentData !== "object") return null;
+      segmentData = {};
+      for (const [key, encoded] of Object.entries(storedSegmentData)) {
+        const decoded = typeof encoded === "string" ? safeBase64ToArrayBuffer(encoded) : null;
+        if (!decoded) return null;
+        segmentData[key] = decoded;
+      }
+    }
+    return { ...page, rscData, ...(segmentData ? { segmentData } : {}) };
   }
   if (value.kind === "APP_ROUTE") {
     if (typeof value.body === "string") {

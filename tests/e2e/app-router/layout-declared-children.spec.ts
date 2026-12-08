@@ -1,6 +1,7 @@
 // A layout whose own slot page matches its URL, with a `children` that
-// `other/page.tsx` declares but nothing matches there. A hard load renders
-// Next.js's built-in parallel route default, which calls notFound(). On a soft
+// `other/page.tsx` declares and only default.tsx fills there (strict route
+// matching, Next.js 16.4.6, requires it). A hard load renders that default,
+// which calls notFound() as Next.js's built-in parallel route default does. On a soft
 // navigation Next.js keeps whatever `children` showed before
 // (reuseActiveSegmentInDefaultSlot in render-tree.ts), so the other page stays
 // next to the slot's page.

@@ -4,6 +4,7 @@ import {
   isTrustedPrerenderState,
   matchPrerenderRouteParamsPayload,
   readTrustedPrerenderStateFromHeaders,
+  serializePrerenderRouteParamsHeader,
   type PrerenderRouteParamsPayload,
 } from "../packages/vinext/src/server/prerender-route-params.js";
 
@@ -402,5 +403,38 @@ describe("encodePrerenderRouteParams", () => {
       routePattern: "/:locale/blog/:slug",
       params: { locale: "en", slug: "post" },
     });
+  });
+});
+
+// A build asks for a dynamic path's own shell with no fallback params, as a
+// request producing it after a dynamic render renders it, a route without
+// params included.
+describe("a prerender request for a path's own shell", () => {
+  it("matches an empty fallbackParamNames as the path's own shell", () => {
+    expect(
+      matchPrerenderRouteParamsPayload(
+        { routePattern: "/live/:id", params: { id: "1" }, fallbackParamNames: [] },
+        "/live/:id",
+        { id: "1" },
+      ),
+    ).toEqual({ fallbackParamNames: [], kind: "fallback-shell", params: { id: "1" } });
+  });
+
+  it("carries the request for a route without params", () => {
+    const paramless: PrerenderRouteParamsPayload = {
+      routePattern: "/dashboard",
+      params: {},
+      fallbackParamNames: [],
+    };
+    const header = serializePrerenderRouteParamsHeader(paramless);
+    expect(header).not.toBeNull();
+    expect(JSON.parse(decodeURIComponent(header!))).toEqual(paramless);
+    expect(matchPrerenderRouteParamsPayload(paramless, "/dashboard", {})?.kind).toBe(
+      "fallback-shell",
+    );
+    // Without that request, a param-less payload says nothing.
+    expect(
+      serializePrerenderRouteParamsHeader({ routePattern: "/dashboard", params: {} }),
+    ).toBeNull();
   });
 });

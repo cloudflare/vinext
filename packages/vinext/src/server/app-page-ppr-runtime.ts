@@ -460,6 +460,12 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
               // (vercel/next.js#98944).
               postponed: state.postponed,
               linkHeader: typeof linkHeader === "string" ? linkHeader : undefined,
+              // An error shell's status, which the resumed response is sent
+              // with, as Next.js sends a cached entry's (`cachedData.status`
+              // in build/templates/app-page-runtime.ts).
+              ...(value.status !== undefined && value.status !== 200
+                ? { status: value.status }
+                : {}),
               browserSearch: isQueryFreeManifestDispatch(options.route.pattern)
                 ? null
                 : new URL(options.request.url).search,

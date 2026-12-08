@@ -46,6 +46,14 @@ Every fix comes with a test written for it. Tests ported from Next.js name the s
 4. For "already fixed" or "doesn't apply", follow the `file:line` evidence on this branch.
 5. For a community PR, compare against the PR head (`git fetch upstream pull/<n>/head`).
 
+## In progress
+
+| Work                         | State on HEAD                                                                                                                                                                                                                                                                   |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Segment cache (#1335, #2811) | S1a, Next's request-key codec (98566be75). S1b, layout/template/slot/root-boundary wire ids in Next's segment-key form (`$d$param`, `!base64url`), old payloads still read (cc3d726e1). Not yet: per-segment `Next-Router-Segment-Prefetch` requests and `.segment.rsc` output. |
+| Buffered ISR MISS gate       | A MISS is buffered only for routes the policy stores (cc3d726e1). Being changed to gate on the build prerender manifest, as Next's `isSSG` does (`app-page-runtime.ts:614-619`); without a manifest the policy gate stays.                                                      |
+| PPR fallback shell writes    | Response Store and MemoryCacheHandler write the shell only if their read still holds (cc3d726e1). Known gap: a custom cache handler without conditional writes can let a shell overwrite a page stored in between.                                                              |
+
 ## Baselines
 
 - Next.js: v16.4.6. The deploy suite runs `scripts/run-nextjs-deploy-suite.sh` against that tag.

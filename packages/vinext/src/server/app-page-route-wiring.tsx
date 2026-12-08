@@ -270,6 +270,17 @@ export type AppPageInterceptLayoutSlot = {
   segmentCount: number;
 };
 
+/**
+ * A folder on a slot intercept's page path that holds the next `@slot` of
+ * that path and declares `children`: its depth below the slot root, and
+ * whether its `children` renders a default there (see InterceptBranchChildren
+ * in routing/app-route-graph.ts).
+ */
+export type AppPageInterceptBranchChildren = {
+  depth: number;
+  isDefault: boolean;
+};
+
 const INTERCEPT_LAYOUT_SLOT_SEGMENT_MODULES = 5;
 
 export type AppPageSlotOverride<TModule extends AppPageModule = AppPageModule> = {
@@ -503,7 +514,14 @@ export type AppPageRouteHead = {
   viewport: Promise<Viewport | null>;
 };
 
-type MakeThenableParams = (params: AppPageParams) => unknown;
+// The third argument names the element the params are given to, so a shell
+// that records vary params records each element's reads under it
+// (shims/thenable-params.ts `ThenableParamsOptions.elementId`).
+type MakeThenableParams = (
+  params: AppPageParams,
+  observer?: undefined,
+  options?: { elementId?: string },
+) => unknown;
 
 type BuildAppPageElementsOptions<
   TModule extends AppPageModule = AppPageModule,
@@ -1930,7 +1948,7 @@ export function buildAppPageElements<
     );
 
     const layoutProps: Record<string, unknown> = {
-      params: options.makeThenableParams(layoutParams),
+      params: options.makeThenableParams(layoutParams, undefined, { elementId: layoutEntry.id }),
     };
 
     for (const slot of Object.values(options.route.slots ?? {})) {
@@ -2183,7 +2201,9 @@ export function buildAppPageElements<
       )!;
       slotElement = <PrefetchSlotLoadingComponent />;
     } else {
-      const slotThenableParams = options.makeThenableParams(slotParams);
+      const slotThenableParams = options.makeThenableParams(slotParams, undefined, {
+        elementId: slotId,
+      });
       const slotProps: Record<string, unknown> = {
         params: slotThenableParams,
       };
@@ -2461,11 +2481,15 @@ export function buildAppPageElements<
         slotElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
-            params: options.makeThenableParams(layoutEntry.params),
+            params: options.makeThenableParams(layoutEntry.params, undefined, {
+              elementId: slotId,
+            }),
             ...(layoutSlotSource === null
               ? {}
               : createInterceptLayoutSlotProps(layoutSlotSource, layoutSlotSource.layoutIndex, {
-                  params: options.makeThenableParams(layoutEntry.params),
+                  params: options.makeThenableParams(layoutEntry.params, undefined, {
+                    elementId: slotId,
+                  }),
                   searchParams: options.searchParams,
                 })),
             [branchProp]: slotElement,

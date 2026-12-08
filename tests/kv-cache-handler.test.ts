@@ -10,6 +10,7 @@
 
 import { describe, it, expect, beforeEach, vi } from "vite-plus/test";
 import { KVCacheHandler } from "../packages/cloudflare/src/cache/kv-data-adapter.runtime.js";
+import { createKvCacheEntryWrite } from "../packages/cloudflare/src/cache/kv-entry.js";
 import {
   revalidatePath,
   revalidateTag,
@@ -527,6 +528,96 @@ describe("KVCacheHandler", () => {
       const result = await handler.get("bad-b64-page");
       expect(result).toBeNull();
       expect(kv.delete).toHaveBeenCalledWith("cache:bad-b64-page");
+      consoleSpy.mockRestore();
+    });
+
+    // A page's segment responses ride in its one KV record as a base64 map, so
+    // a revalidation replaces them together with the page.
+    it("round-trips an APP_PAGE entry's segmentData as a base64 map", async () => {
+      const bytes = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: {
+            "/_tree": bytes("tree"),
+            "/_index": bytes("root"),
+            "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": bytes("page"),
+            "/_head": new ArrayBuffer(0),
+          },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.segmentData).toEqual({
+        "/_tree": Buffer.from("tree").toString("base64"),
+        "/_index": Buffer.from("root").toString("base64"),
+        "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": Buffer.from("page").toString("base64"),
+        "/_head": "",
+      });
+      store.set("cache:segments", write!.value);
+
+      const value = (await handler.get("segments"))!.value as {
+        rscData: ArrayBuffer;
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.rscData)).toBe("shell payload");
+      expect(
+        Object.fromEntries(
+          Object.entries(value.segmentData).map(([key, buffer]) => {
+            expect(buffer).toBeInstanceOf(ArrayBuffer);
+            return [key, new TextDecoder().decode(buffer)];
+          }),
+        ),
+      ).toEqual({
+        "/_tree": "tree",
+        "/_index": "root",
+        "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": "page",
+        "/_head": "",
+      });
+    });
+
+    it("keeps segmentData on an APP_PAGE entry without rscData", async () => {
+      store.set(
+        "cache:segments-no-rsc",
+        validEntry({
+          kind: "APP_PAGE",
+          html: "<html></html>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+          segmentData: { "/_tree": "dHJlZQ==" },
+        }),
+      );
+      const value = (await handler.get("segments-no-rsc"))!.value as {
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.segmentData["/_tree"])).toBe("tree");
+    });
+
+    it("treats invalid base64 in an APP_PAGE segment as cache miss", async () => {
+      store.set(
+        "cache:bad-b64-segment",
+        validEntry({
+          kind: "APP_PAGE",
+          html: "",
+          rscData: "aGVsbG8=",
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+          segmentData: { "/_tree": "dHJlZQ==", "/_index": "%%%garbage%%%" },
+        }),
+      );
+      const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const result = await handler.get("bad-b64-segment");
+      expect(result).toBeNull();
+      expect(kv.delete).toHaveBeenCalledWith("cache:bad-b64-segment");
       consoleSpy.mockRestore();
     });
 

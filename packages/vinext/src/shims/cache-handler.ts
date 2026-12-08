@@ -52,12 +52,31 @@ export type CachedFetchValue = {
   revalidate: number | false;
 };
 
+/**
+ * A page's per-segment prefetch responses (Next.js's `segmentData`), keyed by
+ * the `Next-Router-Segment-Prefetch` value that asks for each: `/_tree`,
+ * `/_index` (the root), `/_head`, `/_full`, or a segment request key such as
+ * `/$d$teamSlug/$d$project/__PAGE__` (server/app-segment-request-key.ts).
+ * Each value is the Flight bytes of that response. A plain record, not a Map,
+ * so every serializing adapter carries it like `rscData`.
+ */
+export type AppPageSegmentData = Readonly<Record<string, ArrayBuffer>>;
+
 export type CachedAppPageValue = {
   kind: "APP_PAGE";
   html: string;
   rscData: ArrayBuffer | undefined;
   headers: Record<string, string | string[]> | undefined;
   postponed: string | undefined;
+  /**
+   * The page's segment responses, collected from this entry's own `rscData`
+   * in the same write (server/app-segment-data.ts), so they are never older
+   * or newer than it. Two entries carry it: a Cache Components static shell
+   * (`appIsrStaticShellRscKey`) and, without Cache Components, a static or
+   * ISR page's RSC entry (`appIsrRscKey`), as Next.js collects segments on
+   * its legacy prerender too. A fully dynamic page has no entry.
+   */
+  segmentData?: AppPageSegmentData;
   /**
    * Set on a build-time prerender: by a read-only adapter whose entries are
    * prerenders, and by the startup seed from the build's prerendered output. A

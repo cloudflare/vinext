@@ -108,6 +108,14 @@ type InterceptingRoute = {
    */
   layoutPageSlots?: string[];
   /**
+   * The folders on a slot intercept's page path that hold a nested `@slot`
+   * and declare `children`, with or without a layout of their own: each
+   * one's depth below the slot root (the directories above its `@slot`), and
+   * whether its `children` renders a default there. See
+   * resolveInterceptBranchChildren.
+   */
+  branchChildren?: InterceptBranchChildren[];
+  /**
    * The `default` file of the directory holding a slot intercept's `@slot`
    * directory, which a render of the whole intercepting route shows in the
    * owner's children.
@@ -138,6 +146,17 @@ export type InterceptLayoutSlot = {
    * layout, template, loading, error and not-found files it holds.
    */
   segments: InterceptLayoutSlotSegment[];
+};
+
+/**
+ * A folder on a slot intercept's page path that holds a nested `@slot` and
+ * declares `children`.
+ */
+export type InterceptBranchChildren = {
+  /** The folder's depth below the slot root: the directories above its `@slot`. */
+  depth: number;
+  /** Whether its `children` renders a default rather than a page at the page's path. */
+  isDefault: boolean;
 };
 
 /** The convention files one segment of an intercept layout's slot holds. */
@@ -1603,10 +1622,20 @@ function discoverSlotSubRoutes(
     }
 
     // A layout-only route whose own slot page matches its URL is a slot route
-    // of the family too: its `children` is unmatched there, as on a slot
-    // sub-route, while its ordinary pages hold the same children slot.
+    // of the family too: its `children` is unmatched there, or shows the
+    // folder's default, as on a slot sub-route, while its ordinary pages hold
+    // the same children slot.
+    // A layout folder with a `default` but no page has that default as its
+    // route's page (fileToAppRoute): it fills `children` only where nothing
+    // else does, so that route's children slot is in its default state, as a
+    // slot sub-route's is. Strict route matching (Next.js 16.4.6) requires that
+    // default at a slot-only URL whose layout declares `children`
+    // (server/lib/router-utils/normalize-catchall-routes.ts:156-215).
+    const childrenDefaultIsPage =
+      parentRoute.pagePath !== null &&
+      parentRoute.pagePath === findFile(parentPageDir, "default", matcher);
     const ownsSlotRootPage =
-      !parentRoute.pagePath &&
+      (!parentRoute.pagePath || childrenDefaultIsPage) &&
       !ghostParents.includes(parentRoute) &&
       parentRoute.parallelSlots.some(
         (slot) => path.dirname(slot.ownerDir) === parentPageDir && slot.pagePath,
@@ -1630,7 +1659,7 @@ function discoverSlotSubRoutes(
     const childrenDefault = findFile(parentPageDir, "default", matcher);
     if (parentRoute.pagePath && !childrenDefault) continue;
     const childrenSlotId = createAppRouteGraphSlotId("children", childrenOwnerTreePath);
-    if (parentRoute.pagePath) {
+    if (parentRoute.pagePath && !childrenDefaultIsPage) {
       parentRoute.childrenSlot = {
         id: childrenSlotId,
         ownerTreePath: childrenOwnerTreePath,
@@ -1687,7 +1716,7 @@ function discoverSlotSubRoutes(
       parentRoute.childrenSlot = {
         id: childrenSlotId,
         ownerTreePath: childrenOwnerTreePath,
-        state: "unmatched",
+        state: childrenDefault ? "default" : "unmatched",
         synthetic: true,
         ...(hasDeclaredChildrenSlot(parentPageDir, matcher) ? { declared: true as const } : {}),
       };
@@ -3605,6 +3634,39 @@ function reachesPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean {
   );
 }
 
+/**
+ * The folders on a slot intercept's page path that hold the next `@slot` of
+ * that path and declare `children`. Next.js's loader tree gives such a folder
+ * a `children` parallel route whether or not it has a layout, and
+ * `getSelectedLayoutSegmentPath` (shared/lib/segment.ts:36-69) walks into
+ * `children` before any other slot, so the segments a layout above reads
+ * follow `children` there. Without a layout the folder renders only
+ * `children` (server/app-render/create-component-tree.tsx:780-793). Its
+ * `children` renders the page at the intercepting page's path below the
+ * `@slot`, or else a default (its own or the built-in one).
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/shared/lib/segment.ts
+ */
+function resolveInterceptBranchChildren(
+  slotRootDir: string,
+  page: string,
+  matcher: ValidFileMatcher,
+): InterceptBranchChildren[] {
+  const directories = path.relative(slotRootDir, path.dirname(page)).split(path.sep).filter(Boolean);
+  const branchChildren: InterceptBranchChildren[] = [];
+  for (const [depth, directory] of directories.entries()) {
+    if (!directory.startsWith("@")) continue;
+    const holder = path.join(slotRootDir, ...directories.slice(0, depth));
+    if (!declaresChildren(holder, matcher)) continue;
+    const childrenPage = findFile(
+      path.join(holder, ...directories.slice(depth + 1)),
+      "page",
+      matcher,
+    );
+    branchChildren.push({ depth, isDefault: childrenPage === null });
+  }
+  return branchChildren;
+}
+
 function readSubdirectories(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
@@ -3736,6 +3798,9 @@ function collectInterceptingPages(
         sourcePageSegments: path.relative(appDir, path.dirname(page)).split("/").filter(Boolean),
         params: targetPattern.params,
         ...resolveInterceptLayoutSlots(layoutPaths, page, matcher),
+        branchChildren: slotRootDir
+          ? resolveInterceptBranchChildren(slotRootDir, page, matcher)
+          : [],
       });
     }
   }

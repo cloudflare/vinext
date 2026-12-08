@@ -58,6 +58,16 @@ export type PprFallbackShellState = {
    * `varyParams` does. Null when it doesn't.
    */
   varyParams: Set<string> | null;
+  /**
+   * With `varyParams`, the same reads split by the element that made them
+   * (`ThenableParamsOptions.elementId`), so each segment response varies only
+   * on its own (server/app-segment-data.ts). An element's set exists from its
+   * params thenable's creation on, so one that read nothing has an empty set.
+   * Reads no element claimed, such as root params and `use cache` replays, go
+   * to `unattributedVaryParams`.
+   */
+  varyParamsByElement: Map<string, Set<string>> | null;
+  unattributedVaryParams: Set<string> | null;
 };
 
 export type PprFallbackShellPrefetchStage = "shell" | "prefetch" | "navigation";
@@ -226,7 +236,18 @@ export function createPprFallbackShellState(
       options.prefetchStage ?? (options.isRuntimePrefetch === true ? "prefetch" : "navigation"),
     routePattern: options.routePattern,
     varyParams: options.varyParams ?? null,
+    varyParamsByElement: options.varyParams ? new Map() : null,
+    unattributedVaryParams: options.varyParams ? new Set() : null,
   };
+}
+
+/** Start tracking an element's reads: it read nothing until it records one. */
+export function registerPprFallbackShellVaryElement(
+  state: PprFallbackShellState | null,
+  elementId: string,
+): void {
+  const byElement = state?.varyParamsByElement;
+  if (byElement && !byElement.has(elementId)) byElement.set(elementId, new Set());
 }
 
 /**
@@ -236,10 +257,23 @@ export function createPprFallbackShellState(
 export function recordPprFallbackShellVaryParams(
   state: PprFallbackShellState | null,
   names: Iterable<string>,
+  elementId?: string,
 ): void {
   const varyParams = state?.varyParams;
-  if (!varyParams) return;
-  for (const name of names) varyParams.add(name);
+  if (!varyParams || !state) return;
+  let elementVaryParams: Set<string> | undefined;
+  if (elementId !== undefined && state.varyParamsByElement) {
+    elementVaryParams = state.varyParamsByElement.get(elementId);
+    if (!elementVaryParams) {
+      elementVaryParams = new Set();
+      state.varyParamsByElement.set(elementId, elementVaryParams);
+    }
+  }
+  const attributed = elementVaryParams ?? state.unattributedVaryParams;
+  for (const name of names) {
+    varyParams.add(name);
+    attributed?.add(name);
+  }
 }
 
 export function runWithPprFallbackShellState<T>(state: PprFallbackShellState, fn: () => T): T {

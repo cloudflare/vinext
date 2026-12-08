@@ -8,6 +8,7 @@ import type {
   NextRedirect,
   NextRewrite,
 } from "../config/next-config.js";
+import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { BasePathMatchState } from "../config/config-matchers.js";
 import { requestContextFromRequest } from "../config/request-context.js";
 import {
@@ -48,6 +49,8 @@ import {
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
@@ -923,6 +926,16 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
     pattern: string;
     rscData: Uint8Array;
   }) => Promise<TreePrefetch | null>;
+  /**
+   * Splits a prerendered page's Flight payload into its segment prefetch
+   * responses (server/app-segment-data.ts), for a page without Cache
+   * Components. Null when the path isn't that route's page.
+   */
+  collectSegmentData?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array;
+  }) => Promise<AppPageSegmentData | null>;
   createPprFallbackShells?: (
     route: Pick<AppRscHandlerRoute, "params" | "pattern" | "rootParamNames">,
     params: AppPageParams,
@@ -1481,6 +1494,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     pathname === VINEXT_PRERENDER_PARAM_MATCHING_PATH ||
     pathname === VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH ||
     pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH ||
+    pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH ||
     pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH
   ) {
     const { handleAppPrerenderEndpoint } = await import("./app-prerender-endpoints.js");
@@ -1492,6 +1506,35 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         );
       },
       collectPrefetchHints: options.collectPrefetchHints,
+      async collectSegmentData({ pathname: pagePathname, pattern, rscData }) {
+        const { createPrerenderRscSegmentDataResponse } = await import(
+          "./app-segment-prefetch.js"
+        );
+        if (rscData !== null) {
+          return createPrerenderRscSegmentDataResponse(
+            (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??
+              null,
+          );
+        }
+        // A Cache Components page's segments come from its static shell, which
+        // only the page's own dispatch renders: ask it with an internal RSC
+        // request it honours only while prerendering (app-page-dispatch.ts).
+        const response = await dispatchInternalRequest(
+          new Request(new URL(`${options.basePath}${pagePathname}`, url), {
+            headers: { [RSC_HEADER]: "1", [VINEXT_PRERENDER_SEGMENT_DATA_HEADER]: "1" },
+          }),
+        );
+        // Anything but the page's JSON answer (a route handler, a redirect, a
+        // page the request didn't reach) has no segments to seed.
+        if (
+          response.status !== 200 ||
+          !response.headers.get("content-type")?.startsWith("application/json")
+        ) {
+          await response.body?.cancel();
+          return createPrerenderRscSegmentDataResponse(null);
+        }
+        return response;
+      },
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
       pathname,

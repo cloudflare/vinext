@@ -16,11 +16,26 @@ import {
   APP_ROUTE_HEAD_ID_PREFIX,
 } from "./app-elements.js";
 import { applyClosedParamHints } from "../shims/internal/closed-param-hints.js";
+import {
+  HEAD_SEGMENT_REQUEST_KEY,
+  ROOT_SEGMENT_REQUEST_KEY,
+  appendSegmentRequestKeyPart,
+  createSegmentRequestKeyPart,
+  createSegmentRequestKeyPartFromFolderName,
+  toSegmentPrefetchHeader,
+} from "./app-segment-request-key.js";
 
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const HEAD_INLINED_INTO_SELF = 0b10000000;
 const HEAD_OUTLINED = 0b100000000;
+/**
+ * Next.js's `PrefetchHint.ShouldAttemptStaticShell`
+ * (shared/lib/app-router-types.ts): the build's prerender of a Partial
+ * Prefetching route read no request data in its App Shell stage, so the
+ * client's App Shell prefetch tries the static request first.
+ */
+export const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
 
 const PAGE_SEGMENT = "__PAGE__";
 const SLOT_SEGMENT = "(__SLOT__)";
@@ -221,6 +236,143 @@ function modulesByTreePosition<T>(
   return byPosition;
 }
 
+/**
+ * A slot that renders its default.js where the URL matches none of its pages
+ * is the `__DEFAULT__` segment itself in Next.js's loader tree; the synthetic
+ * `(__SLOT__)` segment only wraps a slot's matched page (next-app-loader).
+ */
+function isDefaultOnlySlot(slot: AppRouteTreePrefetchSlot): boolean {
+  return (
+    slot.page == null &&
+    slot.default != null &&
+    slot.layout == null &&
+    (slot.routeSegments ?? []).length === 0
+  );
+}
+
+function slotOwnerTreePosition(
+  route: AppRouteTreePrefetchRoute,
+  slot: AppRouteTreePrefetchSlot,
+): number {
+  return slot.layoutIndex === undefined || slot.layoutIndex < 0
+    ? route.routeSegments.length
+    : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
+}
+
+/** The folder name of a route segment, which routes may spell as `:name`. */
+function routeSegmentFolderName(segment: string): string {
+  if (!segment.startsWith(":")) return segment;
+  const rest = segment.slice(1);
+  if (rest.endsWith("+")) return `[...${rest.slice(0, -1)}]`;
+  if (rest.endsWith("*")) return `[[...${rest.slice(0, -1)}]]`;
+  return `[${rest}]`;
+}
+
+/**
+ * Every segment a route's tree has, as the `Next-Router-Segment-Prefetch`
+ * values that ask for them, and the segment each of its elements belongs to.
+ * The same tree `/_tree` serves: a key outside it is a 404, one inside it is
+ * served (from stored segment data, else rendered).
+ */
+export type AppRouteSegmentKeys = {
+  /** Every node of the route's tree, and `/_head`. */
+  headers: ReadonlySet<string>;
+  /** The segment at each tree position of the route's own branch. */
+  byTreePosition: ReadonlyMap<number, string>;
+  /** The route's page segment. */
+  page: string;
+  /**
+   * The segment of each parallel slot entry, by wire slot id: the slot's leaf
+   * (`…/@name/(__SLOT__)/…/__PAGE__`, or `…/@name/__DEFAULT__`), where the
+   * slot tree built above puts its flattened entry's bytes.
+   */
+  bySlotId: ReadonlyMap<string, string>;
+};
+
+export function describeAppRouteSegmentKeys(
+  route: AppRouteTreePrefetchRoute,
+): AppRouteSegmentKeys {
+  const headers = new Set<string>();
+  const requestKeyByPosition = new Map<number, string>();
+  const byTreePosition = new Map<number, string>();
+  const add = (requestKey: string): string => {
+    headers.add(toSegmentPrefetchHeader(requestKey));
+    return requestKey;
+  };
+  let current = add(ROOT_SEGMENT_REQUEST_KEY);
+  requestKeyByPosition.set(0, current);
+  for (const [index, segment] of route.routeSegments.entries()) {
+    current = add(
+      appendSegmentRequestKeyPart(
+        current,
+        "children",
+        createSegmentRequestKeyPartFromFolderName(routeSegmentFolderName(segment)),
+      ),
+    );
+    requestKeyByPosition.set(index + 1, current);
+  }
+  for (const [position, requestKey] of requestKeyByPosition) {
+    byTreePosition.set(position, toSegmentPrefetchHeader(requestKey));
+  }
+  const page = add(appendSegmentRequestKeyPart(current, "children", PAGE_SEGMENT));
+
+  const bySlotId = new Map<string, string>();
+  for (const slot of Object.values(route.slots ?? {})) {
+    const ownerPosition = slotOwnerTreePosition(route, slot);
+    const ownerKey = requestKeyByPosition.get(ownerPosition) ?? current;
+    const ownerTreePathSegments = route.routeSegments.slice(0, ownerPosition);
+    const ownerTreePath = ownerTreePathSegments.length
+      ? `/${ownerTreePathSegments.join("/")}`
+      : "/";
+    let leaf: string;
+    if (isDefaultOnlySlot(slot)) {
+      leaf = add(appendSegmentRequestKeyPart(ownerKey, slot.name, DEFAULT_SEGMENT));
+    } else {
+      let slotKey = add(
+        appendSegmentRequestKeyPart(ownerKey, slot.name, createSegmentRequestKeyPart(SLOT_SEGMENT)),
+      );
+      for (const segment of slot.routeSegments ?? []) {
+        slotKey = add(
+          appendSegmentRequestKeyPart(
+            slotKey,
+            "children",
+            createSegmentRequestKeyPartFromFolderName(routeSegmentFolderName(segment)),
+          ),
+        );
+      }
+      leaf = add(appendSegmentRequestKeyPart(slotKey, "children", PAGE_SEGMENT));
+    }
+    bySlotId.set(
+      AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
+      toSegmentPrefetchHeader(leaf),
+    );
+  }
+  headers.add(HEAD_SEGMENT_REQUEST_KEY);
+  return { headers, byTreePosition, page: toSegmentPrefetchHeader(page), bySlotId };
+}
+
+/**
+ * The tree with `hints` on every node, as Next.js puts its page-global
+ * static-attempt hints on each node (collect-segment-data.tsx
+ * collectPrefetchHints, `baseHints`).
+ */
+export function withUniformPrefetchHints(tree: TreePrefetch, hints: number): TreePrefetch {
+  if (hints === 0) return tree;
+  return {
+    ...tree,
+    prefetchHints: tree.prefetchHints | hints,
+    slots:
+      tree.slots === null
+        ? null
+        : Object.fromEntries(
+            Object.entries(tree.slots).map(([key, child]) => [
+              key,
+              withUniformPrefetchHints(child, hints),
+            ]),
+          ),
+  };
+}
+
 async function buildTree(
   route: AppRouteTreePrefetchRoute,
   measuredSizes?: AppRouteTreePrefetchSizes,
@@ -260,10 +412,7 @@ async function buildTree(
   );
 
   for (const slot of Object.values(route.slots ?? {})) {
-    const ownerPosition =
-      slot.layoutIndex === undefined || slot.layoutIndex < 0
-        ? route.routeSegments.length
-        : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
+    const ownerPosition = slotOwnerTreePosition(route, slot);
     const owner = nodesByPosition.get(ownerPosition) ?? current;
     const ownerTreePathSegments = route.routeSegments.slice(0, ownerPosition);
     const ownerTreePath = ownerTreePathSegments.length
@@ -271,16 +420,7 @@ async function buildTree(
       : "/";
     const slotId = AppElementsWire.encodeSlotId(slot.name, ownerTreePath);
     const slotRouteSegments = slot.routeSegments ?? [];
-    // A slot that renders its default.js where the URL matches none of its
-    // pages is the `__DEFAULT__` segment itself in Next.js's loader tree; the
-    // synthetic `(__SLOT__)` segment only wraps a slot's matched page
-    // (next-app-loader).
-    if (
-      slot.page == null &&
-      slot.default != null &&
-      slot.layout == null &&
-      slotRouteSegments.length === 0
-    ) {
+    if (isDefaultOnlySlot(slot)) {
       addChild(
         owner,
         slot.name,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   createRouteTreePrefetchResponse,
+  describeAppRouteSegmentKeys,
   isRouteTreePrefetchRequest,
   measureAppRouteTreePrefetchSizes,
   type AppRouteTreePrefetchRoute,
@@ -424,6 +425,50 @@ describe("App Router route tree prefetch", () => {
     expect(response.headers.get("x-nextjs-deployment-id")).toBe("deployment-route-tree");
     expect(response.headers.get("x-nextjs-deployment-id") ?? data.buildId).toBe(
       "deployment-route-tree",
+    );
+  });
+});
+
+describe("describeAppRouteSegmentKeys", () => {
+  // The keys `/_tree` names are the ones segment prefetches ask for, as
+  // Next.js's client builds them from the tree (segment-cache/cache-key.ts):
+  // a key outside this set is a 404, one inside it is always served. A route
+  // group's name isn't simple, so its key part is `!` + base64url.
+  it("lists every node of the route's tree as Next.js's segment prefetch keys", () => {
+    const keys = describeAppRouteSegmentKeys({
+      layoutTreePositions: [0, 2],
+      layouts: [smallModule, smallModule],
+      page: smallModule,
+      pattern: "/blog/:slug",
+      routeSegments: ["(site)", "blog", ":slug"],
+      slots: {
+        modal: { name: "modal", page: smallModule, layoutIndex: 0, routeSegments: ["photo"] },
+        sidebar: { name: "sidebar", default: smallModule, layoutIndex: 1 },
+      },
+    });
+
+    expect([...keys.headers].sort()).toEqual(
+      [
+        "/_head",
+        "/_index",
+        "/!KHNpdGUp",
+        "/!KHNpdGUp/blog",
+        "/!KHNpdGUp/blog/$d$slug",
+        "/!KHNpdGUp/blog/$d$slug/__PAGE__",
+        "/@modal/!KF9fU0xPVF9fKQ",
+        "/@modal/!KF9fU0xPVF9fKQ/photo",
+        "/@modal/!KF9fU0xPVF9fKQ/photo/__PAGE__",
+        "/!KHNpdGUp/blog/@sidebar/__DEFAULT__",
+      ].sort(),
+    );
+    expect(keys.page).toBe("/!KHNpdGUp/blog/$d$slug/__PAGE__");
+    expect(keys.byTreePosition.get(0)).toBe("/_index");
+    expect(keys.byTreePosition.get(3)).toBe("/!KHNpdGUp/blog/$d$slug");
+    expect(keys.bySlotId.get(AppElementsWire.encodeSlotId("modal", "/"))).toBe(
+      "/@modal/!KF9fU0xPVF9fKQ/photo/__PAGE__",
+    );
+    expect(keys.bySlotId.get(AppElementsWire.encodeSlotId("sidebar", "/(site)/blog"))).toBe(
+      "/!KHNpdGUp/blog/@sidebar/__DEFAULT__",
     );
   });
 });

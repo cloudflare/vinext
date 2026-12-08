@@ -79,6 +79,21 @@ export const VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH = "/__vinext/prerender/pag
 /** Internal endpoint used to measure build-time segment-cache prefetch hints. */
 export const VINEXT_PRERENDER_PREFETCH_HINTS_PATH = "/__vinext/prerender/prefetch-hints";
 
+/**
+ * Internal endpoint the build asks for a page's segment prefetch responses
+ * (server/app-segment-data.ts): `POST ?pathname&pattern`, an empty body for a
+ * Cache Components page's static shell, the page's prerendered `.rsc` bytes
+ * otherwise.
+ */
+export const VINEXT_PRERENDER_SEGMENT_DATA_PATH = "/__vinext/prerender/segment-data";
+
+/**
+ * Request header the segment-data endpoint sets on its internal request for a
+ * Cache Components page, asking the page's dispatch for its static shell and
+ * segment responses as JSON. Honoured only while prerendering.
+ */
+export const VINEXT_PRERENDER_SEGMENT_DATA_HEADER = "x-vinext-prerender-segment-data";
+
 /** Internal endpoint used to enumerate cached dynamic metadata route paths. */
 export const VINEXT_PRERENDER_METADATA_ROUTES_PATH = "/__vinext/prerender/metadata-routes";
 

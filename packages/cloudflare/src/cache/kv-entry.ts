@@ -24,8 +24,10 @@ import { resolveKvExpirationTtlSeconds } from "./kv-key.js";
 // for JSON storage in KV.
 // ---------------------------------------------------------------------------
 
-type SerializedCachedAppPageValue = Omit<CachedAppPageValue, "rscData"> & {
+type SerializedCachedAppPageValue = Omit<CachedAppPageValue, "rscData" | "segmentData"> & {
   rscData: string | undefined;
+  /** Each segment response's bytes as base64, keyed like `segmentData`. */
+  segmentData?: Record<string, string>;
 };
 type SerializedCachedRouteValue = Omit<CachedRouteValue, "body"> & { body?: string };
 type SerializedCachedImageValue = Omit<CachedImageValue, "buffer"> & { buffer?: string };
@@ -210,9 +212,19 @@ export function createKvCacheEntryWrite(
  */
 export function serializeForJSON(value: IncrementalCacheValue): SerializedIncrementalCacheValue {
   if (value.kind === "APP_PAGE") {
+    const { segmentData, ...page } = value;
     return {
-      ...value,
+      ...page,
       rscData: value.rscData ? arrayBufferToBase64(value.rscData) : undefined,
+      // The segment responses stay in the page's one record, so a revalidation
+      // replaces them with the page (server/app-segment-data.ts).
+      ...(segmentData
+        ? {
+            segmentData: Object.fromEntries(
+              Object.entries(segmentData).map(([key, bytes]) => [key, arrayBufferToBase64(bytes)]),
+            ),
+          }
+        : {}),
     };
   }
   if (value.kind === "APP_ROUTE") {

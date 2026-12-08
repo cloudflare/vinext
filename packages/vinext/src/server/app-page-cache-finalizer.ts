@@ -1,4 +1,4 @@
-import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
 import {
   applyCdnResponseHeaders,
   captureCdnResponsePolicyHeaders,
@@ -19,7 +19,31 @@ import {
   resolveRouteExpireSeconds,
   type AppPageCacheSetter,
 } from "./isr-cache.js";
-import type { CacheControlMetadata } from "vinext/shims/cache-handler";
+import type { AppPageSegmentData, CacheControlMetadata } from "vinext/shims/cache-handler";
+
+/**
+ * Splits a page payload the cache stores into its segment responses
+ * (server/app-segment-data.ts), which its RSC entry carries. Present for a
+ * page without Cache Components, whose static or ISR payload Next.js splits
+ * as it prerenders it.
+ */
+export type CollectAppPageSegmentData = (rscData: ArrayBuffer) => Promise<AppPageSegmentData | null>;
+
+/** The RSC entry's value with the segments split from its payload, if any. */
+export async function withCollectedSegmentData<T extends { rscData?: ArrayBuffer | undefined }>(
+  value: T,
+  collect: CollectAppPageSegmentData | undefined,
+): Promise<T> {
+  if (!collect || !value.rscData) return value;
+  try {
+    const segmentData = await collect(value.rscData);
+    return segmentData ? { ...value, segmentData } : value;
+  } catch (error) {
+    // The entry is stored whole; a segment prefetch splits it when read.
+    console.error("[vinext] Segment data collection error:", error);
+    return value;
+  }
+}
 import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { readStreamAsText } from "../utils/text-stream.js";
@@ -85,6 +109,7 @@ type FinalizeAppPageCacheabilityEvaluationOptions = {
 
 type FinalizeAppPageHtmlCacheResponseOptions = {
   bypassInterceptionContextCache?: boolean;
+  collectSegmentData?: CollectAppPageSegmentData;
   capturedDynamicUsageBeforeContextCleanup?: () => boolean;
   capturedRscDataPromise: Promise<ArrayBuffer> | null;
   cleanPathname: string;
@@ -153,6 +178,7 @@ export type AppPageStoreDecision = AppPageStoredDocument | "render-error" | null
 
 type ScheduleAppPageRscCacheWriteOptions = {
   bypassInterceptionContextCache?: boolean;
+  collectSegmentData?: CollectAppPageSegmentData;
   /** Hands the CDN adapter the page's document to store beside the response. */
   captureAdmittedDocument?: (document: CdnAppPageDocument | null) => void;
   capturedRscDataPromise: Promise<ArrayBuffer> | null;
@@ -580,12 +606,18 @@ export function finalizeAppPageHtmlCacheResponse(
       ];
 
       if (rscData) {
+        const rscValue = buildAppPageCacheValue(
+          "",
+          rscData,
+          status,
+          rscRenderObservation,
+          storedHeaders,
+        );
         writes.push(
-          options.isrSet(
-            rscKey,
-            buildAppPageCacheValue("", rscData, status, rscRenderObservation, storedHeaders),
-            { cacheControl, tags: pageTags },
-          ),
+          (status === 200
+            ? withCollectedSegmentData(rscValue, options.collectSegmentData)
+            : Promise.resolve(rscValue)
+          ).then((value) => options.isrSet(rscKey, value, { cacheControl, tags: pageTags })),
         );
       }
 
@@ -746,7 +778,14 @@ export function scheduleAppPageRscCacheWrite(
               rscRenderObservation,
               renderStatus.headers,
             )
-          : buildAppPageCacheValue("", rscData, 200, rscRenderObservation),
+          : // Only the page's own payload variant carries its segments.
+            options.renderMode === undefined ||
+              options.renderMode === APP_RSC_RENDER_MODE_NAVIGATION
+            ? await withCollectedSegmentData(
+                buildAppPageCacheValue("", rscData, 200, rscRenderObservation),
+                options.collectSegmentData,
+              )
+            : buildAppPageCacheValue("", rscData, 200, rscRenderObservation),
         { cacheControl, tags: pageTags },
       );
       options.isrDebug?.("RSC cache written", rscKey);

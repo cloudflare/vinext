@@ -25,7 +25,7 @@ import {
 } from "./isr-cache.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { encodeCacheTag } from "../utils/encode-cache-tag.js";
-import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
 import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
 import {
   hasAppPprFallbackShellPrelude,
@@ -39,6 +39,10 @@ export {
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
   scheduleAppPageRscCacheWrite,
+} from "./app-page-cache-finalizer.js";
+import {
+  withCollectedSegmentData,
+  type CollectAppPageSegmentData,
 } from "./app-page-cache-finalizer.js";
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
@@ -124,6 +128,11 @@ type ReadAppPageCacheResponseOptions = {
   isEdgeRuntime?: boolean;
   isRoutePPREnabled?: boolean;
   isRscRequest: boolean;
+  /**
+   * Splits a regenerated payload into the segment responses its RSC entry
+   * carries, as the first write did (app-page-cache-finalizer.ts).
+   */
+  collectSegmentData?: CollectAppPageSegmentData;
   isrDebug?: AppPageDebugLogger;
   isrGet: AppPageCacheGetter;
   isrHtmlKey: (pathname: string) => string;
@@ -871,15 +880,23 @@ export async function readAppPageCacheResponse(
           }
         };
         const status = revalidatedPage.status ?? 200;
+        const rscValue = buildAppPageCacheValue(
+          "",
+          revalidatedPage.rscData,
+          status,
+          revalidatedPage.rscRenderObservation,
+          revalidatedPage.headers,
+        );
+        // Next.js splits a revalidated page's payload into its segments as it
+        // stores it; only the route's own default render has those segments.
         const storedRsc = await store(
           rscKey,
-          buildAppPageCacheValue(
-            "",
-            revalidatedPage.rscData,
-            status,
-            revalidatedPage.rscRenderObservation,
-            revalidatedPage.headers,
-          ),
+          status === 200 &&
+            !options.interceptionContext &&
+            (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) ===
+              APP_RSC_RENDER_MODE_NAVIGATION
+            ? await withCollectedSegmentData(rscValue, options.collectSegmentData)
+            : rscValue,
         );
         // A failed RSC write leaves the previous page untouched, so the HTML
         // key isn't written either.

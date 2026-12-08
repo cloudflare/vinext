@@ -4,6 +4,7 @@ import {
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
@@ -52,6 +53,17 @@ type HandleAppPrerenderEndpointOptions = {
     pattern: string;
     rscData: Uint8Array;
   }) => Promise<TreePrefetch | null>;
+  /**
+   * Answers the build's segment-data request for a page, as Next.js's build
+   * collects a page's segment prefetch responses (export/routes/app-page.ts):
+   * `rscData` is the payload of a page without Cache Components, null for one
+   * with them, whose static shell is rendered instead.
+   */
+  collectSegmentData?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array | null;
+  }) => Promise<Response>;
   isPrerenderEnabled?: () => boolean;
   getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
@@ -91,11 +103,44 @@ export async function handleAppPrerenderEndpoint(
     return handlePrefetchHintsEndpoint(request, options);
   }
 
+  if (options.pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH) {
+    if (!options.collectSegmentData) return null;
+    return handleSegmentDataEndpoint(request, options);
+  }
+
   if (options.pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH) {
     return handleMetadataRoutesEndpoint(request, options);
   }
 
   return null;
+}
+
+async function handleSegmentDataEndpoint(
+  request: Request,
+  options: HandleAppPrerenderEndpointOptions,
+): Promise<Response> {
+  if (!isEnabled(options)) {
+    return notFoundResponse({ headers: NO_STORE_HEADERS });
+  }
+
+  const url = new URL(request.url);
+  const pathname = url.searchParams.get("pathname");
+  const pattern = url.searchParams.get("pattern");
+  if (!pathname || !pattern) {
+    return new Response("missing pathname or pattern", { headers: NO_STORE_HEADERS, status: 400 });
+  }
+
+  try {
+    const body = new Uint8Array(await request.arrayBuffer());
+    return await options.collectSegmentData!({
+      pathname,
+      pattern,
+      // An empty body asks for a Cache Components page's static shell.
+      rscData: body.byteLength > 0 ? body : null,
+    });
+  } catch (error) {
+    return jsonResponse({ error: String(error) }, 500);
+  }
 }
 
 async function handlePrefetchHintsEndpoint(

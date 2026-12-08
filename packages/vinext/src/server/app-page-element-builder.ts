@@ -38,6 +38,7 @@ import {
   createInterceptLayoutSlotProps,
   createAppPageTreePath,
   type AppPageErrorModule,
+  type AppPageInterceptBranchChildren,
   type AppPageInterceptLayoutSlot,
   type AppPageModule,
   type AppPageRouteHead,
@@ -96,7 +97,11 @@ import { isPromiseLike } from "../utils/promise.js";
 import type { AppRouteFonts } from "vinext/shims/route-fonts";
 
 // Reads of search params vary a shell on `?`.
-const SEARCH_PARAMS = { isSearchParams: true } as const;
+// The page's params and search params are read under its role key, not its
+// concrete id, as its segment response is keyed (server/app-segment-data.ts
+// `SEGMENT_PAGE_ROLE_KEY`).
+const PAGE_VARY_PARAMS = { elementId: "__PAGE__" } as const;
+const SEARCH_PARAMS = { elementId: PAGE_VARY_PARAMS.elementId, isSearchParams: true } as const;
 
 type SiblingInterceptPageOutcome =
   | { error: unknown }
@@ -267,6 +272,8 @@ export type AppPageInterceptOptions<TModule extends AppPageModule = AppPageModul
   /** The other slots of the intercept layouts, with their modules flattened. */
   interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
   interceptLayoutSlotModules?: readonly unknown[] | null;
+  /** The folders on the page's path that hold its next `@slot` and declare `children`. */
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[] | null;
   interceptNotFounds?: readonly (TModule | null | undefined)[] | null;
   interceptNotFoundTreePositions?: readonly number[] | null;
   interceptPage?: TModule | null;
@@ -901,7 +908,9 @@ export async function buildPageElements<
     },
   );
 
-  const pageProps: Record<string, unknown> = { params: makeThenableParams(effectiveParams) };
+  const pageProps: Record<string, unknown> = {
+    params: makeThenableParams(effectiveParams, undefined, PAGE_VARY_PARAMS),
+  };
   // A client page reads an empty query in SSR and the browser alike when the
   // server renders every page with one. A static export build renders each
   // page once without a query, so a client page read must not make it dynamic,
@@ -1394,6 +1403,7 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
     opts.interceptSlotKey !== SIBLING_PAGE_INTERCEPT_SLOT_KEY
   ) {
     const interceptLayouts: InterceptedSlotLayouts = {
+      branchChildren: opts.interceptBranchChildren,
       layoutPageSlots: opts.interceptLayoutPageSlots,
       layoutSegments: opts.interceptLayoutSegments,
       layoutSlots: opts.interceptLayoutSlots,
@@ -1660,6 +1670,11 @@ const APP_PAGE_SLOT_SEGMENT = "(__SLOT__)";
 
 /** The intercepting route's layouts, as the route graph describes them. */
 export type InterceptedSlotLayouts = Readonly<{
+  /**
+   * The folders on the page's path that hold its next `@slot` and declare
+   * `children`, layout or not, by depth below the slot root.
+   */
+  branchChildren?: readonly AppPageInterceptBranchChildren[] | null;
   /** Each layout's directory below the slot root (its tree position is the length). */
   layoutSegments?: readonly (readonly string[])[] | null;
   /** For each layout, the prop the page's branch goes in. */
@@ -1683,7 +1698,8 @@ export type InterceptedSlotLayouts = Readonly<{
  * Below the first level the walk takes a node's `children` when it has one,
  * else its first parallel route. A directory declares `children` only with
  * ordinary route content (`hasDeclaredChildrenSlot` in next-app-loader), as
- * the route graph's intercept layout slots record it. Without `children`,
+ * the route graph's intercept layout slots record it for a layout's folder
+ * and its branch children for a folder without a layout. Without `children`,
  * the first parallel route is the slot of the page being rendered:
  * `resolveParallelSegments` matches the page's app path before the loader
  * fills the other slots with their defaults.
@@ -1722,6 +1738,11 @@ function createInterceptedSlotTree(
     if (!directories[depth].startsWith("@")) return [segmentAt(depth), ...pathBelow(depth + 1)];
     const children = otherSlotsOf(layoutIndexAt(depth)).find((slot) => slot.name === "children");
     if (children) return otherSlotPath(children, depth);
+    // A folder without a layout still has its `children` in the loader tree.
+    const branchChildren = layouts?.branchChildren?.find((entry) => entry.depth === depth);
+    if (branchChildren) {
+      return branchChildren.isDefault ? [APP_PAGE_DEFAULT_SEGMENT_KEY] : segmentsFrom(depth + 1);
+    }
     return [APP_PAGE_SLOT_SEGMENT, ...pathBelow(depth + 1)];
   };
   return { directories, otherSlotPath, otherSlotsOf, pathBelow };

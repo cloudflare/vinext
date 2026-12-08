@@ -158,6 +158,8 @@ describe("explicitParallelRouteChildren (default)", () => {
     expect(html).not.toContain('id="children-not-found"');
   });
 
+  // Strict route matching makes its children slot render a default.tsx there,
+  // which calls notFound() as Next.js's built-in default does.
   it("renders not-found for a layout-only route whose children slot is declared", async () => {
     const res = await fetch(`${baseUrl}/layout-declared`);
     const html = await res.text();

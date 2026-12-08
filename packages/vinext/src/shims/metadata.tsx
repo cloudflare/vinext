@@ -11,6 +11,13 @@ import type {
   Viewport as NextViewport,
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
+
+/**
+ * The element `generateMetadata` and `generateViewport` read params for: the
+ * route head, whose segment response is `/_head` (server/app-segment-data.ts
+ * `SEGMENT_HEAD_ROLE_KEY`).
+ */
+const HEAD_VARY_PARAMS = { elementId: "__HEAD__" } as const;
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -38,7 +45,8 @@ export async function resolveModuleViewport(
   searchParamsObserver?: ThenableParamsObserver,
 ): Promise<Viewport | null> {
   if (typeof mod.generateViewport === "function") {
-    const asyncParams = makeThenableParams(params);
+    // Its reads are the head's: a segment's metadata is in the `/_head` response.
+    const asyncParams = makeThenableParams(params, undefined, HEAD_VARY_PARAMS);
     // Only page segments receive searchParams; like Next.js
     // (resolve-metadata.ts `createSegmentProps`), a "use cache" page resolver
     // also gets the `$$isPage` marker.
@@ -48,6 +56,7 @@ export async function resolveModuleViewport(
         : withUseCachePageMarker(mod.generateViewport, {
             params: asyncParams,
             searchParams: makeThenableParams(searchParams, searchParamsObserver, {
+              elementId: HEAD_VARY_PARAMS.elementId,
               isSearchParams: true,
             }),
           });
@@ -889,7 +898,8 @@ export async function resolveModuleMetadata(
     const generateMetadata = mod.generateMetadata;
     // Next.js 16 passes params/searchParams as Promises (async pattern).
     // makeThenableParams() normalises null-prototype + preserves sync access.
-    const asyncParams = makeThenableParams(params);
+    // Its reads are the head's: a segment's metadata is in the `/_head` response.
+    const asyncParams = makeThenableParams(params, undefined, HEAD_VARY_PARAMS);
     // Only page segments receive searchParams; like Next.js
     // (resolve-metadata.ts `createSegmentProps`), a "use cache" page resolver
     // also gets the `$$isPage` marker.
@@ -899,6 +909,7 @@ export async function resolveModuleMetadata(
         : withUseCachePageMarker(generateMetadata, {
             params: asyncParams,
             searchParams: makeThenableParams(searchParams, searchParamsObserver, {
+              elementId: HEAD_VARY_PARAMS.elementId,
               isSearchParams: true,
             }),
           });

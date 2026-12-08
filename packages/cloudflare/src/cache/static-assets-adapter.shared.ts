@@ -13,6 +13,13 @@ export type StaticAssetCacheMetadata = {
    * its HTML so the index stays small.
    */
   postponed?: true;
+  /**
+   * An `rsc` entry's per-segment prefetch responses (`segmentData`), packed
+   * into the entry's own file after its payload, so one asset read returns
+   * the whole entry. `rscByteLength` is where the payload ends; each key's
+   * response is the file's bytes `[start, end)`.
+   */
+  segments?: { rscByteLength: number; ranges: Record<string, [start: number, end: number]> };
 };
 
 export type StaticAssetCacheIndex = Record<string, StaticAssetCacheMetadata>;

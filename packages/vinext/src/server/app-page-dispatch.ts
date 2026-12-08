@@ -1,5 +1,10 @@
-import type { AppPageInterceptLayoutSlot } from "./app-page-route-wiring.js";
+import type {
+  AppPageInterceptBranchChildren,
+  AppPageInterceptLayoutSlot,
+} from "./app-page-route-wiring.js";
 import { type ReactNode } from "react";
+import type { AppPageSegmentData } from "vinext/shims/cache-handler";
+import type { AppPageElementVaryParams } from "./app-segment-data.js";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
@@ -127,6 +132,8 @@ import {
 } from "./app-page-stream.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
@@ -158,11 +165,9 @@ import {
   readRouteCacheabilityState,
 } from "vinext/shims/cacheability-classification";
 import {
-  cacheabilityManifestPageState,
-  type CacheabilityManifest,
-  type CacheabilityManifestRouteState,
-  type CacheabilityRepresentation,
-} from "./cacheability-manifest.js";
+  readManifestAdmissionState,
+  resolveAppPageStaticGeneration,
+} from "./app-page-static-generation.js";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import { traceResponseStart } from "./response-start-tracing.js";
 import { encodePrerenderRouteParams } from "./prerender-route-params.js";
@@ -208,6 +213,27 @@ const loadAppPageRequest = memoizeModuleLoader(() => import("./app-page-request.
 const loadAppPageStaticShellPrefetch = memoizeModuleLoader(
   () => import("./app-page-static-shell-prefetch.js"),
 );
+const loadAppSegmentPrefetch = memoizeModuleLoader(() => import("./app-segment-prefetch.js"));
+/**
+ * How a page without Cache Components splits the payload its RSC entry stores
+ * into segment responses, on the first write and on each ISR regeneration
+ * (Next's non-PPR prerender and revalidation do the same). With Cache
+ * Components they live on the static shell entry instead, and an intercepted
+ * render's payload is not the route's own.
+ */
+function resolveEntrySegmentDataCollector<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): ((rscData: ArrayBuffer) => Promise<AppPageSegmentData | null>) | undefined {
+  if (
+    options.pprRuntime !== undefined ||
+    !options.prerenderToReadableStream ||
+    options.interceptionContext !== null
+  ) {
+    return undefined;
+  }
+  return async (rscData) =>
+    (await loadAppPageStaticShellPrefetch()).collectAppPageEntrySegmentData(options, rscData);
+}
 const loadAppPageCache = memoizeModuleLoader(() => import("./app-page-cache.js"));
 const loadAppPageCacheRender = memoizeModuleLoader(() => import("./app-page-cache-render.js"));
 
@@ -259,6 +285,7 @@ type AppPageDispatchIntercept<TPage = unknown> = {
   interceptLayoutPageSlots?: readonly string[] | null;
   interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
   interceptLayoutSlotModules?: readonly unknown[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[] | null;
   matchedParams: AppPageParams;
   sourceMatchedParams?: AppPageParams;
   ownerDefault?: unknown;
@@ -293,6 +320,7 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptLayoutPageSlots?: readonly string[] | null;
   interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
   interceptLayoutSlotModules?: readonly unknown[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[] | null;
   interceptNotFounds?: readonly unknown[] | null;
   interceptNotFoundTreePositions?: readonly number[] | null;
   interceptOwnerDefault?: unknown;
@@ -928,6 +956,7 @@ function toInterceptOptions(
     interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
     interceptLayoutSlots: intercept.interceptLayoutSlots,
     interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+    interceptBranchChildren: intercept.interceptBranchChildren,
     interceptNotFounds: intercept.interceptNotFounds,
     interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
     interceptPage: intercept.page,
@@ -990,27 +1019,25 @@ export function isQueryFreeManifestDispatch(routePattern: string): boolean {
   );
 }
 
-/** The deploy manifest's state for the request's path, or `undefined` without one. */
-function readManifestAdmissionState(
-  routePattern: string,
-): CacheabilityManifestRouteState | null | undefined {
-  const admission = readRouteCacheabilityState()?.admission;
-  if (
-    admission?.policy !== "manifest" ||
-    admission.representation === undefined ||
-    admission.routePathname === undefined
-  ) {
-    return undefined;
-  }
-  return cacheabilityManifestPageState(
-    admission.manifest as CacheabilityManifest,
-    { kind: "app-page", pattern: routePattern },
-    admission.representation as CacheabilityRepresentation,
-    admission.routePathname,
-  );
+/** The options rebuilt for another render mode, `buildPageElement` included. */
+/**
+ * The options of a segment prefetch's page render: its navigation request,
+ * without the prefetch headers that asked for one segment.
+ */
+function withoutSegmentPrefetchHeaders<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): DispatchAppPageOptions<TRoute> {
+  const headers = new Headers(options.request.headers);
+  headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
+  headers.delete(NEXT_ROUTER_PREFETCH_HEADER);
+  const request = new Request(options.request.url, {
+    headers,
+    method: options.request.method,
+    signal: options.request.signal,
+  });
+  return options.withRequest?.({ request }) ?? { ...options, request };
 }
 
-/** The options rebuilt for another render mode, `buildPageElement` included. */
 function withRenderMode<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   renderMode: AppRscRenderMode,
@@ -1172,6 +1199,37 @@ function filterParamMatchingFallbackShells<TRoute extends AppPageDispatchRoute>(
 export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
+  // The build's request for a Cache Components page's static shell and its
+  // segments (the RSC handler's `/__vinext/prerender/segment-data`), honoured
+  // only while prerendering: at runtime the header is an ordinary one.
+  if (
+    options.isRscRequest &&
+    process.env.VINEXT_PRERENDER === "1" &&
+    options.request.headers.get(VINEXT_PRERENDER_SEGMENT_DATA_HEADER) === "1"
+  ) {
+    const { servePrerenderStaticShellSegmentData } = await loadAppSegmentPrefetch();
+    return servePrerenderStaticShellSegmentData(options);
+  }
+  // A segment prefetch (`Next-Router-Segment-Prefetch: <key>`) is answered
+  // from the page's segment data, as Next.js serves it from its prerender's.
+  if (options.isRscRequest && options.request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)) {
+    const { readSegmentPrefetchHeader, serveAppPageSegmentPrefetch } =
+      await loadAppSegmentPrefetch();
+    const segmentHeader = readSegmentPrefetchHeader(options.request);
+    if (
+      segmentHeader !== null &&
+      (await getAppPageParamMatchingAdmission(options))?.fallbackMode !== "not-found"
+    ) {
+      const segmentResponse = await serveAppPageSegmentPrefetch(options, segmentHeader, {
+        isDraftMode: isDraftModeRequest(options.request, options.draftModeSecret),
+        renderPage: () =>
+          dispatchAppPage(
+            withRenderMode(withoutSegmentPrefetchHeaders(options), APP_RSC_RENDER_MODE_NAVIGATION),
+          ),
+      });
+      if (segmentResponse) return segmentResponse;
+    }
+  }
   const prefetchStage =
     options.renderMode === undefined ? undefined : getStaticShellPrefetchStage(options.renderMode);
   // A rejected param value is a 404 before any prefetch serves its route, so
@@ -1490,7 +1548,17 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
   options: DispatchAppPageOptions<TRoute>,
   isRuntimePrefetch = false,
   prefetchStage?: PprFallbackShellPrefetchStage,
-): Promise<{ isPartial: boolean; response: Response }> {
+): Promise<{
+  /**
+   * The render read request data (cookies, headers, search params), which
+   * leaves a hole in an App Shell: Next.js's `runtimeDataAccessed`.
+   */
+  hasRuntimeDataAccess: boolean;
+  isPartial: boolean;
+  response: Response;
+  /** The params each element read (server/app-segment-data.ts). */
+  varyParams: AppPageElementVaryParams | null;
+}> {
   const pprRuntime = options.pprRuntime;
   if (!pprRuntime) throw new Error("[vinext] A static shell needs cacheComponents.");
   if (!options.withRequest) throw new Error("[vinext] A static shell needs its own request.");
@@ -1563,6 +1631,8 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
     isrSet: async () => {},
   };
   let isPartial = false;
+  let hasRuntimeDataAccess = false;
+  let elementVaryParams: AppPageElementVaryParams | null = null;
   const response = await runAppPageRevalidationContext(
     {
       cleanPathname: pathname,
@@ -1586,7 +1656,19 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
           pprRuntime.runSinglePass(pprFallbackShell, async () => {
             const response = await dispatchAppPageInner(shellOptions);
             const body = response.body ? await response.arrayBuffer() : null;
-            isPartial = pprRuntime.getState()?.hasDynamicBoundary === true;
+            const shellState = pprRuntime.getState();
+            isPartial = shellState?.hasDynamicBoundary === true;
+            hasRuntimeDataAccess = shellState?.hasRuntimeDataAccess === true;
+            if (shellState?.varyParamsByElement && shellState.unattributedVaryParams) {
+              // Closed params decide whether the route exists, so every
+              // segment varies on them, as the whole shell does.
+              const unattributed = new Set(shellState.unattributedVaryParams);
+              for (const name of getResolvedClosedParamNames(route)) unattributed.add(name);
+              elementVaryParams = {
+                byElement: shellState.varyParamsByElement,
+                unattributed,
+              };
+            }
             const headers = new Headers(response.headers);
             // Like Next.js's `needsRuntimeRequest`, an App Shell that left a
             // hole for request data tells the client a runtime shell request
@@ -1624,7 +1706,7 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
         },
       ),
   );
-  return { isPartial, response };
+  return { hasRuntimeDataAccess, isPartial, response, varyParams: elementVaryParams };
 }
 
 /**
@@ -2100,6 +2182,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isrHtmlKey: options.isrHtmlKey,
       isrRscKey: options.isrRscKey,
       isrSet: options.isrSet,
+      collectSegmentData: resolveEntrySegmentDataCollector(options),
       interceptionContext: options.interceptionContext,
       interceptionId,
       middlewareHeaders: options.middlewareContext.headers,
@@ -2954,8 +3037,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         return options.isrSet(key, ...args);
       }
     : options.isrSet;
+  // The build's classification, which decides whether a MISS waits for its
+  // store decision here and for its admission in a CDN adapter.
+  const staticGeneration = resolveAppPageStaticGeneration(route.pattern);
+  // A production dynamic RSC request streams and is never stored, whatever
+  // its route's classification, so a CDN adapter doesn't admit it either.
+  const isStreamedDynamicRscRequest =
+    isDynamicRscRequest &&
+    options.isProduction &&
+    !isPrerender &&
+    (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION;
+  if (staticGeneration !== undefined) {
+    getCdnCacheAdapter().captureStaticGeneration?.(
+      staticGeneration === "static" && !isStreamedDynamicRscRequest,
+    );
+  }
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
     basePath: options.basePath,
+    staticGeneration,
     bypassInterceptionContextCache: options.bypassInterceptionContextCache,
     catchesRouteSignals: catchesAppPageRouteSignals(route),
     clientTraceMetadata: options.clientTraceMetadata,
@@ -3012,11 +3111,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // its payload, as does a prefetch variant (a static or loading shell),
     // which Next.js answers from its own prerendered segments. Only a
     // production navigation's dynamic render is never stored.
-    isDynamicRscRequest:
-      isDynamicRscRequest &&
-      options.isProduction &&
-      !isPrerender &&
-      (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION,
+    isDynamicRscRequest: isStreamedDynamicRscRequest,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.
@@ -3081,6 +3176,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     },
     renderToReadableStream: options.renderToReadableStream,
     prerenderToReadableStream: options.prerenderToReadableStream,
+    // A page without Cache Components stores its segment responses on its RSC
+    // entry (Next's non-PPR prerender and ISR revalidation do the same). With
+    // Cache Components they live on the static shell entry instead, and an
+    // intercepted render's payload is not the route's own.
+    collectSegmentData: resolveEntrySegmentDataCollector(options),
     renderFailedRef,
     routePattern: route.pattern,
     scriptNonce: options.scriptNonce,

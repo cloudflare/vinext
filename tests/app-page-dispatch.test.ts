@@ -13,6 +13,8 @@ import {
 } from "vite-plus/test";
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
+import { resolveAppPageStaticGeneration } from "../packages/vinext/src/server/app-page-static-generation.js";
+import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
@@ -3353,6 +3355,50 @@ describe("app page dispatch", () => {
       const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
       await response.text();
       expect(ssrOptions, JSON.stringify(admission)).toEqual([{ isCacheCandidate: expected }]);
+    }
+  });
+
+  // Next.js buffers a MISS only for a route its prerender manifest lists
+  // (`isSSG`). The prerender manifest decides when it was loaded; a Worker
+  // deployed without one falls back to its cacheability manifest's
+  // `static-candidate` state; with neither, the render keeps its route policy.
+  it("classifies a route's static generation from the prerender manifest, then the cacheability manifest", () => {
+    const manifest = createPostsCacheabilityManifest();
+    const classify = (pathname: string | null, pattern = "/posts/[slug]") => {
+      const context: ExecutionContextLike = { waitUntil() {} };
+      if (pathname !== null) {
+        const state: RouteCacheabilityState = {
+          admission: {
+            manifest,
+            policy: "manifest",
+            representation: "html",
+            routePathname: pathname,
+          },
+          captureDeadlineAt: Date.now() + 10_000,
+          mode: "admit",
+        };
+        Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+      }
+      return runWithExecutionContext(context, () => resolveAppPageStaticGeneration(pattern));
+    };
+
+    try {
+      // No manifest at all.
+      expect(classify(null)).toBeUndefined();
+
+      // The cacheability manifest alone.
+      expect(classify("/posts/listed")).toBe("static");
+      expect(classify("/posts/hello")).toBe("dynamic");
+
+      // The prerender manifest, which outranks it, by route pattern.
+      setPrerenderedAppRoutePatterns(["/about"]);
+      expect(classify("/posts/listed")).toBe("dynamic");
+      expect(classify(null, "/about")).toBe("static");
+      expect(classify(null)).toBe("dynamic");
+      setPrerenderedAppRoutePatterns(["/posts/[slug]"]);
+      expect(classify("/posts/hello")).toBe("static");
+    } finally {
+      setPrerenderedAppRoutePatterns(null);
     }
   });
 
@@ -11144,6 +11190,92 @@ describe("app page dispatch", () => {
     expect((resumes[0] as AppPagePprShellResume).prelude).toContain("Own shell");
   });
 
+  it.each([{ status: 404 }, { status: 403 }, { status: 401 }])(
+    "sends a resumed error shell with the $status it was stored with",
+    async ({ status }) => {
+      const resumes: unknown[] = [];
+      const errorShell = buildOwnShellEntry("Not found shell", false);
+      const errorShellValue = errorShell.value.value as CachedAppPageValue;
+      errorShellValue.status = status;
+      const { options } = createPprBlogDispatchOptions({
+        buildPageElement: createParamTextPageElement(),
+        isrGet: vi.fn(async (key: string) =>
+          key === "html:/en/blog/new-post" ? errorShell : null,
+        ),
+        loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+      });
+
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage(options),
+      );
+      await response.text();
+
+      // Like Next.js sending a cached entry's status, not one its holes find
+      // again: the holes here render without any error.
+      expect((resumes[0] as AppPagePprShellResume).status).toBe(status);
+      expect(response.status).toBe(status);
+    },
+  );
+
+  it("sends a resumed shell stored without a status as a 200", async () => {
+    const resumes: unknown[] = [];
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      isrGet: vi.fn(async (key: string) =>
+        key === "html:/en/blog/new-post" ? buildOwnShellEntry("Own shell", false) : null,
+      ),
+      loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage(options),
+    );
+    await response.text();
+
+    expect(resumes[0]).not.toHaveProperty("status");
+    expect(response.status).toBe(200);
+  });
+
+  // Next.js's `isDynamicRSCRequest`: a listed Cache Components route's RSC
+  // request for a path without a prerendered payload streams and is never
+  // stored, so a CDN adapter doesn't admit it as the route's static page.
+  it.each([
+    { name: "a path the build didn't prerender whole", rendered: [], admitted: false },
+    { name: "a path the build prerendered", rendered: ["/en/blog/hello"], admitted: true },
+  ])(
+    "tells a CDN adapter whether a listed route's RSC request for $name is static",
+    async ({ rendered, admitted }) => {
+      const captured: boolean[] = [];
+      class RecordingCdnCacheAdapter extends DefaultCdnCacheAdapter {
+        captureStaticGeneration(isStatic: boolean) {
+          captured.push(isStatic);
+        }
+      }
+      setCdnCacheAdapter(new RecordingCdnCacheAdapter());
+      setPrerenderedAppRoutePatterns(["/:locale/blog/:slug"]);
+      try {
+        const { options } = createPprBlogDispatchOptions({
+          buildPageElement: createParamTextPageElement(),
+          cleanPathname: "/en/blog/hello",
+          isRscRequest: true,
+          isrGet: vi.fn(async () => null),
+          params: { locale: "en", slug: "hello" },
+          renderedConcreteUrlPaths: new Set<string>(rendered),
+          request: new Request("https://example.test/en/blog/hello", { headers: { RSC: "1" } }),
+        });
+
+        await (
+          await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options))
+        ).text();
+
+        expect(captured.at(-1)).toBe(admitted);
+      } finally {
+        setPrerenderedAppRoutePatterns(null);
+        setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      }
+    },
+  );
+
   it("reads a path's own shell apart from its page when the page read doesn't read shells", async () => {
     const resumes: unknown[] = [];
     const isrGet = vi.fn(async (_key: string) => null);
@@ -11351,6 +11483,13 @@ describe("app page dispatch", () => {
 
     // The page read is the read of the own shell, stored under the page's key.
     expect(readsBeforeJobs.filter((key) => key === "html:/en/blog/new-post")).toHaveLength(1);
+    // Like Next.js, which reads a path's fallback key once (app-page-runtime.ts),
+    // a fallback shell found missing renders blocking after
+    // generateStaticParams without being read again.
+    expect(readsBeforeJobs.filter((key) => key.startsWith("shell:"))).toEqual(
+      pprBlogFallbackShells.map(({ pathname }) => `shell:${pathname}`),
+    );
+    expect(isrSetFallbackShell.mock.calls.map(([key]) => key)).toContain("shell:/en/blog/[slug]");
     // Producing the missing own shell trusts the request's read, and reads
     // the page's keys once more only to keep a page another request stored
     // there meanwhile.

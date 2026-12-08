@@ -1,4 +1,4 @@
-import type { CachedAppPageValue } from "vinext/shims/cache-handler";
+import type { CacheControlMetadata, CachedAppPageValue } from "vinext/shims/cache-handler";
 import type { PprFallbackShellPrefetchStage } from "vinext/shims/ppr-fallback-shell";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
@@ -17,6 +17,12 @@ import {
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import {
+  collectAppPageSegmentData,
+  type AppPageElementVaryParams,
+  type AppSegmentFlightPrerender,
+} from "./app-segment-data.js";
+import type { AppRouteTreePrefetchRoute } from "./app-route-tree-prefetch.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   appIsrAppShellRscKey,
@@ -165,17 +171,63 @@ function buildStaticShellResponse(
 }
 
 /**
- * Render a page's static shell and, with a key, store it, as the build would
- * have. Returns the shell, or null when the page has none: its render failed,
- * redirected or bailed out of the prerender.
+ * A static shell's segment responses, or null when they can't be collected:
+ * the client then gets the shell whole, as before segment data existed.
  */
-async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
+async function collectStaticShellSegmentData<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
-  key: string | null,
+  rscData: ArrayBuffer,
+  varyParams: AppPageElementVaryParams | null,
+  includeFull = true,
+): Promise<CachedAppPageValue["segmentData"] | null> {
+  if (!options.prerenderToReadableStream) return null;
+  try {
+    return await collectAppPageSegmentData(rscData, {
+      includeFull,
+      params: options.params,
+      // The collector re-encodes the shell's own decoded entries.
+      prerender: options.prerenderToReadableStream as unknown as AppSegmentFlightPrerender,
+      // A dispatch route is the route the tree is built from (its slots and
+      // tree positions are the same fields).
+      route: options.route as unknown as AppRouteTreePrefetchRoute,
+      varyParams,
+    });
+  } catch (error) {
+    console.error("[vinext] Static shell segment collection error:", error);
+    return null;
+  }
+}
+
+/**
+ * The segment responses of a page without Cache Components, from the payload
+ * its RSC entry stores (`appIsrRscKey`). The render tracks no per-element
+ * params, so every segment is stored for the route's full params, and `/_full`
+ * is left out: the entry's own `rscData` already is the whole payload.
+ */
+export function collectAppPageEntrySegmentData<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  rscData: ArrayBuffer,
+): Promise<CachedAppPageValue["segmentData"] | null> {
+  return collectStaticShellSegmentData(options, rscData, null, false);
+}
+
+/** A rendered static shell with the lifetime and tags it's stored with. */
+export type AppPageStaticShellEntry = {
+  cacheControl: CacheControlMetadata;
+  tags: string[];
+  value: CachedAppPageValue;
+};
+
+/**
+ * Render a page's static shell. Null when the page has none: its render
+ * failed, redirected or bailed out of the prerender.
+ */
+async function renderStaticShellEntry<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
   isRuntimePrefetch = false,
   prefetchStage?: PprFallbackShellPrefetchStage,
-): Promise<CachedAppPageValue | null> {
-  const { isPartial, response } = await renderAppPageStaticShell(
+): Promise<AppPageStaticShellEntry | null> {
+  const { isPartial, response, varyParams } = await renderAppPageStaticShell(
     options,
     isRuntimePrefetch,
     prefetchStage,
@@ -203,6 +255,14 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
   if (clientStaleSeconds !== undefined) {
     headers[NEXT_ROUTER_STALE_TIME_HEADER.toLowerCase()] = String(Math.floor(clientStaleSeconds));
   }
+  // The static shell's segments are split from it in the same write, as
+  // Next.js collects a prerender's segment data from its own payload. The App
+  // Shell and a runtime prefetch are other renders, which segment requests
+  // don't read.
+  const segmentData =
+    !isRuntimePrefetch && prefetchStage === undefined
+      ? await collectStaticShellSegmentData(options, rscData, varyParams)
+      : null;
   const value: CachedAppPageValue = {
     kind: "APP_PAGE",
     html: "",
@@ -210,8 +270,8 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
     headers,
     postponed: undefined,
     status: undefined,
+    ...(segmentData ? { segmentData } : {}),
   };
-  if (key === null) return value;
 
   const renderedCacheControl = resolveRenderedCacheControl(
     requestCacheLife ?? {},
@@ -227,6 +287,52 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
     options.cachePathname ?? options.cleanPathname,
     readPrerenderCacheTagsHeader(response.headers),
   );
+  return { cacheControl, tags, value };
+}
+
+/**
+ * A Cache Components page's static shell as the build prerenders it, with its
+ * segment data, for the build's segment-data endpoint
+ * (server/app-segment-prefetch.ts). Not stored.
+ */
+export function renderAppPageStaticShellEntry<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<AppPageStaticShellEntry | null> {
+  return renderStaticShellEntry(options);
+}
+
+/**
+ * Whether a static App Shell attempt of the page holds without request data,
+ * Next.js's `PrefetchHint.ShouldAttemptStaticShell`, which its prerender
+ * records from the same render's `runtimeDataAccessed` tracking. vinext
+ * renders the App Shell stage on its own for it.
+ */
+export async function shouldAttemptAppPageStaticShell<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<boolean> {
+  const { hasRuntimeDataAccess, response } = await renderAppPageStaticShell(
+    options,
+    false,
+    "shell",
+  );
+  await response.body?.cancel();
+  return response.status === 200 && !hasRuntimeDataAccess;
+}
+
+/**
+ * Render a page's static shell and, with a key, store it, as the build would
+ * have. Returns the shell, or null when the page has none.
+ */
+async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  key: string | null,
+  isRuntimePrefetch = false,
+  prefetchStage?: PprFallbackShellPrefetchStage,
+): Promise<CachedAppPageValue | null> {
+  const entry = await renderStaticShellEntry(options, isRuntimePrefetch, prefetchStage);
+  if (entry === null) return null;
+  const { cacheControl, tags, value } = entry;
+  if (key === null) return value;
 
   if (options.isrSetFallbackShell) {
     const write = options.isrSetFallbackShell(key, value, { cacheControl, tags }).catch((error) => {
@@ -272,6 +378,20 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
     }
     return value ? buildStaticShellResponse(value, options) : null;
   }
+  const value = await readOrProduceStaticShell(options, prefetchStage);
+  return value ? buildStaticShellResponse(value, options) : null;
+}
+
+/**
+ * A page's stored static shell (its App Shell with the `shell` stage),
+ * rendered and stored first when none is; a stale one is returned while it
+ * regenerates. Null when the page has none, or it can't be read or rendered.
+ * The caller has checked the request can have one (`canServeStaticShell`).
+ */
+async function readOrProduceStaticShell<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  prefetchStage?: "shell",
+): Promise<CachedAppPageValue | null> {
   const pathname = options.cachePathname ?? options.cleanPathname;
   const key =
     prefetchStage === "shell" ? appIsrAppShellRscKey(pathname) : appIsrStaticShellRscKey(pathname);
@@ -298,19 +418,40 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
       );
     }
     options.isrDebug?.(cached.isStale ? "STALE (static shell)" : "HIT (static shell)", key);
-    return buildStaticShellResponse(cachedValue, options);
+    return cachedValue;
   }
 
   options.isrDebug?.("RENDER (static shell)", options.cleanPathname);
-  let value: CachedAppPageValue | null;
   try {
-    value = await coalesceFallbackShellProduction(key, produce);
+    return await coalesceFallbackShellProduction(key, produce);
   } catch (renderError) {
     options.isrDebug?.("MISS (static shell render error)", options.cleanPathname);
     console.error("[vinext] ISR static shell render error:", renderError);
     return null;
   }
-  return value ? buildStaticShellResponse(value, options) : null;
+}
+
+/**
+ * A Cache Components page's static shell for a segment prefetch
+ * (server/app-segment-prefetch.ts), with its segment data: the stored one, else
+ * rendered and stored. Null when the request can't have one, as a static-shell
+ * prefetch would get none.
+ */
+export async function readAppPageStaticShellForSegments<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  isDraftMode: boolean,
+): Promise<CachedAppPageValue | null> {
+  if (!canServeStaticShell(options, isDraftMode)) return null;
+  // A variant the shell isn't stored for renders for the request.
+  if (options.mountedSlotsHeader || options.regeneratesDataEntry === true) {
+    try {
+      return await produceStaticShell(options, null);
+    } catch (renderError) {
+      console.error("[vinext] ISR static shell render error:", renderError);
+      return null;
+    }
+  }
+  return readOrProduceStaticShell(options);
 }
 
 /**

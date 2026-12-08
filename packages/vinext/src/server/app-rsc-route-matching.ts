@@ -1,4 +1,7 @@
-import type { AppPageInterceptLayoutSlot } from "./app-page-route-wiring.js";
+import type {
+  AppPageInterceptBranchChildren,
+  AppPageInterceptLayoutSlot,
+} from "./app-page-route-wiring.js";
 import { buildRouteTrie, trieMatchRaw } from "../routing/route-trie.js";
 import {
   extractRawRoutePatternParams,
@@ -82,6 +85,7 @@ type AppRscInterceptForMatching = {
   interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
   interceptLayoutSlotModules?: readonly unknown[];
   __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   /** The `default` file of the directory holding the slot, if any. */
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
@@ -265,6 +269,7 @@ type AppRscInterceptLookupEntry = {
   interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
   interceptLayoutSlotModules?: readonly unknown[];
   __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
   __loadState: AppRscInterceptLoadState;
@@ -993,6 +998,7 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             interceptLayoutSlots: intercept.interceptLayoutSlots,
             interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
             __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
+            interceptBranchChildren: intercept.interceptBranchChildren,
             ownerDefault: intercept.ownerDefault,
             __loadOwnerDefault: intercept.__loadOwnerDefault,
             __loadState: {

@@ -10,6 +10,7 @@ import {
   captureResponseStoreAppPageDocument,
   captureResponseStoreFailedRender,
   captureResponseStoreRscData,
+  captureResponseStoreStaticGeneration,
   deferResponseStoreAdmission,
   deferResponseStoreNotModified,
 } from "./response-store-data.runtime.js";
@@ -59,6 +60,9 @@ class ResponseStoreCdnCacheAdapter implements CdnCacheAdapter {
   }
   captureFailedRender(): void {
     captureResponseStoreFailedRender();
+  }
+  captureStaticGeneration(isStatic: boolean): void {
+    captureResponseStoreStaticGeneration(isStatic);
   }
   async revalidateTag(): Promise<void> {
     // The unified data adapter invalidates both response and data entries in

@@ -1,8 +1,8 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 
-// `other/page.tsx` declares `children`, which nothing matches at
-// /layout-declared-children, where only @panel's own page does.
+// `other/page.tsx` declares `children`, which only default.tsx fills at
+// /layout-declared-children, where @panel's own page matches.
 export default function LayoutDeclaredChildrenLayout({
   children,
   panel,

@@ -58,6 +58,12 @@ export type ResponseStoreInvocationCapture = {
   /** Admission answered the render, which reported an error, with a 500. */
   failedRender?: boolean;
   /**
+   * Whether the build generated the App page's route statically, when a
+   * prerender or cacheability manifest says so. Only such a MISS waits for
+   * its admission; any other streams.
+   */
+  staticGeneration?: boolean;
+  /**
    * The keys of the page's document and RSC parts, under which a path's own
    * shell is stored when the data cache's read or write names its part.
    */
@@ -144,6 +150,12 @@ export function captureResponseStoreAppPageDocument():
 export function captureResponseStoreFailedRender(): void {
   const capture = invocationStorage.getStore()?.capture;
   if (capture) capture.failedRender = true;
+}
+
+/** Record whether the build generated the App page's route statically. */
+export function captureResponseStoreStaticGeneration(isStatic: boolean): void {
+  const capture = invocationStorage.getStore()?.capture;
+  if (capture) capture.staticGeneration = isStatic;
 }
 
 /** A shared invocation stores the page, so its adapter sends the page's 304. */

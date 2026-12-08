@@ -27,6 +27,7 @@ import {
   VINEXT_STALE_TIME_PENDING_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { finalizeAppPageCacheabilityEvaluationResponse } from "../packages/vinext/src/server/app-page-cache-finalizer.js";
 import type { AppPageRenderObservationState } from "../packages/vinext/src/server/app-page-render-observation.js";
 import { applyCdnResponseHeaders } from "../packages/vinext/src/server/cache-control.js";
@@ -2004,6 +2005,46 @@ describe("single-request cacheability admission", () => {
       rscContext,
     );
     expect(rscResponse.headers.get("Cache-Control")).toBe("s-maxage=60");
+  });
+
+  // Next.js buffers and stores a page only when its prerender manifest lists
+  // the route (`isSSG`). On a Worker with both manifests, the prerender list
+  // decides: a `runtime-check` path of a route it leaves out streams
+  // unadmitted. Without the list, the cacheability manifest still admits it.
+  it("lets the prerender list decide admission on a Worker with both manifests", async () => {
+    const route: CacheabilityManifestRoute = {
+      kind: "app-page",
+      pattern: "/posts/:slug",
+      state: "runtime-check",
+    };
+    const key = cacheabilityManifestRouteKey(route.kind, route.pattern);
+    const raw = JSON.stringify({ buildId: "build-a", routes: { [key]: route }, version: 1 });
+    const admit = async () => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/posts/hello", { headers: { Accept: "text/html" } }),
+        raw,
+        "build-a",
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: route.pattern };
+      state.outcome = { cacheable: true, searchParamsUnread: true, cacheControl: "s-maxage=60" };
+      const response = await finalizeWorkerCacheabilityResponse(new Response("rendered"), context);
+      await expect(response.text()).resolves.toBe("rendered");
+      return response.headers.get("Cache-Control");
+    };
+
+    try {
+      expect(await admit()).toBe("s-maxage=60");
+
+      setPrerenderedAppRoutePatterns(["/about"]);
+      expect(await admit()).not.toBe("s-maxage=60");
+
+      setPrerenderedAppRoutePatterns(["/posts/:slug"]);
+      expect(await admit()).toBe("s-maxage=60");
+    } finally {
+      setPrerenderedAppRoutePatterns(null);
+    }
   });
 
   it("renders a concrete dynamic path normally beside an exact static path", async () => {

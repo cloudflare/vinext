@@ -2496,6 +2496,39 @@ describe("buildPageElements", () => {
     ).toEqual(testCase.expected);
   });
 
+  // A folder without a layout still has a `children` parallel route in
+  // Next.js's loader tree when it declares one, and getSelectedLayoutSegmentPath
+  // (shared/lib/segment.ts:36-69) takes it before the page's own slot.
+  it.each([
+    {
+      name: "children with a page below goes into its segments",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [{ depth: 1, isDefault: false }],
+      expected: ["(.)test-nested", "deeper"],
+    },
+    {
+      name: "children rendering their default is __DEFAULT__",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [{ depth: 1, isDefault: true }],
+      expected: ["(.)test-nested", "__DEFAULT__"],
+    },
+    {
+      name: "an undeclared children follows the page's slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [],
+      expected: ["(.)test-nested", "(__SLOT__)", "deeper"],
+    },
+  ])("walks a layout-less folder's children like Next.js: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(testCase.sourceSegments, "modal@@modal", {
+        branchChildren: testCase.branchChildren,
+        layoutPageSlots: [],
+        layoutSegments: [],
+        layoutSlots: [],
+      }),
+    ).toEqual(testCase.expected);
+  });
+
   // Next.js's layout-router gives each layout the tree below its segment.
   it.each([
     {

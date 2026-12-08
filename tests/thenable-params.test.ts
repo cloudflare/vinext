@@ -562,4 +562,42 @@ describe("vary params", () => {
     state.abortController.abort();
     enumerated.abortController.abort();
   });
+
+  // Each segment's prefetch response varies on the params its own elements
+  // read (server/app-segment-data.ts), as Next.js tracks them per segment.
+  it("records each element's param reads apart, and untracked reads for every element", () => {
+    const state = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/:locale/blog/:slug",
+      varyParams: new Set(),
+    });
+    runWithPprFallbackShellState(state, () => {
+      const layoutParams = makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "layout:/[locale]",
+      });
+      expect(layoutParams.locale).toBe("en");
+      // A layout that never reads its params still has a tracked element.
+      makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "layout:/[locale]/blog",
+      });
+      const pageParams = makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "__PAGE__",
+      });
+      expect(pageParams.slug).toBe("post");
+      const untracked = makeThenableParams({ locale: "en", slug: "post" });
+      expect(untracked.slug).toBe("post");
+    });
+
+    expect(state.varyParamsByElement).toEqual(
+      new Map([
+        ["layout:/[locale]", new Set(["locale"])],
+        ["layout:/[locale]/blog", new Set()],
+        ["__PAGE__", new Set(["slug"])],
+      ]),
+    );
+    expect(state.unattributedVaryParams).toEqual(new Set(["slug"]));
+    // The whole shell still varies on everything read.
+    expect(state.varyParams).toEqual(new Set(["locale", "slug"]));
+    state.abortController.abort();
+  });
 });

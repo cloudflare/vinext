@@ -2,6 +2,7 @@ import {
   createPprFallbackShellSuspensePromiseForState,
   getPprFallbackShellState,
   recordPprFallbackShellVaryParams,
+  registerPprFallbackShellVaryElement,
   type PprFallbackShellState,
 } from "./ppr-fallback-shell.js";
 import {
@@ -36,7 +37,16 @@ export type ThenableParamsObserver = Readonly<{
 }>;
 
 /** Whether the thenable holds search params, whose reads vary on `?`. */
-export type ThenableParamsOptions = Readonly<{ isSearchParams?: boolean }>;
+export type ThenableParamsOptions = Readonly<{
+  /**
+   * The element the params are given to: a layout, template or slot wire id,
+   * or `__PAGE__` / `__HEAD__` for the page and its metadata. A shell that
+   * records vary params records this thenable's reads under it too
+   * (`PprFallbackShellState.varyParamsByElement`).
+   */
+  elementId?: string;
+  isSearchParams?: boolean;
+}>;
 
 const paramsState = new WeakMap<
   object,
@@ -175,10 +185,17 @@ function createThenableParams<T extends Record<string, unknown>>(
   // A shell that records its vary params records each read: search params as
   // `?`, as Next.js's `createVaryingSearchParams` does.
   const varyShell = varyShellState?.varyParams ? varyShellState : null;
+  if (varyShell && options?.elementId !== undefined) {
+    registerPprFallbackShellVaryElement(varyShell, options.elementId);
+  }
   // A well-known key reads the promise, unless the resolved values hold it.
   const recordVaryRead = (key: string) => {
     if (varyShell === null || (isWellKnownProperty(key) && !hasParamProperty(plain, key))) return;
-    recordPprFallbackShellVaryParams(varyShell, [options?.isSearchParams ? "?" : key]);
+    recordPprFallbackShellVaryParams(
+      varyShell,
+      [options?.isSearchParams ? "?" : key],
+      options?.elementId,
+    );
   };
   const recordVaryEnumeration = () => {
     if (varyShell === null) return;
@@ -187,6 +204,7 @@ function createThenableParams<T extends Record<string, unknown>>(
       options?.isSearchParams
         ? ["?"]
         : [...Object.keys(plain), ...getOptionalCatchAllParamNames(varyShell.routePattern)],
+      options?.elementId,
     );
   };
   const fallbackParamNames =

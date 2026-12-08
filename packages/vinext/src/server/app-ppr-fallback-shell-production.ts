@@ -35,6 +35,9 @@ import {
 /** Next.js's default `expireTime`. */
 const DEFAULT_EXPIRE_SECONDS = 31_536_000;
 
+/** The statuses of notFound(), forbidden() and unauthorized(). */
+const HTTP_ACCESS_FALLBACK_SHELL_STATUSES = new Set([401, 403, 404]);
+
 /**
  * The generated params a fallback shell records, as the build does from the
  * params it prerendered: those that agree with the params the shell keeps.
@@ -107,7 +110,15 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   const response = await renderAppPageFallbackShell(options, fallbackShell);
   const cacheControlHeader = response.headers.get("cache-control") ?? "";
   const isDynamic = cacheControlHeader.includes("no-store");
-  if (!response.ok) {
+  // Like Next.js, a path whose notFound(), forbidden() or unauthorized() UI
+  // has holes keeps its error shell, with its status and postponed state
+  // (`metadata.postponed` for the error prelude in app-render.tsx), as the
+  // build seeds it (build/prerender.ts). Only a path's own shell takes one: a
+  // fallback shell is shared by paths its error doesn't belong to.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+  const isErrorShell =
+    isConcrete && !isDynamic && HTTP_ACCESS_FALLBACK_SHELL_STATUSES.has(response.status);
+  if (!response.ok && !isErrorShell) {
     await response.body?.cancel();
     options.isrDebug?.("SKIP (failed fallback shell render)", fallbackPathname);
     return null;
@@ -144,6 +155,12 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
     const state = hasAppPprFallbackShellPrelude(shell.html)
       ? parseAppPprShellState(shell.state ?? undefined)
       : null;
+    // An error shell without a prelude has no holes to resume, so, as the
+    // build does, none is stored and its requests render the page.
+    if (isErrorShell && state === null) {
+      options.isrDebug?.("SKIP (error shell without a prelude)", fallbackPathname);
+      return null;
+    }
     resumeDataCache = state?.resumeDataCache ?? null;
     value = {
       kind: "APP_PAGE",
@@ -159,7 +176,7 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
               resumeDataCache: state?.resumeDataCache ?? null,
               generated,
             }),
-      status: undefined,
+      status: isErrorShell ? response.status : undefined,
     };
   }
 

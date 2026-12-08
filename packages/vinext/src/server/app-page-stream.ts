@@ -62,6 +62,12 @@ export type AppPagePprShellResume = {
   /** The `Link` header the shell's render sent. */
   linkHeader?: string;
   /**
+   * The status the shell was stored with: a notFound(), forbidden() or
+   * unauthorized() error shell's 404, 403 or 401. The resumed response is sent
+   * with it, as Next.js sends a cached entry's status.
+   */
+  status?: number;
+  /**
    * The query of the browser's URL, before any rewrite. The shell's head has
    * the browser read the query from its own URL, so, like Next.js, the holes'
    * `useSearchParams()` reads that query too. It's null when a Workers Cache

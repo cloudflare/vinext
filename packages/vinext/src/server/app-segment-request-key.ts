@@ -285,13 +285,3 @@ export function parseSegmentPrefetchHeader(header: string): SegmentPrefetchTarge
     ? null
     : { kind: "segment", requestKey: header };
 }
-
-/**
- * The build file of a segment response, relative to the route's output file:
- * `/acme/dashboard` + `/$d$teamSlug` → `/acme/dashboard.segments/$d$teamSlug.segment.rsc`.
- * The root page's route is `/index`, as Next.js names its `.rsc` file.
- */
-export function segmentPrefetchFilePath(routePathname: string, header: string): string {
-  const base = routePathname === "/" || routePathname === "" ? "/index" : routePathname;
-  return `${base}.segments${header}.segment.rsc`;
-}

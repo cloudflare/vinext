@@ -73,6 +73,39 @@ function isMetadata(value: unknown): value is StaticAssetCacheMetadata {
   );
 }
 
+/**
+ * Split an `rsc` entry's file into its payload and the segment responses the
+ * build packed after it. Null when the ranges don't fit the file: the index
+ * and the file disagree, so neither is trusted.
+ */
+function unpackSegments(
+  file: ArrayBuffer,
+  segments: StaticAssetCacheMetadata["segments"],
+): { rscData: ArrayBuffer; segmentData?: Record<string, ArrayBuffer> } | null {
+  if (segments === undefined) return { rscData: file };
+  const fits = (start: unknown, end: unknown): start is number =>
+    Number.isSafeInteger(start) &&
+    Number.isSafeInteger(end) &&
+    (start as number) >= 0 &&
+    (start as number) <= (end as number) &&
+    (end as number) <= file.byteLength;
+  if (
+    segments === null ||
+    typeof segments !== "object" ||
+    !fits(0, segments.rscByteLength) ||
+    segments.ranges === null ||
+    typeof segments.ranges !== "object"
+  ) {
+    return null;
+  }
+  const segmentData: Record<string, ArrayBuffer> = {};
+  for (const [key, range] of Object.entries(segments.ranges)) {
+    if (!Array.isArray(range) || !fits(range[0], range[1])) return null;
+    segmentData[key] = file.slice(range[0], range[1]);
+  }
+  return { rscData: file.slice(0, segments.rscByteLength), segmentData };
+}
+
 async function readPostponed(response: Response | undefined): Promise<string | undefined> {
   if (!response) return undefined;
   if (response.ok) return response.text();
@@ -177,12 +210,15 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
         status: metadata.status,
       };
     } else if (metadata.kind === "rsc") {
+      const unpacked = unpackSegments(await bodyResponse.arrayBuffer(), metadata.segments);
+      if (!unpacked) return null;
       value = {
         kind: "APP_PAGE",
         html: "",
-        rscData: await bodyResponse.arrayBuffer(),
+        rscData: unpacked.rscData,
         headers: metadata.headers,
         postponed: undefined,
+        ...(unpacked.segmentData ? { segmentData: unpacked.segmentData } : {}),
         prerendered: true,
         status: metadata.status,
       };

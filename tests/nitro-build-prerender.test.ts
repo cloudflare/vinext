@@ -10,17 +10,13 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { createNitroExampleAppRoot } from "./nitro-example-app.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
-const NITRO_NODE_MODULES = path.resolve(
-  import.meta.dirname,
-  "../examples/app-router-nitro/node_modules",
-);
 
 const VITE_CONFIG = `import { defineConfig } from "vite";
 import vinext from "vinext";
@@ -67,13 +63,7 @@ type BuiltApp = {
 };
 
 async function buildAndStart(prefix: string, files: Record<string, string>): Promise<BuiltApp> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  const nodeModules = path.join(root, "node_modules");
-  await fs.mkdir(nodeModules, { recursive: true });
-  for (const entry of await fs.readdir(NITRO_NODE_MODULES)) {
-    if (entry.startsWith(".")) continue;
-    await fs.symlink(path.join(NITRO_NODE_MODULES, entry), path.join(nodeModules, entry), "junction");
-  }
+  const root = await createNitroExampleAppRoot(prefix);
   const allFiles: Record<string, string> = {
     "package.json": JSON.stringify({ private: true, type: "module" }),
     "vite.config.mjs": VITE_CONFIG,

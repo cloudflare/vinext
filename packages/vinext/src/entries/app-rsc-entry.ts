@@ -124,6 +124,11 @@ const appRouteTreePrefetchPath = resolveEntryPath(
   "../server/app-route-tree-prefetch.js",
   import.meta.url,
 );
+const appPrefetchHintsFlightPath = resolveEntryPath(
+  "../server/app-prefetch-hints-flight.js",
+  import.meta.url,
+);
+const appSegmentDataPath = resolveEntryPath("../server/app-segment-data.js", import.meta.url);
 const instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
@@ -1058,7 +1063,7 @@ import { renderToReadableStream as _renderToReadableStream } from "@vitejs/plugi
 import { prerender as _prerender } from "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge";
 ${
   prefetchInlining
-    ? `import { createFromReadableStream as _createFromReadableStream } from "@vitejs/plugin-rsc/rsc";
+    ? `import { decodePrerenderedFlight as __decodePrerenderedFlight } from ${JSON.stringify(appPrefetchHintsFlightPath)};
 import {
   createRouteTreePrefetch as __createRouteTreePrefetch,
   measureAppRouteTreePrefetchSizes as __measureAppRouteTreePrefetchSizes,
@@ -1766,7 +1771,7 @@ async function __collectPrefetchHints({ pathname, pattern, rscData }) {
   const match = matchRoute(pathname);
   if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
   await __ensureRouteLoaded(match.route);
-  const decoded = await _createFromReadableStream(new Blob([rscData]).stream());
+  const decoded = await __decodePrerenderedFlight(rscData);
   const measuredSizes = await __measureAppRouteTreePrefetchSizes(
     decoded,
     async (model) => (await prerenderToReadableStream(model)).prelude,
@@ -1780,6 +1785,21 @@ async function __collectPrefetchHints({ pathname, pattern, rscData }) {
 `
     : ""
 }
+// Like Next.js's collectSegmentData (export/routes/app-page.ts), split a page's
+// prerendered Flight payload into its segment prefetch responses, for a page
+// without Cache Components. Its entries are decoded and re-encoded, so no route
+// module runs; the module loads only when the build asks.
+async function __collectSegmentData({ pathname, pattern, rscData }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  await __ensureRouteLoaded(match.route);
+  const { collectAppPageSegmentData } = await import(${JSON.stringify(appSegmentDataPath)});
+  return collectAppPageSegmentData(rscData.slice().buffer, {
+    params: match.params,
+    prerender: prerenderToReadableStream,
+    route: match.route,
+  });
+}
 __setPagesClientAssets(__pagesClientAssets);
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 function __VINEXT_ACTION_OWNERS() { return ${actionOwners === undefined ? "__vinextActionOwners" : safeJsonStringify(actionOwners)}; }
@@ -1788,6 +1808,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   basePath: __basePath,
   buildId: process.env.__VINEXT_BUILD_ID ?? null,
   ${prefetchInlining ? "collectPrefetchHints: __collectPrefetchHints," : ""}
+  collectSegmentData: __collectSegmentData,
   ensureRouteLoaded: __ensureRouteLoaded,
   resolveClosedParamNames: __resolveRouteClosedParamNames,
   async isDynamicParamsMiss(route, params, pathname) {
@@ -2433,6 +2454,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
           interceptLayoutSlots: intercept.interceptLayoutSlots,
           interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+          interceptBranchChildren: intercept.interceptBranchChildren,
           interceptNotFounds: intercept.interceptNotFounds,
           interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
           interceptSlotId: intercept.slotId,

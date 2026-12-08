@@ -1,20 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder, type Plugin } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { createNitroExampleAppRoot, NITRO_NODE_MODULES } from "./nitro-example-app.js";
 
 // An App Router app built with vinext() + nitro() and run from
 // .output/server/index.mjs, for the Nitro-only output paths.
-
-const NITRO_NODE_MODULES = path.resolve(
-  import.meta.dirname,
-  "../examples/app-router-nitro/node_modules",
-);
 
 // 1x1 transparent PNG.
 const PIXEL_PNG = Buffer.from(
@@ -56,17 +51,7 @@ describe("App Router on Nitro", () => {
   let baseUrl = "";
 
   beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-nitro-build-"));
-    const nodeModules = path.join(root, "node_modules");
-    await fs.mkdir(nodeModules, { recursive: true });
-    for (const entry of await fs.readdir(NITRO_NODE_MODULES)) {
-      if (entry.startsWith(".")) continue;
-      await fs.symlink(
-        path.join(NITRO_NODE_MODULES, entry),
-        path.join(nodeModules, entry),
-        "junction",
-      );
-    }
+    root = await createNitroExampleAppRoot("vinext-app-nitro-build-");
     const files: Record<string, string | Buffer> = {
       "package.json": JSON.stringify({ type: "module" }),
       "next.config.mjs": "export default { experimental: { inlineCss: true } };\n",
@@ -105,7 +90,7 @@ export const esmValue = "from-esm-package";
     }
 
     const nitroModule = (await import(
-      pathToFileURL(path.join(nodeModules, "nitro/dist/vite.mjs")).href
+      pathToFileURL(path.join(NITRO_NODE_MODULES, "nitro/dist/vite.mjs")).href
     )) as { nitro(config?: Record<string, unknown>): Plugin[] };
     const builder = await createBuilder({
       root,

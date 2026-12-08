@@ -892,12 +892,17 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).toHaveBeenCalledOnce();
   });
 
-  function lazyDynamicRender(revalidateSeconds: number | null) {
+  function lazyDynamicRender(
+    revalidateSeconds: number | null,
+    overrides: Partial<Parameters<typeof renderAppPageLifecycle>[0]> = {},
+    turnsDynamic = true,
+  ) {
     const common = createCommonOptions();
     const streamGate = createDeferred();
     let dynamicUsed = false;
     const responsePromise = renderAppPageLifecycle({
       ...common.options,
+      ...overrides,
       omitPendingDynamicCacheState: true,
       consumeDynamicUsage() {
         const value = dynamicUsed;
@@ -910,7 +915,7 @@ describe("app page render lifecycle", () => {
           return new ReadableStream<Uint8Array>({
             async pull(controller) {
               await streamGate.promise;
-              dynamicUsed = true;
+              dynamicUsed = turnsDynamic;
               controller.enqueue(new TextEncoder().encode("<html>dynamic</html>"));
               controller.close();
             },
@@ -945,8 +950,127 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).not.toHaveBeenCalled();
   });
 
-  // Next.js stores an ISR page before it sends it, so the response waits for
-  // the render, and one that turned dynamic is sent as it rendered, unstored.
+  // Next.js buffers a MISS only for a route its prerender manifest lists
+  // (build/templates/app-page-runtime.ts, `isSSG`, `ssgCacheKey`), so the
+  // build's classification, once loaded, decides it over the route policy.
+  describe("build-time static generation", () => {
+    async function settlesBeforeTheBody(response: Promise<Response>): Promise<boolean> {
+      const timeout = Symbol("timeout");
+      const settled = await Promise.race([
+        response,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]);
+      return settled !== timeout;
+    }
+
+    it("buffers the MISS of an ISR route the prerender manifest lists, and stores it", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "static" },
+        false,
+      );
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(false);
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(common.isrSet).toHaveBeenCalled();
+      const html = await response.text();
+      expect(html).toBe("<html>dynamic</html>");
+      expect(response.headers.get("ETag")).toBe(generateETag(html));
+      expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+      expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+    });
+
+    // A route whose prerender turned dynamic inside a Suspense boundary is
+    // left out of the manifest, so Next.js streams it, its revalidate aside.
+    it("streams the MISS of an ISR route the prerender manifest leaves out, which turns dynamic", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, {
+        staticGeneration: "dynamic",
+      });
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(true);
+      const response = await responsePromise;
+      expect(response.headers.has("ETag")).toBe(false);
+      streamGate.resolve();
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      await Promise.all(common.waitUntilPromises.splice(0));
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // A static route without a revalidate is listed too, so its MISS waits
+    // where the route policy alone would only write it speculatively.
+    it("buffers the MISS of a listed route without a revalidate", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        null,
+        { staticGeneration: "static" },
+        false,
+      );
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(false);
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+    });
+
+    function lazyRscRender(staticGeneration: "static" | "dynamic", isDynamicRscRequest = false) {
+      const common = createCommonOptions();
+      const streamGate = createDeferred();
+      const responsePromise = renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        isRscRequest: true,
+        isDynamicRscRequest,
+        revalidateSeconds: 60,
+        staticGeneration,
+        renderToReadableStream() {
+          return new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await streamGate.promise;
+              controller.enqueue(new TextEncoder().encode("flight-data"));
+              controller.close();
+            },
+          });
+        },
+      });
+      return { common, responsePromise, streamGate };
+    }
+
+    it("buffers the RSC MISS of a listed route and streams an unlisted one", async () => {
+      const listed = lazyRscRender("static");
+      expect(await settlesBeforeTheBody(listed.responsePromise)).toBe(false);
+      listed.streamGate.resolve();
+      await expect((await listed.responsePromise).text()).resolves.toContain("flight-data");
+      await Promise.all(listed.common.waitUntilPromises.splice(0));
+
+      const unlisted = lazyRscRender("dynamic");
+      expect(await settlesBeforeTheBody(unlisted.responsePromise)).toBe(true);
+      unlisted.streamGate.resolve();
+      await expect((await unlisted.responsePromise).text()).resolves.toContain("flight-data");
+      await Promise.all(unlisted.common.waitUntilPromises.splice(0));
+    });
+
+    // Under PPR, an RSC request for a path the build didn't prerender whole is
+    // Next.js's `isDynamicRSCRequest`: it has no cache key and streams, though
+    // its route is listed (a Cache Components route with a shell).
+    it("streams a dynamic RSC request of a listed route, unstored", async () => {
+      const dynamicRsc = lazyRscRender("static", true);
+      expect(await settlesBeforeTheBody(dynamicRsc.responsePromise)).toBe(true);
+      const response = await dynamicRsc.responsePromise;
+      expect(response.headers.has("ETag")).toBe(false);
+      dynamicRsc.streamGate.resolve();
+      await expect(response.text()).resolves.toContain("flight-data");
+      await Promise.all(dynamicRsc.common.waitUntilPromises.splice(0));
+      expect(dynamicRsc.common.isrSet).not.toHaveBeenCalled();
+    });
+  });
+
+  // Without a manifest (dev, or a server built without a prerender step), the
+  // route policy stands in for the build's classification: Next.js stores an
+  // ISR page before it sends it, so the response waits for the render, and one
+  // that turned dynamic is sent as it rendered, unstored.
   it("sends an ISR render that turned dynamic once complete, unstored and uncached", async () => {
     const { common, responsePromise, streamGate } = lazyDynamicRender(60);
 

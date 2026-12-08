@@ -7,6 +7,7 @@ import createResponseStoreDataCacheAdapter, {
   captureResponseStoreAppPageDocument,
   captureResponseStoreFailedRender,
   captureResponseStoreRscData,
+  captureResponseStoreStaticGeneration,
   deferResponseStoreAdmission,
 } from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
 import createResponseStoreCdnCacheAdapter from "../packages/cloudflare/src/cache/response-store-cdn.runtime.js";
@@ -163,6 +164,83 @@ describe("Cloudflare Response Store Worker", () => {
       expect(htmlKey.headers.get(name.trim())).toBe("vinext-keyed");
       expect(rscKey.headers.get(name.trim())).toBe("vinext-keyed");
     }
+  });
+
+  // The Cache API ignores `Vary`, so each router-header combination needs a key
+  // of its own: a `/_tree` response must never answer a segment request, nor a
+  // segment the page's navigation payload. `_rsc` (a hash of those headers)
+  // and `dpl` select nothing; a segment request drops its whole query
+  // (server/app-segment-data.ts, SEGMENT_PREFETCH_CACHE_KEY_HEADERS).
+  it("keys the five router-header combinations apart, and none by `_rsc` or `dpl`", async () => {
+    const requests: Request[] = [];
+    const store = {
+      fetch: vi.fn(async (request: Request) => {
+        requests.push(request);
+        return new Response("cached", { headers: { "Cache-Control": "public, max-age=60" } });
+      }),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+    const context = { passThroughOnException: vi.fn(), waitUntil: vi.fn() };
+    const combinations: Record<string, Record<string, string>> = {
+      document: {},
+      navigation: { RSC: "1" },
+      prefetch: { RSC: "1", "Next-Router-Prefetch": "1" },
+      tree: { RSC: "1", "Next-Router-Prefetch": "1", "Next-Router-Segment-Prefetch": "/_tree" },
+      segment: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__",
+      },
+    };
+    const keyOf = async (url: string, headers: Record<string, string>) => {
+      requests.length = 0;
+      const response = await handler.fetch(new Request(url, { headers }), {} as never, context);
+      await response.body?.cancel();
+      expect(requests).toHaveLength(1);
+      return requests[0]!.url;
+    };
+
+    const keys = new Map<string, string>();
+    for (const [name, headers] of Object.entries(combinations)) {
+      const key = await keyOf("https://example.com/acme/dashboard", headers);
+      keys.set(name, key);
+      expect(await keyOf("https://example.com/acme/dashboard?_rsc=abc12&dpl=dpl_1", headers)).toBe(
+        key,
+      );
+      expect(new URL(key).searchParams.has("_rsc")).toBe(false);
+      expect(new URL(key).searchParams.has("dpl")).toBe(false);
+    }
+    expect(new Set(keys.values()).size).toBe(5);
+
+    // No query selects segment data; elsewhere a user query still keys apart.
+    expect(
+      await keyOf("https://example.com/acme/dashboard?team=globex", combinations.segment!),
+    ).toBe(keys.get("segment"));
+    expect(
+      await keyOf("https://example.com/acme/dashboard?team=globex", combinations.navigation!),
+    ).not.toBe(keys.get("navigation"));
+    // Another segment, or another pathname, is another entry.
+    expect(
+      await keyOf("https://example.com/acme/dashboard", {
+        ...combinations.segment!,
+        "Next-Router-Segment-Prefetch": "/_index",
+      }),
+    ).not.toBe(keys.get("segment"));
+    expect(await keyOf("https://example.com/globex/portal", combinations.segment!)).not.toBe(
+      keys.get("segment"),
+    );
+    // The deployment id header leaves the key alone: keys are per Worker version.
+    expect(
+      await keyOf("https://example.com/acme/dashboard", {
+        ...combinations.segment!,
+        "x-deployment-id": "dpl_2",
+      }),
+    ).toBe(keys.get("segment"));
   });
 
   it("sanitizes response-stage props once on cache hits", async () => {
@@ -2336,6 +2414,52 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     releaseAdmission();
     await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
   });
+
+  // Next.js buffers a MISS only for a route its prerender manifest lists
+  // (`isSSG`). Once the build's classification is known, it decides whether
+  // the MISS waits for admission, over the policy the render declared.
+  it.each([
+    { cacheControl: "s-maxage=60, stale-while-revalidate", isStatic: false, waits: false },
+    { cacheControl: "no-store, must-revalidate", isStatic: true, waits: true },
+  ])(
+    "lets the build's classification decide whether a MISS waits for admission (static: $isStatic)",
+    async ({ cacheControl, isStatic, waits }) => {
+      dispatchWithIdentity(false);
+      let releaseAdmission!: () => void;
+      const admissionGate = new Promise<void>((resolve) => {
+        releaseAdmission = resolve;
+      });
+      stages.response.mockImplementation(async () => {
+        captureResponseStoreStaticGeneration(isStatic);
+        const response = new Response("page", { headers: { "Cache-Control": cacheControl } });
+        return (
+          deferResponseStoreAdmission(response, async (completed) => {
+            await admissionGate;
+            return completed;
+          }) ?? response
+        );
+      });
+      const { store } = createMemoryStore();
+      const ctx = context();
+
+      const pending = createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/page"),
+        {} as never,
+        ctx,
+      );
+      const timeout = Symbol("timeout");
+      const settled = await Promise.race([
+        pending,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]);
+      expect(settled === timeout).toBe(waits);
+      releaseAdmission();
+      const response = await pending;
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+      expect(await response.text()).toBe("page");
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    },
+  );
 
   it("sends an App page's RSC payload MISS without an ETag", async () => {
     dispatchWithIdentity(false, { isRscRequest: true });

@@ -69,12 +69,37 @@ function readSegmentParam(segment: string): AppPageSegmentParam | null {
   return null;
 }
 
+// The value a fallback shell renders a param it leaves out with
+// (server/app-ppr-fallback-shell.ts `placeholderForParam`): its folder name,
+// `[name]`, `[...name]` or `[[...name]]`, raw or percent-encoded as matched
+// params are. The shell is keyed by that pathname, so the value stays; a
+// state key spells it as the unset token instead, so no payload carries a
+// `%5B…%5D` pattern name. generateStaticParams can't produce the same value:
+// a shell is never made for a path whose value equals its placeholder.
+function isFallbackShellPlaceholderValue(
+  param: AppPageSegmentParam,
+  value: string | string[] | undefined,
+): boolean {
+  const folderName =
+    param.type === "oc"
+      ? `[[...${param.name}]]`
+      : param.type === "c"
+        ? `[...${param.name}]`
+        : `[${param.name}]`;
+  const matches = (item: string | undefined) =>
+    item === folderName || item === encodeURIComponent(folderName);
+  if (param.type === "d") return typeof value === "string" && matches(value);
+  return Array.isArray(value) && value.length === 1 && matches(value[0]);
+}
+
 function formatSegmentStateParamValue(
   param: AppPageSegmentParam,
   params: AppPageParams,
   fallbackSegment: string,
 ): string {
   const value = params[param.name];
+
+  if (isFallbackShellPlaceholderValue(param, value)) return fallbackSegment;
 
   if (
     param.type === "oc" &&

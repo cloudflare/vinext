@@ -10,7 +10,12 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs";
-import { createServer, type Server } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createBuilder } from "vite";
@@ -36,6 +41,8 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -45,6 +52,8 @@ import {
   getAppRouteOutputPath,
   getOutputPath,
   getRscOutputPath,
+  getSegmentOutputPath,
+  getStaticShellRscOutputPath,
 } from "../packages/vinext/src/utils/prerender-output-paths.js";
 
 const PAGES_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
@@ -64,7 +73,28 @@ function findRoute(
   return results.find((r) => r.route === route || ("path" in r && r.path === route));
 }
 
-function listen(server: Server): Promise<number> {
+/**
+ * Start a stand-in prerender server. Unless the test answers it itself, its
+ * segment data collection endpoint answers 404, as the real server does for a
+ * path with no segment data, so a test about something else never sees it.
+ */
+function listen(server: Server, options: { answersSegmentData?: boolean } = {}): Promise<number> {
+  if (!options.answersSegmentData) {
+    const handlers = server.listeners("request") as Array<
+      (req: IncomingMessage, res: ServerResponse) => void
+    >;
+    server.removeAllListeners("request");
+    server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+      const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH) {
+        req.resume();
+        res.statusCode = 404;
+        res.end("no segment data");
+        return;
+      }
+      for (const handler of handlers) handler(req, res);
+    });
+  }
   return new Promise((resolve, reject) => {
     server.on("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -1759,6 +1789,36 @@ describe("writePrerenderIndex", () => {
       expire: 300,
       stale: 30,
     });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("keeps a dynamic path's own shell, which the seed reads from the index", () => {
+    const dir = tmpDir("vinext-prerender-own-shell-index-");
+    const postponedShell = { revalidate: 60, expire: 300, responseStatus: 404 };
+    writePrerenderIndex(
+      [
+        {
+          route: "/live/[id]",
+          status: "skipped",
+          reason: "dynamic",
+          path: "/live/1",
+          postponedShell,
+        },
+      ],
+      dir,
+      { buildId: "b1" },
+    );
+
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "vinext-prerender.json"), "utf-8"));
+    expect(index.routes[0]).toEqual({
+      route: "/live/[id]",
+      status: "skipped",
+      reason: "dynamic",
+      path: "/live/1",
+      postponedShell,
+    });
+    // It isn't a stored page, so no request takes it for one.
+    expect(index.pregeneratedConcretePaths).toEqual([]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -3996,6 +4056,439 @@ describe("prerenderApp — prefetch hint collection", () => {
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("prerenderApp — per-segment prefetch output", () => {
+  const b64 = (text: string) => Buffer.from(text).toString("base64");
+  const PAGE_KEY = "/__PAGE__";
+
+  async function prerenderWithSegments(options: {
+    cacheComponents: boolean;
+    cacheControl?: string;
+    cacheTags?: string;
+    segmentStatus: number;
+    segmentBody?: unknown;
+    /** Answer the endpoint with a page instead of its JSON. */
+    segmentHtml?: string;
+  }) {
+    const root = tmpDir("vinext-prerender-segments-");
+    const outDir = path.join(root, "out");
+    const appDir = path.join(root, "app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(appDir, "page.tsx"),
+      "export default function Page() { return null; }\n",
+    );
+
+    const segmentRequests: { body: string; method: string; search: string }[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH) {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          segmentRequests.push({
+            body: Buffer.concat(chunks).toString("utf8"),
+            method: req.method ?? "",
+            search: url.search,
+          });
+          res.statusCode = options.segmentStatus;
+          if (options.segmentHtml !== undefined) {
+            res.setHeader("content-type", "text/html");
+            res.end(options.segmentHtml);
+          } else if (options.segmentStatus === 200) {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify(options.segmentBody));
+          } else {
+            res.end("no segment data");
+          }
+        });
+        return;
+      }
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+      res.setHeader("cache-control", options.cacheControl ?? "s-maxage=31536000");
+      if (options.cacheTags) res.setHeader("x-next-cache-tags", options.cacheTags);
+      res.setHeader("content-type", "text/html");
+      res.end(
+        "<!DOCTYPE html><html><body>" +
+          runtimeRscChunkScript('0:["$","div",null,{"children":"home"}]\n') +
+          runtimeRscDoneScript() +
+          "</body></html>",
+      );
+    });
+
+    const port = await listen(server, { answersSegmentData: true });
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = await appRouter(appDir);
+      // Hint collection is another endpoint, covered above.
+      const config = await resolveNextConfig({
+        cacheComponents: options.cacheComponents,
+        experimental: { prefetchInlining: false },
+      });
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        _prodServer: { port },
+      });
+      const files = fs.existsSync(outDir)
+        ? (fs.readdirSync(outDir, { recursive: true }) as string[])
+            .filter((file) => fs.statSync(path.join(outDir, file)).isFile())
+            .sort()
+        : [];
+      const read = (file: string) => fs.readFileSync(path.join(outDir, file), "utf8");
+      return {
+        files,
+        read,
+        route: result.routes.find((entry) => entry.route === "/"),
+        segmentRequests,
+        cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+      };
+    } finally {
+      await closeServer(server);
+    }
+  }
+
+  it("writes a Cache Components page's static shell and its segments, and lists them", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: true,
+      segmentStatus: 200,
+      segmentBody: {
+        entry: "static-shell",
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: b64("shell payload"),
+          headers: { "x-shell": "1" },
+          postponed: null,
+          status: null,
+          segmentData: { "/_tree": b64("tree"), "/_index": b64("root"), [PAGE_KEY]: b64("page") },
+        },
+        cacheControl: { revalidate: 30, expire: 300 },
+        tags: ["team"],
+      },
+    });
+    try {
+      // A Cache Components page's shell is rendered by the server: nothing is sent.
+      expect(result.segmentRequests).toHaveLength(1);
+      expect(result.segmentRequests[0]).toMatchObject({ method: "POST", body: "" });
+      const search = new URLSearchParams(result.segmentRequests[0]!.search);
+      expect([search.get("pathname"), search.get("pattern")]).toEqual(["/", "/"]);
+
+      expect(result.read("index.static-shell.rsc")).toBe("shell payload");
+      expect(result.read("index.segments/_tree.segment.rsc")).toBe("tree");
+      expect(result.read("index.segments/_index.segment.rsc")).toBe("root");
+      expect(result.read(`index.segments${PAGE_KEY}.segment.rsc`)).toBe("page");
+      expect(result.route).toMatchObject({
+        status: "rendered",
+        segments: {
+          entry: "static-shell",
+          keys: ["/_tree", "/_index", PAGE_KEY],
+          revalidate: 30,
+          expire: 300,
+          tags: ["team"],
+          headers: { "x-shell": "1" },
+        },
+      });
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("keeps a dynamic Cache Components page's static shell segments", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: true,
+      cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+      cacheTags: "posts",
+      segmentStatus: 200,
+      segmentBody: {
+        entry: "static-shell",
+        value: { rscData: b64("shell"), segmentData: { "/_tree": b64("tree") } },
+        cacheControl: { revalidate: false },
+        tags: [],
+      },
+    });
+    try {
+      expect(result.route).toEqual({
+        route: "/",
+        status: "skipped",
+        reason: "dynamic",
+        path: "/",
+        segments: { entry: "static-shell", keys: ["/_tree"], revalidate: false },
+      });
+      expect(result.files).not.toContain("index.html");
+      expect(result.files.filter((file) => file.startsWith("index."))).toEqual([
+        "index.segments/_tree.segment.rsc",
+        "index.static-shell.rsc",
+      ]);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("sends a page without Cache Components its own payload, and keeps the segments for its RSC entry", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: false,
+      segmentStatus: 200,
+      segmentBody: { entry: "rsc", segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") } },
+    });
+    try {
+      expect(result.segmentRequests[0]!.body).toContain('"children":"home"');
+      expect(result.read("index.segments/_tree.segment.rsc")).toBe("tree");
+      expect(result.read(`index.segments${PAGE_KEY}.segment.rsc`)).toBe("page");
+      expect(result.files).not.toContain("index.static-shell.rsc");
+      expect(result.route).toMatchObject({
+        status: "rendered",
+        segments: { entry: "rsc", keys: ["/_tree", PAGE_KEY] },
+      });
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("writes nothing for a path the collector has no segment data for", async () => {
+    const result = await prerenderWithSegments({ cacheComponents: false, segmentStatus: 404 });
+    try {
+      expect(result.route).toMatchObject({ status: "rendered" });
+      expect(result.route).not.toHaveProperty("segments");
+      expect(result.files.some((file) => file.includes(".segments"))).toBe(false);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  // A server that answers the endpoint with anything but its JSON is broken,
+  // and fails the path like any other prerender failure.
+  it("fails the path when the server answers segment data collection with a page", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: false,
+      segmentStatus: 200,
+      segmentHtml: "<!DOCTYPE html><html><body>a page</body></html>",
+    });
+    try {
+      expect(result.route).toMatchObject({ status: "error" });
+      expect(result.files.some((file) => file.includes(".segments"))).toBe(false);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("fails the path on a segment key that could name a file outside its directory", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: false,
+      segmentStatus: 200,
+      segmentBody: { entry: "rsc", segmentData: { "/../../escape": b64("x") } },
+    });
+    try {
+      expect(result.route).toMatchObject({ status: "error" });
+      expect(result.files.some((file) => file.includes("escape"))).toBe(false);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("names segment files after the route's own output path", () => {
+    expect(getSegmentOutputPath("/", "/_tree")).toBe("index.segments/_tree.segment.rsc");
+    expect(getSegmentOutputPath("/index", "/_tree")).toBe(
+      "index/index.segments/_tree.segment.rsc",
+    );
+    expect(getSegmentOutputPath("/acme/dashboard", "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__")).toBe(
+      "acme/dashboard.segments/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__.segment.rsc",
+    );
+    expect(() => getSegmentOutputPath("/a", "/../b")).toThrow(/mismatch/);
+    expect(getStaticShellRscOutputPath("/")).toBe("index.static-shell.rsc");
+    expect(getStaticShellRscOutputPath("/index")).toBe("index/index.static-shell.rsc");
+  });
+
+  it("writes each path's segment listing into the prerender index", () => {
+    const outDir = tmpDir("vinext-prerender-segments-index-");
+    try {
+      writePrerenderIndex(
+        [
+          {
+            route: "/blog/:slug",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: 60,
+            router: "app",
+            path: "/blog/a",
+            segments: { entry: "rsc", keys: ["/_tree"] },
+          },
+          {
+            route: "/live/:id",
+            status: "skipped",
+            reason: "dynamic",
+            path: "/live/1",
+            segments: { entry: "static-shell", keys: ["/_tree"], revalidate: false },
+          },
+          { route: "/ssr", status: "skipped", reason: "dynamic", path: "/ssr" },
+        ],
+        outDir,
+      );
+      const index = JSON.parse(fs.readFileSync(path.join(outDir, "vinext-prerender.json"), "utf8"));
+      expect(index.routes).toEqual([
+        expect.objectContaining({ path: "/blog/a", segments: { entry: "rsc", keys: ["/_tree"] } }),
+        {
+          route: "/live/:id",
+          status: "skipped",
+          reason: "dynamic",
+          path: "/live/1",
+          segments: { entry: "static-shell", keys: ["/_tree"], revalidate: false },
+        },
+        { route: "/ssr", status: "skipped", reason: "dynamic" },
+      ]);
+      // A skipped path is not a pregenerated concrete path.
+      expect(JSON.stringify(index.pregeneratedConcretePaths)).not.toContain("/live/1");
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Like Next.js, which stores the static HTML and `postponed` state of every
+// partially static route, generated paths and a special error's shell included
+// (server/app-render/app-render.tsx; test/e2e/app-dir/cache-components-errors/
+// http-access-fallback-prerender.test.ts reads `meta.postponed` with the 404).
+describe("prerenderApp — a dynamic Cache Components path's own shell", () => {
+  async function prerenderDynamicPath(ownShell: { status: number; specialError: boolean }) {
+    const { formatAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const root = tmpDir("vinext-prerender-own-shell-");
+    const outDir = path.join(root, "out");
+    const pageDir = path.join(root, "app", "live", "[id]");
+    fs.mkdirSync(pageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pageDir, "page.tsx"),
+      "export default function Page() { return null; }\n",
+    );
+    const state = formatAppPprShellState({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache: null,
+      generated: null,
+    });
+    const ownShellRequests: string[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/__vinext/prerender/static-params") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify([{ id: "1" }]));
+        return;
+      }
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+      const header = req.headers[VINEXT_PRERENDER_ROUTE_PARAMS_HEADER.toLowerCase()];
+      const payload =
+        typeof header === "string"
+          ? (JSON.parse(decodeURIComponent(header)) as { fallbackParamNames?: string[] })
+          : null;
+      res.setHeader("content-type", "text/html");
+      if (url.pathname === "/live/1" && payload?.fallbackParamNames?.length === 0) {
+        // The path's own shell: its HTML up to the holes, and their state.
+        ownShellRequests.push(url.pathname);
+        res.statusCode = ownShell.status;
+        if (ownShell.specialError) {
+          res.setHeader(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER, JSON.stringify({}));
+        }
+        res.setHeader("cache-control", "s-maxage=60, stale-while-revalidate");
+        res.end(
+          `<!DOCTYPE html><html><body>shell</body></html><!--vinext-ppr-shell-state:${state}-->`,
+        );
+        return;
+      }
+      if (url.pathname === "/live/1") {
+        // The path's own render, which reads request data.
+        res.statusCode = ownShell.status;
+        if (ownShell.specialError) {
+          res.setHeader(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER, JSON.stringify({}));
+        }
+        res.setHeader("cache-control", "private, no-cache, no-store, max-age=0, must-revalidate");
+        res.end("<!DOCTYPE html><html><body>dynamic</body></html>");
+        return;
+      }
+      res.end("<!DOCTYPE html><html><body>fallback</body></html>");
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes: await appRouter(path.join(root, "app")),
+        outDir,
+        config: await resolveNextConfig({ cacheComponents: true }),
+        _prodServer: { port },
+      });
+      const readOutput = (file: string) => {
+        const filePath = path.join(outDir, "live", file);
+        return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+      };
+      return {
+        html: readOutput("1.html"),
+        ownShellRequests,
+        postponed: readOutput("1.postponed"),
+        route: findRoute(result.routes, "/live/1"),
+      };
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("stores a dynamic path's own shell with its postponed state", async () => {
+    const { parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const { html, ownShellRequests, postponed, route } = await prerenderDynamicPath({
+      status: 200,
+      specialError: false,
+    });
+
+    expect(ownShellRequests).toEqual(["/live/1"]);
+    // The route stays dynamic: its requests resume the shell.
+    expect(route).toMatchObject({ status: "skipped", reason: "dynamic", path: "/live/1" });
+    expect(route).toHaveProperty("postponedShell");
+    expect(route).not.toHaveProperty("postponedShell.responseStatus");
+    expect(html).toContain("<body>shell</body>");
+    expect(html).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
+    expect(html).not.toContain("vinext-ppr-shell-state");
+    expect(parseAppPprShellState(postponed ?? undefined)).toEqual({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache: null,
+      generated: null,
+    });
+  });
+
+  it("stores a notFound() shell with a dynamic hole with its 404 and postponed state", async () => {
+    const { html, postponed, route } = await prerenderDynamicPath({
+      status: 404,
+      specialError: true,
+    });
+
+    expect(route).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+      path: "/live/1",
+      postponedShell: expect.objectContaining({ responseStatus: 404 }),
+    });
+    expect(html).toContain("<body>shell</body>");
+    expect(postponed).toContain("replayNodes");
   });
 });
 

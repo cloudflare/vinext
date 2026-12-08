@@ -102,4 +102,13 @@ describe("strict route matching check", () => {
     expect(pruned.has("/about")).toBe(false);
     expect(pruned.has("/")).toBe(false);
   });
+
+  // app-basic runs under the default strict matching, so a slot-only URL whose
+  // layout declares `children` needs a children default.tsx there, as Next.js's
+  // own parallel-routes-revalidation fixture has (nested-revalidate/default.tsx).
+  it("accepts the shared app-basic fixture", () => {
+    const root = path.resolve(import.meta.dirname, "./fixtures/app-basic");
+    const errors = findStrictRouteMatchingErrors({ appDir: path.join(root, "app"), root, matcher });
+    expect(errors.map((error) => error.message)).toEqual([]);
+  });
 });

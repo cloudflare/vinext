@@ -230,6 +230,16 @@ export type CdnCacheAdapter = {
   captureFailedRender?(): void;
 
   /**
+   * Told, before an App page renders, whether the build generated its route
+   * statically, read from the prerender manifest (or, without one, the
+   * cacheability manifest). Next.js sends the MISS of such a page once it is
+   * stored and streams any other, so an adapter that sends its MISS after
+   * admission waits only for a static one. Not called when no manifest was
+   * loaded, where the adapter keeps its own rule.
+   */
+  captureStaticGeneration?(isStatic: boolean): void;
+
+  /**
    * Validate provider-specific request routing before the application handles
    * the request. Returning a response short-circuits the request pipeline;
    * returning `null` continues normally.

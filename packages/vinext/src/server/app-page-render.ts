@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import type { AppPageCacheSetter } from "./isr-cache.js";
+import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
 import { getPprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
@@ -116,6 +117,7 @@ import {
   isRouteCacheabilityEvaluation,
   recordRouteCacheabilityClientTraceMetadataMarker,
 } from "vinext/shims/cacheability-classification";
+import type { AppPageStaticGeneration } from "./app-page-static-generation.js";
 
 type AppPageBoundaryOnError = (
   error: unknown,
@@ -153,6 +155,11 @@ type RenderAppPageLifecycleOptionsBase = {
   basePath?: string;
   bypassInterceptionContextCache?: boolean;
   /**
+   * Splits the payload the page's RSC entry stores into its segment responses
+   * (server/app-segment-data.ts). Set for a page without Cache Components.
+   */
+  collectSegmentData?: (rscData: ArrayBuffer) => Promise<AppPageSegmentData | null>;
+  /**
    * Allow-list of OpenTelemetry propagation keys to emit as `<meta>` tags in
    * the SSR head. From `experimental.clientTraceMetadata` in `next.config`.
    * Undefined or empty disables emission.
@@ -173,6 +180,13 @@ type RenderAppPageLifecycleOptionsBase = {
   consumeInvalidDynamicUsageError?: () => unknown;
   /** The request's conditional headers, which a stored document answers. */
   conditionalRequest?: AppPageConditionalRequest;
+  /**
+   * Whether the build generated the route statically, read from its prerender
+   * manifest (or, on a deployment with none, its cacheability manifest), as
+   * Next.js reads its prerender manifest for `isSSG`. `undefined` when no
+   * manifest was loaded: dev, or a server built without a prerender step.
+   */
+  staticGeneration?: AppPageStaticGeneration;
   createRscOnErrorHandler: (
     pathname: string,
     routePath: string,
@@ -1211,16 +1225,26 @@ async function renderAppPageLifecycleImpl(
     // Next.js stores an RSC MISS of a page it generates statically before it
     // sends it, as the payload it stored, a Buffer without an ETag, or an empty
     // 500 when the render reported an error. So such a payload waits for its
-    // store decision. As for a document, a speculative write streams.
+    // store decision. As for a document, the build's classification decides
+    // which page that is, and the route policy only without a manifest. Under
+    // PPR, an RSC request for a path the build didn't prerender whole (no
+    // `prefetchDataRoute`) is `isDynamicRSCRequest`: Next.js gives it no cache
+    // key and streams it, whatever its route's classification.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
     let resolveRscStored: ((decision: AppPageStoreDecision) => void) | undefined;
     const rscDecided: { stored?: AppPageStoreDecision } = {};
     const rscStored =
-      options.isProduction && rscResponsePolicy.cacheState === "MISS"
+      options.isProduction &&
+      options.isDynamicRscRequest !== true &&
+      (options.staticGeneration === undefined
+        ? rscResponsePolicy.cacheState === "MISS"
+        : options.staticGeneration === "static")
         ? new Promise<AppPageStoreDecision>((resolve) => {
             resolveRscStored = resolve;
           })
         : null;
     const streamedRsc = finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
+      collectSegmentData: options.collectSegmentData,
       onStoreDecision: rscStored
         ? (decision) => {
             rscDecided.stored = decision;
@@ -1370,21 +1394,37 @@ async function renderAppPageLifecycleImpl(
     // Next.js stores a page it generates statically before it sends it (one
     // with an ISR cache key, build/templates/app-page-runtime.ts), and sends
     // the string it stored with its ETag, answering a request it matches with
-    // a 304, or a 500 when the render reported an error. So a document whose
-    // route policy stores it waits for its store decision, which needs the
-    // whole render: the dynamic usage it checks is known only once the body
-    // completes. A speculative write, for a page whose route Next.js would
-    // have classified at build, streams instead: such a page may turn dynamic
-    // inside a Suspense boundary, which Next.js streams.
+    // a 304, or a 500 when the render reported an error. So a document of such
+    // a page waits for its store decision, which needs the whole render: the
+    // dynamic usage it checks is known only once the body completes.
+    //
+    // Next.js knows the page from its prerender manifest (`isSSG`, from
+    // `routes` and `dynamicRoutes`): a route it lists waits, and any other
+    // streams, an explicit `revalidate` included, since its page turned
+    // dynamic at build, inside a Suspense boundary for one. With a manifest
+    // loaded, vinext reads the same classification. Without one (dev, or a
+    // server built without a prerender step) nothing tells which route the
+    // build would have generated statically, while a Next.js production
+    // server always has its manifest; there, the route policy stands in: a
+    // document it stores waits, and a speculative write streams. A request
+    // resuming a stored shell streams its holes, as Next.js resumes a
+    // partially static route's `postponed` state.
     let resolveStored: ((decision: AppPageStoreDecision) => void) | undefined;
     const decided: { stored?: AppPageStoreDecision } = {};
-    const stored = write.htmlResponsePolicy.shouldWriteToCache
+    const stored = (
+      options.staticGeneration === undefined
+        ? write.htmlResponsePolicy.shouldWriteToCache
+        : options.isProduction &&
+          options.staticGeneration === "static" &&
+          options.pprShellResume === undefined
+    )
       ? new Promise<AppPageStoreDecision>((resolve) => {
           resolveStored = resolve;
         })
       : null;
     const streamed = finalizeAppPageHtmlCacheResponse(response, {
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
+      collectSegmentData: options.collectSegmentData,
       capturedDynamicUsageBeforeContextCleanup: write.capturedDynamicUsageBeforeContextCleanup,
       capturedRscDataPromise: capturedRscDataRef.value,
       cleanPathname: options.cleanPathname,
@@ -1940,9 +1980,15 @@ async function renderAppPageLifecycleImpl(
     resolveEarlyResponseCacheControl(options) === null
       ? resolveStaticGenerationStatus()
       : null;
+  // A resumed error shell is sent with the status it was stored with, as
+  // Next.js sends a cached entry's (`cachedData.status` for a document in
+  // build/templates/app-page-runtime.ts), not one its holes find again.
+  const resumedShellStatus = options.pprShellResume?.status;
   const htmlMiddlewareContext: AppPageMiddlewareContext = completedStaticStatus
     ? { headers: options.middlewareContext.headers, status: completedStaticStatus.status }
-    : options.middlewareContext;
+    : resumedShellStatus !== undefined
+      ? { headers: options.middlewareContext.headers, status: resumedShellStatus }
+      : options.middlewareContext;
   // As on a redirect that rejects the shell, the error owns the status, but
   // middleware's own `Location` stays on the response. The entries store the
   // redirect's.

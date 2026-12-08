@@ -10,6 +10,7 @@ import {
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
+  appIsrStaticShellRscKey,
   pagesIsrCacheKey,
   isrGet,
 } from "../packages/vinext/src/server/isr-cache.js";
@@ -649,6 +650,228 @@ describe("staticAssetsAdapter", () => {
     expect(await adapter.get("missing")).toBeNull();
     expect(await adapter.get("missing")).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  describe("segment prefetch data", () => {
+    const decode = (buffer: ArrayBuffer) => new TextDecoder().decode(buffer);
+    const segmentText = (segmentData: Record<string, ArrayBuffer> | undefined) =>
+      Object.fromEntries(Object.entries(segmentData ?? {}).map(([k, v]) => [k, decode(v)]));
+
+    // `/acme/dashboard` is a page without Cache Components (segments join its
+    // RSC entry); `/globex/portal` a dynamic Cache Components page, whose
+    // static shell is stored though the page isn't.
+    function writeSegmentBuild(root: string) {
+      const pageKey = "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__";
+      write(
+        root,
+        "dist/server/vinext-prerender.json",
+        JSON.stringify({
+          buildId: "build-a",
+          routes: [
+            {
+              route: "/[teamSlug]/(domains)/dashboard",
+              path: "/acme/dashboard",
+              status: "rendered",
+              revalidate: 60,
+              router: "app",
+              fallback: false,
+              segments: { entry: "rsc", keys: ["/_tree", "/_index", pageKey] },
+            },
+            {
+              route: "/[teamSlug]/(domains)/portal",
+              path: "/globex/portal",
+              status: "skipped",
+              reason: "dynamic",
+              segments: {
+                entry: "static-shell",
+                keys: ["/_tree", "/_head"],
+                revalidate: 30,
+                expire: 300,
+                headers: { "x-shell": "1" },
+              },
+            },
+          ],
+        }),
+      );
+      const dir = "dist/server/prerendered-routes";
+      write(root, `${dir}/acme/dashboard.html`, "<h1>acme</h1>");
+      write(root, `${dir}/acme/dashboard.rsc`, "acme payload");
+      write(root, `${dir}/acme/dashboard.segments/_tree.segment.rsc`, "acme tree");
+      write(root, `${dir}/acme/dashboard.segments/_index.segment.rsc`, "acme root");
+      write(root, `${dir}/acme/dashboard.segments${pageKey}.segment.rsc`, "acme page");
+      write(root, `${dir}/globex/portal.static-shell.rsc`, "portal shell");
+      write(root, `${dir}/globex/portal.segments/_tree.segment.rsc`, "portal tree");
+      write(root, `${dir}/globex/portal.segments/_head.segment.rsc`, "");
+      return pageKey;
+    }
+
+    function assetsFrom(clientOutDir: string, urls: string[] = []) {
+      return {
+        urls,
+        async fetch(input: RequestInfo | URL) {
+          urls.push(String(input));
+          const url = new URL(String(input));
+          const file = path.join(clientOutDir, url.pathname.replace(/^\//, ""));
+          return fs.existsSync(file)
+            ? new Response(fs.readFileSync(file))
+            : new Response("not found", { status: 404 });
+        },
+      };
+    }
+
+    it("packs a page's segments into its entry file, read in one Assets fetch", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      const pageKey = writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+        clientOutDir,
+      });
+      // The `.segments/` build files are not what the runtime reads.
+      const packaged = fs.readdirSync(path.join(clientOutDir, "_vinext/static-cache"));
+      expect(packaged.some((name) => name.includes("segment"))).toBe(false);
+
+      const assets = assetsFrom(clientOutDir);
+      const adapter = new StaticAssetsCacheAdapter(assets);
+      await adapter.get("warm-the-index");
+      assets.urls.length = 0;
+
+      const rsc = await adapter.get(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"));
+      if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(decode(rsc.value.rscData!)).toBe("acme payload");
+      expect(segmentText(rsc.value.segmentData)).toEqual({
+        "/_tree": "acme tree",
+        "/_index": "acme root",
+        [pageKey]: "acme page",
+      });
+      expect(assets.urls).toHaveLength(1);
+
+      const shell = await adapter.get(appIsrStaticShellRscKey("/globex/portal", "build-a"));
+      expect(shell).toMatchObject({
+        cacheControl: { revalidate: 30, expire: 300 },
+        value: { kind: "APP_PAGE", headers: { "x-shell": "1" } },
+      });
+      if (shell?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(decode(shell.value.rscData!)).toBe("portal shell");
+      expect(segmentText(shell.value.segmentData)).toEqual({
+        "/_tree": "portal tree",
+        "/_head": "",
+      });
+
+      // The page's HTML entry carries none.
+      const html = await adapter.get(appIsrCacheKey("/acme/dashboard", "html", "build-a"));
+      if (html?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(html.value.segmentData).toBeUndefined();
+    });
+
+    it("reads segment entries by their bare asset path under the request's Host", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+        clientOutDir,
+      });
+      const key = appIsrStaticShellRscKey("/globex/portal", "build-a");
+
+      // A segment request carries `_rsc`, and `?dpl=` is on the page's chunk
+      // URLs; neither reaches the Assets binding.
+      const inRequest = assetsFrom(clientOutDir);
+      const shell = await runWithHeadersContext(
+        headersContextFromRequest(
+          new Request("https://example.com/globex/portal?_rsc=1a2b3&dpl=dpl_123", {
+            headers: {
+              host: "shop.example.com",
+              RSC: "1",
+              "Next-Router-Prefetch": "1",
+              "Next-Router-Segment-Prefetch": "/_tree",
+            },
+          }),
+        ),
+        () => new StaticAssetsCacheAdapter(inRequest).get(key),
+      );
+      expect(shell?.value?.kind).toBe("APP_PAGE");
+      expect(inRequest.urls).toHaveLength(2);
+      for (const url of inRequest.urls.map((value) => new URL(value))) {
+        expect(url.origin).toBe("https://shop.example.com");
+        expect(url.search).toBe("");
+        expect(url.pathname).toMatch(/^\/_vinext\/static-cache\/(index\.json|[0-9a-f]{64}\.rsc)$/);
+      }
+
+      // Outside a request (a background regeneration that lost its scope), the
+      // reserved host.
+      const outside = assetsFrom(clientOutDir);
+      expect((await new StaticAssetsCacheAdapter(outside).get(key))?.value?.kind).toBe(
+        "APP_PAGE",
+      );
+      expect(outside.urls.map((value) => new URL(value).origin)).toEqual([
+        "https://vinext.invalid",
+        "https://vinext.invalid",
+      ]);
+    });
+
+    it("misses an entry whose packed ranges don't fit its file", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+        clientOutDir,
+      });
+      const indexPath = path.join(clientOutDir, "_vinext/static-cache/index.json");
+      const index = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+      for (const metadata of Object.values(index) as Array<{ segments?: { ranges: object } }>) {
+        if (metadata.segments) metadata.segments.ranges = { "/_tree": [0, 1_000_000] };
+      }
+      fs.writeFileSync(indexPath, JSON.stringify(index));
+
+      const adapter = new StaticAssetsCacheAdapter(assetsFrom(clientOutDir));
+      expect(await adapter.get(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"))).toBeNull();
+    });
+
+    it("leaves static shells out past the deploy's file limit, with a warning naming the option", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      writeSegmentBuild(root);
+      write(root, "dist/client/assets/app.js", "js");
+      write(root, "dist/client/_headers", "/*\n  x: y");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      // app.js + the page's HTML and RSC entries + index.json = 4 files: the shell
+      // would be the fifth.
+      await finalizeCacheAdapterPrerenderOutput(
+        { cdn: staticAssetsAdapter({ maxAssetFiles: 4 }) },
+        root,
+        { clientOutDir },
+      );
+      const adapter = new StaticAssetsCacheAdapter(assetsFrom(clientOutDir));
+      expect(await adapter.get(appIsrStaticShellRscKey("/globex/portal", "build-a"))).toBeNull();
+      // The page's own entry keeps its packed segments: they add no file.
+      const rsc = await adapter.get(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"));
+      if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(Object.keys(rsc.value.segmentData ?? {})).toHaveLength(3);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("maxAssetFiles"));
+
+      // One more file of room, and the shell fits.
+      warn.mockClear();
+      await finalizeCacheAdapterPrerenderOutput(
+        { cdn: staticAssetsAdapter({ maxAssetFiles: 5 }) },
+        root,
+        { clientOutDir },
+      );
+      expect(
+        await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(
+          appIsrStaticShellRscKey("/globex/portal", "build-a"),
+        ),
+      ).not.toBeNull();
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("validates maxAssetFiles", () => {
+      expect(staticAssetsAdapter({ maxAssetFiles: 100_000 }).options).toEqual({
+        maxAssetFiles: 100_000,
+      });
+      for (const maxAssetFiles of [0, -1, 1.5, Number.NaN]) {
+        expect(() => staticAssetsAdapter({ maxAssetFiles })).toThrow(/positive whole number/);
+      }
+    });
   });
 
   it("fails clearly when the configured Assets binding is missing", () => {
