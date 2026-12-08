@@ -33,7 +33,8 @@ ${
     ? `
 import ssrEntry from ${JSON.stringify(entryPath)};
 import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};
-export default withNitroPublicFiles(ssrEntry);
+// The image endpoint reads the RSC entry's image and asset config.
+export default withNitroPublicFiles(ssrEntry, () => import.meta.viteRsc.loadModule("rsc", "index"));
 `
     : `export { default } from ${JSON.stringify(entryPath)};`
 }

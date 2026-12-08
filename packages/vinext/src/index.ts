@@ -227,6 +227,7 @@ import {
   registerNitroPublicFiles,
   type NitroPublicFilesOptions,
 } from "./build/nitro-public-files.js";
+import type { TracedFiles, TracedPackages } from "./build/nitro-trace-includes.js";
 import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
@@ -278,6 +279,7 @@ import {
   ASSET_PREFIX_URL_DIR,
   resolveAssetsDir,
   assetPrefixPathname,
+  isAbsoluteAssetPrefix,
   isNextStaticPath,
 } from "./utils/asset-prefix.js";
 import {
@@ -2279,11 +2281,76 @@ type NitroSetupContext = {
     buildDir?: string;
     exportConditions?: string[];
     ignore?: string[];
+    node?: boolean;
+    output?: { serverDir?: string };
     publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
-    traceDeps?: string[];
+    routeRules?: Record<string, { headers?: Record<string, string> }>;
+    traceDeps?: (string | RegExp)[];
+    traceOpts?: {
+      hooks?: {
+        tracedFiles?: (tracedFiles: TracedFiles) => void | Promise<void>;
+        tracedPackages?: (tracedPackages: TracedPackages) => void | Promise<void>;
+      };
+    };
+  };
+  logger?: {
+    warn?: (message: string) => void;
   };
   hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
+
+/**
+ * The packages Nitro's externals plugin keeps out of its server bundle and
+ * copies into `.output/server/node_modules`.
+ *
+ * Next.js' default server externals are passed as one pattern rather than by
+ * name. Nitro externalizes and traces an import that matches either form, but
+ * it force-copies every package named as a string, imported or not
+ * (nitrojs/nitro#4391), so naming the whole default list copied packages
+ * such as playwright, typescript and webpack that the server never imports
+ * (#3950). `next build` copies only what its output tracing finds imported
+ * (packages/next/src/build/collect-build-traces.ts). The app's own
+ * `serverExternalPackages` stay named, as the app chose them.
+ *
+ * React is named too: the SSR environment leaves `react` and `react-dom`
+ * external, and a CommonJS dependency vinext bundles into it (styled-jsx)
+ * reaches them through `createRequire(import.meta.url)("react")`, which
+ * Nitro cannot see. If Nitro bundled the ESM imports of React, that require
+ * loaded a second copy from the nearest node_modules (Invalid hook call), or
+ * none once `.output` moved (#3746). Kept external and traced, both resolve
+ * to the copy in `.output/server/node_modules`, which Node loads once.
+ * `transpilePackages` opts React back into the bundle, as for `vinext start`.
+ */
+function resolveNitroTraceDeps(
+  traceDeps: readonly (string | RegExp)[],
+  serverExternalPackages: readonly string[],
+  userServerExternalPackages: readonly string[],
+  transpilePackages: readonly string[],
+): (string | RegExp)[] {
+  const userPackages = new Set(userServerExternalPackages);
+  const defaultPackages = serverExternalPackages.filter((name) => !userPackages.has(name));
+  const reactPackages = ["react", "react-dom"].filter((name) => !transpilePackages.includes(name));
+  const named = [
+    ...serverExternalPackages.filter((name) => userPackages.has(name)),
+    ...reactPackages,
+  ];
+  // Nitro joins every entry into one alternation between package-path
+  // boundaries, so the pattern has no anchors of its own.
+  const defaultsPattern =
+    defaultPackages.length > 0
+      ? new RegExp(`(?:${defaultPackages.map((name) => escapeRegExp(name)).join("|")})`)
+      : null;
+  return [
+    ...new Set([
+      ...traceDeps.filter(
+        (entry) =>
+          !(entry instanceof RegExp && defaultsPattern && entry.source === defaultsPattern.source),
+      ),
+      ...named,
+      ...(defaultsPattern ? [defaultsPattern] : []),
+    ]),
+  ];
+}
 
 function createServerEnvironmentFileNameResolver(
   config: ResolvedConfig,
@@ -2455,6 +2522,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
+  // Copies `outputFileTracingIncludes` files Nitro's dependency trace did not
+  // write into its server output; set by the Nitro setup hook.
+  let writeNitroTraceIncludes: (() => void) | undefined;
   // Whether vinext's Nitro runtime plugin runs requests for public files
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
@@ -10235,8 +10305,13 @@ export const loadServerActionClient = ${
           force: true,
         });
       },
+      // Runs after Nitro's dependency trace (its externals plugin's `buildEnd`)
+      // and before Nitro's `compiled` hook, where presets package serverDir.
+      writeBundle() {
+        if (this.environment?.name === "nitro") writeNitroTraceIncludes?.();
+      },
       nitro: {
-        setup: (nitro: NitroSetupContext) => {
+        setup: async (nitro: NitroSetupContext) => {
           nitroOptions = nitro.options;
           // Nitro publishes Vite's build.outDir as static files, and its dev
           // server serves them without its ignore patterns, so it would serve
@@ -10294,16 +10369,146 @@ export const loadServerActionClient = ${
             () => scanPublicFiles(root, nitroPublicDir),
           );
 
-          if (resolvedServerExternalPackages.length > 0) {
-            nitro.options.traceDeps = [
-              ...new Set([...(nitro.options.traceDeps ?? []), ...resolvedServerExternalPackages]),
-            ];
+          nitro.options.traceDeps = resolveNitroTraceDeps(
+            nitro.options.traceDeps ?? [],
+            resolvedServerExternalPackages,
+            nextConfig.serverExternalPackages ?? [],
+            nextConfig.transpilePackages ?? [],
+          );
+
+          if (nitro.options.dev) return;
+
+          // An absolute-URL `assetPrefix` with a path component
+          // (`https://cdn.example.com/sub`) emits `/sub/_next/static/...` URLs
+          // but writes the files to `_next/static/...` (see resolveAssetsDir).
+          // Next.js serves them from the deployment origin under the prefix's
+          // path too, through a built-in `<prefix>/_next/:path+` rewrite
+          // (packages/next/src/lib/load-custom-routes.ts, loadRewrites), and
+          // `vinext start` strips the prefix (resolveAppRouterAssetPath).
+          // Nitro's static handler only knows the on-disk layout, so the
+          // prefixed URL reached vinext and got its static 404 (#3765).
+          // Publish the same files under the prefixed path as well: Nitro
+          // serves them, or its CDN does on presets whose server doesn't
+          // serve static files. Misses still fall through to vinext, which
+          // runs middleware before its plain-text static 404.
+          const nitroAssetPathPrefix = assetPrefixPathname(nextConfig.assetPrefix);
+          if (
+            isAbsoluteAssetPrefix(nextConfig.assetPrefix) &&
+            nitroAssetPathPrefix &&
+            nitro.options.output?.publicDir
+          ) {
+            const baseURL = `${nitroAssetPathPrefix}/${ASSET_PREFIX_URL_DIR}`;
+            nitro.options.publicAssets ??= [];
+            nitro.options.publicAssets.push({
+              dir: path.join(nitro.options.output.publicDir, ASSET_PREFIX_URL_DIR),
+              baseURL,
+              fallthrough: true,
+              maxAge: 0,
+            });
+            // Nitro gives the client `assetsDir` an immutable cache rule
+            // (buildEnvironments in nitro/dist/vite.mjs). Give the prefixed
+            // copy the same one.
+            nitro.options.routeRules ??= {};
+            const rule = (nitro.options.routeRules[`${baseURL}/**`] ??= {});
+            const headers = rule.headers ?? {};
+            if (!headers["cache-control"]) {
+              rule.headers = { ...headers, "cache-control": "public, max-age=31536000, immutable" };
+            }
+          }
+
+          // outputFileTracingIncludes / outputFileTracingExcludes (#5131).
+          // Nitro traces externals file by file, so files a package only reads
+          // at runtime (TypeScript's lib.*.d.ts for twoslash) were left out of
+          // .output/server/node_modules. Next.js adds and removes them per
+          // route in packages/next/src/build/collect-build-traces.ts.
+          const { outputFileTracingIncludes, outputFileTracingExcludes } = nextConfig;
+          if (
+            Object.keys(outputFileTracingIncludes).length === 0 &&
+            Object.keys(outputFileTracingExcludes).length === 0
+          ) {
+            return;
+          }
+          const { collectTraceRouteNames, createNitroTraceIncludes } =
+            await import("./build/nitro-trace-includes.js");
+          const traceIncludes = createNitroTraceIncludes({
+            root,
+            routes: await collectTraceRouteNames({
+              appDir: hasAppDir ? appDir : null,
+              pagesDir: hasPagesDir ? pagesDir : null,
+              pageExtensions: nextConfig.pageExtensions,
+              // Next.js names root server entries after their file.
+              rootEntries: [
+                ...(instrumentationPath ? ["instrumentation"] : []),
+                ...(middlewarePath ? [isProxyFile(middlewarePath) ? "proxy" : "middleware"] : []),
+              ],
+            }),
+            includes: outputFileTracingIncludes,
+            excludes: outputFileTracingExcludes,
+            warn: nitro.logger?.warn ?? console.warn,
+          });
+          if (!traceIncludes) return;
+          const traceOpts = (nitro.options.traceOpts ??= {});
+          const traceHooks = (traceOpts.hooks ??= {});
+          const userTracedFiles = traceHooks.tracedFiles;
+          traceHooks.tracedFiles = async (tracedFiles) => {
+            traceIncludes.tracedFiles(tracedFiles);
+            await userTracedFiles?.(tracedFiles);
+          };
+          const userTracedPackages = traceHooks.tracedPackages;
+          traceHooks.tracedPackages = async (tracedPackages) => {
+            traceIncludes.tracedPackages(tracedPackages);
+            await userTracedPackages?.(tracedPackages);
+          };
+          // Nitro skips the dependency trace, and so the hooks above, when the
+          // server bundle has no traced externals; writeBundle copies the
+          // included files then, and the files of nested packages the hook
+          // could not hand to Nitro. Worker presets have no node_modules
+          // output at all.
+          const serverDir = nitro.options.output?.serverDir;
+          if (serverDir && nitro.options.node !== false && nitro.options.preset !== "nitro-prerender") {
+            writeNitroTraceIncludes = () => traceIncludes.write(serverDir);
           }
         },
       },
     } as Plugin & {
-      nitro: { setup: (nitro: NitroSetupContext) => void };
+      nitro: { setup: (nitro: NitroSetupContext) => Promise<void> };
     }, // Nitro plugin extension convention: https://nitro.build/guide/plugins
+    // Nitro builds bundle the RSC environment's dependencies (noExternal, so
+    // the react-server condition applies, #3219) and then bundle the service
+    // output again. A bare import inside a dependency that resolves nowhere,
+    // such as the guarded `if (Math.random() < 0) import("fail")` of Next's
+    // esm-externals fixture, then failed the build (#3439). Next.js leaves
+    // such packages external on the server (esmExternals,
+    // packages/next/src/build/handle-externals.ts), so the import only fails
+    // if it runs. Keep it external the same way. Running after Vite's
+    // resolver, this sees only imports nothing resolved, and only from
+    // node_modules or the service output Nitro re-bundles; app code still
+    // fails the build on an unresolvable import.
+    {
+      name: "vinext:nitro-unresolved-dependency-imports",
+      apply: "build",
+      enforce: "post",
+      resolveId: {
+        filter: { id: /^(?:@[^/\s:]+\/)?[^./\0#@\s:][^:\0]*$/ },
+        async handler(source, importer, resolveOptions) {
+          if (!hasNitroPlugin || !importer) return null;
+          const environmentName = this.environment?.name;
+          if (environmentName !== "rsc" && environmentName !== "ssr" && environmentName !== "nitro") {
+            return null;
+          }
+          const importerPath = toSlash(importer);
+          const isDependencyImporter =
+            importerPath.includes("/node_modules/") ||
+            (nitroBuildDir !== undefined && isPathInsideOrEqual(toSlash(nitroBuildDir), importerPath));
+          if (!isDependencyImporter) return null;
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          return resolved ?? { id: source, external: true };
+        },
+      },
+    } satisfies Plugin,
     // Vite can emit empty SSR manifest entries for modules that Rollup inlines
     // into another chunk. Pages Router looks up assets by page module path at
     // runtime, so rebuild those mappings from the emitted client bundle.
@@ -10571,9 +10776,16 @@ export const loadServerActionClient = ${
           const buildRoot = envConfig.root ?? process.cwd();
           const clientDir = path.resolve(buildRoot, envConfig.build.outDir);
           const manifest = collectInlineCssManifest(clientDir, nextConfig.assetPrefix);
+          // Read the RSC environment's resolved outDir rather than the value
+          // vinext configured: host plugins move it (Nitro writes the RSC
+          // service to <buildDir>/vite/services/rsc and bundles it from
+          // there), and a manifest injected into an unused dist/server entry
+          // never reaches the server, so CSS would not be inlined.
           const rscOutDir = path.resolve(
             buildRoot,
-            options.rscOutDir ?? path.join(buildOutDir, "server"),
+            this.environment?.getTopLevelConfig().environments.rsc?.build.outDir ??
+              options.rscOutDir ??
+              path.join(buildOutDir, "server"),
           );
           for (const entryFile of ["index.js", "index.mjs"]) {
             if (injectInlineCssManifestGlobal(path.join(rscOutDir, entryFile), manifest)) break;

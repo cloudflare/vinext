@@ -16,8 +16,9 @@ type NitroSetupTarget = {
     plugins?: string[];
     virtual?: Record<string, string | (() => string)>;
     output?: { publicDir?: string };
+    publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
     routeRules?: Record<string, Record<string, unknown>>;
-    traceDeps?: string[];
+    traceDeps?: (string | RegExp)[];
   };
   hooks?: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
@@ -162,7 +163,7 @@ describe("vinext Nitro setup integration", () => {
       `export default { serverExternalPackages: ["custom-apm", "@scope/traced"] };\n`,
     );
     const nitroPlugin = await initializeNitroSetupPlugin(root);
-    const nitro = {
+    const nitro: NitroSetupTarget = {
       options: {
         dev: false,
         routeRules: {},
@@ -171,13 +172,110 @@ describe("vinext Nitro setup integration", () => {
     };
 
     await nitroPlugin.nitro!.setup!(nitro);
+    await nitroPlugin.nitro!.setup!(nitro);
 
     expect(nitro.options.traceDeps?.slice(0, 2)).toEqual(["existing-trace", "pg"]);
-    expect(nitro.options.traceDeps).toContain("pg");
-    expect(nitro.options.traceDeps).toContain("mongodb");
     expect(nitro.options.traceDeps).toContain("custom-apm");
     expect(nitro.options.traceDeps).toContain("@scope/traced");
     expect(new Set(nitro.options.traceDeps).size).toBe(nitro.options.traceDeps?.length);
+    // Next.js' defaults are one pattern, so Nitro keeps them external when
+    // they're imported without copying the ones that aren't (#3950).
+    const patterns = nitro.options.traceDeps?.filter((entry) => entry instanceof RegExp) ?? [];
+    expect(patterns).toHaveLength(1);
+    const defaults = patterns[0] as RegExp;
+    // Nitro joins the sources between package-path boundaries.
+    const nitroPattern = new RegExp(
+      `(?:^|[/\\\\]node_modules[/\\\\])(?:${defaults.source})(?:[/\\\\]|$)`,
+    );
+    expect(nitroPattern.test("/app/node_modules/mongodb/lib/index.js")).toBe(true);
+    expect(nitroPattern.test("/app/node_modules/@aws-sdk/client-s3/dist/index.js")).toBe(true);
+    expect(nitroPattern.test("/app/node_modules/mongodb-extra/index.js")).toBe(false);
+  });
+
+  // Since nitrojs/nitro#4391, Nitro copies every package named in traceDeps
+  // whether the server imports it or not.
+  it("does not name Next.js' default server externals in Nitro traceDeps", async () => {
+    const nitroPlugin = await initializeNitroSetupPlugin(createAppProject());
+    const nitro: NitroSetupTarget = { options: { dev: false, routeRules: {} } };
+
+    await nitroPlugin.nitro!.setup!(nitro);
+
+    for (const name of ["playwright", "typescript", "webpack", "pg"]) {
+      expect(nitro.options.traceDeps).not.toContain(name);
+    }
+  });
+
+  // Adapted from community PR #3747 (cloudflare/vinext#3746).
+  it("traces React so bundled CommonJS requires share the server's React copy", async () => {
+    const root = createAppProject();
+    const nitroPlugin = await initializeNitroSetupPlugin(root);
+    const nitro: NitroSetupTarget = { options: { dev: false, routeRules: {} } };
+
+    await nitroPlugin.nitro!.setup!(nitro);
+
+    expect(nitro.options.traceDeps).toContain("react");
+    expect(nitro.options.traceDeps).toContain("react-dom");
+  });
+
+  it("leaves React to the bundle when transpilePackages opts it in", async () => {
+    const root = createAppProject();
+    writeProjectFile(root, "next.config.mjs", `export default { transpilePackages: ["react"] };\n`);
+    const nitroPlugin = await initializeNitroSetupPlugin(root);
+    const nitro: NitroSetupTarget = { options: { dev: false, routeRules: {} } };
+
+    await nitroPlugin.nitro!.setup!(nitro);
+
+    expect(nitro.options.traceDeps).not.toContain("react");
+    expect(nitro.options.traceDeps).toContain("react-dom");
+  });
+
+  // cloudflare/vinext#3765, adapted from community PR #3766: the files of an
+  // absolute-URL assetPrefix are written to _next/static and published again
+  // under the prefix's path.
+  it("publishes build assets under an absolute-URL assetPrefix's path", async () => {
+    const root = createAppProject();
+    writeProjectFile(
+      root,
+      "next.config.mjs",
+      `export default { assetPrefix: "https://cdn.example.com/custom-asset-prefix/" };\n`,
+    );
+    const nitroPlugin = await initializeNitroSetupPlugin(root);
+    const publicDir = path.join(root, ".output/public");
+    const nitro: NitroSetupTarget = { options: { dev: false, output: { publicDir } } };
+
+    await nitroPlugin.nitro!.setup!(nitro);
+
+    expect(nitro.options.publicAssets).toEqual([
+      {
+        dir: path.join(publicDir, "_next/static"),
+        baseURL: "/custom-asset-prefix/_next/static",
+        fallthrough: true,
+        maxAge: 0,
+      },
+    ]);
+    expect(nitro.options.routeRules?.["/custom-asset-prefix/_next/static/**"]).toEqual({
+      headers: { "cache-control": "public, max-age=31536000, immutable" },
+    });
+  });
+
+  it.each([
+    ["a path assetPrefix, written under its own path", "/custom-asset-prefix"],
+    ["an absolute-URL assetPrefix without a path", "https://cdn.example.com"],
+  ])("does not publish build assets again for %s", async (_, assetPrefix) => {
+    const root = createAppProject();
+    writeProjectFile(
+      root,
+      "next.config.mjs",
+      `export default { assetPrefix: ${JSON.stringify(assetPrefix)} };\n`,
+    );
+    const nitroPlugin = await initializeNitroSetupPlugin(root);
+    const nitro: NitroSetupTarget = {
+      options: { dev: false, output: { publicDir: path.join(root, ".output/public") } },
+    };
+
+    await nitroPlugin.nitro!.setup!(nitro);
+
+    expect(nitro.options.publicAssets).toBeUndefined();
   });
 
   // A path-keyed Nitro response cache cannot see request-time dynamic usage,
@@ -317,7 +415,7 @@ describe("vinext Nitro setup integration", () => {
   it("propagates server externals during Nitro dev", async () => {
     const root = createAppProject();
     const nitroPlugin = await initializeNitroSetupPlugin(root);
-    const nitro = {
+    const nitro: NitroSetupTarget = {
       options: {
         dev: true,
         routeRules: {},
@@ -330,7 +428,6 @@ describe("vinext Nitro setup integration", () => {
 
     expect(nitro.options.routeRules).toEqual({});
     expect(nitro.options.traceDeps?.slice(0, 1)).toEqual(["existing-trace"]);
-    expect(nitro.options.traceDeps).toContain("pg");
-    expect(nitro.options.traceDeps).toContain("mongodb");
+    expect(nitro.options.traceDeps?.some((entry) => entry instanceof RegExp)).toBe(true);
   });
 });

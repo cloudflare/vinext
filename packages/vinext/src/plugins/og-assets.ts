@@ -340,6 +340,84 @@ export function copyMissingOgWasm(opts: {
   }
 }
 
+// A Node disk-read reference to one of the WASM files above, as the server
+// chunks carry it once this plugin pointed it at the emitted or copied file:
+// `new URL("./hb.wasm", import.meta.url)`, `new URL("../media/resvg.<hash>.wasm", ...)`.
+const OG_WASM_URL_RE =
+  /new URL\(\s*(["'`])(\.{1,2}\/(?:[^"'`]*\/)?(?:resvg|yoga|hb)(?:[-.][\w-]+)?\.wasm)\1\s*,\s*import\.meta\.url\s*\)/g;
+
+type RebundledChunk = {
+  type: "chunk";
+  fileName: string;
+  code: string;
+  moduleIds: string[];
+  map?: unknown;
+};
+
+/**
+ * Carry the OG WASM files into a host's re-bundled server output.
+ *
+ * Nitro bundles the RSC and SSR service output again into
+ * `.output/server`. The disk-read references survive as text, but they are
+ * relative to the service chunk they came from, and the files this plugin
+ * placed beside those chunks stay behind, so `ImageResponse` failed with
+ * ENOENT for hb.wasm (#3691). For each reference in a final chunk, find the
+ * file next to the module it came from, emit it beside the chunk and point
+ * the reference at it.
+ */
+export function carryOgWasmIntoRebundledOutput(
+  bundle: Record<string, { type: string; fileName: string; code?: string; moduleIds?: string[] }>,
+  emitAsset: (fileName: string, source: Uint8Array) => void,
+): void {
+  const emitted = new Set<string>();
+  for (const output of Object.values(bundle)) {
+    if (output.type !== "chunk" || typeof output.code !== "string") continue;
+    const chunk = output as RebundledChunk;
+    if (!chunk.code.includes(".wasm")) continue;
+    const chunkDir = path.dirname(chunk.fileName);
+    const s = new MagicString(chunk.code);
+    let edited = false;
+    for (const match of chunk.code.matchAll(OG_WASM_URL_RE)) {
+      const [reference, quote, relPath] = match;
+      const source = findReferencedFile(chunk.moduleIds ?? [], relPath);
+      if (source === null) continue;
+      const fileName = path.join(chunkDir === "." ? "" : chunkDir, path.basename(source));
+      if (!emitted.has(fileName) && !(fileName in bundle)) {
+        emitAsset(fileName, fs.readFileSync(source));
+        emitted.add(fileName);
+      }
+      s.overwrite(
+        match.index,
+        match.index + reference.length,
+        `new URL(${quote}./${path.basename(source)}${quote}, import.meta.url)`,
+      );
+      edited = true;
+    }
+    if (!edited) continue;
+    chunk.code = s.toString();
+    if (chunk.map) chunk.map = s.generateMap({ hires: "boundary", source: chunk.fileName });
+  }
+}
+
+/**
+ * The file a module-relative path names, resolved from the modules of a
+ * chunk. When the host bundled @vercel/og itself, vinext:og-harfbuzz pointed
+ * the loader at an `hb.wasm` beside @vercel/og's dist, which the package
+ * doesn't ship; that one is the harfbuzzjs binary the bundle was built from.
+ */
+function findReferencedFile(moduleIds: readonly string[], relPath: string): string | null {
+  for (const id of moduleIds) {
+    if (id.startsWith("\0") || !path.isAbsolute(id)) continue;
+    const candidate = path.resolve(path.dirname(id.replace(/\?.*$/, "")), relPath);
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+  }
+  if (relPath !== "./hb.wasm") return null;
+  const ogEntry = moduleIds.find((id) =>
+    /[\\/]@vercel[\\/]og[\\/]dist[\\/]index\.node\.js(?:\?.*)?$/.test(id),
+  );
+  return ogEntry ? resolveHarfbuzzWasmPath(ogEntry.replace(/\?.*$/, "")) : null;
+}
+
 /**
  * Create the `vinext:og-assets` Vite plugin.
  *
@@ -377,6 +455,12 @@ export function createOgAssetsPlugin(): Plugin {
       order: "post",
       handler(_options, bundle) {
         const envName = this.environment?.name;
+        if (envName === "nitro") {
+          carryOgWasmIntoRebundledOutput(bundle as never, (fileName, source) =>
+            this.emitFile({ type: "asset", fileName, source }),
+          );
+          return;
+        }
         if (envName !== "rsc" && envName !== "ssr") return;
 
         const dedupedBases = new Set<string>();
