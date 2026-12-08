@@ -20,7 +20,7 @@ export function codeFrameColumns(
   location: { line: number; column: number },
   options: { color: boolean },
 ): string | undefined {
-  const lines = source.split(/\r\n|[\n\r  ]/);
+  const lines = source.split(/\r\n|[\n\r\u2028\u2029]/);
   if (location.line < 1 || location.line > lines.length) return undefined;
   const paint = (format: Parameters<typeof styleText>[0], text: string) =>
     options.color ? styleText(format, text, { validateStream: false }) : text;

@@ -70,7 +70,7 @@ function frameToString(frame: StackFrame, cwd: string): string {
  * location, three below, a `>` on its line and a `^` under its column.
  */
 export function renderCodeFrame(source: string, line: number, column: number): string {
-  const lines = source.split(/\r\n|[\n\r  ]/);
+  const lines = source.split(/\r\n|[\n\r\u2028\u2029]/);
   const start = Math.max(line - 3, 0);
   const end = Math.min(lines.length, line + 3);
   const numberMaxWidth = String(end).length;
