@@ -100,6 +100,34 @@ describe("makeThenableParams", () => {
     expect(settled).toEqual(["generated", "fallback"]);
   });
 
+  it("resolves root-only params in a staged navigation's shell, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:567-604) delays static
+    // params to the static stage unless every param is a root param.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const rootOnly = makeThenableParams({ lang: "en" });
+    const mixed = makeThenableParams({ lang: "en", slug: "post" });
+    const settled: string[] = [];
+    runWithRootParamsScope({ lang: "en" }, () =>
+      workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
+        void rootOnly.then(() => settled.push("rootOnly"));
+        void mixed.then(() => settled.push("mixed"));
+      }),
+    );
+
+    controller.advanceStage(RenderStage.ShellStatic);
+    await delay(0);
+    expect(settled).toEqual(["rootOnly"]);
+
+    controller.advanceStage(RenderStage.PrefetchStatic);
+    await delay(0);
+    expect(settled).toEqual(["rootOnly", "mixed"]);
+  });
+
   it("resolves params at the runtime URL stage of a runtime prerender, like Next.js", async () => {
     // Next.js: createRuntimePrerenderParams (params.ts:410-459) and
     // createRuntimePrerenderSearchParams (search-params.ts:237-274): the

@@ -39,6 +39,7 @@ const _pagesRouteDataKindPath = resolveEntryPath(
   import.meta.url,
 );
 const _isrCachePath = resolveEntryPath("../server/isr-cache.js", import.meta.url);
+const _pagesBuildInfoPath = resolveEntryPath("../server/pages-build-info.js", import.meta.url);
 const _revalidationRequestPath = resolveEntryPath(
   "../server/revalidation-request.js",
   import.meta.url,
@@ -636,6 +637,7 @@ import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrai
 import { buildDefaultPagesNotFoundResponse as __buildDefaultPagesNotFoundResponse } from ${JSON.stringify(_pagesDefault404Path)};
 import { createPagesPageHandler as __createPagesPageHandler } from ${JSON.stringify(_pagesPageHandlerPath)};
 import { getRuntimePagesDataKind as __getRuntimePagesDataKind } from ${JSON.stringify(_pagesRouteDataKindPath)};
+import { resolvePagesBuildInfo as __resolvePagesBuildInfo } from ${JSON.stringify(_pagesBuildInfoPath)};
 import { isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest } from ${JSON.stringify(_isrCachePath)};
 ${openTelemetryLoaderCode}
 ${instrumentationImportCode}
@@ -750,6 +752,16 @@ export function getRuntimePageDataKind(url, request, excludedPatterns) {
   const match = matchPageRoute(url, request, excludedPatterns);
   if (!match) return "none";
   return __getRuntimePagesDataKind(match.route.module, AppComponent);
+}
+
+// What Next.js's build reads off the loaded _app and _error modules
+// (build/utils.ts hasCustomGetInitialProps), for the build report.
+export async function __pagesBuildInfo() {
+  await __ensureInstrumentation();
+  return __resolvePagesBuildInfo({
+    appComponent: AppComponent ?? null,
+    customErrorModule: ${errorFilePath !== null ? "ErrorPageModule" : "null"},
+  });
 }
 
 export function matchApiRoute(url, request) {

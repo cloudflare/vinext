@@ -160,6 +160,9 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          // The build reads the built _app and _error from this stage, the one
+          // that imports user pages, to classify pages the way Next.js does.
+          loadPagesBuildInfo: async () => pagesEntry.__pagesBuildInfo(),
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),

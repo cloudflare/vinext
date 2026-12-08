@@ -124,6 +124,7 @@ import {
 import {
   isMiddlewareSetCookieHeader,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -2715,6 +2716,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       pathname === "/__vinext/prerender/static-params" ||
       pathname === "/__vinext/prerender/param-matching" ||
       pathname === "/__vinext/prerender/pages-static-paths" ||
+      pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH ||
       pathname === "/__vinext/prerender/prefetch-hints" ||
       pathname === "/__vinext/prerender/segment-data" ||
       pathname === "/__vinext/prerender/metadata-routes" ||
@@ -3242,6 +3244,31 @@ async function createPagesRouterRequestHandler(
         const result = await fn({ locales, defaultLocale });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
+      } catch (e) {
+        res.writeHead(500);
+        res.end((e as Error).message);
+      }
+      return;
+    }
+
+    // Internal prerender endpoint: what the built _app and _error define, read
+    // from the modules this server imported, for the build report.
+    if (pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH) {
+      const secret = req.headers[VINEXT_PRERENDER_SECRET_HEADER];
+      if (!prerenderSecret || secret !== prerenderSecret) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      if (typeof serverEntry.__pagesBuildInfo !== "function") {
+        res.writeHead(404);
+        res.end("This page could not be found");
+        return;
+      }
+      try {
+        const info = await serverEntry.__pagesBuildInfo();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(info));
       } catch (e) {
         res.writeHead(500);
         res.end((e as Error).message);

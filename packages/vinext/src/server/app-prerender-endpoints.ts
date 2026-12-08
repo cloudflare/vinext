@@ -1,6 +1,7 @@
 import { callAppPrerenderStaticParams } from "./app-prerender-static-params.js";
 import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
@@ -68,6 +69,8 @@ type HandleAppPrerenderEndpointOptions = {
   isPrerenderEnabled?: () => boolean;
   getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
+  /** The Pages server's `__pagesBuildInfo()` (server/pages-build-info.ts). */
+  loadPagesBuildInfo?: () => Promise<unknown>;
   pathname: string;
   /** Every page route's parameter matching policy, keyed by pattern. */
   resolveParamMatchingPolicies?: () => Promise<unknown>;
@@ -97,6 +100,16 @@ export async function handleAppPrerenderEndpoint(
   if (options.pathname === VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH) {
     if (!options.loadPagesRoutes) return null;
     return handlePagesStaticPathsEndpoint(request, options);
+  }
+
+  if (options.pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH) {
+    if (!options.loadPagesBuildInfo) return null;
+    if (!isEnabled(options)) return notFoundResponse({ headers: NO_STORE_HEADERS });
+    try {
+      return jsonResponse(await options.loadPagesBuildInfo());
+    } catch (error) {
+      return jsonResponse({ error: String(error) }, 500);
+    }
   }
 
   if (options.pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH) {

@@ -12,6 +12,7 @@ import {
   vi,
 } from "vite-plus/test";
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
+import { APP_STATIC_STAGE_BYTE_LENGTH_KEY } from "../packages/vinext/src/server/app-elements-wire.js";
 import {
   dispatchAppPage,
   selectStagedFallbackParamNames,
@@ -14156,3 +14157,37 @@ describe("usesPartialPrefetching", () => {
   });
 });
 
+// Next.js stages the initial payload of a document it renders dynamically
+// (app-render.tsx:3892-4060, 2215-2216); a static route it serves prerendered.
+// vinext may store a document it renders, so only a route the build found
+// dynamic is staged, and a stored one never carries one render's byte lengths.
+describe("staged dynamic document", () => {
+  it.each<[string, string[] | null, boolean]>([
+    ["the build found dynamic", ["/other"], true],
+    ["has no build classification", null, false],
+  ])("stages a Cache Components document whose route %s: %s", async (_name, patterns, expected) => {
+    vi.stubEnv("__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS", "true");
+    setPrerenderedAppRoutePatterns(patterns);
+    try {
+      let sent: Record<string, unknown> | null = null;
+      const { options } = createDispatchOptions({
+        isProduction: true,
+        isRscRequest: false,
+        pprRuntime: appPagePprRuntime,
+        renderToReadableStream(element) {
+          sent = element as Record<string, unknown>;
+          return createStream(["flight"]);
+        },
+      });
+      const response = await dispatchAppPage(options);
+      await response.text();
+      const outgoing = sent as Record<string, unknown> | null;
+      expect(outgoing !== null && Object.hasOwn(outgoing, APP_STATIC_STAGE_BYTE_LENGTH_KEY)).toBe(
+        expected,
+      );
+    } finally {
+      setPrerenderedAppRoutePatterns(null);
+      vi.unstubAllEnvs();
+    }
+  });
+});

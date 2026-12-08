@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
+import { Suspense, createElement } from "react";
 import { runInSequentialTasks } from "../packages/vinext/src/shims/internal/sequential-tasks.js";
 import { makeHangingPromise } from "../packages/vinext/src/shims/internal/make-hanging-promise.js";
-import { isRejectionFromAbortedPrerender } from "../packages/vinext/src/shims/internal/aborted-prerender-rejection.js";
+import {
+  installAbortedPrerenderRejectionFilter,
+  isRejectionFromAbortedPrerender,
+} from "../packages/vinext/src/shims/internal/aborted-prerender-rejection.js";
 import {
   createSyncIOClientError,
   createSyncIOError,
@@ -114,6 +118,36 @@ describe("makeHangingPromise", () => {
     expect(isRejectionFromAbortedPrerender(reason)).toBe(false);
   });
 
+  it("filters through one leading listener and delegates the rest, as Next.js does", () => {
+    // makeHangingPromise installed the filter in the test above.
+    installAbortedPrerenderRejectionFilter();
+    const [filter, ...rest] = process.listeners("unhandledRejection");
+    const seen: unknown[] = [];
+    const listener = (reason: unknown) => {
+      seen.push(reason);
+    };
+    process.on("unhandledRejection", listener);
+    try {
+      // The listener joined the private queue behind the filter.
+      expect(process.listeners("unhandledRejection")).toEqual([filter, ...rest, listener]);
+      const controller = new AbortController();
+      controller.abort();
+      const promise = Promise.resolve();
+      workUnitAsyncStorage.run(prerenderStore({ renderSignal: controller.signal }), () =>
+        filter("aborted", promise),
+      );
+      expect(seen).toEqual([]);
+      const live = new AbortController();
+      workUnitAsyncStorage.run(prerenderStore({ renderSignal: live.signal }), () =>
+        filter("live", promise),
+      );
+      expect(seen).toEqual(["live"]);
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+    expect(process.listeners("unhandledRejection")).toEqual([filter, ...rest]);
+  });
+
   it("drops a warmup shell's hanging rejection after the final render replaced its controller", () => {
     const state = createPprFallbackShellState({ fallbackParamNames: [], routePattern: "/page" });
     const hanging = Object.assign(new Error("hanging"), { digest: "HANGING_PROMISE_REJECTION" });
@@ -158,6 +192,47 @@ describe("sync IO tracking", () => {
     );
     expect(errors[0].message).toBe(createSyncIOClientError("/page", "`new Date()`", "time").message);
     expect(controller.signal.aborted).toBe(true);
+  });
+
+  it("halts the HTML prerender on client sync IO, keeping the prelude and postponing the rest", async () => {
+    const { prerender } = await import("react-dom/static");
+    const { runWithClientSyncIOTracking } =
+      await import("../packages/vinext/src/server/app-ssr-sync-io.js");
+    const pending = new Promise<never>(() => {});
+    function Pending(): never {
+      throw pending;
+    }
+    function Clock() {
+      trackSyncIO("`new Date()`", "time");
+      return createElement("p", null, "clock");
+    }
+    const root = createElement(
+      "div",
+      null,
+      createElement("h1", null, "outside"),
+      createElement(Suspense, { fallback: createElement("p", null, "loading") }, [
+        createElement(Pending, { key: "pending" }),
+      ]),
+      createElement(Suspense, { fallback: createElement("p", null, "loading") }, [
+        createElement(Clock, { key: "clock" }),
+      ]),
+    );
+    const controller = new AbortController();
+    const result = await runInWorkStoreScope(() =>
+      workUnitAsyncStorage.run(prerenderStore(), () =>
+        runWithClientSyncIOTracking(controller, undefined, (signal) =>
+          prerender(root, { signal, onError: () => {} }),
+        ),
+      ),
+    );
+    const html = await new Response(result.prelude).text();
+    expect(controller.signal.aborted).toBe(true);
+    // A halt, as Next.js's final client prerender: the shell is kept and
+    // the unfinished boundary is postponed, not marked client-rendered
+    // (`<!--$!-->`) as an aborted renderToReadableStream would.
+    expect(html).toContain("outside");
+    expect(html).not.toContain("<!--$!-->");
+    expect(result.postponed).not.toBeNull();
   });
 
   it("ignores a prospective render, untracked framework work and a render that turned dynamic", () => {

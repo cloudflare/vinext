@@ -145,16 +145,13 @@ export async function resolveStaticExportRouteHref(
   }
   const now = Date.now();
   const known = resolutions.get(href);
-  if (known !== undefined && known.generation === cache.generation) {
-    if (known.rejectedUntil === null) return known.resolved;
-    if (known.rejectedUntil > now) return null;
-    const keyUrl = new URL(href, "http://n");
-    const route = readRouteEntry(
-      { nextUrl: null, pathname: keyUrl.pathname, search: keyUrl.search },
-      cache,
-      now,
-    );
-    if (known.rejectedUntil === 0 && route?.status === "fulfilled") return known.resolved;
+  if (known !== undefined && isResolutionReusable(href, known, cache, now)) {
+    return known.rejectedUntil === null || known.rejectedUntil === 0 ? known.resolved : null;
+  }
+  // Only answers still reusable stay: one per route the cache holds, plus the
+  // refusals still backing off and the requests in flight.
+  for (const [other, resolution] of resolutions) {
+    if (!isResolutionReusable(other, resolution, cache, now)) resolutions.delete(other);
   }
   const resolution: StaticExportRouteResolution = {
     generation: cache.generation,
@@ -165,6 +162,30 @@ export async function resolveStaticExportRouteHref(
   const resolved = await resolution.resolved;
   resolution.rejectedUntil = resolved === null ? Date.now() + REJECTION_BACKOFF_MS : 0;
   return resolved;
+}
+
+/**
+ * Whether a resolution still answers for `href`: it's from this generation of
+ * the cache, and it's in flight, a refusal still backing off, or a success
+ * whose route entry is still fresh (the HEAD is sent only on a route cache
+ * miss).
+ */
+function isResolutionReusable(
+  href: string,
+  resolution: StaticExportRouteResolution,
+  cache: SegmentCache,
+  now: number,
+): boolean {
+  if (resolution.generation !== cache.generation) return false;
+  if (resolution.rejectedUntil === null) return true;
+  if (resolution.rejectedUntil > 0) return resolution.rejectedUntil > now;
+  const keyUrl = new URL(href, "http://n");
+  const route = readRouteEntry(
+    { nextUrl: null, pathname: keyUrl.pathname, search: keyUrl.search },
+    cache,
+    now,
+  );
+  return route?.status === "fulfilled";
 }
 
 /** Next.js's back-off for a route it couldn't prefetch (segment-cache/cache.ts:121). */

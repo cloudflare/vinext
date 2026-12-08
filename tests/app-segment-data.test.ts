@@ -269,6 +269,29 @@ describe("collectAppPageSegmentData prefetch inlining", () => {
     expect(body).not.toContain("post layout");
   });
 
+  it("keeps a bundled chain's data when its response is a segment the render doesn't hold", async () => {
+    // A hint tree from another render of the route can end a chain in a
+    // segment this payload has no group for.
+    const hintTree = await createRouteTreePrefetch(route, {
+      measuredSizes: { head: 1, layouts: [1, 1], page: 1, slots: {} },
+      prefetchInlining: inlining,
+    });
+    const page = hintTree.slots?.children?.slots?.children?.slots?.children;
+    expect(page?.name).toBe("__PAGE__");
+    page!.name = "__OTHER__";
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => payloadFor("hello"),
+      hintTree,
+      params: { slug: "hello" },
+      prefetchInlining: inlining,
+      prerender: jsonPrerender,
+      route,
+    });
+    const bodies = Object.values(segments ?? {}).map((bytes) => text(bytes));
+    expect(bodies.some((body) => body.includes('"className":"root"'))).toBe(true);
+    expect(bodies.some((body) => body.includes("post layout"))).toBe(true);
+  });
+
   it("keeps every segment its own response with inlining off", async () => {
     const hintTree = await createRouteTreePrefetch(route, {
       measuredSizes: { head: 1, layouts: [1, 1], page: 1, slots: {} },

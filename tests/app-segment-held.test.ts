@@ -125,7 +125,7 @@ describe("createNavigationStateTree", () => {
     expect(tree.holdsSegments).toBe(false);
   });
 
-  it("marks the root when nothing is held, with 4-element segments and the page's search", () => {
+  it("marks the root when nothing is held, with 4-element segments and no page search", () => {
     const tree = createNavigationStateTree({
       cache,
       current: null,
@@ -137,7 +137,9 @@ describe("createNavigationStateTree", () => {
     const team = state[1].children!;
     expect(team[0]).toEqual(["teamSlug", "acme", "d", null]);
     expect(team[1].children![0]).toEqual(["project", "dashboard", "d", null]);
-    expect(team[1].children![1].children![5]).toBe("tab=1");
+    // Next leaves the page's search out of the request header
+    // (flight-data-helpers.ts:172-205).
+    expect(team[1].children![1].children![5]).toBeUndefined();
     // Slots carry no marker: the server always renders them.
     expect(team[1].modal![3]).toBeNull();
   });

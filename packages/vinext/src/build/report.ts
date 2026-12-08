@@ -28,6 +28,7 @@ import { patternToNextFormat } from "../routing/route-validation.js";
 import { findDir } from "../utils/project.js";
 import { bold, cyan, green, red, underline, yellow } from "../utils/picocolors.js";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
+import type { PagesBuildInfo } from "../server/pages-build-info.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -1526,7 +1527,7 @@ export function buildReportRows(options: {
   hasCustomApp?: boolean;
   /** No App Router, so Next.js lists the Pages Router's `/404`. */
   listsPages404?: boolean;
-  /** The custom `_app` has its own getInitialProps (`definesOwnGetInitialProps`). */
+  /** The custom `_app` has its own getInitialProps (`PagesBuildInfo`). */
   customAppGetInitialProps?: boolean;
   /** A custom `_error` with its own getInitialProps or getServerSideProps. */
   nonStaticErrorPage?: boolean;
@@ -1834,6 +1835,26 @@ export function formatBuildReport(
 // ─── Main entry point ─────────────────────────────────────────────────────────
 
 /**
+ * `PagesBuildInfo` read from the `_app` and `_error` source, for a build
+ * whose prerender phase didn't run, so no server loaded the built modules.
+ * build/index.ts:2377-2387 and 2922-2924: an `_error` with its own
+ * getInitialProps, or with getServerSideProps, isn't static.
+ */
+function readPagesBuildInfoFromSource(
+  customApp: string | null,
+  customError: string | null,
+): PagesBuildInfo {
+  const customErrorCode = readSource(customError);
+  return {
+    customAppGetInitialProps: customApp !== null && definesOwnGetInitialProps(customApp),
+    nonStaticErrorPage:
+      customError !== null &&
+      (definesOwnGetInitialProps(customError) ||
+        (customErrorCode !== null && hasNamedExport(customErrorCode, "getServerSideProps"))),
+  };
+}
+
+/**
  * Scans the project at `root`, classifies all routes, and prints the
  * Next.js-style build report to stdout.
  */
@@ -1880,8 +1901,11 @@ export async function printBuildReport(options: {
         .find((filePath) => fs.existsSync(filePath)) ?? null;
     const customApp = specialPage("_app");
     const customError = specialPage("_error");
-    const customErrorCode = readSource(customError);
-    const customAppGetInitialProps = customApp !== null && definesOwnGetInitialProps(customApp);
+    // Next.js reads these off the built `_app` and `_error` modules, which the
+    // prerender's Pages server loaded and answered with. A build without a
+    // prerender phase starts no server, so the source is read instead.
+    const { customAppGetInitialProps, nonStaticErrorPage } =
+      options.prerenderResult?.pagesBuildInfo ?? readPagesBuildInfoFromSource(customApp, customError);
     if (customAppGetInitialProps) {
       // Next.js's warning, as its build prints it (build/index.ts:2942-2951).
       console.warn(
@@ -1902,12 +1926,7 @@ export async function printBuildReport(options: {
       hasCustomApp: customApp !== null,
       listsPages404: !appDir,
       customAppGetInitialProps,
-      // build/index.ts:2377-2387 and 2922-2924: an `_error` with its own
-      // getInitialProps, or with getServerSideProps, isn't static.
-      nonStaticErrorPage:
-        customError !== null &&
-        (definesOwnGetInitialProps(customError) ||
-          (customErrorCode !== null && hasNamedExport(customErrorCode, "getServerSideProps"))),
+      nonStaticErrorPage,
     });
   }
 

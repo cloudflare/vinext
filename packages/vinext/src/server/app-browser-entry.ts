@@ -232,7 +232,10 @@ import {
   writeCommittedPayloadIntoSegmentCache,
 } from "vinext/shims/internal/app-segment-navigation";
 import { toAppPathname } from "vinext/shims/internal/app-segment-fetch";
-import { writeStaticStageIntoSegmentCache } from "vinext/shims/internal/app-segment-staged";
+import {
+  writeRuntimePrefetchStreamIntoSegmentCache,
+  writeStaticStageIntoSegmentCache,
+} from "vinext/shims/internal/app-segment-staged";
 import {
   createNavigationStateTree,
   fillSkippedLayoutsFromSegmentCache,
@@ -2481,6 +2484,9 @@ async function main(): Promise<void> {
     // only. The App Router's only: Next.js's Pages Router doesn't intercept.
     devErrorOverlay.installConsoleErrorInterception();
     devErrorOverlay.installViteHmrErrorHandler(import.meta.hot);
+    // Cache Components' static shell validation ends after the page's
+    // response, so its errors come over HMR.
+    devErrorOverlay.installDevShellValidationHandler(import.meta.hot);
     // Rendering the error document clears the body the overlay mounts in, so
     // the document's root reports them once it commits.
     if (document.documentElement.id !== "__next_error__") {
@@ -2551,6 +2557,16 @@ function bootstrapHydration(
   if (staticStageBranch !== null) {
     void writeStaticStageIntoSegmentCache({
       body: staticStageBranch,
+      decodeStage: decodeClosedStage,
+      elements: root,
+      fallbackTtlMs: PREFETCH_CACHE_TTL,
+      href: window.location.pathname + window.location.search,
+      interceptionContext: null,
+      params: initialParams,
+    });
+    // A Partial Prefetching route's payload embeds its runtime prefetch, as
+    // Next.js's hydration caches it (create-initial-router-state.ts:205-220).
+    void writeRuntimePrefetchStreamIntoSegmentCache({
       decodeStage: decodeClosedStage,
       elements: root,
       fallbackTtlMs: PREFETCH_CACHE_TTL,
@@ -3730,6 +3746,17 @@ function bootstrapHydration(
               params: navParams,
             });
           }
+          // A Partial Prefetching route's response embeds its runtime
+          // prefetch, which Next.js's navigation caches alongside the static
+          // stage (render-tree.ts:1798-1809).
+          void writeRuntimePrefetchStreamIntoSegmentCache({
+            decodeStage: decodeClosedStage,
+            elements: rscPayload,
+            fallbackTtlMs: PREFETCH_CACHE_TTL,
+            href: currentHref,
+            interceptionContext: requestInterceptionContext,
+            params: navParams,
+          });
         }
 
         // The server's answer is authoritative even if a newer navigation
@@ -3822,9 +3849,15 @@ function bootstrapHydration(
         // The layouts the payload left out come from the segment cache when
         // the screen doesn't show them; one neither holds, as when another
         // commit replaced it, is fetched again whole.
+        // A render that left layouts out describes the screen it was sent
+        // to, not the URL: it's never cached, as Next.js caches only a
+        // navigation response rendered whole (fetch-server-response.ts:403-412).
+        let responseSkippedLayouts = false;
         if (sentHeldSegments) {
+          const response = await rscPayload;
+          responseSkippedLayouts = AppElementsWire.readMetadata(response).skippedLayoutIds.length > 0;
           const elements = fillSkippedLayoutsFromSegmentCache(
-            await rscPayload,
+            response,
             currentHref,
             getBrowserRouterState(),
           );
@@ -4007,7 +4040,7 @@ function bootstrapHydration(
           // Every payload the router commits feeds the segment cache through
           // its one writer (design §4.3). A payload assembled from that cache
           // is already in it.
-          if (consumedPrefetchSnapshot?.layoutsFromShell !== true) {
+          if (consumedPrefetchSnapshot?.layoutsFromShell !== true && !responseSkippedLayouts) {
             writeCommittedPayloadIntoSegmentCache(
               renderedElements,
               currentHref,

@@ -2472,7 +2472,10 @@ export function prefetchRscResponse(
           }
         }
         const previousSize = getPrefetchCacheEntrySize(entry);
-        entry.snapshot = snapshot;
+        // A response that may have left held layouts out says so from the
+        // start: its buffer alone isn't the page while preparation runs.
+        const layoutsFromShell = behavior.layoutsFromShell?.() === true;
+        entry.snapshot = layoutsFromShell ? { ...snapshot, layoutsFromShell: true } : snapshot;
         entry.size = snapshot.buffer.byteLength;
         adjustPrefetchCacheByteSize(cache, entry.size - previousSize);
         const fallbackTtlMs = behavior.fallbackTtlMs ?? PREFETCH_CACHE_TTL;
@@ -2514,13 +2517,17 @@ export function prefetchRscResponse(
             const preparedElements = await behavior.prepareSnapshot(snapshot);
             if (cache.get(cacheKey) !== entry) return;
             entry.preparedElements = preparedElements;
-            if (behavior.layoutsFromShell?.() === true) {
-              entry.snapshot = { ...snapshot, layoutsFromShell: true };
-            }
             // A full prefetch's payload is the page's dynamic data, so it
             // feeds the segment cache through the one writer (design §4.3),
-            // for as long as the entry itself lives.
-            if (entry.dynamicStaleTime === "full-prefetch" && entry.expiresAt !== undefined) {
+            // for as long as the entry itself lives. One that left layouts
+            // out holds cache-filled ones, which keep their own entries: a
+            // render that skipped layouts is never cached, as Next.js caches
+            // only a response rendered whole (fetch-server-response.ts:403-412).
+            if (
+              entry.dynamicStaleTime === "full-prefetch" &&
+              entry.expiresAt !== undefined &&
+              !layoutsFromShell
+            ) {
               const pageUrl = normalizeRscCacheLookupUrl(rscUrl);
               const params = readSnapshotParams(snapshot);
               if (pageUrl !== null && params !== null) {
@@ -2538,7 +2545,7 @@ export function prefetchRscResponse(
             // Preparation is an acceleration only. Keep the buffered response
             // so navigation can decode it through the normal path, unless it
             // left out layouts only preparation fills in.
-            if (behavior.layoutsFromShell?.() === true) {
+            if (layoutsFromShell) {
               if (cache.get(cacheKey) === entry) {
                 deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, false);
               }

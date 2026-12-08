@@ -716,7 +716,9 @@ export async function collectAppPageSegmentData(
     const varyKeys: (string | null)[] = [];
     for (const member of members) {
       Object.assign(rsc, rewritten.get(member));
-      varyKeys.push(...groups.get(member)!.varyKeys);
+      // A hint tree measured on another render of the route can name a
+      // response no segment of this one holds: it gets its members' data.
+      varyKeys.push(...(groups.get(member)?.varyKeys ?? []));
     }
     return encodeSegmentBody(
       {
@@ -781,7 +783,9 @@ export async function collectAppPageSegmentData(
   }
   await Promise.all(
     [...membersByResponse].map(async ([response, members]) => {
-      if (members.length === 1) return;
+      // A segment that is its own response already has it; a lone ancestor
+      // bundled elsewhere lost its own above, so its response gets its data.
+      if (members.length === 1 && members[0] === response) return;
       // Ancestors first, then the segment itself, as Next.js's bundle lists
       // them; distinct ids, so the order only fixes the bytes.
       const ordered = [...members.filter((member) => member !== response), response];

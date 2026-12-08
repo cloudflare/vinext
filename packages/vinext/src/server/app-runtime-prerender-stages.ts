@@ -115,7 +115,7 @@ export type RuntimePrerenderCacheTasks = {
  * found with cache fills pending waits for them, then the rest run as a new
  * group. Once the render is aborted, nothing waits.
  */
-function runStagesAfterCacheFills(
+export function runStagesAfterCacheFills(
   steps: Array<() => void>,
   cacheTasks: RuntimePrerenderCacheTasks | null,
   abortSignal: AbortSignal | null,

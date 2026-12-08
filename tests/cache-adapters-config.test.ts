@@ -20,6 +20,7 @@ import {
   canLoadCacheHandlerNatively,
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
+  hasCacheAdapterPrerenderOutput,
   hasUncachedRequestRouting,
   hasVerbatimResponseVary,
   supportsCanonicalRscWarmup,
@@ -692,6 +693,13 @@ describe("responseStoreAdapter builder", () => {
     expect(hasBuildIdentityResponseHeader(descriptor)).toBe(true);
     expect(hasVerbatimResponseVary(descriptor)).toBe(false);
     expect(supportsCanonicalRscWarmup(descriptor)).toBe(false);
+  });
+
+  it("packages the build's prerender output, so deploy prerenders locally", () => {
+    // The data adapter writes the fallback shells `vinext deploy` seeds
+    // through the uploaded version's gateway.
+    expect(typeof responseStoreAdapter().data.output.finalizePrerenderOutput).toBe("function");
+    expect(hasCacheAdapterPrerenderOutput(responseStoreAdapter())).toBe(true);
   });
 
   it("can keep Response Store inside the application Worker", () => {

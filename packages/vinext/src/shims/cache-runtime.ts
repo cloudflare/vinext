@@ -95,6 +95,7 @@ import {
   recordRouteCacheabilityProbeBailout,
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { RENDER_STAGES_BY_DATA_KIND } from "./internal/staged-rendering.js";
 import { UseCacheDeadlockError, UseCacheTimeoutError } from "./internal/use-cache-errors.js";
 import {
   getUseCacheProbe,
@@ -1017,6 +1018,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           reason: `${expression} probe was not running in a prerender work unit`,
         });
         return new Promise<TResult>(() => {});
+      }
+      // Next.js runs a private cache in a runtime prerender only once its
+      // session stage is released (use-cache-wrapper.ts:2202-2214, v16.4.6),
+      // so what it renders counts as session data (`w`). The wait stays
+      // outside the cache-task counts, which would hold the stage it waits for.
+      const stagedRendering =
+        workUnit?.type === "prerender-runtime" ? workUnit.stagedRendering : null;
+      if (
+        stagedRendering &&
+        stagedRendering.currentStage < RENDER_STAGES_BY_DATA_KIND.sessionData
+      ) {
+        return stagedRendering
+          .waitForStage(RENDER_STAGES_BY_DATA_KIND.sessionData)
+          .then(() => invoke(args, replay));
       }
     }
 

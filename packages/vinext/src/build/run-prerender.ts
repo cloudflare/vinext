@@ -322,6 +322,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   }
   const allRoutes: PrerenderRouteResult[] = [];
   const allOutputFiles: string[] = [];
+  let pagesBuildInfo: PrerenderResult["pagesBuildInfo"];
 
   // One progress bar per phase. Each phase only learns its URL count once
   // it has resolved its static params, so a combined bar would jump back from
@@ -454,6 +455,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
+      pagesBuildInfo = result.pagesBuildInfo;
     }
 
     // Close the shared server before checking it, so a render worker that
@@ -535,5 +537,6 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   return {
     routes: allRoutes,
     ...(allOutputFiles.length > 0 ? { outputFiles: allOutputFiles } : {}),
+    ...(pagesBuildInfo ? { pagesBuildInfo } : {}),
   };
 }

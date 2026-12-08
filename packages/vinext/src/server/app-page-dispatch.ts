@@ -150,6 +150,7 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import { resolveHeldLayoutIds } from "./app-mounted-layouts.js";
 import {
@@ -1348,8 +1349,99 @@ async function dispatchMatchedAppPage<TRoute extends AppPageDispatchRoute>(
   } else {
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
+  if (shouldValidateAppPageDevShell(options, response)) {
+    startAppPageDevShellValidation(options);
+  }
 
   return options.isRscRequest ? response : traceResponseStart(response);
+}
+
+/**
+ * Whether `next dev` validates the static shell of this render: a Cache
+ * Components page's document, rendered for a request (app-render.tsx:7012-7060,
+ * the static shell validation of `runValidationInDev`). An
+ * `ensureStatic = "navigation"` page has Next.js's own validation for routes
+ * that must be fully static, which vinext doesn't run in dev.
+ */
+function shouldValidateAppPageDevShell<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  response: Response,
+): boolean {
+  return (
+    options.pprRuntime !== undefined &&
+    !options.isProduction &&
+    !options.isRscRequest &&
+    options.pprFallbackShell === undefined &&
+    process.env.VINEXT_PRERENDER !== "1" &&
+    response.ok &&
+    !isEnsureStaticNavigationRoute(options.route)
+  );
+}
+
+/**
+ * Validate a page's shell beside the response that rendered it, as `next dev`
+ * does after it (server/app-page-dev-shell-validation.ts). Each stage's shell
+ * renders as the build renders the path's own, in its own request context, so
+ * the request neither waits for it nor shares its state. The errors are
+ * logged, as Next.js logs them, and sent to the browser's overlay
+ * (server/dev-shell-validation-channel.ts).
+ */
+function startAppPageDevShellValidation<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): void {
+  const pathname = new URL(options.request.url).pathname;
+  // Read now: the request's scope is gone once the validation renders.
+  const headersContext = getHeadersContext() ?? undefined;
+  const searchParams = new URLSearchParams(options.searchParams);
+  void (async () => {
+    const [validation, channel, shells] = await Promise.all([
+      import("./app-page-dev-shell-validation.js"),
+      import("./dev-shell-validation-channel.js"),
+      import("./app-ppr-fallback-shell.js"),
+    ]);
+    const shell = shells.createAppPprRequestConcreteShell(options.route, options.params);
+    if (!shell) return;
+    const pending = validation.supersedeDevShellValidation(pathname);
+    channel.beginDevShellValidation(pathname);
+    try {
+      const errors = await validation.validateDevStaticShell({
+        route: patternToNextRoute(options.route.pattern),
+        allowEmptyStaticShell: validation.isAppPageRouteModulesAllowedToBlock(options.route),
+        signal: pending.signal,
+        renderShell: async (withRequestData) => {
+          const response = await renderAppPageFallbackShell(options, shell, {
+            runtime: withRequestData ? { headersContext, searchParams } : null,
+          });
+          // A shell that failed, or answered a navigation signal, is the
+          // page's own render's to report.
+          if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1" || !response.ok) {
+            await response.body?.cancel();
+            return {
+              failed: true,
+              hasPrelude: false,
+              suspenseAboveBody: false,
+              blockingHoleStacks: [],
+            };
+          }
+          const rendered = shells.splitAppPprFallbackShellState(await response.text());
+          const state = shells.parseAppPprShellState(rendered.state ?? undefined);
+          return {
+            failed: false,
+            hasPrelude: shells.hasAppPprFallbackShellPrelude(rendered.html),
+            suspenseAboveBody: state?.suspenseAboveBody === true,
+            blockingHoleStacks: state?.blockingHoleStacks ?? [],
+          };
+        },
+      });
+      if (pending.signal.aborted) return;
+      for (const error of errors) console.error(error);
+      channel.reportDevShellValidationErrors(pathname, errors);
+    } finally {
+      pending.done();
+    }
+  })().catch((validationError: unknown) => {
+    console.error("[vinext] Static shell validation failed:", validationError);
+  });
 }
 
 type AppPageInterceptStaticParams = {
@@ -1456,10 +1548,18 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
  * none stored: an isolated static generation of the shell's pathname whose
  * fallback params suspend. The response is buffered, with the shell's resume
  * data cache after its HTML.
+ *
+ * With `devValidation`, it's a shell dev's validation renders and discards
+ * (server/app-page-dev-shell-validation.ts): with `runtime`, the shell at
+ * Next.js's `PrefetchRuntime` stage, rendered as a runtime prefetch with the
+ * request's cookies, headers and search params; without, the static one.
  */
 export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   shell: AppPagePprFallbackCacheShell,
+  devValidation?: {
+    runtime: { headersContext: HeadersContext | undefined; searchParams: URLSearchParams } | null;
+  },
 ): Promise<Response> {
   const pprRuntime = options.pprRuntime;
   if (!pprRuntime) throw new Error("[vinext] A fallback shell needs cacheComponents.");
@@ -1468,13 +1568,15 @@ export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchR
   const params =
     encodePrerenderRouteParams(route.pattern, shell.params, shell.fallbackParamNames)?.params ?? {};
   const pathname = normalizePregeneratedPathname(shell.pathname);
+  const runtime = devValidation?.runtime ?? null;
   const pprFallbackShell = {
     fallbackParamNames: shell.fallbackParamNames,
+    ...(runtime ? { isRuntimePrefetch: true, prefetchStage: "prefetch" as const } : {}),
     routePattern: route.pattern,
   };
   if (!options.withRequest) throw new Error("[vinext] A fallback shell needs its own request.");
   // The build's prerender request for the shell. A shell keeps every root param.
-  const shellOptions = options.withRequest({
+  const requestOptions = options.withRequest({
     actionError: undefined,
     actionFailed: false,
     bypassInterceptionContextCache: false,
@@ -1501,16 +1603,21 @@ export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchR
     ),
     rootParams: options.rootParams,
     scriptNonce: undefined,
-    searchParams: new URLSearchParams(),
+    searchParams: runtime?.searchParams ?? new URLSearchParams(),
     skipStaticParamsValidation: true,
     staticParamsValidationParams: undefined,
   });
+  // A validation's shell is never stored.
+  const shellOptions: DispatchAppPageOptions<TRoute> = devValidation
+    ? { ...requestOptions, isrSet: async () => {} }
+    : requestOptions;
   return runAppPageRevalidationContext(
     {
       cleanPathname: pathname,
       currentFetchCacheMode: options.fetchCache ?? null,
       draftModeSecret: options.draftModeSecret,
       dynamicConfig: options.dynamicConfig,
+      headersContext: runtime?.headersContext,
       params,
       rootParams: options.rootParams,
       routePattern: route.pattern,
@@ -1530,7 +1637,12 @@ export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchR
               statusText: response.statusText,
             });
           }),
-        { cacheComponents: true, prerender: true, route: route.pattern },
+        {
+          cacheComponents: true,
+          prerender: true,
+          route: route.pattern,
+          ...(runtime ? { runtime: true } : {}),
+        },
       ),
   );
 }
@@ -3318,8 +3430,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // `cachedNavigations` (app-render.tsx:3040, v16.4.6), and the initial
   // payload of a document it renders dynamically, so the client caches its
   // static stage while it hydrates (app-render.tsx:3892-4060, 2215-2216). A
-  // document resuming a stored shell sends that shell's payload instead.
+  // document resuming a stored shell sends that shell's payload instead. Only
+  // a route the build found dynamic: Next.js serves a static one prerendered,
+  // and vinext may store a document it renders, which must not carry one
+  // render's byte lengths.
   const isDynamicDocumentRender =
+    staticGeneration === "dynamic" &&
     !options.isRscRequest &&
     options.isProduction &&
     !isPrerender &&

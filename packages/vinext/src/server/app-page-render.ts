@@ -11,11 +11,12 @@ import {
   StagedRenderingController,
   SyncIOMode,
 } from "vinext/shims/internal/staged-rendering";
-import { runInSequentialTasks } from "vinext/shims/internal/sequential-tasks";
 import {
   createStagedPrerenderCacheTasks,
   waitForStagedCacheReady,
+  waitForStagedPrerenderCacheTasks,
 } from "vinext/shims/internal/staged-prerender-cache-tasks";
+import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
 import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
 import { markDynamicUsage } from "vinext/shims/internal/headers-state";
 import { runStagedPrerender, trackStreamCompletion } from "./app-page-staged-prerender.js";
@@ -47,6 +48,7 @@ import { resolveStaticStaleTimeSeconds } from "./app-page-cache.js";
 import {
   createRuntimePrerenderStages,
   getRuntimePrerenderMode,
+  runStagesAfterCacheFills,
 } from "./app-runtime-prerender-stages.js";
 import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
@@ -830,9 +832,13 @@ function createStagedNavigationRender(
   const runtimePrefetch = renderEmbeddedRuntimePrefetch
     ? new TransformStream<Uint8Array, Uint8Array>()
     : null;
-  // Next.js's cacheSignal (app-render.tsx:1028-1055): the render counts its
-  // cache fills, so the runtime prefetch renders from filled caches.
-  const cacheTasks = runtimePrefetch ? createStagedPrerenderCacheTasks() : undefined;
+  // The render's cache fills. Next.js's request render reads its caches from
+  // the resume data cache within a stage's task; vinext's can take tasks, so a
+  // stage waits for them, as the staged prerenders do (runStagesAfterCacheFills),
+  // and a fill counts in the stage that started it. The embedded runtime
+  // prefetch also starts once they settled, as Next.js's cacheSignal
+  // (app-render.tsx:1028-1055).
+  const cacheTasks = createStagedPrerenderCacheTasks();
   let resolveStaticStage!: (byteLength: number) => void;
   let resolveShell!: (byteLength: number | null) => void;
   const staticStageByteLength = new Promise<number>((resolve) => {
@@ -852,11 +858,20 @@ function createStagedNavigationRender(
         stagedFallbackParams: fallbackParamNames.length > 0 ? new Set(fallbackParamNames) : null,
         cacheTasks,
       };
-      const flightStream = workUnitAsyncStorage.run(store, () => {
-        return runInSequentialTasks(
+      // Sync IO in a static stage ends it (shims/internal/sync-io.ts); Next.js
+      // extends the platform when its Node.js server starts.
+      installSyncIOTracking();
+      let resolveResponseStream!: (stream: ReadableStream<Uint8Array>) => void;
+      const responseStream = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+        resolveResponseStream = resolve;
+      });
+      const stages = workUnitAsyncStorage.run(store, () => {
+        return runStagesAfterCacheFills(
+          [
           () => {
             controller.advanceStage(RenderStage.ShellStatic);
-            const [responseStream, countedStream] = renderFlight().tee();
+            const [forResponse, countedStream] = renderFlight().tee();
+            resolveResponseStream(forResponse);
             void countShellAndStaticStageBytes(countedStream, controller).then(
               (byteLengths) => {
                 resolveStaticStage(byteLengths[RenderStage.Static]);
@@ -868,7 +883,6 @@ function createStagedNavigationRender(
                 resolveShell(null);
               },
             );
-            return responseStream;
           },
           () => controller.advanceStage(RenderStage.PrefetchStatic),
           () => controller.advanceStage(RenderStage.NavigationStatic),
@@ -878,13 +892,19 @@ function createStagedNavigationRender(
           // runs before the dynamic stage starts.
           () => {},
           () => controller.advanceStage(RenderStage.Dynamic),
+          ],
+          {
+            hasPending: () => cacheTasks.pending > 0,
+            waitForSettled: () => waitForStagedPrerenderCacheTasks(cacheTasks),
+          },
+          null,
         );
       });
-      if (runtimePrefetch && renderEmbeddedRuntimePrefetch && cacheTasks) {
+      if (runtimePrefetch && renderEmbeddedRuntimePrefetch) {
         // As Next.js's startRuntimePrefetchRender (app-render.tsx:1045-1054,
         // 1127): once the stages ran, at cacheReady. Its own render runs in its
         // own work unit, not this staged one.
-        void flightStream.then(
+        void stages.then(
           () =>
             workUnitAsyncStorage.exit(async () => {
               await waitForStagedCacheReady(cacheTasks);
@@ -897,7 +917,13 @@ function createStagedNavigationRender(
           () => runtimePrefetch.writable.close().catch(() => {}),
         );
       }
-      return flightStream;
+      // The response streams from the first stage on: a stage waiting for a
+      // slow fill holds only what is staged after it, not what is written.
+      // A step that throws fails the render.
+      return Promise.race([
+        responseStream,
+        stages.then(() => responseStream),
+      ]);
     },
   };
 }
@@ -2385,6 +2411,7 @@ async function renderAppPageLifecycleImpl(
       // The build and shell production record the generated params themselves.
       generated: null,
       ...(prelude?.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
+      ...(prelude?.blockingHoleStacks ? { blockingHoleStacks: prelude.blockingHoleStacks } : {}),
     }));
   }
 

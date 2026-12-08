@@ -635,7 +635,7 @@ import {
 import { reportNextBuildError } from "./build/build-error-report.js";
 import { findMetadataImageProcessingError } from "./server/metadata-route-build-data.js";
 import { createPureCssChunkPreloadsPlugin } from "./plugins/pure-css-chunk-preloads.js";
-import { isServerEnvironment } from "./plugins/environment.js";
+import { isReactServerEnvironment, isServerEnvironment } from "./plugins/environment.js";
 import {
   claimViteCliBuildInvocation,
   getViteCliCommand,
@@ -4599,7 +4599,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Vite's top-level `tsconfig`, which its native resolve.tsconfigPaths
         // (paths and baseUrl) and transforms read, through a generated wrapper
         // when Next.js's class-field default must be set (see
-        // resolveViteTsconfig). An explicit user `tsconfig` or
+        // syncViteTsconfig). An explicit user `tsconfig` or
         // resolve.tsconfigPaths value remains untouched. Vite before 8.3 has
         // no `tsconfig` option, so there only the materialized `paths`
         // aliases apply.
@@ -7017,7 +7017,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // Like Next.js's image-external, next/image in RSC exports the
           // server-safe getImageProps and only Image as a client reference.
           if (nextImageAliasTargetRE.test(id)) {
-            return this.environment?.name === "rsc" ? RESOLVED_NEXT_IMAGE_RSC : undefined;
+            return isReactServerEnvironment(this.environment) ? RESOLVED_NEXT_IMAGE_RSC : undefined;
           }
           // Strip \0 prefix if present — @vitejs/plugin-rsc's generated
           // browser entry imports our virtual module using the already-resolved
@@ -7066,7 +7066,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // re-exports; a dep optimizer pre-bundle of next/image is kept.
           if (
             cleanId === "vinext/shims/image" &&
-            this.environment?.name !== "rsc" &&
+            !isReactServerEnvironment(this.environment) &&
             !nextImageAliasedByUser
           ) {
             return this.resolve("next/image", importer, { skipSelf: true }).then(
@@ -7222,8 +7222,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // See https://github.com/cloudflare/vinext/issues/834
           const reactServerShim = _reactServerShims.get(cleanId);
           if (reactServerShim !== undefined) {
+            // By the react-server layer, not the environment name: a
+            // Pages-only Workers build names its server environment "rsc"
+            // and renders Pages there (plugins/environment.ts).
             const facade = publicNextShimModule(reactServerShim);
-            const shimName = this.environment?.name === "rsc" ? `${facade}.react-server` : facade;
+            const shimName = isReactServerEnvironment(this.environment)
+              ? `${facade}.react-server`
+              : facade;
             return this.resolve(resolveShimModulePath(_shimsDir, shimName), importer, {
               ...options,
               skipSelf: true,
@@ -7281,7 +7286,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           if (id === RESOLVED_REQUEST_STAGE) {
             const entry = hasAppDir ? APP_REQUEST_STAGE_ENTRY : PAGES_REQUEST_STAGE_ENTRY;
-            return `export { handleRequestStage } from ${JSON.stringify(entry)};\n`;
+            return `export { handleRequestStage, requestStagePrerenderSecret } from ${JSON.stringify(entry)};\n`;
           }
           if (id === RESOLVED_RESPONSE_STAGE) {
             const entry = hasAppDir ? APP_RESPONSE_STAGE_ENTRY : PAGES_RESPONSE_STAGE_ENTRY;

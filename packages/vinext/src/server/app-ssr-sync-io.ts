@@ -13,6 +13,11 @@ import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-stor
 import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
 
+/** Whether this render is a Cache Components prerender's HTML side. */
+export function isClientSyncIOTracked(): boolean {
+  return workUnitAsyncStorage.getStore()?.type === "prerender";
+}
+
 /**
  * Runs `render` under a `prerender-client` store whose sync IO aborts
  * `controller`. `render` gets the signal its React render must follow:

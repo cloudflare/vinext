@@ -16,6 +16,7 @@ import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_PARAMS_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
   VINEXT_RSC_COMPLETION_METADATA_HEADER,
@@ -68,8 +69,14 @@ import {
   runWithResponseStoreInvocation,
   setResponseStore,
   trackResponseStoreRegenerationWork,
+  WorkersResponseStoreCacheHandler,
   type ResponseStoreInvocationCapture,
 } from "./response-store-data.runtime.js";
+import {
+  decodeResponseStoreSeedEntries,
+  RESPONSE_STORE_SEED_PATH,
+  responseStoreSeedSecretMatches,
+} from "./response-store-seed.js";
 
 type WorkerExecutionContext = {
   exports?: Record<string, unknown>;
@@ -987,6 +994,48 @@ function publicResponse(
 
 let responseStore: WorkersResponseStore;
 
+/**
+ * Store the prerendered data cache entries `vinext deploy` sends, through the
+ * data adapter's own `set()`, as a request storing them would. Like the
+ * `/__vinext/prerender/*` endpoints, it answers only the build's prerender
+ * secret, which rotates per build, so a deploy reaches only the version it
+ * uploaded: any other request gets a 404, which the deploy retries while the
+ * previous version still answers.
+ */
+async function seedDataCache(request: Request): Promise<Response> {
+  const notFound = () => new Response(null, { status: 404 });
+  if (request.method !== "POST") return notFound();
+  const { requestStagePrerenderSecret } = await loadVinextRequestStage<
+    VinextResponseStoreEnv,
+    StageContext
+  >();
+  if (
+    !responseStoreSeedSecretMatches(
+      request.headers.get(VINEXT_PRERENDER_SECRET_HEADER),
+      requestStagePrerenderSecret,
+    )
+  ) {
+    return notFound();
+  }
+  const entries = decodeResponseStoreSeedEntries(await request.text());
+  if (!entries) return new Response(null, { status: 400 });
+  const dataCache = new WorkersResponseStoreCacheHandler(responseStore);
+  try {
+    await Promise.all(
+      entries.map((entry) => dataCache.set(entry.key, entry.value, entry.context)),
+    );
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        message: "Vinext response-store seed failed",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return new Response(null, { status: 500 });
+  }
+  return Response.json({ written: entries.length }, { headers: { "Cache-Control": "no-store" } });
+}
+
 export function createVinextResponseStoreHandler(store: WorkersResponseStore) {
   responseStore = store;
   setResponseStore(store);
@@ -999,6 +1048,9 @@ const handler = {
     env: VinextResponseStoreEnv,
     ctx: WorkerExecutionContext,
   ): Promise<Response> {
+    if (new URL(request.url).pathname === RESPONSE_STORE_SEED_PATH) {
+      return seedDataCache(request);
+    }
     const context = stageContext(ctx, env);
     const dispatchResponseStage: VinextResponseStageTransport = async (
       stageRequest,

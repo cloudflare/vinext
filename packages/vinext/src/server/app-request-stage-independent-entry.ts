@@ -63,6 +63,14 @@ import {
 export type AppRequestStageEnv = Record<string, unknown>;
 type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 
+/**
+ * The build's prerender secret, which rotates per build. A deployment adapter
+ * checks a request to one of its own framework endpoints against it, so only
+ * a request meant for this version passes (`@vinext/cloudflare`'s Response
+ * Store seed endpoint).
+ */
+export const requestStagePrerenderSecret: string | null = __prerenderSecret || null;
+
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 

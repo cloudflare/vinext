@@ -21,6 +21,11 @@ import {
 import { createRoot, type Root } from "react-dom/client";
 
 import type { InitialDevServerErrorPayload } from "../server/dev-initial-server-error.js";
+import {
+  DEV_SHELL_VALIDATION_EVENT,
+  DEV_SHELL_VALIDATION_REPLAY_EVENT,
+  type DevShellValidationPayload,
+} from "../server/dev-shell-validation-channel.js";
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { formatConsoleArgs, parseConsoleArgs } from "./dev-console-args.js";
@@ -331,6 +336,80 @@ function isViteHmrHotContext(value: unknown): value is ViteHmrHotContext {
   if (!value || typeof value !== "object") return false;
   const hot = value as Partial<ViteHmrHotContext>;
   return typeof hot.on === "function" && !!hot.data && typeof hot.data === "object";
+}
+
+type ViteHmrCustomEventContext = {
+  data: Record<string, unknown>;
+  on(event: string, cb: (payload: unknown) => void): void;
+  off?(event: string, cb: (payload: unknown) => void): void;
+  send?(event: string, payload?: unknown): void;
+  dispose?(cb: (data: Record<string, unknown>) => void): void;
+};
+
+const SHELL_VALIDATION_HANDLER_DATA_KEY = "__vinext_shell_validation_handler__";
+// Results already reported: a browser gets one as it ends and again when it
+// asks for its page's latest.
+const reportedShellValidationIds = new Set<string>();
+
+/**
+ * The errors of a dev shell validation result to report: those of a result
+ * for the page the browser shows, not reported yet. Null for any other.
+ */
+export function acceptDevShellValidationPayload(
+  payload: unknown,
+  locationPathname: string,
+  reportedIds: Set<string>,
+): InitialDevServerErrorPayload[] | null {
+  if (!payload || typeof payload !== "object") return null;
+  const { id, pathname, errors } = payload as Partial<DevShellValidationPayload>;
+  if (typeof id !== "string" || pathname !== locationPathname || !Array.isArray(errors)) {
+    return null;
+  }
+  if (reportedIds.has(id)) return null;
+  reportedIds.add(id);
+  return errors.filter(
+    (error): error is InitialDevServerErrorPayload =>
+      !!error && typeof error === "object" && typeof error.message === "string",
+  );
+}
+
+/**
+ * Shows the errors of `next dev`'s static shell validation, which ends after
+ * the page's response, so the server sends them over HMR
+ * (server/dev-shell-validation-channel.ts), as Next.js sends them to the tab
+ * that loaded the page (app-render.tsx `logMessagesAndSendErrorsToBrowser`).
+ */
+export function installDevShellValidationHandler(hot: unknown): void {
+  if (!isViteHmrHotContext(hot) || typeof window === "undefined") return;
+  const context = hot as unknown as ViteHmrCustomEventContext;
+
+  const previousHandler = context.data[SHELL_VALIDATION_HANDLER_DATA_KEY];
+  if (typeof previousHandler === "function" && context.off) {
+    context.off(DEV_SHELL_VALIDATION_EVENT, previousHandler as (payload: unknown) => void);
+  }
+
+  const handler = (payload: unknown): void => {
+    const errors = acceptDevShellValidationPayload(
+      payload,
+      window.location.pathname,
+      reportedShellValidationIds,
+    );
+    for (const errorPayload of errors ?? []) {
+      const error = new Error(errorPayload.message);
+      if (errorPayload.name) error.name = errorPayload.name;
+      if (errorPayload.stack) error.stack = errorPayload.stack;
+      reportDevError(error, { source: "server" });
+    }
+  };
+  context.on(DEV_SHELL_VALIDATION_EVENT, handler);
+  context.data[SHELL_VALIDATION_HANDLER_DATA_KEY] = handler;
+  context.dispose?.((data) => {
+    if (data[SHELL_VALIDATION_HANDLER_DATA_KEY] === handler) {
+      delete data[SHELL_VALIDATION_HANDLER_DATA_KEY];
+    }
+  });
+  // A validation that ended before this browser connected.
+  context.send?.(DEV_SHELL_VALIDATION_REPLAY_EVENT, { pathname: window.location.pathname });
 }
 
 function reportViteHmrError(payload: ViteHmrErrorPayload): void {

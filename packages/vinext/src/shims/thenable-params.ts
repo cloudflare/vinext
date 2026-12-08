@@ -221,6 +221,10 @@ function createStagedParamsPromise<T extends Record<string, unknown>>(
       value,
     );
   }
+  // Root params may be in a shell, so when every param is one they resolve
+  // at once (Next.js's createStagedRenderParamsImpl, server/request/params.ts:567-604).
+  const rootParams = getCurrentRootParams();
+  if (rootParams && names.every((name) => Object.hasOwn(rootParams, name))) return null;
   return stagedRendering.delayUntilStage(
     RENDER_STAGES_BY_DATA_KIND.staticUrlData.static,
     "params",

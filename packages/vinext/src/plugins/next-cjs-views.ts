@@ -50,6 +50,7 @@ import MagicString from "magic-string";
 import type { Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
+import { isReactServerEnvironment } from "./environment.js";
 import { collectLiteralRequires } from "./require-condition-resolution.js";
 
 const VIEW_PREFIX = "virtual:next-cjs-view:";
@@ -100,8 +101,13 @@ export function nextCjsEntryName(specifier: string): string | null {
   return Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry) ? entry : null;
 }
 
-export function nextCjsViewShape(entry: string, environmentName: string): NextCjsViewShape {
-  if (environmentName === "rsc" && CLIENT_REFERENCE_ENTRIES.has(entry)) return "exports";
+/**
+ * `reactServer`: the module requiring the entry is compiled in the
+ * react-server layer (plugins/environment.ts), not merely in an environment
+ * named "rsc".
+ */
+export function nextCjsViewShape(entry: string, reactServer: boolean): NextCjsViewShape {
+  if (reactServer && CLIENT_REFERENCE_ENTRIES.has(entry)) return "exports";
   return NEXT_CJS_VIEW_SHAPES[entry] ?? "named";
 }
 
@@ -149,7 +155,10 @@ export function createNextCjsViewsPlugin(
       if (!id.startsWith(RESOLVED_VIEW_PREFIX)) return;
       const entry = id.slice(RESOLVED_VIEW_PREFIX.length);
       if (!Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry)) return;
-      return nextCjsViewModule(entry, nextCjsViewShape(entry, this.environment?.name ?? "client"));
+      return nextCjsViewModule(
+        entry,
+        nextCjsViewShape(entry, isReactServerEnvironment(this.environment)),
+      );
     },
     transform: {
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },

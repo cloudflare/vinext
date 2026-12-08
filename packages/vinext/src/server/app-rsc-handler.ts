@@ -40,6 +40,7 @@ import {
   RSC_ACTION_HEADER,
   RSC_HEADER,
   VINEXT_MW_CTX_HEADER,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
@@ -964,6 +965,8 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   isDev: boolean;
   hasInterceptionId: (interceptionId: string) => boolean;
   loadPrerenderPagesRoutes?: () => Promise<unknown>;
+  /** The hybrid Pages server's build info (server/pages-build-info.ts). */
+  loadPrerenderPagesBuildInfo?: () => Promise<unknown>;
   matchInterceptRoute?: (
     pathname: string,
     sourcePathname: string,
@@ -1557,6 +1560,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     pathname === VINEXT_PRERENDER_STATIC_PARAMS_PATH ||
     pathname === VINEXT_PRERENDER_PARAM_MATCHING_PATH ||
     pathname === VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH ||
+    pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH ||
     pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH ||
     pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH ||
     pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH
@@ -1601,6 +1605,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       },
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
+      loadPagesBuildInfo: options.loadPrerenderPagesBuildInfo,
       pathname,
       resolveParamMatchingPolicies: options.resolvePrerenderParamMatchingPolicies,
       rootParamNamesByPattern: options.rootParamNamesByPattern,

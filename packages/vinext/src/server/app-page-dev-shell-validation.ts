@@ -110,7 +110,16 @@ export function getDevShellDisallowedReasons(
 export async function validateDevStaticShell(options: {
   route: string;
   allowEmptyStaticShell: boolean;
-  renderShell: (stage: DevShellValidationStage) => Promise<DevShellValidationRender>;
+  /**
+   * Render the shell of a stage. `withRequestData` tells whether the
+   * request's cookies, headers and search params resolve in it, as at
+   * `PrefetchRuntime`; the path's params resolve at both stages, as Next.js
+   * resolves them at `PrefetchStatic` (app-render.tsx:6493-6533).
+   */
+  renderShell: (
+    withRequestData: boolean,
+    stage: DevShellValidationStage,
+  ) => Promise<DevShellValidationRender>;
   signal?: AbortSignal;
 }): Promise<Error[]> {
   if (options.allowEmptyStaticShell) return [];
@@ -119,12 +128,35 @@ export async function validateDevStaticShell(options: {
     const errors = getDevShellDisallowedReasons(
       options.route,
       stage,
-      await options.renderShell(stage),
+      await options.renderShell(stage === RenderStage.PrefetchRuntime, stage),
       false,
     );
     if (errors.length > 0) return errors;
   }
   return [];
+}
+
+const pendingValidations = new Map<string, AbortController>();
+
+/**
+ * Start a validation of the given page, superseding the one still running for
+ * it, as a newer render supersedes Next.js's (app-render.tsx:7036-7040): its
+ * errors would describe a page the browser left. The signal aborts when a
+ * newer one starts.
+ */
+export function supersedeDevShellValidation(key: string): {
+  signal: AbortSignal;
+  done: () => void;
+} {
+  pendingValidations.get(key)?.abort();
+  const controller = new AbortController();
+  pendingValidations.set(key, controller);
+  return {
+    signal: controller.signal,
+    done: () => {
+      if (pendingValidations.get(key) === controller) pendingValidations.delete(key);
+    },
+  };
 }
 
 type InstantSegmentSlot = {

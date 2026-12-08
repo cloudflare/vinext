@@ -73,6 +73,7 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
@@ -101,6 +102,7 @@ import {
   type PrerenderServerPool,
 } from "./prerender-server-pool.js";
 import { readPrerenderSecret } from "./server-manifest.js";
+import { parsePagesBuildInfo, type PagesBuildInfo } from "../server/pages-build-info.js";
 import {
   assertNormalizedPagePath,
   getAppRouteOutputPath,
@@ -257,6 +259,34 @@ function parsePrerenderEndpointError(text: string): string {
   return text || "Unknown prerender endpoint error";
 }
 
+/**
+ * The Pages server's answer at VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH, or
+ * undefined when it has none, so the build report reads the source instead.
+ */
+async function fetchPagesBuildInfo(
+  baseUrl: string,
+  secretHeaders: Record<string, string>,
+): Promise<PagesBuildInfo | undefined> {
+  const res = await fetch(`${baseUrl}${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH}`, {
+    headers: secretHeaders,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    // A 500 is the _app or _error module failing to load; the pages under it
+    // fail to render with that error too, so the report needn't repeat it.
+    console.warn(
+      `[vinext] Warning: ${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH} returned ${res.status}. ` +
+        "The build report reads getInitialProps from the _app and _error source instead.",
+    );
+    return undefined;
+  }
+  try {
+    return parsePagesBuildInfo(JSON.parse(text)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ─── Public Types ─────────────────────────────────────────────────────────────
 
 export type PrerenderResult = {
@@ -264,6 +294,11 @@ export type PrerenderResult = {
   routes: PrerenderRouteResult[];
   /** Additional generated files that are not represented as route entries. */
   outputFiles?: string[];
+  /**
+   * What the built `_app` and `_error` define, read by the Pages server from
+   * the modules it loaded. Absent when the Pages server couldn't answer.
+   */
+  pagesBuildInfo?: PagesBuildInfo;
 };
 
 export type PrerenderAppResult = PrerenderResult & {
@@ -1163,6 +1198,12 @@ export async function prerenderPages({
       ? { [VINEXT_PRERENDER_SECRET_HEADER]: prerenderSecret }
       : {};
 
+    // Next.js reads getInitialProps off the loaded `_app` and `_error`
+    // modules, not their source, so one re-exported through a path alias, a
+    // package or a HOC counts. The Pages server loaded the built modules, so
+    // ask it.
+    const pagesBuildInfo = await fetchPagesBuildInfo(baseUrl, secretHeaders);
+
     // Next.js allows `paths` to be either a list of strings or a list of
     // { params, locale? } objects. The `StaticPathsEntry` type and the
     // `normalizeStaticPathsEntry` helper live in `../routing/route-pattern.ts`
@@ -1694,7 +1735,7 @@ export async function prerenderPages({
         trailingSlash: config.trailingSlash,
       });
 
-    return { routes: results };
+    return pagesBuildInfo ? { routes: results, pagesBuildInfo } : { routes: results };
   } finally {
     try {
       if (renderPool) await renderPool.close();

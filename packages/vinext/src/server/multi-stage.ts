@@ -262,6 +262,11 @@ export type VinextResponseStageHandler<Env = unknown, Context = unknown> = (
 
 export type VinextRequestStageModule<Env = unknown, Context = unknown> = {
   handleRequestStage: VinextRequestStageHandler<Env, Context>;
+  /**
+   * The build's prerender secret, null when the build has none. An adapter
+   * authenticates requests to its own framework endpoints with it.
+   */
+  requestStagePrerenderSecret?: string | null;
 };
 
 export type VinextResponseStageModule<Env = unknown, Context = unknown> = {

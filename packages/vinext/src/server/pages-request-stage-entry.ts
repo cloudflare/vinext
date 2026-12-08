@@ -196,6 +196,8 @@ const {
 
 export const pagesRequestStageBuildId: string | null = pagesEntry.buildId ?? null;
 export const pagesRequestStagePrerenderSecret: string | null = pagesEntry.prerenderSecret ?? null;
+/** The same secret under the name every request stage exports it by. */
+export const requestStagePrerenderSecret: string | null = pagesRequestStagePrerenderSecret || null;
 
 const basePath: string = vinextConfig?.basePath ?? "";
 const assetPathPrefix: string = assetPrefixPathname(vinextConfig?.assetPrefix ?? "");

@@ -48,11 +48,46 @@ const SWC_BOOLEAN_OPTIONS = [
   "useDefineForClassFields",
 ] as const;
 
+/**
+ * The `compilerOptions` Rolldown's transform reads from the tsconfig Vite
+ * passes it (rolldown_common tsconfig_merge.rs, v1.2.9). A dev server only
+ * reads them at startup, and Vite reloads only for files named
+ * `tsconfig.json`, so the dev watcher compares them across the whole chain.
+ */
+const TRANSFORM_COMPILER_OPTIONS = [
+  "target",
+  "jsx",
+  "jsxFactory",
+  "jsxFragmentFactory",
+  "jsxImportSource",
+  "experimentalDecorators",
+  "emitDecoratorMetadata",
+  "useDefineForClassFields",
+  "strict",
+  "strictNullChecks",
+  "verbatimModuleSyntax",
+  "preserveValueImports",
+  "importsNotUsedAsValues",
+] as const;
+
 type TsconfigPathResolution = {
   aliases: Record<string, string>;
   baseUrl: string | null;
   swcCompilerOptions: SwcCompilerOptions;
+  // The effective TRANSFORM_COMPILER_OPTIONS (own or inherited), as written;
+  // `null` is an explicit reset.
+  transformCompilerOptions: Record<string, unknown>;
 };
+
+function readTransformCompilerOptions(
+  compilerOptions: Record<string, unknown>,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  for (const key of TRANSFORM_COMPILER_OPTIONS) {
+    if (key in compilerOptions) options[key] = compilerOptions[key];
+  }
+  return options;
+}
 
 function readSwcCompilerOptions(compilerOptions: Record<string, unknown>): SwcCompilerOptions {
   const options: SwcCompilerOptions = {};
@@ -204,7 +239,7 @@ function materializeAliases(
 }
 
 function emptyResolution(): TsconfigPathResolution {
-  return { aliases: {}, baseUrl: null, swcCompilerOptions: {} };
+  return { aliases: {}, baseUrl: null, swcCompilerOptions: {}, transformCompilerOptions: {} };
 }
 
 function loadResolutionFromTsconfigFile(
@@ -268,6 +303,10 @@ function readResolutionFromTsconfigFile(
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
         swcCompilerOptions: { ...resolution.swcCompilerOptions, ...parent.swcCompilerOptions },
+        transformCompilerOptions: {
+          ...resolution.transformCompilerOptions,
+          ...parent.transformCompilerOptions,
+        },
       };
     }
   }
@@ -287,6 +326,10 @@ function readResolutionFromTsconfigFile(
     ...resolution.swcCompilerOptions,
     ...(compilerOptions ? readSwcCompilerOptions(compilerOptions) : {}),
   };
+  const transformCompilerOptions = {
+    ...resolution.transformCompilerOptions,
+    ...(compilerOptions ? readTransformCompilerOptions(compilerOptions) : {}),
+  };
 
   const pathsConfig =
     compilerOptions && isRecord(compilerOptions.paths) ? compilerOptions.paths : null;
@@ -295,6 +338,7 @@ function readResolutionFromTsconfigFile(
       aliases: resolution.aliases,
       baseUrl,
       swcCompilerOptions,
+      transformCompilerOptions,
     };
   }
 
@@ -307,6 +351,7 @@ function readResolutionFromTsconfigFile(
     },
     baseUrl,
     swcCompilerOptions,
+    transformCompilerOptions,
   };
 }
 
@@ -334,6 +379,7 @@ export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPath
       ),
       baseUrl: resolution.baseUrl,
       swcCompilerOptions: resolution.swcCompilerOptions,
+      transformCompilerOptions: resolution.transformCompilerOptions,
     };
   }
   return emptyResolution();
@@ -346,6 +392,9 @@ export type NextTsconfig = {
   baseUrl: string | null;
   // The compiler options Next.js passes to SWC (own or inherited).
   swcCompilerOptions: SwcCompilerOptions;
+  // The compiler options Rolldown's transform reads (own or inherited), which
+  // the dev watcher compares.
+  transformCompilerOptions?: Record<string, unknown>;
   // The candidate configs and every config the selected one extends, including
   // missing relative parents.
   watchFiles: string[];
@@ -372,6 +421,7 @@ export function loadNextTsconfig(projectRoot: string, configuredPath?: string): 
     configPath,
     baseUrl: resolution.baseUrl,
     swcCompilerOptions: resolution.swcCompilerOptions,
+    transformCompilerOptions: resolution.transformCompilerOptions,
     watchFiles: [...new Set([...candidates, ...readConfigs])],
   };
 }

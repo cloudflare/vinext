@@ -166,10 +166,8 @@ export function createNavigationStateTree(options: {
 
   const markedNode = targetChain[marker]! as unknown[];
   markedNode[3] = REFETCH_MARKER;
-  // The page node carries the rendered search, as Next compares it
-  // (walk-tree-with-flight-router-state.tsx:147-151).
-  const pageNode = targetChain[targetChain.length - 1]! as unknown[];
-  pageNode[5] = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  // No page search: Next leaves it out of the request header, which redirects
+  // may forward (flight-data-helpers.ts:172-205).
   return { header: encodeStateTree(target), holdsSegments: marker > 0 };
 }
 

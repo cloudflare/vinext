@@ -31,15 +31,9 @@ const CONFIG_DIR_TEMPLATE = "${configDir}";
  * that use `${configDir}` are declared again with absolute paths (see
  * configDirOverrides).
  *
- * Returns null when there is no project config.
- */
-export function resolveViteTsconfig(root: string, selected: NextTsconfig): string | null {
-  return syncViteTsconfig(root, selected).path;
-}
-
-/**
- * Write the tsconfig vinext passes to Vite for `selected` (see
- * resolveViteTsconfig), and return its path with a key of what in it decides
+ * Its path is null when there is no project config.
+ *
+ * syncViteTsconfig writes it for `selected` and returns its path with a key of what in it decides
  * resolution and class fields: the path passed, and the `baseUrl`, `paths`
  * and `rootDirs` the wrapper declares (its `useDefineForClassFields` is always
  * false). The wrapper's `files`/`include`/`exclude`/`outDir`/`declarationDir`

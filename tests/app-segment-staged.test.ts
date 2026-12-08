@@ -6,6 +6,7 @@ import {
 } from "../packages/vinext/src/shims/internal/app-segment-cache.js";
 import {
   readStageBytes,
+  writeRuntimePrefetchStreamIntoSegmentCache,
   writeStaticStageIntoSegmentCache,
 } from "../packages/vinext/src/shims/internal/app-segment-staged.js";
 import type { AppElements } from "../packages/vinext/src/server/app-elements.js";
@@ -108,6 +109,41 @@ describe("writeStaticStageIntoSegmentCache", () => {
     expect(cache.segments.valuesByRecency()).toEqual([]);
   });
 
+  // Next.js caches only a navigation response rendered whole
+  // (fetch-server-response.ts:403-412): one that left held layouts out
+  // describes the screen it was sent to.
+  it("stores nothing for a render that left layouts out, or a stream cut short", async () => {
+    const cache = createSegmentCache();
+    expect(
+      await writeStaticStageIntoSegmentCache(
+        base({
+          cache,
+          elements: {
+            __skippedLayoutIds: ["layout:/"],
+            __staticStageByteLength: Promise.resolve(8),
+          } as unknown as AppElements,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      await writeStaticStageIntoSegmentCache(base({ body: streamOf("0:sta"), cache })),
+    ).toBe(false);
+    expect(cache.segments.valuesByRecency()).toEqual([]);
+  });
+
+  it("keeps what the response left out or retained out of the route entry", async () => {
+    const cache = createSegmentCache();
+    const decodeStage = vi.fn(async () => ({
+      ...stagePayload(),
+      __retainedElementIds: ["layout:/"],
+      __skippedLayoutIds: [],
+    }) as unknown as AppElements);
+    expect(await writeStaticStageIntoSegmentCache(base({ cache, decodeStage }))).toBe(true);
+    const route = readRouteEntry({ nextUrl: null, pathname: "/blog/a", search: "" }, cache);
+    expect(Object.hasOwn(route!.skeleton!, "__retainedElementIds")).toBe(false);
+    expect(Object.hasOwn(route!.skeleton!, "__skippedLayoutIds")).toBe(false);
+  });
+
   it("stores nothing when the cache was cleared while the stage arrived", async () => {
     const cache = createSegmentCache();
     const decodeStage = vi.fn(async () => {
@@ -122,5 +158,102 @@ describe("writeStaticStageIntoSegmentCache", () => {
     const cache = createSegmentCache();
     const decodeStage = vi.fn(() => new Promise<AppElements>(() => {}));
     expect(await writeStaticStageIntoSegmentCache(base({ cache, decodeStage }))).toBe(false);
+  });
+});
+
+// Ported from Next.js's writeRuntimePrefetchStreamIntoCache
+// (segment-cache/cache.ts:4001-4075) and stripIsPartialByte (4097-4140): a
+// Partial Prefetching navigation embeds its runtime prefetch (`p`), whose
+// first byte marks it partial (`~`) or complete (`#`), and the client caches
+// it as runtime segments for the next visit.
+describe("writeRuntimePrefetchStreamIntoSegmentCache", () => {
+  function runtimePayload(extra: Record<string, unknown> = {}): AppElements {
+    return {
+      ...stagePayload(),
+      "page:/blog/a": "runtime part of the page",
+      __staleTime: Promise.resolve(120),
+      __varyParams: Promise.resolve(["slug"]),
+      __shellUsedSessionData: Promise.resolve(false),
+      __shellByteLength: Promise.resolve(null),
+      ...extra,
+    } as unknown as AppElements;
+  }
+
+  const base = (
+    stream: ReadableStream<Uint8Array> | undefined,
+    overrides: Partial<Parameters<typeof writeRuntimePrefetchStreamIntoSegmentCache>[0]> = {},
+  ) => ({
+    decodeStage: vi.fn(async () => runtimePayload()),
+    elements: (stream === undefined ? {} : { __runtimePrefetch: stream }) as unknown as AppElements,
+    fallbackTtlMs: 300_000,
+    href: "/blog/a",
+    interceptionContext: null,
+    params: { slug: "a" },
+    ...overrides,
+  });
+
+  it("strips the complete marker and stores the payload as fulfilled runtime segments", async () => {
+    const cache = createSegmentCache();
+    const now = Date.now();
+    const options = base(streamOf("#", "0:runtime"), { cache });
+    expect(await writeRuntimePrefetchStreamIntoSegmentCache(options)).toBe(true);
+    const [bytes] = options.decodeStage.mock.calls[0] as unknown as [Uint8Array];
+    expect(new TextDecoder().decode(bytes)).toBe("0:runtime");
+    const entries = cache.segments.valuesByRecency();
+    expect(entries.length).toBeGreaterThan(0);
+    expect(entries.every((entry) => entry.status === "fulfilled")).toBe(true);
+    expect(entries.every((entry) => entry.fetchStrategy === "runtime")).toBe(true);
+    // `__staleTime` is the lifetime, in seconds.
+    expect(entries[0]!.staleAt).toBeGreaterThanOrEqual(now + 120_000);
+    expect(entries[0]!.staleAt).toBeLessThan(now + 300_000);
+    expect(entries.every((entry) => entry.varyParams?.has("slug"))).toBe(true);
+    // The response's metadata never lands in the route entry.
+    const route = readRouteEntry({ nextUrl: null, pathname: "/blog/a", search: "" }, cache);
+    expect(Object.hasOwn(route!.skeleton!, "__staleTime")).toBe(false);
+    expect(Object.hasOwn(route!.skeleton!, "__varyParams")).toBe(false);
+  });
+
+  it("stores a payload marked partial as partial segments, with Next's 30 s floor", async () => {
+    const cache = createSegmentCache();
+    const now = Date.now();
+    const options = base(streamOf("~0:runtime"), {
+      cache,
+      decodeStage: vi.fn(async () => runtimePayload({ __staleTime: Promise.resolve(0) })),
+    });
+    expect(await writeRuntimePrefetchStreamIntoSegmentCache(options)).toBe(true);
+    const entries = cache.segments.valuesByRecency();
+    expect(entries.every((entry) => entry.status === "partial")).toBe(true);
+    expect(entries[0]!.staleAt).toBeGreaterThanOrEqual(now + 30_000);
+  });
+
+  it("stores nothing without the stream, for an empty one, or for an intercepted render", async () => {
+    const cache = createSegmentCache();
+    expect(await writeRuntimePrefetchStreamIntoSegmentCache(base(undefined, { cache }))).toBe(
+      false,
+    );
+    // The server's runtime render failed (app-render.tsx:1182-1190).
+    expect(await writeRuntimePrefetchStreamIntoSegmentCache(base(streamOf(), { cache }))).toBe(
+      false,
+    );
+    expect(
+      await writeRuntimePrefetchStreamIntoSegmentCache(
+        base(streamOf("#0:runtime"), { cache, interceptionContext: "/feed" }),
+      ),
+    ).toBe(false);
+    expect(cache.segments.valuesByRecency()).toEqual([]);
+  });
+
+  it("stores nothing when the cache was cleared while the stream arrived", async () => {
+    const cache = createSegmentCache();
+    const decodeStage = vi.fn(async () => {
+      clearSegmentCache(cache);
+      return runtimePayload();
+    });
+    expect(
+      await writeRuntimePrefetchStreamIntoSegmentCache(
+        base(streamOf("#0:runtime"), { cache, decodeStage }),
+      ),
+    ).toBe(false);
+    expect(cache.segments.valuesByRecency()).toEqual([]);
   });
 });

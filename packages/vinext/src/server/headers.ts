@@ -76,6 +76,13 @@ export const VINEXT_PRERENDER_PARAM_MATCHING_PATH = "/__vinext/prerender/param-m
 /** Internal endpoint used to evaluate Pages Router getStaticPaths exports. */
 export const VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH = "/__vinext/prerender/pages-static-paths";
 
+/**
+ * Internal endpoint that reports what Next.js's build reads off the loaded
+ * `_app` and `_error` modules (build/utils.ts `hasCustomGetInitialProps`):
+ * `{ customAppGetInitialProps, nonStaticErrorPage }`.
+ */
+export const VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH = "/__vinext/prerender/pages-build-info";
+
 /** Internal endpoint used to measure build-time segment-cache prefetch hints. */
 export const VINEXT_PRERENDER_PREFETCH_HINTS_PATH = "/__vinext/prerender/prefetch-hints";
 

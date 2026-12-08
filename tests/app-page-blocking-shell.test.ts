@@ -15,7 +15,10 @@ import { appRouter } from "../packages/vinext/src/routing/app-router.js";
 import { isAppPageRouteAllowedToBlock } from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import { createDynamicOrRuntimeBodyError } from "../packages/vinext/src/server/app-blocking-route-errors.js";
 import { RootLayoutBoundary } from "../packages/vinext/src/server/app-root-layout-boundary.js";
-import { isSuspenseAboveBodyHole } from "../packages/vinext/src/server/app-suspense-above-body.js";
+import {
+  isSuspenseAboveBodyHole,
+  isSuspenseBoundedHole,
+} from "../packages/vinext/src/server/app-suspense-above-body.js";
 import {
   formatAppPprShellState,
   parseAppPprShellState,
@@ -189,6 +192,37 @@ describe("a Suspense above the body", () => {
       parseAppPprShellState(formatAppPprShellState({ ...base, suspenseAboveBody: true })),
     ).toEqual({ ...base, suspenseAboveBody: true });
     expect(parseAppPprShellState(formatAppPprShellState(base))).toEqual(base);
+  });
+
+  // Ported from Next.js: dynamic-rendering-validation.ts:87, :758-762
+  // (hasSuspenseRegex), which lets a hole with a fallback pass.
+  it("tells a hole with a Suspense fallback from one that blocks the shell", async () => {
+    const bounded = await holeStacks((hole) =>
+      createElement(
+        "html",
+        null,
+        createElement("body", null, createElement(Suspense, null, hole)),
+      ),
+    );
+    expect(bounded.length).toBeGreaterThan(0);
+    expect(bounded.every(isSuspenseBoundedHole)).toBe(true);
+    const blocking = await holeStacks((hole) =>
+      createElement("html", null, createElement("body", null, hole)),
+    );
+    expect(blocking.length).toBeGreaterThan(0);
+    expect(blocking.some(isSuspenseBoundedHole)).toBe(false);
+  });
+
+  it("carries the blocking holes' stacks with the shell's state", () => {
+    const base = { prelude: false, postponed: null, resumeDataCache: null, generated: null };
+    const stacks = ["\n    at Page (app/page.tsx:6:19)\n    at body (<anonymous>)"];
+    expect(
+      parseAppPprShellState(formatAppPprShellState({ ...base, blockingHoleStacks: stacks })),
+    ).toEqual({ ...base, blockingHoleStacks: stacks });
+    // An empty list isn't written.
+    expect(
+      parseAppPprShellState(formatAppPprShellState({ ...base, blockingHoleStacks: [] })),
+    ).toEqual(base);
   });
 });
 

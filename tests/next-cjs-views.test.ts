@@ -14,8 +14,12 @@ import {
 } from "../packages/vinext/src/plugins/next-cjs-views.js";
 
 /** Runs the view module against `ns` and returns its default export. */
-function requireView(entry: string, ns: Record<string, unknown>, environment = "ssr"): Record<string, unknown> {
-  const code = nextCjsViewModule(entry, nextCjsViewShape(entry, environment));
+function requireView(
+  entry: string,
+  ns: Record<string, unknown>,
+  reactServer = false,
+): Record<string, unknown> {
+  const code = nextCjsViewModule(entry, nextCjsViewShape(entry, reactServer));
   const body = code
     .replace(/^import \* as ns from "[^"]+";\n/, "")
     .replace(/export default view;\n$/, "return view;");
@@ -66,7 +70,7 @@ describe("next/* CommonJS views", () => {
     expect(Object.keys(headers).sort()).toEqual(["cookies", "draftMode", "headers"]);
   });
 
-  it("gives next/image, next/og and next/document their exports object, default included", () => {
+  it("gives next/image and next/document their exports object, default included", () => {
     function Image() {}
     const ns = { default: Image, getImageProps: () => {} };
     const view = requireView("image", ns);
@@ -84,15 +88,27 @@ describe("next/* CommonJS views", () => {
     expect("default" in view).toBe(false);
   });
 
+  it("keeps a facade's default object out of an entry without a default (next/constants)", () => {
+    // The public facade of a CommonJS entry exports a default object, the
+    // `module.exports` an ESM import gets from Turbopack; `require()` is the
+    // exports object, without `default` (shims/next/navigation.ts).
+    const PHASE_TEST = "phase-test";
+    const ns = { default: { PHASE_TEST }, PHASE_TEST };
+    const view = requireView("constants", ns);
+    expect(Object.keys(view)).toEqual(["PHASE_TEST"]);
+    expect("default" in view).toBe(false);
+    expect(view.__esModule).toBe(true);
+  });
+
   it("treats Next's \"use client\" entries as objects in the react-server layer", () => {
     function Form() {}
     const ns = { default: Form };
-    expect(typeof requireView("form", ns, "rsc")).toBe("object");
-    expect(requireView("form", { default: function Form2() {} }, "ssr").default).toBeTypeOf(
+    expect(typeof requireView("form", ns, true)).toBe("object");
+    expect(requireView("form", { default: function Form2() {} }, false).default).toBeTypeOf(
       "function",
     );
-    expect(nextCjsViewShape("script", "rsc")).toBe("exports");
-    expect(nextCjsViewShape("link", "rsc")).toBe("interop");
+    expect(nextCjsViewShape("script", true)).toBe("exports");
+    expect(nextCjsViewShape("link", true)).toBe("interop");
   });
 
   it("names only Next's CommonJS entries, with or without .js", () => {

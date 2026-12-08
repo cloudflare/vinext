@@ -58,6 +58,7 @@ ${
     ? `
 export {
   __ensureInstrumentation,
+  __pagesBuildInfo,
   getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,

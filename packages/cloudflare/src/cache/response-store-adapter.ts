@@ -119,6 +119,17 @@ export function responseStoreAdapter(options: ResponseStoreAdapterOptions = {}) 
     data: {
       adapter: fileURLToPath(import.meta.resolve("./response-store-data.runtime.js")),
       ...runtimeOptions,
+      output: {
+        // The build writes the prerendered fallback shells, which
+        // `vinext deploy` seeds through the uploaded version's gateway.
+        // Pages and route responses are the gateway's: `--warm-cache`
+        // fills them.
+        async finalizePrerenderOutput({ serverDir }: { serverDir: string }) {
+          const { finalizeResponseStorePrerenderOutput } =
+            await import("./response-store-prerender-output.js");
+          await finalizeResponseStorePrerenderOutput({ serverDir });
+        },
+      },
     },
   };
 }

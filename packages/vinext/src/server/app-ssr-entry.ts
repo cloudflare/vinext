@@ -40,7 +40,7 @@ import {
   resolveSsrSearchParams,
   startCandidateSearchParamsGate,
 } from "./app-ssr-search-params-gate.js";
-import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import { markDynamicUsage, onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
@@ -121,7 +121,7 @@ import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-diges
 import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
-import { runWithClientSyncIOTracking } from "./app-ssr-sync-io.js";
+import { isClientSyncIOTracked, runWithClientSyncIOTracking } from "./app-ssr-sync-io.js";
 import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
@@ -1255,32 +1255,55 @@ export async function handleSsr(
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
-            // A Cache Components prerender's document, as Next.js's client
-            // prerender: sync IO in a Client Component aborts the render, and
-            // its Suspense boundary renders in the browser.
+            // A Cache Components prerender's document is Next.js's final
+            // client prerender (app-render.tsx, `prerender-client`): React's
+            // static `prerender`, which sync IO in a Client Component halts
+            // (io-utils.tsx:40-56 → abortOnSynchronousPlatformIOAccess). A
+            // halt keeps the prelude and postpones the boundaries still
+            // rendering instead of rendering them in the browser.
             const clientSyncIOController =
-              options?.isStaticGeneration === true && options.waitForAllReady === true
+              options?.isStaticGeneration === true &&
+              options.waitForAllReady === true &&
+              isClientSyncIOTracked()
                 ? new AbortController()
                 : null;
-            const renderDocument = (signal: AbortSignal | undefined) =>
-              runWithStreamedClientReferences(streamedReferences, () =>
-                renderToReadableStream(ssrRoot, {
-                  ...renderOptions,
-                  signal,
-                }),
+            if (clientSyncIOController) {
+              const prerender = await loadStaticPrerender();
+              const result = await runWithClientSyncIOTracking(
+                clientSyncIOController,
+                renderSignal,
+                (signal) =>
+                  runWithStreamedClientReferences(streamedReferences, () =>
+                    prerender(ssrRoot, { ...renderOptions, signal }),
+                  ),
               );
-            streamingHtmlStream = await (clientSyncIOController
-              ? runWithClientSyncIOTracking(clientSyncIOController, renderSignal, renderDocument)
-              : renderDocument(renderSignal));
-            renderComplete = streamingHtmlStream.allReady;
-
-            if (options?.waitForAllReady === true) {
-              await streamingHtmlStream.allReady;
+              // Postponed boundaries make the document a prelude, which only
+              // the shell render stores with its postponed state: the page is
+              // dynamic here, as a request API read in SSR makes it, and the
+              // lifecycle prerenders its shell instead.
+              if (clientSyncIOController.signal.aborted || result.postponed !== null) {
+                markDynamicUsage();
+              }
+              htmlStream = result.prelude;
             } else {
-              shouldDelayInitialHtmlPull = true;
-            }
+              streamingHtmlStream = await runWithStreamedClientReferences(
+                streamedReferences,
+                () =>
+                  renderToReadableStream(ssrRoot, {
+                    ...renderOptions,
+                    signal: renderSignal,
+                  }),
+              );
+              renderComplete = streamingHtmlStream.allReady;
 
-            htmlStream = streamingHtmlStream;
+              if (options?.waitForAllReady === true) {
+                await streamingHtmlStream.allReady;
+              } else {
+                shouldDelayInitialHtmlPull = true;
+              }
+
+              htmlStream = streamingHtmlStream;
+            }
           } catch (error) {
             void streamingHtmlStream?.cancel().catch(() => {});
             let caughtRoot = prepareCaughtNotFoundRoot(error);

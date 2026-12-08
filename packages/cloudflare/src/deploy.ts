@@ -127,6 +127,10 @@ import {
   writeBuildOutputSkewProtectionVar,
 } from "./skew-protection.js";
 import { readKvPrerenderOutput, uploadKvPrerenderOutput } from "./cache/kv-prerender-output.js";
+import {
+  readResponseStorePrerenderOutput,
+  uploadResponseStorePrerenderOutput,
+} from "./cache/response-store-prerender-output.js";
 import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
@@ -904,6 +908,44 @@ async function uploadPrerenderedKvEntries(
   }
 }
 
+/** Seeds one uploaded version, reached at `targetUrl` with `headers`. */
+type UploadedVersionSeeder = (target: { targetUrl: string; headers?: HeadersInit }) => Promise<void>;
+
+/**
+ * The seeder for the fallback shells a Response Store data cache's prerender
+ * output left, or undefined when it left none. The deploy can't write a
+ * Response Store from Node, so it sends them to the uploaded version's
+ * gateway, which answers only this build's prerender secret. A failure leaves
+ * those shells to render on their first request, which is what they did
+ * before, so it warns instead of failing the deploy.
+ */
+export function createResponseStoreSeeder(
+  root: string,
+  serverDir: string,
+  upload: typeof uploadResponseStorePrerenderOutput = uploadResponseStorePrerenderOutput,
+): UploadedVersionSeeder | undefined {
+  const output = readResponseStorePrerenderOutput(serverDir);
+  if (!output) return undefined;
+  return async ({ targetUrl, headers }) => {
+    console.log(
+      `\n  Seeding ${output.entries} prerendered fallback shell${output.entries === 1 ? "" : "s"} into the Response Store...`,
+    );
+    try {
+      const written = await upload(output, {
+        targetUrl,
+        headers,
+        secret: readPrerenderSecret(root, serverDir),
+      });
+      console.log(`  Seeded ${written} entr${written === 1 ? "y" : "ies"} into the Response Store.`);
+    } catch (error) {
+      console.warn(
+        `\n  Warning: could not seed the prerendered fallback shells into the Response Store (${formatUnknownError(error)}).` +
+          "\n  They render on their first request instead.",
+      );
+    }
+  };
+}
+
 export function resolveDeploymentTool(root: string): DeploymentTool {
   return fs.existsSync(path.join(root, "cloudflare.config.ts")) ? "cf" : "wrangler";
 }
@@ -1334,6 +1376,12 @@ type CdnWarmDeployOptions = Pick<
     }) => Promise<PrerenderWarmPlan>;
     /** Narrow the final warm requests without changing discovery or probe metadata. */
     selectWarmPlan?: (plan: PrerenderWarmPlan) => PrerenderWarmPlan;
+    /**
+     * Seed the uploaded version's caches before it is warmed: through its
+     * version override while staged, or at the production URL when it
+     * couldn't be staged. Called once; it handles its own failures.
+     */
+    seedUploadedVersion?: UploadedVersionSeeder;
   };
 
 type DeploymentControlPlaneOptions = Pick<
@@ -1644,6 +1692,7 @@ async function deployUploadedVersionWithCdnWarmup(
         remainingWarmPlan.loadingShellPaths.length
       : 1;
   let triggersApplied = options.triggersAlreadyApplied === true;
+  let uploadedVersionSeeded = false;
 
   function applyTriggers(): void {
     if (triggersApplied) return;
@@ -1687,6 +1736,10 @@ async function deployUploadedVersionWithCdnWarmup(
     if (targetUrl && versionHeaders) {
       const headers = withWarmCacheRequestHeaders(options.warmCdnHeaders, versionHeaders);
       try {
+        if (options.seedUploadedVersion && !uploadedVersionSeeded) {
+          uploadedVersionSeeded = true;
+          await options.seedUploadedVersion({ targetUrl, headers });
+        }
         if (!warmPlanDiscovered) {
           console.log("  CDN warmup: discovering paths from the staged Worker version...");
           await discoverWarmPlan(targetUrl, headers);
@@ -1948,6 +2001,14 @@ async function deployUploadedVersionWithCdnWarmup(
   }
   let postPromotionTargetUrl =
     resolveCdnWarmupTargetUrl(root, triggersDeployedUrl, options) ?? deployed.deployedUrl;
+  // A version that couldn't be staged is seeded once it serves.
+  if (options.seedUploadedVersion && !uploadedVersionSeeded && postPromotionTargetUrl) {
+    uploadedVersionSeeded = true;
+    await options.seedUploadedVersion({
+      targetUrl: postPromotionTargetUrl,
+      headers: withWarmCacheRequestHeaders(options.warmCdnHeaders),
+    });
+  }
   if (!warmPlanDiscovered && postPromotionTargetUrl) {
     try {
       console.log("  CDN warmup: discovering paths from the promoted Worker version...");

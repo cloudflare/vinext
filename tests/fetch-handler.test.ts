@@ -244,7 +244,7 @@ describe("unified Worker fetch handler", () => {
         fs.writeFileSync(path.join(root, file), source);
 
         await expect(loadVirtualModule(root, "virtual:vinext-request-stage")).resolves.toBe(
-          `export { handleRequestStage } from ${JSON.stringify(resolveRuntimeEntryModule(requestEntry))};\n`,
+          `export { handleRequestStage, requestStagePrerenderSecret } from ${JSON.stringify(resolveRuntimeEntryModule(requestEntry))};\n`,
         );
         await expect(loadVirtualModule(root, "virtual:vinext-response-stage")).resolves.toBe(
           `export * from ${JSON.stringify(resolveRuntimeEntryModule(responseEntry))};\n`,
