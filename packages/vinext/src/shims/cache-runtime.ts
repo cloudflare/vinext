@@ -58,6 +58,7 @@ import {
   isInsideUnifiedScope,
   getRequestContext,
   runWithUnifiedStateMutation,
+  type UnifiedRequestContext,
 } from "./unified-request-context.js";
 import { isDraftModeEnabled, markDynamicUsage, peekDynamicUsage } from "./headers.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
@@ -85,7 +86,13 @@ import {
   recordRouteCacheabilityProbeBailout,
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
-import { UseCacheTimeoutError } from "./internal/use-cache-errors.js";
+import { UseCacheDeadlockError, UseCacheTimeoutError } from "./internal/use-cache-errors.js";
+import {
+  getUseCacheProbe,
+  isInsideUseCacheProbeScope,
+  USE_CACHE_PROBE_IDLE_MS,
+  USE_CACHE_PROBE_MIN_BUDGET_MS,
+} from "./internal/use-cache-probe.js";
 import {
   makeHangingPromise,
   suppressHangingPromiseAbortRejections,
@@ -369,8 +376,9 @@ function uint8ToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
 async function serializeCacheResult<TResult>(
   result: PromiseLike<TResult>,
   rsc: RscModule,
-  fillSignal?: AbortSignal,
+  fillWatch?: UseCacheFillWatch,
 ): Promise<SerializedCacheResult<TResult>> {
+  const fillSignal = fillWatch?.signal;
   let serializationError: { value: unknown } | undefined;
   // A fallback shell aborts its renders once caches are ready. A lazy
   // component here can still be suspended on fallback params, and Flight
@@ -387,7 +395,18 @@ async function serializeCacheResult<TResult>(
         ? AbortSignal.any([shellSignal, fillSignal])
         : (shellSignal ?? fillSignal),
   });
-  const [returnStream, savedStream] = stream.tee();
+  // Each chunk is progress: the deadlock probe waits for the fill to go idle.
+  const observedStream = fillWatch
+    ? stream.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            fillWatch.onProgress();
+            controller.enqueue(chunk);
+          },
+        }),
+      )
+    : stream;
+  const [returnStream, savedStream] = observedStream.tee();
 
   try {
     // Decode the value that the caller receives from the same Flight stream
@@ -973,7 +992,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
       if (isDev || isDraftModeEnabled()) {
-        return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
+        // A dev fill can be probed for a deadlock: the probe replays this
+        // call by its server reference and encoded arguments.
+        const probeTarget =
+          isDev && options.serverReferenceId
+            ? { referenceId: options.serverReferenceId, args: flightArguments }
+            : undefined;
+        return (
+          await executeWithContext(callFn, callArgs, cacheVariant, rsc, undefined, probeTarget)
+        ).result;
       }
 
       // Shared cache ("use cache" / "use cache: remote")
@@ -1075,7 +1102,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             callFn,
             callArgs,
             cacheVariant,
-            (value, _context, signal) => serializeCacheResult(value, rsc, signal),
+            (value, _context, fillWatch) => serializeCacheResult(value, rsc, fillWatch),
             propagate ? omitFromShell : undefined,
           );
 
@@ -1438,6 +1465,7 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   variant: string,
   rsc: RscModule,
   omitFromShell?: (life: CacheLifeConfig) => boolean,
+  probeTarget?: UseCacheProbeTarget,
 ): Promise<{
   isOmittedFromShell: boolean;
   result: Awaited<ReturnType<T>>;
@@ -1451,8 +1479,9 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
     fn,
     args,
     variant,
-    (value, _context, signal) => serializeCacheResult(value, rsc, signal),
+    (value, _context, fillWatch) => serializeCacheResult(value, rsc, fillWatch),
     omitFromShell,
+    probeTarget,
   );
   // A cache left out of a shell doesn't count toward its lifetime (see
   // `runCachedFunctionWithContext`). Otherwise, as on the shared MISS path, the
@@ -1470,7 +1499,38 @@ type UseCacheFillTimeout = {
   ms: number;
   /** Built where the cache is called, like Next.js, so its stack points there. */
   error: UseCacheTimeoutError;
+  /** Present only where the deadlock probe may run: a dev request. */
+  deadlockError?: UseCacheDeadlockError;
 };
+
+/** What the deadlock probe needs to run a fill's call again. */
+type UseCacheProbeTarget = {
+  referenceId: string;
+  args: CacheFlightArguments;
+};
+
+/**
+ * Watches one timed fill: aborting stops its Flight render, and each chunk
+ * that render emits is progress, which the deadlock probe waits to stop.
+ */
+class UseCacheFillWatch {
+  readonly abortController = new AbortController();
+  lastProgressAt = performance.now();
+  private progressListener: (() => void) | undefined;
+
+  get signal(): AbortSignal {
+    return this.abortController.signal;
+  }
+
+  onProgress(): void {
+    this.lastProgressAt = performance.now();
+    this.progressListener?.();
+  }
+
+  setProgressListener(listener: (() => void) | undefined): void {
+    this.progressListener = listener;
+  }
+}
 
 function readTimeoutSeconds(raw: string | undefined, fallback: number): number {
   const seconds = raw === undefined ? Number.NaN : Number(raw);
@@ -1492,14 +1552,18 @@ function readTimeoutSeconds(raw: string | undefined, fallback: number): number {
  *   (such as a cache behind `await connection()`). vinext has no stages, so
  *   it skips a read made after the request already used dynamic data.
  * - Production requests, like Next.js's, have no fill timeout.
+ * - A call the deadlock probe replays is not timed: the probe has its own
+ *   budget, and the outer fill's timeout still applies.
  */
 function getUseCacheFillTimeout(
   outerWorkUnit: ReturnType<typeof workUnitAsyncStorage.getStore>,
 ): UseCacheFillTimeout | null {
+  if (isInsideUseCacheProbeScope()) return null;
   const pageTimeout = readTimeoutSeconds(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT, 60);
   const fillTimeout = readTimeoutSeconds(process.env.__VINEXT_USE_CACHE_TIMEOUT, pageTimeout * 0.9);
   let seconds: number;
   let route: string | undefined;
+  let isDevRequest = false;
   if (outerWorkUnit?.type === "prerender" || outerWorkUnit?.type === "prerender-runtime") {
     seconds = Math.min(fillTimeout, pageTimeout * 0.9);
     route = outerWorkUnit.route;
@@ -1510,45 +1574,153 @@ function getUseCacheFillTimeout(
     !peekDynamicUsage()
   ) {
     seconds = fillTimeout;
+    isDevRequest = true;
   } else {
     return null;
   }
   const error = new UseCacheTimeoutError(route);
+  const deadlockError = isDevRequest ? new UseCacheDeadlockError(route) : undefined;
   if (typeof Error.captureStackTrace === "function") {
     Error.captureStackTrace(error, runCachedFunctionWithContext);
+    if (deadlockError) Error.captureStackTrace(deadlockError, runCachedFunctionWithContext);
   }
-  return { ms: seconds * 1000, error };
+  return { ms: seconds * 1000, error, deadlockError };
 }
 
 /**
- * Settle with `fill`, or reject with the timeout error once the fill has been
- * pending for `timeout.ms`. The abort also stops the fill's Flight render. Like
- * Next.js's `workStore.invalidDynamicUsageError`, the error is recorded on the
- * request so a user `try`/`catch` around the call can't hide it.
+ * Settle with `fill`, or reject once the fill has been pending for
+ * `timeout.ms`, or as soon as the deadlock probe shows it can't finish. The
+ * abort also stops the fill's Flight render. Like Next.js's
+ * `workStore.invalidDynamicUsageError`, the error is recorded on the request
+ * so a user `try`/`catch` around the call can't hide it.
  */
 function raceUseCacheFillTimeout<T>(
   fill: Promise<T>,
   timeout: UseCacheFillTimeout,
-  abortController: AbortController,
+  watch: UseCacheFillWatch,
+  probeTarget: UseCacheProbeTarget | undefined,
 ): Promise<T> {
   const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
+  const deadline = performance.now() + timeout.ms;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (requestContext) recordInvalidDynamicUsageError(requestContext, timeout.error);
-      abortController.abort(timeout.error);
-      reject(timeout.error);
-    }, timeout.ms);
+    let settled = false;
+    let stopProbe: (() => void) | undefined;
+    const finish = () => {
+      settled = true;
+      clearTimeout(timer);
+      stopProbe?.();
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      finish();
+      if (requestContext) recordInvalidDynamicUsageError(requestContext, error);
+      watch.abortController.abort(error);
+      reject(error);
+    };
+    const timer = setTimeout(() => fail(timeout.error), timeout.ms);
+    const deadlockError = timeout.deadlockError;
+    if (deadlockError && probeTarget && requestContext) {
+      stopProbe = scheduleUseCacheProbe({
+        deadline,
+        watch,
+        target: probeTarget,
+        requestContext,
+        onDeadlock: () => fail(deadlockError),
+      });
+    }
     fill.then(
       (value) => {
-        clearTimeout(timer);
+        if (settled) return;
+        finish();
         resolve(value);
       },
       (error: unknown) => {
-        clearTimeout(timer);
+        if (settled) return;
+        finish();
         reject(error);
       },
     );
   });
+}
+
+/**
+ * Probe a dev fill that has gone idle, ported from Next.js's
+ * `setupProbeScheduler` (use-cache-probe-scheduler.ts). After
+ * `USE_CACHE_PROBE_IDLE_MS` without a Flight chunk, the dev server runs the
+ * same call in a fresh module scope (see `shims/internal/use-cache-probe.ts`).
+ * If it completes there while the fill is still idle, the fill is waiting on
+ * state it shares with the outer render, and fails with
+ * `UseCacheDeadlockError` instead of waiting out the timeout. Skipped when no
+ * probe is installed (production, Workers) or when the deadline leaves no
+ * room for the idle wait plus `USE_CACHE_PROBE_MIN_BUDGET_MS`. Returns a stop
+ * function.
+ */
+function scheduleUseCacheProbe(options: {
+  deadline: number;
+  watch: UseCacheFillWatch;
+  target: UseCacheProbeTarget;
+  requestContext: UnifiedRequestContext;
+  onDeadlock: () => void;
+}): () => void {
+  const { deadline, watch, target, requestContext, onDeadlock } = options;
+  const probe = getUseCacheProbe();
+  if (
+    !probe ||
+    deadline - performance.now() < USE_CACHE_PROBE_IDLE_MS + USE_CACHE_PROBE_MIN_BUDGET_MS
+  ) {
+    return () => {};
+  }
+  let stopped = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const startProbe = () => {
+    const startedAtProgress = watch.lastProgressAt;
+    // The remaining budget, less a second so the probe gives up before the
+    // fill's own timeout fires.
+    const timeoutMs = deadline - performance.now() - 1_000;
+    probe({
+      referenceId: target.referenceId,
+      args: target.args,
+      headersContext: requestContext.headersContext,
+      draftModeCookieHeader: requestContext.draftModeCookieHeader,
+      rootParams: requestContext.rootParams,
+      timeoutMs,
+    }).then(
+      (completed) => {
+        // Chunks arrived while the probe ran: the fill is moving after all.
+        if (completed && !stopped && watch.lastProgressAt === startedAtProgress) onDeadlock();
+      },
+      () => {
+        // An inconclusive probe leaves the fill to its timeout.
+      },
+    );
+  };
+
+  const scheduleAfterIdle = () => {
+    if (idleTimer !== undefined || stopped) return;
+    const now = performance.now();
+    const wait = Math.max(0, USE_CACHE_PROBE_IDLE_MS - (now - watch.lastProgressAt));
+    // A late chunk must not schedule a probe the timeout would cut short.
+    if (deadline - now < wait + USE_CACHE_PROBE_MIN_BUDGET_MS) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      if (stopped) return;
+      if (performance.now() - watch.lastProgressAt < USE_CACHE_PROBE_IDLE_MS) {
+        scheduleAfterIdle();
+        return;
+      }
+      startProbe();
+    }, wait);
+  };
+
+  watch.setProgressListener(scheduleAfterIdle);
+  scheduleAfterIdle();
+  return () => {
+    stopped = true;
+    watch.setProgressListener(undefined);
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    idleTimer = undefined;
+  };
 }
 
 /**
@@ -1601,9 +1773,10 @@ async function runCachedFunctionWithContext<
   collectResult?: (
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
-    fillSignal?: AbortSignal,
+    fillWatch?: UseCacheFillWatch,
   ) => Promise<TCollected>,
   omitFromShell?: (life: CacheLifeConfig) => boolean,
+  probeTarget?: UseCacheProbeTarget,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -1650,7 +1823,7 @@ async function runCachedFunctionWithContext<
   // Only the outermost fill is timed: a stalled nested cache stalls its parent,
   // whose timer reports it.
   const fillTimeout = parentCtx ? null : getUseCacheFillTimeout(workUnitAsyncStorage.getStore());
-  const fillAbortController = fillTimeout ? new AbortController() : undefined;
+  const fillWatch = fillTimeout ? new UseCacheFillWatch() : undefined;
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
   let isOmittedFromShell = false;
@@ -1671,13 +1844,13 @@ async function runCachedFunctionWithContext<
               onRejected,
             ),
         };
-        collectedResult = await collectResult(lazyValue, ctx, fillAbortController?.signal);
+        collectedResult = await collectResult(lazyValue, ctx, fillWatch);
         return await lazyValue;
       }),
     );
     result =
-      fillTimeout && fillAbortController
-        ? await raceUseCacheFillTimeout(fill, fillTimeout, fillAbortController)
+      fillTimeout && fillWatch
+        ? await raceUseCacheFillTimeout(fill, fillTimeout, fillWatch, probeTarget)
         : await fill;
   } finally {
     // Sequencing invariant: this must run after `fn(...args)` settles. By

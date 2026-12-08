@@ -87,6 +87,12 @@ import { rewriteOutputRootExternals } from "./build/output-root-externals.js";
 import { installSocketErrorBackstop } from "./server/socket-error-backstop.js";
 import { shouldInvalidateAppRouteFile } from "./server/dev-route-files.js";
 import { createDirectRunner } from "./server/dev-module-runner.js";
+import { createDevUseCacheProbe } from "./server/dev-use-cache-probe.js";
+import {
+  getUseCacheProbe,
+  setUseCacheProbe,
+  type UseCacheProbe,
+} from "vinext/shims/internal/use-cache-probe";
 import {
   generateAppRequestRscEntry,
   generateAppResponseRscEntry,
@@ -3370,6 +3376,34 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         });
       },
     },
+    (() => {
+      // ── Dev "use cache" deadlock probe (#1126) ────────────────────────
+      // A dev fill idle for ten seconds is run again in a fresh module scope;
+      // if it completes there, it fails with UseCacheDeadlockError. Needs the
+      // RSC environment in this process: workerd (Cloudflare) and Nitro dev
+      // keep it elsewhere, and there the fill timeout alone applies.
+      let installedProbe: UseCacheProbe | undefined;
+      const uninstall = () => {
+        if (installedProbe && getUseCacheProbe() === installedProbe) setUseCacheProbe(undefined);
+        installedProbe = undefined;
+      };
+      return {
+        name: "vinext:dev-use-cache-probe",
+        apply: "serve",
+        configureServer(server) {
+          if (!hasAppDir || hasCloudflarePlugin || hasNitroPlugin) return;
+          const rscEnvironment = server.environments.rsc;
+          if (!rscEnvironment || !isRunnableDevEnvironment(rscEnvironment)) return;
+          installedProbe = createDevUseCacheProbe(
+            rscEnvironment,
+            resolveShimModulePath(_shimsDir, "internal/use-cache-probe-entry"),
+          );
+          setUseCacheProbe(installedProbe);
+          server.httpServer?.once("close", uninstall);
+        },
+        buildEnd: uninstall,
+      } satisfies Plugin;
+    })(),
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
