@@ -295,6 +295,7 @@ import {
   createRscClientReferenceLoadersPlugin,
 } from "./plugins/rsc-client-reference-loaders.js";
 import { createRscReferenceValidationNormalizerPlugin } from "./plugins/rsc-reference-validation-normalizer.js";
+import { createCommonJsUseClientPlugins } from "./plugins/cjs-use-client.js";
 import { createScanBuildCssPlugin } from "./plugins/scan-build-css.js";
 import {
   createInstrumentationClientTransformPlugin,
@@ -10785,6 +10786,8 @@ export const loadServerActionClient = ${
   }
   if (rscPluginPromise) {
     plugins.push(createRscReferenceValidationNormalizerPlugin());
+    // "use client" modules compiled to CommonJS — see src/plugins/cjs-use-client.ts.
+    plugins.push(...createCommonJsUseClientPlugins());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
         onClientReferenceModules(modules) {
