@@ -12,6 +12,11 @@ import {
   runWithFlightWorkQueue,
 } from "../packages/vinext/src/shims/internal/flight-scheduler.js";
 import { runStagesSettlingOutput } from "../packages/vinext/src/server/app-runtime-prerender-stages.js";
+import { createStagedNavigationRender } from "../packages/vinext/src/server/app-page-render.js";
+import { isFlightSchedulerPatched } from "../packages/vinext/src/shims/internal/flight-scheduler.js";
+import { RenderStage } from "../packages/vinext/src/shims/internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
 
 const g = globalThis as unknown as Record<PropertyKey, unknown>;
 const PATCHED_KEY = Symbol.for(FLIGHT_SCHEDULER_PATCHED_BUILDS_KEY);
@@ -28,6 +33,50 @@ const FAKE_FLIGHT_BUILD = [
 ].join("\n");
 
 const FAKE_ID = "/x/node_modules/react-server-dom-webpack/cjs/react-server-dom-webpack-server.edge.production.js";
+
+const vinextRequire = createRequire(path.resolve("packages/vinext/package.json"));
+
+/** The Flight server builds @vitejs/plugin-rsc vendors, which the transform rewrites. */
+function vendoredFlightBuildPath(runtime: "edge" | "node", flavor: "production" | "development") {
+  const vendor = path.join(
+    path.dirname(vinextRequire.resolve("@vitejs/plugin-rsc/package.json")),
+    "dist/vendor/react-server-dom/cjs",
+  );
+  return path.join(vendor, `react-server-dom-webpack-server.${runtime}.${flavor}.js`);
+}
+
+function evaluateCommonJs(code: string, requireMap: Record<string, unknown>): Record<string, unknown> {
+  const module = { exports: {} as Record<string, unknown> };
+  const require = (id: string) => {
+    if (!(id in requireMap)) throw new Error(`Unexpected require("${id}")`);
+    return requireMap[id];
+  };
+  new Function("exports", "require", "module", code)(module.exports, require, module);
+  return module.exports;
+}
+
+type FlightEdgeBuild = {
+  renderToReadableStream(model: unknown, webpackMap: unknown): ReadableStream<Uint8Array>;
+};
+
+/**
+ * The real vendored Flight edge build, rewritten by vinext:flight-scheduler,
+ * on React's react-server builds, as the RSC environment loads it.
+ */
+function loadRewrittenFlightEdgeBuild(): FlightEdgeBuild {
+  const packageDir = (name: string) =>
+    path.dirname(vinextRequire.resolve(`${name}/package.json`));
+  const load = (file: string, requireMap: Record<string, unknown>) =>
+    evaluateCommonJs(readFileSync(file, "utf8"), requireMap);
+  const react = load(path.join(packageDir("react"), "cjs/react.react-server.production.js"), {});
+  const reactDom = load(
+    path.join(packageDir("react-dom"), "cjs/react-dom.react-server.production.js"),
+    { react },
+  );
+  const id = vendoredFlightBuildPath("edge", "production");
+  const code = rewriteFlightServerScheduling(readFileSync(id, "utf8"), id)!;
+  return evaluateCommonJs(code, { react, "react-dom": reactDom }) as unknown as FlightEdgeBuild;
+}
 
 function nextTask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -79,14 +128,9 @@ describe("rewriteFlightServerScheduling", () => {
   });
 
   it("rewrites every published Flight server build once per site", () => {
-    const require = createRequire(path.resolve("packages/vinext/package.json"));
-    const vendor = path.join(
-      path.dirname(require.resolve("@vitejs/plugin-rsc/package.json")),
-      "dist/vendor/react-server-dom/cjs",
-    );
-    for (const runtime of ["edge", "node"]) {
-      for (const flavor of ["production", "development"]) {
-        const id = path.join(vendor, `react-server-dom-webpack-server.${runtime}.${flavor}.js`);
+    for (const runtime of ["edge", "node"] as const) {
+      for (const flavor of ["production", "development"] as const) {
+        const id = vendoredFlightBuildPath(runtime, flavor);
         const code = rewriteFlightServerScheduling(readFileSync(id, "utf8"), id)!;
         expect(code.match(/__vinext_scheduleFlightWork\((?:setTimeout|setImmediate),/g)).toHaveLength(2);
         // Still valid JavaScript.
@@ -233,5 +277,61 @@ describe("runStagesSettlingOutput with a rewritten Flight build", () => {
       },
     );
     expect(log).toEqual(["work after fill", "stage 2"]);
+  });
+});
+
+describe("staged navigation on a rewritten Flight build", () => {
+  // Next.js's countShellAndStaticStageBytes (app-render.tsx:1101-1106) counts
+  // the rows its Node Flight flushes inside each stage's task. With the
+  // rewritten build, the stages drain Flight's own work exactly, so each row
+  // counts in the stage that released it.
+  it("counts the shell and static stage rows Flight wrote in their stages, like Next.js", async () => {
+    const flight = loadRewrittenFlightEdgeBuild();
+    expect(isFlightSchedulerPatched()).toBe(true);
+
+    const renderStaged = async (withSyncIO: boolean) => {
+      const staged = createStagedNavigationRender([], false, null);
+      const stream = await runInWorkStoreScope(() =>
+        staged.render(() => {
+          const store = workUnitAsyncStorage.getStore();
+          const stages = store?.type === "request" ? store.stagedRendering : null;
+          if (!stages) throw new Error("not a staged render");
+          return flight.renderToReadableStream(
+            {
+              shell: "shell",
+              static: stages.waitForStage(RenderStage.Static).then(() => {
+                if (withSyncIO) Date.now();
+                return "static";
+              }),
+              dynamic: stages.waitForStage(RenderStage.Dynamic).then(() => "dynamic"),
+            },
+            {},
+          );
+        }),
+      );
+      const text = await new Response(stream).text();
+      return {
+        text,
+        shell: await staged.shellByteLength,
+        static: await staged.staticStageByteLength,
+      };
+    };
+
+    const rowEnd = (text: string, at: number) => text.indexOf("\n", at) + 1;
+    const staged = await renderStaged(false);
+    // The model's row, then the static promise's, then the dynamic one's.
+    const shellEnd = rowEnd(staged.text, 0);
+    // The resolved row is `<id>:"static"`; the model row only has the key.
+    const staticEnd = rowEnd(staged.text, staged.text.indexOf(':"static"'));
+    expect(shellEnd).toBeGreaterThan(0);
+    expect(staticEnd).toBeGreaterThan(shellEnd);
+    expect(staged.text.length).toBeGreaterThan(staticEnd);
+    expect(staged.shell).toBe(shellEnd);
+    expect(staged.static).toBe(staticEnd);
+
+    // Sync IO in the static stage ends it: its row is dynamic.
+    const interrupted = await renderStaged(true);
+    expect(interrupted.shell).toBe(rowEnd(interrupted.text, 0));
+    expect(interrupted.static).toBe(interrupted.shell);
   });
 });

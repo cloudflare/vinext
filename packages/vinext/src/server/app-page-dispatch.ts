@@ -111,6 +111,7 @@ import {
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
 import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
+import type { AppPageDevShellReplay } from "./app-page-dev-staged-render.js";
 import { failedPrerenderResponse, readAppPageConditionalRequest } from "./app-page-etag.js";
 import {
   consumeAppPageRenderObservationState,
@@ -690,6 +691,12 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     varyParams?: Set<string>;
   };
   pprRuntime?: AppPagePprRuntime<TRoute>;
+  /**
+   * Set by dispatch for a dev document whose static shell it validates: the
+   * render hands it what replays its Flight output (app-page-render.ts
+   * `devShellValidation`).
+   */
+  onDevShellReplay?: (replay: AppPageDevShellReplay) => void;
   /**
    * Set of concrete URL paths that were pre-rendered at build time for this
    * route. When the exact cache entry for a known pregenerated path is absent

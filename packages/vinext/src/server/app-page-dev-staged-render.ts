@@ -59,6 +59,17 @@ export type DevStagedDocumentRender = {
   chunks: Promise<AccumulatedStreamChunks | null>;
 };
 
+/** What a dev document's render hands its shell validation. */
+export type AppPageDevShellReplay = {
+  /** The render's Flight chunks by stage, null when the render failed. */
+  chunks: Promise<AccumulatedStreamChunks | null>;
+  /** Render the document's HTML from a Flight stream, as `renderDevShellStage` needs. */
+  renderHtml: (
+    rscStream: ReadableStream<Uint8Array>,
+    isServerPartial: boolean,
+  ) => Promise<AppSsrRenderResult>;
+};
+
 /** The stages a dev document renders in, as Next.js's dev render. */
 const DEV_DOCUMENT_STAGES: readonly AdvanceableRenderStage[] = [
   RenderStage.PrefetchStatic,

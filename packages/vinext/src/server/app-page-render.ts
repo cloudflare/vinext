@@ -51,6 +51,10 @@ import {
   getRuntimePrerenderMode,
   runStagesSettlingOutput,
 } from "./app-runtime-prerender-stages.js";
+import {
+  createDevStagedDocumentRender,
+  type AppPageDevShellReplay,
+} from "./app-page-dev-staged-render.js";
 import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
 import { internalServerErrorResponse } from "./http-error-responses.js";
@@ -816,7 +820,7 @@ export function createRuntimePayloadMetadata(
  * Static stage is what the client may cache, so the payload carries its byte
  * count, counted on the Flight bytes before any response framing.
  */
-function createStagedNavigationRender(
+export function createStagedNavigationRender(
   fallbackParamNames: readonly string[],
   partialPrefetching: boolean,
   renderEmbeddedRuntimePrefetch: (() => Promise<Response | null>) | null,
@@ -1108,6 +1112,15 @@ async function renderAppPageLifecycleImpl(
           options.renderEmbeddedRuntimePrefetch ?? null,
         )
       : null;
+  // A dev document whose shell is validated renders in stages too, keeping
+  // each stage's Flight output for the validation to replay.
+  const devStagedRender =
+    options.devShellValidation &&
+    !stagedNavigation &&
+    !options.pprFallbackShellSignal &&
+    !options.isRscRequest
+      ? createDevStagedDocumentRender(options.devShellValidation.partialPrefetching)
+      : null;
   // A runtime prefetch renders in stages, as Next.js's
   // finalRuntimeServerPrerender (app-render.tsx:1913-2043, v16.4.6), for its
   // `w` and `a`. The shell's abort waits for the final stage.
@@ -1338,6 +1351,14 @@ async function renderAppPageLifecycleImpl(
 
     if (stagedNavigation) {
       return stagedNavigation.render(() =>
+        options.renderToReadableStream(outgoingElement, {
+          onError: rscErrorTracker.onRenderError,
+        }),
+      );
+    }
+
+    if (devStagedRender) {
+      return devStagedRender.render(() =>
         options.renderToReadableStream(outgoingElement, {
           onError: rscErrorTracker.onRenderError,
         }),
@@ -2250,6 +2271,31 @@ async function renderAppPageLifecycleImpl(
         staticGenerationStatus.capture(error);
         return baseOnSsrError(error, requestInfo, errorContext);
       };
+      if (devStagedRender && options.devShellValidation) {
+        // The validation's shells render this document again from its own
+        // Flight bytes, with what this render rendered it with. Their errors
+        // are the validation's to read, not the request's.
+        const navigationContext = options.getNavigationContext();
+        options.devShellValidation.onReplay({
+          chunks: devStagedRender.chunks,
+          renderHtml: (rscStream, isServerPartial) =>
+            renderAppPageHtmlStream({
+              fontData,
+              navigationContext,
+              basePath: options.basePath,
+              rootParams: options.rootParams,
+              preloadRoutePattern: options.routePattern,
+              scriptNonce: options.scriptNonce,
+              reactMaxHeadersLength: 0,
+              rscStream,
+              ssrHandler,
+              pprFallbackShellSignal: new AbortController().signal,
+              isPprFallbackShellPartial: () => isServerPartial,
+              fallbackToErrorDocumentOnShellError: false,
+              onSsrError: () => undefined,
+            }),
+        });
+      }
       return renderAppPageHtmlStream({
         capturedRscDataRef,
         getInitialNavigationCacheMetadata: () =>
