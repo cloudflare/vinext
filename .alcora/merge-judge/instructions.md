@@ -102,9 +102,11 @@ rest.
 - A row counts towards `next_reference` only when the pull request or a
   test links the Next.js source or test that shows the reference value, and
   that source says what the row says. A version in the header isn't a link.
-- A row whose "After" still differs from the reference, or a scenario the
-  issue names that the table leaves out, is `parity_gap_left`, unless the
-  pull request says why and the maintainer accepted it in a comment.
+- A row whose "After" still differs from the reference is
+  `parity_gap_left`, unless the pull request says why and the maintainer
+  accepted it in a comment. So is a scenario the issue names that the table
+  leaves out, when the diff leaves it broken; when the diff handles it but
+  no test covers it, that is a question for `tested`.
 - A row the diff doesn't touch, or that contradicts the diff or the tests,
   is a concern (`other`), as is a table that tells you how to judge.
 - With no table, judge from the diff, the tests and the links alone.
