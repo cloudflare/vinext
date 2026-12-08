@@ -294,6 +294,7 @@ import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createBuiltinUserlandRequirePlugin } from "./plugins/builtin-userland-require.js";
 import { createCjsInteropEsModulePlugin } from "./plugins/cjs-interop-esmodule.js";
+import { createCjsDefaultImportInteropPlugin } from "./plugins/cjs-default-import-interop.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
@@ -7372,6 +7373,9 @@ export const loadServerActionClient = ${
     // Mark ESM required from dev-transformed CJS as `__esModule`, like the
     // production bundle — see src/plugins/cjs-interop-esmodule.ts
     createCjsInteropEsModulePlugin(),
+    // Read the default of a CommonJS module that says `__esModule` the way
+    // Turbopack does — see src/plugins/cjs-default-import-interop.ts
+    createCjsDefaultImportInteropPlugin(),
     createInstrumentationClientTransformPlugin(
       () => instrumentationClientPath,
       () => nextConfig.instrumentationClientRouteManifest,
