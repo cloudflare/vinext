@@ -160,11 +160,12 @@ describe("getDevShellDisallowedReasons", () => {
 
   describe("metadata and viewport", () => {
     it("reports a viewport hole with generateViewport()'s message", () => {
-      const [error] = reasons(shell({ prelude: "full", holes: [VIEWPORT_HOLE] }));
+      // Nothing streams before the head, so a viewport hole empties the shell.
+      const [error] = reasons(shell({ prelude: "empty", holes: [VIEWPORT_HOLE] }));
       expect(error.message).toMatch(
         /^Route "\/blocking-page-below-static": Next\.js encountered uncached data in `generateViewport\(\)`\./,
       );
-      const [runtime] = reasons(shell({ prelude: "full", holes: [VIEWPORT_HOLE] }), {
+      const [runtime] = reasons(shell({ prelude: "empty", holes: [VIEWPORT_HOLE] }), {
         stage: RenderStage.Static,
       });
       expect(runtime.message).toContain("encountered runtime data in `generateViewport()`");
@@ -493,20 +494,27 @@ describe("dimmed console output", () => {
   });
 
   it("dims a log inside the validation, and not one outside it", async () => {
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const original = console.log;
+    const installedKey = Symbol.for("vinext.console-dim.installed");
+    const globals = globalThis as unknown as Record<symbol, boolean | undefined>;
+    const descriptor = Object.getOwnPropertyDescriptor(console, "log")!;
+    const wasInstalled = globals[installedKey];
+    // The patch wraps the console method it finds, so it wraps the spy.
+    const log = vi.fn();
+    Object.defineProperty(console, "log", { ...descriptor, value: log });
+    globals[installedKey] = undefined;
     try {
       await runWithDimmedConsole(async () => {
-        console.log("inside");
+        console.log("inside %s", "validation");
       });
       console.log("outside");
     } finally {
-      log.mockRestore();
+      Object.defineProperty(console, "log", descriptor);
+      globals[installedKey] = wasInstalled;
     }
-    expect(original).toBeTypeOf("function");
-    const calls = log.mock.calls;
-    expect(calls.at(-1)).toEqual(["outside"]);
-    if (dim("x") !== "x") expect(calls.at(-2)?.[0]).not.toBe("inside");
+    expect(log.mock.calls).toEqual([
+      dimmedConsoleArgs("inside %s", "validation"),
+      ["outside"],
+    ]);
   });
 });
 
@@ -548,8 +556,10 @@ describe("isAppPageRouteModulesAllowedToBlock", () => {
 
 describe("the dev shell validation channel", () => {
   const sinkKey = Symbol.for("vinext.devShellValidationSink");
+  const transportKey = Symbol.for("vinext.devShellValidationTransport");
   afterEach(() => {
     delete (globalThis as Record<symbol, unknown>)[sinkKey];
+    delete (globalThis as Record<symbol, unknown>)[transportKey];
   });
 
   function createHot() {
@@ -605,6 +615,60 @@ describe("the dev shell validation channel", () => {
     reportDevShellValidationErrors(ROUTE, [new Error("blocked")]);
     reportDevShellValidationErrors(ROUTE, []);
     expect(replay(ROUTE)).toEqual([]);
+  });
+
+  // workerd runs the RSC environment apart from the dev server, so a result
+  // crosses its module runner's HMR channel to the server environment's.
+  it("carries a result from an RSC environment without the sink to the dev server", () => {
+    const fromRunner: Array<[string, unknown]> = [];
+    setDevShellValidationTransport({
+      send(event, payload) {
+        fromRunner.push([event, payload]);
+      },
+    });
+    beginDevShellValidation(ROUTE);
+    reportDevShellValidationErrors(ROUTE, [new Error("blocked")]);
+    expect(fromRunner.map(([event]) => event)).toEqual([
+      DEV_SHELL_VALIDATION_SERVER_EVENT,
+      DEV_SHELL_VALIDATION_SERVER_EVENT,
+    ]);
+
+    // The dev server's side: the environment channel relays into the sink.
+    const environmentListeners: Array<(data: unknown) => void> = [];
+    const { hot, sent, replay } = createHot();
+    installDevShellValidationChannel(hot, [
+      {
+        on(event, listener) {
+          if (event === DEV_SHELL_VALIDATION_SERVER_EVENT) environmentListeners.push(listener);
+        },
+      },
+    ]);
+    for (const [, message] of fromRunner) {
+      for (const listener of environmentListeners) listener(message);
+    }
+    expect(sent).toHaveLength(1);
+    const [event, payload] = sent[0] as [string, DevShellValidationPayload];
+    expect(event).toBe(DEV_SHELL_VALIDATION_EVENT);
+    expect(payload.pathname).toBe(ROUTE);
+    expect(payload.errors.map((error) => error.message)).toEqual(["blocked"]);
+    expect(replay(ROUTE)).toEqual([[DEV_SHELL_VALIDATION_EVENT, payload]]);
+
+    // Malformed messages are dropped.
+    for (const listener of environmentListeners) {
+      listener({ type: "report", payload: { pathname: ROUTE } });
+      listener(null);
+    }
+    expect(sent).toHaveLength(1);
+  });
+
+  it("delivers to the sink where it lives in the same runtime, not over the transport", () => {
+    const fromRunner: unknown[] = [];
+    setDevShellValidationTransport({ send: (event) => fromRunner.push(event) });
+    const { hot, sent } = createHot();
+    installDevShellValidationChannel(hot);
+    reportDevShellValidationErrors(ROUTE, [new Error("blocked")]);
+    expect(sent).toHaveLength(1);
+    expect(fromRunner).toEqual([]);
   });
 
   it("does nothing where the dev server didn't install it", () => {
