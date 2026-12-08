@@ -860,6 +860,23 @@ describe("App Router generated manifest construction", () => {
       write("dock/@modal/default.tsx");
       write("dock/@modal/(..)boats/[id]/page.tsx");
       write("boats/[id]/page.tsx", gsp);
+      // A slot is a prop of the layout in its own folder; without one, Next.js
+      // renders only `children` and the slot never renders.
+      for (const owner of [
+        "feed",
+        "board",
+        "deck",
+        "shelf",
+        "rack",
+        "tray",
+        "vault/[vid]",
+        "dock",
+      ]) {
+        write(
+          `${owner}/layout.tsx`,
+          "export default function Layout({ children }) { return children; }\n",
+        );
+      }
 
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
       const classifier = {
