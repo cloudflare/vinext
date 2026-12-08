@@ -105,14 +105,20 @@ export function DynamicPreloadChunks(props: {
 
     if (assetHref.endsWith(".js")) {
       if (props.assets !== "scripts") continue;
-      // Unlike Next.js's webpack chunks, Vite's client chunks are ES modules and
-      // are already hinted with modulepreload. Render the resource directly so
-      // React hoists it into <head> while preserving the CSP nonce and low
-      // fetch priority; matching the eager hint mode lets browsers reuse it.
+      // Next.js hints these chunks with ReactDOM.preload(href, { as: "script",
+      // fetchPriority: "low", nonce }), i.e. `<link rel="preload" as="script">`
+      // (shared/lib/lazy-dynamic/preload-chunks.tsx), and its
+      // next-dynamic-csp-nonce test selects `link[rel="preload"]`
+      // (cloudflare/vinext#3438). Vite's chunks are ES modules, which the
+      // browser fetches in CORS mode, so the preload carries the same
+      // `crossorigin` as the module script: a preload with a matching
+      // destination, mode and credentials is reused for the module fetch
+      // instead of fetched twice. The link is rendered (not ReactDOM.preload)
+      // so it stays where shims/dynamic.ts places it in the tree.
       preloadLinks.push(
         React.createElement("link", {
           key: assetHref,
-          rel: "modulepreload",
+          rel: "preload",
           href: assetHref,
           as: "script",
           crossOrigin,

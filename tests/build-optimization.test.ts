@@ -10,7 +10,15 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
-import { createBuilder, createLogger, mergeConfig, parseAst, resolveConfig } from "vite";
+import {
+  createBuilder,
+  createLogger,
+  defaultClientConditions,
+  defaultServerConditions,
+  mergeConfig,
+  parseAst,
+  resolveConfig,
+} from "vite";
 import { augmentSsrManifestFromBundle as _augmentSsrManifestFromBundle } from "../packages/vinext/src/build/ssr-manifest.js";
 import {
   EXPORT_ALL_CANDIDATE_FILTER as _EXPORT_ALL_CANDIDATE_FILTER,
@@ -261,6 +269,7 @@ describe("clientManualChunks", () => {
     expect(appClientManualChunks("/vinext/shims/compat-router.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/dynamic.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/link.js")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/loadable-context.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/router.ts")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/image.tsx?client")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/image-config.ts")).toBeUndefined();
@@ -1581,6 +1590,113 @@ describe("optimizeDeps.exclude for vinext", () => {
     expect(auxiliaryWorkerConfig.optimizeDeps.rolldownOptions.resolve.conditionNames).toContain(
       "browser",
     );
+  }, 15000);
+
+  // tests/next-condition.test.ts, ported from Next.js, covers the dev server
+  // and the Node and Cloudflare Workers builds.
+  it("adds the next-js condition to Next.js environments with Cache Components", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    const serverConditionsPlugin = plugins.find((p: any) => p.name === "vinext:server-conditions");
+    const nextJsPlugin = plugins.find((p: any) => p.name === "vinext:next-js-condition");
+    expect(mainPlugin).toBeDefined();
+    expect(serverConditionsPlugin).toBeDefined();
+    expect(nextJsPlugin).toBeDefined();
+
+    const previousCacheComponents = process.env.VINEXT_TEST_CACHE_COMPONENTS;
+    process.env.VINEXT_TEST_CACHE_COMPONENTS = "true";
+    try {
+      await (mainPlugin as any).config(
+        { root: path.resolve(import.meta.dirname, "fixtures/next-condition"), build: {} },
+        { command: "build" },
+      );
+      // Vite runs vinext's other hooks first; the next-js one is post-ordered.
+      const configEnvironment = (name: string, config: any, isSsrTargetWebworker = false) => {
+        const env = { command: "build", mode: "production", isSsrTargetWebworker };
+        (serverConditionsPlugin as any).configEnvironment(name, config, env);
+        (nextJsPlugin as any).configEnvironment.handler(name, config, env);
+      };
+
+      // Cloudflare Workers environments carry explicit resolver and optimizer conditions.
+      for (const environmentName of ["rsc", "ssr"]) {
+        const workerConfig = {
+          resolve: {
+            conditions: ["workerd", "worker", "module", "browser", "development|production"],
+          },
+          optimizeDeps: {
+            rolldownOptions: {
+              resolve: {
+                conditionNames: ["workerd", "worker", "module", "browser", "development"],
+              },
+            },
+          },
+        };
+        configEnvironment(environmentName, workerConfig);
+        expect(workerConfig.resolve.conditions).toEqual([
+          "workerd",
+          "worker",
+          "module",
+          "development|production",
+          "next-js",
+        ]);
+        expect(workerConfig.optimizeDeps.rolldownOptions.resolve.conditionNames).toEqual([
+          "workerd",
+          "worker",
+          "module",
+          "development",
+          "next-js",
+        ]);
+      }
+
+      // Without explicit conditions, extend the defaults Vite would have used.
+      const client: any = {};
+      configEnvironment("client", client);
+      expect(client.resolve.conditions).toEqual([...defaultClientConditions, "next-js"]);
+      const ssr: any = {};
+      configEnvironment("ssr", ssr);
+      expect(ssr.resolve.conditions).toEqual([...defaultServerConditions, "next-js"]);
+      const webworkerSsr: any = {};
+      configEnvironment("ssr", webworkerSsr, true);
+      expect(webworkerSsr.resolve.conditions).toEqual([...defaultClientConditions, "next-js"]);
+      // Rolldown adds its platform's condition to a list, but not the
+      // `module` it matches without one.
+      for (const config of [client, ssr, webworkerSsr]) {
+        expect(config.optimizeDeps.rolldownOptions.resolve.conditionNames).toEqual([
+          "module",
+          "next-js",
+        ]);
+      }
+      const neutralSsr: any = { optimizeDeps: { rolldownOptions: { platform: "neutral" } } };
+      configEnvironment("ssr", neutralSsr);
+      expect(neutralSsr.optimizeDeps.rolldownOptions.resolve.conditionNames).toEqual(["next-js"]);
+      // Deprecated esbuild optimizer conditions an app set are kept.
+      const esbuildSsr: any = { optimizeDeps: { esbuildOptions: { conditions: ["custom"] } } };
+      configEnvironment("ssr", esbuildSsr);
+      expect(esbuildSsr.optimizeDeps.rolldownOptions.resolve.conditionNames).toEqual([
+        "custom",
+        "next-js",
+      ]);
+
+      // A condition the app already configured is not repeated.
+      const configured = { resolve: { conditions: ["react-server", "next-js"] } };
+      configEnvironment("rsc", configured);
+      expect(configured.resolve.conditions).toEqual(["react-server", "next-js"]);
+      expect((configured as any).optimizeDeps.rolldownOptions.resolve.conditionNames).toEqual([
+        "module",
+        "next-js",
+      ]);
+
+      // Auxiliary Workers do not run Next.js code.
+      const auxiliaryWorker = { resolve: { conditions: ["workerd", "worker", "module"] } };
+      configEnvironment("auxiliary-worker", auxiliaryWorker);
+      expect(auxiliaryWorker.resolve.conditions).toEqual(["workerd", "worker", "module"]);
+    } finally {
+      if (previousCacheComponents === undefined) delete process.env.VINEXT_TEST_CACHE_COMPONENTS;
+      else process.env.VINEXT_TEST_CACHE_COMPONENTS = previousCacheComponents;
+    }
   }, 15000);
 
   it.each([
@@ -3358,10 +3474,39 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
   });
 
-  it("preserves existing explicit loadableGenerated metadata", async () => {
+  // Next.js keys react-loadable modules by `importer -> specifier`, so the
+  // server and the browser agree on __NEXT_DATA__.dynamicIds even when they
+  // resolve the import to different files (or the server can't resolve it).
+  it("keys the call site the same way however the import resolves", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const Player = dynamic(() => import("player-lib"));`,
+    ].join("\n");
+    const server = await _transformNextDynamicPreloadMetadata(code, importer, root, async () =>
+      path.join(root, "node_modules/player-lib/dist/node.js"),
+    );
+    const browser = await _transformNextDynamicPreloadMetadata(code, importer, root, async () =>
+      path.join(root, "node_modules/player-lib/dist/browser.js"),
+    );
+    const unresolved = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      async () => null,
+    );
+
+    const keys = `loadableKeys: ["app/page.tsx -> player-lib"]`;
+    expect(server?.code).toContain(keys);
+    expect(browser?.code).toContain(keys);
+    expect(unresolved?.code).toContain(`loadableGenerated: { modules: [], ${keys} }`);
+  });
+
+  it("preserves existing explicit loadableGenerated metadata and adds the call-site keys", async () => {
     const code = [
       `import dynamic from "next/dynamic";`,
       `const Widget = dynamic(() => import("./dynamic-widget"), { loadableGenerated: { modules: ["custom"] } });`,
@@ -3373,7 +3518,105 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["custom"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+  });
+
+  // Next.js's own client output carries `webpack` instead of `modules`; the
+  // Pages Router still needs keys to preload the call site before hydrating.
+  it("adds modules and keys to precompiled webpack loadableGenerated metadata", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const Widget = dynamic(() => import("./dynamic-widget"), { loadableGenerated: { webpack: () => [require.resolveWeak("./dynamic-widget")] } });`,
+    ].join("\n");
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+
+    expect(result?.code).toContain(
+      `loadableGenerated: { webpack: () => [require.resolveWeak("./dynamic-widget")], modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+  });
+
+  it("leaves complete existing loadableGenerated metadata alone", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const Widget = dynamic(() => import("./dynamic-widget"), { loadableGenerated: { modules: ["custom"], loadableKeys: ["custom-key"] } });`,
+    ].join("\n");
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+
     expect(result).toBeNull();
+  });
+
+  // From cloudflare/vinext#2360: a project Babel config running next/babel
+  // writes react-loadable's server ids (`"file -> " + specifier`) before
+  // vinext sees the call. They are replaced, not kept beside vinext's ids.
+  it("replaces next/babel server loadableGenerated metadata", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const Widget = dynamic(() => import("./dynamic-widget"), {`,
+      `  loadableGenerated: { modules: ["page.tsx -> " + "./dynamic-widget"] },`,
+      `});`,
+    ].join("\n");
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+    expect(result?.code).not.toContain(`"page.tsx -> "`);
+  });
+
+  it("keeps custom webpack loadableGenerated metadata and adds the missing ids", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const Widget = dynamic(() => import("./dynamic-widget"), {`,
+      `  loadableGenerated: { webpack: () => ["custom-chunk"] },`,
+      `});`,
+    ].join("\n");
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+
+    expect(result?.code).toContain(
+      `loadableGenerated: { webpack: () => ["custom-chunk"], modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+  });
+
+  it("keeps custom binary-expression loadableGenerated modules", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const prefix = "custom:";`,
+      `const Widget = dynamic(() => import("./dynamic-widget"), {`,
+      `  loadableGenerated: { modules: [prefix + "dynamic-widget"] },`,
+      `});`,
+    ].join("\n");
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: [prefix + "dynamic-widget"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
   });
 
   it("supports the object loader form", async () => {
@@ -3387,7 +3630,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/named.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/named.tsx"], loadableKeys: ["app/page.tsx -> ./named"] }`,
+    );
   });
 
   it("does not transform a function parameter that shadows the next/dynamic import", async () => {
@@ -3459,6 +3704,28 @@ describe("next/dynamic preload metadata transform", () => {
     expect(result).toBeNull();
   });
 
+  it("does not validate a static block binding that shadows the next/dynamic import", async () => {
+    for (const kind of ["const", "var"]) {
+      const code = [
+        `import dynamic from "next/dynamic";`,
+        `class C {`,
+        `  static {`,
+        `    ${kind} dynamic = customFactory;`,
+        `    dynamic(() => import("./dynamic-widget"), options);`,
+        `  }`,
+        `}`,
+      ].join("\n");
+      const result = await _transformNextDynamicPreloadMetadata(
+        code,
+        importer,
+        root,
+        resolveDynamicImport,
+      );
+
+      expect(result).toBeNull();
+    }
+  });
+
   it("does not transform inside a named class expression that shadows the next/dynamic import", async () => {
     const code = [
       `import dynamic from "next/dynamic";`,
@@ -3487,7 +3754,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
   });
 
   it("only records the object-form loader import", async () => {
@@ -3504,7 +3773,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
     expect(result?.code).not.toContain("app/ignored.tsx");
   });
 
@@ -3520,7 +3791,9 @@ describe("next/dynamic preload metadata transform", () => {
         specifier === "./dynamic_widget" ? path.join(root, "app/dynamic_widget.tsx") : null,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic_widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic_widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic_widget"] }`,
+    );
   });
 
   it("transforms generic next/dynamic calls in TSX-shaped source after type stripping", async () => {
@@ -3542,10 +3815,12 @@ describe("next/dynamic preload metadata transform", () => {
         specifier === "./dynamic-widget" ? path.join(root, "app/dynamic-widget.tsx") : null,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
   });
 
-  it("preserves existing loadableGenerated metadata in object-form dynamic options", async () => {
+  it("preserves existing loadableGenerated metadata in object-form dynamic options and adds the keys", async () => {
     const code = [
       `import dynamic from "next/dynamic";`,
       `const Widget = dynamic({`,
@@ -3561,7 +3836,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result).toBeNull();
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["custom"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
   });
 
   it("injects metadata into nested dynamic() calls without clobbering each other", async () => {
@@ -3581,8 +3858,12 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/named.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/named.tsx"], loadableKeys: ["app/page.tsx -> ./named"] }`,
+    );
     // The output must still parse (disjoint edits produced valid JS).
     expect(() => parseAst(result!.code)).not.toThrow();
   });
@@ -3596,6 +3877,53 @@ describe("next/dynamic preload metadata transform", () => {
     await expect(
       _transformNextDynamicPreloadMetadata(code, importer, root, resolveDynamicImport),
     ).rejects.toThrow(/only accepts 2 arguments/);
+  });
+
+  it("keys a template literal import without interpolations, like Next.js", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      "const W = dynamic(() => import(`./dynamic-widget`));",
+    ].join("\n");
+
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
+  });
+
+  // crates/next-custom-transforms/tests/errors/next-dynamic/options-as-variable
+  it("throws when dynamic() options are not an object literal (Next.js parity)", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const options = { ssr: false };`,
+      `const W = dynamic(() => import("./dynamic-widget"), options);`,
+    ].join("\n");
+
+    await expect(
+      _transformNextDynamicPreloadMetadata(code, importer, root, resolveDynamicImport),
+    ).rejects.toThrow(/options must be an object literal/);
+  });
+
+  it("adds metadata to options that spread another object", async () => {
+    const code = [
+      `import dynamic from "next/dynamic";`,
+      `const W = dynamic(() => import("./dynamic-widget"), { ...base });`,
+    ].join("\n");
+
+    const result = await _transformNextDynamicPreloadMetadata(
+      code,
+      importer,
+      root,
+      resolveDynamicImport,
+    );
+    expect(result?.code).toContain(
+      `{ ...base, loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] } }`,
+    );
   });
 
   it("preserves a comment containing a comma between the loader and close paren", async () => {
@@ -3613,7 +3941,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
     expect(result?.code).toContain(`/* trailing , comment */`);
     expect(() => parseAst(result!.code)).not.toThrow();
   });
@@ -3635,7 +3965,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
 
     // The dynamic() call must still receive TWO arguments and the first must be
     // the loader (an arrow), not a SequenceExpression.
@@ -3658,7 +3990,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
     expect(firstDynamicCallArgTypes(result!.code)).toEqual([
       "ImportExpression",
       "ObjectExpression",
@@ -3676,7 +4010,9 @@ describe("next/dynamic preload metadata transform", () => {
       resolveDynamicImport,
     );
 
-    expect(result?.code).toContain(`loadableGenerated: { modules: ["app/dynamic-widget.tsx"] }`);
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] }`,
+    );
     expect(firstDynamicCallArgTypes(result!.code)).toEqual([
       "ImportExpression",
       "ObjectExpression",
@@ -3702,7 +4038,7 @@ describe("next/dynamic preload metadata transform", () => {
     expect(result?.code).toBe(
       [
         `import dynamic from "next/dynamic";`,
-        `const W = dynamic(() => import("./dynamic-widget"), { loadableGenerated: { modules: ["app/dynamic-widget.tsx"] } });`,
+        `const W = dynamic(() => import("./dynamic-widget"), { loadableGenerated: { modules: ["app/dynamic-widget.tsx"], loadableKeys: ["app/page.tsx -> ./dynamic-widget"] } });`,
       ].join("\n"),
     );
     expect(firstDynamicCallArgTypes(result!.code)).toEqual([
@@ -3755,7 +4091,9 @@ describe("next/dynamic preload metadata transform", () => {
         async () => path.join(realRoot, "app", "widget.tsx"),
       );
 
-      expect(result?.code).toContain(`loadableGenerated: { modules: ["app/widget.tsx"] }`);
+      expect(result?.code).toContain(
+        `loadableGenerated: { modules: ["app/widget.tsx"], loadableKeys: ["page.tsx -> ./app/widget"] }`,
+      );
     } finally {
       await fsp.rm(realRoot, { recursive: true, force: true });
       await fsp.rm(linkParent, { recursive: true, force: true });
@@ -3781,7 +4119,7 @@ describe("next/dynamic preload metadata transform", () => {
     );
 
     expect(result?.code).toContain(
-      `loadableGenerated: { modules: ["../../packages/ui/src/hero-banner.tsx"] }`,
+      `loadableGenerated: { modules: ["../../packages/ui/src/hero-banner.tsx"], loadableKeys: ["app/page.tsx -> @acme/ui/hero-banner"] }`,
     );
   });
 });
@@ -3826,7 +4164,7 @@ describe("next/dynamic preload metadata plugin: node_modules call sites", () => 
       ),
     );
     expect(result?.code).toContain(
-      `loadableGenerated: { modules: ["node_modules/.pnpm/transpiled-lib@1.0.0/node_modules/transpiled-lib/widget.js"] }`,
+      `loadableGenerated: { modules: ["node_modules/.pnpm/transpiled-lib@1.0.0/node_modules/transpiled-lib/widget.js"], loadableKeys: ["node_modules/.pnpm/transpiled-lib@1.0.0/node_modules/transpiled-lib/host.js -> ./widget.js"] }`,
     );
   });
 
@@ -3835,12 +4173,49 @@ describe("next/dynamic preload metadata plugin: node_modules call sites", () => 
     expect(result).toBeNull();
   });
 
-  it("skips dependencies in dev, where the preload map does not exist", async () => {
+  // Pages Router hydration in dev preloads by loadableKeys too.
+  it("adds metadata to a transpilePackages dependency in dev", async () => {
     const result = await transformAs(
       "serve",
       path.join(root, "node_modules/transpiled-lib/host.js"),
     );
-    expect(result).toBeNull();
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["node_modules/transpiled-lib/widget.js"], loadableKeys: ["node_modules/transpiled-lib/host.js -> ./widget.js"] }`,
+    );
+  });
+
+  // In dev, the browser environment adds `?v=` to node_modules files it
+  // serves without pre-bundling. The key must match the server's (no query).
+  it("adds metadata to a transpilePackages dependency served with a version query", async () => {
+    const result = await transformAs(
+      "serve",
+      path.join(root, "node_modules/transpiled-lib/host.js") + "?v=1a2b3c4d",
+    );
+    expect(result?.code).toContain(
+      `loadableKeys: ["node_modules/transpiled-lib/host.js -> ./widget.js"]`,
+    );
+  });
+
+  it("transforms .mts modules but not other queries", async () => {
+    expect(await transformAs("build", path.join(root, "pages/post.mts"))).not.toBeNull();
+    expect(await transformAs("build", path.join(root, "pages/post.js?raw"))).toBeNull();
+  });
+
+  // MDX compiles to JS in a `pre` plugin, before this transform runs.
+  it("adds metadata to a call site in a compiled .mdx page", async () => {
+    const result = await transformAs("build", path.join(root, "pages/post.mdx"));
+    expect(result?.code).toContain(
+      `loadableGenerated: { modules: ["pages/widget.js"], loadableKeys: ["pages/post.mdx -> ./widget.js"] }`,
+    );
+  });
+
+  it("leaves foreign and pre-bundled dependencies untouched in dev", async () => {
+    expect(
+      await transformAs("serve", path.join(root, "node_modules/foreign-lib/host.js")),
+    ).toBeNull();
+    expect(
+      await transformAs("serve", path.join(root, "node_modules/.vite/deps/transpiled-lib.js")),
+    ).toBeNull();
   });
 });
 

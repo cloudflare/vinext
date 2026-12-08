@@ -152,9 +152,10 @@ function collectStaticChunkFiles(
  * Note on shared chunks: a boundary's static-import tree (`collectStaticChunkFiles`)
  * can include chunks that the page entry ALSO loads eagerly (a shared vendor
  * chunk imported by both). Those files are intentionally NOT subtracted here, so
- * a rendered boundary may emit a `<link rel="modulepreload">` /
+ * a rendered boundary may emit a `<link rel="preload" as="script">` /
  * `<link rel="stylesheet">` for a chunk the page already modulepreloads. This
- * is harmless — matching module fetch modes lets the browser reuse the request,
+ * is harmless — the preload's `crossorigin` matches the module fetch mode, so
+ * the browser reuses the response,
  * and React's stylesheet resource model dedupes by href + precedence — and it
  * mirrors Next.js listing a module's full file set in its react-loadable
  * manifest. Subtracting the eager set would couple this to the entry's import

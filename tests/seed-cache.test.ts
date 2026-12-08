@@ -25,6 +25,7 @@ import {
 } from "../packages/vinext/src/server/isr-cache.js";
 import { getRenderedConcreteUrlPathsForRoute } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { seedMemoryCacheFromPrerender } from "../packages/vinext/src/server/seed-cache.js";
+import { hasSeededPrerenderedPages } from "../packages/vinext/src/server/seeded-prerendered-pages.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -1178,5 +1179,39 @@ describe("seedMemoryCacheFromPrerender", () => {
 
     expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(0);
     expect(await getCacheHandler().get(pagesIsrCacheKey("/dashboard", buildId))).toBeNull();
+    expect(hasSeededPrerenderedPages()).toBe(false);
+  });
+
+  // Next.js serves an automatically static page from the HTML its build
+  // exported, so the page renders once (test/e2e/react-current-version
+  // "should only render once in SSR"). The Pages handler reads the cache for
+  // such a page only when its adapter can hold the build's document, which
+  // the seeded cache now reports.
+  it("reports seeded automatically static Pages documents to the Pages handler", async () => {
+    const buildId = "test-build-auto-export";
+    const nextData = JSON.stringify({ props: { pageProps: {} }, autoExport: true });
+    const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
+    const manifest = {
+      buildId,
+      routes: [{ route: "/", status: "rendered", router: "pages" }],
+    };
+    setupPrerenderFixture(serverDir, manifest, { "index.html": html });
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(1);
+    expect(hasSeededPrerenderedPages()).toBe(true);
+
+    // Entries written somewhere else (a deploy-time KV package) are not in
+    // this process's cache.
+    expect(await seedMemoryCacheFromPrerender(serverDir, { writePagesEntry: async () => {} })).toBe(
+      1,
+    );
+    expect(hasSeededPrerenderedPages()).toBe(false);
+
+    // A build without prerender output fails closed.
+    await seedMemoryCacheFromPrerender(serverDir);
+    expect(hasSeededPrerenderedPages()).toBe(true);
+    fs.rmSync(path.join(serverDir, "vinext-prerender.json"));
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(0);
+    expect(hasSeededPrerenderedPages()).toBe(false);
   });
 });

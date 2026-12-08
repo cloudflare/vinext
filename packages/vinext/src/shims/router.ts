@@ -56,6 +56,7 @@ import {
 } from "./internal/pages-data-fetch-dedup.js";
 import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-route-owner-direct.js";
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
+import { initScriptLoader, type ScriptProps } from "./script-loader.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
@@ -75,6 +76,7 @@ import { hasBasePath, stripBasePath, removeTrailingSlash } from "../utils/base-p
 import { parseCookieHeader } from "../utils/parse-cookie.js";
 import {
   addLocalePrefix,
+  detectDomainLocale,
   getDomainLocaleUrl,
   getLocalePathPrefix,
   type DomainLocale,
@@ -111,6 +113,7 @@ import { clientRewriteAppendsParams } from "../client/client-rewrite-params.js";
 const __basePath: string = process.env.__NEXT_ROUTER_BASEPATH ?? "";
 /** trailingSlash from next.config.js, injected by the plugin at build time */
 const __trailingSlash: boolean = process.env.__VINEXT_TRAILING_SLASH === "true";
+const __skipProxyUrlNormalize: boolean = process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE === "true";
 /** experimental.scrollRestoration from next.config.js, injected by the plugin at build time */
 const __scrollRestoration: boolean = process.env.__NEXT_SCROLL_RESTORATION === "true";
 
@@ -1590,6 +1593,14 @@ function initializePagesRouterReadyFromNextData(
   routerRuntimeState.pagesRouterReady =
     forceReady ||
     getPagesNavigationIsReadyFromSerializedState(nextData.page, window.location.search, nextData);
+  // Before hydrating, as Next.js's Pages bootstrap does: load the custom
+  // Document's next/script items and mark the server-rendered
+  // beforeInteractive scripts as loaded.
+  initScriptLoader(
+    Array.isArray(nextData.scriptLoader)
+      ? nextData.scriptLoader.filter((item): item is ScriptProps => isUnknownRecord(item))
+      : [],
+  );
 }
 
 function markPagesRouterHydrated(): void {
@@ -1884,7 +1895,15 @@ type ClientConfigRouteContext = {
   search: string;
 };
 
-function getClientConfigRouteContext(href: string): ClientConfigRouteContext | null {
+/**
+ * `isNavigationHref` marks the URL being navigated to, as opposed to an
+ * intermediate rewrite-chain destination. Like the server, only that URL
+ * keeps the locale root's trailing slash.
+ */
+function getClientConfigRouteContext(
+  href: string,
+  isNavigationHref = false,
+): ClientConfigRouteContext | null {
   let parsed: URL;
   try {
     parsed = new URL(href, window.location.href);
@@ -1904,9 +1923,60 @@ function getClientConfigRouteContext(href: string): ClientConfigRouteContext | n
       host: parsed.hostname,
       query: parsed.searchParams,
     },
-    pathname,
+    pathname: normalizeClientConfigLocalePathname(
+      pathname,
+      parsed.hostname,
+      isNavigationHref && shouldRestoreClientLocaleRootTrailingSlash(parsed.pathname),
+    ),
     search: parsed.search,
   };
+}
+
+/**
+ * Match config rules against the locale-prefixed pathname, as the server does
+ * (`normalizeDefaultLocalePathname`) and as Next.js's client router does before
+ * resolving rewrites (`addLocale(asPath, locale)`). Without this, a
+ * default-locale URL such as `/about` misses `locale: false` rules written
+ * against `/:locale/about` and matches unprefixed `locale: false` rules the
+ * server never applies to it. Adapted from cloudflare/vinext#3834.
+ */
+function normalizeClientConfigLocalePathname(
+  pathname: string,
+  hostname: string,
+  restoreRootTrailingSlash: boolean,
+): string {
+  const locales = window.__VINEXT_LOCALES__;
+  if (!locales?.length) return pathname;
+  if (pathname.startsWith("/_next/") || pathname.startsWith("/__vinext/")) return pathname;
+  if (getLocalePathPrefix(pathname, locales)) return pathname;
+
+  const defaultLocale =
+    detectDomainLocale(getDomainLocales(), hostname)?.defaultLocale ??
+    window.__VINEXT_DEFAULT_LOCALE__;
+  if (!defaultLocale) return pathname;
+  if (pathname === "/") {
+    return restoreRootTrailingSlash ? `/${defaultLocale}/` : `/${defaultLocale}`;
+  }
+  return `/${defaultLocale}${pathname}`;
+}
+
+/**
+ * The server's `shouldRestoreLocaleRootTrailingSlash` for the browser
+ * pathname (basePath included): the root keeps its slash only when the URL
+ * itself ends with `/`, `trailingSlash` is on and `skipProxyUrlNormalize` is
+ * off.
+ */
+function shouldRestoreClientLocaleRootTrailingSlash(rawPathname: string): boolean {
+  return __trailingSlash && !__skipProxyUrlNormalize && rawPathname.endsWith("/");
+}
+
+/**
+ * With i18n, rules match the locale-prefixed pathname, which reaches source
+ * shapes the simple matcher does not handle exactly as matchConfigPattern
+ * does. Leave those navigations to the full matcher.
+ */
+function usesFullClientConfigMatcher(): boolean {
+  return Boolean(window.__VINEXT_LOCALES__?.length);
 }
 
 /**
@@ -1948,6 +2018,7 @@ async function resolveClientConfigRedirect(
       redirect.destination,
       routeContext.search,
       redirect.destinationQuery,
+      getDomainLocales(),
     ),
   );
 }
@@ -1956,8 +2027,11 @@ function applyClientConfigRewrite(
   href: string,
   rewrite: ClientRewrite,
   matchClientRewrite: typeof import("../client/client-rewrite-matcher.js").matchClientRewrite,
+  isNavigationHref: boolean,
 ): { href: string; kind: "rewrite" } | { kind: "document" } | null {
-  const routeContext = getClientConfigRouteContext(href);
+  // Each destination in a rewrite chain is re-normalized, as the server does
+  // through `configSourcePathname()`.
+  const routeContext = getClientConfigRouteContext(href, isNavigationHref);
   if (!routeContext) return null;
 
   const result = matchClientRewrite(
@@ -2008,8 +2082,11 @@ function getClientConfigRedirectRouteContext(href: string): ClientConfigRouteCon
   const redirects = window.__VINEXT_CLIENT_REDIRECTS__;
   if (!redirects || redirects.length === 0) return null;
 
-  const routeContext = getClientConfigRouteContext(href);
+  const routeContext = getClientConfigRouteContext(href, true);
   if (!routeContext) return null;
+  // The locale-prefixed pathname reaches source shapes this prefilter does
+  // not match as matchConfigPattern does; let the full matcher decide.
+  if (usesFullClientConfigMatcher()) return routeContext;
 
   for (const redirect of redirects) {
     if (!shouldEvaluateClientConfigRule(redirect.basePath, routeContext.basePathState)) {
@@ -2024,6 +2101,7 @@ function getClientConfigRedirectRouteContext(href: string): ClientConfigRouteCon
 function resolveClientConfigRewriteSync(href: string): ClientConfigRewriteResolution {
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
   if (!rewrites) return null;
+  if (usesFullClientConfigMatcher()) return undefined;
 
   let currentHref = href;
   let matched = false;
@@ -2108,7 +2186,10 @@ async function resolveClientConfigRewrite(
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite);
+    // Next.js has no unprefixed fallback copy; the normalized pathname never
+    // needs it.
+    if (rewrite.localeFallback) continue;
+    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite, !matched);
     if (result?.kind === "document") return result;
     if (result?.kind !== "rewrite") continue;
     currentHref = result.href;

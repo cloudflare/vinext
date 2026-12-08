@@ -214,6 +214,11 @@ export type NextRedirect = {
    * basePath without turning a bare `/` into the bare basePath.
    */
   defaultLocaleVariant?: true;
+  /**
+   * Internal: set by `applyLocaleToRoutes` on the unprefixed copy it keeps for
+   * matchers that see default-locale paths without the locale prefix.
+   */
+  localeFallback?: true;
 };
 
 export type NextRewrite = {
@@ -225,6 +230,8 @@ export type NextRewrite = {
   locale?: false;
   /** See {@link NextRedirect.basePath}. */
   basePath?: false;
+  /** See {@link NextRedirect.localeFallback}. */
+  localeFallback?: true;
 };
 
 export type NextHeader = {
@@ -2663,7 +2670,7 @@ export async function resolveNextConfig(
   // can capture the prefix themselves. Mirrors processRoutes() in
   // packages/next/src/lib/load-custom-routes.ts.
   if (i18n) {
-    const opts = { trailingSlash: config.trailingSlash ?? false };
+    const opts = { trailingSlash: config.trailingSlash ?? false, basePath: config.basePath ?? "" };
     redirects = applyLocaleToRoutes(redirects, i18n, "redirect", opts);
     rewrites = {
       beforeFiles: applyLocaleToRoutes(rewrites.beforeFiles, i18n, "rewrite", opts),

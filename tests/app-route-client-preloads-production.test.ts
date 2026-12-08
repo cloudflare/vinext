@@ -562,7 +562,8 @@ describe("App Router production SSR route client reference preloads", () => {
         const hrefs = modulepreloadHrefs(html);
         expect(hrefs.length, `${route} (${pass})`).toBeGreaterThan(1);
         expect(unnoncedModulepreloads(html), `${route} (${pass})`).toEqual([]);
-        // next/dynamic links the widget's chunk again, as plugin-rsc hints it.
+        // next/dynamic preloads the widget's chunk too (rel="preload", not
+        // counted here), as plugin-rsc hints it.
         if (route !== "/dynamic")
           expect(new Set(hrefs).size, `${route} (${pass})`).toBe(hrefs.length);
       }

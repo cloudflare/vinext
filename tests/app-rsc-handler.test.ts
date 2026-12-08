@@ -49,6 +49,7 @@ import { applyAppMiddleware } from "../packages/vinext/src/server/app-middleware
 import { markLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/middleware-response-headers.js";
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
+import { applyLocaleToRoutes } from "../packages/vinext/src/config/config-matchers.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import {
@@ -290,6 +291,7 @@ function createHandler(overrides: Partial<TestHandlerOptions> = {}) {
     rootParamNamesByPattern: overrides.rootParamNamesByPattern,
     setNavigationContext: overrides.setNavigationContext ?? (() => {}),
     skipTrailingSlashRedirect: overrides.skipTrailingSlashRedirect,
+    skipProxyUrlNormalize: overrides.skipProxyUrlNormalize,
     staticParamsMap: overrides.staticParamsMap ?? {},
     trailingSlash: overrides.trailingSlash ?? false,
     validateDevRequestOrigin: overrides.validateDevRequestOrigin ?? (() => null),
@@ -327,6 +329,158 @@ function useSplitPolicyAdapter(): void {
 afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
 
 describe("createAppRscHandler", () => {
+  it.each([
+    ["/docs/", false, "/docs/other/"],
+    ["/docs/", true, null],
+    ["/docs", false, null],
+  ])(
+    "matches the i18n trailingSlash root redirect for raw %s (skipProxyUrlNormalize: %s)",
+    async (rawPathname, skipProxyUrlNormalize, location) => {
+      // resolve-routes.ts re-adds the root slash (`maybeAddTrailingSlash`)
+      // only when the raw request pathname, basePath included, ends with `/`
+      // and proxy URL normalization is on.
+      const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+      const handler = createHandler({
+        configRedirects: applyLocaleToRoutes(
+          [{ source: "/", destination: "/other/", permanent: false }],
+          i18nConfig,
+          "redirect",
+          { trailingSlash: true },
+        ),
+        i18nConfig,
+        skipProxyUrlNormalize,
+        trailingSlash: true,
+      });
+
+      const response = await handler(new Request(`https://example.test${rawPathname}`), null);
+
+      expect(response.headers.get("location")).toBe(location);
+    },
+  );
+
+  // App routes own explicit locale segments and match the literal pathname,
+  // but the default locale config matching splices into a locale-less
+  // request must not reach them through a generated `/:nextInternalLocale`
+  // destination (cloudflare/vinext#4463). Without the fix, `/old/123` on the
+  // `nl-NL` domain was routed as `/nl-NL/plain/123` and the `[lang]`
+  // catch-all claimed it instead of `app/plain/[id]`.
+  // Ported from Next.js: test/e2e/app-dir/i18n-app-pages-domain-routing
+  // (vercel/next.js#98726).
+  describe.each(["beforeFiles", "afterFiles", "fallback"] as const)(
+    "App routing through a Pages i18n %s config rewrite",
+    (phase) => {
+      const i18nConfig = {
+        locales: ["en-US", "nl-NL"],
+        defaultLocale: "en-US",
+        domains: [
+          { domain: "en.example.test", defaultLocale: "en-US", http: true as const },
+          { domain: "nl.example.test", defaultLocale: "nl-NL", http: true as const },
+        ],
+      };
+      const plainRoute = createPageRoute({
+        isDynamic: true,
+        pattern: "/plain/:id",
+        routeSegments: ["plain", "[id]"],
+      });
+      const langRoute = createPageRoute({
+        isDynamic: true,
+        pattern: "/:lang/:slug+",
+        routeSegments: ["[lang]", "[...slug]"],
+      });
+      const createI18nRewriteHandler = () => {
+        const rewrites = applyLocaleToRoutes(
+          [
+            { source: "/old/:id", destination: "/plain/:id" },
+            { source: "/nl-NL/explicit/:id", destination: "/en-US/plain/:id", locale: false },
+          ],
+          i18nConfig,
+          "rewrite",
+          { basePath: "" },
+        );
+        const matchRoute = (pathname: string) => {
+          if (/^\/plain\/[^/]+$/.test(pathname)) return { params: {}, route: plainRoute };
+          // Only rewrite destinations reach the catch-all here, so a request
+          // such as `/nl-NL/old/123` still takes the fallback rewrites.
+          if (/^\/(?:en-US|nl-NL)\/plain\/[^/]+$/.test(pathname)) {
+            return { params: {}, route: langRoute };
+          }
+          return null;
+        };
+        return createHandler({
+          basePath: "",
+          configHeaders: [],
+          configRewrites: {
+            afterFiles: phase === "afterFiles" ? rewrites : [],
+            beforeFiles: phase === "beforeFiles" ? rewrites : [],
+            fallback: phase === "fallback" ? rewrites : [],
+          },
+          dispatchMatchedPage: async ({ cleanPathname, route }) =>
+            new Response(`${route.pattern} ${cleanPathname}`),
+          i18nConfig,
+          matchRequestRoute: matchRoute,
+          matchRoute,
+        });
+      };
+
+      it.each([
+        ["en.example.test", "/old/123", "/plain/:id /plain/123"],
+        ["nl.example.test", "/old/123", "/plain/:id /plain/123"],
+        // An explicit locale in the request survives the generated rewrite.
+        ["nl.example.test", "/nl-NL/old/123", "/:lang/:slug+ /nl-NL/plain/123"],
+        ["en.example.test", "/en-US/old/123", "/:lang/:slug+ /en-US/plain/123"],
+        // So does one the destination names itself.
+        ["nl.example.test", "/explicit/123", "/:lang/:slug+ /en-US/plain/123"],
+      ])("routes %s%s to %s", async (host, pathname, rendered) => {
+        const response = await createI18nRewriteHandler()(
+          new Request(`http://${host}${pathname}`),
+          null,
+        );
+
+        expect(response.status).toBe(200);
+        await expect(response.text()).resolves.toBe(rendered);
+      });
+    },
+  );
+
+  it("keeps the request query on a domain default-locale redirect", async () => {
+    const i18nConfig = {
+      locales: ["en", "fr"],
+      defaultLocale: "en",
+      domains: [{ domain: "example.fr", defaultLocale: "fr", http: true as const }],
+    };
+    const handler = createHandler({
+      configRedirects: applyLocaleToRoutes(
+        [{ source: "/old", destination: "/new", permanent: false }],
+        i18nConfig,
+        "redirect",
+        { basePath: "/docs" },
+      ),
+      i18nConfig,
+    });
+
+    const documentResponse = await handler(
+      new Request("https://example.test/docs/fr/old?x=1"),
+      null,
+    );
+    expect(documentResponse.status).toBe(307);
+    expect(documentResponse.headers.get("location")).toBe("http://example.fr/docs/new?x=1");
+
+    // An RSC navigation keeps the whole query, `_rsc` included, as Next.js
+    // does (test/e2e/app-dir/rsc-query-routing).
+    const headers = createRscRequestHeaders();
+    const rscUrl = new URL(
+      await createRscRequestUrl("/docs/fr/old?x=1", headers),
+      "https://example.test",
+    );
+    const rscResponse = await handler(new Request(rscUrl, { headers }), null);
+    expect(rscResponse.status).toBe(307);
+    const rscLocation = new URL(rscResponse.headers.get("location")!);
+    expect(`${rscLocation.origin}${rscLocation.pathname}`).toBe("http://example.fr/docs/new");
+    expect([...rscLocation.searchParams]).toEqual([...rscUrl.searchParams]);
+    expect(rscLocation.searchParams.get("x")).toBe("1");
+    expect(rscLocation.searchParams.has("_rsc")).toBe(true);
+  });
+
   // Ported from Next.js: test/e2e/invalid-static-asset-404-app
   // https://github.com/vercel/next.js/tree/canary/test/e2e/invalid-static-asset-404-app
   it.each(["", "/assets", "https://cdn.example.test/assets"])(

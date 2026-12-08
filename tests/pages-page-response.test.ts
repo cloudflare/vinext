@@ -7,7 +7,9 @@ import {
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import React from "react";
+import { renderToReadableStream as reactRenderToReadableStream } from "react-dom/server.edge";
 import { describe, expect, it, vi } from "vite-plus/test";
+import dynamic, { flushPreloads } from "../packages/vinext/src/shims/dynamic.js";
 import {
   renderPagesPageResponse,
   isPagesStreamingBot,
@@ -15,6 +17,8 @@ import {
 } from "../packages/vinext/src/server/pages-page-response.js";
 import { resolvePagesPageData } from "../packages/vinext/src/server/pages-page-data.js";
 import { renderTracedPagesPageResponse } from "../packages/vinext/src/server/pages-page-handler.js";
+import Script from "../packages/vinext/src/shims/script.js";
+import { Head, Html, Main, NextScript } from "../packages/vinext/src/shims/document.js";
 
 function getStartTags(html: string, tagName: string): string[] {
   const tags: string[] = [];
@@ -365,6 +369,93 @@ describe("pages page response", () => {
       { cacheControl: { revalidate: 60 } },
     );
     await response.body?.cancel();
+  });
+
+  // The dynamicIds placeholder sits in the document suffix, which must be
+  // filled only after the whole body (including late Suspense content) has
+  // rendered, in both the response and the cached HTML.
+  it("lists a dynamic() rendered after the shell in the response and the ISR cache", async () => {
+    const common = createCommonOptions();
+    const Widget = dynamic(
+      async () => ({ default: () => React.createElement("p", null, "widget") }),
+      {
+        loadableGenerated: {
+          modules: ["widget.tsx"],
+          loadableKeys: ["pages/post.tsx -> ./widget"],
+        },
+      } as never,
+    );
+    let releaseLate!: () => void;
+    const late = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    function Late() {
+      React.use(late);
+      return React.createElement(Widget);
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () =>
+        React.createElement(React.Suspense, { fallback: null }, React.createElement(Late)),
+      DocumentComponent: null,
+      expireSeconds: 300,
+      flushPreloads,
+      getSSRHeadHTML: undefined,
+      isrRevalidateSeconds: 60,
+      renderToReadableStream: (element: React.ReactNode) => {
+        setTimeout(releaseLate, 10);
+        return reactRenderToReadableStream(element);
+      },
+    });
+
+    const html = await response.text();
+    expect(html).toContain("<p>widget</p>");
+    expect(html).toContain('"dynamicIds":["pages/post.tsx -> ./widget"]');
+    await settleMicrotasks();
+    expect(common.isrSet).toHaveBeenCalledWith(
+      "pages:/posts/post",
+      expect.objectContaining({
+        html: expect.stringContaining('"dynamicIds":["pages/post.tsx -> ./widget"]'),
+      }),
+      expect.anything(),
+    );
+  });
+
+  // Next.js reruns its next-dynamic suite with a _document whose
+  // getInitialProps calls ctx.defaultGetInitialProps (the CSS-in-JS setup),
+  // where renderPage renders the body instead of the streamed page element.
+  it("lists a dynamic() rendered through _document.getInitialProps renderPage", async () => {
+    const common = createCommonOptions();
+    const Widget = dynamic(
+      async () => ({ default: () => React.createElement("p", null, "widget") }),
+      {
+        loadableGenerated: {
+          modules: ["widget.tsx"],
+          loadableKeys: ["pages/post.tsx -> ./widget"],
+        },
+      } as never,
+    );
+    function MyDocument() {
+      return null;
+    }
+    (MyDocument as unknown as { getInitialProps: unknown }).getInitialProps = async (ctx: {
+      defaultGetInitialProps: (ctx: unknown) => Promise<{ html: string }>;
+    }) => ctx.defaultGetInitialProps(ctx);
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () => React.createElement("p", null, "not-rendered"),
+      DocumentComponent: MyDocument as unknown as React.ComponentType,
+      enhancePageElement: () => React.createElement(Widget),
+      flushPreloads,
+      renderToReadableStream: (element: React.ReactNode) =>
+        reactRenderToReadableStream(element as React.ReactElement),
+    });
+
+    const html = await response.text();
+    expect(html).toContain("<p>widget</p>");
+    expect(html).toContain('"dynamicIds":["pages/post.tsx -> ./widget"]');
   });
 
   it("reports the resolved Pages tag after an on-demand regeneration", async () => {
@@ -2097,5 +2188,240 @@ describe("pages page response", () => {
 
     expect(enhancePageElement).toHaveBeenCalledTimes(1);
     expect(renderToReadableStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Ported from Next.js test/e2e/script-loader (script-loader.test.ts and its
+// pages/_document.js) and the placement rules in pages/_document.tsx:
+// beforeInteractive scripts render in <head> ahead of the framework scripts
+// (inline ones after the font links, src ones as a preload link plus a
+// `defer` script), and the Document's other scripts become
+// `__NEXT_DATA__.scriptLoader`.
+describe("pages page response next/script placement", () => {
+  const renderWithReact = (element: React.ReactNode) =>
+    reactRenderToReadableStream(element as React.ReactElement);
+  const renderDocumentWithReact = async (element: React.ReactNode) =>
+    new Response(await reactRenderToReadableStream(element as React.ReactElement)).text();
+  const readNextData = (html: string): Record<string, unknown> =>
+    JSON.parse(
+      html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/)?.[1] ??
+        "null",
+    ) as Record<string, unknown>;
+
+  it("emits page beforeInteractive scripts in <head>, ahead of the framework scripts", async () => {
+    const common = createCommonOptions();
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      createPageElement: () =>
+        React.createElement(
+          "main",
+          null,
+          React.createElement(
+            Script,
+            { id: "page-inline", strategy: "beforeInteractive" },
+            "window.inlineRan = '</script>'",
+          ),
+          React.createElement(Script, {
+            id: "page-src",
+            src: "/page-before.js",
+            strategy: "beforeInteractive",
+          }),
+          "page",
+        ),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+    const head = html.slice(0, html.indexOf("</head>"));
+
+    expect(head).toContain(
+      '<script id="page-inline" data-nscript="beforeInteractive">window.inlineRan = \'</\\u0073cript>\'</script>',
+    );
+    expect(head).toContain('<link rel="preload" href="/page-before.js" as="script" />');
+    expect(head).toContain(
+      '<script id="page-src" src="/page-before.js" defer data-nscript="beforeInteractive"></script>',
+    );
+    expectFragmentsInOrder(html, [
+      'href="/font.css"',
+      'id="page-inline"',
+      'id="page-src"',
+      'src="/entry.js"',
+      '<div id="__next">',
+    ]);
+    // The page tree renders nothing in their place.
+    expect(html.slice(html.indexOf('<div id="__next">'))).not.toContain("page-src");
+    expect(html.slice(html.indexOf('<div id="__next">'))).not.toContain("page-inline");
+  });
+
+  it("moves src beforeInteractive scripts after __NEXT_DATA__ with disableOptimizedLoading", async () => {
+    const common = createCommonOptions();
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      disableOptimizedLoading: true,
+      createPageElement: () =>
+        React.createElement(Script, {
+          id: "page-src",
+          src: "/page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expect(html.slice(0, html.indexOf("</head>"))).toContain(
+      '<link rel="preload" href="/page-before.js" as="script" />',
+    );
+    expect(html).toContain(
+      '<script id="page-src" src="/page-before.js" data-nscript="beforeInteractive"></script>',
+    );
+    expectFragmentsInOrder(html, ["</head>", 'id="__NEXT_DATA__"', 'id="page-src"']);
+  });
+
+  it("emits a beforeInteractive script that renders after the head was sent after the page root", async () => {
+    const common = createCommonOptions();
+    let releaseLate!: () => void;
+    const late = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    function Late() {
+      React.use(late);
+      return React.createElement(
+        Script,
+        { id: "late-before", strategy: "beforeInteractive" },
+        "window.lateBeforeInteractive = true",
+      );
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      createPageElement: () =>
+        React.createElement(React.Suspense, { fallback: null }, React.createElement(Late)),
+      renderToReadableStream: (element: React.ReactNode) => {
+        setTimeout(releaseLate, 10);
+        return reactRenderToReadableStream(element as React.ReactElement);
+      },
+    });
+    const html = await response.text();
+
+    expect(html.slice(0, html.indexOf("</head>"))).not.toContain("late-before");
+    expect(html).toContain(
+      '<script id="late-before" data-nscript="beforeInteractive">window.lateBeforeInteractive = true</script>',
+    );
+    // Ahead of the hydration data and bootstrap, outside the page root.
+    expectFragmentsInOrder(html, [
+      '<div id="__next">',
+      "</div>",
+      'id="late-before"',
+      "__NEXT_DATA__",
+    ]);
+    expect(readNextData(html).scriptLoader).toBeUndefined();
+  });
+
+  it("collects _document scripts: beforeInteractive into <head>, the rest into __NEXT_DATA__.scriptLoader", async () => {
+    const common = createCommonOptions();
+    function ScriptDocument() {
+      return React.createElement(
+        Html,
+        null,
+        React.createElement(
+          Head,
+          null,
+          React.createElement(Script, {
+            id: "document-head-before",
+            src: "/document-head.js",
+            strategy: "beforeInteractive",
+          }),
+        ),
+        React.createElement(
+          "body",
+          null,
+          React.createElement(Main),
+          React.createElement(NextScript),
+          React.createElement(Script, {
+            id: "document-after",
+            src: "/document-after.js",
+            onLoad: () => {},
+          }),
+          React.createElement(Script, {
+            id: "document-lazy",
+            src: "/document-lazy.js",
+            strategy: "lazyOnload",
+            stylesheets: ["/document-lazy.css"],
+          }),
+          React.createElement(Script, {
+            id: "document-body-before",
+            src: "/document-body.js",
+            strategy: "beforeInteractive",
+          }),
+        ),
+      );
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: ScriptDocument,
+      createPageElement: () =>
+        React.createElement(Script, {
+          id: "page-before",
+          src: "/page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderDocumentToString: renderDocumentWithReact,
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expect(readNextData(html).scriptLoader).toEqual([
+      { id: "document-after", src: "/document-after.js", strategy: "afterInteractive" },
+      {
+        id: "document-lazy",
+        src: "/document-lazy.js",
+        strategy: "lazyOnload",
+        stylesheets: ["/document-lazy.css"],
+      },
+    ]);
+    // The page's script first, then the Document's, all ahead of the
+    // framework scripts in <head>.
+    expectFragmentsInOrder(html, [
+      'id="page-before"',
+      'id="document-head-before"',
+      'id="document-body-before"',
+      'src="/entry.js"',
+      "</head>",
+    ]);
+    const body = html.slice(html.indexOf("<body"));
+    expect(body).not.toContain("document-head-before");
+    expect(body).not.toContain("document-body-before");
+    expect(body).not.toContain('<script id="document-after"');
+  });
+
+  it("collects page beforeInteractive scripts rendered by _document.getInitialProps renderPage", async () => {
+    const common = createCommonOptions();
+    function MyDocument() {
+      return null;
+    }
+    (MyDocument as unknown as { getInitialProps: unknown }).getInitialProps = async (ctx: {
+      defaultGetInitialProps: (ctx: unknown) => Promise<{ html: string }>;
+    }) => ctx.defaultGetInitialProps(ctx);
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () => React.createElement("p", null, "not-rendered"),
+      DocumentComponent: MyDocument as unknown as React.ComponentType,
+      enhancePageElement: () =>
+        React.createElement(Script, {
+          id: "render-page-before",
+          src: "/render-page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expectFragmentsInOrder(html, ['id="render-page-before"', 'src="/entry.js"', "</head>"]);
   });
 });

@@ -3,7 +3,7 @@ import { isClientHasCondition, type ClientHasCondition } from "./client-rewrites
 
 type ClientRedirectFields = Pick<
   NextRedirect,
-  "basePath" | "defaultLocaleVariant" | "locale" | "source"
+  "basePath" | "defaultLocaleVariant" | "locale" | "localeFallback" | "source"
 > & {
   has?: ClientHasCondition[];
   missing?: ClientHasCondition[];
@@ -43,6 +43,7 @@ function toClientRedirect(redirect: NextRedirect): ClientRedirect {
     locale: redirect.locale,
     basePath: redirect.basePath,
     defaultLocaleVariant: redirect.defaultLocaleVariant,
+    localeFallback: redirect.localeFallback,
   };
 
   if (hasServerOnlyCondition) {

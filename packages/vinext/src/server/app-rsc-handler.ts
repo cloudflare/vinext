@@ -73,6 +73,7 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { flattenErrorCauses } from "../utils/error-cause.js";
+import { isDomainLocaleUrl } from "../utils/domain-locale.js";
 import {
   hasBasePath,
   removeTrailingSlash,
@@ -133,6 +134,7 @@ import {
 } from "./app-page-navigation-params.js";
 import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
 import {
+  detectPathnameLocale,
   isLocaleRedirect,
   normalizeDefaultLocalePathname,
   shouldRestoreLocaleRootTrailingSlash,
@@ -1042,6 +1044,50 @@ function pathnameForResolvedUrl(resolvedUrl: string): string {
 }
 
 /**
+ * Drop the default locale that config matching spliced into a locale-less
+ * request when a generated i18n rewrite carried it into the destination.
+ *
+ * Config rewrites match `/${defaultLocale}${pathname}` (the domain's default
+ * on a locale domain, see `normalizeDefaultLocalePathname`), and
+ * `applyLocaleToRoutes` prefixes every local destination with
+ * `/:nextInternalLocale`, so `/old/123` on the `nl-NL` domain rewrites to
+ * `/nl-NL/plain/123`. Pages routes match the locale-stripped pathname and
+ * infer the same locale from the host again, but App routes own explicit
+ * locale segments and match the literal pathname: the inferred prefix let
+ * `app/[lang]/[...slug]` claim the request instead of `app/plain/[id]` (or
+ * made it a 404 without such a route). Next.js remembers that the prefix was
+ * inferred, keeps that only while the destination is the generated
+ * `/:nextInternalLocale` form and captured the inferred locale, and then
+ * matches App routes without it. A request or a destination that names its
+ * locale keeps it, and a later rewrite phase splices it in again.
+ *
+ * Ported from Next.js: packages/next/src/server/lib/router-utils/resolve-routes.ts
+ * (`localePathWasInferred`, vercel/next.js#98726).
+ */
+function stripInferredRewriteLocale(
+  options: { hostname: string; i18n: NextI18nConfig | null },
+  /** The pathname the rule was matched for, before the locale was spliced in. */
+  matchedPathname: string,
+  rewrite: NextRewrite,
+  destination: string,
+): string {
+  const { i18n } = options;
+  if (!i18n || !rewrite.destination.startsWith("/:nextInternalLocale")) return destination;
+  if (detectPathnameLocale(matchedPathname, i18n.locales)) return destination;
+  const inferredLocale = detectPathnameLocale(
+    normalizeDefaultLocalePathname(matchedPathname, i18n, { hostname: options.hostname }),
+    i18n.locales,
+  );
+  if (!inferredLocale || detectPathnameLocale(destination, i18n.locales) !== inferredLocale) {
+    return destination;
+  }
+  const segment = destination.split("/", 2)[1]!;
+  const rest = destination.slice(segment.length + 1);
+  // `/nl-NL`, `/nl-NL?x` and `/nl-NL#x` are the root.
+  return rest.startsWith("/") ? rest : `/${rest}`;
+}
+
+/**
  * Percent-encode the code points the URL parser encodes in a path (so `é`
  * becomes `%C3%A9`) without resolving dot segments or `\`: Next.js only parses
  * a rewrite destination's template, so a captured `../admin` stays verbatim.
@@ -1448,30 +1494,44 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // request-scoped constants from this point on.
   const matchPathname = (p: string): string =>
     normalizeDefaultLocalePathname(p, options.i18nConfig, { hostname: url.hostname });
-  // Header matching re-adds the root's trailing slash exactly where Next.js
-  // does, so a root rule's `/:nextInternalLocale(...)/` source matches. A
-  // `/_next/data` request was already rewritten to its page path, but its raw
-  // pathname ends in `.json`, so its slash is never restored.
+  // Config matching (redirects, headers, rewrites) re-adds the root's
+  // trailing slash exactly where Next.js does, so a root rule's
+  // `/:nextInternalLocale(...)/` source matches. A `/_next/data` request was
+  // already rewritten to its page path, but its raw pathname ends in `.json`,
+  // so its slash is never restored. Rewritten pathnames are re-normalized
+  // without it.
   const restoreLocaleRootTrailingSlash =
     !pagesDataRequest && shouldRestoreLocaleRootTrailingSlash(url.pathname, options);
-  const headerMatchPathname = normalizeDefaultLocalePathname(requestPathname, options.i18nConfig, {
-    hostname: url.hostname,
-    restoreRootTrailingSlash: restoreLocaleRootTrailingSlash,
-  });
+  const configMatchPathname = (p: string, isRequestPathname: boolean): string =>
+    normalizeDefaultLocalePathname(p, options.i18nConfig, {
+      hostname: url.hostname,
+      restoreRootTrailingSlash: isRequestPathname && restoreLocaleRootTrailingSlash,
+    });
+  const requestConfigMatchPathname = configMatchPathname(requestPathname, true);
+  const stripInferredLocale = (
+    matchedPathname: string,
+    rewrite: NextRewrite,
+    destination: string,
+  ): string =>
+    stripInferredRewriteLocale(
+      { hostname: url.hostname, i18n: options.i18nConfig },
+      matchedPathname,
+      rewrite,
+      destination,
+    );
 
   // Config sources match the request's raw encoded identity. Internal route
   // matching uses the normalized pathname separately, but decoding literal
   // source segments here would make aliases such as `/%72ewrite` match
   // `/rewrite`, unlike Next.js. Dynamic captures must likewise retain their
   // original percent-encoding for Location substitution.
-  const redirectPathname = matchPathname(requestPathname);
   const configMatchers =
     HAS_CONFIG_REDIRECTS && options.configRedirects.length
       ? await import("../config/config-matchers.js")
       : null;
   const redirect = configMatchers
     ? configMatchers.matchRedirect(
-        redirectPathname,
+        requestConfigMatchPathname,
         options.configRedirects,
         preMiddlewareRequestContext,
         basePathState,
@@ -1485,8 +1545,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // cache-busting `_rsc` param onto the Location. For plain (document)
     // requests, carry the original request query onto the Location so it
     // survives the redirect, mirroring Next.js resolve-routes.ts (issue #1529).
+    // A redirect to one of the app's locale domains keeps the whole request
+    // query, `_rsc` included, as Next.js does; createRscRedirectLocation
+    // returns cross-origin destinations unchanged.
+    const domainLocales = options.i18nConfig?.domains;
     const location =
-      isRscRequest && request.headers.get(RSC_HEADER) === "1"
+      isRscRequest &&
+      request.headers.get(RSC_HEADER) === "1" &&
+      !isDomainLocaleUrl(destination, domainLocales)
         ? // Encoded first, so the URL parser cannot strip captured control
           // characters and send an RSC navigation somewhere else.
           await createRscRedirectLocation(
@@ -1498,6 +1564,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               destination,
               url.search,
               redirect.destinationQuery,
+              domainLocales,
             ),
           );
     const response = new Response(null, {
@@ -1604,7 +1671,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       const response = await applyConfigHeadersToMiddlewareRedirect(middlewareResult.response, {
         basePathState,
         configHeaders: options.configHeaders,
-        pathname: headerMatchPathname,
+        pathname: requestConfigMatchPathname,
         recordCacheability: dispatchResponseStage === undefined,
         requestContext: preMiddlewareRequestContext,
       });
@@ -1656,7 +1723,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             resolveResponseStageCachePolicy({
               basePathState,
               configHeaders: options.configHeaders,
-              pathname: headerMatchPathname,
+              pathname: requestConfigMatchPathname,
               requestContext: preMiddlewareRequestContext,
             }),
           ),
@@ -1978,19 +2045,23 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           resolvedUrl,
           url,
         ),
-        paramsPathname: matchPathname(
+        paramsPathname: configMatchPathname(
           cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+          cleanPathnameIsRequestPathname,
         ),
         rewrites: [rewrite],
         staged: dispatchResponseStage !== undefined,
         validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
       },
-      matchPathname(cleanPathname),
+      configMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
       dispatchResponseStage === undefined,
     );
     if (beforeFilesRewrite instanceof Response) return beforeFilesRewrite;
     if (beforeFilesRewrite) {
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, beforeFilesRewrite);
+      resolvedUrl = mergeRewriteQuery(
+        resolvedUrl,
+        stripInferredLocale(cleanPathname, rewrite, beforeFilesRewrite),
+      );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
       resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
@@ -2677,8 +2748,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             didRewriteSourceExternally = true;
             return false;
           }
-          sourceRulesResolvedUrl = mergeRewriteQuery(sourceRulesResolvedUrl, destination);
-          sourceRulesPathname = pathnameForResolvedUrl(destination);
+          const sourceDestination = stripInferredLocale(sourceRulesPathname, rewrite, destination);
+          sourceRulesResolvedUrl = mergeRewriteQuery(sourceRulesResolvedUrl, sourceDestination);
+          sourceRulesPathname = pathnameForResolvedUrl(sourceDestination);
           didRewriteSource = true;
           if (stopAtRoute && (await reachedByDirectRequest()) !== null) break;
         }
@@ -3233,14 +3305,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             resolvedUrl,
             url,
           ),
-          paramsPathname: matchPathname(
+          paramsPathname: configMatchPathname(
             cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+            cleanPathnameIsRequestPathname,
           ),
           rewrites: [rewrite],
           staged: dispatchResponseStage !== undefined,
           validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
         },
-        matchPathname(cleanPathname),
+        configMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
         dispatchResponseStage === undefined,
       );
       if (afterFilesRewrite instanceof Response) {
@@ -3248,7 +3321,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return afterFilesRewrite;
       }
       if (!afterFilesRewrite) continue;
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, afterFilesRewrite);
+      resolvedUrl = mergeRewriteQuery(
+        resolvedUrl,
+        stripInferredLocale(cleanPathname, rewrite, afterFilesRewrite),
+      );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
       invalidateInterceptionCacheProof();
@@ -3362,14 +3438,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               resolvedUrl,
               url,
             ),
-            paramsPathname: matchPathname(
+            paramsPathname: configMatchPathname(
               cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+              cleanPathnameIsRequestPathname,
             ),
             rewrites: [rewrite],
             staged: dispatchResponseStage !== undefined,
             validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
           },
-          matchPathname(cleanPathname),
+          configMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
           dispatchResponseStage === undefined,
         );
         if (fallbackRewrite instanceof Response) {
@@ -3378,7 +3455,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         }
         if (!fallbackRewrite) continue;
         nextFallbackRewriteIndex = rewriteIndex + 1;
-        resolvedUrl = mergeRewriteQuery(resolvedUrl, fallbackRewrite);
+        resolvedUrl = mergeRewriteQuery(
+          resolvedUrl,
+          stripInferredLocale(cleanPathname, rewrite, fallbackRewrite),
+        );
         cleanPathname = pathnameForResolvedUrl(resolvedUrl);
         cleanPathnameIsRequestPathname = false;
         invalidateInterceptionCacheProof();

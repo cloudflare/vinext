@@ -10,6 +10,7 @@ import { isExternalUrl, isHashOnlyChange } from "../packages/vinext/src/shims/ro
 import { extractVinextNextDataJson } from "../packages/vinext/src/client/vinext-next-data.js";
 import { compileClientMiddlewareMatchers } from "../packages/vinext/src/entries/pages-client-entry.js";
 import { toClientRewrites } from "../packages/vinext/src/client/client-rewrites.js";
+import type { NextRewrite } from "../packages/vinext/src/config/next-config.js";
 import { isValidModulePath } from "../packages/vinext/src/client/validate-module-path.js";
 import vinext from "../packages/vinext/src/index.js";
 import { safeJsonStringify } from "../packages/vinext/src/server/html.js";
@@ -18921,14 +18922,16 @@ describe("next/dynamic shim", () => {
   });
 
   it("returns a component for SSR-enabled dynamic imports", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const FakeComponent = () => React.createElement("div", null, "Hello from dynamic");
     const DynamicComponent = dynamic(() => Promise.resolve({ default: FakeComponent }));
 
-    // renderToReadableStream handles React.lazy + Suspense
+    // Outside an App Router tree, the Pages Router preloads before rendering.
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynamicComponent));
     await stream.allReady;
     const html = await new Response(stream).text();
@@ -19003,13 +19006,15 @@ describe("next/dynamic shim", () => {
   });
 
   it("accepts module without default export (bare component)", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const BareComponent = () => React.createElement("p", null, "Bare export");
     const DynamicComponent = dynamic(() => Promise.resolve(BareComponent));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynamicComponent));
     await stream.allReady;
     const html = await new Response(stream).text();
@@ -19017,7 +19022,8 @@ describe("next/dynamic shim", () => {
   });
 
   it("forwards props to the underlying component", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19025,6 +19031,7 @@ describe("next/dynamic shim", () => {
       React.createElement("span", null, `Hello ${name}`);
     const DynamicGreeter = dynamic(() => Promise.resolve({ default: Greeter }));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(
       React.createElement(DynamicGreeter, { name: "World" }),
     );
@@ -19035,6 +19042,8 @@ describe("next/dynamic shim", () => {
 
   it("renders loading fallback when component not yet resolved (SSR)", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19047,8 +19056,10 @@ describe("next/dynamic shim", () => {
 
     const DynamicSlow = dynamic(() => loaderPromise as any, { loading: Loading });
 
-    // Start streaming — the shell includes the Suspense fallback
-    const stream = await renderToReadableStream(React.createElement(DynamicSlow));
+    // Start streaming — in an App Router tree, the shell includes the Suspense fallback
+    const stream = await renderToReadableStream(
+      withAppRouterTree(React.createElement(DynamicSlow)),
+    );
     // Resolve the loader so the stream can complete
     resolveLoader({ default: SlowComponent });
     await stream.allReady;
@@ -19060,6 +19071,8 @@ describe("next/dynamic shim", () => {
 
   it("streaming renderer resolves multiple dynamic components", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19073,12 +19086,12 @@ describe("next/dynamic shim", () => {
       () => new Promise<any>((r) => setTimeout(() => r({ default: CompB }), 10)),
     );
 
-    // renderToReadableStream handles React.lazy via Suspense
-    const streamA = await renderToReadableStream(React.createElement(DynA));
+    // In an App Router tree, renderToReadableStream waits for React.lazy
+    const streamA = await renderToReadableStream(withAppRouterTree(React.createElement(DynA)));
     await streamA.allReady;
     const htmlA = await new Response(streamA).text();
 
-    const streamB = await renderToReadableStream(React.createElement(DynB));
+    const streamB = await renderToReadableStream(withAppRouterTree(React.createElement(DynB)));
     await streamB.allReady;
     const htmlB = await new Response(streamB).text();
 
@@ -19086,16 +19099,24 @@ describe("next/dynamic shim", () => {
     expect(htmlB).toContain("Component B");
   });
 
-  it("flushPreloads remains an immediate no-op across repeated calls", async () => {
-    const { flushPreloads } = await import("../packages/vinext/src/shims/dynamic.js");
+  it("flushPreloads resolves once every dynamic() has loaded", async () => {
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
 
+    let loaded = false;
+    dynamic(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      loaded = true;
+      return { default: () => null };
+    });
     await flushPreloads();
-    const result = await flushPreloads();
-    expect(result).toEqual([]);
+    expect(loaded).toBe(true);
   });
 
   it("loading component receives App Router loading props (pastDelay:true)", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToStaticMarkup } = await import("react-dom/server");
 
@@ -19111,7 +19132,7 @@ describe("next/dynamic shim", () => {
       loading: Loading,
     });
 
-    renderToStaticMarkup(React.createElement(DynComp));
+    renderToStaticMarkup(withAppRouterTree(React.createElement(DynComp)));
     expect(receivedProps).not.toBeNull();
     expect(receivedProps.isLoading).toBe(true);
     // pastDelay is true on the server to match the client first render and the
@@ -19140,7 +19161,8 @@ describe("next/dynamic shim", () => {
   });
 
   it("handles module with both default and named exports", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19149,25 +19171,36 @@ describe("next/dynamic shim", () => {
 
     const DynComp = dynamic(() => Promise.resolve({ default: MainComponent, namedHelper }));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynComp));
     await stream.allReady;
     const html = await new Response(stream).text();
     expect(html).toContain("Main");
   });
 
-  it("loader rejection does not crash flushPreloads", async () => {
+  it("loader rejection is logged, not thrown, by flushPreloads", async () => {
     const { default: dynamic, flushPreloads } =
       await import("../packages/vinext/src/shims/dynamic.js");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    dynamic(() => Promise.reject(new Error("Module not found")));
+    try {
+      await flushPreloads();
+      dynamic(() => Promise.reject(new Error("Module not found")));
 
-    // flushPreloads should not throw (it's now a no-op for the server lazy path,
-    // but kept for backward compatibility with Pages Router)
-    await expect(flushPreloads()).resolves.not.toThrow();
+      await expect(flushPreloads()).resolves.toBeUndefined();
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("next/dynamic failed to load"),
+        expect.objectContaining({ message: "Module not found" }),
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("loader rejection renders loading component with error", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19183,7 +19216,7 @@ describe("next/dynamic shim", () => {
     });
 
     // The error boundary renders the loading component with the error
-    const stream = await renderToReadableStream(React.createElement(DynComp));
+    const stream = await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)));
     await stream.allReady;
     const html = await new Response(stream).text();
     expect(html).toContain("Error: chunk load fail");
@@ -19191,25 +19224,31 @@ describe("next/dynamic shim", () => {
 
   it("loader rejection without loading component propagates via onError", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const DynComp = dynamic(() => Promise.reject(new Error("fail")));
 
-    // Without a loading component, the Suspense fallback is null.
-    // The rejected loader throws during rendering, caught by onError.
+    // Without a loading component there is no boundary, so the rejected
+    // loader errors the shell and reaches onError.
     const errors: Error[] = [];
-    const stream = await renderToReadableStream(React.createElement(DynComp), {
+    await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)), {
       onError(err: unknown) {
         if (err instanceof Error) errors.push(err);
       },
-    });
-    await stream.allReady.catch(() => {});
+    }).then(
+      (stream) => stream.allReady,
+      () => {},
+    );
     expect(errors.some((e) => e.message === "fail")).toBe(true);
   });
 
   it("loader rejection with non-Error value is caught during SSR", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -19217,12 +19256,14 @@ describe("next/dynamic shim", () => {
 
     // Non-Error rejection values are caught by React's SSR error handling
     const errors: unknown[] = [];
-    const stream = await renderToReadableStream(React.createElement(DynComp), {
+    await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)), {
       onError(err: unknown) {
         errors.push(err);
       },
-    });
-    await stream.allReady.catch(() => {});
+    }).then(
+      (stream) => stream.allReady,
+      () => {},
+    );
     expect(errors.length).toBeGreaterThan(0);
   });
 });
@@ -27272,6 +27313,391 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
+  it.each([
+    [false, true],
+    [true, false],
+  ])(
+    "matches i18n root config rules against the trailing-slash locale root (skipProxyUrlNormalize: %s)",
+    async (skipProxyUrlNormalize, redirected) => {
+      // With trailingSlash, a root rule is emitted as `/:nextInternalLocale(...)/`
+      // (plus the `/en/` redirect literal), so the default-locale root must be
+      // matched as `/en/` on the client, as on the server. Like the server's
+      // `shouldRestoreLocaleRootTrailingSlash`, the slash is kept only because the
+      // navigation URL ends with `/`, and never with skipProxyUrlNormalize.
+      const previousWindow = (globalThis as any).window;
+      const originalFetch = globalThis.fetch;
+      const previousTrailingSlash = process.env.__VINEXT_TRAILING_SLASH;
+      const previousSkipProxyUrlNormalize = process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE;
+      process.env.__VINEXT_TRAILING_SLASH = "true";
+      process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE = String(skipProxyUrlNormalize);
+
+      const homeLoader = vi.fn(async () => makePageModule("home"));
+      const destinationLoader = vi.fn(async () => makePageModule("destination"));
+      const { win, pushState } = createDataNavWindow({
+        locale: "en",
+        pathname: "/about/",
+        loaders: {
+          "/": homeLoader,
+          "/about": vi.fn(async () => makePageModule("about")),
+          "/somewhere/else": destinationLoader,
+        },
+        ssgPatterns: [],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      const { applyLocaleToRoutes } =
+        await import("../packages/vinext/src/config/config-matchers.js");
+      const { toClientRedirects } =
+        await import("../packages/vinext/src/client/client-redirects.js");
+      // Drop the unprefixed `/` fallback copy so only the locale-root variants
+      // can match.
+      (win as any).__VINEXT_CLIENT_REDIRECTS__ = toClientRedirects(
+        applyLocaleToRoutes(
+          [{ source: "/", destination: "/somewhere/else/", permanent: false }],
+          { locales: ["en", "fr"], defaultLocale: "en" },
+          "redirect",
+          { trailingSlash: true },
+        ).filter((redirect) => redirect.source !== "/"),
+      );
+      (globalThis as any).window = win;
+      vi.resetModules();
+
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+        expect(await Router.push("/")).toBe(true);
+
+        expect(homeLoader).toHaveBeenCalledTimes(redirected ? 0 : 1);
+        expect(destinationLoader).toHaveBeenCalledTimes(redirected ? 1 : 0);
+        expect(pushState).toHaveBeenLastCalledWith(
+          expect.anything(),
+          "",
+          redirected ? "/somewhere/else/" : "/",
+        );
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        if (previousTrailingSlash === undefined) delete process.env.__VINEXT_TRAILING_SLASH;
+        else process.env.__VINEXT_TRAILING_SLASH = previousTrailingSlash;
+        if (previousSkipProxyUrlNormalize === undefined) {
+          delete process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE;
+        } else {
+          process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE = previousSkipProxyUrlNormalize;
+        }
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("re-normalizes each rewrite chain destination like the server", async () => {
+    // The server matches later rules against the default-locale-prefixed
+    // destination (`configSourcePathname()`), so a `locale: false` rule
+    // written against the bare destination does not continue the chain.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const middleLoader = vi.fn(async () => makePageModule("middle"));
+    const finalLoader = vi.fn(async () => makePageModule("final"));
+    const { win, pushState } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/middle": middleLoader,
+        "/final": finalLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [
+        { source: "/:locale/start", destination: "/middle", locale: false },
+        { source: "/middle", destination: "/final", locale: false },
+      ],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/start")).toBe(true);
+
+      expect(middleLoader).toHaveBeenCalledTimes(1);
+      expect(finalLoader).not.toHaveBeenCalled();
+      expect(pushState).toHaveBeenLastCalledWith(expect.anything(), "", "/start");
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    ["generated locale variants", true, "/final"],
+    ["only the unprefixed fallback copy", false, "/middle"],
+  ])(
+    "continues rewrite chains through locale variants, not fallback copies: %s",
+    async (_label, withLocaleVariants, expectedRoute) => {
+      // Like the server, the destination is re-prefixed with the default
+      // locale, so the localized variant continues the chain and the
+      // unprefixed fallback copy never matches.
+      const previousWindow = (globalThis as any).window;
+      const originalFetch = globalThis.fetch;
+
+      const middleLoader = vi.fn(async () => makePageModule("middle"));
+      const finalLoader = vi.fn(async () => makePageModule("final"));
+      const { win } = createDataNavWindow({
+        locale: "en",
+        loaders: {
+          "/": vi.fn(async () => makePageModule("home")),
+          "/middle": middleLoader,
+          "/final": finalLoader,
+        },
+        ssgPatterns: [],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      const { applyLocaleToRoutes } =
+        await import("../packages/vinext/src/config/config-matchers.js");
+      const ordinary = applyLocaleToRoutes<NextRewrite>(
+        [{ source: "/middle", destination: "/final" }],
+        { locales: ["en", "fr"], defaultLocale: "en" },
+        "rewrite",
+      ).filter((rule) => withLocaleVariants || rule.localeFallback);
+      (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+        beforeFiles: [
+          { source: "/:locale/start", destination: "/middle", locale: false },
+          ...ordinary,
+        ],
+        afterFiles: [],
+        fallback: [],
+      });
+      (globalThis as any).window = win;
+      vi.resetModules();
+
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+        expect(await Router.push("/start")).toBe(true);
+
+        expect(middleLoader).toHaveBeenCalledTimes(expectedRoute === "/middle" ? 1 : 0);
+        expect(finalLoader).toHaveBeenCalledTimes(expectedRoute === "/final" ? 1 : 0);
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("leaves params with literal suffixes to the full config matcher", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const slugLoader = vi.fn(async () => makePageModule("slug"));
+    const docsLoader = vi.fn(async () => makePageModule("docs"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/[slug]": slugLoader,
+        "/docs/[locale]": docsLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/:slug.md", destination: "/docs/:locale", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/foo.txt")).toBe(true);
+
+      expect(slugLoader).toHaveBeenCalledTimes(1);
+      expect(docsLoader).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("adds unused source captures to the rewritten query, as matchRewrite does", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const { win, buildId } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/promo": vi.fn(async () => makePageModule("promo")),
+        "/about": vi.fn(async () => makePageModule("about")),
+      },
+      ssgPatterns: [],
+      sspPatterns: ["/about"],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/promo", destination: "/about", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => new Response("{}"),
+    );
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/promo")).toBe(true);
+
+      expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+        `/_next/data/${buildId}/about.json?locale=en`,
+      ]);
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    ["a mixed-case literal", "/:locale/FILES", "/about", "/files", "/about"],
+    [
+      "a __proto__ capture",
+      "/:locale/:__proto__",
+      "/show/:locale/:__proto__",
+      "/value",
+      "/show/en/value",
+    ],
+  ])(
+    "matches i18n client rewrites like the server for %s",
+    async (_label, source, destination, target, expectedRoute) => {
+      // Locale prefixing reaches source shapes the simple matcher handles
+      // differently from matchConfigPattern, so i18n navigations use the full
+      // matcher.
+      const previousWindow = (globalThis as any).window;
+      const originalFetch = globalThis.fetch;
+
+      const loaders = {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/about": vi.fn(async () => makePageModule("about")),
+        "/show/[locale]/[value]": vi.fn(async () => makePageModule("show")),
+      };
+      const { win } = createDataNavWindow({
+        locale: "en",
+        loaders,
+        ssgPatterns: [],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+        beforeFiles: [{ source, destination, locale: false }],
+        afterFiles: [],
+        fallback: [],
+      });
+      (globalThis as any).window = win;
+      vi.resetModules();
+
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+        expect(await Router.push(target)).toBe(true);
+
+        const expectedLoader =
+          expectedRoute === "/about" ? loaders["/about"] : loaders["/show/[locale]/[value]"];
+        expect(expectedLoader).toHaveBeenCalledTimes(1);
+        for (const loader of Object.values(loaders)) {
+          if (loader !== expectedLoader) expect(loader).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("keeps a source trailing slash required when the pathname has none", async () => {
+    // matchConfigPattern only makes a source's trailing slash optional when the
+    // pathname has one; the sync client matcher must agree.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const articleLoader = vi.fn(async () => makePageModule("article"));
+    const aboutLoader = vi.fn(async () => makePageModule("about"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/article": articleLoader,
+        "/about": aboutLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/article/", destination: "/about", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/article")).toBe(true);
+
+      expect(articleLoader).toHaveBeenCalledTimes(1);
+      expect(aboutLoader).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
   it("applies config redirects before rendering a matching plain dynamic page", async () => {
     const previousWindow = (globalThis as any).window;
     const originalFetch = globalThis.fetch;
@@ -35100,6 +35526,94 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
     expect(matchRedirect("/sv/old", rules, emptyCtx)?.destination).toBe("/sv/new");
     expect(matchRedirect("/nl/old", rules, emptyCtx)?.destination).toBe("/nl/new");
   });
+
+  it("processRoutes: redirects each domain's default locale to that domain first", async () => {
+    // Observed on real Next.js 16.2.7: the per-domain variants come before the
+    // global default one and ignore the request host, and basePath goes inside
+    // the absolute destination unless the rule opts out of basePath.
+    const { matchRedirect, applyLocaleToRoutes } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const i18n = {
+      locales: ["en", "fr", "nl"],
+      defaultLocale: "en",
+      domains: [
+        { domain: "example.com", defaultLocale: "en" },
+        { domain: "example.fr", defaultLocale: "fr", http: true as const },
+      ],
+    };
+    const rules = applyLocaleToRoutes(
+      [
+        { source: "/old", destination: "/new", permanent: false as const },
+        { source: "/ext", destination: "https://ext.test/x", permanent: false as const },
+        {
+          source: "/nobp",
+          destination: "/new",
+          permanent: false as const,
+          basePath: false as const,
+        },
+      ],
+      i18n,
+      "redirect",
+      { basePath: "/app" },
+    );
+    const underBasePath = { basePath: "/app", hadBasePath: true };
+    expect(matchRedirect("/en/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "https://example.com/app/new",
+    );
+    expect(matchRedirect("/fr/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "http://example.fr/app/new",
+    );
+    // A locale without a domain default keeps the relative destination, which
+    // gets the basePath like any local one (processRoutes' `destBasePath` in
+    // Next.js 16.4.6 load-custom-routes.ts).
+    expect(matchRedirect("/nl/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "/app/nl/new",
+    );
+    expect(matchRedirect("/fr/ext", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "https://ext.test/x",
+    );
+    expect(
+      matchRedirect("/fr/nobp", rules, emptyCtx, { basePath: "/app", hadBasePath: false })
+        ?.destination,
+    ).toBe("http://example.fr/new");
+    expect(rules.filter((rule) => rule.source.endsWith("/ext")).map((rule) => rule.source)).toEqual(
+      ["/:nextInternalLocale(en|fr|nl)/ext", "/ext"],
+    );
+
+    // Without a domain whose default is the global default, the global
+    // default variant keeps its relative destination.
+    const frDomainOnly = applyLocaleToRoutes(
+      [{ source: "/old", destination: "/new", permanent: false as const }],
+      { ...i18n, domains: [i18n.domains[1]] },
+      "redirect",
+    );
+    expect(matchRedirect("/en/old", frDomainOnly, emptyCtx)?.destination).toBe("/new");
+    expect(matchRedirect("/fr/old", frDomainOnly, emptyCtx)?.destination).toBe(
+      "http://example.fr/new",
+    );
+
+    // With trailingSlash, the root variants keep the slash, as in Next.js.
+    const rootRules = applyLocaleToRoutes(
+      [{ source: "/", destination: "/new/", permanent: false as const }],
+      i18n,
+      "redirect",
+      { basePath: "/app", trailingSlash: true },
+    );
+    expect(rootRules.slice(0, 3).map((rule) => [rule.source, rule.destination])).toEqual([
+      ["/en/", "https://example.com/app/new/"],
+      ["/fr/", "http://example.fr/app/new/"],
+      ["/en/", "/new/"],
+    ]);
+
+    // Rewrites never get domain variants.
+    const rewrites = applyLocaleToRoutes(
+      [{ source: "/old", destination: "/new" }],
+      i18n,
+      "rewrite",
+      { basePath: "/app" },
+    );
+    expect(rewrites.every((rule) => rule.destination.startsWith("/"))).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -35135,6 +35649,36 @@ describe("default-locale path normalisation (issue #1336, item 4)", () => {
     expect(normalizeDefaultLocalePathname("/about", i18n)).toBe("/en/about");
     expect(normalizeDefaultLocalePathname("/", i18n)).toBe("/en");
     expect(normalizeDefaultLocalePathname("/api/health", i18n)).toBe("/en/api/health");
+  });
+
+  it("matches trailingSlash root redirects and rewrites against the restored locale root", async () => {
+    // resolve-routes.ts re-adds the slash (`maybeAddTrailingSlash`), so the
+    // `/:nextInternalLocale(...)/` root sources emitted for trailingSlash match.
+    const { normalizeDefaultLocalePathname } =
+      await import("../packages/vinext/src/server/pages-i18n.js");
+    const { applyLocaleToRoutes, matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const i18n = { locales: ["en", "sv", "nl"], defaultLocale: "en" };
+    const root = normalizeDefaultLocalePathname("/", i18n, { restoreRootTrailingSlash: true });
+    // A raw pathname without the slash (`/docs` under basePath `/docs`).
+    const bareRoot = normalizeDefaultLocalePathname("/", i18n);
+
+    const redirects = applyLocaleToRoutes(
+      [{ source: "/", destination: "/home/", permanent: false }],
+      i18n,
+      "redirect",
+      { trailingSlash: true },
+    );
+    expect(matchRedirect(root, redirects, emptyCtx)).toMatchObject({ destination: "/home/" });
+    expect(matchRedirect(bareRoot, redirects, emptyCtx)).toBeNull();
+    const rewrites = applyLocaleToRoutes(
+      [{ source: "/", destination: "/home/" }],
+      i18n,
+      "rewrite",
+      { trailingSlash: true },
+    );
+    expect(matchRewrite(root, rewrites, emptyCtx)).toBe("/en/home/");
+    expect(matchRewrite(bareRoot, rewrites, emptyCtx)).toBeNull();
   });
 
   it("normalizeDefaultLocalePathname leaves locale-prefixed paths untouched", async () => {

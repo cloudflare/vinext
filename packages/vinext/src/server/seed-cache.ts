@@ -66,6 +66,7 @@ import {
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
 import { collectPrerenderedPagesEntries } from "./prerendered-pages-entries.js";
+import { setSeededPrerenderedPages } from "./seeded-prerendered-pages.js";
 
 type PrerenderCacheSeedMetadata = {
   expireSeconds?: number;
@@ -132,6 +133,7 @@ export async function seedMemoryCacheFromPrerender(
   // in a new build still fails closed to an empty set — the stale paths from a
   // previous build are never visible to the new server process.
   clearPregeneratedConcretePaths();
+  setSeededPrerenderedPages(false);
 
   const manifestPath = path.join(serverDir, "vinext-prerender.json");
   const manifest = readPrerenderManifest(manifestPath);
@@ -261,6 +263,9 @@ export async function seedMemoryCacheFromPrerender(
   // Pages Router routes, keyed and shaped as the Pages handler stores them
   // after a render, so their first request is a HIT too (#4389). Like that
   // handler's writes, they carry the route's lifetime and no tags.
+  // Seeded into the active CDN adapter (the default writer), they let the
+  // handler serve automatically static pages from the cache as well.
+  let seededPagesDocuments = false;
   for (const entry of collectPrerenderedPagesEntries(manifest, prerenderDir)) {
     const data: CachedPagesValue | CachedRedirectValue | null =
       entry.kind === "pages"
@@ -279,8 +284,10 @@ export async function seedMemoryCacheFromPrerender(
         expireSeconds: typeof entry.route.expire === "number" ? entry.route.expire : undefined,
       }),
     });
+    if (entry.kind === "pages") seededPagesDocuments = true;
     seeded++;
   }
+  setSeededPrerenderedPages(seededPagesDocuments && !options?.writePagesEntry);
 
   return seeded;
 }

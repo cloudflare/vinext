@@ -14,6 +14,7 @@
 
 import type { ComponentType, ReactNode } from "react";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
+import { hasSeededPrerenderedPages } from "./seeded-prerendered-pages.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
@@ -1242,11 +1243,13 @@ export function createPagesPageHandler(
             return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
           },
           fontLinkHeader,
+          flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
           i18n: buildI18nRenderContext(i18nConfig, locale, currentDefaultLocale, domainLocales),
           staticPathsDefaultLocale: i18nConfig?.defaultLocale,
           isrCacheKey: pageIsrCacheKey,
           isrGet: routeIsrGet,
-          hasPrerenderedPages: getCdnCacheAdapter().hasPrerenderedPages,
+          hasPrerenderedPages:
+            getCdnCacheAdapter().hasPrerenderedPages === true || hasSeededPrerenderedPages(),
           isrSet: routeIsrSet,
           expireSeconds: vinextConfig.expireTime,
           isBuildTimePrerendering:

@@ -369,6 +369,12 @@ export type ResolvePagesPageDataOptions = {
     props: Record<string, unknown>;
     revalidateSeconds: number | false;
   }) => Promise<void>;
+  /**
+   * `flushPreloads` from `next/dynamic`, awaited before data fetching (and
+   * again by the render), but not for cache hits: Next.js preloads in
+   * `renderToHTMLImpl`, which a response-cache hit never reaches.
+   */
+  flushPreloads?: (() => Promise<void> | void) | undefined;
   nextData?: PagesNextDataExtras;
   /**
    * The request's User-Agent string. When this matches a known crawler/bot
@@ -1368,6 +1374,11 @@ export async function resolvePagesPageData(
   }
 
   async function loadForegroundAppInitialRenderProps(): Promise<ResolvePagesPageDataResult | null> {
+    // The foreground _app.getInitialProps, gSSP and gSP paths start here
+    // (a page-only getInitialProps flushes below). Load every dynamic()
+    // first, like Next.js's render.tsx, so an AppTree render in
+    // getInitialProps sees them loaded.
+    await options.flushPreloads?.();
     const result = await loadPagesAppInitialRenderProps(options, getSharedReqRes);
     if (result.kind === "response") {
       return {
@@ -1511,6 +1522,7 @@ export async function resolvePagesPageData(
             // `_app.getInitialProps` and `_document` share one req/res, as in the
             // foreground render.
             const reqRes = (options.createRegenerationReqRes ?? options.createGsspReqRes)();
+            await options.flushPreloads?.();
             const freshAppResult = await loadPagesAppInitialRenderProps(options, () => reqRes);
             if (freshAppResult.kind === "response") return;
 
@@ -1901,6 +1913,7 @@ export async function resolvePagesPageData(
     !hasPagesGetInitialProps(options.AppComponent) &&
     hasPagesGetInitialProps(options.pageModule.default)
   ) {
+    await options.flushPreloads?.();
     const { req, res, responsePromise } = getSharedReqRes();
     const initialProps = await loadPagesGetInitialProps(options.pageModule.default, {
       req,

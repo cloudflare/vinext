@@ -12,7 +12,7 @@
  *   - "lazyOnload": deferred until window.load + requestIdleCallback
  *   - "worker": sets type="text/partytown" (requires Partytown setup)
  */
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as ReactDOM from "react-dom";
 import { hasAppNavigationRuntimeBootstrap } from "../client/navigation-runtime.js";
 import { escapeInlineContent } from "./head.js";
@@ -21,122 +21,18 @@ import {
   useBeforeInteractiveRegister,
   type BeforeInteractiveInlineScript,
 } from "./before-interactive-context.js";
+import { usePagesScriptLoader } from "./pages-script-loader.js";
+import {
+  insertClientStylesheets,
+  loadClientScript,
+  loadedScripts,
+  resolveScriptNonce,
+  scheduleLazyOnload,
+  stringifyInlineContent,
+  type ScriptProps,
+} from "./script-loader.js";
 
-export type ScriptProps = React.ScriptHTMLAttributes<HTMLScriptElement> & {
-  /** Script source URL */
-  src?: string;
-  /** Loading strategy. Default: "afterInteractive" */
-  strategy?: "beforeInteractive" | "afterInteractive" | "lazyOnload" | "worker";
-  /** Unique identifier for the script */
-  id?: string;
-  /** Called when the script has loaded */
-  onLoad?: (e: unknown) => void;
-  /** Called when the script is ready (after load, and on every re-render if already loaded) */
-  onReady?: () => void;
-  /** Called on script load error */
-  onError?: (e: unknown) => void;
-  /** Inline script content */
-  children?: React.ReactNode;
-  /** Script type attribute */
-  type?: string;
-  /** Async attribute */
-  async?: boolean;
-  /** Defer attribute */
-  defer?: boolean;
-  /** Crossorigin attribute */
-  crossOrigin?: React.ScriptHTMLAttributes<HTMLScriptElement>["crossOrigin"];
-  /** Nonce for CSP */
-  nonce?: string;
-  /** Integrity hash */
-  integrity?: string;
-  /**
-   * Associated stylesheets to load alongside the script. Emitted as
-   * `<link rel="stylesheet" href="...">` on SSR (via `ReactDOM.preinit`)
-   * and inserted into `<head>` on the client load path.
-   *
-   * Mirrors Next.js App Router behaviour at
-   * `.nextjs-ref/packages/next/src/client/script.tsx` (`insertStylesheets`
-   * and the `appDir` block).
-   */
-  stylesheets?: string[];
-};
-
-// Track scripts that have already been loaded, plus remote scripts currently
-// loading, to avoid duplicate DOM insertion when same-src components mount
-// before the first load event fires.
-const loadedScripts = new Set<string>();
-const loadingScripts = new Map<string, Promise<Event>>();
-
-function getClientAutoNonce(): string | undefined {
-  if (typeof document === "undefined") return undefined;
-
-  const existingNonceElement = document.querySelector("[nonce]");
-  if (!existingNonceElement) return undefined;
-
-  // `HTMLElement` is not defined in some SSR/edge runtimes that polyfill
-  // `document` but stop short of the full DOM surface. Guarding the
-  // constructor before `instanceof` keeps SSR from crashing in those hosts;
-  // when the constructor *is* present we still prefer the typed `.nonce`
-  // property because browsers strip the `nonce` attribute from serialised
-  // HTML for CSP reasons.
-  if (typeof HTMLElement !== "undefined" && existingNonceElement instanceof HTMLElement) {
-    return existingNonceElement.nonce || existingNonceElement.getAttribute("nonce") || undefined;
-  }
-
-  return existingNonceElement.getAttribute("nonce") || undefined;
-}
-
-function resolveScriptNonce(explicitNonce: unknown, contextualNonce?: string): string | undefined {
-  if (typeof explicitNonce === "string" && explicitNonce.length > 0) {
-    return explicitNonce;
-  }
-
-  if (typeof contextualNonce === "string" && contextualNonce.length > 0) {
-    return contextualNonce;
-  }
-
-  if (typeof window === "undefined") {
-    return undefined;
-  }
-
-  return getClientAutoNonce();
-}
-
-/**
- * Insert `<link rel="stylesheet">` tags into `document.head` for each entry
- * in `stylesheets`. Used by the imperative client-side load path
- * (`handleClientScriptLoad`) when `ReactDOM.preinit` is not available
- * (e.g. pre-Float React or hosts that strip it). Mirrors Next.js's
- * `insertStylesheets` Pages-Router fallback at
- * `.nextjs-ref/packages/next/src/client/script.tsx:48-59`.
- *
- * The `ReactDOM.preinit` path is preferred where available — it dedupes
- * across mounts and respects React Float's hoisting order. This DOM
- * fallback is best-effort: no dedupe, no ordering guarantee.
- */
-function insertClientStylesheets(stylesheets: string[] | undefined): void {
-  if (!stylesheets || stylesheets.length === 0) return;
-  if (typeof document === "undefined") return;
-
-  // Prefer ReactDOM.preinit when available — it dedupes via React Float
-  // and matches Next.js's app-router behaviour.
-  if (typeof ReactDOM.preinit === "function") {
-    for (const href of stylesheets) {
-      ReactDOM.preinit(href, { as: "style" });
-    }
-    return;
-  }
-
-  const head = document.head;
-  if (!head) return;
-  for (const href of stylesheets) {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.type = "text/css";
-    link.href = href;
-    head.appendChild(link);
-  }
-}
+export { handleClientScriptLoad, initScriptLoader, type ScriptProps } from "./script-loader.js";
 
 /**
  * Emit `<link rel="stylesheet">` tags during SSR for each entry in
@@ -174,13 +70,6 @@ function buildBeforeInteractiveScriptProps(options: {
     };
   }
   return scriptProps;
-}
-
-function stringifyInlineContent(value: string | TrustedHTML): string {
-  // TrustedHTML is intentionally stringified at the DOM boundary, matching
-  // React's dangerouslySetInnerHTML contract.
-  // oxlint-disable-next-line typescript/no-base-to-string
-  return String(value);
 }
 
 /**
@@ -277,164 +166,38 @@ function collectBeforeInteractiveAttributes(
   return out;
 }
 
-function setBooleanScriptAttribute(el: HTMLScriptElement, attr: string, value: unknown): boolean {
-  const enabled = value !== false && value !== "false" && Boolean(value);
-
-  switch (attr) {
-    case "async":
-      el.async = enabled;
-      break;
-    case "defer":
-      el.defer = enabled;
-      break;
-    case "noModule":
-    case "nomodule":
-      el.noModule = enabled;
-      break;
-    default:
-      return false;
-  }
-
-  if (!enabled) {
-    // Dynamic script elements start in the browser's force-async state.
-    // Setting and removing the attribute mirrors Next.js and clears that state.
-    el.setAttribute(attr, "");
-    el.removeAttribute(attr);
-  }
-
-  return true;
-}
-
-function setScriptAttributes(el: HTMLScriptElement, rest: Record<string, unknown>): void {
-  for (const [attr, value] of Object.entries(rest)) {
-    if (attr === "dangerouslySetInnerHTML") continue;
-    if (value === undefined) continue;
-    if (setBooleanScriptAttribute(el, attr, value)) continue;
-    if (attr === "className" && typeof value === "string") {
-      el.setAttribute("class", value);
-    } else if (typeof value === "string") {
-      el.setAttribute(attr, value);
-    } else if (typeof value === "boolean" && value) {
-      el.setAttribute(attr, "");
-    }
-  }
-}
-
-function loadClientScript(
+/**
+ * The JSON-safe props of a custom `_document` `<Script>`, for
+ * `__NEXT_DATA__.scriptLoader`. Next.js serializes the element's props as they
+ * are; handlers and other non-JSON values would be dropped (or, for element
+ * children, fail to serialize), so only the values the client loader reads
+ * are kept.
+ */
+function toDocumentScriptLoaderItem(
   props: ScriptProps,
-  options: {
-    resolvedNonce?: string;
-    fireReadyWhenAlreadyLoaded: boolean;
-  },
-): void {
-  const {
-    src,
-    id,
-    onLoad,
-    onReady,
-    onError,
-    strategy = "afterInteractive",
-    children,
-    dangerouslySetInnerHTML,
-    stylesheets,
-    ...rest
-  } = props;
-  if (typeof window === "undefined") return;
-
-  // Insert associated stylesheets into <head> regardless of whether the
-  // script was already loaded — the script's onReady handlers may already
-  // assume the stylesheet is present. `insertClientStylesheets` dedupes
-  // via ReactDOM.preinit where available.
-  insertClientStylesheets(stylesheets);
-
-  const key = id ?? src ?? "";
-  if (key && loadedScripts.has(key)) {
-    if (options.fireReadyWhenAlreadyLoaded) {
-      onReady?.();
-    }
-    return;
-  }
-
-  if (src) {
-    const existingLoad = loadingScripts.get(src);
-    if (existingLoad) {
-      void existingLoad.then(
-        (event) => {
-          if (key) loadedScripts.add(key);
-          onLoad?.(event);
-          onReady?.();
-        },
-        (event) => onError?.(event),
-      );
-      return;
+  strategy: NonNullable<ScriptProps["strategy"]>,
+): ScriptProps {
+  const item: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(props)) {
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      item[name] = value;
     }
   }
-
-  const el = document.createElement("script");
-  if (src) el.src = src;
-  if (id) el.id = id;
-
-  setScriptAttributes(el, rest);
-  if (options.resolvedNonce && !el.getAttribute("nonce")) {
-    el.setAttribute("nonce", options.resolvedNonce);
+  if (Array.isArray(props.stylesheets)) {
+    item.stylesheets = props.stylesheets.filter((href) => typeof href === "string");
   }
-
-  if (strategy === "worker") {
-    el.setAttribute("type", "text/partytown");
+  if (props.dangerouslySetInnerHTML) {
+    item.dangerouslySetInnerHTML = {
+      __html: stringifyInlineContent(props.dangerouslySetInnerHTML.__html),
+    };
   }
-
-  const markLoaded = () => {
-    if (key) loadedScripts.add(key);
-    onReady?.();
-  };
-
-  if (dangerouslySetInnerHTML?.__html) {
-    // Intentional: mirrors the Next.js <Script> API where dangerouslySetInnerHTML
-    // is developer-supplied inline script content (not user input). The prop name
-    // itself signals developer awareness of the XSS risk, consistent with React's
-    // design. User-supplied data must never flow into this prop.
-    el.innerHTML = stringifyInlineContent(dangerouslySetInnerHTML.__html);
-    markLoaded();
-  } else if (children && typeof children === "string") {
-    el.textContent = children;
-    markLoaded();
-  } else if (src) {
-    const loadPromise = new Promise<Event>((resolve, reject) => {
-      el.addEventListener("load", (event) => {
-        resolve(event);
-        if (key) loadedScripts.add(key);
-        onLoad?.(event);
-        onReady?.();
-      });
-      el.addEventListener("error", (event) => {
-        reject(event);
-        onError?.(event);
-      });
-    });
-    loadPromise.catch(() => undefined).finally(() => loadingScripts.delete(src));
-    loadingScripts.set(src, loadPromise);
+  if (Array.isArray(props.children) && props.children.every((c) => typeof c === "string")) {
+    item.children = (props.children as string[]).join("");
   }
-
-  document.body.appendChild(el);
-}
-
-/**
- * Load a script imperatively (outside of React).
- */
-export function handleClientScriptLoad(props: ScriptProps): void {
-  loadClientScript(props, {
-    resolvedNonce: resolveScriptNonce(props.nonce),
-    fireReadyWhenAlreadyLoaded: false,
-  });
-}
-
-/**
- * Initialize multiple scripts at once (called during app bootstrap).
- */
-export function initScriptLoader(scripts: ScriptProps[]): void {
-  for (const script of scripts) {
-    handleClientScriptLoad(script);
-  }
+  // Like Next.js's `handleDocumentScriptLoaderItems`, no strategy means
+  // afterInteractive.
+  item.strategy = strategy;
+  return item as ScriptProps;
 }
 
 function Script(props: ScriptProps): React.ReactElement | null {
@@ -459,6 +222,29 @@ function Script(props: ScriptProps): React.ReactElement | null {
   // missing (Pages Router SSR, raw renderToString, client render) we keep the
   // inline `<script>` element in source order.
   const registerBeforeInteractive = useBeforeInteractiveRegister();
+  // Available only during a Pages Router server render (page tree and custom
+  // `_document`); see shims/pages-script-loader.ts.
+  const pagesScriptLoader = usePagesScriptLoader();
+  const isAppRouterClient = typeof window !== "undefined" && hasAppNavigationRuntimeBootstrap();
+  // Next.js's Pages `<Script>` reads `getIsSsr()` while rendering: during the
+  // hydration render a beforeInteractive script was already emitted by the
+  // server, and only one mounted later (a client navigation) loads itself.
+  // The Pages bootstrap sets `__NEXT_HYDRATED` once the hydration commit is
+  // done, so a component first rendered before that is part of hydration.
+  const [isPagesHydrationRender] = useState(
+    () => typeof window !== "undefined" && window.__NEXT_HYDRATED !== true,
+  );
+  if (
+    strategy === "beforeInteractive" &&
+    typeof window !== "undefined" &&
+    !isAppRouterClient &&
+    isPagesHydrationRender &&
+    key
+  ) {
+    // `LoadCache.add(id || src)` in Next.js: the server-rendered tag already
+    // ran, so later mounts of the same script must not insert it again.
+    loadedScripts.add(key);
+  }
 
   // Client path: load scripts via useEffect based on strategy.
   // useEffect never runs during SSR, so it's safe to call unconditionally.
@@ -473,6 +259,30 @@ function Script(props: ScriptProps): React.ReactElement | null {
       // dedupes against any SSR-emitted <link rel="stylesheet">, so this is
       // safe even when the server already hoisted them via React Float.
       insertClientStylesheets(stylesheets);
+      if (isAppRouterClient) return;
+      // Pages Router: during hydration the server-rendered tag has run
+      // before the bootstrap, so only `onReady` remains (Next.js's onReady
+      // effect fires for a cached script). A script mounted after hydration
+      // loads now, as Next.js's `loadScript` does when `getIsSsr()` is false.
+      if (isPagesHydrationRender || (key && loadedScripts.has(key))) {
+        if (key && loadedScripts.has(key)) onReady?.();
+        return;
+      }
+      loadClientScript(
+        {
+          src,
+          id,
+          strategy,
+          onLoad,
+          onReady,
+          onError,
+          children,
+          dangerouslySetInnerHTML,
+          stylesheets,
+          ...rest,
+        },
+        { resolvedNonce, fireReadyWhenAlreadyLoaded: true },
+      );
       return;
     }
 
@@ -510,24 +320,9 @@ function Script(props: ScriptProps): React.ReactElement | null {
     };
 
     if (strategy === "lazyOnload") {
-      // Wait for window load, then use idle callback
-      if (document.readyState === "complete") {
-        if (typeof requestIdleCallback === "function") {
-          requestIdleCallback(load);
-        } else {
-          setTimeout(load, 1);
-        }
-      } else {
-        window.addEventListener("load", () => {
-          if (typeof requestIdleCallback === "function") {
-            requestIdleCallback(load);
-          } else {
-            setTimeout(load, 1);
-          }
-        });
-      }
+      scheduleLazyOnload(load);
     } else {
-      // "afterInteractive" (default), "beforeInteractive" (client re-mount), "worker"
+      // "afterInteractive" (default), "worker"
       load();
     }
   }, [
@@ -543,15 +338,64 @@ function Script(props: ScriptProps): React.ReactElement | null {
     key,
     resolvedNonce,
     rest,
+    isAppRouterClient,
+    isPagesHydrationRender,
   ]);
 
   // SSR path: only "beforeInteractive" renders a <script> tag server-side
   if (typeof window === "undefined") {
+    if (pagesScriptLoader?.document) {
+      // A custom `_document` renders its scripts nowhere in place. Like
+      // Next.js's `handleDocumentScriptLoaderItems`, beforeInteractive ones
+      // are emitted in <head> with the page's, and the rest become
+      // `__NEXT_DATA__.scriptLoader`, which the client loads (stylesheets
+      // included) before hydrating.
+      if (strategy === "beforeInteractive") {
+        const inlineContent = src
+          ? null
+          : extractBeforeInteractiveInlineContent(children, dangerouslySetInnerHTML);
+        if (src || inlineContent !== null) {
+          pagesScriptLoader.registerBeforeInteractive({
+            id,
+            src: src ?? undefined,
+            content: inlineContent ?? undefined,
+            nonce: resolvedNonce,
+            attributes: collectBeforeInteractiveAttributes(rest),
+            defer: typeof rest.defer === "boolean" ? rest.defer : undefined,
+          });
+        }
+      } else {
+        pagesScriptLoader.registerDocumentScript(toDocumentScriptLoaderItem(props, strategy));
+      }
+      return null;
+    }
+
     // Emit associated stylesheets as <link rel="stylesheet"> via React Float.
     // ReactDOM.preinit dedupes across mounts and hoists the link into <head>
     // regardless of strategy — matches Next.js's app-router branch at
     // `.nextjs-ref/packages/next/src/client/script.tsx:309-313`.
     preinitStylesheetsForSSR(stylesheets);
+
+    if (strategy === "beforeInteractive" && pagesScriptLoader) {
+      // Pages Router page tree: Next.js registers the script through
+      // `updateScripts` and `_document`'s <Head> emits it (and, for `src`,
+      // its preload link) ahead of the framework scripts. Rendering it in
+      // place would run it in the middle of the body instead.
+      const inlineContent = src
+        ? null
+        : extractBeforeInteractiveInlineContent(children, dangerouslySetInnerHTML);
+      if (src || inlineContent !== null) {
+        pagesScriptLoader.registerBeforeInteractive({
+          id,
+          src: src ?? undefined,
+          content: inlineContent ?? undefined,
+          nonce: resolvedNonce,
+          attributes: collectBeforeInteractiveAttributes(rest),
+          defer: typeof rest.defer === "boolean" ? rest.defer : undefined,
+        });
+      }
+      return null;
+    }
 
     // React Float preload — emits <link rel="preload" as="script" /> in <head>
     // so the script is fetched while HTML streams. Mirrors Next.js's App Router
@@ -634,23 +478,25 @@ function Script(props: ScriptProps): React.ReactElement | null {
   }
 
   if (strategy === "beforeInteractive") {
+    // Pages Router: the server emitted the script in <head> (see the
+    // pagesScriptLoader branch above), and a script mounted after hydration
+    // loads itself from the effect, so the tree holds nothing here, as in
+    // Next.js.
+    if (!isAppRouterClient) return null;
+
     // On the client, suppress the `<script>` render for any beforeInteractive
     // Script in App Router pages — inline AND external `src`. The pre-head
     // splice in app-ssr-entry/app-ssr-stream already put the tag in the DOM
     // (the SSR registration condition above mirrors this exactly), so rendering
     // it again would duplicate the script (double execution) or cause a
-    // hydration mismatch (positions differ).
-    //
-    // For Pages Router and any other SSR path that didn't run through
-    // app-ssr-entry, the server rendered the `<script>` inline in source
-    // order, so the client must match. We detect "App Router" via the
+    // hydration mismatch (positions differ). We detect "App Router" via the
     // navigation runtime that the App Router bootstrap installs before
-    // calling hydrateRoot — it is the most reliable runtime signal we
-    // can read from inside a `"use client"` shim.
+    // calling hydrateRoot — it is the most reliable runtime signal we can read
+    // from inside a `"use client"` shim.
     const inlineContent = src
       ? null
       : extractBeforeInteractiveInlineContent(children, dangerouslySetInnerHTML);
-    if ((src || inlineContent !== null) && hasAppNavigationRuntimeBootstrap()) {
+    if (src || inlineContent !== null) {
       return null;
     }
 
