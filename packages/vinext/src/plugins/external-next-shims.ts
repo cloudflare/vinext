@@ -31,6 +31,19 @@ type ExternalNextShimsPluginOptions = {
   getPagesDir: () => string | null;
   /** server/external-next-shims, the runtime half. */
   runtimeModule: string;
+  /**
+   * Specifiers mapped for one environment besides the scanned `next/*` ones:
+   * React, when the SSR environment bundles it, so a Pages Router dependency
+   * loaded from node_modules renders with the bundle's copy.
+   */
+  getEnvironmentSpecifiers?: (environmentName: string) => Iterable<string>;
+  /**
+   * Packages Node loads natively for one environment besides
+   * `getExternalPackages`: the Pages Router dependencies the SSR build leaves
+   * in node_modules (plugins/pages-node-externals.ts), whose `next/*`
+   * imports are mapped the same way.
+   */
+  getEnvironmentExternalPackages?: (environmentName: string) => readonly string[];
 };
 
 function findPackageDir(name: string, fromDir: string): string | null {
@@ -158,13 +171,30 @@ export async function collectExportNames(
  */
 export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOptions): Plugin {
   let specifiers: string[] | undefined;
-  const getSpecifiers = (): string[] => {
+  // The `next/*` specifiers each environment's own externals reference.
+  const environmentSpecifiers = new Map<string, string[]>();
+  const getSpecifiers = (environmentName: string): string[] => {
     if (options.isWorkerRuntime()) return [];
-    return (specifiers ??= findExternalNextSpecifiers(
+    specifiers ??= findExternalNextSpecifiers(
       options.getRoot(),
       options.getExternalPackages(),
       new Set(options.getShimSpecifiers()),
-    ));
+    );
+    let scanned = environmentSpecifiers.get(environmentName);
+    if (!scanned) {
+      const packages = options.getEnvironmentExternalPackages?.(environmentName) ?? [];
+      scanned =
+        packages.length > 0
+          ? findExternalNextSpecifiers(
+              options.getRoot(),
+              packages,
+              new Set(options.getShimSpecifiers()),
+            )
+          : [];
+      environmentSpecifiers.set(environmentName, scanned);
+    }
+    const extra = options.getEnvironmentSpecifiers?.(environmentName) ?? [];
+    return [...new Set([...specifiers, ...scanned, ...extra])].sort();
   };
   // The shim each specifier resolved to, per environment, for the manifest.
   const resolvedShims = new Map<string, Map<string, string>>();
@@ -174,13 +204,14 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
     applyToEnvironment: (environment) => isServerEnvironment(environment),
     buildStart() {
       specifiers = undefined;
+      environmentSpecifiers.clear();
     },
     resolveId(id) {
       if (id === VIRTUAL_EXTERNAL_NEXT_SHIMS) return RESOLVED_EXTERNAL_NEXT_SHIMS;
     },
     async load(id) {
       if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;
-      const mapped = getSpecifiers();
+      const mapped = getSpecifiers(this.environment.name);
       const resolved = new Map<string, string>();
       for (const specifier of mapped) {
         const shim = await this.resolve(specifier, RESOLVED_EXTERNAL_NEXT_SHIMS);
@@ -197,7 +228,7 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       const pagesDir = this.environment.mode === "dev" ? options.getPagesDir() : null;
       const loadsRegistry =
         options.entryIds.includes(id) || (!!pagesDir && id.startsWith(`${pagesDir}/`));
-      if (!loadsRegistry || getSpecifiers().length === 0) return;
+      if (!loadsRegistry || getSpecifiers(this.environment.name).length === 0) return;
       const output = new MagicString(code);
       output.prepend(`import ${JSON.stringify(VIRTUAL_EXTERNAL_NEXT_SHIMS)};\n`);
       return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };

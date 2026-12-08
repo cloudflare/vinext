@@ -57,8 +57,6 @@ import {
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
-  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
@@ -1988,17 +1986,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             cache === "shared" &&
             props.kind === "app-page" &&
             responseStagePolicy !== null &&
-            (dispatchRequest.headers.has(VINEXT_MOUNTED_LAYOUTS_HEADER) ||
-              dispatchRequest.headers.has(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER) ||
-              carriesFlightRouterState(dispatchRequest.headers.get(NEXT_ROUTER_STATE_TREE_HEADER)))
+            carriesFlightRouterState(dispatchRequest.headers.get(NEXT_ROUTER_STATE_TREE_HEADER))
           ) {
+            // The router state tree names what the client holds.
             const headers = new Headers(dispatchRequest.headers);
-            headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
-            headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
-            // The router state tree names what the client holds too.
-            if (carriesFlightRouterState(headers.get(NEXT_ROUTER_STATE_TREE_HEADER))) {
-              headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
-            }
+            headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
             dispatchRequest = cloneRequestWithHeaders(dispatchRequest, headers);
           }
           let dispatchProps = props;

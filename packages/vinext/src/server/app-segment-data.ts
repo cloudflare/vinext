@@ -40,8 +40,14 @@ import {
   APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
 } from "./app-elements.js";
 import {
+  createRouteTreePrefetch,
+  createRouteTreePrefetchFromSegmentSizes,
+  describeAppRouteSegmentBundles,
   describeAppRouteSegmentKeys,
+  recordBuildPrefetchHints,
   type AppRouteTreePrefetchRoute,
+  type PrefetchInliningConfig,
+  type TreePrefetch,
 } from "./app-route-tree-prefetch.js";
 import {
   DEFAULT_SEGMENT,
@@ -171,6 +177,26 @@ export type CollectAppPageSegmentDataOptions = {
   route: AppRouteTreePrefetchRoute;
   /** Per element vary params; null or absent when the render didn't track them. */
   varyParams?: AppPageElementVaryParams | null;
+  /**
+   * The route tree the client reads for this page (`/_tree`), whose inlining
+   * hints say which responses carry which segments. Defaults to the one
+   * `/_tree` serves: the build's, else the runtime policy's
+   * (createRouteTreePrefetch).
+   */
+  hintTree?: TreePrefetch | null;
+  /**
+   * The build's size pass, on by default while prerendering: measure each
+   * segment's response and compute the route's tree from them, as Next.js's
+   * collectPrefetchHints does on the prerender it collects
+   * (collect-segment-data.tsx:360-520, v16.4.6). The first page of a route
+   * measures, and every page of it is bundled by that tree, which the build
+   * writes to its hints manifest (recordBuildPrefetchHints). A page with no
+   * static shell to measure (a layout whose whole output is a hole) gives the
+   * route none, and the runtime's tree bundles it.
+   */
+  measurePrefetchHints?: boolean;
+  /** Defaults to the app's config (configureRouteTreePrefetch). */
+  prefetchInlining?: PrefetchInliningConfig;
 };
 
 const REACT_ELEMENT_TYPES = new Set<unknown>([
@@ -450,6 +476,44 @@ function resolveVaryParams(
   return [...names].sort();
 }
 
+/**
+ * Whether a decoded element is a hole as a whole: a row still pending, not an
+ * element with holes inside. A layout like that blocks everything below it
+ * in the page's shell: under Next.js its children never render in the
+ * prerender, so the route has no static shell to measure and gets no build
+ * hint tree (prefetch-inlining.test.ts, "instant false at root").
+ */
+function isWholeHole(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if ((value as { $$typeof?: unknown }).$$typeof === REACT_LAZY_TYPE) {
+    const lazy = value as { _init?: unknown; _payload?: unknown };
+    if (typeof lazy._init !== "function") return false;
+    try {
+      (lazy._init as (payload: unknown) => unknown)(lazy._payload);
+      return false;
+    } catch (thrown) {
+      return isThenable(thrown);
+    }
+  }
+  if (isThenable(value)) {
+    // A row that arrived but isn't initialized yet initializes when its
+    // `then` is called (rewriteParamValues).
+    if (value.status !== "fulfilled" && value.status !== "rejected" && value.status !== "pending") {
+      value.then(
+        () => {},
+        () => {},
+      );
+    }
+    return value.status !== "fulfilled" && value.status !== "rejected";
+  }
+  return false;
+}
+
+async function gzipByteLength(bytes: ArrayBuffer): Promise<number> {
+  const compressed = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  return (await new Response(compressed).arrayBuffer()).byteLength;
+}
+
 function waitForMacrotask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
@@ -548,6 +612,11 @@ export async function collectAppPageSegmentData(
   const groups = new Map<string, SegmentGroup>();
   for (const header of keys.headers) groups.set(header, { rsc: {}, varyKeys: [] });
   let placed = false;
+  const measurePrefetchHints =
+    (options.measurePrefetchHints ?? process.env.VINEXT_PRERENDER === "1") &&
+    typeof route.pattern === "string";
+  // A layout whose whole output is a hole (measurePrefetchHints).
+  let hasWholeHoleLayout = false;
   const add = (header: string | undefined, key: string, value: unknown, varyKey: string | null) => {
     if (header === undefined) return;
     const group = groups.get(header);
@@ -598,6 +667,7 @@ export async function collectAppPageSegmentData(
     if (parsed === null) return;
     switch (parsed.kind) {
       case "layout":
+        if (measurePrefetchHints && isWholeHole(value)) hasWholeHoleLayout = true;
         add(headerByTreeId.get(id), id, value, id);
         break;
       case "template":
@@ -640,19 +710,82 @@ export async function collectAppPageSegmentData(
   const buildId =
     options.buildId === undefined ? (process.env.__VINEXT_BUILD_ID ?? null) : options.buildId;
   const segmentData: Record<string, ArrayBuffer> = {};
+  const rewritten = new Map<string, Record<string, unknown>>();
+  const encodeGroups = (members: readonly string[]) => {
+    const rsc: Record<string, unknown> = {};
+    const varyKeys: (string | null)[] = [];
+    for (const member of members) {
+      Object.assign(rsc, rewritten.get(member));
+      varyKeys.push(...groups.get(member)!.varyKeys);
+    }
+    return encodeSegmentBody(
+      {
+        ...(buildId ? { buildId } : {}),
+        rsc,
+        staleTime,
+        varyParams: resolveVaryParams({ rsc, varyKeys }, options.varyParams, collisions),
+      },
+      options.prerender,
+    );
+  };
   await Promise.all(
     [...groups].map(async ([header, group]) => {
       const state: RewriteState = { memo: new Map(), pending: false };
-      const rsc = rewriteParamValues(group.rsc, rewrite, state, 0) as Record<string, unknown>;
-      segmentData[header] = await encodeSegmentBody(
-        {
-          ...(buildId ? { buildId } : {}),
-          rsc,
-          staleTime,
-          varyParams: resolveVaryParams(group, options.varyParams, collisions),
-        },
-        options.prerender,
+      rewritten.set(
+        header,
+        rewriteParamValues(group.rsc, rewrite, state, 0) as Record<string, unknown>,
       );
+      segmentData[header] = await encodeGroups([header]);
+    }),
+  );
+
+  // Bundle the responses as the route's tree says, as Next.js's
+  // collectSegmentData does (collect-segment-data.tsx:1005-1110, v16.4.6): a
+  // segment inlined into its child is served in the response of the
+  // descendant that ends its chain, and a segment with static prefetching
+  // disabled emits nothing (the client never asks for it; a request for it
+  // anyway renders it, as any key the entry doesn't hold). The head keeps
+  // its own response: vinext's client always reads `/_head` on its own.
+  let hintTree: TreePrefetch | null | undefined = options.hintTree;
+  if (hintTree === undefined && measurePrefetchHints) {
+    hintTree = await recordBuildPrefetchHints(route.pattern!, async () => {
+      if (hasWholeHoleLayout) return null;
+      const sizes = new Map<string, number>();
+      await Promise.all(
+        Object.entries(segmentData).map(async ([header, bytes]) => {
+          sizes.set(header, await gzipByteLength(bytes));
+        }),
+      );
+      return createRouteTreePrefetchFromSegmentSizes(route, sizes, {
+        prefetchInlining: options.prefetchInlining,
+      });
+    });
+  }
+  hintTree ??= await createRouteTreePrefetch(route, {
+    ...(options.prefetchInlining === undefined
+      ? {}
+      : { prefetchInlining: options.prefetchInlining }),
+  });
+  const { bundleOf } = describeAppRouteSegmentBundles(hintTree, {
+    prefetchInlining: options.prefetchInlining,
+  });
+  const membersByResponse = new Map<string, string[]>();
+  for (const header of groups.keys()) {
+    if (!bundleOf.has(header)) continue;
+    const response = bundleOf.get(header);
+    if (response !== header) delete segmentData[header];
+    if (response === null || response === undefined) continue;
+    const members = membersByResponse.get(response) ?? [];
+    members.push(header);
+    membersByResponse.set(response, members);
+  }
+  await Promise.all(
+    [...membersByResponse].map(async ([response, members]) => {
+      if (members.length === 1) return;
+      // Ancestors first, then the segment itself, as Next.js's bundle lists
+      // them; distinct ids, so the order only fixes the bytes.
+      const ordered = [...members.filter((member) => member !== response), response];
+      segmentData[response] = await encodeGroups(ordered);
     }),
   );
   const skeletonState: RewriteState = { memo: new Map(), pending: false };

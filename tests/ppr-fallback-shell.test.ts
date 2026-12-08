@@ -170,10 +170,10 @@ describe("ppr fallback shell cache task tracking", () => {
     expect(reachedAfterSuspend).toBe(false);
 
     state.abortController.abort();
-    await delay(5);
-    // The abort leaves the suspension pending instead of rejecting it.
+    // Like Next.js's hanging promises, the abort rejects the suspension, so
+    // code after it never runs.
+    await expect(tracked).rejects.toMatchObject({ digest: "HANGING_PROMISE_REJECTION" });
     expect(reachedAfterSuspend).toBe(false);
-    void tracked;
   });
   it("does not wait for a cache task whose arguments never resolve", async () => {
     const state = createPprFallbackShellState({

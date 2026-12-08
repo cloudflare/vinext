@@ -9,7 +9,12 @@ BUILD_LOG=".vinext-deploy-build.log"
 SERVER_LOG=".vinext-deploy-server.log"
 
 if [ -f "${BUILD_LOG}" ]; then
-  cat "${BUILD_LOG}"
+  # Vercel's build logs drop each line's leading indentation, stack frames and
+  # code frames included, and the deploy-mode snapshots expect it gone
+  # (Next.js test/e2e/app-dir/empty-generate-static-params/
+  # empty-generate-static-params.test.ts:67-82, "Vercel build logs omit
+  # leading indentation from stack and code frames").
+  sed -e 's/^[[:space:]]*//' "${BUILD_LOG}"
 fi
 
 if [ -f "${SERVER_LOG}" ]; then

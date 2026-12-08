@@ -4,13 +4,18 @@ import type { Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 const WASM_INSTANCE_PREFIX = "\0vinext-wasm-instance:";
+// A worker's `.wasm` import that the Cloudflare plugin made a `CompiledWasm`
+// module (@cloudflare/vite-plugin `additionalModulesPlugin`): its default
+// export stays that compiled module, and its exports are added.
+const WASM_WORKERS_PREFIX = "\0vinext-wasm-workers:";
+const CLOUDFLARE_COMPILED_WASM_RE = /^__CLOUDFLARE_MODULE__CompiledWasm__(.+)__CLOUDFLARE_MODULE__$/;
 // A WebAssembly import's module, as the instance module imports it: the
 // request and the `.wasm` file it resolves from, since the instance module's
 // own id is virtual and has no directory.
 const WASM_IMPORT_PREFIX = "vinext-wasm-import:";
 const IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
-const WASM_MODULE_ID_RE = /^\u0000vinext-wasm-(?:module|instance):(.+)$/;
+const WASM_MODULE_ID_RE = /^\u0000vinext-wasm-(?:module|instance|workers):(.+)$/;
 
 /** The `.wasm` file behind one of this plugin's module ids, or null. */
 export function wasmFileOfModuleId(id: string): string | null {
@@ -31,6 +36,10 @@ export function wasmFileOfModuleId(id: string): string | null {
  *   instantiated with its imports, imported from the modules it names, and
  *   its exports are the module's exports, on the server and in the browser
  *   (loader.rs `instantiating_loader_source`).
+ * - On a Cloudflare worker, both: `import mod from '*.wasm'` is still the
+ *   compiled module (the Workers convention), and the named exports come
+ *   from instantiating it, as Turbopack's edge runtime instantiates its
+ *   compiled module (turbopack-wasm/js/src/edge/loadWasm.ts:34).
  */
 export function createWasmModuleImportPlugin(): Plugin {
   return {
@@ -72,16 +81,18 @@ export function createWasmModuleImportPlugin(): Plugin {
         if (importerPath.includes("@vercel/og")) return null;
 
         if (!source.endsWith("?module")) {
-          // The ES module integration. Another plugin's resolution is kept:
-          // a virtual module, or an adapter's external, like the Cloudflare
-          // plugin's `CompiledWasm` module for a worker (whose default export
-          // is the compiled module, the Workers convention existing apps rely
-          // on; @cloudflare/vite-plugin `additionalModulesPlugin`).
+          // The ES module integration. Another plugin's resolution is kept
+          // (a virtual module, an adapter's external), except the Cloudflare
+          // plugin's compiled module, which a module of both shapes wraps.
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,
             skipSelf: true,
           });
-          if (!resolved || resolved.external || resolved.id.startsWith("\0")) return resolved;
+          if (resolved?.external) {
+            const compiled = CLOUDFLARE_COMPILED_WASM_RE.exec(resolved.id);
+            return compiled ? `${WASM_WORKERS_PREFIX}${compiled[1]}` : resolved;
+          }
+          if (!resolved || resolved.id.startsWith("\0")) return resolved;
           const wasmFile = stripViteModuleQuery(resolved.id);
           if (!wasmFile.endsWith(".wasm") || !path.isAbsolute(wasmFile)) return resolved;
           return `${WASM_INSTANCE_PREFIX}${wasmFile}`;
@@ -107,10 +118,11 @@ export function createWasmModuleImportPlugin(): Plugin {
 
     load: {
       // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
-      filter: { id: /^\u0000vinext-wasm-(?:module|instance):/ },
+      filter: { id: /^\u0000vinext-wasm-(?:module|instance|workers):/ },
       async handler(id: string) {
-        if (id.startsWith(WASM_INSTANCE_PREFIX)) {
-          const wasmFile = id.slice(WASM_INSTANCE_PREFIX.length);
+        const workers = id.startsWith(WASM_WORKERS_PREFIX);
+        if (workers || id.startsWith(WASM_INSTANCE_PREFIX)) {
+          const wasmFile = id.slice((workers ? WASM_WORKERS_PREFIX : WASM_INSTANCE_PREFIX).length);
           this.addWatchFile(wasmFile);
           let wasmModule: WebAssembly.Module;
           try {
@@ -120,11 +132,30 @@ export function createWasmModuleImportPlugin(): Plugin {
               `[vinext] Could not read WASM file: ${wasmFile}: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
+          if (workers) {
+            // A worker app may instantiate the default export itself, with
+            // imports it provides (wasm-bindgen's `wbg`, an `env`): only a
+            // module whose imports all resolve gets instantiated, so those
+            // keep building, and only their named imports are missing.
+            let instantiable = true;
+            for (const { module } of WebAssembly.Module.imports(wasmModule)) {
+              const resolved = await this.resolve(module, wasmFile);
+              if (!resolved || resolved.external) {
+                instantiable = false;
+                break;
+              }
+            }
+            return {
+              code: instanceModuleSource(wasmFile, wasmModule, "workers", instantiable),
+              moduleType: "js",
+            };
+          }
           return {
             code: instanceModuleSource(
               wasmFile,
               wasmModule,
-              this.environment?.config.consumer === "client",
+              this.environment?.config.consumer === "client" ? "client" : "server",
+              true,
             ),
             moduleType: "js",
           };
@@ -167,16 +198,26 @@ export function createWasmModuleImportPlugin(): Plugin {
  * module with them, and exports the instance's exports under their own names.
  *
  * On the server the compiled module comes from the `?module` import above
- * (base64 inlined); in the browser the file is fetched from its URL, like
+ * (base64 inlined, or the Cloudflare plugin's compiled module on a worker,
+ * which is also the default export there); in the browser the file is
+ * fetched from its URL, like
  * turbopack-wasm/js/src/browser/loadWasm.ts, with a buffered fallback for a
  * server that sends another content type.
  */
 function instanceModuleSource(
   wasmFile: string,
   wasmModule: WebAssembly.Module,
-  isClient: boolean,
+  target: "client" | "server" | "workers",
+  instantiate: boolean,
 ): string {
   const lines: string[] = [];
+  if (target === "workers") {
+    lines.push(
+      `import __vinext_wasm_module from ${JSON.stringify(`${wasmFile}?module`)};`,
+      `export default __vinext_wasm_module;`,
+    );
+    if (!instantiate) return lines.join("\n");
+  }
   // Local bindings by import name, by module.
   const importsByModule = new Map<string, Map<string, string>>();
   let importCount = 0;
@@ -195,7 +236,7 @@ function instanceModuleSource(
   }
   const imports = `{ ${importObject.join(", ")} }`;
 
-  if (isClient) {
+  if (target === "client") {
     lines.push(
       `import __vinext_wasm_url from ${JSON.stringify(`${wasmFile}?url`)};`,
       `const __vinext_wasm_response = await fetch(__vinext_wasm_url);`,
@@ -209,14 +250,18 @@ function instanceModuleSource(
       `    : await WebAssembly.instantiate(await __vinext_wasm_response.arrayBuffer(), ${imports});`,
     );
   } else {
+    if (target === "server") {
+      lines.push(`import __vinext_wasm_module from ${JSON.stringify(`${wasmFile}?module`)};`);
+    }
     lines.push(
-      `import __vinext_wasm_module from ${JSON.stringify(`${wasmFile}?module`)};`,
       `const __vinext_wasm_instance = await WebAssembly.instantiate(__vinext_wasm_module, ${imports});`,
     );
   }
 
   const exported: string[] = [];
   WebAssembly.Module.exports(wasmModule).forEach(({ name }, index) => {
+    // On a worker, `default` is the compiled module.
+    if (target === "workers" && name === "default") return;
     const local = `__vinext_wasm_export_${index}`;
     lines.push(`const ${local} = __vinext_wasm_instance.exports[${JSON.stringify(name)}];`);
     exported.push(`${local} as ${moduleExportName(name)}`);

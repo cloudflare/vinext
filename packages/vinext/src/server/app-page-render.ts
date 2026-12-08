@@ -2080,6 +2080,7 @@ async function renderAppPageLifecycleImpl(
       resumeDataCache: resumeDataCache ? stringifyResumeDataCache(resumeDataCache) : null,
       // The build and shell production record the generated params themselves.
       generated: null,
+      ...(prelude?.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
     }));
   }
 

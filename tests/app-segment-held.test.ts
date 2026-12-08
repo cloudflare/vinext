@@ -191,6 +191,7 @@ describe("fillSkippedLayoutsFromSegmentCache", () => {
   function response(extra: Record<string, unknown> = {}): AppElements {
     return {
       __route: "route:/acme/dashboard",
+      __rootLayout: "/",
       __skippedLayoutIds: [teamId],
       __bfcacheSegmentIdentities: { [teamId]: "team-identity" },
       [`layout:${PROJECT}`]: "project",
@@ -216,6 +217,8 @@ describe("fillSkippedLayoutsFromSegmentCache", () => {
     const held = {
       elements: {
         [teamId]: "mounted team",
+        __route: "route:/acme/other",
+        __rootLayout: "/",
         __bfcacheSegmentIdentities: { [teamId]: "team-identity" },
       } as unknown as AppElements,
       layoutIds: [teamId],

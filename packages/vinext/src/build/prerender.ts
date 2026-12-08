@@ -2817,40 +2817,44 @@ export async function prerenderApp({
           );
           const isSpecialError =
             mode !== "export" && readPrerenderSpecialErrorHeader(response.headers) !== null;
-          // A shell that can't be prerendered, or failed, isn't stored, as a
-          // request producing it stores none: its requests render blocking.
+          // A shell that failed isn't stored, as a request producing it
+          // stores none: its requests render blocking.
           if (
             response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1" ||
-            !(response.ok || isSpecialError) ||
-            (response.headers.get("cache-control") ?? "").includes("no-store")
+            !(response.ok || isSpecialError)
           ) {
             await response.body?.cancel();
             return null;
           }
           const shell = splitAppPprFallbackShellState(await response.text());
-          const state = hasAppPprFallbackShellPrelude(shell.html)
-            ? parseAppPprShellState(shell.state ?? undefined)
-            : null;
-          // Without a prelude there are no holes to resume: its requests
-          // render the page, as they do today.
-          if (state === null) {
-            // Data read outside every <Suspense> left the shell empty, which
-            // fails the build unless `instant = false` lets the route block
-            // (app-render.tsx:8994-8996, dynamic-rendering-validation.ts:840-904
-            // throwIfDisallowedDynamic). vinext doesn't tell which data it
-            // was, so it reports Next.js's message for either kind
-            // (blocking-route-messages.ts `createDynamicOrRuntimeBodyError`).
-            if (
-              !isSpecialError &&
-              !hasAppPprFallbackShellPrelude(shell.html) &&
-              !blockingAllowedPatterns.has(routePattern)
-            ) {
-              blockingShellError = createDynamicOrRuntimeBodyError(
-                patternToNextRoute(routePattern),
-              ).message;
-            }
-            return null;
+          const shellState = parseAppPprShellState(shell.state ?? undefined);
+          const hasPrelude = hasAppPprFallbackShellPrelude(shell.html);
+          // Data read outside every <Suspense> left the shell empty, which
+          // fails the build unless `instant = false` or a Suspense above the
+          // body lets the route block (app-render.tsx:8994-8996, :10055-10071;
+          // dynamic-rendering-validation.ts:840-904 throwIfDisallowedDynamic).
+          // Like Next.js's, every shell is checked, one that can't be stored
+          // too. Like Next.js's static prerender, which doesn't know which data
+          // made a hole (app-render.tsx:9951-9952), the message names either
+          // kind (blocking-route-messages.ts `createDynamicOrRuntimeBodyError`).
+          if (
+            !isSpecialError &&
+            !hasPrelude &&
+            shellState?.suspenseAboveBody !== true &&
+            !blockingAllowedPatterns.has(routePattern)
+          ) {
+            blockingShellError = createDynamicOrRuntimeBodyError(
+              patternToNextRoute(routePattern),
+            ).message;
           }
+          // A shell that can't be prerendered isn't stored, nor is one
+          // without a prelude, which has no holes to resume: their requests
+          // render the page.
+          const state =
+            hasPrelude && !(response.headers.get("cache-control") ?? "").includes("no-store")
+              ? shellState
+              : null;
+          if (state === null) return null;
           const shellOutputPath = getOutputPath(urlPath, config.trailingSlash, "");
           const shellFullPath = resolvePrerenderOutputFile(outDir, shellOutputPath);
           fs.mkdirSync(path.dirname(shellFullPath), { recursive: true });
@@ -2979,36 +2983,6 @@ export async function prerenderApp({
           rscData = new Uint8Array(await rscRes.arrayBuffer());
         }
 
-        // Like Next.js's build (export/routes/app-page.ts collectPrefetchHints),
-        // every prerendered route gets a prefetch hint tree. With
-        // prefetchInlining it is measured from the page's own Flight payload,
-        // so the route tree prefetch serves measured sizes instead of its
-        // runtime estimate; without it the tree carries the base hints only
-        // (collect-segment-data.tsx, `inlining === false`). The server answers
-        // 404 for a path it does not match to this route (a rewrite or a route
-        // handler), which has none.
-        let prefetchHints: TreePrefetch | undefined;
-        if (rscData !== null && !isFallback) {
-          const search = new URLSearchParams({ pathname: urlPath, pattern: routePattern });
-          const hintsResponse = await rscHandler(
-            new Request(`http://localhost${VINEXT_PRERENDER_PREFETCH_HINTS_PATH}?${search}`, {
-              body: rscData.slice().buffer,
-              headers: { "content-type": "application/octet-stream" },
-              method: "POST",
-            }),
-          );
-          if (hintsResponse.status === 404) {
-            await hintsResponse.body?.cancel();
-          } else if (!hintsResponse.ok) {
-            const detail = await hintsResponse.text();
-            throw new Error(
-              `[vinext] prerenderApp: prefetch hint collection returned ${hintsResponse.status} for ${urlPath}: ${detail}`,
-            );
-          } else {
-            prefetchHints = (await hintsResponse.json()) as TreePrefetch;
-          }
-        }
-
         // A dynamic page's own payload is a request's, so only a Cache
         // Components page, whose static shell is not, has segments then.
         const segmentResult =
@@ -3026,6 +3000,45 @@ export async function prerenderApp({
                 exportBasePath: mode === "export" ? (config.basePath ?? "") : null,
               });
         const segments = segmentResult?.segments;
+        // Like Next.js's build (export/routes/app-page.ts collectPrefetchHints),
+        // every prerendered route gets a prefetch hint tree, asked for after
+        // its segments: the segment data collector measures the responses it
+        // just split (the static shell's under Cache Components) and bundles
+        // them by that tree, which every page of the route shares
+        // (recordBuildPrefetchHints). A page no collector split is measured
+        // from its payload without Cache Components; with them it has no
+        // static shell, and no tree, as in Next.js's prefetch-hints.json.
+        // Without prefetchInlining the tree carries the base hints only
+        // (collect-segment-data.tsx, `inlining === false`). The server answers
+        // 404 for a path it does not match to this route (a rewrite or a route
+        // handler), or one without a tree.
+        let prefetchHints: TreePrefetch | undefined;
+        // A dynamic page without Cache Components is never prerendered in
+        // Next.js, so it has no tree either.
+        if (
+          !isFallback &&
+          (config.cacheComponents === true ? true : rscData !== null && !isDynamicRender)
+        ) {
+          const search = new URLSearchParams({ pathname: urlPath, pattern: routePattern });
+          const hintsResponse = await rscHandler(
+            new Request(`http://localhost${VINEXT_PRERENDER_PREFETCH_HINTS_PATH}?${search}`, {
+              body: (rscData ?? new Uint8Array()).slice().buffer,
+              headers: { "content-type": "application/octet-stream" },
+              method: "POST",
+            }),
+          );
+          if (hintsResponse.status === 404) {
+            await hintsResponse.body?.cancel();
+          } else if (!hintsResponse.ok) {
+            const detail = await hintsResponse.text();
+            throw new Error(
+              `[vinext] prerenderApp: prefetch hint collection returned ${hintsResponse.status} for ${urlPath}: ${detail}`,
+            );
+          } else {
+            prefetchHints = (await hintsResponse.json()) as TreePrefetch;
+          }
+        }
+
         // Next.js puts the page-global ShouldAttemptStaticShell hint on every
         // node of the route's tree (collect-segment-data.tsx, `baseHints`).
         if (prefetchHints && segmentResult?.shouldAttemptStaticShell) {

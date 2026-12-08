@@ -383,6 +383,7 @@ import {
 } from "./plugins/app-incompatible-segment-config.js";
 import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image-default-export.js";
 import {
+  bundledReactSpecifiers,
   createPagesNodeExternalsPlugin,
   pagesExternalCandidates,
 } from "./plugins/pages-node-externals.js";
@@ -3320,6 +3321,41 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const staticImageImportsByModule = new Map<string, Set<string>>();
   const writtenStaticImageFiles = new Set<string>();
 
+  /**
+   * The module of a static image import's or `type: "asset"` module's URL,
+   * for the app's dev server or build (`command`). The image imports plugin
+   * loads it, and so does a loader's `this.importModule`, whose evaluation
+   * runs in a dev environment of its own even during a build.
+   */
+  function staticImageUrlModule(imagePath: string, command: "serve" | "build"): string {
+    if (command === "serve") {
+      // Never a data URL: Next serves every static image import and
+      // `type: "asset"` module as a file, in dev as in the build (Vite
+      // would inline a small SVG). Vite adds no HMR timestamp to a
+      // `?no-inline` URL, so the content hash versions it, as Next's
+      // hashed media names do. The deployment suffix is Next's
+      // `NEXT_CLIENT_ASSET_SUFFIX`, as the build adds it.
+      const version = createHash("sha256")
+        .update(fs.readFileSync(imagePath))
+        .digest("hex")
+        .slice(0, 8);
+      const deploymentId = nextConfig?.deploymentId;
+      const suffix = `v=${version}${deploymentId ? `&dpl=${deploymentId}` : ""}`;
+      return (
+        `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
+        `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(suffix)};`
+      );
+    }
+
+    const asset = createStaticImageAsset(imagePath);
+    staticImageAssets.set(imagePath, asset);
+
+    const builtFileName = `${resolveAssetsDir(nextConfig.assetPrefix)}/${asset.fileName}`;
+    return `export default ${JSON.stringify(
+      renderVinextBuiltUrl(builtFileName, nextConfig.assetPrefix, nextConfig.deploymentId),
+    )};`;
+  }
+
   // Shared state for the MDX proxy plugin. We auto-inject @mdx-js/rollup when
   // MDX is detected in app/pages during config(), and lazily on first plain
   // .mdx transform for MDX that only enters the graph via import.meta.glob.
@@ -3394,6 +3430,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
     // A `type: "asset"` module's file is emitted like a static image import's.
     onAsset: (id, file) => staticImageImportsByModule.set(id, new Set([file])),
+    loadAssetUrl: staticImageUrlModule,
     getEmptyAliases: () => nextConfig?.emptyAliases ?? [],
   });
 
@@ -11046,32 +11083,7 @@ export const loadServerActionClient = ${
         if (id.startsWith("\0vinext-image-url:")) {
           const imagePath = id.replace("\0vinext-image-url:", "");
           this.addWatchFile(imagePath);
-          if (this.environment.config.command === "serve") {
-            // Never a data URL: Next serves every static image import and
-            // `type: "asset"` module as a file, in dev as in the build (Vite
-            // would inline a small SVG). Vite adds no HMR timestamp to a
-            // `?no-inline` URL, so the content hash versions it, as Next's
-            // hashed media names do. The deployment suffix is Next's
-            // `NEXT_CLIENT_ASSET_SUFFIX`, as the build adds it.
-            const version = createHash("sha256")
-              .update(fs.readFileSync(imagePath))
-              .digest("hex")
-              .slice(0, 8);
-            const deploymentId = nextConfig?.deploymentId;
-            const suffix = `v=${version}${deploymentId ? `&dpl=${deploymentId}` : ""}`;
-            return (
-              `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
-              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(suffix)};`
-            );
-          }
-
-          const asset = createStaticImageAsset(imagePath);
-          staticImageAssets.set(imagePath, asset);
-
-          const builtFileName = `${resolveAssetsDir(nextConfig.assetPrefix)}/${asset.fileName}`;
-          return `export default ${JSON.stringify(
-            renderVinextBuiltUrl(builtFileName, nextConfig.assetPrefix, nextConfig.deploymentId),
-          )};`;
+          return staticImageUrlModule(imagePath, this.environment.config.command);
         }
         if (!id.startsWith("\0vinext-image-meta:")) return null;
         const imagePath = id.replace("\0vinext-image-meta:", "");
@@ -11387,6 +11399,25 @@ export const loadServerActionClient = ${
       entryIds: [RESOLVED_SERVER_ENTRY, RESOLVED_RSC_ENTRY, RESOLVED_APP_SSR_ENTRY],
       getPagesDir: () => (hasPagesDir ? pagesDir : null),
       runtimeModule: resolveRuntimeEntryModule("external-next-shims"),
+      // Pages Router dependencies loaded from node_modules render in the SSR
+      // environment; with React bundled there they get the bundle's copy.
+      getEnvironmentSpecifiers: (environmentName) =>
+        environmentName === "ssr" &&
+        hasPagesDir &&
+        !hasCloudflarePlugin &&
+        nextConfig?.bundlePagesRouterDependencies !== true
+          ? bundledReactSpecifiers(nextConfig?.transpilePackages ?? [])
+          : [],
+      // Their `next/*` imports reach the shims too. The registry is linked
+      // before the build finds which of them stay external, so every declared
+      // dependency that may is scanned (the list Nitro traces).
+      getEnvironmentExternalPackages: (environmentName) =>
+        environmentName === "ssr" &&
+        hasPagesDir &&
+        !hasCloudflarePlugin &&
+        nextConfig?.bundlePagesRouterDependencies !== true
+          ? pagesExternalCandidates(root, pagesBundledPackages)
+          : [],
     }),
     // Write image config JSON for the App Router production server.
     // The App Router RSC entry doesn't export vinextConfig (that's a Pages

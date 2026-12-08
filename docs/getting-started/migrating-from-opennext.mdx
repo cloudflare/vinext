@@ -162,7 +162,9 @@ For TypeScript, add `.cloudflare/types` to `include` in `tsconfig.json`. Binding
 
 ## 4. Replace `getCloudflareContext()`
 
-vinext doesn't implement `getCloudflareContext()`, and under vinext it doesn't return your bindings. Replace each part of the context it returns.
+To keep the calls as they are, import `getCloudflareContext` from `@vinext/cloudflare/context` instead of `@opennextjs/cloudflare`. It returns the same `{ env, cf, ctx }` during any request the Worker handles, in development too. `{ async: true }` returns the same context as a promise: vinext never renders a page with bindings outside a request, so it throws, like the synchronous call, at the top level of a module and in a page prerendered at build time.
+
+Otherwise, replace each part of the context with the platform API below.
 
 This step ends side-by-side use: Next.js can't resolve `cloudflare:workers`, so after it, `next dev` fails to load the page and `next build`, which OpenNext's build runs, fails with both webpack and Turbopack. Test with both toolchains before this step, and keep a branch of the OpenNext version if you need to deploy it while you finish the migration.
 
@@ -267,7 +269,7 @@ Workers Response Store stores rendered responses and cached data in R2, with a S
 Differences to plan for:
 
 - **The cache starts empty.** vinext doesn't read the entries OpenNext stored in R2, KV, or D1.
-- **There is no cache population step.** OpenNext's `deploy` uploads the pages prerendered by `next build`. Except for the Static Assets cache, which prerenders pages during the build, vinext renders and stores each page on its first request. To fill the cache before traffic reaches a new version, deploy with [`--warm-cache`](/docs/guides/caching#cache-warming), which needs an earlier deployment of the Worker.
+- **Only the KV and Static Assets caches start with the prerendered pages.** OpenNext's `deploy` uploads the pages prerendered by `next build`. vinext's deploy writes the pages it prerendered to the KV data cache, and the Static Assets cache packages them in the build. Workers Response Store renders and stores each page on its first request. To fill the cache before traffic reaches a new version, deploy with [`--warm-cache`](/docs/guides/caching#cache-warming), which needs an earlier deployment of the Worker.
 - **ISR needs a cache adapter.** `vinext-cloudflare deploy` refuses to deploy an app it detects using ISR, through a `revalidate` or `getStaticProps` export or Cache Components, until `vinext({ cache })` configures one. The check doesn't recognize every form, such as a typed `export const revalidate: number = 60`, so configure an adapter whenever the app uses ISR.
 - **The Static Assets cache doesn't store cached data.** OpenNext's Static Assets cache also stores `fetch` cache entries. vinext's Static Assets cache packages only rendered responses at build time, so if the app uses `fetch` with `next.revalidate` or `unstable_cache`, add the KV data cache (`--data-cache=kv`).
 - **`cacheHandler` and `cacheHandlers` in `next.config` are ignored.** Configure caching with `vinext({ cache })` instead.

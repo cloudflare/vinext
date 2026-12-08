@@ -38,6 +38,10 @@
       "types": "./dist/version-deploy.d.ts",
       "import": "./dist/version-deploy.js"
     },
+    "./context": {
+      "types": "./dist/context.d.ts",
+      "import": "./dist/context.js"
+    },
     "./cache/*": {
       "types": "./dist/cache/*.d.ts",
       "import": "./dist/cache/*.js"

@@ -31,6 +31,8 @@ import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
+import { RenderStage } from "./internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -1509,6 +1511,15 @@ export async function connection(): Promise<void> {
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
+  }
+  // In a staged navigation render, what follows `connection()` belongs to the
+  // Dynamic stage, after the static stage the client caches, as Next.js's
+  // `requestStore.asyncApiPromises.connection` (createAsyncApiPromises,
+  // app-render.tsx:6527-6531, v16.4.6).
+  const store = workUnitAsyncStorage.getStore();
+  const stagedRendering = store?.type === "request" ? store.stagedRendering : null;
+  if (stagedRendering) {
+    await stagedRendering.delayUntilStage(RenderStage.Dynamic, "connection", undefined);
   }
 }
 

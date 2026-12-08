@@ -93,6 +93,13 @@ export type AppPprShellState = {
    * calling generateStaticParams. Null when unknown.
    */
   generated: Record<string, unknown>[] | null;
+  /**
+   * The build's own: a hole of the shell's prerender sat below a Suspense
+   * above the body, which lets an empty shell pass, like Next.js's
+   * `hasSuspenseAboveBody` (dynamic-rendering-validation.ts:869). Never
+   * stored with a shell.
+   */
+  suspenseAboveBody?: boolean;
 };
 
 // `<` and `>` occur only inside JSON strings, where `\u003c` and `\u003e` are
@@ -117,6 +124,7 @@ export function formatAppPprShellState(state: AppPprShellState): string {
           Object.entries(params).map(([name, value]) => [name, value === undefined ? null : value]),
         ),
       ),
+      ...(state.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
     }),
   );
   return (
@@ -129,7 +137,12 @@ export function parseAppPprShellState(value: string | undefined): AppPprShellSta
   const match = value === undefined ? null : /^(\d+):/.exec(value);
   if (!value || !match) return null;
   const headerEnd = match[0].length + Number(match[1]);
-  let header: { prelude?: unknown; postponed?: unknown; generated?: unknown };
+  let header: {
+    prelude?: unknown;
+    postponed?: unknown;
+    generated?: unknown;
+    suspenseAboveBody?: unknown;
+  };
   try {
     header = JSON.parse(value.slice(match[0].length, headerEnd)) as typeof header;
   } catch {
@@ -142,6 +155,7 @@ export function parseAppPprShellState(value: string | undefined): AppPprShellSta
     generated: Array.isArray(header.generated)
       ? (header.generated as Record<string, unknown>[])
       : null,
+    ...(header.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
   };
 }
 

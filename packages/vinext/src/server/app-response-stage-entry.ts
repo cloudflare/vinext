@@ -31,6 +31,7 @@ import type {
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 import {
   serializeResponseStageLinkProvenance,
   serializeResponseStageRouteHandlerCachePolicy,
@@ -76,13 +77,32 @@ export async function invokeCacheFunction(
   );
 }
 
-export async function handleResponseStage(
+export function handleResponseStage(
   request: Request,
   env: AppResponseStageEnv | undefined,
   platformCtx: ExecutionContextLike | undefined,
   props: AppWorkerResponseStageProps,
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions = { cache: "bypass" },
+): Promise<Response> {
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    platformCtx,
+    () => renderResponseStage(request, env, platformCtx, props, dispatchRequestStage, options),
+    "node",
+  );
+}
+
+async function renderResponseStage(
+  request: Request,
+  env: AppResponseStageEnv | undefined,
+  platformCtx: ExecutionContextLike | undefined,
+  props: AppWorkerResponseStageProps,
+  dispatchRequestStage: VinextRequestStageTransport,
+  options: VinextResponseStageDispatchOptions,
 ): Promise<Response> {
   // Props from another build or protocol, such as a stored replay that
   // outlived its deploy, are incompatible rather than invalid: check them

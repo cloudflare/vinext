@@ -111,6 +111,7 @@ import {
 import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
+import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
@@ -1082,6 +1083,9 @@ export async function handleSsr(
         };
         // React's postponed state for a fallback shell's prelude.
         let pprPostponed: PostponedState | null = null;
+        // Whether a hole the shell's prerender left sits below a Suspense
+        // above the body, Next.js's `hasSuspenseAboveBody`.
+        let pprSuspenseAboveBody = false;
         const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
@@ -1144,10 +1148,26 @@ export async function handleSsr(
             root: ReactElement,
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
+            pprSuspenseAboveBody = false;
             const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
               prerender(root, {
                 ...renderOptions,
                 signal: htmlAbortController.signal,
+                // Like Next.js's final HTML prerender (app-render.tsx:9990-10014),
+                // each hole the abort leaves is read for a Suspense above the
+                // body, which lets the route's static shell be empty
+                // (dynamic-rendering-validation.ts:869).
+                onError: (renderError: unknown, errorInfo?: { componentStack?: string | null }) => {
+                  if (
+                    (htmlAbortController.signal.aborted ||
+                      isPprFallbackShellAbortError(renderError)) &&
+                    typeof errorInfo?.componentStack === "string" &&
+                    isSuspenseAboveBodyHole(errorInfo.componentStack)
+                  ) {
+                    pprSuspenseAboveBody = true;
+                  }
+                  return handleRenderError(renderError);
+                },
               }),
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
@@ -1468,7 +1488,14 @@ export async function handleSsr(
           capturedRscData: options?.capturedRscDataRef?.value ?? null,
           shellErrorRecovered,
           ...(caughtShellError === undefined ? {} : { caughtShellError }),
-          ...(isPprShellPrelude ? { pprShellPrelude: { postponed: pprPostponed } } : {}),
+          ...(isPprShellPrelude
+            ? {
+                pprShellPrelude: {
+                  postponed: pprPostponed,
+                  ...(pprSuspenseAboveBody ? { suspenseAboveBody: true } : {}),
+                },
+              }
+            : {}),
           linkHeader: reactLinkHeader,
         };
       } catch (error) {

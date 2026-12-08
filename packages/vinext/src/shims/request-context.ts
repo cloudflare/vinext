@@ -102,6 +102,16 @@ export type PrerenderSpecialErrorMarker = {
 // ---------------------------------------------------------------------------
 
 const _als = getOrCreateAls<ExecutionContextLike | null>("vinext.requestContext.als");
+
+/** The Worker's bindings and the incoming request's `cf`, for the current request. */
+export type CloudflarePlatformLike = { env: unknown; cf: unknown };
+
+// Separate from the ExecutionContext store: vinext rewraps the context it
+// threads through a request (prerender discovery, probes), but the bindings
+// and `cf` are the Worker's and the client request's, fixed for the request.
+const _platformAls = getOrCreateAls<CloudflarePlatformLike | null>(
+  "vinext.requestContext.cloudflarePlatform.als",
+);
 const OPEN_NEXT_CLOUDFLARE_CONTEXT_SYMBOL = Symbol.for("__cloudflare-context__");
 let openNextCloudflareContextFallback: unknown;
 
@@ -118,7 +128,21 @@ function installOpenNextCloudflareContextBridge(): void {
     configurable: true,
     get() {
       const ctx = getRequestExecutionContext();
-      return ctx ? { ctx } : openNextCloudflareContextFallback;
+      if (!ctx) return openNextCloudflareContextFallback;
+      // OpenNext's shape (@opennextjs/cloudflare, src/api/cloudflare-context.ts,
+      // `CloudflareContext`): the bindings, the request's `cf` and the
+      // ExecutionContext. On a Node host there are no bindings. `cf` stays an
+      // accessor: a staged response keeps out of the shared cache only once
+      // the application reads the client's `cf` (see worker-cloudflare-platform.ts).
+      const platform = getCloudflarePlatform();
+      if (!platform) return { ctx };
+      return {
+        env: platform.env,
+        get cf() {
+          return platform.cf;
+        },
+        ctx,
+      };
     },
     set(value: unknown) {
       openNextCloudflareContextFallback = value;
@@ -159,6 +183,20 @@ export function runWithExecutionContext<T>(
     }, fn);
   }
   return _als.run(ctx, fn);
+}
+
+/**
+ * Run `fn` with the Worker's bindings and the request's `cf` available via
+ * `getCloudflarePlatform()`. The Worker entries call it with the arguments
+ * of their `fetch` handler.
+ */
+export function runWithCloudflarePlatform<T>(platform: CloudflarePlatformLike, fn: () => T): T {
+  return _platformAls.run(platform, fn);
+}
+
+/** The Worker's bindings and the request's `cf`, or `null` outside a Worker request. */
+export function getCloudflarePlatform(): CloudflarePlatformLike | null {
+  return _platformAls.getStore() ?? null;
 }
 
 /**

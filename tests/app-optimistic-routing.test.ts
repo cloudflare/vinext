@@ -32,6 +32,7 @@ import {
   isOptimisticRoutePredictionMismatch,
   keepOptimisticStreamingMetadata,
   matchOptimisticRouteManifestRoute,
+  predictSegmentCacheRouteEntry,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
   settleOptimisticRouteRows,
@@ -43,6 +44,20 @@ import type {
   RouteManifestRoute,
   RouteManifestSlotBinding,
 } from "../packages/vinext/src/routing/app-route-graph.js";
+import {
+  createSegmentCache,
+  createSegmentVaryPath,
+  describeRouteTreeSegments,
+  listRouteSegmentRequestKeys,
+  upsertRouteEntry,
+  upsertSegmentEntry,
+  type RouteEntry,
+} from "../packages/vinext/src/shims/internal/app-segment-cache.js";
+import {
+  assembleSegmentCacheNavigation,
+  predictRouteEntry,
+} from "../packages/vinext/src/shims/internal/app-segment-navigation.js";
+import type { PrefetchedRouteTree } from "../packages/vinext/src/shims/internal/app-prefetched-route-tree.js";
 import {
   createAppPageSourcePage,
   resolveAppPageRouteStateKey,
@@ -3449,6 +3464,137 @@ describe("optimistic route template store", () => {
     learning.resolve(storedTemplate("route:/posts/[id]"));
     await pending;
     expect(store.inFlight("source:/posts/1")).toBeUndefined();
+  });
+});
+
+// Ported in spirit from Next.js's readRouteCacheEntry falling back to
+// matchKnownRoute (segment-cache/optimistic-routes.ts): a cached entry of
+// another URL of the same manifest route stands in for a URL with none.
+describe("predictSegmentCacheRouteEntry", () => {
+  const treeNode = (
+    name: string,
+    slots: Record<string, PrefetchedRouteTree> | null = null,
+    param: PrefetchedRouteTree["param"] = null,
+  ): PrefetchedRouteTree => ({ name, param, prefetchHints: 0, slots });
+  const blogTree = treeNode("", {
+    children: treeNode("blog", {
+      children: treeNode("slug", { children: treeNode("__PAGE__") }, { type: "d" }),
+    }),
+  });
+
+  function blogEntry(pathname: string, overrides: Partial<RouteEntry> = {}): RouteEntry {
+    return {
+      buildId: null,
+      compatibilityId: null,
+      couldBeIntercepted: false,
+      key: { nextUrl: null, pathname, search: "" },
+      rootParamNames: [],
+      segments: describeRouteTreeSegments(blogTree),
+      skeleton: { __route: `route:${pathname.replace(/^\/docs/, "")}` } as never,
+      staleAt: Date.now() + 60_000,
+      status: "fulfilled",
+      tree: blogTree,
+      ...overrides,
+    };
+  }
+
+  const target = { nextUrl: null, pathname: "/blog/b", search: "" };
+
+  it("predicts from another URL of the same manifest route", () => {
+    const cache = createSegmentCache();
+    upsertRouteEntry(blogEntry("/blog/a"), cache);
+    const predicted = predictSegmentCacheRouteEntry({
+      basePath: "",
+      cache,
+      key: target,
+      routeManifest: blogManifest(),
+    });
+    expect(predicted?.routeId).toBe("route:/blog/:slug");
+    expect((predicted?.entry.skeleton as Record<string, unknown>).__route).toBe("route:/blog/b");
+  });
+
+  it("skips a stale source, the URL's own entry, another route's and a retired route", () => {
+    const cache = createSegmentCache();
+    upsertRouteEntry(blogEntry("/blog/a", { staleAt: Date.now() - 1 }), cache);
+    upsertRouteEntry(blogEntry("/blog/b"), cache);
+    upsertRouteEntry(blogEntry("/blog/featured"), cache);
+    const options = { basePath: "", cache, key: target, routeManifest: blogManifest() };
+    expect(predictSegmentCacheRouteEntry(options)).toBeNull();
+
+    upsertRouteEntry(blogEntry("/blog/c"), cache);
+    expect(predictSegmentCacheRouteEntry(options)).not.toBeNull();
+    expect(
+      predictSegmentCacheRouteEntry({
+        ...options,
+        isRetired: (routeId) => routeId === "route:/blog/:slug",
+      }),
+    ).toBeNull();
+  });
+
+  it("reads a basePath source's route id without the basePath", () => {
+    vi.stubEnv("__NEXT_ROUTER_BASEPATH", "/docs");
+    try {
+      const predicted = predictRouteEntry(blogEntry("/docs/blog/a"), {
+        nextUrl: null,
+        pathname: "/docs/blog/b",
+        search: "",
+      });
+      expect((predicted?.skeleton as Record<string, unknown>).__route).toBe("route:/blog/b");
+      // A source whose id kept the basePath isn't its own URL's render.
+      expect(
+        predictRouteEntry(
+          blogEntry("/docs/blog/a", { skeleton: { __route: "route:/docs/blog/a" } as never }),
+          { nextUrl: null, pathname: "/docs/blog/b", search: "" },
+        ),
+      ).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // A predicted entry may be wrong (a rewrite), so what it builds is only a
+  // shell: the navigation always renders the page.
+  it("never makes an assembly built on a prediction complete", () => {
+    const cache = createSegmentCache();
+    const source = blogEntry("/blog/a");
+    const described = source.segments!;
+    for (const key of listRouteSegmentRequestKeys(described)) {
+      const paramChain =
+        key === "/_head"
+          ? [...described.params.values()]
+          : described.segments.find((entry) => entry.key === key)!.paramChain;
+      upsertSegmentEntry(
+        {
+          boundParams: {},
+          elements: {},
+          fetchStrategy: "static",
+          key,
+          size: 1,
+          staleAt: Date.now() + 60_000,
+          status: "fulfilled",
+          varyParams: new Set(),
+          varyPath: createSegmentVaryPath({
+            key,
+            paramChain,
+            params: { slug: "a" },
+            rootParamNames: [],
+            search: "",
+            varyParams: new Set(),
+          }),
+        },
+        cache,
+      );
+    }
+    const predicted = assembleSegmentCacheNavigation("/blog/b", null, cache, Date.now(), (key) =>
+      predictRouteEntry(source, key),
+    );
+    expect(predicted?.predicted).toBe(true);
+    expect(predicted?.complete).toBe(false);
+
+    upsertRouteEntry(blogEntry("/blog/b"), cache);
+    const own = assembleSegmentCacheNavigation("/blog/b", null, cache);
+    expect(own?.predicted).toBe(false);
+    expect(own?.complete).toBe(true);
   });
 });
 

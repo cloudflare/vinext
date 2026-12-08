@@ -22,7 +22,17 @@ import { createBuilder, type Plugin } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
-import { pagesExternalCandidates } from "../packages/vinext/src/plugins/pages-node-externals.js";
+import { createRequire } from "node:module";
+import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
+import { createExternalNextShimsPlugin } from "../packages/vinext/src/plugins/external-next-shims.js";
+import {
+  bundledReactSpecifiers,
+  pagesExternalCandidates,
+} from "../packages/vinext/src/plugins/pages-node-externals.js";
+import {
+  provideExternalNextShims,
+  resetExternalNextShims,
+} from "../packages/vinext/src/server/external-next-shims.js";
 import { startProdServer } from "../packages/vinext/src/server/prod-server.js";
 import { packageNameFromSpecifier } from "../packages/vinext/src/utils/package-name.js";
 
@@ -363,4 +373,174 @@ describe("Pages Router dependencies", () => {
     }
     expect(serverCode(root)).toContain("payload.txt");
   }, 120_000);
+});
+
+// Next.js copies what output file tracing reaches from each external
+// (packages/next/src/build/collect-build-traces.ts:314, nodeFileTrace).
+// vinext's standalone tracer follows the externals' require() calls the same
+// way, so a package an external loads without declaring it ships too.
+describe("standalone output of Pages Router externals", () => {
+  it("copies an undeclared dependency an external requires and its .node binary", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-standalone-"));
+    projects.push(root);
+    const app = path.join(root, "app");
+    const files: Record<string, string> = {
+      "app/package.json": JSON.stringify({ name: "app", dependencies: { "fake-native-addon": "1" } }),
+      "app/dist/client/_next/static/main.js": "console.log('client');\n",
+      "app/dist/server/entry.js": 'import addon from "fake-native-addon";\nconsole.log(addon);\n',
+      "app/dist/server/vinext-externals.json": JSON.stringify(["fake-native-addon"]),
+      // Declares no dependencies, as test/e2e/prerender-native-module's addon.
+      "app/node_modules/fake-native-addon/package.json": JSON.stringify({
+        name: "fake-native-addon",
+        version: "1.0.0",
+        main: "index.js",
+      }),
+      "app/node_modules/fake-native-addon/index.js":
+        'module.exports = require("fake-bindings")("addon.node");\n',
+      "app/node_modules/fake-native-addon/build/Release/addon.node": "binary",
+      "app/node_modules/fake-bindings/package.json": JSON.stringify({
+        name: "fake-bindings",
+        version: "1.0.0",
+        main: "index.js",
+      }),
+      "app/node_modules/fake-bindings/index.js": "module.exports = () => ({});\n",
+      "fake-vinext/package.json": JSON.stringify({ name: "vinext", type: "module" }),
+      "fake-vinext/dist/server/prod-server.js": "export async function startProdServer() {}\n",
+    };
+    for (const [file, code] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), code);
+    }
+
+    const result = emitStandaloneOutput({
+      root: app,
+      outDir: path.join(app, "dist"),
+      vinextPackageRoot: path.join(root, "fake-vinext"),
+    });
+
+    expect(result.copiedPackages).toEqual(
+      expect.arrayContaining(["fake-native-addon", "fake-bindings"]),
+    );
+    const standaloneModules = path.join(app, "dist", "standalone", "node_modules");
+    expect(
+      fs.existsSync(path.join(standaloneModules, "fake-native-addon/build/Release/addon.node")),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(standaloneModules, "fake-bindings/index.js"))).toBe(true);
+  });
+});
+
+// With React in `transpilePackages`, the SSR bundle carries its own React.
+// Next.js keeps React external for the Pages Router
+// (packages/next/src/build/handle-externals.ts:187), so a dependency loaded
+// from node_modules always shares it; vinext maps the bundle's React to them.
+describe("React for Pages Router externals", () => {
+  it("maps React only where transpilePackages bundles it", () => {
+    expect(bundledReactSpecifiers([])).toEqual([]);
+    expect(bundledReactSpecifiers(["react", "react-dom"])).toEqual([
+      "react",
+      "react/jsx-runtime",
+      "react/jsx-dev-runtime",
+      "react-dom",
+      "react-dom/server",
+    ]);
+  });
+
+  it("registers the SSR bundle's React for externals, and only in the SSR environment", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-react-shims-"));
+    projects.push(root);
+    const plugin = createExternalNextShimsPlugin({
+      getRoot: () => root,
+      getExternalPackages: () => [],
+      getShimSpecifiers: () => [],
+      isWorkerRuntime: () => false,
+      entryIds: [],
+      getPagesDir: () => null,
+      runtimeModule: "/vinext/server/external-next-shims.js",
+      getEnvironmentSpecifiers: (name) =>
+        name === "ssr" ? bundledReactSpecifiers(["react", "react-dom"]) : [],
+    });
+    const load = plugin.load as (this: unknown, id: string) => Promise<string | undefined>;
+    const context = (name: string) => ({
+      environment: { name },
+      resolve: async (id: string) => ({ id: `/bundle/${id}.js`, external: false }),
+    });
+
+    const ssr = await load.call(context("ssr"), "\0virtual:vinext-external-next-shims");
+    expect(ssr).toContain('from "react";');
+    expect(ssr).toContain('from "react/jsx-runtime";');
+    expect(ssr).toContain('from "react-dom";');
+    const rsc = await load.call(context("rsc"), "\0virtual:vinext-external-next-shims");
+    expect(rsc).not.toContain('"react"');
+  });
+
+  it("hands a CommonJS external the bundle's React instead of loading another copy", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-react-require-"));
+    projects.push(root);
+    const library = path.join(root, "node_modules", "react-library", "index.js");
+    fs.mkdirSync(path.dirname(library), { recursive: true });
+    fs.writeFileSync(library, 'module.exports = require("react");\n');
+
+    const bundledReact = { default: { marker: "bundle" }, useState: () => "bundle-useState" };
+    try {
+      provideExternalNextShims("ssr", { react: bundledReact });
+      const react = createRequire(library)(library) as {
+        useState: () => string;
+        default: unknown;
+        __esModule?: boolean;
+      };
+      expect(react.useState).toBe(bundledReact.useState);
+      expect(react.default).toBe(bundledReact.default);
+      expect(react.__esModule).toBe(true);
+    } finally {
+      resetExternalNextShims();
+    }
+  });
+});
+
+// Next.js keeps one `next` in the process, so a Pages Router dependency loaded
+// from node_modules that requires `next/link` renders with Next's own link
+// (packages/next/src/server/require-hook.ts). vinext maps it to its shim, as
+// for `serverExternalPackages`.
+describe("next/* imports of Pages Router externals", () => {
+  it("maps a Pages CommonJS external's next/link to vinext's shim in the SSR environment", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-next-shims-"));
+    projects.push(root);
+    const library = path.join(root, "node_modules", "seo-link", "index.js");
+    fs.mkdirSync(path.dirname(library), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "node_modules", "seo-link", "package.json"),
+      JSON.stringify({ name: "seo-link", version: "1.0.0", main: "index.js" }),
+    );
+    fs.writeFileSync(library, 'module.exports = require("next/link");\n');
+
+    const plugin = createExternalNextShimsPlugin({
+      getRoot: () => root,
+      getExternalPackages: () => [],
+      getShimSpecifiers: () => ["next/link", "next/image"],
+      isWorkerRuntime: () => false,
+      entryIds: [],
+      getPagesDir: () => null,
+      runtimeModule: "/vinext/server/external-next-shims.js",
+      getEnvironmentExternalPackages: (name) => (name === "ssr" ? ["seo-link"] : []),
+    });
+    const load = plugin.load as (this: unknown, id: string) => Promise<string | undefined>;
+    const context = (name: string) => ({
+      environment: { name },
+      resolve: async (id: string) => ({ id: `/shims/${id}.js`, external: false }),
+    });
+    const ssr = await load.call(context("ssr"), "\0virtual:vinext-external-next-shims");
+    expect(ssr).toContain('from "next/link";');
+    expect(ssr).not.toContain('"next/image"');
+    const rsc = await load.call(context("rsc"), "\0virtual:vinext-external-next-shims");
+    expect(rsc).not.toContain('"next/link"');
+
+    const shimLink = { default: function Link() {} };
+    try {
+      provideExternalNextShims("ssr", { "next/link": shimLink });
+      const loaded = createRequire(library)(library) as { default: unknown };
+      expect(loaded.default).toBe(shimLink.default);
+    } finally {
+      resetExternalNextShims();
+    }
+  });
 });

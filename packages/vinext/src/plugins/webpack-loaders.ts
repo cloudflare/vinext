@@ -36,7 +36,10 @@ import {
 } from "./ast-utils.js";
 import { createEmptyAliasPlugin } from "./empty-alias.js";
 import { createWasmModuleImportPlugin } from "./wasm-module-import.js";
-import { createImportModuleEvaluator } from "./webpack-import-module.js";
+import {
+  createImportModuleEvaluator,
+  type ImportModuleEvaluation,
+} from "./webpack-import-module.js";
 import { createLoaderRunner, type ImportModuleEvaluator } from "./webpack-loader-runner.js";
 import { matchWebpackRules, webpackRulesUseIssuer } from "./webpack-module-rules.js";
 
@@ -157,6 +160,11 @@ export function createWebpackLoadersPlugin(options: {
   /** Registers a `type: "asset"` module's file for the client build to emit. */
   onAsset: (id: string, file: string) => void;
   /**
+   * The module of a `type: "asset"` module's public URL, as the app's dev
+   * server (`"serve"`) or build serves the file.
+   */
+  loadAssetUrl: (file: string, command: "serve" | "build") => string;
+  /**
    * Aliases set to `false` (`turbopack.resolveAlias`), for the modules a
    * loader's `this.importModule` runs.
    */
@@ -169,14 +177,20 @@ export function createWebpackLoadersPlugin(options: {
   // options; webpack in a child compilation of the server compiler). The
   // evaluated modules' own loaders can import modules too, through the same
   // evaluator.
-  let evaluateModule: ImportModuleEvaluator | undefined;
+  let importModule: ImportModuleEvaluation | undefined;
   // The app's resolved aliases (next.config, tsconfig `paths`, the `next/*`
-  // shims), so the evaluated module resolves its imports like the app does.
+  // shims), so the evaluated module resolves its imports like the app does,
+  // and its command and base, for asset URLs.
   let aliases: Alias[] = [];
+  let command: "serve" | "build" = "serve";
+  let base = "/";
   const getEvaluator = (): ImportModuleEvaluator =>
-    (evaluateModule ??= createImportModuleEvaluator({
+    (importModule ??= createImportModuleEvaluator({
       root: options.getRoot(),
       getAliases: () => aliases,
+      getBase: () => base,
+      // A build's files don't change: one evaluation environment serves it.
+      shouldReuse: () => command === "build",
       getPlugins: () => {
         const root = options.getRoot();
         const turbopackRules = options.getTurbopackRules();
@@ -187,7 +201,7 @@ export function createWebpackLoadersPlugin(options: {
                 turbopackRules,
                 options.getTranspiledPackages(),
                 new Set(),
-                // An asset module's URL is only served by the app's build.
+                // The asset URL plugin below registers the file.
                 () => {},
                 getEvaluator(),
               )
@@ -201,11 +215,23 @@ export function createWebpackLoadersPlugin(options: {
               : null;
         return [
           ...(rulePlugin ? [rulePlugin] : []),
+          createImportModuleAssetUrlPlugin(
+            (file) => options.loadAssetUrl(file, command),
+            options.onAsset,
+          ),
           createWasmModuleImportPlugin(),
           createEmptyAliasPlugin(options.getEmptyAliases),
         ];
       },
-    }));
+    })).evaluate;
+  // Closes a build's shared evaluation environment when the environment
+  // that used it finishes building.
+  const importModuleClosePlugin: Plugin = {
+    name: "vinext:webpack-loaders:import-module-close",
+    async buildEnd() {
+      await importModule?.close();
+    },
+  };
   const webpackRulesFor = (environment: { config: { consumer: string } }) => {
     const rules = options.getWebpackRules();
     return environment.config.consumer === "client" ? rules.client : rules.server;
@@ -223,6 +249,8 @@ export function createWebpackLoadersPlugin(options: {
     enforce: "pre",
     configResolved(config) {
       aliases = config.resolve.alias;
+      command = config.command;
+      base = config.base;
     },
     api: {
       retypedModule: (environment, id) =>
@@ -257,23 +285,24 @@ export function createWebpackLoadersPlugin(options: {
     applyToEnvironment(environment) {
       const turbopackRules = options.getTurbopackRules();
       if (turbopackRules.length > 0) {
-        return createTurbopackLoadPlugin(
-          options.getRoot(),
-          turbopackRules,
-          options.getTranspiledPackages(),
-          retypedModules,
-          options.onAsset,
-          getEvaluator(),
-        );
+        return [
+          createTurbopackLoadPlugin(
+            options.getRoot(),
+            turbopackRules,
+            options.getTranspiledPackages(),
+            retypedModules,
+            options.onAsset,
+            getEvaluator(),
+          ),
+          importModuleClosePlugin,
+        ];
       }
       const webpackRules = webpackRulesFor(environment);
       if (webpackRules.length === 0) return false;
-      return createWebpackLoadPlugin(
-        options.getRoot(),
-        webpackRules,
-        retypedModules,
-        getEvaluator(),
-      );
+      return [
+        createWebpackLoadPlugin(options.getRoot(), webpackRules, retypedModules, getEvaluator()),
+        importModuleClosePlugin,
+      ];
     },
   };
 }
@@ -441,6 +470,7 @@ function createTurbopackLoadPlugin(
             const result = await runner.run(this, {
               items: rule.loaders,
               resourcePath: path.resolve(root, relativePath),
+              resourceFile: file,
               resourceDir: path.dirname(file),
               query,
               content,
@@ -540,6 +570,41 @@ function createTurbopackLoadPlugin(
         // original id, so Vite's CSS pipeline doesn't see the output.
         // Preprocessor ids (`.scss`, `.less`) are already CSS to Vite.
         return { code, map };
+      },
+    },
+  };
+}
+
+const IMPORT_MODULE_ASSET_PREFIX = "\0vinext-import-module-asset:";
+const IMAGE_URL_QUERY = "?vinext-image-url";
+
+/**
+ * `type: "asset"` modules inside a loader's `this.importModule`: their URL is
+ * the one the app serves the file under (in a build, the file the client
+ * build emits, registered through `onAsset`), as webpack's importModule makes
+ * asset URLs with the compilation's `publicPath`/`baseUri`. The evaluation's
+ * own environment serves nothing.
+ */
+function createImportModuleAssetUrlPlugin(
+  loadAssetUrl: (file: string) => string,
+  onAsset: (id: string, file: string) => void,
+): Plugin {
+  return {
+    name: "vinext:import-module-asset-url",
+    enforce: "pre",
+    resolveId: {
+      filter: { id: new RegExp(`${escapeRegExp(IMAGE_URL_QUERY)}$`) },
+      handler(source) {
+        return `${IMPORT_MODULE_ASSET_PREFIX}${source.slice(0, -IMAGE_URL_QUERY.length)}`;
+      },
+    },
+    load: {
+      filter: { id: new RegExp(`^${escapeRegExp(IMPORT_MODULE_ASSET_PREFIX)}`) },
+      handler(id) {
+        const file = id.slice(IMPORT_MODULE_ASSET_PREFIX.length);
+        // Keyed by this module's id, which no app module shares.
+        onAsset(id, file);
+        return loadAssetUrl(file);
       },
     },
   };

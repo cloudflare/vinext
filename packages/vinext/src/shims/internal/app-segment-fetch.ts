@@ -46,6 +46,7 @@ import {
   describeRouteTreeSegments,
   getSegmentCache,
   listRouteSegmentRequestKeys,
+  readRouteEntry,
   readSegmentEntry,
   resolveRootParamNames,
   upsertRouteEntry,
@@ -126,9 +127,62 @@ export function createStaticExportSegmentUrl(href: string, key: string): string 
  * Null when the page can't be prefetched: an error status, a failed request,
  * or a redirect to another origin, whose files the app's relative RSC URLs
  * can't name. Outside export mode, `href` itself.
+ *
+ * Like Next.js, the HEAD is sent only on a route cache miss: while the
+ * cache holds a fresh route entry for `href`, its answer is reused. A refusal
+ * is kept for Next's `REJECTION_BACKOFF_MS` (cache.ts:121, 1896), so links
+ * to a page that can't be prefetched don't send it again meanwhile.
  */
-export async function resolveStaticExportRouteHref(href: string): Promise<string | null> {
+export async function resolveStaticExportRouteHref(
+  href: string,
+  cache: SegmentCache = getSegmentCache(),
+): Promise<string | null> {
   if (typeof window === "undefined" || !isOutputExportMode()) return href;
+  let resolutions = staticExportRouteResolutions.get(cache);
+  if (resolutions === undefined) {
+    resolutions = new Map();
+    staticExportRouteResolutions.set(cache, resolutions);
+  }
+  const now = Date.now();
+  const known = resolutions.get(href);
+  if (known !== undefined && known.generation === cache.generation) {
+    if (known.rejectedUntil === null) return known.resolved;
+    if (known.rejectedUntil > now) return null;
+    const keyUrl = new URL(href, "http://n");
+    const route = readRouteEntry(
+      { nextUrl: null, pathname: keyUrl.pathname, search: keyUrl.search },
+      cache,
+      now,
+    );
+    if (known.rejectedUntil === 0 && route?.status === "fulfilled") return known.resolved;
+  }
+  const resolution: StaticExportRouteResolution = {
+    generation: cache.generation,
+    rejectedUntil: null,
+    resolved: headStaticExportRoute(href),
+  };
+  resolutions.set(href, resolution);
+  const resolved = await resolution.resolved;
+  resolution.rejectedUntil = resolved === null ? Date.now() + REJECTION_BACKOFF_MS : 0;
+  return resolved;
+}
+
+/** Next.js's back-off for a route it couldn't prefetch (segment-cache/cache.ts:121). */
+const REJECTION_BACKOFF_MS = 10 * 1000;
+
+type StaticExportRouteResolution = {
+  generation: number;
+  /** Null while the HEAD is in flight; 0 once it succeeded; else when a refusal expires. */
+  rejectedUntil: number | null;
+  resolved: Promise<string | null>;
+};
+
+const staticExportRouteResolutions = new WeakMap<
+  SegmentCache,
+  Map<string, StaticExportRouteResolution>
+>();
+
+async function headStaticExportRoute(href: string): Promise<string | null> {
   const url = new URL(href, window.location.href);
   let head: Response;
   try {
@@ -322,6 +376,8 @@ export type RouteEntryFromTreeOptions = {
   fallbackTtlMs: number;
   now?: number;
   cache?: SegmentCache;
+  /** The cache generation the tree was requested in: a stale one isn't stored. */
+  generation?: number;
 };
 
 /** Store the route entry a decoded `/_tree` response describes. */
@@ -345,7 +401,10 @@ export function writeRouteEntryFromTree(
     status: "fulfilled",
     tree: decoded.tree,
   };
-  upsertRouteEntry(entry, options.cache);
+  const cache = options.cache ?? getSegmentCache();
+  if (options.generation === undefined || options.generation === cache.generation) {
+    upsertRouteEntry(entry, cache);
+  }
   return entry;
 }
 
@@ -367,6 +426,8 @@ export type FetchRouteSegmentsOptions = {
   fallbackTtlMs: number;
   cache?: SegmentCache;
   now?: () => number;
+  /** The cache generation the requests belong to; the current one by default. */
+  generation?: number;
 };
 
 /**
@@ -413,9 +474,11 @@ async function fetchSegment(
   },
 ): Promise<boolean> {
   const { cache, key, paramChain, params, route, search } = options;
+  const generation = options.generation ?? cache.generation;
   const clock = options.now ?? Date.now;
   const headers = createSegmentRequestHeaders(options.baseHeaders, key);
   const rscUrl = await createSegmentRequestUrl(options.href, headers, key);
+  if (cache.generation !== generation) return false;
   // A pending entry keyed by the target's concrete path dedupes concurrent
   // prefetches of the same URL until the response says what it varies on.
   const pendingPath = createSegmentLookupPath({ key, paramChain, params, search });
@@ -466,6 +529,8 @@ async function fetchSegment(
         varyParams,
       }),
     };
+    // A clear while the response was in flight voided what it carries.
+    if (cache.generation !== generation) return false;
     upsertSegmentEntry(entry, cache, now);
     return true;
   } catch {

@@ -7,7 +7,25 @@
     "strict": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "types": ["vite/client", "@vitejs/plugin-rsc/types"]
+    "types": ["vite/client", "@vitejs/plugin-rsc/types"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": true,
+    "noEmit": true,
+    "incremental": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ]
   },
-  "include": ["app", "*.ts"]
+  "include": ["app", "*.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
+  "exclude": [
+    "node_modules"
+  ]
 }

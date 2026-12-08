@@ -40,6 +40,8 @@ export type LoaderChainOptions = {
   items: readonly WebpackLoaderItem[];
   /** The module's path. A rule's `as` can make it differ from the file read. */
   resourcePath: string;
+  /** The file read, when a rename made `resourcePath` differ from it. */
+  resourceFile?: string;
   /** The directory of the file on disk, where loaders also resolve from. */
   resourceDir: string;
   /** The request's query with its `?`, or "". */
@@ -55,11 +57,13 @@ export type LoaderChainResult = { content: Buffer; map: Rollup.SourceMapInput | 
 /**
  * Resolves `request` from `lookupDir` and evaluates it (and its
  * dependencies) for a loader's `this.importModule()`: its exports, and every
- * file it evaluated.
+ * file it evaluated. `issuer` is the file whose loaders asked, which the
+ * evaluated modules can't import (a build cycle).
  */
 export type ImportModuleEvaluator = (
   request: string,
   lookupDir: string,
+  issuer: string,
 ) => Promise<{ exports: unknown; dependencies: string[] }>;
 
 /** Resolves and runs loader chains for one project root, caching loaded loaders. */
@@ -439,7 +443,11 @@ async function importModuleFor(
   // Turbopack resolves the request from the resource's directory in its
   // Node.js evaluation context (`lookupPath: resourceDir`), not in the
   // context of the module being transformed: the evaluator does the same.
-  const { exports, dependencies } = await options.evaluateModule(request, options.resourceDir);
+  const { exports, dependencies } = await options.evaluateModule(
+    request,
+    options.resourceDir,
+    options.resourceFile ?? options.resourcePath,
+  );
   for (const dependency of new Set(dependencies)) {
     if (path.isAbsolute(dependency)) plugin.addWatchFile(dependency);
   }

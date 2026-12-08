@@ -5,6 +5,12 @@ import {
   runWithPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import {
+  RenderStage,
+  StagedRenderingController,
+  SyncIOMode,
+} from "../packages/vinext/src/shims/internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -20,6 +26,47 @@ describe("makeThenableParams", () => {
     const resolved = await params;
     // eslint-disable-next-line unicorn/no-thenable
     expect(resolved).toEqual({ then: "foo" });
+  });
+
+  it("resolves at the staged navigation render's stages when awaited in it, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:546-590) and
+    // createStagedRenderSearchParams (search-params.ts:324-345). The params
+    // are built before the render, so the stage applies where they're awaited.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const params = makeThenableParams({ slug: "post" });
+    const searchParams = makeThenableParams({ q: "x" }, undefined, { isSearchParams: true });
+    const noParams = makeThenableParams({});
+    const settled: string[] = [];
+    workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
+      void params.then(() => settled.push("params"));
+      void searchParams.then(() => settled.push("searchParams"));
+      void noParams.then(() => settled.push("noParams"));
+    });
+
+    // Synchronous access isn't staged.
+    expect(params.slug).toBe("post");
+    await delay(0);
+    expect(settled).toEqual(["noParams"]);
+
+    controller.advanceStage(RenderStage.PrefetchStatic);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params"]);
+
+    controller.advanceStage(RenderStage.Static);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params", "searchParams"]);
+
+    // Outside a staged render, the same thenable resolves at once.
+    await expect(searchParams).resolves.toEqual({ q: "x" });
   });
 
   it("reads a param named constructor synchronously, like Next.js", async () => {

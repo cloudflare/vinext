@@ -41,7 +41,10 @@ import {
 } from "../packages/vinext/src/shims/internal/app-segment-fetch.js";
 import { writeCommittedRouteTreeToHistory } from "../packages/vinext/src/shims/internal/app-history-route-tree.js";
 import { getStaticExportSegmentOutputPath } from "../packages/vinext/src/utils/prerender-output-paths.js";
-import { predictRouteEntry } from "../packages/vinext/src/shims/internal/app-segment-navigation.js";
+import {
+  predictRouteEntry,
+  prefetchRouteSegmentsAfterTree,
+} from "../packages/vinext/src/shims/internal/app-segment-navigation.js";
 import { APP_ROUTE_HEAD_ID_PREFIX } from "../packages/vinext/src/server/app-elements.js";
 import {
   PREFETCH_HINT_IS_CLOSED_PARAM,
@@ -417,6 +420,16 @@ describe("assembleFromSegmentCache", () => {
     expect(assembly.cachedKeys).toContain("/$d$teamSlug");
   });
 
+  // Whatever holds an assembled payload (a seeded prefetch) must not outlive
+  // the shortest-lived segment in it, as Next.js checks each segment's staleAt.
+  it("goes stale with the first segment it was built from", () => {
+    storeAll({ staleAt: Date.now() + 5_000 });
+    const route = routeEntry();
+    const assembly = assembleFromSegmentCache({ cache, params, route, search: "" })!;
+    expect(assembly.staleAt).toBeLessThanOrEqual(Date.now() + 5_000);
+    expect(assembly.staleAt).toBeLessThan(route.staleAt);
+  });
+
   it("has no payload without a route skeleton", () => {
     storeAll();
     expect(
@@ -434,7 +447,10 @@ describe("param value rebinding", () => {
       segmentMap: { children: ["$d$teamSlug", "settings"] },
       stateKey: '["teamSlug|$d$teamSlug|d","settings"]',
     });
-    const rebound = rebindParamValues({ tree: [element] }, rebind) as {
+    const settingsTree = node("", {
+      children: node("teamSlug", { children: node("settings") }, { type: "d" }),
+    });
+    const rebound = rebindParamValues({ tree: [element] }, { ...rebind, node: settingsTree }) as {
       tree: [{ props: Record<string, unknown> }];
     };
     expect(rebound.tree[0].props.stateKey).toBe('["teamSlug|acme|d","settings"]');
@@ -443,6 +459,26 @@ describe("param value rebinding", () => {
     expect((element.props as { stateKey: string }).stateKey).toBe(
       '["teamSlug|$d$teamSlug|d","settings"]',
     );
+  });
+
+  // A static folder named like the param's value is the folder, not the param:
+  // only the param's position along the tree is rebound.
+  it("rebinds a segment map by the param's position, never by a matching string", () => {
+    const webTree = node("", {
+      children: node("teamSlug", { children: node("web", { children: node("__PAGE__") }) }, {
+        type: "d",
+      }),
+    });
+    const rebind = createParamValueRebind({ teamSlug: "web" }, { teamSlug: "acme" }, [
+      { name: "teamSlug", type: "d" },
+    ])!;
+    const element = createElement("div", { segmentMap: { children: ["web", "web"] } });
+    const rebound = rebindParamValues(element, { ...rebind, node: webTree }) as {
+      props: Record<string, unknown>;
+    };
+    expect(rebound.props.segmentMap).toEqual({ children: ["acme", "web"] });
+    // Without the node it renders under, a segment map isn't guessed at.
+    expect(rebindParamValues(element, rebind)).toBe(element);
   });
 
   it("maps role keys to the route's concrete ids", () => {
@@ -540,22 +576,46 @@ describe("segment requests", () => {
     const fetchMock = vi.fn(async () => head({ status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     try {
-      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBe("/acme/dashboard");
+      // Each case on its own cache, so no answer is reused across them.
+      const resolve = () => resolveStaticExportRouteHref("/acme/dashboard", createSegmentCache());
+      expect(await resolve()).toBe("/acme/dashboard");
       expect(fetchMock).toHaveBeenCalledWith(new URL("https://app.test/acme/dashboard"), {
         method: "HEAD",
       });
       fetchMock.mockResolvedValueOnce(
         head({ status: 200, redirected: true, url: "https://app.test/moved/dashboard?x=1" }),
       );
-      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBe("/moved/dashboard?x=1");
+      expect(await resolve()).toBe("/moved/dashboard?x=1");
       fetchMock.mockResolvedValueOnce(
         head({ status: 200, redirected: true, url: "https://elsewhere.test/a" }),
       );
-      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+      expect(await resolve()).toBeNull();
       fetchMock.mockResolvedValueOnce(head({ status: 403 }));
-      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+      expect(await resolve()).toBeNull();
       fetchMock.mockRejectedValueOnce(new TypeError("offline"));
-      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+      expect(await resolve()).toBeNull();
+
+      // Next.js sends the HEAD only on a route cache miss, and backs off from
+      // a refusal (REJECTION_BACKOFF_MS, cache.ts:121).
+      const shared = createSegmentCache();
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(head({ status: 403 }));
+      expect(await resolveStaticExportRouteHref("/acme/dashboard", shared)).toBeNull();
+      expect(await resolveStaticExportRouteHref("/acme/dashboard", shared)).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockClear();
+      expect(await resolveStaticExportRouteHref("/acme/web", shared)).toBe("/acme/web");
+      upsertRouteEntry(
+        routeEntry({ key: { nextUrl: null, pathname: "/acme/web", search: "" } }),
+        shared,
+      );
+      expect(await resolveStaticExportRouteHref("/acme/web", shared)).toBe("/acme/web");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // A clear voids the answer with the route entry.
+      clearSegmentCache(shared);
+      expect(await resolveStaticExportRouteHref("/acme/web", shared)).toBe("/acme/web");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
@@ -600,6 +660,42 @@ describe("segment requests", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  // A refresh, a revalidation or an action clears the cache: a segment
+  // response still in flight from before it carries old data, so it isn't
+  // stored.
+  it("drops segment responses that arrive after the cache was cleared", async () => {
+    const segments = createSegmentCache();
+    const send = vi.fn(async () => {
+      clearSegmentCache(segments);
+      return segmentResponse(true);
+    });
+    const decode = vi.fn(async () => ({ isPartial: false, rsc: {}, staleTime: 300, varyParams: [] }));
+    expect(
+      await fetchRouteSegments({
+        baseHeaders: new Headers(),
+        cache: segments,
+        decode,
+        fallbackTtlMs: 30_000,
+        href: "/acme/dashboard",
+        route,
+        send,
+      }),
+    ).toBe(false);
+    expect([...segments.segments.valuesByRecency()]).toEqual([]);
+    // A route entry from a tree requested before the clear isn't stored either.
+    writeRouteEntryFromTree(
+      { buildId: null, skeleton: null, staleTime: -1, tree: teamTree },
+      {
+        cache: segments,
+        couldBeIntercepted: false,
+        fallbackTtlMs: 30_000,
+        generation: segments.generation - 1,
+        key: { nextUrl: null, pathname: "/acme/dashboard", search: "" },
+      },
+    );
+    expect([...segments.routes.valuesByRecency()]).toEqual([]);
+  });
+
   it("falls back when a response wasn't served per segment", async () => {
     const send = vi.fn(async () => segmentResponse(false));
     expect(
@@ -637,6 +733,40 @@ describe("segment requests", () => {
     expect(decode).toHaveBeenCalledTimes(1);
     expect(decoded?.skeleton).toEqual({ __route: ROUTE_ID });
     expect(decoded?.tree).toEqual(teamTree);
+  });
+
+  // Next.js keys the route by the URL asked for and requests its segments
+  // from the URL after redirects (cache.ts:1899-1905).
+  it("keys the route by the href and requests its segments from requestHref", async () => {
+    const segments = createSegmentCache();
+    const row0 = `0:${JSON.stringify({ buildId: null, staleTime: 300, tree: teamTree })}\n`;
+    const skeletonStream = `0:{"rsc":{"__route":"${ROUTE_ID}"},"isPartial":false,"staleTime":-1,"varyParams":null}\n`;
+    const decode = vi.fn(async (response: Response) => {
+      const text = await response.text();
+      return text === ""
+        ? { isPartial: false, rsc: {}, staleTime: 300, varyParams: [] }
+        : JSON.parse(text.slice(2));
+    });
+    const send = vi.fn(async (_url: string, _headers: Headers) => segmentResponse(true));
+    expect(
+      await prefetchRouteSegmentsAfterTree({
+        baseHeaders: new Headers(),
+        cache: segments,
+        compatibilityId: null,
+        decode,
+        fallbackTtlMs: 30_000,
+        href: "/acme/dashboard",
+        interceptionContext: null,
+        requestHref: "/moved/dashboard",
+        send,
+        treeBody: new TextEncoder().encode(row0 + skeletonStream).buffer as ArrayBuffer,
+        treeHeaders: new Headers(),
+      }),
+    ).toBe(true);
+    expect(send).toHaveBeenCalled();
+    for (const [url] of send.mock.calls) expect(url).toContain("/moved/dashboard");
+    const keys = segments.routes.valuesByRecency().map((entry) => entry.key.pathname);
+    expect(keys).toEqual(["/acme/dashboard"]);
   });
 });
 
@@ -849,7 +979,10 @@ describe("predicted route entries (optimistic routing)", () => {
     expect(props.segmentMap).toEqual({ children: ["globex", "web"] });
   });
 
-  it("refuses a source whose closed param differs, an intercepted one and a rewritten one", () => {
+  // Next.js refuses any route with a closed param (optimistic-routes.ts:779-784,
+  // "Closed parameters affect whether the route exists"), even when its value
+  // agrees: a closed param's values may depend on the params above it.
+  it("refuses a source with a closed param anywhere, an intercepted one and a rewritten one", () => {
     const closedTree = node("", {
       children: node(
         "teamSlug",
@@ -860,12 +993,39 @@ describe("predicted route entries (optimistic routing)", () => {
     });
     const target = { nextUrl: null, pathname: "/globex/web", search: "" };
     expect(predictRouteEntry(sourceEntry({}, closedTree), target)).toBeNull();
-    // The closed param agrees, so only the open one changes.
     expect(
       predictRouteEntry(sourceEntry({}, closedTree), { ...target, pathname: "/acme/api" }),
-    ).not.toBeNull();
+    ).toBeNull();
+    // A closed param in a named slot counts too.
+    const closedSlotTree = node("", {
+      children: node(
+        "teamSlug",
+        {
+          children: node("project", { children: node("__PAGE__") }, { type: "d" }),
+          modal: node("photo", null, { type: "d" }, PREFETCH_HINT_IS_CLOSED_PARAM),
+        },
+        { type: "d" },
+      ),
+    });
+    expect(predictRouteEntry(sourceEntry({}, closedSlotTree), target)).toBeNull();
     expect(predictRouteEntry(sourceEntry({ couldBeIntercepted: true }), target)).toBeNull();
     expect(predictRouteEntry(sourceEntry(), { ...target, nextUrl: "/feed" })).toBeNull();
+    // A trailing slash or a percent-encoded part is the same route id.
+    expect(
+      predictRouteEntry(
+        sourceEntry({ key: { nextUrl: null, pathname: "/acme/web/", search: "" } }),
+        target,
+      ),
+    ).not.toBeNull();
+    expect(
+      predictRouteEntry(
+        sourceEntry({
+          key: { nextUrl: null, pathname: "/caf%C3%A9/web", search: "" },
+          skeleton: { __route: "route:/café/web" } as never,
+        }),
+        target,
+      )?.skeleton?.__route,
+    ).toBe("route:/globex/web");
     // Middleware rewrote the source to another URL's render.
     expect(
       predictRouteEntry(

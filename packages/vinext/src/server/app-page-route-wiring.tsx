@@ -79,7 +79,6 @@ import {
   tagAppPageSlotError,
 } from "./app-page-execution.js";
 import { createAppPageLayoutGate, registerAppPageLayoutGate } from "./app-page-layout-gate.js";
-import { hashMountedLayoutIdentity } from "./app-mounted-layouts.js";
 import { keepsMountedSlot, type MountedSlots } from "./app-mounted-slots-header.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { probeReactServerSubtree } from "./app-page-probe.js";
@@ -556,11 +555,11 @@ type BuildAppPageElementsOptions<
    */
   isUncacheableRender?: boolean;
   /**
-   * The layouts the navigating client holds: their ids, from its router
-   * state tree, or the legacy hashes of their segment identities (see
-   * app-mounted-layouts.ts). A render that can never be stored leaves out the
-   * outermost layouts it names, as Next.js renders only below where a
-   * navigation diverges from the client's router state.
+   * The ids of the layouts the navigating client holds, from its router
+   * state tree (resolveHeldLayoutIds in app-mounted-layouts.ts). A render
+   * that can never be stored leaves out the outermost layouts it names, as
+   * Next.js renders only below where a navigation diverges from the client's
+   * router state.
    */
   mountedLayouts?: ReadonlySet<string> | null;
   /**
@@ -1607,9 +1606,7 @@ export function buildAppPageElements<
     options.isRscRequest === true &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
     interception === null &&
-    (options.mountedLayouts?.has(omittedChildrenOwnerId!) === true ||
-      options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) ===
-        true);
+    options.mountedLayouts?.has(omittedChildrenOwnerId!) === true;
   const skippedLayoutIds = new Set<string>();
   if (
     options.mountedLayouts &&
@@ -1626,14 +1623,8 @@ export function buildAppPageElements<
     for (const layoutEntry of layoutEntries) {
       const identity = segmentPlan.bfcacheSegmentIdentities[layoutEntry.id];
       if (identity === undefined) break;
-      // Held by id (the router state tree's walk), or by the legacy
-      // `X-Vinext-Mounted-Layouts` hash of its identity.
-      if (
-        !options.mountedLayouts.has(layoutEntry.id) &&
-        !options.mountedLayouts.has(hashMountedLayoutIdentity(identity))
-      ) {
-        break;
-      }
+      // Held by id, as the router state tree's walk names it.
+      if (!options.mountedLayouts.has(layoutEntry.id)) break;
       skippedLayoutIds.add(layoutEntry.id);
     }
   }

@@ -25,6 +25,7 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import { badRequestResponse, notFoundResponse } from "./http-error-responses.js";
+import { inferRuntimePrefetchRenderMode } from "./app-prefetch-request-kind.js";
 
 export { normalizeMountedSlotsHeader } from "./app-mounted-slots-header.js";
 
@@ -251,6 +252,11 @@ export function normalizeRscRequest(
   let renderMode = isRscRequest
     ? parseAppRscRenderMode(request.headers.get(VINEXT_RSC_RENDER_MODE_HEADER))
     : APP_RSC_RENDER_MODE_NAVIGATION;
+  // A runtime prefetch named with Next.js's headers only (`2` or `3`) is one,
+  // as Next.js's parseRequestHeaders reads it, not a navigation.
+  if (isRscRequest && renderMode === APP_RSC_RENDER_MODE_NAVIGATION) {
+    renderMode = inferRuntimePrefetchRenderMode(request.headers) ?? renderMode;
+  }
   if (
     isRscRequest &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&

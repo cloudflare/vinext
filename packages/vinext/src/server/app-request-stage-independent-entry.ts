@@ -42,6 +42,7 @@ import {
 import { readTrustedPrerenderStateFromHeaders } from "./prerender-route-params.js";
 import { badRequestResponse } from "./http-error-responses.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
@@ -95,7 +96,9 @@ export function handleRequestStage(
       target: url.pathname + url.search,
     });
   };
-  return ctx ? runWithExecutionContext(ctx, handleStage) : handleStage();
+  const run = () => (ctx ? runWithExecutionContext(ctx, handleStage) : handleStage());
+  // Middleware reads getCloudflareContext() here, as in a single-stage Worker.
+  return withCloudflarePlatform(request, env, ctx, run, "node");
 }
 
 async function handleRequest(

@@ -208,12 +208,15 @@ describe("App Router route tree prefetch", () => {
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts
   it("emits deterministic inlining hints for static route trees", async () => {
     const data = await readTree(
-      await routeTreeResponse({
-        layoutTreePositions: [0, 1],
-        layouts: [smallModule, smallModule],
-        page: smallModule,
-        routeSegments: ["test-small-chain"],
-      }),
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0, 1],
+          layouts: [smallModule, smallModule],
+          page: smallModule,
+          routeSegments: ["test-small-chain"],
+        },
+        { measuredSizes: measuredSizes([1, 1]) },
+      ),
     );
 
     expect(renderInliningTree(data.tree)).toBe(
@@ -315,12 +318,15 @@ describe("App Router route tree prefetch", () => {
 
   it("does not execute user components while building route-tree hints", async () => {
     const data = await readTree(
-      await routeTreeResponse({
-        layoutTreePositions: [0, 1],
-        layouts: [smallModule, userComponentTrapModule],
-        page: userComponentTrapModule,
-        routeSegments: ["test-no-runtime-render"],
-      }),
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0, 1],
+          layouts: [smallModule, userComponentTrapModule],
+          page: userComponentTrapModule,
+          routeSegments: ["test-no-runtime-render"],
+        },
+        { measuredSizes: measuredSizes([1, 1]) },
+      ),
     );
 
     expect(renderInliningTree(data.tree)).toBe(
@@ -334,19 +340,22 @@ describe("App Router route tree prefetch", () => {
 
   it("orders the page segment before parallel slots", async () => {
     const data = await readTree(
-      await routeTreeResponse({
-        layoutTreePositions: [0, 1],
-        layouts: [smallModule, smallModule],
-        page: smallModule,
-        routeSegments: ["test-parallel"],
-        slots: {
-          sidebar: {
-            name: "sidebar",
-            page: smallModule,
-            routeSegments: [],
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0, 1],
+          layouts: [smallModule, smallModule],
+          page: smallModule,
+          routeSegments: ["test-parallel"],
+          slots: {
+            sidebar: {
+              name: "sidebar",
+              page: smallModule,
+              routeSegments: [],
+            },
           },
         },
-      }),
+        { measuredSizes: measuredSizes([1, 1]) },
+      ),
     );
 
     expect(renderInliningTree(data.tree)).toBe(
@@ -365,20 +374,23 @@ describe("App Router route tree prefetch", () => {
   // `@sidebar/"__DEFAULT__"` as the slot's own leaf.
   it("treats active parallel slot defaults as __DEFAULT__ leaves", async () => {
     const data = await readTree(
-      await routeTreeResponse({
-        layoutTreePositions: [0, 1],
-        layouts: [smallModule, smallModule],
-        page: smallModule,
-        routeSegments: ["test-parallel-default"],
-        slots: {
-          sidebar: {
-            name: "sidebar",
-            default: userComponentTrapModule,
-            page: null,
-            routeSegments: null,
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0, 1],
+          layouts: [smallModule, smallModule],
+          page: smallModule,
+          routeSegments: ["test-parallel-default"],
+          slots: {
+            sidebar: {
+              name: "sidebar",
+              default: userComponentTrapModule,
+              page: null,
+              routeSegments: null,
+            },
           },
         },
-      }),
+        { measuredSizes: measuredSizes([1, 1]) },
+      ),
     );
 
     const sidebar = data.tree.slots?.children?.slots?.sidebar;

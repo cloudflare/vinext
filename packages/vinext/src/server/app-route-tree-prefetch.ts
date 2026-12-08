@@ -30,6 +30,19 @@ const INLINED_INTO_CHILD = 0b1000000;
 const HEAD_INLINED_INTO_SELF = 0b10000000;
 const HEAD_OUTLINED = 0b100000000;
 /**
+ * Next.js's `PrefetchHint.PrefetchDisabled` (shared/lib/app-router-types.ts):
+ * the segment exports `prefetch = 'force-disabled'`. It has no static
+ * prefetch response, and the client never requests one for it.
+ */
+export const PREFETCH_HINT_PREFETCH_DISABLED = 0b10000000000;
+/**
+ * Next.js's `PrefetchHint.SubtreeHasInstantFalse`: a segment at or below this
+ * one exports `instant = false`. It only silences the dev warning for a
+ * `<Link prefetch={true}>` to a route without Partial Prefetching; it changes
+ * no prefetch.
+ */
+export const PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE = 0b10000000000000;
+/**
  * Next.js's `PrefetchHint.ShouldAttemptStaticShell`
  * (shared/lib/app-router-types.ts): the build's prerender of a Partial
  * Prefetching route read no request data in its App Shell stage, so the
@@ -90,7 +103,13 @@ type RouteTreePrefetchResponseOptions = {
    */
   closedParamNames?: readonly string[];
   deploymentId?: string;
+  /**
+   * Whether the app uses Cache Components; defaults to the app config the
+   * entry set (configureRouteTreePrefetch).
+   */
+  cacheComponents?: boolean;
   measuredSizes?: AppRouteTreePrefetchSizes;
+  /** Defaults to the app config the entry set (configureRouteTreePrefetch). */
   prefetchInlining?: PrefetchInliningConfig;
   /**
    * The page's stored route skeleton (its entry's `/_tree` segment data,
@@ -158,9 +177,39 @@ function createNode(
     name,
     param,
     prefetchSize: measuredSize !== undefined ? measuredSize : (estimatedSize ?? virtualSegmentSize),
-    prefetchHints: 0,
+    prefetchHints: segmentConfigPrefetchHints(module),
     slots: null,
   };
+}
+
+/**
+ * The hints a segment's own config gives, as Next.js derives them from the
+ * module of its layout, else its page (create-transport-tree-from-loader-tree.ts
+ * computeSegmentPrefetchHints, `mod = layout ? layout : page`, v16.4.6):
+ * `instant = false` gives SubtreeHasInstantFalse, and `prefetch =
+ * 'force-disabled'` gives PrefetchDisabled. A segment without a module (no
+ * layout of its own) has none.
+ */
+function segmentConfigPrefetchHints(module: unknown): number {
+  if (typeof module !== "object" || module === null) return 0;
+  const config = module as { instant?: unknown; prefetch?: unknown };
+  let hints = 0;
+  if (config.instant === false) hints |= PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE;
+  if (config.prefetch === "force-disabled") hints |= PREFETCH_HINT_PREFETCH_DISABLED;
+  return hints;
+}
+
+/**
+ * Fold each node's SubtreeHasInstantFalse into its ancestors, as Next.js's
+ * propagateSubtreeBits does while it assembles the tree
+ * (shared/lib/app-router-types.ts): the bit is set directly on the opted-out
+ * segment and propagated as is.
+ */
+function propagateSubtreeHints(node: MutableTreePrefetch): number {
+  for (const child of Object.values(node.slots ?? {})) {
+    node.prefetchHints |= propagateSubtreeHints(child) & PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE;
+  }
+  return node.prefetchHints;
 }
 
 function ensureSlots(node: MutableTreePrefetch): Record<string, MutableTreePrefetch> {
@@ -475,6 +524,7 @@ async function buildTree(
     addChild(owner, slot.name, slotRoot);
   }
 
+  propagateSubtreeHints(root);
   return root;
 }
 
@@ -629,9 +679,16 @@ function computePrefetchHints(
   headInlineState: { inlined: boolean },
   config: ResolvedPrefetchInliningConfig,
 ): number {
-  const currentGzipSize = node.prefetchSize;
+  // A segment with static prefetching disabled is a transparent pass-through
+  // in the bundle chain (collect-segment-data.tsx:579-600, v16.4.6): it
+  // isn't measured, offers nothing of its own, and hands its parent's offer
+  // down to its children.
+  const isStaticPrefetchDisabled = (node.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED) !== 0;
+  const currentGzipSize = isStaticPrefetchDisabled ? null : node.prefetchSize;
   const sizeToInline =
     currentGzipSize !== null && currentGzipSize < config.maxSize ? currentGzipSize : null;
+  // collect-segment-data.tsx:655-662.
+  const sizeToOfferChild = isStaticPrefetchDisabled ? parentGzipSize : sizeToInline;
 
   let didInlineIntoChild = false;
   let acceptingChildInlinedBytes = 0;
@@ -640,7 +697,7 @@ function computePrefetchHints(
 
   for (const child of Object.values(node.slots ?? {})) {
     hasChildren = true;
-    const childParentSize = didInlineIntoChild ? null : sizeToInline;
+    const childParentSize = didInlineIntoChild ? null : sizeToOfferChild;
     const childInlinedBytes = computePrefetchHints(
       child,
       childParentSize,
@@ -670,11 +727,10 @@ function computePrefetchHints(
   // The head goes to the first page segment that is a bundle terminal (it
   // emits a static response of its own) with budget room: a layout or a
   // `__DEFAULT__` leaf can't take it, because a page may read params a layout
-  // can't, and a segment that inlined into its child has no response to carry
-  // it. Next.js 16.4.6 collect-segment-data.tsx computePrefetchHints
-  // (isBundleTerminal && isPageSegment). vinext has no statically
-  // prefetch-disabled segments, the other case Next.js excludes.
-  const isBundleTerminal = !didInlineIntoChild;
+  // can't, and a segment that inlined into its child, or one with static
+  // prefetching disabled, has no response to carry it. Next.js 16.4.6
+  // collect-segment-data.tsx:735-766 (isBundleTerminal && isPageSegment).
+  const isBundleTerminal = !didInlineIntoChild && !isStaticPrefetchDisabled;
   if (
     !headInlineState.inlined &&
     isBundleTerminal &&
@@ -688,7 +744,10 @@ function computePrefetchHints(
   }
 
   if (parentGzipSize !== null) {
-    if (inlinedBytes + parentGzipSize < config.maxBundleSize) {
+    // A disabled segment has no response to carry its parent unless it passes
+    // it on to a child that does (collect-segment-data.tsx:776-800).
+    const canAcceptParent = !isStaticPrefetchDisabled || didInlineIntoChild;
+    if (canAcceptParent && inlinedBytes + parentGzipSize < config.maxBundleSize) {
       hints |= PARENT_INLINED_INTO_SELF;
       inlinedBytes += parentGzipSize;
     }
@@ -723,26 +782,221 @@ function resolvePrefetchInliningConfig(
   };
 }
 
+/** The app's config every route tree is built with, set once by the RSC entry. */
+type RouteTreePrefetchAppConfig = {
+  cacheComponents: boolean;
+  prefetchInlining: PrefetchInliningConfig;
+};
+
+let appConfig: RouteTreePrefetchAppConfig | null = null;
+
+/**
+ * Set the app config route trees are built with: the RSC entry calls this at
+ * startup, so `/_tree` and every segment data collector (build, ISR, static
+ * shells) resolve the same tree for a route, and a collector bundles a
+ * segment's response exactly as the tree the client reads says.
+ */
+export function configureRouteTreePrefetch(config: RouteTreePrefetchAppConfig | null): void {
+  appConfig = config;
+}
+
+/**
+ * The build's tree per route pattern, from the segment data collector's size
+ * pass on the route's first page (server/app-segment-data.ts): every page of
+ * the route is bundled by it, and the build's hints manifest stores it, so the
+ * tree `/_tree` serves describes the responses stored for every page. Null
+ * when that page had no static shell to measure.
+ */
+const buildPrefetchHints = new Map<string, Promise<TreePrefetch | null>>();
+
+/**
+ * The route's build tree: the first caller's `measure` result, which every
+ * later caller for the pattern gets as well.
+ */
+export function recordBuildPrefetchHints(
+  pattern: string,
+  measure: () => Promise<TreePrefetch | null>,
+): Promise<TreePrefetch | null> {
+  let tree = buildPrefetchHints.get(pattern);
+  if (tree === undefined) {
+    // A failed measurement leaves the route without a build tree.
+    tree = measure().catch((error: unknown) => {
+      console.error("[vinext] Prefetch hint measurement error:", error);
+      return null;
+    });
+    buildPrefetchHints.set(pattern, tree);
+  }
+  return tree;
+}
+
+/** The route's build tree, if the collector measured one (undefined when none ran). */
+export function readBuildPrefetchHints(pattern: string): Promise<TreePrefetch | null> | undefined {
+  return buildPrefetchHints.get(pattern);
+}
+
+function setEveryNode(node: MutableTreePrefetch, hints: number): void {
+  node.prefetchHints |= hints;
+  for (const child of Object.values(node.slots ?? {})) setEveryNode(child, hints);
+}
+
 export async function createRouteTreePrefetch(
   route: AppRouteTreePrefetchRoute,
   options: RouteTreePrefetchResponseOptions = {},
 ): Promise<TreePrefetch> {
-  const precomputedTree = options.measuredSizes ? null : getPrecomputedTree(route);
-  const mutableTree = precomputedTree ? null : await buildTree(route, options.measuredSizes);
-  if (mutableTree) {
-    const headInlineState = { inlined: false };
-    computePrefetchHints(
-      mutableTree,
-      null,
-      options.measuredSizes ? options.measuredSizes.head : HEAD_INLINE_SIZE,
-      headInlineState,
-      resolvePrefetchInliningConfig(options.prefetchInlining),
-    );
-    if (!headInlineState.inlined) {
-      mutableTree.prefetchHints |= HEAD_OUTLINED;
+  const prefetchInlining =
+    options.prefetchInlining === undefined ? appConfig?.prefetchInlining : options.prefetchInlining;
+  // The build's measurement (collect-segment-data.tsx collectPrefetchHints).
+  if (options.measuredSizes) {
+    const tree = await buildTree(route, options.measuredSizes);
+    // With inlining off nothing is measured and no inlining bit is set
+    // (collect-segment-data.tsx:426-431, `inlining === false`).
+    if (prefetchInlining !== false) {
+      const headInlineState = { inlined: false };
+      computePrefetchHints(
+        tree,
+        null,
+        options.measuredSizes.head,
+        headInlineState,
+        resolvePrefetchInliningConfig(prefetchInlining),
+      );
+      if (!headInlineState.inlined) tree.prefetchHints |= HEAD_OUTLINED;
     }
+    return stripMutableFields(tree);
   }
-  return precomputedTree ?? stripMutableFields(mutableTree!);
+  // The build's tree for the route, from its prefetch hints manifest.
+  const precomputedTree = getPrecomputedTree(route);
+  if (precomputedTree) return precomputedTree;
+  const tree = await buildTree(route);
+  // No build tree: Next.js's MissingPrefetchHintPolicy at runtime
+  // (create-transport-tree-from-loader-tree.ts:28-46 and :88-110, v16.4.6).
+  // With inlining off there is no hint system to fall back from. Under Cache
+  // Components ('disable-prefetching') every segment is unprefetchable: a
+  // fully dynamic route never has a build tree, so this is its permanent
+  // answer, and InliningHintsStale would make the client refetch a tree that
+  // never comes. Without Cache Components ('none') a dynamic page has no
+  // static shell to measure: no inlining bit, and prefetching proceeds.
+  const cacheComponents = options.cacheComponents ?? appConfig?.cacheComponents ?? false;
+  if (prefetchInlining !== false && cacheComponents) {
+    setEveryNode(tree, PREFETCH_HINT_PREFETCH_DISABLED);
+  }
+  return stripMutableFields(tree);
+}
+
+/** A child's request key, as the client names it from the tree (app-segment-cache.ts). */
+function childRequestKey(parentKey: string, slotName: string, child: TreePrefetch): string {
+  return appendSegmentRequestKeyPart(
+    parentKey,
+    slotName,
+    createSegmentRequestKeyPart(
+      child.param === null ? child.name : [child.name, "", child.param.type],
+    ),
+  );
+}
+
+/**
+ * The route's tree with inlining hints computed from the gzip size of each
+ * segment's own response, by `Next-Router-Segment-Prefetch` value, as
+ * Next.js's collectPrefetchHints measures each segment's encoded prefetch
+ * response (collect-segment-data.tsx:560-620, v16.4.6). The segment data
+ * collector measures what it serves (server/app-segment-data.ts), so the hints
+ * describe the responses the client gets. A segment without a size is never
+ * inlined.
+ */
+export async function createRouteTreePrefetchFromSegmentSizes(
+  route: AppRouteTreePrefetchRoute,
+  sizes: ReadonlyMap<string, number>,
+  options: { prefetchInlining?: PrefetchInliningConfig } = {},
+): Promise<TreePrefetch> {
+  const prefetchInlining =
+    options.prefetchInlining === undefined ? appConfig?.prefetchInlining : options.prefetchInlining;
+  const tree = await buildTree(route);
+  if (prefetchInlining === false) return stripMutableFields(tree);
+  const assign = (node: MutableTreePrefetch, key: string): void => {
+    node.prefetchSize = sizes.get(toSegmentPrefetchHeader(key)) ?? null;
+    for (const [slotName, child] of Object.entries(node.slots ?? {})) {
+      assign(child, childRequestKey(key, slotName, child));
+    }
+  };
+  assign(tree, ROOT_SEGMENT_REQUEST_KEY);
+  const headInlineState = { inlined: false };
+  computePrefetchHints(
+    tree,
+    null,
+    sizes.get(HEAD_SEGMENT_REQUEST_KEY) ?? null,
+    headInlineState,
+    resolvePrefetchInliningConfig(prefetchInlining),
+  );
+  if (!headInlineState.inlined) tree.prefetchHints |= HEAD_OUTLINED;
+  return stripMutableFields(tree);
+}
+
+export type AppRouteSegmentBundles = {
+  bundleOf: ReadonlyMap<string, string | null>;
+  responses: ReadonlySet<string>;
+};
+
+/**
+ * Where each segment's static prefetch data travels, as a tree's inlining
+ * hints say and Next.js's collectSegmentData bundles it
+ * (collect-segment-data.tsx:1005-1110, v16.4.6), by
+ * `Next-Router-Segment-Prefetch` value:
+ * - a segment with static prefetching disabled has no data (null);
+ * - one inlined into its child travels in the response of the descendant
+ *   that ends its chain;
+ * - any other segment is its own response, carrying the chain of ancestors
+ *   inlined into it, through disabled pass-throughs.
+ *
+ * `bundleOf` maps a segment to the response its data is in; `responses` lists
+ * the segments that have one, and the hint tree with inlining off maps every
+ * segment to itself.
+ */
+export function describeAppRouteSegmentBundles(
+  tree: TreePrefetch,
+  options: { prefetchInlining?: PrefetchInliningConfig } = {},
+): AppRouteSegmentBundles {
+  // Inlining off, the hint bits are ignored and every segment stands alone
+  // (collect-segment-data.tsx:1051-1060).
+  const inlining =
+    (options.prefetchInlining === undefined
+      ? appConfig?.prefetchInlining
+      : options.prefetchInlining) !== false;
+  const bundleOf = new Map<string, string | null>();
+  const responses = new Set<string>();
+  const visit = (node: TreePrefetch, key: string, chain: string[]): void => {
+    const hints = node.prefetchHints;
+    const disabled = (hints & PREFETCH_HINT_PREFETCH_DISABLED) !== 0;
+    const header = toSegmentPrefetchHeader(key);
+    let childChain: string[] = [];
+    if (inlining && (hints & INLINED_INTO_CHILD) !== 0) {
+      // Pending until a descendant ends the chain; a disabled one is in it
+      // with no data of its own.
+      childChain = disabled ? chain : [...chain, header];
+      if (disabled) bundleOf.set(header, null);
+    } else if (disabled) {
+      bundleOf.set(header, null);
+    } else {
+      responses.add(header);
+      bundleOf.set(header, header);
+      if (inlining && (hints & PARENT_INLINED_INTO_SELF) !== 0) {
+        for (const ancestor of chain) bundleOf.set(ancestor, header);
+      }
+    }
+    for (const [slotName, child] of Object.entries(node.slots ?? {})) {
+      // Only the child that accepted the chain carries it (a parent inlines
+      // into one child: collect-segment-data.tsx:627-633).
+      const accepted = (child.prefetchHints & PARENT_INLINED_INTO_SELF) !== 0;
+      visit(child, childRequestKey(key, slotName, child), accepted ? childChain : []);
+    }
+    // A chain no descendant ended (hints that don't fit together) leaves
+    // each of its segments a response of its own.
+    for (const ancestor of childChain) {
+      if (bundleOf.has(ancestor)) continue;
+      responses.add(ancestor);
+      bundleOf.set(ancestor, ancestor);
+    }
+  };
+  visit(tree, ROOT_SEGMENT_REQUEST_KEY, []);
+  return { bundleOf, responses };
 }
 
 export async function createRouteTreePrefetchResponse(

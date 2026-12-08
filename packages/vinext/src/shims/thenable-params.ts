@@ -10,6 +10,11 @@ import {
   isWellKnownProperty,
   type WellKnownProperty,
 } from "./internal/thenable-well-known-properties.js";
+import {
+  RENDER_STAGES_BY_DATA_KIND,
+  type StagedRenderingController,
+} from "./internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 
 function hasParamProperty<T extends Record<string, unknown>>(obj: T, prop: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(obj, prop);
@@ -174,6 +179,40 @@ function createVaryingParams<T extends Record<string, unknown>>(
   });
 }
 
+/**
+ * In a staged navigation render, awaiting params or search params resolves at
+ * their data kind's stage, as Next.js's `createStagedRenderParamsImpl`
+ * (server/request/params.ts:546-590, v16.4.6) and
+ * `createStagedRenderSearchParams` (server/request/search-params.ts:324-345)
+ * do: search params at `runtimeUrlData`, after the static stage the client
+ * caches; params at `staticUrlData.static`, inside it; no params at once.
+ * Next.js also moves fallback params (not from `generateStaticParams`) to
+ * `runtimeUrlData`; a request render here doesn't know which params those are,
+ * and the client keys the static stage by URL, so they stay in it. Null
+ * when nothing waits. Synchronous access still reads the values at once.
+ */
+function createStagedParamsPromise<T extends Record<string, unknown>>(
+  stagedRendering: StagedRenderingController,
+  value: T,
+  /** The plain values: `value` may be a vary proxy, whose enumeration records. */
+  plain: Record<string, unknown>,
+  options: ThenableParamsOptions | undefined,
+): Promise<T> | null {
+  if (options?.isSearchParams) {
+    return stagedRendering.delayUntilStage(
+      RENDER_STAGES_BY_DATA_KIND.runtimeUrlData,
+      "searchParams",
+      value,
+    );
+  }
+  if (Object.keys(plain).length === 0) return null;
+  return stagedRendering.delayUntilStage(
+    RENDER_STAGES_BY_DATA_KIND.staticUrlData.static,
+    "params",
+    value,
+  );
+}
+
 function createThenableParams<T extends Record<string, unknown>>(
   obj: T,
   observer: ThenableParamsObserver | undefined,
@@ -256,9 +295,24 @@ function createThenableParams<T extends Record<string, unknown>>(
     return fallbackShellPromise;
   }
 
-  const promise = Promise.resolve(
-    varyShell === null ? plain : createVaryingParams(plain, recordVaryRead, recordVaryEnumeration),
-  );
+  const resolvedParams =
+    varyShell === null ? plain : createVaryingParams(plain, recordVaryRead, recordVaryEnumeration);
+  const promise = Promise.resolve(resolvedParams);
+  // The params are built before the render runs, so the staged render is
+  // looked up when the render awaits them, not here.
+  let stagedPromise: { controller: object; promise: Promise<T> | null } | null = null;
+  function getAwaitedPromise(): Promise<T> {
+    const store = workUnitAsyncStorage.getStore();
+    const stagedRendering = store?.type === "request" ? store.stagedRendering : null;
+    if (!stagedRendering) return promise;
+    if (stagedPromise?.controller !== stagedRendering) {
+      stagedPromise = {
+        controller: stagedRendering,
+        promise: createStagedParamsPromise(stagedRendering, resolvedParams, plain, options),
+      };
+    }
+    return stagedPromise.promise ?? promise;
+  }
 
   function isFallbackParam(prop: PropertyKey): boolean {
     if (typeof prop !== "string") return false;
@@ -285,7 +339,7 @@ function createThenableParams<T extends Record<string, unknown>>(
           if (observer?.deferContinuation) {
             const deferred = observer.deferContinuation(() => {
               observeAllParamKeys(observer, plain);
-              return target;
+              return getAwaitedPromise();
             });
             return Reflect.apply(value, deferred, args);
           }
@@ -299,7 +353,7 @@ function createThenableParams<T extends Record<string, unknown>>(
             // stream never closes.
             return Reflect.apply(value, Promise.reject(error), args);
           }
-          return Reflect.apply(value, target, args);
+          return Reflect.apply(value, getAwaitedPromise(), args);
         };
       }
 

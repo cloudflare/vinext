@@ -2,7 +2,18 @@ import { test, expect, type Page } from "@playwright/test";
 import { waitForAppRouterHydration } from "../helpers";
 
 const BASE = "http://localhost:4174";
-const MOUNTED_LAYOUTS_HEADER = "x-vinext-mounted-layouts";
+const ROUTER_STATE_TREE_HEADER = "next-router-state-tree";
+
+/**
+ * Whether a request's Next.js router state tree names a segment the client
+ * holds: the client sends the tree only then, and puts `refetch` on the
+ * top-most segment it needs (render-tree.ts createDynamicRequestTree).
+ */
+function holdsSegments(header: string | undefined): boolean {
+  if (header === undefined) return false;
+  const tree: unknown = JSON.parse(decodeURIComponent(header));
+  return Array.isArray(tree) && tree[3] !== "refetch";
+}
 
 // Next.js renders only the segments below where a navigation diverges from the
 // client's router state, so a shared layout doesn't run again on a sibling
@@ -32,7 +43,7 @@ test.describe("partial layout render", () => {
 
     const request = waitForNavigationRequest(page, "/partial-layout/b");
     await page.getByRole("link", { name: "Page B" }).click();
-    expect((await request).headers()[MOUNTED_LAYOUTS_HEADER]).toBeTruthy();
+    expect(holdsSegments((await request).headers()[ROUTER_STATE_TREE_HEADER])).toBe(true);
 
     await expect(page.getByTestId("partial-layout-page")).toHaveText("Page B");
     expect(await readLayoutRender(page)).toBe(layoutRender);
@@ -67,7 +78,7 @@ test.describe("partial layout render", () => {
 
     const request = waitForNavigationRequest(page, "/partial-layout/b");
     await page.getByTestId("partial-layout-refresh").click();
-    expect((await request).headers()[MOUNTED_LAYOUTS_HEADER]).toBeUndefined();
+    expect(holdsSegments((await request).headers()[ROUTER_STATE_TREE_HEADER])).toBe(false);
 
     await expect(page.getByTestId("partial-layout-render")).not.toHaveText(layoutRender);
     await expect(page.getByTestId("partial-layout-page")).toHaveText("Page B");

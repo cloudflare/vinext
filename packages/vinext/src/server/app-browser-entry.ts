@@ -1283,7 +1283,6 @@ async function commitSameUrlNavigatePayload(
           renderedPathAndSearch,
         );
   try {
-    let revalidationDiscarded = false;
     const result = await browserNavigationController.commitSameUrlNavigatePayload(
       nextElements,
       navigationSnapshot,
@@ -1291,7 +1290,6 @@ async function commitSameUrlNavigatePayload(
       actionInitiation.routerState,
       {
         onDiscardedRevalidation() {
-          revalidationDiscarded = true;
           discardedServerActionRefreshScheduler.schedule();
         },
         revalidation,
@@ -1302,26 +1300,9 @@ async function commitSameUrlNavigatePayload(
     if (shouldRetrySupplementalRefresh) {
       discardedServerActionRefreshScheduler.schedule();
     }
-    // An action's refresh payload is a committed payload like a navigation's,
-    // so it feeds the segment cache through the same writer (design §4.3), as
-    // Next.js's server-action reducer writes its tree into the cache. A
-    // discarded one was never shown, and an intercepted one belongs to the
-    // source page's tree (the writer skips it).
-    if (revalidation !== "none" && !revalidationDiscarded) {
-      const committedElements = await nextElements.catch(() => null);
-      if (committedElements !== null) {
-        writeCommittedPayloadIntoSegmentCache(
-          committedElements,
-          actionInitiation.href,
-          navigationSnapshot.params,
-          DYNAMIC_NAVIGATION_CACHE_TTL,
-          resolveInterceptionContextFromPreviousNextUrl(
-            actionInitiation.routerState.previousNextUrl,
-            __basePath,
-          ),
-        );
-      }
-    }
+    // An action's refresh payload never feeds the segment cache: Next.js's
+    // server-action reducer doesn't write it (server-action-reducer.ts:490,
+    // v16.4.6), and part of it can be the pre-action elements it keeps.
     return result;
   } finally {
     supplementalHandle?.finish();
@@ -3326,7 +3307,11 @@ function bootstrapHydration(
         const segmentCachePrediction: { current: { epoch: number; routeId: string } | null } = {
           current: null,
         };
+        // The ref holds a prediction only when the shell returned was built on
+        // it, so every path out of the reader that returns no such shell
+        // leaves it null.
         const readPartialSegmentCacheShell = (): CachedRscResponse | null => {
+          segmentCachePrediction.current = null;
           if (additionalPrefetchRscUrls.length > 0) return null;
           const manifest = routeManifest;
           const assembled = assembleSegmentCacheNavigation(
@@ -3353,8 +3338,10 @@ function bootstrapHydration(
                   return predicted?.entry ?? null;
                 },
           );
+          if (assembled === null || assembled.complete || !assembled.predicted) {
+            segmentCachePrediction.current = null;
+          }
           if (assembled === null || assembled.complete) return null;
-          if (!assembled.predicted) segmentCachePrediction.current = null;
           return createSegmentCacheSnapshotFields(assembled, rscUrl);
         };
         const staticShell: CachedRscResponse | null =
@@ -3368,6 +3355,7 @@ function bootstrapHydration(
             : null;
         const committedStaticShell =
           staticShell !== null && isRscResponseCompatible(staticShell.compatibilityIdHeader);
+        if (!committedStaticShell) segmentCachePrediction.current = null;
         if (committedStaticShell) {
           detachedNavigationCommits = true;
           if (segmentCachePrediction.current !== null) prediction = segmentCachePrediction.current;

@@ -275,6 +275,13 @@ export class CacheMap<V> {
 export type SegmentCache = {
   routes: CacheMap<RouteEntry>;
   segments: CacheMap<SegmentEntry>;
+  /**
+   * Bumped by each clear. A request started before a refresh, a revalidation
+   * or an action carries data from before it, so its writes are dropped when
+   * the generation moved meanwhile, as Next.js's segment cache drops writes
+   * from before an invalidation.
+   */
+  generation: number;
 };
 
 type SegmentCacheWindow = typeof globalThis & { __VINEXT_SEGMENT_CACHE__?: SegmentCache };
@@ -285,6 +292,7 @@ export function createSegmentCache(maxBytes = SEGMENT_CACHE_MAX_BYTES): SegmentC
     // one, so the budget is a number of routes, LRU like the segments.
     routes: new CacheMap<RouteEntry>(MAX_ROUTE_ENTRIES),
     segments: new CacheMap<SegmentEntry>(maxBytes),
+    generation: 0,
   };
 }
 
@@ -302,6 +310,7 @@ export function getSegmentCache(): SegmentCache {
 export function clearSegmentCache(cache: SegmentCache = getSegmentCache()): void {
   cache.routes.clear();
   cache.segments.clear();
+  cache.generation++;
 }
 
 // ---------------------------------------------------------------------------
@@ -360,6 +369,20 @@ export function describeRouteTreeSegments(tree: PrefetchedRouteTree): RouteTreeS
 
   visit(tree, ROOT_SEGMENT_REQUEST_KEY, [], true);
   return { bySlotId, childrenBranch, page, params, segments };
+}
+
+/** Every node of the tree by its request key, as `describeRouteTreeSegments` keys them. */
+export function listRouteTreeNodesByKey(tree: PrefetchedRouteTree): Map<string, PrefetchedRouteTree> {
+  const nodes = new Map<string, PrefetchedRouteTree>();
+  const visit = (node: PrefetchedRouteTree, key: string, depth: number) => {
+    if (depth > 256) return;
+    nodes.set(key, node);
+    for (const [slotName, child] of Object.entries(node.slots ?? {})) {
+      visit(child, appendSegmentRequestKeyPart(key, slotName, nodeKeyPart(child)), depth + 1);
+    }
+  };
+  visit(tree, ROOT_SEGMENT_REQUEST_KEY, 0);
+  return nodes;
 }
 
 /** The keys a prefetch requests: every node but those whose data rides with their child. */

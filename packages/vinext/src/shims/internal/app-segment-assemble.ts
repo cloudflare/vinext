@@ -40,6 +40,7 @@ import {
   createSegmentLookupPath,
   getSegmentCache,
   listRouteSegmentRequestKeys,
+  listRouteTreeNodesByKey,
   readSegmentEntry,
   type RouteEntry,
   type RouteParamRef,
@@ -47,6 +48,7 @@ import {
   type SegmentEntry,
   type TargetParams,
 } from "./app-segment-cache.js";
+import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
 
 const REACT_ELEMENT_TYPES = new Set<unknown>([
   Symbol.for("react.transitional.element"),
@@ -80,7 +82,15 @@ function formatSegmentValue(value: string | string[] | undefined): string | unde
 
 export type ParamValueRebind = {
   stateKey: (key: string) => string;
-  segment: ReadonlyMap<string, string>;
+  /** Each param's segment value the entry is bound to, and the target's. */
+  byParam: ReadonlyMap<string, { from: string; to: string }>;
+  /**
+   * The tree node whose layout the value renders: a segment map lists the
+   * segments below it, so its entries are rebound by position along the
+   * node's branches, never by matching a string (a static folder named like
+   * a param's value stays). Without it, segment maps are left as they are.
+   */
+  node?: PrefetchedRouteTree;
   /**
    * Renames a concrete element id (`route:<path>`, `page:<path>`, an id
    * ending in the route id) when a skeleton learned for one URL serves
@@ -102,36 +112,73 @@ export function createParamValueRebind(
   const fromParams = definedParams(from);
   const toParams = definedParams(to);
   const stateKey = createAppPageSegmentStateKeyRebinder(fromParams, toParams);
-  const segment = new Map<string, string>();
+  const byParam = new Map<string, { from: string; to: string }>();
   for (const param of params) {
     const fromValue =
       formatSegmentValue(fromParams[param.name]) ??
       createSegmentRequestKeyPart([param.name, "", param.type]);
     const toValue = formatSegmentValue(toParams[param.name]);
     if (toValue === undefined || fromValue === toValue) continue;
-    segment.set(fromValue, toValue);
+    byParam.set(param.name, { from: fromValue, to: toValue });
   }
-  if (stateKey === null && segment.size === 0) return null;
-  return { segment, stateKey: stateKey ?? ((key) => key) };
+  if (stateKey === null && byParam.size === 0) return null;
+  return { byParam, stateKey: stateKey ?? ((key) => key) };
 }
 
+/**
+ * A segment map's branch, rebound along the tree: entry `i` is the segment
+ * of the `i`th node down the branch from the rendering node's slot, so only
+ * a param node's entry is rebound, and only when it holds the bound value.
+ */
 function rebindSegmentMap(segmentMap: unknown, rebind: ParamValueRebind): unknown {
-  if (!isPlainRecord(segmentMap)) return segmentMap;
+  if (!isPlainRecord(segmentMap) || rebind.node === undefined || rebind.byParam.size === 0) {
+    return segmentMap;
+  }
   let changed = false;
   const next: Record<string, unknown> = {};
-  for (const [key, segments] of Object.entries(segmentMap)) {
+  for (const [slot, segments] of Object.entries(segmentMap)) {
     if (!Array.isArray(segments)) {
-      next[key] = segments;
+      next[slot] = segments;
       continue;
     }
-    next[key] = segments.map((segment: unknown) => {
-      const value = typeof segment === "string" ? rebind.segment.get(segment) : undefined;
-      if (value === undefined) return segment;
+    let node: PrefetchedRouteTree | undefined = rebind.node.slots?.[slot];
+    next[slot] = segments.map((segment: unknown) => {
+      const at = node;
+      node = at?.slots?.children;
+      if (at === undefined || at.param === null || typeof segment !== "string") return segment;
+      const value = rebind.byParam.get(at.name);
+      if (value === undefined || value.from !== segment) return segment;
       changed = true;
-      return value;
+      return value.to;
     });
   }
   return changed ? next : segmentMap;
+}
+
+/**
+ * The tree node whose layout an element id renders under: a layout's or a
+ * template's own node, a slot's node, else `fallback` (the root for the
+ * route element, whose segment map lists the whole route below it).
+ */
+function resolveElementTreeNode(
+  id: string,
+  fallback: PrefetchedRouteTree,
+  nodes: ReadonlyMap<string, PrefetchedRouteTree>,
+): PrefetchedRouteTree {
+  const tree = fallback;
+  const keyOf = (treePath: string) => (treePath === "/" ? "" : treePath);
+  for (const prefix of ["layout:", "template:"]) {
+    if (id.startsWith(prefix)) return nodes.get(keyOf(id.slice(prefix.length))) ?? tree;
+  }
+  if (id.startsWith("slot:")) {
+    const rest = id.slice("slot:".length);
+    const separator = rest.indexOf(":");
+    if (separator > 0) {
+      const owner = nodes.get(keyOf(rest.slice(separator + 1)));
+      return owner?.slots?.[rest.slice(0, separator)] ?? tree;
+    }
+  }
+  return tree;
 }
 
 /**
@@ -282,21 +329,23 @@ export function rebindRouteSkeleton(
     from: TargetParams;
     to: TargetParams;
     params: Iterable<RouteParamRef>;
+    tree: PrefetchedRouteTree;
   },
 ): Record<string, unknown> {
   const rename = createRouteIdRename(options.fromRouteId, options.toRouteId);
   const values = createParamValueRebind(options.from, options.to, options.params);
   if (rename === null && values === null) return { ...skeleton };
-  const rebind: ParamValueRebind = {
-    segment: values?.segment ?? new Map(),
-    stateKey: values?.stateKey ?? ((key) => key),
-    ...(rename === null ? {} : { id: rename }),
-  };
-  const memo = new Map<object, unknown>();
+  const nodes = listRouteTreeNodesByKey(options.tree);
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(skeleton)) {
+    const rebind: ParamValueRebind = {
+      byParam: values?.byParam ?? new Map(),
+      node: resolveElementTreeNode(key, options.tree, nodes),
+      stateKey: values?.stateKey ?? ((stateKey) => stateKey),
+      ...(rename === null ? {} : { id: rename }),
+    };
     result[rename === null ? key : rename(key)] =
-      key === APP_ROUTE_TREE_KEY ? value : rebindParamValues(value, rebind, memo);
+      key === APP_ROUTE_TREE_KEY ? value : rebindParamValues(value, rebind, new Map());
   }
   return result;
 }
@@ -315,6 +364,12 @@ export type SegmentAssembly = {
   missingKeys: readonly string[];
   /** Segments held on screen and left out. */
   heldKeys: readonly string[];
+  /**
+   * When the first of the route entry and the segments taken goes stale:
+   * whatever holds the payload must not outlive its data, as Next.js checks
+   * each segment's staleAt when a navigation reads it.
+   */
+  staleAt: number;
 };
 
 export type AssembleOptions = {
@@ -348,11 +403,13 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
   const chainByKey = new Map<string, readonly RouteParamRef[]>();
   for (const segment of route.segments.segments) chainByKey.set(segment.key, segment.paramChain);
   const allParams = [...route.segments.params.values()];
+  const nodes = route.tree === null ? null : listRouteTreeNodesByKey(route.tree);
 
   const elements: Record<string, unknown> = { ...route.skeleton };
   const cachedKeys: string[] = [];
   const missingKeys: string[] = [];
   const heldKeys: string[] = [];
+  let staleAt = route.staleAt;
   let complete = true;
   for (const key of listRouteSegmentRequestKeys(route.segments)) {
     const held = options.held?.get(key);
@@ -374,12 +431,22 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
     }
     if (entry.status !== "fulfilled") complete = false;
     cachedKeys.push(key);
+    staleAt = Math.min(staleAt, entry.staleAt);
     const rebind = createParamValueRebind(entry.boundParams, options.params, allParams);
-    const memo = new Map<object, unknown>();
+    const segmentNode = nodes?.get(key) ?? route.tree ?? undefined;
     for (const [role, value] of Object.entries(entry.elements)) {
       const normalized = normalizeWireValue(value);
-      elements[resolveRoleElementId(role, routeId)] =
-        rebind === null ? normalized : rebindParamValues(normalized, rebind, memo);
+      const id = resolveRoleElementId(role, routeId);
+      elements[id] =
+        rebind === null
+          ? normalized
+          : rebindParamValues(normalized, {
+              ...rebind,
+              node:
+                nodes === null || segmentNode === undefined
+                  ? undefined
+                  : resolveElementTreeNode(id, segmentNode, nodes),
+            }, new Map());
     }
   }
   return {
@@ -388,5 +455,6 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
     elements: elements as AppElements,
     heldKeys,
     missingKeys,
+    staleAt,
   };
 }

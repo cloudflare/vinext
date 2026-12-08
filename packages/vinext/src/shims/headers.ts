@@ -28,6 +28,8 @@ import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
 import { headersProxyTarget } from "./internal/headers-proxy-target.js";
+import { RENDER_STAGES_BY_DATA_KIND } from "./internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import {
   createRenderDynamicLatch,
   getHeadersShimState as _getState,
@@ -706,6 +708,32 @@ function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): P
   return _decorateRequestApiPromise(promise, throwingTarget);
 }
 
+/**
+ * In a staged navigation render, session data resolves at the ShellRuntime
+ * stage, after the static stage the client may cache, as Next.js's
+ * `requestStore.asyncApiPromises` resolve cookies() and headers()
+ * (createAsyncApiPromises, app-render.tsx:6493-6512, v16.4.6). Null outside
+ * one. Synchronous property access still reads the value at once.
+ */
+function _delayForStagedRender<T extends object>(
+  target: T,
+  displayName: string,
+): (Promise<T> & T) | null {
+  const store = workUnitAsyncStorage.getStore();
+  // A runtime prerender (a runtime prefetch) waits the same way: Next.js's
+  // `prerender-runtime` case delays cookies() and headers() to `sessionData`
+  // (server/request/cookies.ts:91-102, headers.ts:116-127, v16.4.6).
+  const stagedRendering =
+    store?.type === "request" || store?.type === "prerender-runtime"
+      ? store.stagedRendering
+      : null;
+  if (!stagedRendering) return null;
+  return _decorateRequestApiPromise(
+    stagedRendering.delayUntilStage(RENDER_STAGES_BY_DATA_KIND.sessionData, displayName, target),
+    target,
+  );
+}
+
 function _decorateSuspendingRequestApiPromise<T extends object>(
   promise: Promise<T>,
 ): Promise<T> & T {
@@ -1012,7 +1040,10 @@ export function headers(): Promise<Headers> & Headers {
   markDynamicUsage();
 
   const readonlyHeaders = _getReadonlyHeaders(state.headersContext);
-  return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders);
+  return (
+    _delayForStagedRender(readonlyHeaders, "headers") ??
+    _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders)
+  );
 }
 
 /**
@@ -1053,7 +1084,10 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
     ? _getMutableCookies(state.headersContext)
     : _getReadonlyCookies(state.headersContext);
 
-  return _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, cookieStore);
+  return (
+    _delayForStagedRender(cookieStore, "cookies") ??
+    _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, cookieStore)
+  );
 }
 
 type VinextReadonlyRequestCookies = Omit<ReadonlyRequestCookies, keyof RequestCookies> &

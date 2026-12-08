@@ -39,6 +39,7 @@ function plugin(
     getWebpackRules: () => webpackRules,
     getTranspiledPackages: () => [],
     onAsset: () => {},
+    loadAssetUrl: () => "",
     getEmptyAliases: () => [],
   });
 }

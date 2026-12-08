@@ -1333,9 +1333,13 @@ export function seedPrefetchFromSegmentCache(
   const entry: PrefetchCacheEntry = {
     cacheForNavigation: true,
     cacheKeys: new Set([cacheKey]),
-    // The segments keep their own lifetimes; the seed is as fresh as the
-    // static window, and a later lookup seeds again from the segment cache.
-    expiresAt: now + Math.max(PREFETCH_CACHE_TTL, MIN_PREFETCH_STALE_TIME_MS),
+    // As fresh as the static window, and never past the first segment it was
+    // assembled from going stale (a navigation's dynamic stale time can be
+    // shorter); a later lookup seeds again from the segment cache.
+    expiresAt: Math.min(
+      assembled.staleAt,
+      now + Math.max(PREFETCH_CACHE_TTL, MIN_PREFETCH_STALE_TIME_MS),
+    ),
     mountedSlotsHeader,
     outcome: "cache-seeded",
     preparedElements: assembled.elements,
@@ -2272,6 +2276,9 @@ export async function fetchRouteTreeGatedPrefetch(options: {
     interceptionContext,
     mountedSlotsHeader,
   } = options;
+  // What this prefetch brings belongs to the cache as it is now: a refresh
+  // or an action clearing it meanwhile voids the writes.
+  const segmentCacheGeneration = getSegmentCache().generation;
   // An export first asks where the page lives (a proxy may redirect it) and
   // whether it answers at all. Nothing to prefetch is a dropped response.
   const routeHref = await resolveStaticExportRouteHref(fullHref);
@@ -2312,6 +2319,7 @@ export async function fetchRouteTreeGatedPrefetch(options: {
       baseHeaders: headers,
       compatibilityId: routeTreeEntry.snapshot.compatibilityIdHeader ?? null,
       fallbackTtlMs: PREFETCH_CACHE_TTL,
+      generation: segmentCacheGeneration,
       href: fullHref,
       interceptionContext,
       requestHref: routeHref,

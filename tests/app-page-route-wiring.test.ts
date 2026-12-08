@@ -79,10 +79,7 @@ import {
   type OptimisticRouteTemplate,
 } from "../packages/vinext/src/server/app-optimistic-routing.js";
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
-import {
-  hashMountedLayoutIdentity,
-  resolveHeldLayoutIds,
-} from "../packages/vinext/src/server/app-mounted-layouts.js";
+import { resolveHeldLayoutIds } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import type {
   GraphVersion,
   RouteManifest,
@@ -2193,9 +2190,7 @@ describe("app page route wiring helpers", () => {
       });
     const outletId = "__vinext_streaming_metadata_outlet:route:/metadata-error";
     const slotId = AppElementsWire.encodeSlotId("slot", "/");
-    const rootIdentity = AppElementsWire.readMetadata(buildNamedOnly(true))
-      .bfcacheSegmentIdentities["layout:/"];
-    const heldRoot = new Set([hashMountedLayoutIdentity(rootIdentity ?? "")]);
+    const heldRoot = new Set(["layout:/"]);
 
     expect(findSlotById(buildNamedOnly(true, heldRoot)[slotId], outletId)).not.toBeNull();
     // A full render, or a layout with `children`, keeps the outlet off the slot.
@@ -3577,8 +3572,7 @@ describe("app page route wiring helpers", () => {
       });
     const identities =
       AppElementsWire.readMetadata(buildDashboardSettings()).bfcacheSegmentIdentities;
-    const held = (...layoutIds: string[]) =>
-      new Set(layoutIds.map((layoutId) => hashMountedLayoutIdentity(identities[layoutId] ?? "")));
+    const held = (...layoutIds: string[]) => new Set(layoutIds);
 
     it("leaves out the outermost layouts it holds", async () => {
       const elements = buildDashboardSettings({
@@ -3630,14 +3624,27 @@ describe("app page route wiring helpers", () => {
           },
           routePath: `/${team}/settings`,
         });
-      const teamA = AppElementsWire.readMetadata(buildTeamSettings("a"));
-      const heldOnTeamA = new Set(
-        teamA.layoutIds.map((layoutId) =>
-          hashMountedLayoutIdentity(teamA.bfcacheSegmentIdentities[layoutId] ?? ""),
-        ),
+      // The client on team a sends its tree; the server's walk stops at the
+      // param that changed (walk-tree-with-flight-router-state.tsx:41-59).
+      const teamATree = encodeURIComponent(
+        JSON.stringify([
+          "",
+          {
+            children: [
+              ["team", "a", "d", null],
+              { children: ["settings", { children: ["__PAGE__", {}] }] },
+            ],
+          },
+        ]),
       );
+      const heldOnTeamA = resolveHeldLayoutIds(
+        teamATree,
+        { layoutTreePositions: [0, 1], layouts: [{}, {}], routeSegments: ["[team]", "settings"] },
+        { team: "b" },
+      );
+      expect(heldOnTeamA).toEqual(new Set(["layout:/"]));
 
-      const teamB = buildTeamSettings("b", heldOnTeamA);
+      const teamB = buildTeamSettings("b", heldOnTeamA ?? undefined);
 
       // The root layout sits above the param, so it's the one the client holds.
       expect(teamB[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/"]);

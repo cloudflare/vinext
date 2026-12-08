@@ -1,7 +1,4 @@
-import {
-  makeHangingPromise,
-  suppressHangingPromiseAbortRejections,
-} from "./internal/make-hanging-promise.js";
+import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 
 export type PprFallbackShellState = {
@@ -373,11 +370,9 @@ export function createPprFallbackShellSuspensePromiseForState<T>(
   if (state.phase === "final") {
     scheduleAbortIfReady(state);
   }
-  // Like Next.js's unhandled-rejection filter for aborted prerenders, the
-  // shell's abort must not reject what user code derived from these promises
-  // (`params.then(...)`, an async helper awaiting `params`): nothing may be
-  // listening by then. They stay pending and the aborted render drops them.
-  suppressHangingPromiseAbortRejections(state.abortController.signal);
+  // Like Next.js's, these reject once the shell is aborted. A rejection user
+  // code derived and left unhandled (`params.then(...)`) is dropped by the
+  // process filter for aborted prerenders (aborted-prerender-rejection.ts).
   return makeHangingPromise<T>(state.abortController.signal, state.routePattern, expression);
 }
 
@@ -465,7 +460,6 @@ export function createPprFallbackShellAwaitedHole(): PprFallbackShellAwaitedHole
     create<T>(expression: string) {
       isCreated = true;
       mark();
-      suppressHangingPromiseAbortRejections(state.abortController.signal);
       return makeHangingPromise<T>(state.abortController.signal, state.routePattern, expression);
     },
     track<T>(promise: Promise<T>) {

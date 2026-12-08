@@ -17,7 +17,7 @@ import {
   customDataValue,
   consumedValue,
 } from './file.test-file'
-import { viaCallback, viaCallbackOptions } from './callback.callback-test'
+import { viaCallback, viaCallbackOptions, assetUrl } from './callback.callback-test'
 
 export default function Page() {
   return (
@@ -41,6 +41,7 @@ export default function Page() {
       <p id="consumed-value">{consumedValue}</p>
       <p id="via-callback">{viaCallback}</p>
       <p id="via-callback-options">{viaCallbackOptions}</p>
+      <p id="asset-url">{assetUrl}</p>
     </div>
   )
 }

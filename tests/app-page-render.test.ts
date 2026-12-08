@@ -16,6 +16,10 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import {
+  APP_SHELL_BYTE_LENGTH_KEY,
+  APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+} from "../packages/vinext/src/server/app-elements-wire.js";
 import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
@@ -786,6 +790,38 @@ describe("app page render lifecycle", () => {
       statusCode: 404,
     });
     expect(cancelled).toBe(true);
+  });
+
+  it("sends a staged navigation's static stage byte length with its payload, like Next.js", async () => {
+    // Next.js: generateStagedDynamicFlightRenderResultNode
+    // (app-render.tsx:953-1131) sends `l` and `a` (app-render.tsx:751-755).
+    const renderStaged = async (stagesNavigation: boolean) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest: true,
+        stagesNavigation,
+        renderToReadableStream(outgoing) {
+          sent = outgoing as Record<string, unknown>;
+          gate.settle("layout:/");
+          return createStream(["flight-data"]);
+        },
+      });
+      await expect(response.text()).resolves.toContain("flight-data");
+      return sent as Record<string, unknown> | null;
+    };
+
+    const staged = await renderStaged(true);
+    // The whole payload was written in the shell's static stage.
+    await expect(staged?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
+    await expect(staged?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    const unstaged = await renderStaged(false);
+    expect(unstaged).not.toBeNull();
+    expect(unstaged && Object.hasOwn(unstaged, APP_STATIC_STAGE_BYTE_LENGTH_KEY)).toBe(false);
   });
 
   it("streams an RSC request once its held layouts rendered", async () => {

@@ -60,7 +60,6 @@ import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/mi
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
 import { applyLocaleToRoutes } from "../packages/vinext/src/config/config-matchers.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
-import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import {
   handleMetadataRouteRequest,
   isMetadataRouteRequestPath,
@@ -119,6 +118,9 @@ import { registerFrameworkTracingIntegration } from "../packages/vinext/src/serv
 import type { ResolvedFrameworkSpanDescriptor } from "../packages/vinext/src/server/framework-tracer.js";
 import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { getServerActionNotFoundMessage } from "../packages/vinext/src/server/server-action-not-found.js";
+
+/** A Next.js router state tree that refetches from the root. */
+const FLIGHT_REFETCH_TREE = encodeURIComponent(JSON.stringify(["", {}, null, "refetch"]));
 
 const capturedFindPageComponentsSpans: ResolvedFrameworkSpanDescriptor[] = [];
 let captureFindPageComponentsSpans = false;
@@ -1887,48 +1889,6 @@ describe("createAppRscHandler", () => {
     expect(options).toEqual({ cache: "shared" });
   });
 
-  it("keeps a navigation's mounted layouts through a shared dispatch without keying them", async () => {
-    // Only a render that's never stored leaves out the layouts a navigation
-    // holds, so the shared dispatch passes the header to the page and keys the
-    // navigation exactly as one without it.
-    const mountedLayoutsHeader = hashMountedLayoutIdentity("layout:/");
-    const dispatchMatchedPage = vi.fn(async (_options: { request: Request }) => {
-      // Userland never sees flight headers.
-      expect((await requestHeaders()).get("x-vinext-mounted-layouts")).toBeNull();
-      return new Response("page");
-    });
-    const responseHandler = createHandler({ dispatchMatchedPage });
-    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>((stageRequest, props) =>
-      responseHandler.handleResponseStage(stageRequest, null, props),
-    );
-    const handler = createHandler();
-    const navigation = async (headersInit: Parameters<typeof createRscRequestHeaders>[0]) => {
-      const headers = createRscRequestHeaders({
-        nextUrl: "/source",
-        routerState: { pathAndSearch: "/source", routeId: "route:/source" },
-        ...headersInit,
-      });
-      const url = await createRscRequestUrl("/docs/about", headers);
-      return new Request(new URL(url, "https://example.test"), { headers });
-    };
-
-    await handler(await navigation({ mountedLayoutsHeader }), null, false, dispatchResponseStage);
-    await handler(await navigation({}), null, false, dispatchResponseStage);
-
-    const [[withLayouts, withLayoutsProps, withLayoutsOptions], [without, withoutProps]] =
-      dispatchResponseStage.mock.calls as [
-        Parameters<DispatchAppWorkerResponseStage>,
-        Parameters<DispatchAppWorkerResponseStage>,
-      ];
-    expect(withLayoutsOptions).toEqual({ cache: "shared" });
-    expect(withLayouts.url).toBe(without.url);
-    expect(withLayoutsProps).toEqual(withoutProps);
-    expect(withLayouts.headers.get("x-vinext-mounted-layouts")).toBe(mountedLayoutsHeader);
-    expect(withLayouts.headers.get("next-router-state-tree")).toBeNull();
-    const pageRequest = dispatchMatchedPage.mock.calls[0]![0].request;
-    expect(pageRequest.headers.get("x-vinext-mounted-layouts")).toBe(mountedLayoutsHeader);
-  });
-
   it("renders a navigation whole when a next.config provider policy can store it", async () => {
     // The policy can store an otherwise dynamic render under the shared key,
     // so the render can't leave out the layouts one client holds.
@@ -1943,9 +1903,9 @@ describe("createAppRscHandler", () => {
         },
       ],
     });
-    const headers = createRscRequestHeaders({
-      mountedLayoutsHeader: hashMountedLayoutIdentity("layout:/"),
-    });
+    const headers = createRscRequestHeaders({});
+    // The client's router state tree names the layouts it holds.
+    headers.set("Next-Router-State-Tree", FLIGHT_REFETCH_TREE);
     const url = await createRscRequestUrl("/docs/about", headers);
 
     await handler(
@@ -1958,7 +1918,7 @@ describe("createAppRscHandler", () => {
     const [request, props, options] = dispatchResponseStage.mock.calls[0]!;
     expect(options.cache).toBe("shared");
     expect(props.cacheability.policyHeaders).toEqual([["Cache-Control", "public, s-maxage=60"]]);
-    expect(request.headers.get("x-vinext-mounted-layouts")).toBeNull();
+    expect(request.headers.get("next-router-state-tree")).toBeNull();
   });
 
   it("normalizes only eligible main-tree loading-shell RSC requests", async () => {
@@ -2273,7 +2233,7 @@ describe("createAppRscHandler", () => {
     };
 
     await handler(
-      await shellRequest({ mountedLayoutsHeader: hashMountedLayoutIdentity("layout:/") }),
+      await shellRequest({}),
       null,
       false,
       dispatchResponseStage,
@@ -2286,7 +2246,6 @@ describe("createAppRscHandler", () => {
       "next-router-segment-prefetch",
       "next-router-state-tree",
       "next-url",
-      "x-vinext-mounted-layouts",
       "x-vinext-rsc-render-mode",
       "x-vinext-rsc-state-fingerprint",
     ]) {
@@ -5637,7 +5596,6 @@ describe("createAppRscHandler", () => {
     // overridable (packages/next/src/server/web/adapter.ts: "Flight headers
     // are not overridable / removable so they are applied at the end").
     // Without them a sibling navigation renders its mounted layouts again.
-    const mountedLayoutsHeader = hashMountedLayoutIdentity("layout:/");
     const dispatchMatchedPage = vi.fn(async (_options: { request: Request }) => {
       // Userland still sees the override without the flight headers.
       expect((await requestHeaders()).get("x-from-proxy")).toBe("1");
@@ -5660,7 +5618,8 @@ describe("createAppRscHandler", () => {
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>((stageRequest, props) =>
       responseHandler.handleResponseStage(stageRequest, null, props),
     );
-    const headers = createRscRequestHeaders({ mountedLayoutsHeader });
+    const headers = createRscRequestHeaders({});
+    headers.set("Next-Router-State-Tree", FLIGHT_REFETCH_TREE);
     const url = await createRscRequestUrl("/docs/about", headers);
 
     const response = await requestHandler(
@@ -5676,7 +5635,7 @@ describe("createAppRscHandler", () => {
     expect(dispatchMatchedPage).toHaveBeenCalledOnce();
     const pageRequest = dispatchMatchedPage.mock.calls[0]![0].request;
     expect(pageRequest.headers.get("x-from-proxy")).toBe("1");
-    expect(pageRequest.headers.get("x-vinext-mounted-layouts")).toBe(mountedLayoutsHeader);
+    expect(pageRequest.headers.get("next-router-state-tree")).toBe(FLIGHT_REFETCH_TREE);
     expect(pageRequest.headers.get("rsc")).toBe("1");
   });
 

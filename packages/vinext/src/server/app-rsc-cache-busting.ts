@@ -18,8 +18,6 @@ import {
   RSC_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
-  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_MOUNTED_SLOTS_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_RSC_RENDER_MODE_HEADER,
@@ -48,7 +46,6 @@ type CreateRscRequestHeadersOptions = {
   interceptionContext?: string | null;
   interceptionId?: string | null;
   mountedSlotsHeader?: string | null;
-  mountedLayoutsHeader?: string | null;
   includePrefetchHeader?: boolean;
   renderMode?: AppRscRenderMode;
   fetchPriority?: "auto" | "high" | "low";
@@ -424,11 +421,6 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
   if (options.mountedSlotsHeader !== undefined && options.mountedSlotsHeader !== null) {
     headers.set(VINEXT_MOUNTED_SLOTS_HEADER, options.mountedSlotsHeader);
   }
-  // Not part of the cache-busting hash: only a render that's never stored
-  // reads it (see app-mounted-layouts.ts).
-  if (options.mountedLayoutsHeader !== undefined && options.mountedLayoutsHeader !== null) {
-    headers.set(VINEXT_MOUNTED_LAYOUTS_HEADER, options.mountedLayoutsHeader);
-  }
 
   const renderMode = options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION;
   if (renderMode !== APP_RSC_RENDER_MODE_NAVIGATION) {
@@ -443,10 +435,8 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
  * variant. Partial/intercepted/mounted-slot payloads remain contextual because
  * their bytes can legitimately differ from the destination's full route.
  *
- * The mounted layouts stay: they're in no cache key or Vary, and only a render
- * that's never stored reads them (see app-mounted-layouts.ts). A shared
- * dispatch that a next.config provider policy can store drops them before
- * this runs (app-rsc-handler.ts).
+ * The router state tree goes with the rest of the client's context, so the
+ * canonical request leaves out no layout the client holds and renders whole.
  */
 export function canonicalizePrewarmableRscRequestHeaders(headers: Headers): boolean {
   if (
@@ -483,9 +473,6 @@ export function canonicalizeDynamicShellRscRequestHeaders(headers: Headers): boo
     return false;
   }
   headers.delete(VINEXT_RSC_RENDER_MODE_HEADER);
-  // A prefetch seeds the client's prefetch cache, so it stays whole.
-  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
-  headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
   return canonicalizePrewarmableRscRequestHeaders(headers);
 }
 
@@ -519,8 +506,6 @@ export function canonicalizeLoadingShellRscRequestHeaders(headers: Headers): boo
   headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
   headers.delete(NEXT_URL_HEADER);
-  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
-  headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
   headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
   return true;
 }

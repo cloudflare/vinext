@@ -513,6 +513,11 @@ async function finalizeBuild(
     root: context.root,
     pageExtensions: context.nextConfig.pageExtensions,
     prerenderResult: prerenderResult ?? undefined,
+    cacheComponents: context.nextConfig.cacheComponents,
+    expireTime: context.nextConfig.expireTime,
+    hasMiddleware:
+      context.traceRootEntries?.some((entry) => entry === "middleware" || entry === "proxy") ??
+      false,
   });
   console.log("\n  Build complete.\n");
 }

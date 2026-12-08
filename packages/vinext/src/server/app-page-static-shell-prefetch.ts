@@ -500,6 +500,25 @@ export async function readAppPageStaticShellForSegments<TRoute extends AppPageDi
 }
 
 /**
+ * Like Next.js, a runtime prefetch reads the "use cache" values the page's own
+ * shell was built with, so the prefetch shows what the shell's HTML showed.
+ * Next.js's server treats a `2` or `3` request as a dynamic RSC request
+ * (build/templates/app-page-runtime.ts:356-358 and 563-574, v16.4.6), so it
+ * loads the page's stored entry and resumes from its postponed state
+ * (1470-1510), and the runtime prerender fills its caches from that resume data
+ * cache first (server/app-render/app-render.tsx:1533-1538). A value a tag
+ * revalidated after the shell was built is read fresh, as the seed read checks.
+ * Test: test/e2e/app-dir/segment-cache/prefetch-runtime, "cache values are
+ * consistent across HTML shell and runtime requests".
+ */
+async function seedRuntimePrefetchFromOwnShell<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<void> {
+  const { seedActionRerenderFromOwnShell } = await import("./app-page-ppr-runtime.js");
+  await seedActionRerenderFromOwnShell(options);
+}
+
+/**
  * Answer a runtime prefetch, as Next.js prerenders it for the request: the
  * page's shell with the request's cookies, headers, params, search params and
  * private caches rendered, and only `connection()` and caches about to go stale left at their
@@ -518,6 +537,7 @@ export async function serveAppPageRuntimePrefetch<TRoute extends AppPageDispatch
   if (!canServeRuntimePrefetch(options, isDraftMode)) return null;
   let value: CachedAppPageValue | null;
   try {
+    await seedRuntimePrefetchFromOwnShell(options);
     value = await produceStaticShell(options, null, true, prefetchStage);
   } catch (renderError) {
     console.error("[vinext] Runtime prefetch render error:", renderError);

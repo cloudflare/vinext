@@ -147,12 +147,10 @@ import {
   VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
-  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
-import { parseMountedLayoutsHeader, resolveHeldLayoutIds } from "./app-mounted-layouts.js";
+import { resolveHeldLayoutIds } from "./app-mounted-layouts.js";
 import {
   isPrerenderBuildFailingError,
   markPrerenderRenderError,
@@ -2151,40 +2149,39 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
       options.isProgressiveActionRender !== true;
-    // A dynamic-on-hover prefetch names the layouts its static shell holds.
-    // Like Next.js's dynamic request, which renders only the segments the
-    // segment cache misses (test/e2e/app-dir/segment-cache/dynamic-on-hover),
-    // its render leaves them out, and is then never stored
-    // (app-page-render.ts, isPartialPayload). A stored entry still answers
-    // it whole, which the client takes as it is.
-    const prefetchShellLayouts =
-      rendersForNavigationClient && !usesFullTreeForNavigation
-        ? parseMountedLayoutsHeader(
-            options.request.headers.get(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER),
-          )
-        : null;
     // The client names what it holds in its router state tree, as Next.js's
     // does: the layouts above the first node that changed or carries the
     // `refetch` marker (resolveHeldLayoutIds). Next.js applies that walk to
     // a render, never to a stored entry it serves (app-page-runtime.ts,
-    // v16.4.6, 2283-2294), so a stored payload stays whole. The legacy
-    // `X-Vinext-Mounted-Layouts` list answers a client that sends no tree.
+    // v16.4.6, 2283-2294), so a stored payload stays whole.
+    const heldLayouts = rendersForNavigationClient
+      ? resolveHeldLayoutIds(
+          options.request.headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+          route,
+          options.params,
+        )
+      : null;
+    // A dynamic-on-hover prefetch (a full prefetch, not a segment one) marks
+    // what its segment cache holds the same way. Like Next.js's dynamic
+    // request, which renders only the segments the segment cache misses
+    // (test/e2e/app-dir/segment-cache/dynamic-on-hover), its render leaves
+    // them out, and is then never stored (app-page-render.ts,
+    // isPartialPayload). A stored entry still answers it whole.
+    const prefetchHeldLayouts =
+      !usesFullTreeForNavigation &&
+      options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
+      !options.request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)
+        ? heldLayouts
+        : null;
     const mountedLayouts =
-      ((isUncacheableRender ||
-        (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
-      rendersForNavigationClient
-        ? (resolveHeldLayoutIds(
-            options.request.headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
-            route,
-            options.params,
-          ) ??
-          parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER)))
-        : null) ?? prefetchShellLayouts;
+      isUncacheableRender || (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)
+        ? heldLayouts
+        : prefetchHeldLayouts;
     return {
       isCacheCandidate,
       // The wiring leaves the named layouts out only of a render that's never
       // stored, which a render that leaves one out never is.
-      isUncacheableRender: isUncacheableRender || prefetchShellLayouts !== null,
+      isUncacheableRender: isUncacheableRender || prefetchHeldLayouts !== null,
       mountedLayouts,
     };
   };

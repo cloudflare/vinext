@@ -1,28 +1,19 @@
 /**
- * Build report — prints a Next.js-style route table after `vite build`.
+ * Build report — prints the route table `next build` prints, as Next.js's
+ * `printTreeView` does (packages/next/src/build/utils.ts in 16.4.6): its
+ * symbols (○ Static, ● SSG, ◐ Partial Prerender, ƒ Dynamic), its Revalidate
+ * and Expire columns, generated paths under their page, the Proxy
+ * (Middleware) row and the legend.
  *
- * Classifies every discovered route as one of these types, printed with
- * Next.js's symbols (packages/next/src/build/utils.ts getTreeViewSymbol and
- * printTreeView's legend in 16.4.6):
- *   static   ○ (Static), or ● (SSG) when the prerender generated its paths
- *   isr      ○ / ● like static, with its revalidate interval
- *   ppr      ◐ (Partial Prerender): a Cache Components shell that postponed
- *   ssr      ƒ (Dynamic)
- *   api      ƒ (Dynamic): an API route or Route Handler
- *   unknown  ? (Unknown): vinext's own, with no explicit config and no
- *            prerender evidence; likely dynamic but not confirmed
+ * Each route is classified from the build's prerender results, the data
+ * Next.js's build classifies its pages from. A build without a prerender phase
+ * has none, so routes are classified from their source then: segment config,
+ * generateStaticParams, and request-time API use visible in the page or its
+ * layouts (see `classifyAppRouteFromSource`).
  *
- * Classification uses AST-based static source analysis (no module execution).
- * Runtime/prerender results are still treated as stronger evidence where
- * available; AST analysis only reads top-level static exports.
- *
- * Limitation: without running the build, only direct request API usage in a
- * route's own page or layout modules is visible (see
- * `detectRequestTimeApiUsage`); calls made deeper in the module graph are not.
- * Routes with no explicit `export const dynamic` / `export const revalidate`
- * and no such usage are classified as "unknown" rather than "static" to avoid
- * false confidence. A static route the prerender generated paths for prints
- * as ● (SSG) with a preview of those paths, as in Next.js.
+ * The source classifiers here (`classifyAppRoute`, `classifyPagesRoute`) also
+ * decide what the prerender attempts; their `unknown` type is that decision's,
+ * never a symbol in the report.
  */
 
 import fs from "node:fs";
@@ -33,30 +24,11 @@ import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { findDir } from "../utils/project.js";
-import type { PrerenderResult } from "./prerender.js";
+import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type RouteType = "static" | "isr" | "ppr" | "ssr" | "unknown" | "api";
-
-export type RouteRow = {
-  pattern: string;
-  type: RouteType;
-  /** Only set for `isr` routes. */
-  revalidate?: number;
-  /**
-   * True when the route was classified as `static` by speculative prerender
-   * (i.e. was `unknown` from static analysis but rendered successfully).
-   * Used by `formatBuildReport` to add a note in the legend.
-   */
-  prerendered?: boolean;
-  /**
-   * Concrete paths the prerender generated for a dynamic route, in render
-   * order (`/blog/a`, `/blog/b` for `/blog/:slug`). The formatter lists them
-   * under the route, as Next.js's build output does.
-   */
-  prerenderedPaths?: string[];
-};
 
 type AppRouteRenderEntry = Pick<AppRoute, "pagePath" | "routePath" | "parallelSlots">;
 type ArrowFunctionExpression = ESTree.ArrowFunctionExpression;
@@ -967,253 +939,612 @@ export function classifyAppRouteHandler(filePath: string): {
 // ─── Row building ─────────────────────────────────────────────────────────────
 
 /**
- * Builds a sorted list of RouteRow objects from the discovered routes.
- * Routes are sorted alphabetically by path, matching filesystem order.
+ * A page's cache control as Next.js's tree view reads it
+ * (packages/next/src/server/lib/cache-control.ts).
+ */
+export type ReportCacheControl = {
+  revalidate: number | false;
+  expire: number | undefined;
+};
+
+/**
+ * The part of Next.js's `PageInfo` its tree view reads
+ * (packages/next/src/build/utils.ts in 16.4.6).
+ */
+export type ReportPageInfo = {
+  isStatic: boolean;
+  isSSG: boolean;
+  isRoutePPREnabled: boolean;
+  isEdgeRuntime?: boolean;
+  hasEmptyStaticShell?: boolean;
+  hasPostponed?: boolean;
+  isDynamicAppRoute?: boolean;
+  initialCacheControl?: ReportCacheControl;
+  /** The concrete paths the build generated for the page, in its order. */
+  ssgPageRoutes: string[] | null;
+};
+
+export type RouteRow = {
+  /** The page as Next.js lists it: `/blog/[slug]`, `/_not-found`, `/_app`. */
+  page: string;
+  info: ReportPageInfo;
+  /** Each generated path's own info, which Next.js prefers over the page's. */
+  pathInfos?: ReadonlyMap<string, ReportPageInfo>;
+  /**
+   * Next.js's `hasGSPAndRevalidateZero`: some of the page's generated paths
+   * turned dynamic while others stayed static, so it prints an ƒ row first.
+   */
+  hasGSPAndRevalidateZero?: boolean;
+};
+
+type RenderedResult = Extract<PrerenderRouteResult, { status: "rendered" }>;
+type SkippedResult = Extract<PrerenderRouteResult, { status: "skipped" }>;
+
+/** A route's prerender results: what the build's prerender manifest records. */
+type RouteResults = {
+  /** Each generated path's render, in render order (`path` undefined for the route itself). */
+  rendered: RenderedResult[];
+  /** The fallback shell's render (Cache Components). */
+  fallback: RenderedResult | null;
+  skipped: SkippedResult[];
+  errored: boolean;
+};
+
+/**
+ * Next.js's `getCacheControl` (packages/next/src/build/index.ts): a page that
+ * revalidates and has no expire of its own expires after `expireTime`.
+ */
+function toReportCacheControl(
+  revalidate: number | false,
+  expire: number | undefined,
+  expireTime: number,
+): ReportCacheControl {
+  if (revalidate !== false && revalidate > 0 && expire === undefined) {
+    return { revalidate, expire: expireTime };
+  }
+  return { revalidate, expire };
+}
+
+function groupPrerenderResults(
+  prerenderResult: PrerenderResult | undefined,
+): Map<string, RouteResults> {
+  const grouped = new Map<string, RouteResults>();
+  for (const result of prerenderResult?.routes ?? []) {
+    const router =
+      result.status === "rendered"
+        ? result.router === "pages"
+          ? "pages"
+          : result.router === "metadata"
+            ? null
+            : "app"
+        : null;
+    // A skipped or failed route has no router: it is found under either.
+    const keys = router ? [`${router}\0${result.route}`] : [`app\0${result.route}`, `pages\0${result.route}`];
+    for (const key of keys) {
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = { rendered: [], fallback: null, skipped: [], errored: false };
+        grouped.set(key, entry);
+      }
+      if (result.status === "rendered") {
+        // The not-found render of a Pages route has no page to list.
+        if (result.notFound) continue;
+        if (result.fallback) entry.fallback = result;
+        else entry.rendered.push(result);
+      } else if (result.status === "skipped") {
+        entry.skipped.push(result);
+      } else {
+        entry.errored = true;
+      }
+    }
+  }
+  return grouped;
+}
+
+function readSource(filePath: string | null): string | null {
+  if (filePath === null) return null;
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function isEdgeRuntimeSource(code: string | null): boolean {
+  return code !== null && extractExportConstString(code, "runtime") === "edge";
+}
+
+function emptyPageInfo(isRoutePPREnabled: boolean): ReportPageInfo {
+  return { isStatic: false, isSSG: false, isRoutePPREnabled, ssgPageRoutes: null };
+}
+
+/**
+ * An App Router page or Route Handler classified from its prerender results,
+ * as Next.js's build classifies it from its export results
+ * (packages/next/src/build/index.ts, the `pageInfos` it sets after export).
+ */
+function classifyPrerenderedAppRoute(
+  route: AppRoute,
+  results: RouteResults,
+  isRoutePPREnabled: boolean,
+  expireTime: number,
+): Omit<RouteRow, "page"> {
+  const info = emptyPageInfo(isRoutePPREnabled);
+  if (results.errored) return { info };
+
+  if (!route.isDynamic) {
+    const own = results.rendered[0];
+    if (own) {
+      info.isStatic = true;
+      info.isSSG = isRoutePPREnabled;
+      info.hasPostponed = isRoutePPREnabled ? false : undefined;
+      info.initialCacheControl = toReportCacheControl(own.revalidate, own.expire, expireTime);
+    } else if (isRoutePPREnabled) {
+      // A Cache Components page is always prerendered: a shell that postponed
+      // is partial, and one that didn't render any static content is empty.
+      info.isStatic = true;
+      info.isSSG = true;
+      if (results.skipped.some((skipped) => skipped.postponedShell)) info.hasPostponed = true;
+      else info.hasEmptyStaticShell = true;
+    }
+    return { info };
+  }
+
+  // A route with generateStaticParams lists its paths, empty or not. Under
+  // Cache Components every page is prerendered.
+  const generatesPaths =
+    results.rendered.length > 0 ||
+    results.fallback !== null ||
+    results.skipped.some(
+      (skipped) => skipped.path !== undefined || skipped.reason === "empty-static-params",
+    );
+  info.isSSG = generatesPaths || isRoutePPREnabled;
+  info.isStatic = isRoutePPREnabled;
+
+  const pathInfos = new Map<string, ReportPageInfo>();
+  const ssgPageRoutes: string[] = [];
+  const revalidateZeroPaths: string[] = [];
+  for (const rendered of results.rendered) {
+    if (rendered.path === undefined || rendered.path === route.pattern) continue;
+    const initialCacheControl = toReportCacheControl(
+      rendered.revalidate,
+      rendered.expire,
+      expireTime,
+    );
+    if (!ssgPageRoutes.includes(rendered.path)) ssgPageRoutes.push(rendered.path);
+    pathInfos.set(rendered.path, {
+      ...info,
+      ssgPageRoutes: null,
+      isDynamicAppRoute: false,
+      hasPostponed: false,
+      initialCacheControl,
+    });
+    info.initialCacheControl = initialCacheControl;
+  }
+  for (const skipped of results.skipped) {
+    if (skipped.path === undefined) continue;
+    if (skipped.postponedShell) {
+      // A generated path whose own shell postponed is partial.
+      if (!ssgPageRoutes.includes(skipped.path)) ssgPageRoutes.push(skipped.path);
+      pathInfos.set(skipped.path, {
+        ...info,
+        ssgPageRoutes: null,
+        isDynamicAppRoute: false,
+        hasPostponed: true,
+        initialCacheControl: { revalidate: false, expire: undefined },
+      });
+    } else if (isRoutePPREnabled) {
+      // A path whose shell rendered nothing static is listed as dynamic.
+      if (!ssgPageRoutes.includes(skipped.path)) ssgPageRoutes.push(skipped.path);
+      pathInfos.set(skipped.path, {
+        ...info,
+        ssgPageRoutes: null,
+        isDynamicAppRoute: false,
+        hasEmptyStaticShell: true,
+      });
+    } else {
+      // Next.js drops a generated path that turned dynamic (revalidate 0) from
+      // the page's list.
+      revalidateZeroPaths.push(skipped.path);
+    }
+  }
+  if (results.fallback) {
+    info.isDynamicAppRoute = true;
+    info.hasPostponed = isRoutePPREnabled;
+    info.initialCacheControl = toReportCacheControl(
+      results.fallback.revalidate,
+      results.fallback.expire,
+      expireTime,
+    );
+  } else if (isRoutePPREnabled && ssgPageRoutes.length === 0) {
+    // A Cache Components route with no shell at all renders on demand.
+    info.hasEmptyStaticShell = true;
+  }
+  info.ssgPageRoutes = ssgPageRoutes;
+  let hasGSPAndRevalidateZero = false;
+  if (revalidateZeroPaths.length > 0) {
+    if (ssgPageRoutes.length === 0) info.isSSG = false;
+    else hasGSPAndRevalidateZero = true;
+  }
+  return {
+    info,
+    pathInfos,
+    ...(hasGSPAndRevalidateZero ? { hasGSPAndRevalidateZero } : {}),
+  };
+}
+
+/**
+ * An App Router route classified without a prerender, from the segment config
+ * and request-time API use its source shows. Next.js always prerenders, so this
+ * stands in for the results a vinext build without a prerender phase lacks. A
+ * page whose source shows neither is listed static, as Next.js lists a page
+ * that didn't opt into dynamic rendering; a call deeper in its module graph
+ * could still make it dynamic, which only a prerender tells.
+ */
+function classifyAppRouteFromSource(
+  route: AppRoute,
+  renderEntryPath: string | null,
+  isRoutePPREnabled: boolean,
+  expireTime: number,
+): Omit<RouteRow, "page"> {
+  const info = emptyPageInfo(isRoutePPREnabled);
+  const code = readSource(renderEntryPath ?? route.routePath);
+  if (isEdgeRuntimeSource(code)) {
+    info.isEdgeRuntime = true;
+    return { info };
+  }
+  if (route.routePath !== null && renderEntryPath === null) {
+    const handler = classifyAppRouteHandler(route.routePath);
+    info.isStatic = handler.hasGet && handler.staticGenerationEnabled && !route.isDynamic;
+    info.isSSG = handler.hasGet && handler.staticGenerationEnabled && route.isDynamic;
+    if (info.isSSG) info.ssgPageRoutes = [];
+    return { info };
+  }
+  // Classified as if the URL had no dynamic segment, so `ssr` means the
+  // segment config (force-dynamic, revalidate 0) and not the URL: a dynamic
+  // route that generates its paths is still prerendered.
+  const { type, revalidate } = classifyAppRoute(renderEntryPath, route.routePath, false);
+  const generatesPaths =
+    code !== null && hasRuntimeExportedName(code, "generateStaticParams") && route.isDynamic;
+  const readsRequest = [...route.layouts, renderEntryPath].some(
+    (filePath) => filePath !== null && detectRequestTimeApiUsage(filePath),
+  );
+  const isDynamicByConfig = type === "ssr" || (type === "unknown" && readsRequest);
+  if (isRoutePPREnabled) {
+    // A Cache Components page always prerenders a shell, partial when the
+    // page reads request data inside it.
+    info.isStatic = true;
+    info.isSSG = true;
+    info.hasPostponed = isDynamicByConfig || route.isDynamic;
+    info.isDynamicAppRoute = route.isDynamic;
+    return { info };
+  }
+  if (isDynamicByConfig) return { info };
+  info.initialCacheControl =
+    type === "isr" && revalidate !== undefined
+      ? toReportCacheControl(revalidate, undefined, expireTime)
+      : { revalidate: false, expire: undefined };
+  if (route.isDynamic) {
+    info.isSSG = generatesPaths;
+    if (generatesPaths) info.ssgPageRoutes = [];
+  } else {
+    info.isStatic = true;
+  }
+  return { info };
+}
+
+/**
+ * Next.js renders a Pages page without data fetching statically
+ * (Automatic Static Optimization) unless it has getInitialProps.
+ */
+function hasGetInitialPropsAssignment(code: string): boolean {
+  return /\.\s*getInitialProps\s*=/.test(code) || hasNamedExport(code, "getInitialProps");
+}
+
+function classifyPagesReportRoute(
+  route: Route,
+  results: RouteResults | undefined,
+  expireTime: number,
+): Omit<RouteRow, "page"> {
+  const info = emptyPageInfo(false);
+  const code = readSource(route.filePath);
+  const classification = classifyPagesRoute(route.filePath);
+  if (
+    classification.type === "api" ||
+    classification.type === "ssr" ||
+    isEdgeRuntimeSource(code) ||
+    (code !== null && hasGetInitialPropsAssignment(code)) ||
+    results?.errored === true
+  ) {
+    return { info };
+  }
+  if (!classification.hasStaticProps) {
+    info.isStatic = true;
+    return { info };
+  }
+  info.isSSG = true;
+  const fallbackCacheControl =
+    classification.revalidate !== undefined
+      ? toReportCacheControl(classification.revalidate, undefined, expireTime)
+      : { revalidate: false as const, expire: undefined };
+  if (!route.isDynamic) {
+    const own = results?.rendered[0];
+    info.initialCacheControl = own
+      ? toReportCacheControl(own.revalidate, own.expire, expireTime)
+      : fallbackCacheControl;
+    return { info };
+  }
+  const pathInfos = new Map<string, ReportPageInfo>();
+  const ssgPageRoutes: string[] = [];
+  for (const rendered of results?.rendered ?? []) {
+    if (rendered.path === undefined || rendered.path === route.pattern) continue;
+    if (ssgPageRoutes.includes(rendered.path)) continue;
+    ssgPageRoutes.push(rendered.path);
+    const initialCacheControl = toReportCacheControl(
+      rendered.revalidate,
+      rendered.expire,
+      expireTime,
+    );
+    pathInfos.set(rendered.path, { ...info, ssgPageRoutes: null, initialCacheControl });
+    info.initialCacheControl = initialCacheControl;
+  }
+  info.initialCacheControl ??= fallbackCacheControl;
+  info.ssgPageRoutes = ssgPageRoutes;
+  return { info, pathInfos };
+}
+
+/**
+ * Builds the rows of one router's tree from the discovered routes, as
+ * Next.js's build fills `pageInfos` (packages/next/src/build/index.ts).
  *
- * When `prerenderResult` is provided, routes that were classified as `unknown`
- * by static analysis but were successfully rendered speculatively are upgraded
- * to `static` (confirmed by execution). The `prerendered` flag is set on those
- * rows so the formatter can add a legend note. A dynamic route the prerender
- * generated paths for carries them in `prerenderedPaths`, and a dynamic route
- * whose only `ssr` evidence was its dynamic URL is `static` once it has them.
- *
- * An App Router route that stays `unknown` (no prerender evidence) is reported
- * `ssr` when its page or one of its layouts visibly reads request-time data
- * (see `detectRequestTimeApiUsage`).
+ * With a prerender, each route is classified from its results, the data the
+ * build's prerender manifest records. Without one, from its source (see
+ * `classifyAppRouteFromSource`). Next.js's built-in pages are listed too:
+ * `/_not-found` in the App Router, `/404` in a Pages-only app, and a custom
+ * `/_app`.
  */
 export function buildReportRows(options: {
   pageRoutes?: Route[];
   apiRoutes?: Route[];
   appRoutes?: AppRoute[];
   prerenderResult?: PrerenderResult;
+  /** Every App Router page is partially prerendered under Cache Components. */
+  cacheComponents?: boolean;
+  /** next.config `expireTime`, the expire of a page that revalidates. */
+  expireTime?: number;
+  /** The Pages Router has a custom `_app`, which Next.js lists. */
+  hasCustomApp?: boolean;
+  /** No App Router, so Next.js lists the Pages Router's `/404`. */
+  listsPages404?: boolean;
 }): RouteRow[] {
+  const expireTime = options.expireTime ?? DEFAULT_EXPIRE_TIME;
+  const grouped = groupPrerenderResults(options.prerenderResult);
+  const hasPrerender = options.prerenderResult !== undefined;
   const rows: RouteRow[] = [];
 
-  // Build a set of routes that were confirmed rendered by speculative prerender,
-  // and the concrete paths generated for each dynamic route, per router.
-  const renderedRoutes = new Set<string>();
-  const generatedPaths = new Map<string, string[]>();
-  // App routes whose Cache Components prerender stored a shell that postponed:
-  // a fallback shell, or a static path's own partial shell. Next.js prints
-  // these ◐ (Partial Prerender): with PPR, a route that postponed is partial,
-  // and a dynamic route that didn't is ƒ (build/utils.ts getTreeViewSymbol).
-  // A fallback shell always postpones, since its params are left to the
-  // request.
-  const partialRoutes = new Set<string>();
-  if (options.prerenderResult) {
-    for (const r of options.prerenderResult.routes) {
-      if (r.status === "skipped" && r.postponedShell) partialRoutes.add(r.route);
-      if (r.status === "rendered" && r.router === "app" && r.fallback) {
-        partialRoutes.add(r.route);
-      }
-      if (r.status !== "rendered") continue;
-      renderedRoutes.add(r.route);
-      // A fallback shell isn't a generated path, and the not-found render
-      // of a Pages route has no page to list.
-      if (r.path === undefined || r.path === r.route || r.fallback || r.notFound) continue;
-      const key = `${r.router}\0${r.route}`;
-      const paths = generatedPaths.get(key);
-      if (paths) {
-        if (!paths.includes(r.path)) paths.push(r.path);
-      } else {
-        generatedPaths.set(key, [r.path]);
-      }
-    }
-  }
-
   for (const route of options.pageRoutes ?? []) {
-    const { type, revalidate } = classifyPagesRoute(route.filePath);
-    const prerenderedPaths = generatedPaths.get(`pages\0${route.pattern}`);
     rows.push({
-      pattern: route.pattern,
-      type,
-      revalidate,
-      ...(prerenderedPaths ? { prerenderedPaths } : {}),
+      page: patternToNextFormat(route.pattern),
+      ...classifyPagesReportRoute(route, grouped.get(`pages\0${route.pattern}`), expireTime),
     });
   }
-
   for (const route of options.apiRoutes ?? []) {
-    rows.push({ pattern: route.pattern, type: "api" });
+    rows.push({ page: patternToNextFormat(route.pattern), info: emptyPageInfo(false) });
   }
-
   for (const route of options.appRoutes ?? []) {
     const renderEntryPath = getAppRouteRenderEntryPath(route);
-    const { type, revalidate } = classifyAppRoute(
-      renderEntryPath,
-      route.routePath,
-      route.isDynamic,
-    );
-    const prerenderedPaths = generatedPaths.get(`app\0${route.pattern}`);
-    if (partialRoutes.has(route.pattern)) {
-      rows.push({
-        pattern: route.pattern,
-        type: "ppr",
-        ...(prerenderedPaths ? { prerenderedPaths } : {}),
-      });
-    } else if (prerenderedPaths) {
-      // `ssr` here can only come from the dynamic URL: explicit force-dynamic
-      // or revalidate = 0 never reaches the prerender's rendered list.
-      rows.push({
-        pattern: route.pattern,
-        type: type === "isr" ? "isr" : "static",
-        revalidate,
-        prerenderedPaths,
-      });
-    } else if (type === "unknown" && renderedRoutes.has(route.pattern)) {
-      // Speculative prerender confirmed this route is static.
-      rows.push({ pattern: route.pattern, type: "static", prerendered: true });
-    } else if (
-      type === "unknown" &&
-      [...route.layouts, renderEntryPath].some(
-        (filePath) => filePath !== null && detectRequestTimeApiUsage(filePath),
-      )
-    ) {
-      rows.push({ pattern: route.pattern, type: "ssr" });
-    } else {
-      rows.push({ pattern: route.pattern, type, revalidate });
-    }
+    const isRoutePPREnabled = options.cacheComponents === true && renderEntryPath !== null;
+    const results = grouped.get(`app\0${route.pattern}`);
+    const classified =
+      hasPrerender && results && !isEdgeRuntimeSource(readSource(renderEntryPath))
+        ? classifyPrerenderedAppRoute(route, results, isRoutePPREnabled, expireTime)
+        : classifyAppRouteFromSource(route, renderEntryPath, isRoutePPREnabled, expireTime);
+    rows.push({ page: patternToNextFormat(route.pattern), ...classified });
   }
 
-  // Sort purely by path — mirrors filesystem order, matching Next.js output style
-  rows.sort((a, b) => a.pattern.localeCompare(b.pattern));
+  const listed = new Set(rows.map((row) => row.page));
+  const staticBuiltIn = (page: string): RouteRow => ({
+    page,
+    info: { ...emptyPageInfo(false), isStatic: true },
+  });
+  if (options.appRoutes && !listed.has("/_not-found")) rows.push(staticBuiltIn("/_not-found"));
+  if (options.listsPages404 && options.pageRoutes && !listed.has("/404")) {
+    rows.push(staticBuiltIn("/404"));
+  }
+  if (options.hasCustomApp && options.pageRoutes) rows.push(staticBuiltIn("/_app"));
 
+  // Next.js sorts each tree by page path (build/utils.ts filterAndSortList).
+  rows.sort((a, b) => a.page.localeCompare(b.page));
   return rows;
 }
 
 // ─── Formatting ───────────────────────────────────────────────────────────────
 
-// Next.js's tree-view symbols (packages/next/src/build/utils.ts
-// getTreeViewSymbol in 16.4.6): ○ static, ● SSG, ◐ partial prerender and ƒ
-// for everything rendered on demand, API routes and Route Handlers included.
-// ISR is ○ or ● there too; its interval is a column, here a suffix. `?` is
-// vinext's own, for a route neither its config nor a prerender classified.
-type ReportSymbol = "○" | "●" | "◐" | "ƒ" | "?";
+/** next.config `expireTime`'s default, one year. */
+const DEFAULT_EXPIRE_TIME = 31536000;
 
-/** Next.js previews 3 generated paths (4 when there are exactly 4). */
-function previewPrerenderedPaths(paths: readonly string[]): string[] {
-  const preview = paths.length === 4 ? 4 : Math.min(paths.length, 3);
-  const shown = paths.slice(0, preview);
-  if (paths.length > preview) shown.push(`[+${paths.length - preview} more paths]`);
-  return shown;
-}
-
-function rowSymbol(row: RouteRow): ReportSymbol {
-  switch (row.type) {
-    case "ppr":
-      return "◐";
-    case "static":
-    case "isr":
-      // A route with generated paths is Next.js's ● (SSG) row.
-      return row.prerenderedPaths?.length ? "●" : "○";
-    case "ssr":
-    case "api":
-      return "ƒ";
-    case "unknown":
-      return "?";
+/**
+ * Next.js's `getTreeViewSymbol` (packages/next/src/build/utils.ts in 16.4.6).
+ */
+function getTreeViewSymbol(page: string, info: ReportPageInfo | undefined): string {
+  if (page === "/_app" || page === "/_app.server") return " ";
+  if (info?.isEdgeRuntime) return "ƒ";
+  if (info?.isRoutePPREnabled) {
+    if (info.hasEmptyStaticShell || (info.isDynamicAppRoute && !info.hasPostponed)) return "ƒ";
+    if (!info.hasPostponed) return "○";
+    return "◐";
   }
+  if (info?.isStatic) return "○";
+  if (info?.isSSG) return "●";
+  return "ƒ";
 }
 
-/**
- * The legend rows for the symbols in use, in Next.js's order and words
- * (packages/next/src/build/utils.ts printTreeView in 16.4.6), then vinext's
- * `?`. Like Next.js's `text-table`, each column but the last is padded to its
- * widest cell and columns are joined by two spaces.
- */
-function formatLegend(usedSymbols: ReadonlySet<ReportSymbol>, routerLabel: string): string[] {
-  const staticFunctionInfo = routerLabel === "pages" ? "getStaticProps" : "generateStaticParams";
-  const entries: [ReportSymbol, string, string][] = [
-    ["○", "(Static)", "prerendered as static content"],
-    ["●", "(SSG)", `prerendered as static HTML (uses ${staticFunctionInfo})`],
-    ["◐", "(Partial Prerender)", "prerendered as static HTML with dynamic server-streamed content"],
-    ["ƒ", "(Dynamic)", "server-rendered on demand"],
-    ["?", "(Unknown)", "not classified without a prerender, see below"],
-  ];
-  const rows = entries.filter(([symbol]) => usedSymbols.has(symbol));
-  const labelWidth = Math.max(0, ...rows.map(([, label]) => label.length));
-  return rows.map(
-    ([symbol, label, description]) => `  ${symbol}  ${label.padEnd(labelWidth)}  ${description}`,
-  );
-}
+const TIME_UNITS = [
+  { label: "y", seconds: 31536000 },
+  { label: "w", seconds: 604800 },
+  { label: "d", seconds: 86400 },
+  { label: "h", seconds: 3600 },
+  { label: "m", seconds: 60 },
+  { label: "s", seconds: 1 },
+];
 
-/**
- * Formats a list of RouteRows into a Next.js-style build report string.
- * Routes print in Next.js's bracket form (`/blog/[slug]`).
- *
- * Example output:
- *   Route (pages)
- *   ┌ ○ /
- *   ├ ƒ /api/posts
- *   ├ ● /blog/[slug]
- *   │ ├ /blog/a
- *   │ ├ /blog/b
- *   │ └ [+3 more paths]
- *   ├ ○ /news  (60s)
- *   └ ƒ /dashboard
- *
- *   ○  (Static)   prerendered as static content
- *   ●  (SSG)      prerendered as static HTML (uses getStaticProps)
- *   ƒ  (Dynamic)  server-rendered on demand
- *
- * The generated-path preview mirrors Next.js's printTreeView
- * (packages/next/src/build/utils.ts).
- */
-export function formatBuildReport(rows: RouteRow[], routerLabel = "app"): string {
-  if (rows.length === 0) return "";
-
-  const lines: string[] = [];
-  lines.push(`  Route (${routerLabel})`);
-
-  const displayPatterns = rows.map((row) => patternToNextFormat(row.pattern));
-  // Determine padding width from the longest route
-  const maxPatternLen = Math.max(...displayPatterns.map((pattern) => pattern.length));
-  const usedSymbols = new Set<ReportSymbol>();
-
-  rows.forEach((row, i) => {
-    const isLast = i === rows.length - 1;
-    const corner = rows.length === 1 ? "─" : i === 0 ? "┌" : isLast ? "└" : "├";
-    const symbol = rowSymbol(row);
-    usedSymbols.add(symbol);
-    const pattern = displayPatterns[i];
-    const suffix =
-      row.type === "isr" && row.revalidate !== undefined ? `  (${row.revalidate}s)` : "";
-    const padding = suffix ? " ".repeat(maxPatternLen - pattern.length) : "";
-    lines.push(`  ${corner} ${symbol} ${pattern}${padding}${suffix}`);
-
-    if (row.prerenderedPaths?.length) {
-      const continuation = isLast ? " " : "│";
-      const preview = previewPrerenderedPaths(row.prerenderedPaths);
-      preview.forEach((generatedPath, index) => {
-        const inner = index === preview.length - 1 ? "└" : "├";
-        lines.push(`  ${continuation} ${inner} ${generatedPath}`);
-      });
+/** Next.js's `humanReadableTimeRounded` (packages/next/src/build/output/format.ts). */
+function humanReadableTimeRounded(seconds: number): string {
+  let candidateIndex = TIME_UNITS.length - 1;
+  for (let i = 0; i < TIME_UNITS.length; i++) {
+    if (seconds >= TIME_UNITS[i].seconds) {
+      candidateIndex = i;
+      break;
     }
-  });
+  }
+  const candidate = TIME_UNITS[candidateIndex];
+  const value = seconds / candidate.seconds;
+  const isExact = Number.isInteger(value);
+  // For days and weeks only, a smaller unit that's exact wins.
+  if (!isExact && (candidate.label === "d" || candidate.label === "w")) {
+    const nextUnit = TIME_UNITS[candidateIndex + 1];
+    const nextValue = seconds / nextUnit.seconds;
+    if (Number.isInteger(nextValue)) return `${nextValue}${nextUnit.label}`;
+  }
+  if (isExact) return `${value}${candidate.label}`;
+  return `≈${Math.round(value)}${candidate.label}`;
+}
 
-  lines.push("");
-  lines.push(...formatLegend(usedSymbols, routerLabel));
+function formatRevalidate(cacheControl: ReportCacheControl): string {
+  return cacheControl.revalidate ? humanReadableTimeRounded(cacheControl.revalidate) : "";
+}
 
-  // Explanatory note — only shown when unknown routes are present
-  if (rows.some((r) => r.type === "unknown")) {
-    lines.push("");
-    lines.push("  ? Some routes could not be classified. Without a prerender, vinext reads each");
-    lines.push(
-      "    route's source: it sees segment config and direct request API imports (cookies(),",
+function formatExpire(cacheControl: ReportCacheControl): string {
+  return cacheControl.expire ? humanReadableTimeRounded(cacheControl.expire) : "";
+}
+
+/**
+ * The `text-table` package Next.js prints its tables with: each column padded
+ * to its widest cell (right-aligned columns on the left), cells joined by two
+ * spaces, trailing whitespace trimmed.
+ */
+function textTable(rows: readonly (readonly string[])[], align: readonly ("l" | "r")[]): string {
+  const widths: number[] = [];
+  for (const row of rows) {
+    row.forEach((cell, index) => {
+      if (widths[index] === undefined || cell.length > widths[index]) widths[index] = cell.length;
+    });
+  }
+  return rows
+    .map((row) =>
+      row
+        .map((cell, index) => {
+          const padding = " ".repeat(Math.max(widths[index] - cell.length, 0));
+          return align[index] === "r" ? padding + cell : cell + padding;
+        })
+        .join("  ")
+        .replace(/\s+$/, ""),
+    )
+    .join("\n");
+}
+
+/**
+ * Formats the build report as Next.js's `printTreeView` prints it
+ * (packages/next/src/build/utils.ts in 16.4.6): one table with the App Router
+ * tree, then the Pages Router tree, each with Revalidate and Expire columns
+ * when a page has them, the Proxy (Middleware) row, and the legend of the
+ * symbols in use. Generated paths preview 3 (4 when there are exactly 4) under
+ * their page.
+ *
+ * Next.js also prints each page's build duration over 300ms, which vinext
+ * doesn't measure, as Next.js prints none under
+ * `__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT`. Its colors are left out, as
+ * they are without a color terminal.
+ */
+export function formatBuildReport(
+  trees: { app?: readonly RouteRow[]; pages?: readonly RouteRow[] },
+  options: { hasMiddleware?: boolean } = {},
+): string {
+  const usedSymbols = new Set<string>();
+  const messages: string[][] = [];
+
+  const printFileTree = (rows: readonly RouteRow[], routerType: "app" | "pages"): void => {
+    const sorted = [...rows].sort((a, b) => a.page.localeCompare(b.page));
+    if (sorted.length === 0) return;
+
+    let showRevalidate = false;
+    let showExpire = false;
+    for (const row of sorted) {
+      if (row.info.initialCacheControl?.revalidate) showRevalidate = true;
+      if (row.info.initialCacheControl?.expire) showExpire = true;
+    }
+    messages.push(
+      [
+        routerType === "app" ? "Route (app)" : "Route (pages)",
+        showRevalidate ? "Revalidate" : "",
+        showExpire ? "Expire" : "",
+      ].filter((entry) => entry !== ""),
     );
-    lines.push("    headers(), connection(), searchParams), not calls deeper in the module graph.");
-    lines.push("    Automatic classification will be improved in a future release.");
+
+    const columns = (cacheControl: ReportCacheControl | undefined): [string, string] => [
+      showRevalidate && cacheControl ? formatRevalidate(cacheControl) : "",
+      showExpire && cacheControl ? formatExpire(cacheControl) : "",
+    ];
+
+    sorted.forEach((row, index, all) => {
+      const border =
+        index === 0 ? (all.length === 1 ? "─" : "┌") : index === all.length - 1 ? "└" : "├";
+      const symbol = getTreeViewSymbol(row.page, row.info);
+      const hasChildRoutes = Boolean(row.info.ssgPageRoutes?.length);
+
+      if (row.hasGSPAndRevalidateZero) {
+        usedSymbols.add("ƒ");
+        messages.push([`${border} ƒ ${row.page}`, ...columns(row.info.initialCacheControl)]);
+      }
+      // A page with generated paths heads them; their rows carry the symbols.
+      if (!hasChildRoutes) usedSymbols.add(symbol);
+      messages.push([
+        `${border} ${hasChildRoutes ? " " : symbol} ${row.page}`,
+        ...columns(row.info.initialCacheControl),
+      ]);
+
+      const ssgPageRoutes = row.info.ssgPageRoutes ?? [];
+      if (ssgPageRoutes.length === 0) return;
+      const continuation = index === all.length - 1 ? " " : "│";
+      const preview = ssgPageRoutes.length === 4 ? 4 : Math.min(ssgPageRoutes.length, 3);
+      const shown = ssgPageRoutes.slice(0, preview);
+      if (ssgPageRoutes.length > preview) {
+        shown.push(`[+${ssgPageRoutes.length - preview} more paths]`);
+      }
+      shown.forEach((path, pathIndex) => {
+        const inner = pathIndex === shown.length - 1 ? "└" : "├";
+        const pathInfo = row.pathInfos?.get(path);
+        const pathSymbol = getTreeViewSymbol(path, pathInfo ?? row.info);
+        usedSymbols.add(pathSymbol);
+        messages.push([
+          `${continuation} ${inner} ${pathSymbol} ${path}`,
+          ...columns(pathInfo?.initialCacheControl),
+        ]);
+      });
+    });
+  };
+
+  if (trees.app) {
+    printFileTree(trees.app, "app");
+    messages.push(["", "", "", ""]);
+  }
+  if (trees.pages) printFileTree(trees.pages, "pages");
+  if (options.hasMiddleware) {
+    messages.push([]);
+    messages.push(["ƒ Proxy (Middleware)"]);
   }
 
-  // Speculative-render note — shown when any routes were confirmed static by prerender
-  const hasPrerendered = rows.some((r) => r.prerendered);
-  if (hasPrerendered) {
-    lines.push("");
-    lines.push(
-      "  ○ Routes marked static were confirmed by speculative prerender (attempted render",
-    );
-    lines.push("    succeeded without dynamic API usage).");
-  }
+  const staticFunctionInfo = trees.app ? "generateStaticParams" : "getStaticProps";
+  const legend = (
+    [
+      ["○", "(Static)", "prerendered as static content"],
+      ["●", "(SSG)", `prerendered as static HTML (uses ${staticFunctionInfo})`],
+      ["◐", "(Partial Prerender)", "prerendered as static HTML with dynamic server-streamed content"],
+      ["ƒ", "(Dynamic)", "server-rendered on demand"],
+    ] as const
+  ).filter(([symbol]) => usedSymbols.has(symbol));
 
-  return lines.join("\n");
+  return `${textTable(messages, ["l", "r", "r", "r"])}\n\n${textTable(legend, ["l", "l", "l"])}\n`;
 }
 
 // ─── Main entry point ─────────────────────────────────────────────────────────
@@ -1226,6 +1557,9 @@ export async function printBuildReport(options: {
   root: string;
   pageExtensions: string[];
   prerenderResult?: PrerenderResult;
+  cacheComponents?: boolean;
+  expireTime?: number;
+  hasMiddleware?: boolean;
 }): Promise<void> {
   const { root } = options;
 
@@ -1234,29 +1568,43 @@ export async function printBuildReport(options: {
 
   if (!appDir && !pagesDir) return;
 
+  let appRows: RouteRow[] | undefined;
   if (appDir) {
     // Dynamic import to avoid loading routing code unless needed
     const { appRouter } = await import("../routing/app-router.js");
     const routes = await appRouter(appDir, options.pageExtensions);
-    const rows = buildReportRows({ appRoutes: routes, prerenderResult: options.prerenderResult });
-    if (rows.length > 0) {
-      console.log("\n" + formatBuildReport(rows, "app"));
-    }
+    appRows = buildReportRows({
+      appRoutes: routes,
+      prerenderResult: options.prerenderResult,
+      cacheComponents: options.cacheComponents,
+      expireTime: options.expireTime,
+    });
   }
 
+  let pagesRows: RouteRow[] | undefined;
   if (pagesDir) {
     const { pagesRouter, apiRouter } = await import("../routing/pages-router.js");
     const [pageRoutes, apiRoutes] = await Promise.all([
       pagesRouter(pagesDir, options.pageExtensions),
       apiRouter(pagesDir, options.pageExtensions),
     ]);
-    const rows = buildReportRows({
+    pagesRows = buildReportRows({
       pageRoutes,
       apiRoutes,
       prerenderResult: options.prerenderResult,
+      expireTime: options.expireTime,
+      hasCustomApp: options.pageExtensions.some((extension) =>
+        fs.existsSync(`${pagesDir}/_app.${extension}`),
+      ),
+      listsPages404: !appDir,
     });
-    if (rows.length > 0) {
-      console.log("\n" + formatBuildReport(rows, "pages"));
-    }
   }
+
+  console.log(
+    "\n" +
+      formatBuildReport(
+        { app: appRows, pages: pagesRows },
+        { hasMiddleware: options.hasMiddleware },
+      ),
+  );
 }

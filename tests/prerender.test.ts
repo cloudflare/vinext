@@ -4720,7 +4720,19 @@ describe("prerenderApp — a dynamic Cache Components path's own shell", () => {
 // (dynamic-rendering-validation.ts throwIfDisallowedDynamic,
 // instant-validation/instant-config.tsx isPageAllowedToBlock).
 describe("prerenderApp — a Cache Components page whose shell came out empty", () => {
-  async function prerenderBlockingPage(files: Record<string, string>) {
+  async function prerenderBlockingPage(
+    files: Record<string, string>,
+    shell: { cacheControl?: string; suspenseAboveBody?: boolean } = {},
+  ) {
+    const { formatAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const state = formatAppPprShellState({
+      prelude: false,
+      postponed: { replayNodes: [] },
+      resumeDataCache: null,
+      generated: null,
+      ...(shell.suspenseAboveBody ? { suspenseAboveBody: true } : {}),
+    });
     const root = tmpDir("vinext-prerender-blocking-shell-");
     const outDir = path.join(root, "out");
     for (const [file, code] of Object.entries(files)) {
@@ -4742,8 +4754,8 @@ describe("prerenderApp — a Cache Components page whose shell came out empty", 
       res.setHeader("content-type", "text/html");
       if (url.pathname === "/blocking" && payload?.fallbackParamNames?.length === 0) {
         // `connection()` outside every <Suspense>: no document in the shell.
-        res.setHeader("cache-control", "s-maxage=60, stale-while-revalidate");
-        res.end("<script>self.__vinext=1</script>");
+        res.setHeader("cache-control", shell.cacheControl ?? "s-maxage=60, stale-while-revalidate");
+        res.end(`<script>self.__vinext=1</script><!--vinext-ppr-shell-state:${state}-->`);
         return;
       }
       if (url.pathname === "/blocking") {
@@ -4803,6 +4815,24 @@ describe("prerenderApp — a Cache Components page whose shell came out empty", 
       "blocking/page.tsx": page,
     });
     expect(route).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("checks a shell that can't be stored too", async () => {
+    const route = await prerenderBlockingPage(
+      { "layout.tsx": layout, "blocking/page.tsx": page },
+      { cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate" },
+    );
+    expect(route).toMatchObject({ status: "error", fatal: true });
+    expect(route?.error).toContain('Route "/blocking": Next.js encountered');
+  });
+
+  it("lets a Suspense above the body leave the shell empty", async () => {
+    const route = await prerenderBlockingPage(
+      { "layout.tsx": layout, "blocking/page.tsx": page },
+      { suspenseAboveBody: true },
+    );
+    expect(route).toMatchObject({ status: "skipped", reason: "dynamic" });
+    expect(route).not.toHaveProperty("postponedShell");
   });
 
   it("requires the shell of a blocking page below a layout with `instant = true`", async () => {

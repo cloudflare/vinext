@@ -30,6 +30,9 @@ import {
   APP_RSC_RENDER_MODE_NAVIGATION,
   APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_PARTIAL,
+  APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
@@ -861,5 +864,56 @@ describe("keepsMountedSlot", () => {
   it("renders a slot the client doesn't hold", () => {
     expect(keepsMountedSlot(slots, "slot:other:/", undefined)).toBe(false);
     expect(keepsMountedSlot(null, "slot:modal:/", undefined)).toBe(false);
+  });
+});
+
+// Next.js 16.4.6 parse-request-headers.ts:53-63: `2` is a runtime prefetch and
+// `3` an App Shell one, sent without Next-Router-Segment-Prefetch
+// (segment-cache/cache.ts:2580-2595).
+describe("normalizeRscRequest — Next.js runtime prefetch kinds", () => {
+  const runtimeRequest = (value: string, extra: Record<string, string> = {}) =>
+    normalized(
+      normalizeRscRequest(
+        req("/dashboard", {
+          [RSC_HEADER]: "1",
+          [NEXT_ROUTER_PREFETCH_HEADER]: value,
+          [NEXT_ROUTER_STATE_TREE_HEADER]: flightRouterStateHeader("a"),
+          ...extra,
+        }),
+        "",
+      ),
+    );
+
+  it("renders a `2` request as a runtime prefetch, not a navigation", () => {
+    expect(runtimeRequest("2").renderMode).toBe(APP_RSC_RENDER_MODE_PREFETCH_PARTIAL);
+  });
+
+  it("renders a `3` request as the route's App Shell", () => {
+    expect(runtimeRequest("3").renderMode).toBe(APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL);
+  });
+
+  it("drops any other value, as Next.js's base server does", () => {
+    expect(runtimeRequest("4").renderMode).toBe(APP_RSC_RENDER_MODE_NAVIGATION);
+  });
+
+  it("keeps a segment request static whatever its prefetch value", () => {
+    expect(
+      runtimeRequest("2", { [NEXT_ROUTER_SEGMENT_PREFETCH_HEADER]: "/_tree" }).renderMode,
+    ).toBe(APP_RSC_RENDER_MODE_NAVIGATION);
+  });
+
+  it("lets vinext's render-mode header win", () => {
+    expect(
+      runtimeRequest("2", {
+        [VINEXT_RSC_RENDER_MODE_HEADER]: APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      }).renderMode,
+    ).toBe(APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL);
+  });
+
+  it("leaves a document request a navigation", () => {
+    const html = normalized(
+      normalizeRscRequest(req("/dashboard", { [NEXT_ROUTER_PREFETCH_HEADER]: "2" }), ""),
+    );
+    expect(html.renderMode).toBe(APP_RSC_RENDER_MODE_NAVIGATION);
   });
 });

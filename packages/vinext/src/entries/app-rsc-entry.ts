@@ -1069,7 +1069,17 @@ import {
   measureAppRouteTreePrefetchSizes as __measureAppRouteTreePrefetchSizes,
 } from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
     : `import { createRouteTreePrefetch as __createRouteTreePrefetch } from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
-}import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
+}import {
+  configureRouteTreePrefetch as __configureRouteTreePrefetch,
+  readBuildPrefetchHints as __readBuildPrefetchHints,
+} from ${JSON.stringify(appRouteTreePrefetchPath)};
+// Every route tree (\`/_tree\`, and the segment data collectors that bundle
+// by it) is built with the app's config.
+__configureRouteTreePrefetch({
+  cacheComponents: ${cacheComponents},
+  prefetchInlining: ${JSON.stringify(prefetchInlining)},
+});
+import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
 import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
 
 // Each render takes a fresh client manifest: in development, its references
@@ -1777,6 +1787,18 @@ ${
 async function __collectPrefetchHints({ pathname, pattern, rscData }) {
   const match = matchRoute(pathname);
   if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  // The tree the segment data collector measured on the route's static
+  // shell or payload, by which every page of the route is bundled.
+  const __collected = __readBuildPrefetchHints(pattern);
+  if (__collected !== undefined) return __collected;
+  ${
+    cacheComponents
+      ? `// Under Cache Components a page without a static shell has no build
+  // tree, as Next.js's prefetch-hints.json has no entry for it: \`/_tree\`
+  // then disables prefetching (create-transport-tree-from-loader-tree.ts).
+  return null;`
+      : ""
+  }
   await __ensureRouteLoaded(match.route);
   const decoded = await __decodePrerenderedFlight(rscData);
   const measuredSizes = await __measureAppRouteTreePrefetchSizes(
@@ -1798,6 +1820,8 @@ async function __collectPrefetchHints({ pathname, pattern, rscData }) {
 async function __collectPrefetchHints({ pathname, pattern }) {
   const match = matchRoute(pathname);
   if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  const __collected = __readBuildPrefetchHints(pattern);
+  if (__collected !== undefined) return __collected;
   await __ensureRouteLoaded(match.route);
   return __createRouteTreePrefetch(match.route, { prefetchInlining: false });
 }

@@ -70,6 +70,23 @@ const NODE_RESOLVE_OPTIONS = {
   dedupe: [],
 } satisfies Parameters<typeof createIdResolver>[1];
 
+/**
+ * The React entries a dependency loaded from node_modules must share with the
+ * SSR bundle when `transpilePackages` bundles React there (the SSR build
+ * otherwise leaves `react` and `react-dom` external). Next.js never bundles
+ * React for the Pages Router (packages/next/src/build/handle-externals.ts:187,
+ * `reactPackagesRegex`), so its externals always load the same copy; vinext
+ * hands them the bundle's modules through server/external-next-shims.ts.
+ */
+export function bundledReactSpecifiers(transpilePackages: readonly string[]): string[] {
+  return [
+    ...(transpilePackages.includes("react")
+      ? ["react", "react/jsx-runtime", "react/jsx-dev-runtime"]
+      : []),
+    ...(transpilePackages.includes("react-dom") ? ["react-dom", "react-dom/server"] : []),
+  ];
+}
+
 /** Whether a Pages Router dependency may be loaded from node_modules at all. */
 export function isPagesExternalCandidate(
   packageName: string,

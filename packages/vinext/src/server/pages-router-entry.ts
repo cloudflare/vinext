@@ -29,6 +29,7 @@ import { validateCdnRequest } from "./cache-control.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import { isSrvxAbsoluteFormTarget } from "./srvx-request-target.js";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 
 // @ts-expect-error -- virtual modules resolved by vinext at build time
 import { __ensureInstrumentation as ensureRequestStageInstrumentation } from "virtual:vinext-pages-request-entry";
@@ -144,8 +145,10 @@ export default {
     // receives the request as sent.
     const strippedRequest = stripRequestUrlFragment(request);
     const handle = () => handleSingleStageRequest(strippedRequest, env, ctx);
-    return ctx && typeof ctx.waitUntil === "function"
-      ? runWithExecutionContext(ctx as ExecutionContextLike, handle)
-      : handle();
+    const run = () =>
+      ctx && typeof ctx.waitUntil === "function"
+        ? runWithExecutionContext(ctx as ExecutionContextLike, handle)
+        : handle();
+    return withCloudflarePlatform(request, env, ctx, run);
   },
 };

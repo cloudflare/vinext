@@ -31,7 +31,12 @@ import {
   type DecodeFlight,
 } from "./app-segment-fetch.js";
 import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
-import { PREFETCH_HINT_IS_CLOSED_PARAM } from "./closed-param-hints.js";
+import {
+  PREFETCH_HINT_IS_CLOSED_PARAM,
+  PREFETCH_HINT_SUBTREE_HAS_CLOSED_PARAMS,
+} from "./closed-param-hints.js";
+import { normalizePathnameForRouteMatch } from "../../routing/utils.js";
+import { normalizePath } from "../../server/normalize-path.js";
 
 /** A response the prefetch's buffer cache drops: the segment cache holds the page. */
 export const SEGMENT_CACHE_SERVED_STATUS = 204;
@@ -66,14 +71,19 @@ export async function prefetchRouteSegmentsAfterTree(options: {
   fallbackTtlMs: number;
   decode?: DecodeFlight;
   cache?: SegmentCache;
+  /** The cache generation the `/_tree` request was sent in, if not the current one. */
+  generation?: number;
 }): Promise<boolean> {
   const decode = options.decode ?? getNavigationRuntime()?.functions.decodeFlightResponse;
   const body = new TextDecoder().decode(options.treeBody);
   const row = parseRouteTreeRow(body);
   if (row === null) return false;
   const url = new URL(options.href, "http://n");
+  const cache = options.cache ?? getSegmentCache();
+  const generation = options.generation ?? cache.generation;
   const entryOptions = {
-    cache: options.cache,
+    cache,
+    generation,
     compatibilityId: options.compatibilityId,
     couldBeIntercepted: options.interceptionContext !== null,
     fallbackTtlMs: options.fallbackTtlMs,
@@ -83,10 +93,13 @@ export async function prefetchRouteSegmentsAfterTree(options: {
   if (!decode) return false;
   const decoded = await decodeRouteTreeBody(options.treeBody, options.treeHeaders, decode);
   if (decoded === null || decoded.skeleton === null) return false;
+  // A clear while the tree decoded voided it: nothing of it is stored.
+  if (cache.generation !== generation) return false;
   const route = writeRouteEntryFromTree(decoded, entryOptions);
   return fetchRouteSegments({
     baseHeaders: options.baseHeaders,
-    cache: options.cache,
+    cache,
+    generation,
     decode,
     fallbackTtlMs: options.fallbackTtlMs,
     href: options.requestHref ?? options.href,
@@ -107,6 +120,8 @@ export type SegmentCacheNavigation = {
   elements: AppElements;
   params: Record<string, string | string[]>;
   compatibilityId: string | null;
+  /** When the first segment or the route entry it was built from goes stale. */
+  staleAt: number;
 };
 
 /**
@@ -144,28 +159,30 @@ export function assembleSegmentCacheNavigation(
     elements: assembly.elements,
     params,
     predicted: predicted !== null,
+    staleAt: assembly.staleAt,
   };
 }
 
-function hasClosedParamOtherThan(
-  tree: PrefetchedRouteTree,
-  from: Readonly<Record<string, string | string[]>>,
-  to: Readonly<Record<string, string | string[]>>,
-  depth = 0,
-): boolean {
-  if (depth > 256) return true;
-  if (tree.param !== null && (tree.prefetchHints & PREFETCH_HINT_IS_CLOSED_PARAM) !== 0) {
-    const fromValue = from[tree.name];
-    const toValue = to[tree.name];
-    const same =
-      Array.isArray(fromValue) && Array.isArray(toValue)
-        ? fromValue.length === toValue.length && fromValue.every((part, i) => part === toValue[i])
-        : fromValue === toValue;
-    if (!same) return true;
-  }
-  return Object.values(tree.slots ?? {}).some((child) =>
-    hasClosedParamOtherThan(child, from, to, depth + 1),
-  );
+const CLOSED_PARAM_HINTS = PREFETCH_HINT_IS_CLOSED_PARAM | PREFETCH_HINT_SUBTREE_HAS_CLOSED_PARAMS;
+
+/**
+ * Whether any node of the tree, in any slot, has a closed param or one below
+ * it. Next.js refuses such a route outright (optimistic-routes.ts:779-784,
+ * v16.4.6, "Closed parameters affect whether the route exists"): a closed
+ * param's values can depend on the params above it, so one value matching
+ * says nothing about the target existing. Every node is read, not only the
+ * root's subtree bit, so a named slot's closed param counts too.
+ */
+function hasClosedParams(tree: PrefetchedRouteTree, depth = 0): boolean {
+  if (depth > 256 || (tree.prefetchHints & CLOSED_PARAM_HINTS) !== 0) return true;
+  return Object.values(tree.slots ?? {}).some((child) => hasClosedParams(child, depth + 1));
+}
+
+/** A URL pathname as the server builds a route id from it: decoded, no trailing slash. */
+function toRouteIdPathname(pathname: string): string {
+  const normalized = normalizePath(normalizePathnameForRouteMatch(toAppPathname(pathname)));
+  // `trailingSlash` URLs match the route without it.
+  return normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
 }
 
 /**
@@ -179,9 +196,8 @@ function hasClosedParamOtherThan(
  *
  * Null when the source can't stand for the target:
  * - it could be intercepted, so its tree depends on the page navigated from;
- * - a closed param (`IsClosedParam`, only build-time values) differs, so the
- *   target may not exist at all, as vinext's learned templates already
- *   refuse (`sharesClosedParamValues`);
+ * - its tree has a closed param (`IsClosedParam`, only build-time values),
+ *   so the target may not exist at all, as Next.js refuses it;
  * - its skeleton's route id isn't its own URL's, as when middleware
  *   rewrote it: the URL's shape says nothing about the route it renders.
  */
@@ -196,18 +212,22 @@ export function predictRouteEntry(source: RouteEntry, target: RouteEntryKey): Ro
   ) {
     return null;
   }
+  if (hasClosedParams(source.tree)) return null;
+  // Both ids from the pathname the way the server builds them, so a
+  // trailing slash or a percent-encoded part doesn't read as a rewrite.
   const fromRouteId = source.skeleton[APP_ROUTE_KEY];
-  const fromAppPathname = toAppPathname(source.key.pathname);
-  if (fromRouteId !== AppElementsWire.encodeRouteId(fromAppPathname, null)) return null;
+  if (fromRouteId !== AppElementsWire.encodeRouteId(toRouteIdPathname(source.key.pathname), null)) {
+    return null;
+  }
   const from = resolveRouteTreeParams(source.tree, source.key.pathname);
   const to = resolveRouteTreeParams(source.tree, target.pathname);
-  if (hasClosedParamOtherThan(source.tree, from, to)) return null;
   const skeleton = rebindRouteSkeleton(source.skeleton, {
     from,
     fromRouteId,
     params: source.segments.params.values(),
     to,
-    toRouteId: AppElementsWire.encodeRouteId(toAppPathname(target.pathname), null),
+    toRouteId: AppElementsWire.encodeRouteId(toRouteIdPathname(target.pathname), null),
+    tree: source.tree,
   });
   return { ...source, key: { ...target }, skeleton: skeleton as AppElements };
 }

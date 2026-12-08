@@ -116,10 +116,10 @@ import { isPromiseLike } from "../packages/vinext/src/utils/promise.js";
 import { isUnknownRecord } from "../packages/vinext/src/utils/record.js";
 import { extractRscCompletionMetadata } from "../packages/vinext/src/server/rsc-completion-metadata.js";
 import {
+  NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
-  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
@@ -1693,7 +1693,21 @@ describe("app page dispatch", () => {
 
   // Next.js renders only below where a navigation diverges from the client's
   // router state. vinext does so only for a render that's never stored.
-  const MOUNTED_LAYOUTS = "0123456789abcdef,fedcba9876543210";
+  // The client on /posts/hello sends its tree: the root layout is held.
+  const HELD_TREE = encodeURIComponent(
+    JSON.stringify([
+      "",
+      {
+        children: [
+          "posts",
+          { children: [["slug", "hello", "d", null], { children: ["__PAGE__", {}] }] },
+        ],
+      },
+    ]),
+  );
+  const HELD_LAYOUTS = ["layout:/"];
+  const routeWithRootLayout = (overrides: Partial<TestRoute> = {}) =>
+    createRoute({ layouts: [{}], layoutTreePositions: [0], ...overrides });
   it.each<{
     name: string;
     overrides: CreateDispatchOptionsOverrides;
@@ -1722,7 +1736,12 @@ describe("app page dispatch", () => {
       overrides: { interceptionContext: "/feed" },
       expected: false,
     },
-    { name: "a malformed header", overrides: {}, header: "not-a-hash", expected: false },
+    {
+      name: "vinext's prefetch state",
+      overrides: {},
+      header: encodeURIComponent(JSON.stringify({ pathAndSearch: "/posts/hello" })),
+      expected: false,
+    },
   ])("passes the client's layouts to $name: $expected", async (testCase) => {
     const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
       React.createElement("main", null, "page"),
@@ -1732,9 +1751,10 @@ describe("app page dispatch", () => {
       ...testCase.overrides,
       buildPageElement,
       request: new Request("https://example.com/posts/hello", {
-        headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: testCase.header ?? MOUNTED_LAYOUTS },
+        headers: { [NEXT_ROUTER_STATE_TREE_HEADER]: testCase.header ?? HELD_TREE },
       }),
       revalidateSeconds: 60,
+      route: routeWithRootLayout(),
     });
 
     const response = await dispatchAppPage(options);
@@ -1742,12 +1762,12 @@ describe("app page dispatch", () => {
 
     const mountedLayouts = buildPageElement.mock.calls[0]?.[4]?.mountedLayouts;
     expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(
-      testCase.expected ? MOUNTED_LAYOUTS.split(",") : null,
+      testCase.expected ? HELD_LAYOUTS : null,
     );
   });
 
-  // A <Link unstable_dynamicOnHover> prefetch names the layouts its static
-  // shell holds. Like Next.js's dynamic request after the shell, which renders
+  // A <Link unstable_dynamicOnHover> prefetch (a full prefetch) marks in its
+  // tree the segments its segment cache holds. Like Next.js's dynamic request after the shell, which renders
   // only the segments its segment cache misses, the render leaves them out
   // even for a Cache Components production route, whose navigations render
   // whole, and is never stored.
@@ -1786,9 +1806,10 @@ describe("app page dispatch", () => {
         ...overrides,
         buildPageElement,
         request: new Request("https://example.com/posts/hello", {
-          headers: { [VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+          headers: { [NEXT_ROUTER_STATE_TREE_HEADER]: HELD_TREE, [NEXT_ROUTER_PREFETCH_HEADER]: "1" },
         }),
         revalidateSeconds: 60,
+        route: routeWithRootLayout(),
       });
 
       const response = await dispatchAppPage(options);
@@ -1797,7 +1818,7 @@ describe("app page dispatch", () => {
       const buildOptions = buildPageElement.mock.calls[0]?.[4];
       const mountedLayouts = buildOptions?.mountedLayouts;
       expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(
-        expected ? MOUNTED_LAYOUTS.split(",") : null,
+        expected ? HELD_LAYOUTS : null,
       );
       // The wiring leaves layouts out only of a render that's never stored.
       if (expected) expect(buildOptions?.isUncacheableRender).toBe(true);
@@ -1841,7 +1862,7 @@ describe("app page dispatch", () => {
         React.createElement("main", null, "page"),
       );
       const route = {
-        ...createRoute(),
+        ...routeWithRootLayout(),
         childrenSlot: { omitted: true, ownerTreePath: "/", state: "unmatched" },
       };
       const { options } = createDispatchOptions({
@@ -1849,7 +1870,7 @@ describe("app page dispatch", () => {
         ...overrides,
         buildPageElement,
         request: new Request("https://example.com/posts/hello", {
-          headers: { ...headers, [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+          headers: { ...headers, [NEXT_ROUTER_STATE_TREE_HEADER]: HELD_TREE },
         }),
         revalidateSeconds: 60,
         route,
@@ -1860,7 +1881,7 @@ describe("app page dispatch", () => {
 
       const buildOptions = buildPageElement.mock.calls[0]?.[4];
       const mountedLayouts = buildOptions?.mountedLayouts;
-      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(MOUNTED_LAYOUTS.split(","));
+      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(HELD_LAYOUTS);
       expect(buildOptions?.usesFullTreeForNavigation).toBe(fullTree);
     },
   );
@@ -3408,7 +3429,10 @@ describe("app page dispatch", () => {
   // its payload whole.
   it("skips mounted layouts for a path its Workers Cache manifest gives no state", async () => {
     const manifest = createPostsCacheabilityManifest();
-    const MOUNTED = "0123456789abcdef,fedcba9876543210";
+    // The client holds the root layout and refetches from `posts` down.
+    const rootHeldTree = encodeURIComponent(
+      JSON.stringify(["", { children: ["posts", {}, null, "refetch"] }]),
+    );
     const cases: [RouteCacheabilityState["admission"], string, string[] | null][] = [
       [
         {
@@ -3418,7 +3442,7 @@ describe("app page dispatch", () => {
           routePathname: "/posts/hello",
         },
         "/posts/hello",
-        MOUNTED.split(","),
+        HELD_LAYOUTS,
       ],
       [
         {
@@ -3455,9 +3479,10 @@ describe("app page dispatch", () => {
         isRscRequest: true,
         isrSet,
         request: new Request(`https://example.com${cleanPathname}`, {
-          headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED },
+          headers: { [NEXT_ROUTER_STATE_TREE_HEADER]: rootHeldTree },
         }),
         revalidateSeconds: 60,
+        route: routeWithRootLayout(),
       });
 
       const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
@@ -5631,8 +5656,13 @@ describe("app page dispatch", () => {
               isrGet: async () => null,
               isrSet,
               request: new Request("https://example.test/club/acme/pics/1", {
-                headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: "0123456789abcdef" },
+                headers: {
+                  [NEXT_ROUTER_STATE_TREE_HEADER]: encodeURIComponent(
+                    JSON.stringify(["", { children: ["club", {}, null, "refetch"] }]),
+                  ),
+                },
               }),
+              route: { ...clubRoute(), layouts: [{}], layoutTreePositions: [0] },
             },
             [ownerGenerator(rows)],
           ),
@@ -5651,7 +5681,7 @@ describe("app page dispatch", () => {
         expect.anything(),
       );
       const mixed = await mountedLayoutsFor([{ id: "1", slug: "acme" }, { slug: "other" }]);
-      expect(mixed.mountedLayouts).toEqual(["0123456789abcdef"]);
+      expect(mixed.mountedLayouts).toEqual(["layout:/"]);
       expect(mixed.isrSet).not.toHaveBeenCalled();
     });
 
