@@ -116,6 +116,8 @@ import {
   wasUseCacheErrorLogged,
 } from "./internal/use-cache-logged-errors.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { withoutSyncIOTracking } from "./internal/sync-io.js";
+import { createHangingInputAbortSignal } from "./internal/staged-prerender-cache-tasks.js";
 import {
   createNestedCacheShortExpireError,
   createNestedCacheZeroRevalidateError,
@@ -1119,7 +1121,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         replay ??
         (await snapshotFlightReply(
           await waitForPprFallbackShellCacheInput(
-            rsc.encodeReply(keyArgs, { temporaryReferences: clientReferences }),
+            rsc.encodeReply(keyArgs, {
+              temporaryReferences: clientReferences,
+              // Like Next.js, a staged final prerender stops waiting for
+              // arguments that are still pending at its final stage.
+              signal: createHangingInputAbortSignal(),
+            }),
           ),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
@@ -1252,7 +1259,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Shared cache ("use cache" / "use cache: remote")
       // In dev, a built-in in-memory handler that serves the previous value
       // and regenerates it (see `getUseCacheHandler`).
-      const handler = getUseCacheHandler();
+      // Its clock reads are the handler's, not the page's sync IO.
+      const handler = withoutSyncIOTracking(getUseCacheHandler());
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
       const coarseCacheKey = cacheKey;

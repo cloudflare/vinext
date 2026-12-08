@@ -381,7 +381,16 @@ export function readBuildOutputSkewProtectionTarget(root: string): {
   };
 }
 
-/** `--var NAME:VALUE` arguments for Wrangler, which splits each at its first colon. */
+/**
+ * `--var NAME:VALUE` arguments for `wrangler deploy` and `wrangler versions
+ * upload`. Wrangler splits each at its first colon and joins the rest back
+ * with colons (`collectKeyValues`, src/utils/collectKeyValues.ts; wrangler
+ * 4.153.0 wrangler-dist/cli.js:221267-221273, called for both commands by
+ * `mergeSharedConfigArgs` at cli.js:221424), then uploads each as a
+ * `plain_text` binding (cli.js:184026-184027). The JSON value, colons
+ * included, reaches the Worker intact; the name has no colon. The arguments
+ * go to a spawned process without a shell, so nothing re-quotes them.
+ */
 export function buildWranglerVarArgs(vars: Readonly<Record<string, string>> | undefined): string[] {
   if (!vars) return [];
   return Object.entries(vars).flatMap(([name, value]) => ["--var", `${name}:${value}`]);

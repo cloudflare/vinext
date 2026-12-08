@@ -540,6 +540,19 @@ export function waitForPprFallbackShellCacheReady(state: PprFallbackShellState):
   });
 }
 
+/**
+ * Resolves once none of the shell's cache reads is pending, in either phase:
+ * a staged render waits for them before it advances a stage, so a slow fill
+ * is counted in the stage that started it.
+ */
+export function waitForPprFallbackShellCacheTasks(state: PprFallbackShellState): Promise<void> {
+  if (state.pendingCacheTasks === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    state.cacheReadyResolvers.push(resolve);
+    scheduleCacheReadyIfSettled(state);
+  });
+}
+
 export function preparePprFallbackShellFinalRender(state: PprFallbackShellState): void {
   cancelPendingCacheReady(state);
   if (state.pendingAbortCleanup !== null) {

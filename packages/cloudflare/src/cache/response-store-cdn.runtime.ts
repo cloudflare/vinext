@@ -13,6 +13,7 @@ import {
   captureResponseStoreStaticGeneration,
   deferResponseStoreAdmission,
   deferResponseStoreNotModified,
+  purgeResponseStorePageResponses,
 } from "./response-store-data.runtime.js";
 
 /** Response Store owns page serving and SWR; vinext only emits admitted response policy. */
@@ -67,6 +68,13 @@ class ResponseStoreCdnCacheAdapter implements CdnCacheAdapter {
   async revalidateTag(): Promise<void> {
     // The unified data adapter invalidates both response and data entries in
     // the same Response Store, so doing it again here would duplicate work.
+  }
+  async revalidateRegeneratedPage(tag: string): Promise<void> {
+    // `res.revalidate()` invalidates nothing in the data adapter, so the
+    // stored page responses would keep serving the page it replaced. Next.js
+    // serves the regenerated page from then on
+    // (server/api-utils/node/api-resolver.ts:247 revalidate(), v16.4.6).
+    await purgeResponseStorePageResponses(tag);
   }
 }
 

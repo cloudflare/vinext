@@ -54,6 +54,12 @@ const PAGE_SEGMENT = "__PAGE__";
 const DEFAULT_SEGMENT = "__DEFAULT__";
 /** Next's `PrefetchHint.InlinedIntoChild`: the node's data travels with its child's. */
 const INLINED_INTO_CHILD = 0b1000000;
+/**
+ * Next's `PrefetchHint.PrefetchDisabled` (`StaticPrefetchDisabled`,
+ * shared/lib/app-router-types.ts:324): the segment exports
+ * `prefetch = 'force-disabled'`, so it has no static response.
+ */
+const PREFETCH_DISABLED = 0b10000000000;
 
 export type SegmentFetchStrategy = "static" | "runtime" | "loading" | "full" | "navigation";
 
@@ -385,10 +391,26 @@ export function listRouteTreeNodesByKey(tree: PrefetchedRouteTree): Map<string, 
   return nodes;
 }
 
-/** The keys a prefetch requests: every node but those whose data rides with their child. */
+/** Whether the segment has prefetching disabled, so no static response exists for it. */
+export function isPrefetchDisabledSegment(segment: RouteTreeSegment): boolean {
+  return (segment.hints & PREFETCH_DISABLED) !== 0;
+}
+
+/**
+ * The keys a prefetch requests: every node but those whose data rides with
+ * their child, and those with prefetching disabled. Like Next's client
+ * (segment-cache/scheduler.ts:2456-2469), a disabled segment never gets an
+ * entry or a request: it's a transparent link in the inlining chain, so a
+ * parent that inlined through it (InlinedIntoChild) rides with the
+ * descendant that accepted it (server/app-render/collect-segment-data.tsx:
+ * 655-661, 786-800), never with the disabled segment itself.
+ */
 export function listRouteSegmentRequestKeys(described: RouteTreeSegments): string[] {
   const keys = described.segments
-    .filter((segment) => (segment.hints & INLINED_INTO_CHILD) === 0)
+    .filter(
+      (segment) =>
+        (segment.hints & INLINED_INTO_CHILD) === 0 && !isPrefetchDisabledSegment(segment),
+    )
     .map((segment) => segment.key);
   keys.push(HEAD_SEGMENT_REQUEST_KEY);
   return keys;

@@ -195,7 +195,7 @@ export default async function Page() {
 
 `initOpenNextCloudflareForDev()` in `next.config` isn't needed either. vinext's dev server runs your server code in workerd through the Cloudflare Vite plugin, so bindings work in `dev:vinext` without it. Remove the call before running vinext: vinext loads `next.config` in its own process, where the call starts a Wrangler platform proxy against `wrangler.jsonc` during dev, build, and deploy. If `next dev` still needs it while both setups coexist, call it only when an environment variable that your `next dev` script sets is present, for example `OPENNEXT_DEV=1 next dev`.
 
-If `next.config` sets `deploymentId: getDeploymentId()` for OpenNext's skew protection, remove it before building with vinext, or set it only in OpenNext builds while both setups coexist, for example behind an environment variable your OpenNext build script sets. `getDeploymentId()` returns a new value each time it's called, and vinext can evaluate `next.config` more than once in a build, so different parts of the build would get different IDs. vinext detects payloads from a different build on its own. Skew protection's `CF_WORKER_NAME`, `CF_PREVIEW_DOMAIN`, `CF_WORKERS_SCRIPTS_API_TOKEN`, and `CF_ACCOUNT_ID` variables aren't needed either.
+If `next.config` sets `deploymentId: getDeploymentId()` for OpenNext's skew protection, replace the call before building with vinext, or call it only in OpenNext builds while both setups coexist, for example behind an environment variable your OpenNext build script sets. `getDeploymentId()` returns a new value each time it's called, and vinext can evaluate `next.config` more than once in a build, so different parts of the build would get different IDs. To keep skew protection, set `deploymentId` to a value that is fixed for the build and new for each deploy, and deploy with `--skew-protection`; see [Skew protection](#skew-protection). Otherwise remove `deploymentId`: vinext detects payloads from a different build on its own.
 
 ## 5. Environment variables and secrets
 
@@ -369,6 +369,20 @@ Cloudflare applies a change that adds or retires Durable Object classes, whether
 
 The Worker's existing secrets stay attached. Once OpenNext is gone, delete the ones only it used, such as `CACHE_PURGE_API_TOKEN` and `CF_WORKERS_SCRIPTS_API_TOKEN`, and revoke those API tokens.
 
+### Skew protection
+
+OpenNext's `skewProtection` option in `open-next.config.ts` becomes the `--skew-protection` flag of `vinext-cloudflare deploy`; add it to `deploy:vinext`. Each deploy records, on the Worker version it uploads, which version served each recent `deploymentId`. A request from a page loaded before the deploy names its deployment, in the `x-deployment-id` header vinext's client sends with navigations, data requests, and Server Actions, or in the `?dpl=` parameter of asset URLs. The Worker proxies it to that version's Preview URL, so the page keeps talking to the code that rendered it. An asset the new version still has is served without reaching the Worker; one it no longer has reaches the Worker, which fetches it from the older version. As in OpenNext, requests to `workers.dev` hosts, preview URLs included, are not proxied.
+
+It needs:
+
+- **A `deploymentId` in `next.config` that is fixed for the build and new for each deploy**, such as a build number your CI provides. The deploy fails if the ID was already deployed, because its clients would be routed to the older version.
+- **Preview URLs on the Worker:** `previewUrls: true` in `cloudflare.config.ts`, or `"preview_urls": true` in a Wrangler config. Both are off by default.
+- **`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`** in the deploy's environment. The token needs Workers Scripts: Read, to list the Worker's versions and read the mapping the last one carries. With Wrangler, `account_id` in the config also sets the account.
+
+The deploy checks all of them before uploading and lists the ones missing. OpenNext's `CF_WORKER_NAME`, `CF_PREVIEW_DOMAIN`, `CF_WORKERS_SCRIPTS_API_TOKEN`, and `CF_ACCOUNT_ID` aren't used: the Worker's name comes from its config and the `workers.dev` subdomain from the API. The mapping is a plain-text variable named `VINEXT_SKEW_PROTECTION`, set on each uploaded version; don't declare it yourself.
+
+By default a deployment stays reachable while its version is among the Worker's 20 most recent uploads and less than 7 days old, as in OpenNext. Change the limits with `--skew-protection-max-versions` and `--skew-protection-max-age-days`, OpenNext's `maxNumberOfVersions` and `maxVersionAgeDays`. Requests naming an older deployment are served by the current version. Worker Previews (`previews deploy`) don't support the flag, and a static export ignores it, because no Worker serves its requests.
+
 ### Workers Builds
 
 If the OpenNext Worker deploys through Workers Builds, update its build settings:
@@ -411,6 +425,6 @@ Once the app runs on vinext:
 ## Known differences
 
 - **API coverage.** App Router, Pages Router, Server Actions, middleware, and ISR are implemented, but Cache Components and Partial Prerendering are incomplete, and webpack plugins and loaders don't carry over to Vite. See [Differences from Next.js](/docs/reference/differences).
-- **Skew protection.** vinext has no equivalent of OpenNext's skew protection, which routes requests from an older client to the Worker version that built it. When a client navigation receives an App Router payload from a different build, vinext falls back to a full page load. Pages Router data requests from an older build also fall back to a full page load, because the new build's data URLs don't match theirs.
+- **Skew protection is opt-in.** Deploy with [`--skew-protection`](#skew-protection) to route requests from an older client to the Worker version that built it, as OpenNext does. Without it, when a client navigation receives an App Router payload from a different build, vinext falls back to a full page load. Pages Router data requests from an older build also fall back to a full page load, because the new build's data URLs don't match theirs.
 - **Middleware.** `middleware.ts` and `proxy.ts` both run inside the Worker. Middleware runs for `public/` files through the `runWorkerFirst` routes that init generates, but not for the `/_next/static` build output. See [Middleware and static files](/docs/deploying/cloudflare#middleware-and-static-files).
 - **`runtime = "edge"`.** OpenNext requires removing it. In vinext it doesn't choose where code runs, but outside Cache Components it still opts an App Router page out of ISR, as in Next.js.

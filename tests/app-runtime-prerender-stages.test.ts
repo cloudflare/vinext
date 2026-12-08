@@ -88,6 +88,43 @@ describe("createRuntimePrerenderStages", () => {
     expect(stages.controller.currentStage).toBe(RenderStage.ShellRuntime);
   });
 
+  it("counts a slow cache fill in the stage that started it", async () => {
+    // Next.js's runtime prerender reads its caches from the resume data cache
+    // its prospective render filled, so a fill resolves within its stage's
+    // task. vinext's fills can take macrotasks: the next stage waits for them.
+    let pending = 0;
+    const waiters: Array<() => void> = [];
+    const cacheTasks = {
+      hasPending: () => pending > 0,
+      waitForSettled: () =>
+        pending === 0 ? Promise.resolve() : new Promise<void>((r) => waiters.push(r)),
+    };
+    const stages = createRuntimePrerenderStages("rewindable-session-shell", null, cacheTasks);
+    const renderFlight = () =>
+      new ReadableStream<Uint8Array>({
+        async start(stream) {
+          stream.enqueue(encoder.encode("static;"));
+          // A "use cache" fill in the static stage that outlasts a few tasks.
+          pending++;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          stream.enqueue(encoder.encode("cached;"));
+          pending--;
+          for (const resolve of waiters.splice(0)) resolve();
+          await stages.controller.waitForStage(RenderStage.ShellRuntime);
+          stream.enqueue(encoder.encode("cookies;"));
+          stream.close();
+        },
+      });
+    const text = await readText(stages.render(renderFlight));
+
+    expect(text).toBe("static;cached;cookies;");
+    // Had the fill been counted in a later stage, `cached;` would make the
+    // session stage look larger, and the shell would end elsewhere.
+    expect(await stages.shellUsedSessionData).toBe(true);
+    expect(await stages.shellByteLength).toBeNull();
+    expect(stages.controller.currentStage).toBe(RenderStage.PrefetchRuntime);
+  });
+
   it("leaves out what the render writes after its abort", async () => {
     const abort = new AbortController();
     const stages = createRuntimePrerenderStages("rewindable-session-shell", abort.signal);

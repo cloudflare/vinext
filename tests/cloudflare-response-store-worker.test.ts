@@ -11,6 +11,7 @@ import createResponseStoreDataCacheAdapter, {
   deferResponseStoreAdmission,
 } from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
 import createResponseStoreCdnCacheAdapter from "../packages/cloudflare/src/cache/response-store-cdn.runtime.js";
+import { encodeCloudflareCacheTag } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { createCanonicalRscRequestHeaders } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   VINEXT_RSC_VARY_HEADER,
@@ -54,6 +55,35 @@ describe("Cloudflare Response Store Worker", () => {
       "Cache-Control": "private, max-age=10",
       "Cloudflare-CDN-Cache-Control": "public, max-age=3600",
     });
+  });
+
+  // Next.js serves the page res.revalidate() regenerated from then on
+  // (server/api-utils/node/api-resolver.ts:247, v16.4.6). A Pages page lives
+  // in the Store as the responses the gateway stores under its path tag,
+  // which are dropped, edge copies included.
+  it("drops the stored page responses of a page res.revalidate() regenerated", async () => {
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const store = {
+      fetch: vi.fn(),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(async () => mutationResult),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    createVinextResponseStoreHandler(store);
+    const adapter = createResponseStoreCdnCacheAdapter({});
+
+    await adapter.revalidateRegeneratedPage!("_N_T_/blog/post");
+    expect(store.purge).toHaveBeenCalledExactlyOnceWith({
+      tags: [encodeCloudflareCacheTag("_N_T_/blog/post")],
+    });
+
+    // revalidatePath() and revalidateTag() leave the Store to the data adapter.
+    store.purge.mockClear();
+    await adapter.revalidateTag("_N_T_/blog/post");
+    expect(store.purge).not.toHaveBeenCalled();
+    expect(store.invalidate).not.toHaveBeenCalled();
   });
 
   it.each(["unchanged", "vary", "header", "cookie", "status", "marker"])(

@@ -282,6 +282,36 @@ describe("route tree segments", () => {
     expect(listRouteSegmentRequestKeys(described)).toContain("/_head");
   });
 
+  it("never requests a segment with prefetching disabled, nor the parent that inlined through it", () => {
+    // Next's PrefetchHint.InlinedIntoChild and PrefetchDisabled. The root
+    // inlined through the disabled team layout into the project layout,
+    // which carries it (collect-segment-data.tsx:655-661, 786-800), and the
+    // client never fetches the disabled one (scheduler.ts:2456-2469).
+    const inlinedIntoChild = 0b1000000;
+    const prefetchDisabled = 0b10000000000;
+    const tree = node(
+      "",
+      {
+        children: node(
+          "teamSlug",
+          {
+            children: node("project", { children: node("__PAGE__") }, { type: "d" }),
+            modal: node("__DEFAULT__", null, null, prefetchDisabled),
+          },
+          { type: "d" },
+          prefetchDisabled | inlinedIntoChild,
+        ),
+      },
+      null,
+      inlinedIntoChild,
+    );
+    expect(listRouteSegmentRequestKeys(describeRouteTreeSegments(tree))).toEqual([
+      "/$d$teamSlug/$d$project",
+      "/$d$teamSlug/$d$project/__PAGE__",
+      "/_head",
+    ]);
+  });
+
   it("reads a URL's params along the children branch", () => {
     expect(resolveRouteTreeParams(teamTree, "/acme/dashboard")).toEqual({
       project: "dashboard",
@@ -397,6 +427,34 @@ describe("assembleFromSegmentCache", () => {
     const missing = assembleFromSegmentCache({ cache: empty, params, route, search: "" })!;
     expect(missing.complete).toBe(false);
     expect(missing.missingKeys).toContain("/$d$teamSlug/$d$project/__PAGE__");
+  });
+
+  it("is incomplete without a segment that has prefetching disabled, unless the screen holds it", () => {
+    storeAll();
+    const prefetchDisabled = 0b10000000000;
+    const tree = node("", {
+      children: node(
+        "teamSlug",
+        {
+          children: node("project", { children: node("__PAGE__") }, { type: "d" }),
+          modal: node("__DEFAULT__"),
+        },
+        { type: "d" },
+        prefetchDisabled,
+      ),
+    });
+    const route = routeEntry({}, tree);
+    const assembly = assembleFromSegmentCache({ cache, params, route, search: "" })!;
+    expect(assembly.complete).toBe(false);
+    expect(assembly.missingKeys).toEqual(["/$d$teamSlug"]);
+    expect(assembly.cachedKeys).not.toContain("/$d$teamSlug");
+
+    const held = new Map([
+      ["/$d$teamSlug", segment({ key: "/$d$teamSlug", varyPath: ["/$d$teamSlug", "acme"] })],
+    ]);
+    const holding = assembleFromSegmentCache({ cache, held, params, route, search: "" })!;
+    expect(holding.complete).toBe(true);
+    expect(holding.heldKeys).toContain("/$d$teamSlug");
   });
 
   // Design §4.4: a partial segment's holes would stay unfilled if the

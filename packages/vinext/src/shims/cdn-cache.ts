@@ -320,12 +320,11 @@ export type CdnCacheAdapter = {
   revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void>;
 
   /**
-   * Pages Router `res.revalidate()` regenerated a page: its data cache entry
-   * is already fresh, and `tag` is the page's path tag. Drop the responses
-   * the adapter stores for the page under that tag, so the next request
-   * renders from the fresh entry, as Next.js serves the regenerated page.
-   * Unlike `revalidateTag`, no data cache invalidation runs alongside it, and
-   * this must not touch the page's data cache entry.
+   * Pages Router `res.revalidate()` regenerated a page, whose fresh entry is
+   * already stored wherever this adapter stores pages, and `tag` is the
+   * page's path tag. Drop the responses the adapter keeps for the page under
+   * that tag, so the next request gets the regenerated page, as in Next.js.
+   * Unlike `revalidateTag`, no data cache invalidation runs alongside it.
    *
    * Default: `revalidateTag(tag)`, for an adapter whose stored responses live
    * outside the data cache (an edge cache).

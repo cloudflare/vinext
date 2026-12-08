@@ -71,9 +71,19 @@ export async function invokeCacheFunction(
     rootParams: invocation.rootParams,
   });
   // Like Next.js, which restores the work store before regenerating a cache
-  // entry, the replay runs in the work store scope.
-  await runWithRequestContext(context, () =>
-    runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+  // entry, the replay runs in the work store scope. A replay has no request,
+  // so getCloudflareContext() gives it the bindings and ctx with `cf`
+  // undefined, as OpenNext's does anywhere inside its Worker
+  // (@opennextjs/cloudflare, src/api/cloudflare-context.ts).
+  await withCloudflarePlatform(
+    undefined,
+    env,
+    platformCtx,
+    () =>
+      runWithRequestContext(context, () =>
+        runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+      ),
+    "node",
   );
 }
 

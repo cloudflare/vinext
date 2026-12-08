@@ -57,6 +57,7 @@ import { getRegisteredCacheContext } from "./internal/cache-context-accessor.js"
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { assertValidRevalidate } from "./internal/validate-revalidate.js";
 import { getWorkStoreRoute, isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { withoutSyncIOTracking } from "./internal/sync-io.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
   createPprFallbackShellAwaitedHole,
@@ -1666,7 +1667,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
         }
         throw err;
       }
-      const handler = getDataCacheHandler();
+      // Its clock reads are the handler's, not the page's sync IO.
+      const handler = withoutSyncIOTracking(getDataCacheHandler());
       let mustBypassPendingRevalidation = _hasPendingRevalidatedTag([...tags, ...softTags]);
 
       // A resumed fallback shell reads the response it was built with first,

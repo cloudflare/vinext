@@ -193,12 +193,16 @@ ${userInstrumentationImport}${reactPreambleImport}
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";
-import Router, {
+import Router from "next/router";
+import { PagesRouteAnnouncer } from "vinext/route-announcer";
+
+// next/router exports only Next.js's names; the entry's hooks ride on its
+// default (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+const {
   wrapWithRouterContext,
   _initializePagesRouterReadyFromNextData,
   _registerPagesRouteAnnouncer,
-} from "next/router";
-import { PagesRouteAnnouncer } from "vinext/route-announcer";
+} = Router[Symbol.for("vinext.pagesClientEntryHooks")];
 
 // Mounted from the client entry only, as Next.js's client/index.tsx does.
 _registerPagesRouteAnnouncer(PagesRouteAnnouncer);

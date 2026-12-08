@@ -589,10 +589,10 @@ export async function runMiddleware(request, ctx) {
 import ${JSON.stringify(_serverGlobalsPath)};
 ${generateConfigSourceSeedCode(nextConfig)}import React from "react";
 import { renderToReadableStream } from "react-dom/server";
-import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
-import { flushPreloads } from "next/dynamic";
+import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "vinext/shims/head";
+import { flushPreloads } from "vinext/shims/dynamic";
 import * as __styledJsxRuntime from ${JSON.stringify(STYLED_JSX_RUNTIME_ID)};
-import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
+import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "vinext/shims/router";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";

@@ -39,6 +39,7 @@ import {
   SEGMENT_PAGE_ROLE,
   createSegmentLookupPath,
   getSegmentCache,
+  isPrefetchDisabledSegment,
   listRouteSegmentRequestKeys,
   listRouteTreeNodesByKey,
   readSegmentEntry,
@@ -448,6 +449,19 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
                   : resolveElementTreeNode(id, segmentNode, nodes),
             }, new Map());
     }
+  }
+  // A segment with prefetching disabled is never requested, so the cache
+  // can't hold it: the page isn't whole without it, and only the navigation
+  // (or the screen holding it) renders it, as Next's navigation does for a
+  // segment its prefetch skipped (segment-cache/scheduler.ts:2456-2469).
+  for (const segment of route.segments.segments) {
+    if (!isPrefetchDisabledSegment(segment)) continue;
+    if (options.held?.get(segment.key)?.status === "fulfilled") {
+      heldKeys.push(segment.key);
+      continue;
+    }
+    missingKeys.push(segment.key);
+    complete = false;
   }
   return {
     cachedKeys,

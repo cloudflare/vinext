@@ -1554,6 +1554,32 @@ async function resolveStaticShellFallbackParamNames<TRoute extends AppPageDispat
     .fallbackParamNames;
 }
 
+function hasPartialPrefetchingConfig(module: unknown): boolean {
+  if (!isUnknownRecord(module)) return false;
+  return module.prefetch === "partial" || module.unstable_prefetch === "partial";
+}
+
+/**
+ * Whether the route uses Partial Prefetching: `partialPrefetching` in
+ * next.config, or a segment exporting `prefetch = "partial"`, a parallel
+ * slot's included (Next.js's getPrefetchingModeForPage, app-render.tsx:
+ * 5452-5470, and anySegmentHasPartialPrefetchingEnabled,
+ * instant-validation/instant-config.tsx:54-78, v16.4.6).
+ */
+export function usesPartialPrefetching(route: AppPageDispatchRoute): boolean {
+  return (
+    String(process.env.__VINEXT_PARTIAL_PREFETCHING) === "true" ||
+    route.layouts.some(hasPartialPrefetchingConfig) ||
+    hasPartialPrefetchingConfig(route.page) ||
+    Object.values(route.slots ?? {}).some(
+      (slot) =>
+        hasPartialPrefetchingConfig(slot.layout) ||
+        (slot.configLayouts ?? []).some(hasPartialPrefetchingConfig) ||
+        hasPartialPrefetchingConfig(slot.page ?? slot.default),
+    )
+  );
+}
+
 /**
  * The fallback shell a path the build didn't generate falls under: its
  * fallback params, and the generated params it was derived from.
@@ -3316,6 +3342,17 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         paramMatchingAdmission?.paramMatching ?? null,
       )
     : [];
+  // A Partial Prefetching route's staged render embeds a runtime prefetch of
+  // the page (Next.js's `p`, app-render.tsx:1010-1071, v16.4.6), rendered
+  // through NavigationRuntime once the navigation is past its stages, so the
+  // client caches what it can reuse without another request.
+  const partialPrefetching = stagesNavigation && usesPartialPrefetching(route);
+  const renderEmbeddedRuntimePrefetch = partialPrefetching
+    ? async () => {
+        const { serveAppPageRuntimePrefetch } = await loadAppPageStaticShellPrefetch();
+        return serveAppPageRuntimePrefetch(options, isDraftMode, "navigation");
+      }
+    : undefined;
   if (staticGeneration !== undefined) {
     getCdnCacheAdapter().captureStaticGeneration?.(
       staticGeneration === "static" && !isStreamedDynamicRscRequest,
@@ -3383,6 +3420,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isDynamicRscRequest: isStreamedDynamicRscRequest,
     stagesNavigation,
     stagedFallbackParamNames,
+    partialPrefetching,
+    renderEmbeddedRuntimePrefetch,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.

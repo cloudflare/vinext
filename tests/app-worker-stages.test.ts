@@ -21,6 +21,7 @@ import {
 } from "../packages/vinext/src/server/headers.js";
 import { markFrameworkLinkHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { setFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
+import { getCloudflareContext } from "../packages/cloudflare/src/context.js";
 
 const stages = vi.hoisted(() => ({
   ensureHybridPagesApplication: vi.fn(),
@@ -139,6 +140,50 @@ describe("App Worker response stage", () => {
     );
 
     expect(inScope).toBe(true);
+  });
+
+  it("gives a Worker's cache-function replay the bindings and ctx, with no cf", async () => {
+    // OpenNext's getCloudflareContext() works anywhere inside its Worker
+    // (src/api/cloudflare-context.ts); a replay has no request, so no cf.
+    const env = { KV: { name: "kv" } };
+    let seen: unknown = null;
+    stages.invokeCacheFunction.mockImplementation(async () => {
+      const context = getCloudflareContext();
+      seen = {
+        cf: context.cf,
+        env: context.env,
+        hasWaitUntil: typeof context.ctx.waitUntil === "function",
+      };
+    });
+
+    await invokeCacheFunction(
+      { encryptedArgs: "[]", referenceId: "test#cached", rootParams: {}, softTags: [] },
+      env,
+      { hostRuntime: "worker", waitUntil() {}, passThroughOnException() {} },
+      async () => new Response(),
+    );
+
+    expect(seen).toEqual({ cf: undefined, env, hasWaitUntil: true });
+  });
+
+  it("gives a Node host's cache-function replay no Cloudflare context", async () => {
+    let error: unknown = null;
+    stages.invokeCacheFunction.mockImplementation(async () => {
+      try {
+        getCloudflareContext();
+      } catch (caught) {
+        error = caught;
+      }
+    });
+
+    await invokeCacheFunction(
+      { encryptedArgs: "[]", referenceId: "test#cached", rootParams: {}, softTags: [] },
+      { KV: {} },
+      { waitUntil() {} },
+      async () => new Response(),
+    );
+
+    expect(String(error)).toContain("outside a Cloudflare Worker request");
   });
 
   it("validates readiness from inside the App response stage", async () => {

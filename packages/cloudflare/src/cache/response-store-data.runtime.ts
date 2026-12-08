@@ -286,6 +286,26 @@ export function deferResponseStoreAdmission(
   return new Response(foreground, response);
 }
 
+/**
+ * Drop the page responses the gateway stores under a Pages page's path tag,
+ * once `res.revalidate()` regenerated the page. A Pages page lives in the
+ * Store only as those responses (the response-stage adapter keeps no page
+ * entry of its own), so the next request renders the page again and stores
+ * it, as Next.js serves the page its revalidation stored. The purge is hard,
+ * edge copies included: a stale-while-revalidate refresh would let an edge
+ * copy serve the page the revalidation replaced.
+ */
+export async function purgeResponseStorePageResponses(tag: string): Promise<void> {
+  if (!responseStore) {
+    throw new Error(
+      "[vinext] The Workers Response Store adapter must run through its generated Cloudflare worker entry.",
+    );
+  }
+  await responseStore.purge({
+    tags: [encodeCloudflareCacheTag(tag)],
+  } satisfies ResponseStorePurgeOptions);
+}
+
 /** Keeps work a regeneration hands to waitUntil inside the regeneration. */
 export function trackResponseStoreRegenerationWork(work: Promise<unknown>): void {
   regenerationStorage.getStore()?.sideWrites.push(

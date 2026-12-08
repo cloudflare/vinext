@@ -17,6 +17,8 @@
  */
 
 import fs from "node:fs";
+import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { toSlash } from "pathslash";
 import { parseSync } from "vite";
 import type { ESTree } from "vite";
@@ -962,6 +964,10 @@ export type ReportPageInfo = {
   initialCacheControl?: ReportCacheControl;
   /** The concrete paths the build generated for the page, in its order. */
   ssgPageRoutes: string[] | null;
+  /** Milliseconds the page's own prerender took. */
+  pageDuration?: number;
+  /** Milliseconds each of `ssgPageRoutes` took to prerender, in its order. */
+  ssgPageDurations?: number[];
 };
 
 export type RouteRow = {
@@ -1236,17 +1242,206 @@ function classifyAppRouteFromSource(
 }
 
 /**
- * Next.js renders a Pages page without data fetching statically
- * (Automatic Static Optimization) unless it has getInitialProps.
+ * Whether a Pages Router module's default export has a `getInitialProps` of
+ * its own, which Next.js reads off the built module: a page with one isn't
+ * statically optimized (build/utils.ts `isPageStatic`), and an `_app` or
+ * `_error` with one makes every page dynamic (`hasCustomGetInitialProps`,
+ * build/utils.ts:1211-1242, which compares it with the `origGetInitialProps`
+ * that `next/app` and `next/error` define, so a component that only inherits
+ * theirs has none of its own).
+ *
+ * Read from the source: a static `getInitialProps` on the exported class, an
+ * assignment to the exported component's `getInitialProps`, or either in the
+ * module a relative import or re-export of it comes from. A higher-order
+ * component's call, like `appWithTranslation(MyApp)`, is followed to the
+ * component it wraps, whose statics it hoists.
  */
-function hasGetInitialPropsAssignment(code: string): boolean {
-  return /\.\s*getInitialProps\s*=/.test(code) || hasNamedExport(code, "getInitialProps");
+export function definesOwnGetInitialProps(
+  filePath: string,
+  visited: Set<string> = new Set(),
+): boolean {
+  if (visited.has(filePath)) return false;
+  visited.add(filePath);
+  const code = readSource(filePath);
+  const program = code === null ? null : parseRouteModule(code);
+  if (!program) return false;
+
+  const targets = collectDefaultExportTargets(program);
+  if (targets.classes.some(classDefinesGetInitialProps)) return true;
+
+  let found = false;
+  forEachNode(program, (node) => {
+    if (found) return;
+    if (node.type === "AssignmentExpression") {
+      const left = node.left;
+      found =
+        isLooseNode(left) &&
+        left.type === "MemberExpression" &&
+        memberPropertyName(left) === "getInitialProps" &&
+        isLooseNode(left.object) &&
+        left.object.type === "Identifier" &&
+        typeof left.object.name === "string" &&
+        targets.names.has(left.object.name);
+    } else if (node.type === "ClassDeclaration") {
+      found = targets.names.has(looseName(node.id) ?? "") && classDefinesGetInitialProps(node);
+    } else if (node.type === "VariableDeclarator") {
+      found =
+        targets.names.has(looseName(node.id) ?? "") &&
+        isLooseNode(node.init) &&
+        node.init.type === "ClassExpression" &&
+        classDefinesGetInitialProps(node.init);
+    }
+  });
+  if (found) return true;
+
+  const followed = [...targets.reexports];
+  for (const node of program.body) {
+    if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+    for (const specifier of node.specifiers) {
+      if (specifier.type === "ImportDefaultSpecifier" && targets.names.has(specifier.local.name)) {
+        followed.push(node.source.value);
+      }
+    }
+  }
+  return followed.some((specifier) => {
+    const resolved = resolveRelativeModule(filePath, specifier);
+    return resolved !== null && definesOwnGetInitialProps(resolved, visited);
+  });
+}
+
+type LooseNode = { type: string; [key: string]: unknown };
+
+function isLooseNode(value: unknown): value is LooseNode {
+  return (
+    typeof value === "object" && value !== null && "type" in value && typeof value.type === "string"
+  );
+}
+
+/** Visits every node of an AST, depth first. */
+function forEachNode(value: unknown, visit: (node: LooseNode) => void): void {
+  if (Array.isArray(value)) {
+    for (const child of value) forEachNode(child, visit);
+    return;
+  }
+  if (!isLooseNode(value)) return;
+  visit(value);
+  for (const [key, child] of Object.entries(value)) {
+    if (key !== "type" && typeof child === "object" && child !== null) forEachNode(child, visit);
+  }
+}
+
+/** An Identifier's name, or a string Literal's value. */
+function looseName(value: unknown): string | null {
+  if (!isLooseNode(value)) return null;
+  if (value.type === "Identifier" && typeof value.name === "string") return value.name;
+  if (value.type === "Literal" && typeof value.value === "string") return value.value;
+  return null;
+}
+
+/** `a.name` or `a["name"]`, never `a[name]`, whose name is a variable's. */
+function memberPropertyName(member: LooseNode): string | null {
+  const property = member.property;
+  if (!isLooseNode(property)) return null;
+  if (member.computed === true) return property.type === "Literal" ? looseName(property) : null;
+  return property.type === "Identifier" ? looseName(property) : null;
+}
+
+function classDefinesGetInitialProps(classNode: LooseNode): boolean {
+  const body = classNode.body;
+  if (!isLooseNode(body) || !Array.isArray(body.body)) return false;
+  return body.body.some(
+    (member) =>
+      isLooseNode(member) &&
+      (member.type === "MethodDefinition" || member.type === "PropertyDefinition") &&
+      member.static === true &&
+      member.computed !== true &&
+      looseName(member.key) === "getInitialProps",
+  );
+}
+
+type DefaultExportTargets = {
+  /** Local bindings the default export is, or wraps. */
+  names: Set<string>;
+  /** Classes declared in the default export itself. */
+  classes: LooseNode[];
+  /** Modules whose default export is re-exported as this one's. */
+  reexports: string[];
+};
+
+function collectDefaultExportTargets(program: Program): DefaultExportTargets {
+  const targets: DefaultExportTargets = { names: new Set(), classes: [], reexports: [] };
+  const addExpression = (expression: unknown): void => {
+    if (!isLooseNode(expression)) return;
+    switch (expression.type) {
+      case "Identifier":
+        if (typeof expression.name === "string") targets.names.add(expression.name);
+        return;
+      case "ClassDeclaration":
+      case "ClassExpression": {
+        targets.classes.push(expression);
+        const name = looseName(expression.id);
+        if (name !== null) targets.names.add(name);
+        return;
+      }
+      case "FunctionDeclaration":
+      case "FunctionExpression": {
+        const name = looseName(expression.id);
+        if (name !== null) targets.names.add(name);
+        return;
+      }
+      case "CallExpression":
+        // A higher-order component hoists the statics of the one it wraps.
+        if (Array.isArray(expression.arguments)) expression.arguments.forEach(addExpression);
+        return;
+      case "ParenthesizedExpression":
+      case "TSAsExpression":
+      case "TSSatisfiesExpression":
+      case "TSNonNullExpression":
+        addExpression(expression.expression);
+        return;
+    }
+  };
+  for (const node of program.body) {
+    if (node.type === "ExportDefaultDeclaration") {
+      addExpression(node.declaration);
+    } else if (node.type === "ExportNamedDeclaration" && node.exportKind !== "type") {
+      for (const specifier of node.specifiers) {
+        if (moduleExportNameValue(specifier.exported) !== "default") continue;
+        const local = moduleExportNameValue(specifier.local);
+        if (node.source) {
+          if (local === "default") targets.reexports.push(node.source.value);
+        } else if (local !== null) {
+          targets.names.add(local);
+        }
+      }
+    }
+  }
+  return targets;
+}
+
+const MODULE_EXTENSIONS = [".tsx", ".ts", ".jsx", ".js", ".mjs", ".mts", ".cjs", ".cts"];
+
+/** A relative import's file, as the bundler resolves it; `null` for a package. */
+function resolveRelativeModule(fromFile: string, specifier: string): string | null {
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) return null;
+  const base = path.resolve(path.dirname(fromFile), specifier);
+  const candidates = [
+    base,
+    ...MODULE_EXTENSIONS.map((extension) => base + extension),
+    ...MODULE_EXTENSIONS.map((extension) => path.join(base, `index${extension}`)),
+  ];
+  return (
+    candidates.find((candidate) =>
+      fs.statSync(candidate, { throwIfNoEntry: false })?.isFile(),
+    ) ?? null
+  );
 }
 
 function classifyPagesReportRoute(
   route: Route,
   results: RouteResults | undefined,
   expireTime: number,
+  customAppGetInitialProps: boolean,
 ): Omit<RouteRow, "page"> {
   const info = emptyPageInfo(false);
   const code = readSource(route.filePath);
@@ -1255,13 +1450,20 @@ function classifyPagesReportRoute(
     classification.type === "api" ||
     classification.type === "ssr" ||
     isEdgeRuntimeSource(code) ||
-    (code !== null && hasGetInitialPropsAssignment(code)) ||
+    definesOwnGetInitialProps(route.filePath) ||
     results?.errored === true
   ) {
     return { info };
   }
+  // Each path's render time, which Next.js's export records by path
+  // (build/index.ts:4324-4341 sets `pageDuration` and `ssgPageDurations`).
+  const ownDuration = results?.rendered.find((rendered) => rendered.path === undefined)?.duration;
   if (!classification.hasStaticProps) {
+    // An `_app` with getInitialProps opts every page without getStaticProps
+    // out of Automatic Static Optimization (build/index.ts:2838-2844).
+    if (customAppGetInitialProps) return { info };
     info.isStatic = true;
+    info.pageDuration = ownDuration;
     return { info };
   }
   info.isSSG = true;
@@ -1274,14 +1476,17 @@ function classifyPagesReportRoute(
     info.initialCacheControl = own
       ? toReportCacheControl(own.revalidate, own.expire, expireTime)
       : fallbackCacheControl;
+    info.pageDuration = ownDuration;
     return { info };
   }
   const pathInfos = new Map<string, ReportPageInfo>();
   const ssgPageRoutes: string[] = [];
+  const ssgPageDurations: number[] = [];
   for (const rendered of results?.rendered ?? []) {
     if (rendered.path === undefined || rendered.path === route.pattern) continue;
     if (ssgPageRoutes.includes(rendered.path)) continue;
     ssgPageRoutes.push(rendered.path);
+    ssgPageDurations.push(rendered.duration ?? 0);
     const initialCacheControl = toReportCacheControl(
       rendered.revalidate,
       rendered.expire,
@@ -1292,6 +1497,8 @@ function classifyPagesReportRoute(
   }
   info.initialCacheControl ??= fallbackCacheControl;
   info.ssgPageRoutes = ssgPageRoutes;
+  if (ssgPageRoutes.length > 0) info.ssgPageDurations = ssgPageDurations;
+  info.pageDuration = ownDuration;
   return { info, pathInfos };
 }
 
@@ -1318,6 +1525,10 @@ export function buildReportRows(options: {
   hasCustomApp?: boolean;
   /** No App Router, so Next.js lists the Pages Router's `/404`. */
   listsPages404?: boolean;
+  /** The custom `_app` has its own getInitialProps (`definesOwnGetInitialProps`). */
+  customAppGetInitialProps?: boolean;
+  /** A custom `_error` has its own getInitialProps, so it isn't static. */
+  customErrorGetInitialProps?: boolean;
 }): RouteRow[] {
   const expireTime = options.expireTime ?? DEFAULT_EXPIRE_TIME;
   const grouped = groupPrerenderResults(options.prerenderResult);
@@ -1327,7 +1538,12 @@ export function buildReportRows(options: {
   for (const route of options.pageRoutes ?? []) {
     rows.push({
       page: patternToNextFormat(route.pattern),
-      ...classifyPagesReportRoute(route, grouped.get(`pages\0${route.pattern}`), expireTime),
+      ...classifyPagesReportRoute(
+        route,
+        grouped.get(`pages\0${route.pattern}`),
+        expireTime,
+        options.customAppGetInitialProps === true,
+      ),
     });
   }
   for (const route of options.apiRoutes ?? []) {
@@ -1354,6 +1570,19 @@ export function buildReportRows(options: {
     rows.push(staticBuiltIn("/404"));
   }
   if (options.hasCustomApp && options.pageRoutes) rows.push(staticBuiltIn("/_app"));
+  if (options.pageRoutes) {
+    // Next.js's tree view lists `/404` static only when the 404 page can be:
+    // an `_app` with getInitialProps can wrap it, and an `_error` with one
+    // renders it unless `pages/404` exists (build/index.ts:3079-3082
+    // `useStaticPages404`, applied in build/utils.ts:533-536).
+    const hasPages404 = options.pageRoutes.some((route) => route.pattern === "/404");
+    const useStaticPages404 =
+      options.customAppGetInitialProps !== true &&
+      (options.customErrorGetInitialProps !== true || hasPages404);
+    for (const row of rows) {
+      if (row.page === "/404") row.info = { ...row.info, isStatic: useStaticPages404 };
+    }
+  }
 
   // Next.js sorts each tree by page path (build/utils.ts filterAndSortList).
   rows.sort((a, b) => a.page.localeCompare(b.page));

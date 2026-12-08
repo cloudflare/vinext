@@ -17,9 +17,10 @@ import { getCloudflarePlatform, runWithCloudflarePlatform } from "vinext/shims/r
  * (`restoreResponseStageRequest` in @vinext/cloudflare's cdn-adapter.worker).
  * A nested scope whose request carries no `cf`, such as an in-process
  * response stage given a rebuilt request, keeps the enclosing scope's.
+ * Work without a request passes `undefined`: it gets the bindings and no `cf`.
  */
 export function withCloudflarePlatform<T>(
-  request: Request,
+  request: Request | undefined,
   env: unknown,
   ctx: object | undefined,
   run: () => T,
@@ -32,6 +33,8 @@ export function withCloudflarePlatform<T>(
     {
       env,
       get cf() {
+        // Work without a request, such as a "use cache" replay, has no `cf`.
+        if (request === undefined) return undefined;
         const cf = (request as { cf?: unknown }).cf;
         return cf === undefined ? enclosing?.cf : cf;
       },

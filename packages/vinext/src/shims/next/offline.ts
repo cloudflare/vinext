@@ -11,7 +11,11 @@
  * (test/e2e/app-dir/app-esm-js/index.test.ts:61, "default namespace-default").
  */
 
-import { OfflineProvider, dispatchOfflineChange, useOffline } from "../internal/offline-provider.js";
+import {
+  OfflineProvider,
+  dispatchOfflineChange,
+  useOffline,
+} from "../internal/offline-provider.js";
 
 export { OfflineProvider, dispatchOfflineChange, useOffline };
 

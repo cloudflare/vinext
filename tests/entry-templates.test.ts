@@ -4525,10 +4525,12 @@ describe("Pages Router entry template", () => {
       expect(code).toContain(
         'const pageProps = rawPageProps && typeof rawPageProps === "object" ? rawPageProps : {};',
       );
-      expect(code).toContain("import Router, {");
+      // next/router is the public facade: the entry's hooks ride on its
+      // default, the module instance the app's own next/router imports share.
+      expect(code).toContain('import Router from "next/router";');
       expect(code).toContain("wrapWithRouterContext,");
       expect(code).toContain("_initializePagesRouterReadyFromNextData,");
-      expect(code).toContain('} from "next/router";');
+      expect(code).toContain('} = Router[Symbol.for("vinext.pagesClientEntryHooks")];');
       expect(code).toContain("_initializePagesRouterReadyFromNextData(nextData);");
       expect(code).toContain("router: Router,");
       expect(code).not.toContain("pageProps: rawPageProps,");

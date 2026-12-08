@@ -12200,10 +12200,14 @@ describe("Pages Router response lifecycle", () => {
       let callbackRan = false;
       const runner = {
         async import(id: string) {
-          if (id === "vinext/head-state" || id === "vinext/router-state" || id === "next/dynamic") {
+          if (
+            id === "vinext/head-state" ||
+            id === "vinext/router-state" ||
+            id === "vinext/shims/dynamic"
+          ) {
             return {};
           }
-          if (id === "next/router") {
+          if (id === "vinext/shims/router") {
             return {
               default: {},
               setSSRContext() {},

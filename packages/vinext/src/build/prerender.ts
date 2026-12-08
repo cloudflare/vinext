@@ -311,6 +311,12 @@ export type PrerenderRouteResult =
       routeSegments?: string[];
       /** Set to true when this is a PPR fallback shell. */
       fallback?: boolean;
+      /**
+       * Milliseconds this path took to render and write, which the build
+       * report prints as Next.js does (export/worker.ts times each page from
+       * before its render to after its files are written).
+       */
+      duration?: number;
       /** Build-time segment prefetch hints (the route's first measured path wins). */
       prefetchHints?: TreePrefetch;
       /** The per-segment prefetch responses written for this path. */
@@ -1454,6 +1460,9 @@ export async function prerenderPages({
       concurrency,
       async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
         let result: PrerenderRouteResult;
+        // Next.js's export worker times each page from before its render to
+        // after its files are written (export/worker.ts, `Date.now() - start`).
+        const start = Date.now();
         try {
           const response = await renderPage(urlPath);
           // Only the page render for this exact URL confirms "0". Rewrites to other
@@ -1571,6 +1580,7 @@ export async function prerenderPages({
                   headers: { location: response.headers.get("location") ?? "/" },
                 }
               : {}),
+            duration: Date.now() - start,
           };
         } catch (e) {
           recordRenderError(e);

@@ -30,6 +30,9 @@ import { RenderStage } from "./staged-rendering.js";
 import { workUnitAsyncStorage } from "./work-unit-async-storage.js";
 import { getWorkStoreRoute, isInsideWorkStoreScope } from "./work-store-scope.js";
 
+/** See untracked-clock.ts, which reads the clock `installDate` keeps here. */
+export { untrackedDateNow } from "./untracked-clock.js";
+
 export type SyncIOApiType = "time" | "random" | "crypto";
 
 const SYNC_IO_DOCS: Record<SyncIOApiType, string> = {
@@ -106,6 +109,32 @@ const untrackedAls = getOrCreateAls<true>("vinext.syncIO.untracked.als");
 /** Run framework bookkeeping without reporting its clock or random reads. */
 export function runWithoutSyncIOTracking<T>(fn: () => T): T {
   return untrackedAls.run(true, fn);
+}
+
+const untrackedProxies = new WeakMap<object, object>();
+
+/**
+ * `target` with every method running untracked: a cache handler called
+ * during a render reads the clock for entry ages and revalidation times,
+ * which isn't the page's sync IO. Next.js's own handlers read
+ * `performance.timeOrigin + performance.now()` for the same reason.
+ */
+export function withoutSyncIOTracking<T extends object>(target: T): T {
+  const existing = untrackedProxies.get(target);
+  if (existing) return existing as T;
+  const proxy = new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver);
+      if (typeof value !== "function") return value;
+      return function (this: unknown, ...args: unknown[]) {
+        return untrackedAls.run(true, () =>
+          Reflect.apply(value, this === proxy ? object : this, args),
+        );
+      };
+    },
+  });
+  untrackedProxies.set(target, proxy);
+  return proxy;
 }
 
 /**
@@ -209,13 +238,6 @@ type SyncIOGlobals = {
 };
 const syncIOGlobals = globalThis as unknown as SyncIOGlobals;
 
-/**
- * `Date.now()` without sync IO tracking, for framework bookkeeping (entry
- * timestamps, revalidation times). Captured before the extension installs.
- */
-export function untrackedDateNow(): number {
-  return (syncIOGlobals[UNTRACKED_CLOCK_KEY] ?? Date.now)();
-}
 
 function isNodeRuntime(): boolean {
   if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {

@@ -12,7 +12,10 @@ import {
   vi,
 } from "vite-plus/test";
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
-import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
+import {
+  dispatchAppPage,
+  selectStagedFallbackParamNames,
+} from "../packages/vinext/src/server/app-page-dispatch.js";
 import { resolveAppPageStaticGeneration } from "../packages/vinext/src/server/app-page-static-generation.js";
 import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
@@ -14061,5 +14064,64 @@ describe("query-free App page ISR entries", () => {
         }
       });
     }
+  });
+});
+
+// Next.js defers a staged render's fallback params, less those that can still
+// be prerendered when the fallback shell may be empty
+// (getStagedFallbackParams, server/request/fallback-params.ts:56-86;
+// build/static-paths/app.ts:437-466 and 557-636).
+describe("selectStagedFallbackParamNames", () => {
+  const routeParamNames = ["locale", "slug"];
+  const staticParams = [{ locale: "en", slug: "hello" }];
+
+  it("keeps a still-prerenderable param in the static stage under a shell a generated path extends", () => {
+    // /en/[slug] may be empty: /en/hello is generated below it, and `slug`
+    // comes from generateStaticParams.
+    expect(
+      selectStagedFallbackParamNames({
+        fallbackParamNames: ["slug"],
+        paramMatching: null,
+        params: { locale: "en", slug: "new-post" },
+        routeParamNames,
+        staticParams,
+      }),
+    ).toEqual([]);
+  });
+
+  it("defers every fallback param when the shell must not be empty", () => {
+    // Nothing generated under /fr, so /fr/[slug] is a leaf shell.
+    expect(
+      selectStagedFallbackParamNames({
+        fallbackParamNames: ["locale", "slug"],
+        paramMatching: null,
+        params: { locale: "fr", slug: "x" },
+        routeParamNames,
+        staticParams: [],
+      }),
+    ).toEqual(["locale", "slug"]);
+    // The shell starting at an explicit `fallback` boundary validates it.
+    expect(
+      selectStagedFallbackParamNames({
+        fallbackParamNames: ["slug"],
+        paramMatching: { slug: "fallback" },
+        params: { locale: "en", slug: "new-post" },
+        routeParamNames,
+        staticParams,
+      }),
+    ).toEqual(["slug"]);
+  });
+
+  it("defers a param nothing can prerender", () => {
+    // `slug` has no generated values and no prerenderable policy.
+    expect(
+      selectStagedFallbackParamNames({
+        fallbackParamNames: ["slug"],
+        paramMatching: null,
+        params: { locale: "en", slug: "new-post" },
+        routeParamNames,
+        staticParams: [{ locale: "en" }],
+      }),
+    ).toEqual(["slug"]);
   });
 });

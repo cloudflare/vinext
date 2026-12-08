@@ -4,6 +4,7 @@ import { getHeadersAccessPhase, isInsideAnyCacheScope } from "./internal/headers
 import { isRouteCacheabilityProbe } from "./cacheability-classification.js";
 import { getPprFallbackShellState } from "./ppr-fallback-shell.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import { untrackedDateNow } from "./internal/untracked-clock.js";
 import type { ResumeDataCache } from "./resume-data-cache.js";
 import {
   getRequestContext,
@@ -195,7 +196,7 @@ export function _getResumeDataCacheCollector(): ResumeDataCache | null {
  */
 export function _markPendingRevalidatedTag(tag: string): void {
   if (!hasRequestScopedCacheState()) return;
-  getCacheState().pendingRevalidatedTags.set(tag, Date.now());
+  getCacheState().pendingRevalidatedTags.set(tag, untrackedDateNow());
 }
 
 /**
@@ -250,7 +251,8 @@ export function _isRevalidatedAfter(
  * @internal
  */
 export function _nextCacheEntryTimestamp(): number {
-  const now = Date.now();
+  // Framework bookkeeping, not the page's sync IO.
+  const now = untrackedDateNow();
   if (!hasRequestScopedCacheState()) return now;
   let latest = -Infinity;
   for (const revalidatedAt of getCacheState().pendingRevalidatedTags.values()) {

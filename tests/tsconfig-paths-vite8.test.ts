@@ -333,8 +333,82 @@ describe("Vite tsconfig paths support", () => {
 
     expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
     expect(resolvedConfig?.resolve?.tsconfigPaths).toBe(true);
+    // The config leaves useDefineForClassFields unset, so Vite gets the
+    // wrapper that extends it with Next.js's class-field default.
+    const wrapper = toSlash(path.join(fs.realpathSync(root), ".vinext", "tsconfig.json"));
+    expect(resolvedConfig?.tsconfig).toBe(wrapper);
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.app.json",
+      compilerOptions: { useDefineForClassFields: false },
+    });
+  });
+
+  // Next.js compiles every file with the project config (Turbopack's
+  // TsConfigHandling::Fixed), so even the default tsconfig.json is passed and
+  // Vite does not pick the nearest tsconfig per file.
+  it("passes the default tsconfig.json as Vite's tsconfig", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { useDefineForClassFields: true } }),
+    );
+
+    const plugins = vinext({ appDir: root });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    // An explicit useDefineForClassFields needs no wrapper.
     expect(resolvedConfig?.tsconfig).toBe(
-      toSlash(path.join(fs.realpathSync(root), "tsconfig.app.json")),
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.json")),
+    );
+    expect(fs.existsSync(path.join(root, ".vinext", "tsconfig.json"))).toBe(false);
+  });
+
+  it("sets the class-field default through a wrapper when the extends chain leaves it unset", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.base.json"),
+      JSON.stringify({ compilerOptions: { target: "ES2022" } }),
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./tsconfig.base.json", compilerOptions: {} }),
+    );
+
+    const configFor = async () => {
+      const configPlugin = (await findNamedPlugin(vinext({ appDir: root }), "vinext:config")) as {
+        config?: (
+          config: { root: string },
+          env: { command: "serve"; mode: string },
+        ) => Promise<{ tsconfig?: string }>;
+      };
+      return configPlugin.config?.({ root }, { command: "serve", mode: "development" });
+    };
+
+    const wrapper = toSlash(path.join(fs.realpathSync(root), ".vinext", "tsconfig.json"));
+    expect((await configFor())?.tsconfig).toBe(wrapper);
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.json",
+      compilerOptions: { useDefineForClassFields: false },
+    });
+
+    // A value set anywhere in the chain is honoured as is.
+    fs.writeFileSync(
+      path.join(root, "tsconfig.base.json"),
+      JSON.stringify({ compilerOptions: { target: "ES2022", useDefineForClassFields: true } }),
+    );
+    expect((await configFor())?.tsconfig).toBe(
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.json")),
     );
   });
 

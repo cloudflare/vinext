@@ -22,6 +22,7 @@ import { assembleFromSegmentCache } from "./app-segment-assemble.js";
 import {
   createSegmentLookupPath,
   getSegmentCache,
+  isPrefetchDisabledSegment,
   listRouteSegmentRequestKeys,
   placeAppElement,
   readAppElementsRouteTree,
@@ -118,7 +119,13 @@ export function createNavigationStateTree(options: {
   // A segment whose data rides with its child has no entry of its own: the
   // cache holds it when it holds the child that carries it.
   const requested = new Set(listRouteSegmentRequestKeys(route.segments));
+  // A segment with prefetching disabled has no entry, and its data rides
+  // with no descendant: only the screen can hold it.
+  const disabled = new Set(
+    route.segments.segments.filter(isPrefetchDisabledSegment).map((segment) => segment.key),
+  );
   const entryKeyAt = (index: number): string | null => {
+    if (disabled.has(keys[index]!)) return null;
     for (let at = index; at < keys.length; at++) if (requested.has(keys[at]!)) return keys[at]!;
     return route.segments!.page;
   };

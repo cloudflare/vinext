@@ -33,7 +33,7 @@ import {
   increaseChunkByteLengths,
   type AdvanceableRenderStage,
 } from "vinext/shims/internal/staged-rendering";
-import { runInSequentialTasks } from "vinext/shims/internal/sequential-tasks";
+import { createAtomicTimerGroup } from "vinext/shims/internal/sequential-tasks";
 import {
   workUnitAsyncStorage,
   type PrerenderStore,
@@ -98,9 +98,85 @@ export type RuntimePrerenderStages = {
   render(renderFlight: () => ReadableStream<Uint8Array>): ReadableStream<Uint8Array>;
 };
 
+/**
+ * The render's pending cache fills. A stage is only released once none is
+ * pending, so a fill slower than a task is counted in the stage that started
+ * it: Next.js's final runtime prerender reads every cache from the resume data
+ * cache its prospective render filled (app-render.tsx:1533-1538, settled by
+ * `cacheSignal.cacheReady()`), so its fills resolve within their stage's task.
+ */
+export type RuntimePrerenderCacheTasks = {
+  hasPending(): boolean;
+  waitForSettled(): Promise<void>;
+};
+
+/**
+ * Run `steps` one per task, as `runInSequentialTasks` does, except that a step
+ * found with cache fills pending waits for them, then the rest run as a new
+ * group. Once the render is aborted, nothing waits.
+ */
+function runStagesAfterCacheFills(
+  steps: Array<() => void>,
+  cacheTasks: RuntimePrerenderCacheTasks | null,
+  abortSignal: AbortSignal | null,
+): Promise<void> {
+  const isAborted = () => abortSignal?.aborted === true;
+  const whenAborted = () =>
+    new Promise<void>((resolve) => {
+      if (!abortSignal) return;
+      if (abortSignal.aborted) resolve();
+      else abortSignal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  return new Promise((resolve, reject) => {
+    let next = 0;
+    const scheduleRest = () => {
+      const schedule = createAtomicTimerGroup();
+      const ids: Array<ReturnType<typeof setTimeout>> = [];
+      let isPaused = false;
+      for (let index = next; index < steps.length; index++) {
+        ids.push(
+          schedule(() => {
+            if (isPaused) return;
+            // The first step starts the render; it has nothing to wait for.
+            if (index > 0 && cacheTasks?.hasPending() && !isAborted()) {
+              isPaused = true;
+              for (const id of ids) clearTimeout(id);
+              next = index;
+              // An abort (the shell gave up on its caches) ends the wait: the
+              // remaining steps then only settle `w` and `a`.
+              Promise.race([cacheTasks.waitForSettled(), whenAborted()]).then(scheduleRest, reject);
+              return;
+            }
+            try {
+              steps[index]!();
+            } catch (error) {
+              isPaused = true;
+              for (const id of ids) clearTimeout(id);
+              reject(error);
+              return;
+            }
+            next = index + 1;
+            if (next === steps.length) resolve();
+          }),
+        );
+      }
+    };
+    if (steps.length === 0) resolve();
+    else scheduleRest();
+  });
+}
+
 export function createRuntimePrerenderStages(
   mode: RuntimePrerenderMode,
   abortSignal: AbortSignal | null,
+  cacheTasks: RuntimePrerenderCacheTasks | null = null,
+  /**
+   * Runs in its own task after the last stage, before the abort, as Next.js
+   * finishes its stale time and vary params accumulators there
+   * (app-render.tsx:1997-2003, v16.4.6): Flight has flushed what the stages
+   * resolved, and what it reads still reaches the payload.
+   */
+  finishAccumulating: (() => void) | null = null,
 ): RuntimePrerenderStages {
   const finalStage = getFinalStageForRuntimePrerenderMode(mode);
   const controller = new StagedRenderingController({
@@ -188,7 +264,8 @@ export function createRuntimePrerenderStages(
         }
       };
 
-      const sequence = runInSequentialTasks(
+      const sequence = runStagesAfterCacheFills(
+        [
         () => {
           controller.advanceStage(RenderStage.ShellStatic);
           const stream = workUnitAsyncStorage.run(store, renderFlight);
@@ -213,6 +290,10 @@ export function createRuntimePrerenderStages(
           );
         },
         () => advance(RenderStage.NavigationRuntime),
+        ...(finishAccumulating ? [finishAccumulating] : []),
+        ],
+        cacheTasks,
+        abortSignal,
       );
       sequence.catch(settleUnmeasured);
 

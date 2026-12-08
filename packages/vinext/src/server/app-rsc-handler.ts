@@ -177,6 +177,7 @@ import {
   type ImageConfig,
 } from "./image-optimization.js";
 import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
+import { collectPrerenderAfterTasks } from "./prerender-after-tasks.js";
 import { buildPostMwRequestContext } from "./app-post-middleware-context.js";
 import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
@@ -4653,6 +4654,10 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
       unstableCacheRevalidation: "background",
     });
+    // A build prerender runs the page's after() tasks and waits for them, as
+    // Next.js's export worker does (prerender-after-tasks.ts).
+    const prerenderAfterTasks =
+      process.env.VINEXT_PRERENDER === "1" ? collectPrerenderAfterTasks(requestContext) : null;
     let interceptionResponseUncacheable = false;
 
     const responsePromise = runWithRequestContext(requestContext, () =>
@@ -4738,6 +4743,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       await closeAfterResponse(requestContext);
       throw error;
     }
+    if (prerenderAfterTasks) response = await prerenderAfterTasks.finish(response);
     const closedResponse = closeAfterResponseWithBody(response, requestContext);
     // Middleware keeps x-middleware-set-cookie for this render's cookie reads.
     // The client response carries the same mutations only as Set-Cookie.

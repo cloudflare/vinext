@@ -20,7 +20,11 @@ import {
   workUnitAsyncStorage,
   type RequestStore,
 } from "vinext/shims/internal/work-unit-async-storage";
-import { getPprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
+import {
+  getPprFallbackShellState,
+  waitForPprFallbackShellCacheTasks,
+  type PprFallbackShellState,
+} from "vinext/shims/ppr-fallback-shell";
 import { _getResumeDataCacheCollector } from "vinext/shims/cache-request-state";
 import { stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -28,10 +32,14 @@ import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { AppElementsWire, isAppElementsRecord, type AppOutgoingElements } from "./app-elements.js";
 import {
+  APP_RUNTIME_PREFETCH_KEY,
   APP_SHELL_BYTE_LENGTH_KEY,
   APP_SHELL_USED_SESSION_DATA_KEY,
+  APP_STALE_TIME_KEY,
   APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+  APP_VARY_PARAMS_KEY,
 } from "./app-elements-wire.js";
+import { resolveStaticStaleTimeSeconds } from "./app-page-cache.js";
 import {
   createRuntimePrerenderStages,
   getRuntimePrerenderMode,
@@ -87,7 +95,11 @@ import {
   type AppPagePprShellResume,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
-import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
+import {
+  APP_RSC_RENDER_MODE_NAVIGATION,
+  VINEXT_STATIC_SHELL_HEADER,
+  type AppRscRenderMode,
+} from "./app-rsc-render-mode.js";
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import {
   createArtifactCompatibilityEnvelope,
@@ -127,7 +139,10 @@ import {
   createPrerenderRenderErrorTracker,
   markPrerenderRenderError,
 } from "./prerender-render-error.js";
-import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
+import {
+  appendRscCompletionMetadata,
+  extractRscCompletionMetadata,
+} from "./rsc-completion-metadata.js";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
@@ -277,6 +292,17 @@ type RenderAppPageLifecycleOptionsBase = {
    * those the build left to the route's fallback shell for this path.
    */
   stagedFallbackParamNames?: readonly string[];
+  /**
+   * The route uses Partial Prefetching (Next.js's PrefetchingMode.Partial):
+   * sync IO is allowed in the Dynamic stage alone (getSyncIOMode,
+   * app-render.tsx:5472-5479, v16.4.6).
+   */
+  partialPrefetching?: boolean;
+  /**
+   * The page's runtime prefetch, rendered through NavigationRuntime, that a
+   * staged render embeds as Next.js's `p`. Null when it can't be rendered.
+   */
+  renderEmbeddedRuntimePrefetch?: () => Promise<Response | null>;
   /** PPR routes send every RSC response as a 200. */
   isRoutePPREnabled?: boolean;
   isSpeculativePrerender?: boolean;
@@ -687,6 +713,82 @@ function wrapRscResponseForDevErrorReporting(
 }
 
 /**
+ * Write a runtime prefetch into a navigation's `p` stream, as Next.js's
+ * spawnRuntimePrefetchWithFilledCaches (app-render.tsx:1139-1191, v16.4.6):
+ * a first byte marking the payload partial (`~`) or complete (`#`), as the
+ * client's stripIsPartialByte reads it, then its Flight bytes, without
+ * vinext's completion framing. A render that fails, or can't run, closes the
+ * stream empty, which the client takes as nothing to cache.
+ */
+async function writeEmbeddedRuntimePrefetch(
+  writable: WritableStream<Uint8Array>,
+  renderRuntimePrefetch: () => Promise<Response | null>,
+): Promise<void> {
+  const writer = writable.getWriter();
+  try {
+    const response = await renderRuntimePrefetch();
+    let payload = response?.status === 200 ? await response.arrayBuffer() : null;
+    if (payload && response?.headers.get(VINEXT_RSC_COMPLETION_METADATA_HEADER) === "1") {
+      payload = extractRscCompletionMetadata(payload).buffer;
+    }
+    if (payload && payload.byteLength > 0) {
+      const isComplete = response?.headers.get(VINEXT_STATIC_SHELL_HEADER) === "complete";
+      const marked = new Uint8Array(payload.byteLength + 1);
+      marked[0] = isComplete ? 0x23 : 0x7e;
+      marked.set(new Uint8Array(payload), 1);
+      await writer.write(marked);
+    }
+  } catch (error) {
+    console.error("[vinext] Embedded runtime prefetch render error:", error);
+  } finally {
+    await writer.close().catch(() => {});
+  }
+}
+
+/**
+ * A runtime prefetch payload's stale time and vary params, as promises Flight
+ * sends once `finish` runs, in the task after the render's last stage
+ * (Next.js's `staleTimeIterable.close()` and `finishAccumulatingVaryParams`,
+ * app-render.tsx:1997-2003, v16.4.6). The vary params are those the render
+ * read, sorted, `?` for search params, as the runtime prefetch's
+ * `X-Vinext-Vary-Params` header lists them. The stale time is the render's
+ * cacheLife stale time, else `staleTimes.static`, as its stale time header.
+ * They settle when the shell aborts too, so Flight never waits on them.
+ */
+function createRuntimePayloadMetadata(
+  state: Pick<PprFallbackShellState, "abortController" | "varyParams">,
+  peekRequestCacheLife: () => Parameters<typeof resolveClientStaleTimeSeconds>[0],
+): {
+  finish: () => void;
+  staleTime: Promise<number>;
+  varyParams: Promise<string[]>;
+} {
+  let resolveStaleTime!: (value: number) => void;
+  let resolveVaryParams!: (value: string[]) => void;
+  const staleTime = new Promise<number>((resolve) => {
+    resolveStaleTime = resolve;
+  });
+  const varyParams = new Promise<string[]>((resolve) => {
+    resolveVaryParams = resolve;
+  });
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    resolveVaryParams([...(state.varyParams ?? [])].sort());
+    resolveStaleTime(
+      Math.floor(
+        resolveClientStaleTimeSeconds(peekRequestCacheLife()) ??
+          resolveStaticStaleTimeSeconds() ??
+          0,
+      ),
+    );
+  };
+  state.abortController.signal.addEventListener("abort", finish, { once: true });
+  return { finish, staleTime, varyParams };
+}
+
+/**
  * A dynamic navigation rendered in stages, as Next.js renders it under
  * `cachedNavigations` (generateStagedDynamicFlightRenderResultNode,
  * app-render.tsx:953-1131, v16.4.6). The render runs in a request work unit
@@ -698,19 +800,32 @@ function wrapRscResponseForDevErrorReporting(
  * Static stage is what the client may cache, so the payload carries its byte
  * count, counted on the Flight bytes before any response framing.
  */
-function createStagedNavigationRender(fallbackParamNames: readonly string[]): {
+function createStagedNavigationRender(
+  fallbackParamNames: readonly string[],
+  partialPrefetching: boolean,
+  renderEmbeddedRuntimePrefetch: (() => Promise<Response | null>) | null,
+): {
   render: (renderFlight: () => ReadableStream<Uint8Array>) => Promise<ReadableStream<Uint8Array>>;
+  runtimePrefetchStream: ReadableStream<Uint8Array> | null;
   shellByteLength: Promise<number | null>;
   staticStageByteLength: Promise<number>;
 } {
   const controller = new StagedRenderingController({
     abortSignal: null,
     abandonController: null,
-    // Next.js's getSyncIOMode outside Partial Prefetching: sync IO ends a
-    // static stage and is allowed after it.
-    syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+    // Next.js's getSyncIOMode (app-render.tsx:5472-5479): outside Partial
+    // Prefetching, sync IO ends a static stage and is allowed after it; with
+    // it, only the Dynamic stage allows it.
+    syncIO: partialPrefetching
+      ? SyncIOMode.AllowedInDynamic
+      : SyncIOMode.AllowedInRuntimeOrDynamic,
     finalStage: null,
   });
+  // Next.js's `p`: Flight sends the stream lazily, so the response stays open
+  // until the runtime prefetch is written into it.
+  const runtimePrefetch = renderEmbeddedRuntimePrefetch
+    ? new TransformStream<Uint8Array, Uint8Array>()
+    : null;
   let resolveStaticStage!: (byteLength: number) => void;
   let resolveShell!: (byteLength: number | null) => void;
   const staticStageByteLength = new Promise<number>((resolve) => {
@@ -720,6 +835,7 @@ function createStagedNavigationRender(fallbackParamNames: readonly string[]): {
     resolveShell = resolve;
   });
   return {
+    runtimePrefetchStream: runtimePrefetch?.readable ?? null,
     shellByteLength,
     staticStageByteLength,
     render(renderFlight) {
@@ -753,7 +869,18 @@ function createStagedNavigationRender(fallbackParamNames: readonly string[]): {
           // (app-render.tsx:1115-1123), so what the static stage scheduled
           // runs before the dynamic stage starts.
           () => {},
-          () => controller.advanceStage(RenderStage.Dynamic),
+          () => {
+            controller.advanceStage(RenderStage.Dynamic);
+            if (runtimePrefetch && renderEmbeddedRuntimePrefetch) {
+              // Its own render runs in its own work unit, not this staged one.
+              workUnitAsyncStorage.exit(() => {
+                void writeEmbeddedRuntimePrefetch(
+                  runtimePrefetch.writable,
+                  renderEmbeddedRuntimePrefetch,
+                );
+              });
+            }
+          },
         );
       });
     },
@@ -904,18 +1031,34 @@ async function renderAppPageLifecycleImpl(
   });
   const stagedNavigation =
     options.stagesNavigation === true && isAppElementsRecord(encodedOutgoingElement)
-      ? createStagedNavigationRender(options.stagedFallbackParamNames ?? [])
+      ? createStagedNavigationRender(
+          options.stagedFallbackParamNames ?? [],
+          options.partialPrefetching === true,
+          options.renderEmbeddedRuntimePrefetch ?? null,
+        )
       : null;
   // A runtime prefetch renders in stages, as Next.js's
   // finalRuntimeServerPrerender (app-render.tsx:1913-2043, v16.4.6), for its
   // `w` and `a`. The shell's abort waits for the final stage.
   const runtimeShellState = options.pprFallbackShellSignal ? getPprFallbackShellState() : null;
+  // Its stale time and vary params travel in the payload too, as Next.js's
+  // `s` and vary params, so a navigation that embeds it (Next.js's `p`) needs
+  // no headers to cache it. They resolve once the stages are done.
+  const runtimePayloadMetadata =
+    runtimeShellState?.isRuntimePrefetch === true
+      ? createRuntimePayloadMetadata(runtimeShellState, () => options.peekRequestCacheLife?.())
+      : null;
   const runtimePrerender =
     runtimeShellState?.isRuntimePrefetch === true &&
     isAppElementsRecord(encodedOutgoingElement)
       ? createRuntimePrerenderStages(
           getRuntimePrerenderMode(runtimeShellState.prefetchStage),
           options.pprFallbackShellReactSignal ?? options.pprFallbackShellSignal ?? null,
+          {
+            hasPending: () => runtimeShellState.pendingCacheTasks > 0,
+            waitForSettled: () => waitForPprFallbackShellCacheTasks(runtimeShellState),
+          },
+          runtimePayloadMetadata?.finish ?? null,
         )
       : null;
   if (runtimeShellState && runtimePrerender) {
@@ -929,6 +1072,9 @@ async function renderAppPageLifecycleImpl(
         ...encodedOutgoingElement,
         [APP_STATIC_STAGE_BYTE_LENGTH_KEY]: stagedNavigation.staticStageByteLength,
         [APP_SHELL_BYTE_LENGTH_KEY]: stagedNavigation.shellByteLength,
+        ...(stagedNavigation.runtimePrefetchStream
+          ? { [APP_RUNTIME_PREFETCH_KEY]: stagedNavigation.runtimePrefetchStream }
+          : {}),
       } as typeof encodedOutgoingElement)
     : runtimePrerender
       ? ({
@@ -936,6 +1082,12 @@ async function renderAppPageLifecycleImpl(
           [APP_SHELL_USED_SESSION_DATA_KEY]: runtimePrerender.shellUsedSessionData,
           ...(runtimePrerender.shellByteLength
             ? { [APP_SHELL_BYTE_LENGTH_KEY]: runtimePrerender.shellByteLength }
+            : {}),
+          ...(runtimePayloadMetadata
+            ? {
+                [APP_STALE_TIME_KEY]: runtimePayloadMetadata.staleTime,
+                [APP_VARY_PARAMS_KEY]: runtimePayloadMetadata.varyParams,
+              }
             : {}),
         } as typeof encodedOutgoingElement)
       : encodedOutgoingElement;

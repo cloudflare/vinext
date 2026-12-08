@@ -54,3 +54,37 @@ export function waitForStagedPrerenderCacheTasks(tasks: StagedPrerenderCacheTask
     tasks.settledWaiters.push(resolve);
   });
 }
+
+function noop(): void {}
+
+/**
+ * Next.js's `createHangingInputAbortSignal` (dynamic-rendering.ts) for a
+ * staged final prerender: a "use cache" function's arguments that are still
+ * encoding once the render reached its final stage never will, so their
+ * encoding is aborted a tick later and the function gets the arguments as
+ * they are. One that awaits a missing argument then hangs until its fill
+ * timeout, which fails the build, as in Next.js.
+ *
+ * Undefined outside a staged final prerender: a prospective render (the
+ * shell's warmup) waits for inputs another cache produces and halts the rest
+ * itself (ppr-fallback-shell.ts, `waitForPprFallbackShellCacheInput`).
+ */
+export function createHangingInputAbortSignal(): AbortSignal | undefined {
+  const store = workUnitAsyncStorage.getStore();
+  if (store?.type !== "prerender" && store?.type !== "prerender-runtime") return undefined;
+  const stagedRendering = store.stagedRendering;
+  if (!stagedRendering || stagedRendering.finalStage === null) return undefined;
+  const controller = new AbortController();
+  // Next.js's scheduleOnNextTick: after the microtasks still pending at the
+  // stage, which may resolve the input, but before the next task.
+  stagedRendering.waitForStage(stagedRendering.finalStage).then(() => {
+    void Promise.resolve().then(() => {
+      if (typeof process !== "undefined" && typeof process.nextTick === "function") {
+        process.nextTick(() => controller.abort());
+      } else {
+        setTimeout(() => controller.abort(), 0);
+      }
+    });
+  }, noop);
+  return controller.signal;
+}

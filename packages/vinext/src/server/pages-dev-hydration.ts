@@ -85,8 +85,13 @@ import ${safeJsonStringify(canonicalLocationPath)};
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";
-import Router, { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer } from "next/router";
+import Router from "next/router";
 import { PagesRouteAnnouncer } from "vinext/route-announcer";
+
+// next/router exports only Next.js's names; the hooks ride on its default
+// (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+const { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer } =
+  Router[Symbol.for("vinext.pagesClientEntryHooks")];
 
 _registerPagesRouteAnnouncer(PagesRouteAnnouncer);
 

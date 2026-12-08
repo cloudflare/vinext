@@ -5,7 +5,8 @@
   },
   "next/head": {
     "shim": "head",
-    "types": "upstream"
+    "types": "upstream",
+    "reactServer": true
   },
   "next/router": {
     "shim": "router",
@@ -25,7 +26,8 @@
   },
   "next/dynamic": {
     "shim": "dynamic",
-    "types": "upstream"
+    "types": "upstream",
+    "reactServer": true
   },
   "next/app": {
     "shim": "app",
@@ -41,7 +43,8 @@
   },
   "next/script": {
     "shim": "script",
-    "types": "upstream"
+    "types": "upstream",
+    "reactServer": true
   },
   "next/server": {
     "shim": "server",

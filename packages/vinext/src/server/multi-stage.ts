@@ -136,6 +136,22 @@ export type VinextResponseStageDispatchOptions = {
      */
     regenerateFromDispatch?: true;
   };
+  /**
+   * Set on the bypassed dispatch of an authorized Pages on-demand
+   * revalidation (`res.revalidate()`) of a page whose cookie-less GET the
+   * request stage dispatches as shared with a `cacheIdentity`: that GET's
+   * identity, and the props the revalidation renders with are that GET's. A
+   * transport that stores pages may store the regenerated response under it,
+   * as Next.js stores the entry its revalidation renders and serves it from
+   * then on (server/api-utils/node/api-resolver.ts:247, v16.4.6), so the page
+   * renders once. The response is the GET's representation (a revalidation is
+   * a HEAD, whose body the request stage drops after the dispatch). It is not
+   * a cache selector: the dispatch itself is still bypassed.
+   */
+  revalidatedCacheIdentity?: {
+    props: unknown;
+    request: Request;
+  };
 };
 
 export type VinextCacheabilityProbeMode = "probe" | "identity";

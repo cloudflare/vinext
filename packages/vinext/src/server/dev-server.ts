@@ -1024,8 +1024,9 @@ export function createSSRHandler(
         // data-fetching exports. Publishing a partial context here first would
         // be dead work and could expose `navigationIsReady: undefined` (→ true)
         // to any module-eval that reads it, diverging from the prod handler
-        // which always sets readiness before rendering.
-        const routerShim = await importModule(runner, "next/router");
+        // which always sets readiness before rendering. The internal path:
+        // next/router is the public facade, without vinext's SSR hooks.
+        const routerShim = await importModule(runner, "vinext/shims/router");
 
         // Set per-request i18n context for Link component locale
         // prop support during SSR.  Use runner.import to set it on
@@ -1178,7 +1179,7 @@ export function createSSRHandler(
 
         // Load every dynamic() before data fetching, like Next.js's
         // render.tsx, so an AppTree render in getInitialProps sees them loaded.
-        const dynamicShim = await importModule(runner, "next/dynamic");
+        const dynamicShim = await importModule(runner, "vinext/shims/dynamic");
         if (typeof dynamicShim.flushPreloads === "function") {
           await dynamicShim.flushPreloads();
         }
@@ -1759,7 +1760,7 @@ export function createSSRHandler(
         element = scriptLoader.wrap(loadableModules.wrap(element));
 
         // Reset SSR head collector before rendering so <Head> tags are captured
-        const headShim = await importModule(runner, "next/head");
+        const headShim = await importModule(runner, "vinext/shims/head");
         if (typeof headShim.resetSSRHead === "function") {
           headShim.resetSSRHead();
         }
@@ -2193,7 +2194,7 @@ async function renderErrorPage(
         asPath: renderUrl,
       };
       try {
-        errorRouterShim = await importModule(runner, "next/router");
+        errorRouterShim = await importModule(runner, "vinext/shims/router");
         if (typeof errorRouterShim.setSSRContext === "function") {
           errorRouterShim.setSSRContext({
             ...errorRouter,
@@ -2210,7 +2211,7 @@ async function renderErrorPage(
       const loadableModules = createLoadableModuleCollector();
       // And they emit next/script scripts like any other page.
       const scriptLoader = createPagesScriptLoaderCollector();
-      const dynamicShim = await importModule(runner, "next/dynamic");
+      const dynamicShim = await importModule(runner, "vinext/shims/dynamic");
       if (typeof dynamicShim.flushPreloads === "function") {
         await dynamicShim.flushPreloads();
       }
@@ -2334,7 +2335,7 @@ async function renderErrorPage(
       const fillRenderedHtml = (html: string) =>
         fillPagesDynamicIds(html, loadableModules.getDynamicIds(), safeJsonStringify);
       const element = createErrorElement(AppComponent, ErrorComponent);
-      const headShim = await importModule(runner, "next/head");
+      const headShim = await importModule(runner, "vinext/shims/head");
       if (typeof headShim.resetSSRHead === "function") headShim.resetSSRHead();
       const responseHeaders = typeof res.getHeaders === "function" ? res.getHeaders() : undefined;
       const scriptNonce = getScriptNonceFromNodeHeaderSources(req.headers, responseHeaders);

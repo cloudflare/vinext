@@ -6509,6 +6509,61 @@ describe("next/server shim", () => {
     }
   });
 
+  it("cookies() and headers() resolve at ShellRuntime in a runtime prerender, like Next.js", async () => {
+    // Next.js: the `prerender-runtime` case of cookies() and headers()
+    // delays them to `sessionData` (server/request/cookies.ts:91-102,
+    // headers.ts:116-127, v16.4.6), so a runtime prefetch's shell measures
+    // what they unblock (`w`).
+    const { cookies, headers, setHeadersContext } = await import(
+      "../packages/vinext/src/shims/headers.js"
+    );
+    const { RenderStage, StagedRenderingController, SyncIOMode } = await import(
+      "../packages/vinext/src/shims/internal/staged-rendering.js"
+    );
+    const { workUnitAsyncStorage } = await import(
+      "../packages/vinext/src/shims/internal/work-unit-async-storage.js"
+    );
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.PrefetchRuntime,
+    });
+    setHeadersContext({
+      headers: new Headers({ "x-custom": "v" }),
+      cookies: new Map([["session", "s1"]]),
+    });
+    try {
+      const settled: string[] = [];
+      workUnitAsyncStorage.run(
+        {
+          type: "prerender-runtime",
+          renderSignal: new AbortController().signal,
+          stagedRendering: controller,
+        },
+        () => {
+          const h = headers();
+          // Synchronous access isn't staged.
+          expect(h.get("x-custom")).toBe("v");
+          void h.then(() => settled.push("headers"));
+          void cookies().then(() => settled.push("cookies"));
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.Static);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.ShellRuntime);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled.sort()).toEqual(["cookies", "headers"]);
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
   it("connection() interrupts speculative probes before post-connection user code runs", async () => {
     const { runWithConnectionProbe } = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");

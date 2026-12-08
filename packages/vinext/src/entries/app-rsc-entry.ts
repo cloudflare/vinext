@@ -670,7 +670,7 @@ ${
 }
 ${
   hasPagesDir
-    ? `import { getDraftModeCookieHeader } from "next/headers";
+    ? `import { getDraftModeCookieHeader } from "vinext/shims/headers";
 import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry";
 import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
 import { buildRequestHeadersFromMiddlewareResponse as __buildRequestHeadersFromMiddlewareResponse } from ${JSON.stringify(middlewareRequestHeadersPath)};
@@ -1093,11 +1093,11 @@ const renderToReadableStream = createRscRenderer((model, options) =>
 const prerenderToReadableStream = (model, options) =>
   _prerender(model, __withClientReferenceChunks(_createClientManifest()), options);
 import { createElement } from "react";
-import { getNavigationContext as _getNavigationContext } from "next/navigation";
+import { getNavigationContext as _getNavigationContext } from "vinext/shims/navigation.react-server";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { getRequestExecutionContext as __getRequestExecutionContext } from "vinext/shims/request-context";
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(isolateSharedPromisePath)};
-import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "next/headers";
+import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "vinext/shims/headers";
 import { mergeMetadata, resolveModuleMetadata, mergeViewport, resolveModuleViewport } from "vinext/metadata";
 ${
   hasServerActions

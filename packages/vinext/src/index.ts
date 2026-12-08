@@ -370,6 +370,7 @@ import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-
 import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
+import { resolveViteTsconfig } from "./config/vite-tsconfig.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -2226,18 +2227,18 @@ function generateRootParamsModule(rootParamNames: Iterable<string>): string {
 }
 
 /**
- * Shims with a `.react-server.ts` variant for the RSC environment.
- * Maps import specifier → base shim name. In the RSC env, resolveId
- * appends `.react-server`; in other envs it resolves to the base.
+ * Public `next/*` entries with a react-server facade for the RSC environment.
+ * Maps import specifier → shim name. In the RSC env, resolveId resolves
+ * `shims/next/<shim>.react-server`; in other envs, `shims/next/<shim>`.
  *
  * These MUST NOT appear in `nextShimMap` (resolve.alias) because Vite's
  * alias plugin runs before user `enforce:"pre"` plugins — aliases are
  * unoverridable. Keeping them out of the alias lets the resolveId hook
  * control resolution per-environment.
  *
- * To add a new react-server shim:
- *   1. Create `<name>.react-server.ts` in src/shims/
- *   2. Add it to public-shim-map.json with `reactServer: true`.
+ * To add a new react-server facade:
+ *   1. Create `next/<shim>.react-server.ts` in src/shims/
+ *   2. Mark the entry `reactServer: true` in public-shim-map.json.
  */
 type PublicNextShimDefinition = {
   shim: string;
@@ -2246,6 +2247,44 @@ type PublicNextShimDefinition = {
 };
 
 const _publicNextShimMap = publicNextShimMapJson as Record<string, PublicNextShimDefinition>;
+
+/**
+ * Shims whose `next/*` entry resolves to a public facade, `shims/next/<shim>`,
+ * re-exporting only the names Next.js 16.4.6's entry exports at runtime (see
+ * shims/next/navigation.ts). The shim itself stays vinext's runtime module,
+ * imported by its internal path (`vinext/shims/<shim>`). The other entries
+ * have no runtime module in Next.js 16.4.6: next/font/* is compiled away,
+ * next/amp and next/config were removed, and
+ * next/experimental/image-optimizer-transform is vinext's own.
+ */
+const _publicNextFacadeShims = new Set([
+  "app",
+  "cache",
+  "compat-router",
+  "constants",
+  "document",
+  "dynamic",
+  "error",
+  "form",
+  "head",
+  "headers",
+  "image",
+  "legacy-image",
+  "link",
+  "navigation",
+  "offline",
+  "og",
+  "router",
+  "script",
+  "server",
+  "web-vitals",
+]);
+
+/** The module a public `next/*` entry resolves to, relative to the shims dir. */
+function publicNextShimModule(shim: string): string {
+  return _publicNextFacadeShims.has(shim) ? `next/${shim}` : shim;
+}
+
 const _reactServerShims = new Map<string, string>();
 for (const [specifier, definition] of Object.entries(_publicNextShimMap)) {
   if (!definition.reactServer) continue;
@@ -2840,9 +2879,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
   // Resolve shim paths - works both from source (.ts) and built (.js).
   const shimsDir = path.resolve(__dirname, "shims");
-  // resolve.alias target for next/image. The alias keeps every dep optimizer
-  // on the shim; vinext:config sends it to the RSC entry in that environment.
-  const nextImageAliasTarget = toSlash(path.join(shimsDir, "image"));
+  // resolve.alias target for next/image, its public facade. The alias keeps
+  // every dep optimizer on the shim; vinext:config sends it to the RSC entry
+  // in that environment.
+  const nextImageAliasTarget = toSlash(path.join(shimsDir, publicNextShimModule("image")));
   const nextImageAliasTargetRE = new RegExp(
     `^${nextImageAliasTarget.split("/").map(escapeRegExp).join("[\\\\/]")}$`,
   );
@@ -4550,18 +4590,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Vite discovers only tsconfig.json, so any other selected config is
-        // passed as Vite's top-level `tsconfig`, which its native
-        // resolve.tsconfigPaths (paths and baseUrl) and transforms read. An
-        // explicit user `tsconfig` or resolve.tsconfigPaths value remains
-        // untouched. Vite before 8.3 has no `tsconfig` option, so there only
-        // the materialized `paths` aliases apply.
+        // Next.js resolves and compiles every file with the selected config,
+        // while Vite's own discovery picks the nearest tsconfig per file (and
+        // only tsconfig.json). So the selected config is always passed as
+        // Vite's top-level `tsconfig`, which its native resolve.tsconfigPaths
+        // (paths and baseUrl) and transforms read, through a generated wrapper
+        // when Next.js's class-field default must be set (see
+        // resolveViteTsconfig). An explicit user `tsconfig` or
+        // resolve.tsconfigPaths value remains untouched. Vite before 8.3 has
+        // no `tsconfig` option, so there only the materialized `paths`
+        // aliases apply.
         const nextTsconfigForVite =
-          canPassTsconfigToVite &&
-          config.tsconfig === undefined &&
-          nextTsconfig.configPath !== null &&
-          nextTsconfig.configPath !== path.join(root, "tsconfig.json")
-            ? nextTsconfig.configPath
+          canPassTsconfigToVite && config.tsconfig === undefined
+            ? (resolveViteTsconfig(root, nextTsconfig) ?? undefined)
             : undefined;
         // With a configured tsconfigPath and no file to read, Next.js reads no
         // config, while Vite would discover tsconfig.json. Before Vite 8.3,
@@ -4975,6 +5016,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS"] = JSON.stringify(
           nextConfig.cachedNavigations,
         );
+        // next.config `partialPrefetching`, which the server reads to embed a
+        // runtime prefetch in a staged navigation (server/app-page-dispatch.ts
+        // usesPartialPrefetching), as Next.js's renderOpts.partialPrefetching.
+        defines["process.env.__VINEXT_PARTIAL_PREFETCHING"] = JSON.stringify(
+          nextConfig.cacheComponents === true && nextConfig.partialPrefetching === true,
+        );
 
         // User-defined compile-time constants from `compiler.define` in
         // next.config. Applied to BOTH client and server bundles via Vite's
@@ -5024,9 +5071,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 .filter(([, definition]) => !definition.reactServer)
                 .map(([specifier, definition]) => [
                   specifier,
-                  path.join(shimsDir, definition.shim),
+                  path.join(shimsDir, publicNextShimModule(definition.shim)),
                 ]),
             ),
+            // The Pages Router's browser bootstrap. Real Next.js's module reads
+            // `process.env.*` at evaluation, which throws in the browser
+            // (shims/next-client.ts).
+            "next/client": path.join(shimsDir, "next", "client"),
             // Internal next/dist/* paths used by popular libraries
             // (next-intl, @clerk/nextjs, @sentry/nextjs, next-nprogress-bar, etc.)
             "next/dist/shared/lib/app-router-context.shared-runtime": path.join(
@@ -5883,7 +5934,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           resolveId(id: string) {
             const shimBase = _reactServerShims.get(id);
             if (shimBase !== undefined) {
-              return resolveShimModulePath(shimsDir, shimBase);
+              return resolveShimModulePath(shimsDir, publicNextShimModule(shimBase));
             }
           },
         };
@@ -6996,12 +7047,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // Elsewhere that is next/image, so the browser and SSR load one image
           // module. When the user's alias takes next/image, the explicit shim
           // import stays the shim: the alias target may be the importer itself.
+          // next/image is the public facade over the shim (shims/next/image.ts),
+          // so an unoptimized resolution to it continues to the shim the facade
+          // re-exports; a dep optimizer pre-bundle of next/image is kept.
           if (
             cleanId === "vinext/shims/image" &&
             this.environment?.name !== "rsc" &&
             !nextImageAliasedByUser
           ) {
-            return this.resolve("next/image", importer, { skipSelf: true });
+            return this.resolve("next/image", importer, { skipSelf: true }).then(
+              (resolvedNextImage) => {
+                const resolvedFile = stripViteModuleQuery(toSlash(resolvedNextImage?.id ?? ""));
+                if (!nextImageAliasTargetRE.test(resolvedFile.replace(/\.[cm]?[jt]sx?$/, ""))) {
+                  return resolvedNextImage;
+                }
+                return this.resolve(resolveShimModulePath(_shimsDir, "image"), importer, {
+                  ...options,
+                  skipSelf: true,
+                });
+              },
+            );
           }
 
           // Shim paths go through Vite's resolver so dev gives them the same
@@ -7143,10 +7208,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // See https://github.com/cloudflare/vinext/issues/834
           const reactServerShim = _reactServerShims.get(cleanId);
           if (reactServerShim !== undefined) {
-            const shimName =
-              this.environment?.name === "rsc"
-                ? `${reactServerShim}.react-server`
-                : reactServerShim;
+            const facade = publicNextShimModule(reactServerShim);
+            const shimName = this.environment?.name === "rsc" ? `${facade}.react-server` : facade;
             return this.resolve(resolveShimModulePath(_shimsDir, shimName), importer, {
               ...options,
               skipSelf: true,
@@ -7462,9 +7525,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // shim keeps its directive even where the RSC optimizer runs with
             // discovery (Cloudflare dev). The bare vinext/shims/image import
             // gives plugin-rsc a package client reference, like vinext's other
-            // client shims.
+            // client shims. Like shims/next/image.ts, it exports only
+            // next/image's public names.
             return [
-              `export { getImageProps, imageOptimizationUrl } from "vinext/shims/image-props";`,
+              `export { getImageProps } from "vinext/shims/image-props";`,
               `export { default } from "vinext/shims/image";`,
               "",
             ].join("\n");

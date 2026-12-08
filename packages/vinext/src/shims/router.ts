@@ -5250,6 +5250,27 @@ export { markPagesRouterReady as _markPagesRouterReady };
 export { initializePagesRouterReadyFromNextData as _initializePagesRouterReadyFromNextData };
 
 /**
+ * The hooks vinext's Pages client entries (entries/pages-client-entry.ts and
+ * server/pages-dev-hydration.ts) call, carried by `next/router`'s default.
+ *
+ * `next/router` resolves to the public facade (shims/next/router.ts), which
+ * exports only Next.js's names, so the entries can't import these from it.
+ * Importing them from `vinext/shims/router` instead would reach a second
+ * router in a Pages-only dev server with vinext installed: the dep optimizer
+ * pre-bundles the app's `next/*` imports together, while `vinext/*` is
+ * excluded and loads raw. Reading them off the module the app also imports
+ * keeps one router. A symbol key keeps them out of the router's own keys.
+ */
+export const PAGES_CLIENT_ENTRY_HOOKS = Symbol.for("vinext.pagesClientEntryHooks");
+Object.defineProperty(singletonRouter, PAGES_CLIENT_ENTRY_HOOKS, {
+  value: {
+    wrapWithRouterContext,
+    _initializePagesRouterReadyFromNextData: initializePagesRouterReadyFromNextData,
+    _registerPagesRouteAnnouncer,
+  },
+});
+
+/**
  * Constructible named export matching `next/router`'s Router class surface.
  * Vinext owns one browser history runtime, so instances delegate to that
  * shared runtime while preserving the class/static-events API used by apps.

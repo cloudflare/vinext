@@ -59,6 +59,23 @@ export const APP_SHELL_BYTE_LENGTH_KEY = "__shellByteLength";
  * added nothing after it and the whole response is the shell.
  */
 export const APP_SHELL_USED_SESSION_DATA_KEY = "__shellUsedSessionData";
+/**
+ * A Partial Prefetching navigation's embedded runtime prefetch (Next.js's
+ * `p`, app-render.tsx:1010-1071 and 1139-1191, v16.4.6): a stream Flight
+ * sends lazily, whose first byte marks the payload partial (`~`) or complete
+ * (`#`) and whose rest is a runtime prefetch payload rendered through
+ * NavigationRuntime with the caches the navigation filled. It closes empty
+ * when that render fails. Only on a staged navigation of a route that uses
+ * Partial Prefetching.
+ */
+export const APP_RUNTIME_PREFETCH_KEY = "__runtimePrefetch";
+/**
+ * In an embedded runtime prefetch payload: a promise of its stale time in
+ * seconds (Next.js's `s`), and of the params it varies on, sorted, `?` for
+ * search params (Next.js's vary params).
+ */
+export const APP_STALE_TIME_KEY = "__staleTime";
+export const APP_VARY_PARAMS_KEY = "__varyParams";
 export const APP_INTERCEPTION_KEY = "__interception";
 export const APP_INTERCEPTION_CONTEXT_KEY = "__interceptionContext";
 export const APP_LAYOUT_IDS_KEY = "__layoutIds";
