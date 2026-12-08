@@ -226,6 +226,10 @@
       "types": "./dist/utils/project.d.ts",
       "import": "./dist/utils/project.js"
     },
+    "./internal/utils/vite-config-plugin-call": {
+      "types": "./dist/utils/vite-config-plugin-call.d.ts",
+      "import": "./dist/utils/vite-config-plugin-call.js"
+    },
     "./internal/utils/project-wrangler": {
       "types": "./dist/utils/project-wrangler.d.ts",
       "import": "./dist/utils/project-wrangler.js"

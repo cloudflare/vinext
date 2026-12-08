@@ -18,57 +18,38 @@ import { createMemoryPrerenderFiles, type PrerenderFiles } from "./prerender-fil
 export const NITRO_PRERENDER_DIR_KEY = "vinext.nitroPrerenderDir";
 
 /**
- * `Symbol.for` key of the Nitro storage holding the prerender output, on a
- * preset without a filesystem. The build bundles the output as the
- * `vinext-prerender` server assets, and a Nitro plugin records
- * `useStorage("assets:vinext-prerender")` here (build/nitro-prerender-output.ts).
+ * `Symbol.for` key of the prerender output on a preset without a filesystem:
+ * a Nitro plugin the build generates records every file there, base64-encoded
+ * by its relative path (build/nitro-prerender-output.ts).
  */
 export const NITRO_PRERENDER_ASSETS_KEY = "vinext.nitroPrerenderAssets";
-
-/** The part of an unstorage `Storage` the seed reads. */
-type PrerenderAssetsStorage = {
-  getKeys(base?: string): Promise<string[]>;
-  getItemRaw(key: string): Promise<unknown>;
-};
 
 type FetchEntry<Args extends unknown[], Result> = {
   fetch(request: Request, ...args: Args): Result;
 };
-
-let seeding: Promise<void> | null = null;
 
 function readPrerenderDirUrl(): string | null {
   const value: unknown = Reflect.get(globalThis, Symbol.for(NITRO_PRERENDER_DIR_KEY));
   return typeof value === "string" ? value : null;
 }
 
-function readPrerenderAssets(): PrerenderAssetsStorage | null {
+function readPrerenderAssets(): Record<string, string> | null {
   const value: unknown = Reflect.get(globalThis, Symbol.for(NITRO_PRERENDER_ASSETS_KEY));
-  return value && typeof value === "object" ? (value as PrerenderAssetsStorage) : null;
+  return value && typeof value === "object" ? (value as Record<string, string>) : null;
 }
 
-const textEncoder = new TextEncoder();
+function decodeBase64(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
 
-/**
- * Load every bundled prerender file. Nitro's asset storage keys a file by its
- * path with `:` separators, and returns a text file (HTML, the manifest) as a
- * string and any other file (RSC payloads, Route Handler bodies) as bytes.
- */
-export async function loadNitroPrerenderAssets(
-  storage: PrerenderAssetsStorage,
-): Promise<PrerenderFiles> {
+/** The prerender output the build inlined, decoded by relative path. */
+export function decodeNitroPrerenderAssets(assets: Record<string, string>): PrerenderFiles {
   const files = new Map<string, Uint8Array>();
-  for (const key of await storage.getKeys()) {
-    const value = await storage.getItemRaw(key);
-    const bytes =
-      typeof value === "string"
-        ? textEncoder.encode(value)
-        : value instanceof Uint8Array
-          ? value
-          : value instanceof ArrayBuffer
-            ? new Uint8Array(value)
-            : null;
-    if (bytes) files.set(key.replaceAll(":", "/"), bytes);
+  for (const [relativePath, base64] of Object.entries(assets)) {
+    if (typeof base64 === "string") files.set(relativePath, decodeBase64(base64));
   }
   return createMemoryPrerenderFiles(files);
 }
@@ -80,19 +61,20 @@ export async function loadNitroPrerenderAssets(
  * recorded it doesn't turn seeding off.
  */
 function ensureSeeded(
+  state: { seeding: Promise<void> | null },
   seed: (source: string | PrerenderFiles) => Promise<unknown>,
 ): Promise<void> | null {
-  if (seeding) return seeding;
+  if (state.seeding) return state.seeding;
   const dirUrl = readPrerenderDirUrl();
   const assets = dirUrl ? null : readPrerenderAssets();
   if (!dirUrl && !assets) return null;
-  seeding = (async () => {
+  state.seeding = (async () => {
     let source: string | PrerenderFiles;
     if (dirUrl) {
       const { fileURLToPath } = await import("node:url");
       source = fileURLToPath(dirUrl);
     } else {
-      source = await loadNitroPrerenderAssets(assets!);
+      source = decodeNitroPrerenderAssets(assets!);
     }
     const seeded = await seed(source);
     if (typeof seeded === "number" && seeded > 0) {
@@ -105,7 +87,7 @@ function ensureSeeded(
     // demand, so a bad file must not take the server down.
     console.error("[vinext] Failed to seed pre-rendered routes:", error);
   });
-  return seeding;
+  return state.seeding;
 }
 
 /**
@@ -118,16 +100,13 @@ export function withNitroPrerenderSeed<Args extends unknown[], Result>(
   entry: FetchEntry<Args, Result>,
   seed: (source: string | PrerenderFiles) => Promise<unknown>,
 ): FetchEntry<Args, Result | Promise<Awaited<Result>>> {
+  // Each wrapped entry seeds once: Nitro loads a service entry once per server.
+  const state: { seeding: Promise<void> | null } = { seeding: null };
   return {
     fetch(request, ...args) {
-      const pending = ensureSeeded(seed);
+      const pending = ensureSeeded(state, seed);
       if (!pending) return entry.fetch(request, ...args);
       return pending.then(() => entry.fetch(request, ...args));
     },
   };
-}
-
-/** For tests: forget a finished seed. */
-export function resetNitroPrerenderSeedForTests(): void {
-  seeding = null;
 }

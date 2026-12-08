@@ -1159,16 +1159,23 @@ function openGraphTypeTags(og: OpenGraphMetadata): [property: string, content: s
   const tag = (property: string, value: string | number | URL | null | undefined) => {
     if (value != null && value !== "") tags.push([property, String(value)]);
   };
+  // Next.js renders every item of a list field, an empty string included
+  // (`for (const tag of og.tags) tags.push(<meta … content={tag} />)`,
+  // metadata-elements.tsx:712-716), where a single field needs a value.
+  const item = (property: string, value: string | URL | null | undefined) => {
+    if (value != null) tags.push([property, String(value)]);
+  };
   const each = (property: string, values: OGList<string | URL> | undefined) => {
-    for (const value of toOpenGraphList(values)) if (value) tag(property, value);
+    for (const value of toOpenGraphList(values)) item(property, value);
   };
   const entries = (
     property: string,
     values: OGList<string | URL | OGMusicEntry | OGActor> | undefined,
   ) => {
     for (const value of toOpenGraphList(values)) {
+      if (value == null) continue;
       if (typeof value === "string" || value instanceof URL) {
-        tag(property, value);
+        item(property, value);
         continue;
       }
       if (value.url) tag(property, value.url);
@@ -1178,8 +1185,10 @@ function openGraphTypeTags(og: OpenGraphMetadata): [property: string, content: s
     }
   };
 
+  // Next.js checks the key, not the value: `type: undefined` (or null) is an
+  // invalid type and throws below (metadata-elements.tsx:660, 1155-1157).
+  if (!("type" in og)) return tags;
   const type = og.type;
-  if (type == null) return tags;
   switch (type) {
     case "website":
     case "video.tv_show":

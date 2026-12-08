@@ -98,6 +98,9 @@ import {
   markGatedAppPrefetchFetch,
   scheduleAppPrefetchFetch,
   runAfterAppPrefetchRevalidationCooldown,
+  APP_PREFETCH_PHASE_ROUTE_TREE,
+  APP_PREFETCH_PHASE_SHELL,
+  type AppPrefetchPhase,
 } from "./internal/app-prefetch-fetch-queue.js";
 
 type NavigateEvent = {
@@ -673,11 +676,12 @@ function prefetchUrl(
           discardLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext, mountedSlotsHeader);
         }
         const owned = createOwnedLinkPrefetch(owner);
-        const fetchPrefetchPayload = () =>
+        const fetchPrefetchPayload = (phase?: AppPrefetchPhase) =>
           scheduleOwnedLinkPrefetch(
             owned,
             (signal) => fetchAppPrefetch(rscUrl, { headers, priority, signal }),
             priority,
+            phase,
           );
         // A Cache Components static shell is never reused for navigation, so
         // the `cacheForNavigation` route-tree gate below skips it. With
@@ -689,10 +693,10 @@ function prefetchUrl(
         const gateStaticShellViaRouteTree =
           __prefetchInlining && mode === "auto" && autoPrefetch.staticShell === true;
         const fetchFullRscPayload = gateStaticShellViaRouteTree
-          ? () =>
+          ? (phase?: AppPrefetchPhase) =>
               markGatedAppPrefetchFetch(
                 fetchRouteTreeGatedPrefetch({
-                  fetchFullRscPayload: fetchPrefetchPayload,
+                  fetchFullRscPayload: () => fetchPrefetchPayload(phase),
                   fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
                     scheduleOwnedLinkPrefetch(
                       owned,
@@ -703,6 +707,7 @@ function prefetchUrl(
                           signal,
                         }),
                       priority,
+                      APP_PREFETCH_PHASE_ROUTE_TREE,
                     ),
                   fullHref,
                   headers,
@@ -973,7 +978,7 @@ function prefetchUrl(
                     return fetchFullRscPayload();
                   }
                   return fetchRouteTreeGatedPrefetch({
-                    fetchFullRscPayload,
+                    fetchFullRscPayload: () => fetchFullRscPayload(),
                     fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
                       scheduleOwnedLinkPrefetch(
                         owned,
@@ -984,6 +989,7 @@ function prefetchUrl(
                             signal,
                           }),
                         priority,
+                        APP_PREFETCH_PHASE_ROUTE_TREE,
                       ),
                     fullHref,
                     headers,
@@ -996,7 +1002,7 @@ function prefetchUrl(
                 autoPrefetch.prefetchStage === "shell" &&
                 autoPrefetch.prefetchesAtRuntime !== true
               ? fetchAppShellWithRuntimeFallback(
-                  fetchFullRscPayload(),
+                  fetchFullRscPayload(APP_PREFETCH_PHASE_SHELL),
                   async () => {
                     const runtimeHeaders = new Headers(headers);
                     applyPrefetchRequestKindHeaders(runtimeHeaders, true);
@@ -1304,6 +1310,7 @@ function scheduleOwnedLinkPrefetch(
   owned: OwnedLinkPrefetch | undefined,
   fetcher: (signal: AbortSignal) => Promise<Response>,
   priority: "low" | "high",
+  phase?: AppPrefetchPhase,
 ): Promise<Response> {
   // A later stage of a dropped prefetch fails right away, which also removes
   // its cache entry.
@@ -1315,6 +1322,7 @@ function scheduleOwnedLinkPrefetch(
     priority,
     owned && (() => isOwnedLinkPrefetchWanted(owned)),
     owned?.sortId,
+    phase,
   );
   owned?.requests.push(request);
   return request;

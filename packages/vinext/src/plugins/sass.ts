@@ -81,26 +81,64 @@ export function normalizeSassTildeCssImport(
   return stripped.startsWith("/") ? normalizePath(path.resolve(root, `.${stripped}`)) : stripped;
 }
 
+type SassToken =
+  /** `/* … *\/` or `// …` (up to, not including, the newline). */
+  | { kind: "comment"; end: number; terminated: boolean }
+  /** A quoted string; `close` is the index of its closing quote. */
+  | { kind: "string"; end: number; close: number }
+  | { kind: "char"; end: number };
+
+/**
+ * The token starting at `index`, shared by every scan over Sass source below.
+ * A `//` starts a line comment only outside parentheses (`url(//cdn…)`) and
+ * not right after a `:` (`http://…`). Strings honour backslash escapes. An
+ * unterminated comment or string runs to the end of `code`.
+ */
+function scanSassToken(code: string, index: number, parentheses: number): SassToken {
+  const char = code[index];
+  const next = code[index + 1];
+
+  if (char === "/" && next === "*") {
+    const close = code.indexOf("*/", index + 2);
+    return close === -1
+      ? { kind: "comment", end: code.length, terminated: false }
+      : { kind: "comment", end: close + 2, terminated: true };
+  }
+
+  if (char === "/" && next === "/" && parentheses === 0 && code[index - 1] !== ":") {
+    const newline = code.indexOf("\n", index + 2);
+    return newline === -1
+      ? { kind: "comment", end: code.length, terminated: false }
+      : { kind: "comment", end: newline, terminated: true };
+  }
+
+  if (char === '"' || char === "'") {
+    let close = index + 1;
+    while (close < code.length) {
+      if (code[close] === "\\") {
+        close += 2;
+        continue;
+      }
+      if (code[close] === char) break;
+      close++;
+    }
+    return { kind: "string", end: Math.min(close + 1, code.length), close };
+  }
+
+  return { kind: "char", end: index + 1 };
+}
+
 function startsTildeCssImportTarget(statement: string, start: number): boolean {
   let index = start;
   while (index < statement.length) {
     while (/\s/.test(statement[index] ?? "")) index++;
 
-    if (statement.slice(index, index + 2) === "/*") {
-      const end = statement.indexOf("*/", index + 2);
-      if (end === -1) return false;
-      index = end + 2;
-      continue;
-    }
-
-    if (statement.slice(index, index + 2) === "//") {
-      const end = statement.indexOf("\n", index + 2);
-      if (end === -1) return false;
-      index = end + 1;
-      continue;
-    }
-
-    break;
+    // Called after a top-level `,`, so the comment rules' parentheses and `:`
+    // conditions always hold here.
+    const token = scanSassToken(statement, index, 0);
+    if (token.kind !== "comment") break;
+    if (!token.terminated) return false;
+    index = token.end;
   }
 
   const quote = statement[index];
@@ -164,51 +202,32 @@ function rewriteImportStatement(
 
   for (let index = 0; index < statement.length;) {
     const char = statement[index];
-    const next = statement[index + 1];
+    const token = scanSassToken(statement, index, parentheses);
 
-    if (char === "/" && next === "*") {
-      const end = statement.indexOf("*/", index + 2);
-      const nextIndex = end === -1 ? statement.length : end + 2;
-      output += statement.slice(index, nextIndex);
-      index = nextIndex;
+    if (token.kind === "comment") {
+      output += statement.slice(index, token.end);
+      index = token.end;
       continue;
     }
 
-    if (char === "/" && next === "/" && parentheses === 0 && statement[index - 1] !== ":") {
-      const end = statement.indexOf("\n", index + 2);
-      const nextIndex = end === -1 ? statement.length : end;
-      output += statement.slice(index, nextIndex);
-      index = nextIndex;
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      let end = index + 1;
-      while (end < statement.length) {
-        if (statement[end] === "\\") {
-          end += 2;
-          continue;
-        }
-        if (statement[end] === char) break;
-        end++;
-      }
-      const value = statement.slice(index + 1, end);
+    if (token.kind === "string") {
+      const value = statement.slice(index + 1, token.close);
       const normalized =
         expectsTarget && CSS_IMPORT_PATH_RE.test(value)
           ? normalizeSassTildeCssImport(value, id, root)
           : null;
-      output += normalized ? `${char}${normalized}${char}` : statement.slice(index, end + 1);
+      output += normalized ? `${char}${normalized}${char}` : statement.slice(index, token.end);
       if (expectsTarget) {
         expectsTarget = false;
         if (normalized) {
           replacements.push({
             start: statementStart + index + 1,
-            end: statementStart + end,
+            end: statementStart + token.close,
             value: normalized,
           });
         }
       }
-      index = Math.min(end + 1, statement.length);
+      index = token.end;
       continue;
     }
 
@@ -258,6 +277,35 @@ function rewriteImportStatement(
   return output;
 }
 
+/**
+ * The end of the `@import` statement whose keyword ends at `start`: just past
+ * its top-level `;`, or, in indented syntax, at the newline that ends it. A
+ * `;` or newline inside a string, comment or parentheses doesn't end it.
+ */
+function findSassImportStatementEnd(code: string, start: number, indentedSyntax: boolean): number {
+  let parentheses = 0;
+  let end = start;
+  while (end < code.length) {
+    const token = scanSassToken(code, end, parentheses);
+    if (token.kind !== "char") {
+      end = token.end;
+      continue;
+    }
+    const current = code[end];
+    if (current === "(") {
+      parentheses++;
+    } else if (current === ")") {
+      parentheses = Math.max(0, parentheses - 1);
+    } else if (current === ";" && parentheses === 0) {
+      return end + 1;
+    } else if (current === "\n" && indentedSyntax && parentheses === 0) {
+      return end;
+    }
+    end++;
+  }
+  return end;
+}
+
 function rewriteSassTildeCssImportsWithReplacements(
   code: string,
   id: string,
@@ -271,36 +319,11 @@ function rewriteSassTildeCssImportsWithReplacements(
 
   for (let index = 0; index < code.length;) {
     const char = code[index];
-    const next = code[index + 1];
+    const token = scanSassToken(code, index, parentheses);
 
-    if (char === "/" && next === "*") {
-      const end = code.indexOf("*/", index + 2);
-      const nextIndex = end === -1 ? code.length : end + 2;
-      output += code.slice(index, nextIndex);
-      index = nextIndex;
-      continue;
-    }
-
-    if (char === "/" && next === "/" && parentheses === 0 && code[index - 1] !== ":") {
-      const end = code.indexOf("\n", index + 2);
-      const nextIndex = end === -1 ? code.length : end;
-      output += code.slice(index, nextIndex);
-      index = nextIndex;
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      let end = index + 1;
-      while (end < code.length) {
-        if (code[end] === "\\") {
-          end += 2;
-          continue;
-        }
-        if (code[end] === char) break;
-        end++;
-      }
-      output += code.slice(index, end + 1);
-      index = Math.min(end + 1, code.length);
+    if (token.kind !== "char") {
+      output += code.slice(index, token.end);
+      index = token.end;
       continue;
     }
 
@@ -319,59 +342,7 @@ function rewriteSassTildeCssImportsWithReplacements(
         continue;
       }
 
-      let end = index + 7;
-      let quote: string | null = null;
-      let comment = false;
-      let lineComment = false;
-      let parentheses = 0;
-      while (end < code.length) {
-        const current = code[end];
-        const following = code[end + 1];
-        if (lineComment) {
-          if (current === "\n") {
-            lineComment = false;
-            if (indentedSyntax && parentheses === 0) break;
-          }
-        } else if (comment) {
-          if (current === "*" && following === "/") {
-            comment = false;
-            end += 2;
-            continue;
-          }
-        } else if (quote) {
-          if (current === "\\") {
-            end += 2;
-            continue;
-          }
-          if (current === quote) quote = null;
-        } else if (current === "/" && following === "*") {
-          comment = true;
-          end += 2;
-          continue;
-        } else if (
-          current === "/" &&
-          following === "/" &&
-          parentheses === 0 &&
-          code[end - 1] !== ":"
-        ) {
-          lineComment = true;
-          end += 2;
-          continue;
-        } else if (current === '"' || current === "'") {
-          quote = current;
-        } else if (current === "(") {
-          parentheses++;
-        } else if (current === ")") {
-          parentheses = Math.max(0, parentheses - 1);
-        } else if (current === ";" && parentheses === 0) {
-          end++;
-          break;
-        } else if (current === "\n" && indentedSyntax && parentheses === 0) {
-          break;
-        }
-        end++;
-      }
-
+      const end = findSassImportStatementEnd(code, index + 7, indentedSyntax);
       const statement = code.slice(index, end);
       const rewritten = rewriteImportStatement(statement, index, id, root, replacements);
       changed ||= rewritten !== statement;

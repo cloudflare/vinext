@@ -22,6 +22,12 @@ export type ReportedError = {
   codeFrame: OverlayCodeFrame | undefined;
   componentStack: string | undefined;
   /**
+   * The React environment a replayed server log came from (" Server ",
+   * " Prerender ", trimmed), shown as a label beside the error type, as
+   * Next.js's EnvironmentNameLabel does.
+   */
+  environmentName?: string;
+  /**
    * The error's message and its stack as reported, before source mapping
    * rewrites `stack`: a console report with the same key as an error already
    * listed is the same error, as Next.js's mergeErrorEvent tells them apart.

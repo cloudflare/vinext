@@ -104,6 +104,12 @@ describe("matchWebpackRules", () => {
     ]);
   });
 
+  it("throws on a malformed JSON loader query, as webpack's getOptions does", () => {
+    expect(() => matchWebpackRules([{ test: /\.svg$/, use: ["json-loader?{a:1}"] }], svg)).toThrow(
+      /Cannot parse string options of loader "json-loader\?\{a:1\}"/,
+    );
+  });
+
   it("skips a rule with a condition vinext cannot match", () => {
     expect(loaders([{ test: /\.svg$/, mimetype: "image/svg+xml", use: ["a"] }])).toBeNull();
   });

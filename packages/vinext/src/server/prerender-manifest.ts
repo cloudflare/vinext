@@ -152,6 +152,27 @@ export function buildPregeneratedConcretePathTable(
 }
 
 /**
+ * The App page route patterns the build generated statically, as Next.js lists
+ * them in its prerender manifest: `routes` for a static path and
+ * `dynamicRoutes` for a dynamic route, keyed by the route itself, its fallback
+ * shell and a `generateStaticParams` that returned no params included
+ * (build/templates/app-page-runtime.ts, `isSSG`). A route whose prerender
+ * turned dynamic is left out.
+ */
+export function getPrerenderedAppRoutePatterns(manifest: PrerenderManifest): string[] {
+  const routes = manifest?.routes;
+  if (!routes?.length) return [];
+  const patterns = new Set<string>();
+  for (const route of getRenderedAppRoutes(routes)) patterns.add(route.route);
+  for (const route of routes) {
+    if (route.status === "skipped" && route.reason === "empty-static-params") {
+      patterns.add(route.route);
+    }
+  }
+  return [...patterns];
+}
+
+/**
  * Select concrete URL paths that were rendered by the prerender engine.
  *
  * This intentionally includes both App Router and Pages Router entries because

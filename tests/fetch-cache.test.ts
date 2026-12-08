@@ -12,7 +12,7 @@
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
@@ -338,6 +338,42 @@ describe("fetch cache shim", () => {
       expect(cached.headers.get("x-upstream")).toBe("keep");
       expect(await cached.text()).toBe(decoded);
       expect(upstreamRequests).toBe(1);
+    } finally {
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        upstream.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  // A br body sent chunked has no Content-Length to compare and no magic
+  // number to check: fetch decoded it all the same, so the stored body is the
+  // decoded one and must not be replayed as br.
+  it("strips br framing from a decoded chunked fetch cache replay", async () => {
+    const decoded = "C".repeat(200);
+    const compressed = brotliCompressSync(decoded);
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-encoding": "br", "content-type": "text/plain" });
+      res.write(compressed.subarray(0, 4));
+      res.end(compressed.subarray(4));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as AddressInfo;
+    const url = `http://127.0.0.1:${address.port}/br`;
+
+    fetchMock.mockImplementation((input) => realFetch(input as RequestInfo));
+
+    try {
+      const cold = await fetch(url, { cache: "force-cache" });
+      expect(await cold.text()).toBe(decoded);
+
+      startNewFetchCacheScope();
+      const cached = await fetch(url, { cache: "force-cache" });
+      expect(cached.headers.get("content-encoding")).toBeNull();
+      expect(cached.headers.get("transfer-encoding")).toBeNull();
+      expect(cached.headers.get("content-type")).toBe("text/plain");
+      expect(await cached.text()).toBe(decoded);
     } finally {
       fetchMock.mockImplementation(defaultFetchMockImplementation);
       upstream.closeAllConnections();

@@ -1315,14 +1315,14 @@ describe("App Router route graph builder", () => {
         page: "page:/blog/:slug",
         routeHandler: null,
         rootBoundary: "root-boundary:/",
-        layouts: ["layout:/", "layout:/(marketing)", "layout:/(marketing)/blog/[slug]"],
-        templates: ["template:/(marketing)/blog/[slug]"],
+        layouts: ["layout:/", "layout:/!KG1hcmtldGluZyk", "layout:/!KG1hcmtldGluZyk/blog/$d$slug"],
+        templates: ["template:/!KG1hcmtldGluZyk/blog/$d$slug"],
         slots: {
-          "modal@(marketing)/blog/[slug]/@modal": "slot:modal:/(marketing)/blog/[slug]",
+          "modal@(marketing)/blog/[slug]/@modal": "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         },
       });
       expect(route.parallelSlots[0]).toMatchObject({
-        id: "slot:modal:/(marketing)/blog/[slug]",
+        id: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         key: "modal@(marketing)/blog/[slug]/@modal",
       });
     });
@@ -1369,9 +1369,9 @@ describe("App Router route graph builder", () => {
         rootBoundaryId: "root-boundary:/",
         pageId: "page:/blog/:slug",
         routeHandlerId: null,
-        layoutIds: ["layout:/", "layout:/(marketing)", "layout:/(marketing)/blog/[slug]"],
-        templateIds: ["template:/(marketing)/blog/[slug]"],
-        slotIds: ["slot:modal:/(marketing)/blog/[slug]"],
+        layoutIds: ["layout:/", "layout:/!KG1hcmtldGluZyk", "layout:/!KG1hcmtldGluZyk/blog/$d$slug"],
+        templateIds: ["template:/!KG1hcmtldGluZyk/blog/$d$slug"],
+        slotIds: ["slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"],
       });
       expect(segmentGraph.routes.get("route:/api")).toEqual({
         id: "route:/api",
@@ -1384,7 +1384,7 @@ describe("App Router route graph builder", () => {
         rootBoundaryId: "root-boundary:/",
         pageId: null,
         routeHandlerId: "route-handler:/api",
-        layoutIds: ["layout:/", "layout:/(marketing)"],
+        layoutIds: ["layout:/", "layout:/!KG1hcmtldGluZyk"],
         templateIds: [],
         slotIds: [],
       });
@@ -1398,38 +1398,38 @@ describe("App Router route graph builder", () => {
         routeId: "route:/api",
         pattern: "/api",
       });
-      expect(segmentGraph.layouts.get("layout:/(marketing)/blog/[slug]")).toEqual({
-        id: "layout:/(marketing)/blog/[slug]",
+      expect(segmentGraph.layouts.get("layout:/!KG1hcmtldGluZyk/blog/$d$slug")).toEqual({
+        id: "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
         treePath: "/(marketing)/blog/[slug]",
         patternParts: ["blog", ":slug"],
         paramNames: ["slug"],
         rootBoundaryId: "root-boundary:/",
       });
-      expect(segmentGraph.templates.get("template:/(marketing)/blog/[slug]")).toEqual({
-        id: "template:/(marketing)/blog/[slug]",
+      expect(segmentGraph.templates.get("template:/!KG1hcmtldGluZyk/blog/$d$slug")).toEqual({
+        id: "template:/!KG1hcmtldGluZyk/blog/$d$slug",
         treePath: "/(marketing)/blog/[slug]",
         rootBoundaryId: "root-boundary:/",
-        ownerLayoutId: "layout:/(marketing)/blog/[slug]",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
         reset: {
           kind: "remountSubtree",
           treePath: "/(marketing)/blog/[slug]",
         },
       });
-      expect(segmentGraph.slots.get("slot:modal:/(marketing)/blog/[slug]")).toEqual({
-        id: "slot:modal:/(marketing)/blog/[slug]",
+      expect(segmentGraph.slots.get("slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug")).toEqual({
+        id: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         key: "modal@(marketing)/blog/[slug]/@modal",
         name: "modal",
         ownerTreePath: "/(marketing)/blog/[slug]",
-        ownerLayoutId: "layout:/(marketing)/blog/[slug]",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
         rootBoundaryId: "root-boundary:/",
-        defaultId: "default:slot:modal:/(marketing)/blog/[slug]",
+        defaultId: "default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         hasDefault: true,
         hasPage: false,
       });
-      expect(segmentGraph.defaults.get("default:slot:modal:/(marketing)/blog/[slug]")).toEqual({
-        id: "default:slot:modal:/(marketing)/blog/[slug]",
-        slotId: "slot:modal:/(marketing)/blog/[slug]",
-        ownerLayoutId: "layout:/(marketing)/blog/[slug]",
+      expect(segmentGraph.defaults.get("default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug")).toEqual({
+        id: "default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
+        slotId: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
         ownerTreePath: "/(marketing)/blog/[slug]",
         rootBoundaryId: "root-boundary:/",
       });
@@ -1459,10 +1459,10 @@ describe("App Router route graph builder", () => {
           return 0;
         });
 
-      expect(rootBoundaryIds).toEqual(["root-boundary:/(marketing)", "root-boundary:/(shop)"]);
+      expect(rootBoundaryIds).toEqual(["root-boundary:/!KG1hcmtldGluZyk", "root-boundary:/!KHNob3Ap"]);
       expect(Array.from(graph.routeManifest.segmentGraph.rootBoundaries.keys()).sort()).toEqual([
-        "root-boundary:/(marketing)",
-        "root-boundary:/(shop)",
+        "root-boundary:/!KG1hcmtldGluZyk",
+        "root-boundary:/!KHNob3Ap",
       ]);
     });
   });
@@ -1504,84 +1504,84 @@ describe("App Router route graph builder", () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
       const segmentGraph = graph.routeManifest.segmentGraph;
 
-      expect(segmentGraph.slots.get("slot:analytics:/(marketing)/dashboard")).toEqual({
-        id: "slot:analytics:/(marketing)/dashboard",
+      expect(segmentGraph.slots.get("slot:analytics:/!KG1hcmtldGluZyk/dashboard")).toEqual({
+        id: "slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         key: "analytics@(marketing)/dashboard/@analytics",
         name: "analytics",
         ownerTreePath: "/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
-        defaultId: "default:slot:analytics:/(marketing)/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
+        defaultId: "default:slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         hasDefault: true,
         hasPage: false,
       });
-      expect(segmentGraph.slots.get("slot:modal:/(marketing)/dashboard")).toMatchObject({
+      expect(segmentGraph.slots.get("slot:modal:/!KG1hcmtldGluZyk/dashboard")).toMatchObject({
         ownerTreePath: "/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
-        defaultId: "default:slot:modal:/(marketing)/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
+        defaultId: "default:slot:modal:/!KG1hcmtldGluZyk/dashboard",
         hasDefault: true,
         hasPage: true,
       });
-      expect(segmentGraph.defaults.get("default:slot:analytics:/(marketing)/dashboard")).toEqual({
-        id: "default:slot:analytics:/(marketing)/dashboard",
-        slotId: "slot:analytics:/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
+      expect(segmentGraph.defaults.get("default:slot:analytics:/!KG1hcmtldGluZyk/dashboard")).toEqual({
+        id: "default:slot:analytics:/!KG1hcmtldGluZyk/dashboard",
+        slotId: "slot:analytics:/!KG1hcmtldGluZyk/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
         ownerTreePath: "/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
       });
 
       expect(
-        segmentGraph.slotBindings.get("route:/dashboard::slot:analytics:/(marketing)/dashboard"),
+        segmentGraph.slotBindings.get("route:/dashboard::slot:analytics:/!KG1hcmtldGluZyk/dashboard"),
       ).toEqual({
-        id: "route:/dashboard::slot:analytics:/(marketing)/dashboard",
+        id: "route:/dashboard::slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         routeId: "route:/dashboard",
-        slotId: "slot:analytics:/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
+        slotId: "slot:analytics:/!KG1hcmtldGluZyk/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
         state: "default",
-        defaultId: "default:slot:analytics:/(marketing)/dashboard",
+        defaultId: "default:slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         routeSegments: null,
       });
       expect(
-        segmentGraph.slotBindings.get("route:/dashboard::slot:modal:/(marketing)/dashboard"),
+        segmentGraph.slotBindings.get("route:/dashboard::slot:modal:/!KG1hcmtldGluZyk/dashboard"),
       ).toEqual({
-        id: "route:/dashboard::slot:modal:/(marketing)/dashboard",
+        id: "route:/dashboard::slot:modal:/!KG1hcmtldGluZyk/dashboard",
         routeId: "route:/dashboard",
-        slotId: "slot:modal:/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
+        slotId: "slot:modal:/!KG1hcmtldGluZyk/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
         state: "active",
         defaultId: null,
         routeSegments: [],
       });
       expect(
         segmentGraph.slotBindings.get(
-          "route:/dashboard/settings::slot:modal:/(marketing)/dashboard",
+          "route:/dashboard/settings::slot:modal:/!KG1hcmtldGluZyk/dashboard",
         ),
       ).toEqual({
-        id: "route:/dashboard/settings::slot:modal:/(marketing)/dashboard",
+        id: "route:/dashboard/settings::slot:modal:/!KG1hcmtldGluZyk/dashboard",
         routeId: "route:/dashboard/settings",
-        slotId: "slot:modal:/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
+        slotId: "slot:modal:/!KG1hcmtldGluZyk/dashboard",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
         state: "active",
         defaultId: null,
         routeSegments: ["settings"],
       });
 
-      expect(segmentGraph.templates.get("template:/(marketing)")).toEqual({
-        id: "template:/(marketing)",
+      expect(segmentGraph.templates.get("template:/!KG1hcmtldGluZyk")).toEqual({
+        id: "template:/!KG1hcmtldGluZyk",
         treePath: "/(marketing)",
-        rootBoundaryId: "root-boundary:/(marketing)",
-        ownerLayoutId: "layout:/(marketing)",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk",
         reset: {
           kind: "remountSubtree",
           treePath: "/(marketing)",
         },
       });
-      expect(segmentGraph.templates.get("template:/(marketing)/dashboard")).toEqual({
-        id: "template:/(marketing)/dashboard",
+      expect(segmentGraph.templates.get("template:/!KG1hcmtldGluZyk/dashboard")).toEqual({
+        id: "template:/!KG1hcmtldGluZyk/dashboard",
         treePath: "/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
         reset: {
           kind: "remountSubtree",
           treePath: "/(marketing)/dashboard",
@@ -1592,29 +1592,29 @@ describe("App Router route graph builder", () => {
         id: "boundary:error:/(marketing)",
         outcome: "error",
         treePath: "/(marketing)",
-        ownerLayoutId: "layout:/(marketing)",
-        rootBoundaryId: "root-boundary:/(marketing)",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
       });
       expect(segmentGraph.boundaries.get("boundary:notFound:/(marketing)")).toEqual({
         id: "boundary:notFound:/(marketing)",
         outcome: "notFound",
         treePath: "/(marketing)",
-        ownerLayoutId: "layout:/(marketing)",
-        rootBoundaryId: "root-boundary:/(marketing)",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
       });
       expect(segmentGraph.boundaries.get("boundary:forbidden:/(marketing)/dashboard")).toEqual({
         id: "boundary:forbidden:/(marketing)/dashboard",
         outcome: "forbidden",
         treePath: "/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
       });
       expect(segmentGraph.boundaries.get("boundary:unauthorized:/(marketing)/dashboard")).toEqual({
         id: "boundary:unauthorized:/(marketing)/dashboard",
         outcome: "unauthorized",
         treePath: "/(marketing)/dashboard",
-        ownerLayoutId: "layout:/(marketing)/dashboard",
-        rootBoundaryId: "root-boundary:/(marketing)",
+        ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
+        rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
       });
     });
   });
@@ -2230,19 +2230,19 @@ describe("App Router route graph builder", () => {
 
         expect(interceptions).toEqual([
           {
-            id: "interception:slot:modal:/[locale]/feed:/:locale/feed->/:locale/photos/:id",
+            id: "interception:slot:modal:/$d$locale/feed:/:locale/feed->/:locale/photos/:id",
             sourcePagePath: "/[locale]/feed/@modal/(..)photos/[id]",
             sourcePattern: "/:locale/feed",
             sourcePatternParts: [":locale", "feed"],
             targetPattern: "/:locale/photos/:id",
             targetPatternParts: [":locale", "photos", ":id"],
-            slotId: "slot:modal:/[locale]/feed",
-            ownerLayoutId: "layout:/[locale]/feed",
+            slotId: "slot:modal:/$d$locale/feed",
+            ownerLayoutId: "layout:/$d$locale/feed",
             interceptingRouteId: "route:/:locale/feed",
             targetRouteId: "route:/:locale/photos/:id",
           },
         ]);
-        expect(interceptionsBySlotId).toEqual([["slot:modal:/[locale]/feed", interceptions]]);
+        expect(interceptionsBySlotId).toEqual([["slot:modal:/$d$locale/feed", interceptions]]);
       });
     });
 

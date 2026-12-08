@@ -282,14 +282,15 @@ module.exports = () => [
 `,
     ),
     // Tree-shaking drops `unused`, so `dead-ext` is never loaded, though its
-    // name survives. `fake-ext` is passed to a `createRequire` that isn't Node's.
+    // name survives, even spelled as a call inside a string.
+    // `fake-ext` is passed to a `createRequire` that isn't Node's.
     fs.writeFile(
       path.join(root, "lib/dead.mjs"),
       `import { createRequire } from "node:module";
 export function unused() {
   return createRequire(import.meta.url)("dead-ext").value;
 }
-export const label = "dead-ext";
+export const label = "dead-ext, never load('dead-ext')";
 const helpers = { createRequire: () => (name) => name };
 export const used = helpers.createRequire()("fake-ext") === "fake-ext" ? "used" : "unused";
 `,
@@ -454,7 +455,7 @@ describe.each(["pages", "app"] as const)("Nitro output server externals (%s rout
         "shadowed-ext,shadowed-load-ext,function",
         "imported-ext loaded",
         "used",
-        "dead-ext",
+        "dead-ext, never load('dead-ext')",
       ],
     });
   });

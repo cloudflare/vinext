@@ -227,13 +227,20 @@ function loaderItem(loader: string, options: unknown): WebpackLoaderItem {
   }
   const query = loader.slice(queryIndex + 1);
   let parsed: Record<string, unknown> = {};
-  if (query.startsWith("{")) {
+  // webpack's `getOptions` parses a `{...}` query as JSON and throws
+  // "Cannot parse string options" when it isn't; anything else is a query
+  // string (Next.js 16.4.6 packages/next/src/compiled/webpack/bundle5.js).
+  if (query.startsWith("{") && query.endsWith("}")) {
+    let value: unknown;
     try {
-      const value: unknown = JSON.parse(query);
-      if (isRecord(value)) parsed = value;
-    } catch {
-      parsed = {};
+      value = JSON.parse(query);
+    } catch (error) {
+      throw new Error(
+        `Cannot parse string options of loader "${loader}": ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
+    if (isRecord(value)) parsed = value;
   } else {
     parsed = Object.fromEntries(new URLSearchParams(query));
   }

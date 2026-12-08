@@ -26,6 +26,7 @@ import path, { toSlash } from "pathslash";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setBoundedCacheEntry } from "../utils/bounded-cache.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { mapMaybePromise } from "../utils/promise.js";
 import { VIRTUAL_MODULE_ID_RE, VIRTUAL_PREFIX } from "../utils/virtual-module.js";
@@ -670,14 +671,6 @@ export function rewriteModuleIdentity(
 
 function isNodeModulesId(id: string): boolean {
   return id.includes("/node_modules/") || id.includes("\\node_modules\\");
-}
-
-function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
-  if (!cache.has(key) && cache.size >= limit) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
-  }
-  cache.set(key, value);
 }
 
 function canonicalDependencyModuleId(

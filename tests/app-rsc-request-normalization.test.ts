@@ -801,8 +801,8 @@ describe("normalizeMountedSlotsHeader", () => {
   });
 
   it("keeps a slot's shell identity hash with its id", () => {
-    const token = createMountedSlotToken("slot:aside:/[id]", "shell");
-    expect(token).toMatch(/^[0-9a-f]{16}#slot:aside:\/\[id\]$/);
+    const token = createMountedSlotToken("slot:aside:/$d$id", "shell");
+    expect(token).toMatch(/^[0-9a-f]{16}#slot:aside:\/\$d\$id$/);
     expect(normalizeMountedSlotsHeader(`slot:modal:/ ${token}`)).toBe(`${token} slot:modal:/`);
     // Ordered by slot id, whatever the hashes.
     const zToken = createMountedSlotToken("slot:z:/", "shell");
@@ -841,21 +841,21 @@ describe("normalizeMountedSlotsHeader", () => {
 describe("keepsMountedSlot", () => {
   const slots = parseMountedSlotsHeader(
     normalizeMountedSlotsHeader(
-      `slot:modal:/ ${createMountedSlotToken("slot:aside:/[id]", "shell-for-1")}`,
+      `slot:modal:/ ${createMountedSlotToken("slot:aside:/$d$id", "shell-for-1")}`,
     ),
   );
 
   it("keeps a slot whose shell keeps its identity", () => {
-    expect(keepsMountedSlot(slots, "slot:aside:/[id]", "shell-for-1")).toBe(true);
+    expect(keepsMountedSlot(slots, "slot:aside:/$d$id", "shell-for-1")).toBe(true);
   });
 
   it("renders a slot whose shell's identity changed", () => {
-    expect(keepsMountedSlot(slots, "slot:aside:/[id]", "shell-for-2")).toBe(false);
+    expect(keepsMountedSlot(slots, "slot:aside:/$d$id", "shell-for-2")).toBe(false);
   });
 
   it("keeps a slot when either side lacks the identity", () => {
     expect(keepsMountedSlot(slots, "slot:modal:/", "shell")).toBe(true);
-    expect(keepsMountedSlot(slots, "slot:aside:/[id]", undefined)).toBe(true);
+    expect(keepsMountedSlot(slots, "slot:aside:/$d$id", undefined)).toBe(true);
   });
 
   it("renders a slot the client doesn't hold", () => {

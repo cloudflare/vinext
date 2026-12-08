@@ -599,6 +599,25 @@ describe("rewriteSassTildeCssImports", () => {
     }
   });
 
+  it("skips escaped quotes and semicolons inside strings in an import statement", () => {
+    const source = `@import 'a\\';b.css', '~package/next.css';`;
+    expect(rewriteSassTildeCssImports(source, id, root)).toBe(
+      `@import 'a\\';b.css', 'package/next.css';`,
+    );
+  });
+
+  it("does not end an import statement at a semicolon inside a comment", () => {
+    const source = `@import 'base.css' /* ; */, '~package/next.css';`;
+    expect(rewriteSassTildeCssImports(source, id, root)).toBe(source.replace("'~", "'"));
+  });
+
+  it("rewrites a quoted url() target with inner spaces, then the next target", () => {
+    const source = `@import url( "~package/spaced.css" ), '~package/next.css';`;
+    expect(rewriteSassTildeCssImports(source, id, root)).toBe(
+      `@import url( "package/spaced.css" ), 'package/next.css';`,
+    );
+  });
+
   it("leaves Sass imports and ordinary CSS imports unchanged", () => {
     expect(
       rewriteSassTildeCssImports(

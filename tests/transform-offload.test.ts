@@ -364,6 +364,40 @@ describe("pure transform offloading", () => {
     expect(pool.run("typeof-window", inProcess, ["source"], { sourcemap: true })).toBe(expected);
   });
 
+  it("does not count queue time against a slow but healthy worker", async () => {
+    // Each task takes 150 ms of synchronous work, so the fifth queued task
+    // finishes ~750 ms after it was enqueued, well past the 400 ms timeout.
+    // The worker answers every 150 ms, so it is never treated as wedged.
+    const workerUrl = writeWorker(
+      "slow-worker.mjs",
+      `
+        import { parentPort } from "node:worker_threads";
+        parentPort.on("message", ({ id }) => {
+          const end = Date.now() + 150;
+          while (Date.now() < end) {}
+          parentPort.postMessage({ id, result: { code: "worker" } });
+        });
+      `,
+    );
+    const pool = createPureTransformPool({
+      workerUrl,
+      size: 1,
+      minSourceLength: 0,
+      taskTimeoutMs: 400,
+    });
+    pools.push(pool);
+    const inProcess = vi.fn(() => ({ code: "in-process", map: null as never }));
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        pool.run("typeof-window", inProcess, ["source"], { sourcemap: false }),
+      ),
+    );
+
+    expect(results.map((result) => result?.code)).toEqual(Array(5).fill("worker"));
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
   it("keeps one core for the main thread and honours VINEXT_TRANSFORM_WORKERS=0", () => {
     vi.stubEnv("VINEXT_TRANSFORM_WORKERS", undefined);
     const cores = vi.spyOn(os, "availableParallelism");

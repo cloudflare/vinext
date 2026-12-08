@@ -126,7 +126,7 @@ describe("AppElementsWire", () => {
   it("creates the canonical metadata entries for outgoing AppElements records", () => {
     const metadata = AppElementsWire.createMetadataEntries({
       interceptionContext: null,
-      layoutIds: ["layout:/(dashboard)"],
+      layoutIds: ["layout:/!KGRhc2hib2FyZCk"],
       rootLayoutTreePath: "/(dashboard)",
       routeGraphId: "route:/dashboard",
       routeId: AppElementsWire.encodeRouteId("/dashboard", null),
@@ -139,15 +139,15 @@ describe("AppElementsWire", () => {
 
     expect(metadata).toEqual({
       [APP_INTERCEPTION_CONTEXT_KEY]: null,
-      [APP_LAYOUT_IDS_KEY]: ["layout:/(dashboard)"],
-      [APP_ROOT_LAYOUT_KEY]: "/(dashboard)",
+      [APP_LAYOUT_IDS_KEY]: ["layout:/!KGRhc2hib2FyZCk"],
+      [APP_ROOT_LAYOUT_KEY]: "/!KGRhc2hib2FyZCk",
       [APP_ROUTE_KEY]: "route:/dashboard",
       [AppElementsWire.keys.routeGraphId]: "route:/dashboard",
       [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
-        "layout:/(dashboard)": "/dashboard",
+        "layout:/!KGRhc2hib2FyZCk": "/dashboard",
         "page:/dashboard": "/dashboard",
       },
-      [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["(dashboard)", "page"],
+      [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["!KGRhc2hib2FyZCk", "page"],
     });
   });
 
@@ -283,8 +283,8 @@ describe("AppElementsWire", () => {
       "route:/blog/[slug]",
       "route:/photos/42\0/feed",
       "page:/blog/[slug]",
-      "layout:/(marketing)/blog/[slug]",
-      "template:/(marketing)/blog/[slug]",
+      "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
+      "template:/!KG1hcmtldGluZyk/blog/$d$slug",
       "slot:modal:/feed",
     ]);
 
@@ -457,7 +457,7 @@ describe("app elements payload helpers", () => {
     const metadata = readAppElementsMetadata(
       normalizeAppElements({
         [APP_INTERCEPTION_CONTEXT_KEY]: "/feed",
-        [APP_ROOT_LAYOUT_KEY]: "/(dashboard)",
+        [APP_ROOT_LAYOUT_KEY]: "/!KGRhc2hib2FyZCk",
         [APP_ROUTE_KEY]: "route:/dashboard",
         "route:/dashboard": React.createElement("div", null, "route"),
       }),
@@ -466,6 +466,63 @@ describe("app elements payload helpers", () => {
     expect(metadata.routeId).toBe("route:/dashboard");
     expect(metadata.interceptionContext).toBe("/feed");
     expect(metadata.rootLayoutTreePath).toBe("/(dashboard)");
+  });
+
+  // vary-params-base-dynamic: no segment response may carry `[teamSlug]`, so
+  // tree paths travel as segment request key parts and decode back on read.
+  it("writes tree paths without bracket pattern names and reads them back", () => {
+    const layoutId = AppElementsWire.encodeLayoutId("/[teamSlug]/[project]/(domains)");
+    const templateId = AppElementsWire.encodeTemplateId("/docs/[[...slug]]");
+    const slotId = AppElementsWire.encodeSlotId("modal", "/feed/@modal/(.)[id]");
+    expect(layoutId).toBe("layout:/$d$teamSlug/$d$project/!KGRvbWFpbnMp");
+    expect(templateId).toBe("template:/docs/$oc$slug");
+    expect(slotId).toBe("slot:modal:/feed/@modal/$di(.)$id");
+    expect(AppElementsWire.encodeLayoutId("/")).toBe("layout:/");
+    expect(AppElementsWire.parseElementKey(layoutId)).toEqual({
+      kind: "layout",
+      treePath: "/[teamSlug]/[project]/(domains)",
+    });
+    expect(AppElementsWire.parseElementKey(templateId)).toEqual({
+      kind: "template",
+      treePath: "/docs/[[...slug]]",
+    });
+    expect(AppElementsWire.parseElementKey(slotId)).toEqual({
+      kind: "slot",
+      name: "modal",
+      treePath: "/feed/@modal/(.)[id]",
+    });
+    expect(AppElementsWire.parseElementKey("layout:/[teamSlug]")).toBeNull();
+
+    const entries = AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: [layoutId],
+      rootLayoutTreePath: "/[teamSlug]",
+      routeId: "route:/acme/dashboard",
+      sourcePage: "/[teamSlug]/[project]/page",
+    });
+    expect(JSON.stringify(entries)).not.toMatch(/\[(?:teamSlug|project)\]|%5B/);
+    const metadata = readAppElementsMetadata(
+      normalizeAppElements({
+        ...entries,
+        "route:/acme/dashboard": React.createElement("div", null, "route"),
+      }),
+    );
+    expect(metadata.rootLayoutTreePath).toBe("/[teamSlug]");
+    expect(metadata.sourcePage).toBe("/[teamSlug]/[project]/page");
+  });
+
+  it("reads folder tree paths from payloads cached before they were encoded", () => {
+    const metadata = readAppElementsMetadata(
+      normalizeAppElements({
+        [APP_INTERCEPTION_CONTEXT_KEY]: null,
+        [APP_ROOT_LAYOUT_KEY]: "/[locale]",
+        [APP_ROUTE_KEY]: "route:/en",
+        [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["[locale]", "page"],
+        "route:/en": React.createElement("div", null, "route"),
+      }),
+    );
+    expect(metadata.rootLayoutTreePath).toBe("/[locale]");
+    expect(metadata.sourcePage).toBe("/[locale]/page");
   });
 
   it("round-trips closed params and omits an empty list", () => {

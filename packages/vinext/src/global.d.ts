@@ -133,6 +133,9 @@ declare global {
      */
     __VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__: string[] | undefined;
 
+    /** Set with `experimental.clientRouterFilter: false`. */
+    __VINEXT_CLIENT_ROUTER_FILTER_DISABLED__: true | undefined;
+
     /** Resolved client-safe rewrites from next.config.js. */
     __VINEXT_CLIENT_REWRITES__: ClientRewrites | undefined;
 

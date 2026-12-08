@@ -38,6 +38,12 @@ describe("console.error in the dev overlay (#2705)", () => {
     expect(formatConsoleArgs(["%c styled", "color: red", 1, { a: "b" }])).toBe('[ styled 1 {a: "b"}');
   });
 
+  it("separates the entries of a logged object", () => {
+    expect(formatConsoleArgs(["state %o", { a: 1, b: 2, "c-d": [1, 2] }])).toBe(
+      'state {a: 1, b: 2, "c-d": [...]}',
+    );
+  });
+
   it("reads the environment and the error of a log React replays from the server", () => {
     const error = new Error("server boom");
     expect(

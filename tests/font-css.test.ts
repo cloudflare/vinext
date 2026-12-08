@@ -32,6 +32,37 @@ describe("vinext:font-css resolveId", () => {
   });
 });
 
+describe("vinext:font-css load", () => {
+  // In dev, a stylesheet request from the browser can arrive before the RSC
+  // environment has transformed the owner, so load transforms it first.
+  function load(transformRequest: (id: string) => Promise<unknown>) {
+    const store = createFontCssStore();
+    const plugin = createFontCssPlugin(store);
+    (plugin.configureServer as (server: unknown) => void)({
+      environments: { rsc: { transformRequest } },
+    });
+    const { handler } = plugin.load as {
+      handler: (this: unknown, id: string) => Promise<string | null>;
+    };
+    const context = { addWatchFile() {}, environment: { name: "client" } };
+    return { handler: (id: string) => handler.call(context, id), store };
+  }
+
+  it("serves the rules the owner's RSC transform registered", async () => {
+    const { handler, store } = load(async () => {
+      setFontCss(store, "/app/page.tsx", "local", [".a{}"]);
+      return null;
+    });
+    await expect(handler("/app/page.tsx.__vinext_font.css?direct")).resolves.toBe(".a{}");
+  });
+
+  it("fails with the owner's transform error rather than serve an empty stylesheet", async () => {
+    const error = new Error("page.tsx: Unexpected token");
+    const { handler } = load(() => Promise.reject(error));
+    await expect(handler("/app/page.tsx.__vinext_font.css?direct")).rejects.toBe(error);
+  });
+});
+
 describe("canUseFontCssModule", () => {
   it("accepts server modules of the RSC environment", () => {
     expect(canUseFontCssModule("rsc", 'import x from "next/font/local";')).toBe(true);

@@ -1409,14 +1409,31 @@ describe("Pages Router script loader", () => {
     ).toEqual({
       head:
         '<script id="inline" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive">a(\'</\\u0073cript>\')</script>' +
-        '<link rel="preload" href="/src.js" as="script" nonce="own-nonce" crossorigin="anonymous" />' +
-        '<link rel="preload" href="/explicit.js" as="script" nonce="request-nonce" crossorigin="use-credentials" />' +
+        // The Document's nonce and crossOrigin win (pages/_document.tsx
+        // getPreloadMainLinks, getPreNextScripts); a src script keeps its own
+        // nonce first.
+        '<link rel="preload" href="/src.js" as="script" nonce="request-nonce" crossorigin="anonymous" />' +
+        '<link rel="preload" href="/explicit.js" as="script" nonce="request-nonce" crossorigin="anonymous" />' +
         '<script id="src" src="/src.js" nonce="own-nonce" crossorigin="anonymous" defer data-nscript="beforeInteractive"></script>' +
-        '<script src="/explicit.js" nonce="request-nonce" crossorigin="use-credentials" data-nscript="beforeInteractive"></script>',
+        '<script src="/explicit.js" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive"></script>',
       afterNextData: "",
     });
     expect(renderLatePagesBeforeInteractiveScripts([scripts[1]!], {})).toBe(
       '<script id="src" src="/src.js" nonce="own-nonce" data-nscript="beforeInteractive"></script>',
     );
+  });
+
+  it("gives an inline beforeInteractive script the Document's nonce, not its own", () => {
+    // pages/_document.tsx getBeforeInteractiveInlineScripts sets
+    // nonce={nonce} after the script's own props.
+    const scripts: PagesBeforeInteractiveScript[] = [
+      { id: "inline", content: "a()", nonce: "own-nonce", attributes: { crossorigin: "x" } },
+    ];
+    expect(
+      renderPagesBeforeInteractiveScripts(scripts, {
+        scriptNonce: "document-nonce",
+        disableOptimizedLoading: false,
+      }).head,
+    ).toBe('<script id="inline" nonce="document-nonce" data-nscript="beforeInteractive">a()</script>');
   });
 });

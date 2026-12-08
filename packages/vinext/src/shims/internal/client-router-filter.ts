@@ -24,8 +24,14 @@
  * dynamic interception path.
  *
  * App routes that begin with a dynamic segment (`/[locale]/about`) have no
- * static prefix: Next.js stores their normalized pattern, which `_bfl` never
- * matches, so they are left out here.
+ * static prefix. Next.js stores their normalized pattern (`/[]/about`,
+ * lib/create-client-router-filter.ts:41-52), which `_bfl`'s prefix check
+ * never matches: only a Pages navigation that resolved a dynamic route reads
+ * it, to hard-navigate when an App route shadows that route
+ * (`hasDynamicFilterCandidate`, shared/lib/router/router.ts:1580-1607). They
+ * are left out here because vinext's Pages router already resolves that
+ * owner from both exact manifests before navigating
+ * (`resolveHybridClientRouteOwner`), the same way the server does.
  */
 import type { VinextLinkPrefetchRoute } from "../../client/vinext-next-data.js";
 import { hashRoutePathname } from "../../routing/hashed-route-patterns.js";

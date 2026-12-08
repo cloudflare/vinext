@@ -190,9 +190,12 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
         this.addWatchFile(owner);
         // In dev, the browser can ask for the stylesheet before the RSC
         // environment has transformed the owner in this server's lifetime.
+        // A failed transform fails this request with the owner's error: the
+        // fonts' rules come from that transform, so an empty stylesheet would
+        // hide why they're missing.
         const rsc = server?.environments.rsc;
         if (rsc && this.environment.name !== "rsc") {
-          await rsc.transformRequest(owner).catch(() => null);
+          await rsc.transformRequest(owner);
         }
         const css = store.get(owner);
         return [...(css?.values() ?? [])].join("\n");

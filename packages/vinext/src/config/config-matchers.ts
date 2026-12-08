@@ -958,6 +958,10 @@ function normalizeRedirectPathnameSlashes(destination: string): string {
  * token, so Next.js emits neither for a param that matched nothing: `/old`
  * redirects from `/old/:path*` to `/new`, not `/new/`. A pathname that is
  * only the param keeps its root.
+ *
+ * An optional `:p?` is not such a token in a destination: Next.js URL-parses
+ * the destination before it compiles the pathname (parseDestination in
+ * prepare-destination.ts), so its `?` starts the query.
  */
 function dropUnmatchedRepeatParams(destination: string, unmatchedParams: string[]): string {
   if (unmatchedParams.length === 0) return destination;

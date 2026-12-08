@@ -1290,7 +1290,10 @@ function shouldRetryValidationFailure(
   // stages (the Worker version and the cached RSC payload), and a staged
   // rollout can propagate one before the other. One matching identity does
   // not prove the response came from the uploaded build, so keep retrying
-  // until every configured identity matches. From that point, retry only
+  // until every configured identity matches. A missing identity header counts
+  // as a mismatch: it is what a version that has not taken the route yet (or
+  // a stage predating the header) answers, and `retries` still bounds it, so
+  // an identity that never arrives fails at the limit. From that point, retry only
   // transient HTTP failures; response-shape and admission failures are
   // deterministic for that build.
   if (expectedIdentities.some((matches) => !matches)) return true;

@@ -4,8 +4,8 @@
  * the manifest.
  *
  * `vinext start` reads them from disk. A Nitro preset without a filesystem
- * (Cloudflare, Deno Deploy, Vercel and Netlify edge) bundles them as Nitro
- * server assets instead, so seeding reads them from memory
+ * (Cloudflare, Deno Deploy, Vercel and Netlify edge) inlines them into its
+ * server bundle instead, so seeding reads them from memory
  * (nitro-prerender-seed.ts).
  */
 export type PrerenderFiles = {

@@ -4,6 +4,7 @@ import {
   type AppElementsSlotBinding,
 } from "./app-elements.js";
 import type { AppPageParams } from "./app-page-boundary.js";
+import { encodeAppElementsWireTreePath } from "./app-elements-wire-key.js";
 import type {
   AppPageErrorModule,
   AppPageLayoutEntry,
@@ -100,7 +101,13 @@ export function createAppPageSegmentPlan<
 }): AppPageSegmentPlan<TModule> {
   const identities: Record<string, string> = {};
   const graphIds = options.route.ids;
-  const rootBoundaryId = graphIds ? graphIds.rootBoundary : options.rootLayoutTreePath;
+  // Without graph ids, the root layout's wire tree path (bracket-free, like
+  // the graph's `root-boundary:` ids) stands in for the boundary.
+  const rootBoundaryId = graphIds
+    ? graphIds.rootBoundary
+    : options.rootLayoutTreePath === null
+      ? null
+      : encodeAppElementsWireTreePath(options.rootLayoutTreePath);
   const routeResetKey = resolveAppPageRouteStateKey(options.routeSegments, options.matchedParams);
   // Layouts and slot owners key off route prefixes, and owners repeat across
   // slots sharing a layout, so walking the route once per prefix beats

@@ -16,42 +16,15 @@ export type AppRouteRuntime = "edge" | "nodejs";
 type ReadSegmentRuntime = (filePath: string) => AppRouteRuntime | null;
 
 /**
- * The ESM blocks (`import`/`export` paragraphs outside code fences) of an MDX
- * file, which is where MDX allows `export const runtime = "edge"`.
+ * Keeps only the ESM of an MDX module (its `mdxjsEsm` nodes), as
+ * `loadMdxEsmReader` (utils/mdx-scan.ts) returns it from the MDX parser.
  */
-function extractMdxEsmSource(source: string): string {
-  const lines = source.split(/\r?\n/);
-  const blocks: string[] = [];
-  let fence: { marker: string; length: number } | null = null;
+export type ReadMdxEsm = (source: string) => string;
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    const leadingWhitespace = line.match(/^[ \t]*/)?.[0] ?? "";
-    const trimmed = line.slice(leadingWhitespace.length);
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fenceMatch && leadingWhitespace.length <= 3) {
-      const marker = fenceMatch[1]![0]!;
-      const length = fenceMatch[1]!.length;
-      if (!fence) fence = { marker, length };
-      else if (marker === fence.marker && length >= fence.length) fence = null;
-      continue;
-    }
-    if (fence || leadingWhitespace.length > 3 || !/^(?:export|import)\s/.test(trimmed)) {
-      continue;
-    }
-
-    const block: string[] = [];
-    while (index < lines.length && lines[index]!.trim() !== "") {
-      block.push(lines[index]!);
-      index += 1;
-    }
-    blocks.push(block.join("\n"));
-  }
-
-  return blocks.join("\n");
-}
-
-function readSegmentRuntime(filePath: string): AppRouteRuntime | null {
+function readSegmentRuntime(
+  filePath: string,
+  readMdxEsm: ReadMdxEsm | null | undefined,
+): AppRouteRuntime | null {
   let source: string;
   try {
     source = fs.readFileSync(filePath, "utf8");
@@ -59,9 +32,19 @@ function readSegmentRuntime(filePath: string): AppRouteRuntime | null {
     return null;
   }
 
-  // MDX ESM blocks are plain JavaScript; parse them as a `.jsx` module.
   if (filePath.toLowerCase().endsWith(".mdx")) {
-    return readDeclaredRuntime(extractMdxEsmSource(source), `${filePath}.jsx`, false);
+    // Only the MDX parser knows which `export` lines are ESM: a fenced code
+    // block, an indented one, or an HTML comment can hold the same text, and
+    // an export object can span lines. Without the parser the runtime can't
+    // be told, and guessing could put an Edge route in the Node graph.
+    if (!readMdxEsm) {
+      throw new Error(
+        `vinext: reading the segment config of ${filePath} needs @mdx-js/mdx, ` +
+          "the parser @mdx-js/rollup compiles MDX with. Install @mdx-js/rollup.",
+      );
+    }
+    // The ESM nodes are plain JavaScript; read them as a `.jsx` module.
+    return readDeclaredRuntime(readMdxEsm(source), `${filePath}.jsx`, false);
   }
   return readDeclaredRuntime(source, filePath, false);
 }
@@ -101,17 +84,27 @@ function resolveAppRouteBuildRuntimeWithReader(
   return "nodejs";
 }
 
-export function resolveAppRouteBuildRuntime(route: AppRoute): AppRouteRuntime {
-  return resolveAppRouteBuildRuntimeWithReader(route, readSegmentRuntime);
+/**
+ * `readMdxEsm` is required when the route has `.mdx` segments: it is null when
+ * page extensions don't include MDX, and `loadMdxEsmReader` otherwise.
+ */
+export function resolveAppRouteBuildRuntime(
+  route: AppRoute,
+  readMdxEsm?: ReadMdxEsm | null,
+): AppRouteRuntime {
+  return resolveAppRouteBuildRuntimeWithReader(route, (filePath) =>
+    readSegmentRuntime(filePath, readMdxEsm),
+  );
 }
 
 export function resolveAppRouteBuildRuntimes(
   routes: readonly AppRoute[],
+  readMdxEsm?: ReadMdxEsm | null,
 ): readonly AppRouteRuntime[] {
   const runtimeByPath = new Map<string, AppRouteRuntime | null>();
   const readRuntime = (filePath: string): AppRouteRuntime | null => {
     if (runtimeByPath.has(filePath)) return runtimeByPath.get(filePath) ?? null;
-    const runtime = readSegmentRuntime(filePath);
+    const runtime = readSegmentRuntime(filePath, readMdxEsm);
     runtimeByPath.set(filePath, runtime);
     return runtime;
   };

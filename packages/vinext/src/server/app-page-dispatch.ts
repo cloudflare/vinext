@@ -94,7 +94,7 @@ import {
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
 import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
-import { readAppPageConditionalRequest } from "./app-page-etag.js";
+import { failedPrerenderResponse, readAppPageConditionalRequest } from "./app-page-etag.js";
 import {
   consumeAppPageRenderObservationState,
   discardAppPageRenderState,
@@ -128,7 +128,6 @@ import {
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
-  VINEXT_CACHE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
@@ -136,7 +135,6 @@ import {
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
-import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import {
   isPrerenderBuildFailingError,
   markPrerenderRenderError,
@@ -3195,15 +3193,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       // it and loads the document instead. Either way a 500 nothing stores.
       // Ported from Next.js: packages/next/src/build/templates/app-page-runtime.ts
       // (handleResponse's `'error' in cacheEntry` branch, vercel/next.js#99037)
-      const headers = new Headers(response.headers);
-      headers.delete(VINEXT_CACHE_HEADER);
-      headers.delete("Content-Length");
-      headers.delete("ETag");
-      headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
-      const failed = new Response(options.isRscRequest ? null : body, { headers, status: 500 });
-      copyLinkHeaderProvenance(response.headers, failed.headers);
-      return failed;
+      return failedPrerenderResponse(response, options.isRscRequest ? null : body);
     }
     if (body === null) return response;
     const buffered = new Response(body, {

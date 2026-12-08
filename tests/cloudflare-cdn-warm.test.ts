@@ -1873,6 +1873,34 @@ describe("Cloudflare CDN warmup", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  // A missing identity counts as "not propagated yet", so it retries, but only
+  // up to `retries`: an identity that never arrives fails at the limit, and a
+  // shape failure on the same response is reported once the identities agree.
+  it("fails at the retry limit when one build identity never arrives", async () => {
+    const fetchImpl = vi.fn(async () => {
+      const response = cacheableRsc();
+      response.headers.delete(VINEXT_CDN_BUILD_ID_HEADER);
+      response.headers.set("vary", "User-Agent");
+      return response;
+    });
+
+    await expect(
+      warmCdnCache({
+        expectedBuildId: "build-a",
+        expectedRscBuildId: "rsc-build-a",
+        fetchImpl: fetchImpl as typeof fetch,
+        paths: [],
+        propagatingTarget: true,
+        retries: 2,
+        retryDelayMs: 0,
+        rscPaths: ["/never-propagated"],
+        strict: true,
+        targetUrl: "https://app.example.com",
+      }),
+    ).rejects.toThrow(/X-Vinext-Build-Id does not match build build-a \(received missing\)|Vary is missing/);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
   it("retries first and later staged-target failures only after the initial queue", async () => {
     const attempts = new Map<string, number>();
     const calls: string[] = [];

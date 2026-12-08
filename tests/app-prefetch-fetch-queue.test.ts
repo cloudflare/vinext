@@ -172,6 +172,7 @@ describe("app prefetch fetch queue priority", () => {
       name: string,
       priority: "low" | "high",
       sortId?: number,
+      phase?: Parameters<FetchQueue["scheduleAppPrefetchFetch"]>[4],
     ): Promise<Response> =>
       queue.scheduleAppPrefetchFetch(
         () => {
@@ -187,9 +188,31 @@ describe("app prefetch fetch queue priority", () => {
         priority,
         undefined,
         sortId,
+        phase,
       );
     return { releases, schedule, started };
   }
+
+  // compareQueuePriority (scheduler.ts:2695-2716): at the same priority, a
+  // route tree runs before an App Shell, and an App Shell before the rest,
+  // whatever order they were scheduled in.
+  it("sends a queued route tree before newer segment requests", async () => {
+    const queue = await loadQueue();
+    const { releases, schedule, started } = track(queue);
+
+    for (const name of ["a", "b", "c", "d"]) void schedule(name, "low");
+    await flushMicrotasks();
+    void schedule("tree", "low", undefined, queue.APP_PREFETCH_PHASE_ROUTE_TREE);
+    void schedule("shell", "low", undefined, queue.APP_PREFETCH_PHASE_SHELL);
+    void schedule("segment", "low");
+    await flushMicrotasks();
+
+    for (const name of ["a", "b", "c"]) {
+      releases.get(name)!();
+      await flushMicrotasks();
+    }
+    expect(started.slice(4)).toEqual(["tree", "shell", "segment"]);
+  });
 
   it("sends the most recently scheduled queued prefetch first", async () => {
     const queue = await loadQueue();

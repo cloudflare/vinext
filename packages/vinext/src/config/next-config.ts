@@ -762,6 +762,12 @@ export type ResolvedNextConfig = {
    * without a trailing slash.
    */
   clientRouterFilterRedirects: string[];
+  /**
+   * `experimental.clientRouterFilter` (default true). Like Next.js's
+   * `__NEXT_CLIENT_ROUTER_FILTER_ENABLED` (build/define-env.ts:245), false
+   * turns the Pages Router's client router filter off entirely.
+   */
+  clientRouterFilter: boolean;
   rewrites: {
     beforeFiles: NextRewrite[];
     afterFiles: NextRewrite[];
@@ -2448,6 +2454,7 @@ export async function resolveNextConfig(
       useCacheTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT * 0.9,
       redirects: [],
       clientRouterFilterRedirects: [],
+      clientRouterFilter: true,
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
       images: undefined,
@@ -2999,6 +3006,7 @@ export async function resolveNextConfig(
     ...resolveUseCacheTimeouts(config, experimental),
     redirects,
     clientRouterFilterRedirects,
+    clientRouterFilter: experimental?.clientRouterFilter !== false,
     rewrites,
     headers,
     images,

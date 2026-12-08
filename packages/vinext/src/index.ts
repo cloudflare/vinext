@@ -245,7 +245,10 @@ import {
   nitroTracedExternals,
   type NitroTraceDep,
 } from "./build/nitro-trace-deps.js";
-import { emitNitroPrerenderOutput } from "./build/nitro-prerender-output.js";
+import {
+  emitNitroPrerenderOutput,
+  registerNitroPrerenderAssetsPlugin,
+} from "./build/nitro-prerender-output.js";
 import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
@@ -7125,7 +7128,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             );
             // Resolved right before code generation, so the dev fingerprint
             // describes the exact runtime-qualified imports baked into it.
-            const routeRuntimes = resolveAppRouteBuildRuntimes(routes);
+            // An `.mdx` segment declares its runtime in ESM only the MDX parser
+            // can tell apart from code fences, so its reader comes along.
+            const routeRuntimes = resolveAppRouteBuildRuntimes(
+              routes,
+              pageExtensionsIncludeMdx(nextConfig?.pageExtensions ?? [])
+                ? await loadMdxEsmReader(root)
+                : null,
+            );
             if (isServeCommand && id !== RESOLVED_APP_REQUEST_ENTRY) {
               devAppRouteRuntimeFingerprint = createAppRouteRuntimeFingerprint(
                 routes,
@@ -8056,7 +8066,8 @@ export const loadServerActionClient = ${
           this.emitFile({
             type: "asset",
             fileName: PREGENERATED_CONCRETE_PATHS_MODULE,
-            source: "delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;\n",
+            source:
+              "delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;\ndelete globalThis.__VINEXT_PRERENDERED_APP_ROUTES;\n",
           });
         }
       },
@@ -8588,7 +8599,12 @@ export const loadServerActionClient = ${
             .catch(() => {})
             .then(async () => {
               const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
-              const routeRuntimes = resolveAppRouteBuildRuntimes(routes);
+              const routeRuntimes = resolveAppRouteBuildRuntimes(
+                routes,
+                pageExtensionsIncludeMdx(nextConfig?.pageExtensions ?? [])
+                  ? await loadMdxEsmReader(root)
+                  : null,
+              );
               const nextFingerprint = createAppRouteRuntimeFingerprint(routes, routeRuntimes);
               if (nextFingerprint === devAppRouteRuntimeFingerprint) return;
               invalidateRscEntryModule();
@@ -11316,7 +11332,8 @@ export const loadServerActionClient = ${
       // built (vinext:build-lifecycle-host-prerender) inside Nitro's server
       // output, where the service entries seed them from (#3431). Presets
       // without a filesystem (`node: false`, Workers) can't read them; their
-      // routes render on demand as before.
+      // Nitro plugin carries the output inline instead
+      // (registerNitroPrerenderAssetsPlugin).
       generateBundle(_options, bundle) {
         if (this.environment?.name !== "nitro" || !nitroPrerenderManifestDir) return;
         if (!nitroOptions || nitroOptions.dev || nitroOptions.node === false) return;
@@ -11407,6 +11424,10 @@ export const loadServerActionClient = ${
               nitro.options.plugins.push(requestTargetPlugin);
             }
           }
+
+          // Seeds the prerendered routes on a preset without a filesystem,
+          // which gets the prerender phase's output inlined (#3431).
+          registerNitroPrerenderAssetsPlugin(nitro.options, () => nitroPrerenderManifestDir);
 
           nitroPublicFiles = registerNitroPublicFiles(
             nitro.options,

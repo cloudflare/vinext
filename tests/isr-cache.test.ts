@@ -36,6 +36,7 @@ import {
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { fnv1a64 } from "../packages/vinext/src/utils/hash.js";
 import { buildPageCacheTags } from "../packages/vinext/src/server/implicit-tags.js";
+import { markAppPprDynamicFallbackShellHtml } from "../packages/vinext/src/server/app-ppr-fallback-shell.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
   createRequestContext,
@@ -212,8 +213,9 @@ describe("App Router ISR cache key primitives", () => {
 
     expect(appIsrHtmlKey("/about/")).toBe("app:v3:/about:html");
     expect(appIsrRscKey("/about/")).toBe("app:v3:/about:rsc");
-    expect(appIsrRouteKey("/api/feed")).toBe("app:v3:/api/feed:route");
-    expect(appIsrRouteKey("/api/feed/")).toBe("app:v3:/api/feed:route:trailing-slash");
+    // Route-handler entries didn't change with the page v3 format, so their keys stay v2.
+    expect(appIsrRouteKey("/api/feed")).toBe("app:v2:/api/feed:route");
+    expect(appIsrRouteKey("/api/feed/")).toBe("app:v2:/api/feed:route:trailing-slash");
   });
 
   it("includes the build id when present", () => {
@@ -275,8 +277,9 @@ describe("App Router ISR cache key primitives", () => {
 
   // v3 stores a page's own PPR shell under the page keys. A v2 reader would
   // serve that shell as the finished page, so a rollback with a stable build
-  // id must not reach v3 entries, nor v3 code reach v2 ones.
-  it("keeps v2 App entries unreachable when the build id stays stable", async () => {
+  // id must not reach v3 page entries, nor v3 code reach v2 ones. Route-handler
+  // entries didn't change, so they stay v2 and reachable across the deploy.
+  it("keeps v2 App page entries unreachable and v2 route entries reachable when the build id stays stable", async () => {
     process.env.__VINEXT_BUILD_ID = "stable-build";
     setCacheHandler(new MemoryCacheHandler());
     const v2Value = buildAppPageCacheValue("<html>v2</html>");
@@ -291,7 +294,8 @@ describe("App Router ISR cache key primitives", () => {
     expect(appIsrHtmlKey("/dashboard")).toBe("app:v3:stable-build:/dashboard:html");
     await expect(isrGet(appIsrHtmlKey("/dashboard"))).resolves.toBeNull();
     await expect(isrGet(appIsrRscKey("/dashboard"))).resolves.toBeNull();
-    await expect(isrGet(appIsrRouteKey("/api/feed"))).resolves.toBeNull();
+    expect(appIsrRouteKey("/api/feed")).toBe("app:v2:stable-build:/api/feed:route");
+    await expect(isrGet(appIsrRouteKey("/api/feed"))).resolves.not.toBeNull();
   });
 
   it("hashes long pathname keys while preserving the cache entry suffix", () => {
@@ -569,6 +573,31 @@ describe("ISR expire ceiling", () => {
 describe("MemoryCacheHandler tag invalidation durability", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  // A path's own shell shares its page's key. Its producer reads the key, then
+  // writes; a page another request stores in between must survive the write.
+  it("never lets a path's own shell replace a page stored after the shell's read", async () => {
+    const handler = new MemoryCacheHandler();
+    const key = appIsrHtmlKey("/posts/one");
+    const shell = (html: string) =>
+      buildAppPageCacheValue(markAppPprDynamicFallbackShellHtml(html));
+    const shellWrite = { appPageShellPart: "document", revalidate: false, tags: [] };
+
+    expect(await handler.get(key, { appPageShellPart: "document" })).toBeNull();
+    await handler.set(key, buildAppPageCacheValue("<p>page</p>"), { revalidate: false, tags: [] });
+    await handler.set(key, shell("<p>shell</p>"), shellWrite);
+    expect((await handler.get(key))?.value).toMatchObject({ html: "<p>page</p>" });
+
+    // A shell still replaces a shell, and anything replaces a shell.
+    const other = appIsrHtmlKey("/posts/two");
+    await handler.set(other, shell("<p>old shell</p>"), shellWrite);
+    await handler.set(other, shell("<p>new shell</p>"), shellWrite);
+    expect((await handler.get(other))?.value).toMatchObject({
+      html: markAppPprDynamicFallbackShellHtml("<p>new shell</p>"),
+    });
+    await handler.set(other, buildAppPageCacheValue("<p>page</p>"), { revalidate: false, tags: [] });
+    expect((await handler.get(other))?.value).toMatchObject({ html: "<p>page</p>" });
   });
 
   // Next.js keeps every tag invalidation in an unbounded map, so an entry

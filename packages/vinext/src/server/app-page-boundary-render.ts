@@ -509,19 +509,22 @@ function createAppPageBoundaryRscPayload<TModule extends AppPageModule>(
 
   const rootLayoutTreePath = layoutEntries[0]?.treePath ?? options.rootLayoutTreePath ?? null;
 
+  const metadataEntries = AppElementsWire.createMetadataEntries({
+    interceptionContext: null,
+    layoutIds: layoutEntries.map((entry) => entry.id),
+    rootLayoutTreePath,
+    routeId,
+    sourcePage: sourcePageSegments ? createAppPageSourcePage(sourcePageSegments) : null,
+  });
   return {
-    ...AppElementsWire.createMetadataEntries({
-      interceptionContext: null,
-      layoutIds: layoutEntries.map((entry) => entry.id),
-      rootLayoutTreePath,
-      routeId,
-      sourcePage: sourcePageSegments ? createAppPageSourcePage(sourcePageSegments) : null,
-    }),
+    ...metadataEntries,
     // Like Next.js' build ID in every initial RSC payload, so a static export
-    // 404 page can compare later payloads against its own deployment.
+    // 404 page can compare later payloads against its own deployment. The root
+    // boundary is the payload's wire `__rootLayout`, as app-page-render.ts
+    // reads it for every other payload.
     [AppElementsWire.keys.artifactCompatibility]: createArtifactCompatibilityEnvelope({
       deploymentVersion: process.env.__VINEXT_BUILD_ID ?? null,
-      rootBoundaryId: rootLayoutTreePath,
+      rootBoundaryId: metadataEntries[AppElementsWire.keys.rootLayout],
     }),
     [routeId]: options.element,
   };

@@ -861,6 +861,10 @@ const DECODED_FETCH_FRAMING_HEADERS = [
   "transfer-encoding",
 ] as const;
 
+// The codings fetch decodes (undici's Fetch "handle content codings" step;
+// workerd decodes gzip and br).
+const RUNTIME_DECODED_CONTENT_ENCODINGS = new Set(["gzip", "x-gzip", "deflate", "br", "zstd"]);
+
 function bodyIsGzip(body: Uint8Array): boolean {
   return body.byteLength >= 2 && body[0] === 0x1f && body[1] === 0x8b;
 }
@@ -892,9 +896,16 @@ function omitStaleDecodedFramingHeaders(headers: Headers, body: Uint8Array): voi
     declaredLength !== null &&
     Number.isFinite(declaredLength) &&
     declaredLength !== body.byteLength;
-  const gzipHeaderOnPlainBody =
-    names.some((name) => name === "gzip" || name === "x-gzip") && !bodyIsGzip(body);
-  if (!lengthIsStale && !gzipHeaderOnPlainBody) return;
+  const isGzipLabelled = names.some((name) => name === "gzip" || name === "x-gzip");
+  const gzipHeaderOnPlainBody = isGzipLabelled && !bodyIsGzip(body);
+  // Only gzip carries a magic number. A br/deflate/zstd body the fetch
+  // decoded, sent without a Content-Length (chunked), has nothing to compare,
+  // so an encoding the runtime's fetch decodes is taken as decoded then.
+  const decodedWithoutLength =
+    declaredLength === null &&
+    names.every((name) => RUNTIME_DECODED_CONTENT_ENCODINGS.has(name)) &&
+    !(isGzipLabelled && bodyIsGzip(body));
+  if (!lengthIsStale && !gzipHeaderOnPlainBody && !decodedWithoutLength) return;
 
   for (const name of DECODED_FETCH_FRAMING_HEADERS) headers.delete(name);
 }

@@ -618,8 +618,7 @@ let latestRscHmrUpdateId = 0;
 let rscHmrUpdateReceivedBeforeBootstrap = false;
 let rscHmrBootstrapHandler: (() => void) | null = null;
 if (import.meta.env.DEV && import.meta.hot) {
-  import.meta.hot.on("rsc:update", (k2dbg: unknown) => {
-    console.log("[K2DBG] rsc:update", performance.now().toFixed(0), JSON.stringify(k2dbg)); // K2DBG
+  import.meta.hot.on("rsc:update", () => {
     if (rscHmrBootstrapHandler) rscHmrBootstrapHandler();
     else rscHmrUpdateReceivedBeforeBootstrap = true;
   });
@@ -890,6 +889,8 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
   routeManifest: BrowserRouteManifest;
+  /** The navigation's own response, after which its shell is no longer needed. */
+  superseded: PromiseLike<unknown>;
 }): Promise<LearnedOptimisticRouteTemplate | null> {
   const source = AppElementsWire.decodeCacheKey(options.cacheKey);
   if (source.interceptionContext !== options.interceptionContext) return null;
@@ -903,8 +904,9 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
     createFromFetch<AppWireElements>(Promise.resolve(restoreRscResponse(options.entry.snapshot))),
   );
   // A mirroring loading shell is committed only once the rows it renders above
-  // its boundaries have been read (bounded, so a slow module gives the shell up).
-  await settleOptimisticRouteRows(elements);
+  // its boundaries have been read, or the navigation's response arrived first,
+  // which gives the shell up.
+  await settleOptimisticRouteRows(elements, options.superseded);
   // It left the cache or was replaced while it decoded. A replacement is
   // learned in its own right.
   if (getPrefetchCache().get(options.cacheKey) !== options.entry) return null;
@@ -940,6 +942,7 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
   routeManifest: BrowserRouteManifest | null;
+  superseded: PromiseLike<unknown>;
 }): Promise<void> {
   const { routeManifest } = options;
   if (routeManifest === null) return;
@@ -993,6 +996,7 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
               interceptionContext: options.interceptionContext,
               mountedSlotsHeader: options.mountedSlotsHeader,
               routeManifest,
+              superseded: options.superseded,
             }),
           { cacheKey, entry },
         ),
@@ -3299,6 +3303,8 @@ function bootstrapHydration(
             interceptionContext: requestInterceptionContext,
             mountedSlotsHeader,
             routeManifest,
+            // The live request started above: once it answers, the shell is moot.
+            superseded: liveNavigationFetch.take(),
           });
           if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
@@ -4150,7 +4156,6 @@ function bootstrapHydration(
       // empty; if it throws again, devOnCaughtError/devOnUncaughtError
       // re-populates it. Without this, an old "DropZone is not defined"
       // error would linger after the developer fixed the bug.
-      console.log("[K2DBG] dismiss", performance.now().toFixed(0), updateId); // K2DBG
       devErrorOverlay?.dismissOverlay();
       // Interception context on HMR re-renders is intentionally deferred:
       // preserving intercepted modal state across HMR reloads is out of scope
@@ -4171,7 +4176,6 @@ function bootstrapHydration(
         await createRscRequestUrl(window.location.pathname + window.location.search, hmrHeaders),
         { headers: hmrHeaders },
       );
-      void hmrResponse.then((r) => console.log("[K2DBG] fetched", performance.now().toFixed(0), r.status)); // K2DBG
       // Enter the controller before the response arrives, so this update
       // supersedes an older one that is still decoding.
       await browserNavigationController.hmrReplaceTree(

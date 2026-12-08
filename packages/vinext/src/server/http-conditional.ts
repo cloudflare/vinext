@@ -58,6 +58,21 @@ export function matchesIfNoneMatch(ifNoneMatch: string | undefined, etag: string
   return sawTag && matched;
 }
 
+/** The request headers Next.js's `fresh` reads to answer a page with a 304. */
+export type PageConditionalRequest = {
+  cacheControl?: string;
+  ifModifiedSince?: string;
+  ifNoneMatch?: string;
+};
+
+export function readPageConditionalRequest(request: Request): PageConditionalRequest {
+  return {
+    cacheControl: request.headers.get("Cache-Control") ?? undefined,
+    ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
+    ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
+  };
+}
+
 /**
  * Whether a page answers its request with a 304, as Next.js's
  * `sendEtagResponse` does with `fresh(req.headers, { etag })`. Next.js gives a
@@ -65,7 +80,7 @@ export function matchesIfNoneMatch(ifNoneMatch: string | undefined, etag: string
  * a request `Cache-Control: no-cache` always does.
  */
 export function isPageNotModified(
-  request: { cacheControl?: string; ifModifiedSince?: string; ifNoneMatch?: string },
+  request: PageConditionalRequest,
   etag: string,
 ): boolean {
   return (

@@ -23,10 +23,15 @@ import {
   scriptParserLanguage,
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
+import { setBoundedCacheEntry } from "../utils/bounded-cache.js";
 import { hasNextJsCondition } from "../utils/next-js-condition.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
+
+// Barrel entries cached per environment, importer and specifier. A miss only
+// costs one resolve, so a large app that cycles past it stays correct.
+const MAX_ENTRY_PATH_CACHE_ENTRIES = 4_096;
 
 /**
  * Prefix of the private ids the transform emits for bare sub-package sources
@@ -718,7 +723,9 @@ export function createOptimizeImportsPlugin(
   const exportMapCache = new Map<string, BarrelExportMap>();
   // Barrel entries resolved per environment, importer and specifier: importers
   // can see different installed copies or aliases of the same package, and
-  // each environment resolves its own conditions.
+  // each environment resolves its own conditions. Bounded: a long dev session
+  // keeps adding importers (renamed and deleted files included) between the
+  // rebuilds that clear it.
   const entryPathCache = new Map<string, string | null>();
   let optimizedPackages: Set<string> = new Set();
   let hasOptimizedImportSource: (code: string) => boolean = () => false;
@@ -853,7 +860,12 @@ export function createOptimizeImportsPlugin(
               ) {
                 barrelEntry = null;
               }
-              entryPathCache.set(cacheKey, barrelEntry ?? null);
+              setBoundedCacheEntry(
+                entryPathCache,
+                cacheKey,
+                barrelEntry ?? null,
+                MAX_ENTRY_PATH_CACHE_ENTRIES,
+              );
             }
           }
           const exportMap = await buildBarrelExportMap(barrelEntry, readFileSafe, exportMapCache);

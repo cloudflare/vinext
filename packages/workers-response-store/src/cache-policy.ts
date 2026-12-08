@@ -121,7 +121,12 @@ export function deriveCachePolicy(
 /** Seconds from a re-store until it is stale (`freshSeconds`) and until it expires. */
 export type RetainedWindow = { freshSeconds: number; expireSeconds: number };
 
-// Vinext stores `revalidate = false` as this one-year lifetime (`s-maxage=31536000`).
+// The shortest lifetime that encodes `revalidate = false`. Stored headers carry a lifetime, not
+// Next.js's `revalidate`, and its writers encode `false` as one of at least a year: Next.js's
+// `getCacheControlHeader` (packages/next/src/server/lib/cache-control.ts) and vinext's pages send
+// `s-maxage=31536000`, and vinext's data cache sends ten years. A numeric `revalidate` of a year
+// gets the same header as `false` there, so the two can't be told apart here; a year or more
+// reads as `false`.
 const STATIC_REVALIDATE_SECONDS = 31_536_000;
 const MIN_RETRY_SECONDS = 3;
 const MAX_RETRY_SECONDS = 30;
@@ -132,7 +137,8 @@ const MAX_RETRY_SECONDS = 30;
  * fresh again for its `revalidate` clamped to 3-30 s (`revalidate || 3`, so `revalidate = false`
  * retries after 3 s), and servable for at least 3 s beyond that or its original lifetime,
  * whichever is longer. `headers` are the entry's stored response headers, read with the parser
- * its policy came from.
+ * its policy came from. Next.js keeps an undefined `expire` undefined; a header has no undefined
+ * lifetime, and vinext's writers send one as a stale window of a year or more, which this keeps.
  *
  * A policy that forbids stale serving (`s-maxage`, `must-revalidate`, `proxy-revalidate`) gets
  * the retry window but no stale window, so the entry still hard-expires. Returns null for one
@@ -143,7 +149,7 @@ export function failedRegenerationWindow(headers: Headers): RetainedWindow | nul
   const { maxAge, reuseForbidden, staleServingForbidden, staleWhileRevalidate } =
     parseCacheLifetime(headers);
   if (reuseForbidden || (maxAge === 0 && staleWhileRevalidate === 0)) return null;
-  const revalidate = maxAge === STATIC_REVALIDATE_SECONDS ? MIN_RETRY_SECONDS : maxAge;
+  const revalidate = maxAge >= STATIC_REVALIDATE_SECONDS ? MIN_RETRY_SECONDS : maxAge;
   const freshSeconds = Math.min(Math.max(revalidate, MIN_RETRY_SECONDS), MAX_RETRY_SECONDS);
   return {
     freshSeconds,

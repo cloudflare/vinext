@@ -30,6 +30,10 @@ function formatObject(arg: unknown, depth: number): string {
         for (const key of keys) {
           const desc = Object.getOwnPropertyDescriptor(arg, key);
           if (desc && !desc.get && !desc.set) {
+            // Next.js reads the descriptor of the literal key 'key' here, so
+            // its loop never prints an entry and needs no separator. Reading
+            // each entry's own descriptor does, as the console prints them.
+            if (result !== "{") result += ", ";
             const jsonKey = JSON.stringify(key);
             result += jsonKey !== `"${key}"` ? `${jsonKey}: ` : `${key}: `;
             result += formatObject(desc.value, depth + 1);

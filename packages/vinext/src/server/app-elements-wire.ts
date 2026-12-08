@@ -15,11 +15,19 @@ import type { BfcacheSegmentIdentity } from "./bfcache-identity.js";
 import { compareStrings } from "../utils/compare.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
+  createAppElementsWireLayoutId,
   createAppElementsWireSlotId,
+  createAppElementsWireTemplateId,
+  decodeAppElementsWireTreePath,
+  encodeAppElementsWireTreePath,
   isAppElementsWireSlotId,
   parseAppElementsWireElementKey,
   type AppElementsWireElementKey,
 } from "./app-elements-wire-key.js";
+import {
+  createSegmentRequestKeyPartFromFolderName,
+  parseSegmentRequestKeyPart,
+} from "./app-segment-request-key.js";
 
 const APP_INTERCEPTION_SEPARATOR = "\0";
 const LEGACY_APP_SOURCE_PAGE_KEY = "__sourcePage";
@@ -464,13 +472,8 @@ function createAppPayloadPageId(routePath: string, interceptionContext: string |
   return appendInterceptionContext(`page:${routePath}`, interceptionContext);
 }
 
-function createAppPayloadLayoutId(treePath: string): string {
-  return `layout:${treePath}`;
-}
-
-function createAppPayloadTemplateId(treePath: string): string {
-  return `template:${treePath}`;
-}
+const createAppPayloadLayoutId = createAppElementsWireLayoutId;
+const createAppPayloadTemplateId = createAppElementsWireTemplateId;
 
 function createAppPayloadCacheKey(rscUrl: string, interceptionContext: string | null): string {
   return appendInterceptionContext(rscUrl, interceptionContext);
@@ -505,10 +508,15 @@ function isSourcePageSegments(value: unknown): value is readonly string[] {
   );
 }
 
+// Each folder name travels as its segment request key part (`[teamSlug]` →
+// `$d$teamSlug`), like the tree paths in element ids, so no payload carries a
+// bracket pattern name.
 function encodeSourcePageSegments(sourcePage: string | null | undefined): readonly string[] | null {
   if (typeof sourcePage !== "string" || !sourcePage.startsWith("/")) return null;
   const segments = sourcePage.slice(1).split("/");
-  return isSourcePageSegments(segments) ? segments : null;
+  return isSourcePageSegments(segments)
+    ? segments.map(createSegmentRequestKeyPartFromFolderName)
+    : null;
 }
 
 function createAppElementsWireMetadataEntries(
@@ -523,7 +531,10 @@ function createAppElementsWireMetadataEntries(
       : {}),
     [APP_INTERCEPTION_CONTEXT_KEY]: input.interceptionContext,
     [APP_LAYOUT_IDS_KEY]: layoutIds,
-    [APP_ROOT_LAYOUT_KEY]: input.rootLayoutTreePath,
+    [APP_ROOT_LAYOUT_KEY]:
+      input.rootLayoutTreePath === null
+        ? null
+        : encodeAppElementsWireTreePath(input.rootLayoutTreePath),
     ...(input.dynamicStaleTimeSeconds === undefined
       ? {}
       : { [APP_DYNAMIC_STALE_TIME_KEY]: input.dynamicStaleTimeSeconds }),
@@ -885,7 +896,15 @@ function readSourcePageMetadata(value: unknown): string | null {
     return value.startsWith("/") ? value : null;
   }
   if (!isSourcePageSegments(value)) return null;
-  return `/${value.join("/")}`;
+  const folderNames: string[] = [];
+  for (const part of value) {
+    const folderName = parseSegmentRequestKeyPart(part);
+    // A part that is no request key is a folder name from a payload cached
+    // before the parts were encoded.
+    if (folderName === null) return `/${value.join("/")}`;
+    folderNames.push(folderName);
+  }
+  return `/${folderNames.join("/")}`;
 }
 
 function createMissingCacheEntryReuseProof(): CacheEntryReuseProof {
@@ -1002,6 +1021,12 @@ export function readAppElementsMetadata(
   if (rootLayoutTreePath !== null && typeof rootLayoutTreePath !== "string") {
     throw new Error("[vinext] Invalid __rootLayout in App Router payload: expected string or null");
   }
+  // The wire carries the tree path as segment request key parts. A value that
+  // does not decode is a folder path from a payload cached before that.
+  const decodedRootLayoutTreePath =
+    rootLayoutTreePath === null
+      ? null
+      : (decodeAppElementsWireTreePath(rootLayoutTreePath) ?? rootLayoutTreePath);
 
   const layoutIds = parseLayoutIds(elements[APP_LAYOUT_IDS_KEY]);
   const skippedLayoutIds = parseSkippedLayoutIds(elements[APP_SKIPPED_LAYOUT_IDS_KEY]);
@@ -1046,7 +1071,7 @@ export function readAppElementsMetadata(
     layoutIds,
     routeGraphId,
     routeId,
-    rootLayoutTreePath,
+    rootLayoutTreePath: decodedRootLayoutTreePath,
     bfcacheSegmentIdentities,
     retainedElementIds,
     skippedLayoutIds,

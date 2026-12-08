@@ -222,8 +222,9 @@ function createTurbopackLoadPlugin(
         let content: Buffer;
         try {
           content = await fs.promises.readFile(file);
-        } catch {
-          return null;
+        } catch (error) {
+          if (isMissingFileError(error)) return null;
+          throw error;
         }
 
         const environment = this.environment;
@@ -412,8 +413,9 @@ function createWebpackLoadPlugin(
         let content: Buffer;
         try {
           content = await fs.promises.readFile(file);
-        } catch {
-          return null;
+        } catch (error) {
+          if (isMissingFileError(error)) return null;
+          throw error;
         }
         const environment = this.environment;
         const result = await runner.run(this, {
@@ -441,6 +443,14 @@ function createWebpackLoadPlugin(
       },
     },
   };
+}
+
+// A missing file is not this plugin's to load: another plugin may serve the
+// id, or Vite's own loader reports it. Any other read error is surfaced, so a
+// file the rules match is never loaded without its loaders.
+function isMissingFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR";
 }
 
 function ruleBuiltins(

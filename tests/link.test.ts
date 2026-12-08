@@ -956,6 +956,42 @@ describe("Link App Router prefetch mode", () => {
     }
   });
 
+  // Ported from Next.js:
+  // test/e2e/app-dir/segment-cache/optimistic-routing-rewrite-detection-regression
+  // (v16.4.6). /featured and /myteam/garbage are rewritten to the root-level
+  // /[teamSlug] page, whose prefetch must carry the page's Suspense fallback.
+  it("prefetches the static shell of a root-level dynamic route with Cache Components", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: { href: "http://localhost/", origin: "http://localhost" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: false, patternParts: [":teamSlug"], isDynamic: true },
+      ],
+    };
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const rootDynamic = resolveAutoAppRoutePrefetch("/some-team");
+      expect(rootDynamic.staticShell).toBe(true);
+      // The shell is never the page a navigation reuses.
+      expect(rootDynamic.cacheForNavigation).toBe(false);
+      // An encoded delimiter keeps the shell out as well: its key would differ
+      // from the server's decoded param.
+      expect(resolveAutoAppRoutePrefetch("/foo%2Fbar").staticShell).toBeUndefined();
+      // Without a static shell, the route stays learning-only.
+      vi.stubEnv("NODE_ENV", "development");
+      expect(resolveAutoAppRoutePrefetch("/some-team").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/some-team").staticShell).toBeUndefined();
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("uses reusable full-route prefetches for static exports", () => {
     const originalWindow = globalThis.window;
     vi.stubEnv("NODE_ENV", "production");

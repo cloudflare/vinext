@@ -5,6 +5,7 @@ import {
   NEXT_REQUEST_ID_HEADER,
 } from "../server/headers.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { isAppPprDynamicFallbackShellHtml } from "../server/app-ppr-shell-marker.js";
 import { getRequestContext, isInsideUnifiedScope } from "./unified-request-context.js";
 import {
   readCacheControlNumberField,
@@ -322,6 +323,24 @@ export class MemoryCacheHandler implements CacheHandler {
     }
   }
 
+  /** Whether `key` holds a page, not a shell, that a read would not find expired. */
+  private holdsLivePage(key: string): boolean {
+    const entry = this.store.get(key);
+    const value = entry?.value;
+    if (!entry || value?.kind !== "APP_PAGE" || isAppPprDynamicFallbackShellHtml(value.html)) {
+      return false;
+    }
+    const now = Date.now();
+    if (entry.tags.some((tag) => this.isTagExpired(tag, entry.lastModified, now))) return false;
+    const retainUntil =
+      entry.expireAt === null
+        ? null
+        : this.dev
+          ? Math.max(entry.expireAt, entry.lastModified + DEV_MIN_RETENTION_SECONDS * 1000)
+          : entry.expireAt;
+    return retainUntil === null || now <= retainUntil;
+  }
+
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const entry = this.store.get(key);
     if (!entry) return null;
@@ -402,6 +421,10 @@ export class MemoryCacheHandler implements CacheHandler {
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
   ): Promise<void> {
+    // A path's own shell shares its page's key and never replaces a page
+    // stored there. Checked here, with no await before the write, so a page
+    // another request stored after the shell's producer read the key is kept.
+    if (ctx?.appPageShellPart !== undefined && this.holdsLivePage(key)) return;
     const tagSet = new Set<string>();
     if (data && "tags" in data && Array.isArray(data.tags)) {
       for (const tag of data.tags) tagSet.add(tag);

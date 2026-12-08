@@ -60,6 +60,9 @@ export type AppPageSearchParams = Record<string, string | string[]>;
 
 export type AppPageHeadModule = Record<string, unknown>;
 
+/** A module that exports no metadata, for a source with no module of its own. */
+export const NO_APP_PAGE_HEAD_MODULE: AppPageHeadModule = Object.freeze({});
+
 export type ApplyAppPageFileBasedMetadata =
   typeof import("./file-based-metadata.js").applyFileBasedMetadata;
 
@@ -82,7 +85,12 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   files?: AppPageSegmentFiles;
   /** Preserve an empty result as the most specific file-metadata source. */
   includeWhenEmpty?: boolean;
-  module: TModule;
+  /**
+   * The segment's module, or {@link NO_APP_PAGE_HEAD_MODULE} for a source
+   * that stands only for its directory's files (a fallback leaf without a
+   * convention module).
+   */
+  module: TModule | typeof NO_APP_PAGE_HEAD_MODULE;
   moduleRoute: string;
   params: AppPageParams;
   routeSegments: readonly string[];
@@ -1835,9 +1843,16 @@ function definesAppPageHead(module: AppPageHeadModule): boolean {
 }
 
 /** A branch at a fork of the loader tree, as selectDefaultMetadataBranch weighs it. */
-type AppPageHeadBranchCandidate = {
+export type AppPageHeadBranchCandidate = {
   /** -1 for the route's own branch, or the slot's index. */
   branch: number;
+  /**
+   * Whether the branch ends in Next.js's built-in default, the `__DEFAULT__`
+   * page an unmatched slot without its own default.tsx gets.
+   * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (isBuiltinFallback)
+   * https://github.com/vercel/next.js/blob/v16.4.6/crates/next-core/src/app_structure.rs (default_route_tree)
+   */
+  builtinFallback: boolean;
   /** The depth of the deepest segment on the branch that defines head. */
   definitionDepth: number;
   key: string;
@@ -1846,17 +1861,24 @@ type AppPageHeadBranchCandidate = {
 };
 
 /**
- * Pick the branch whose head a fork shows: `children` when it defines head
+ * Pick the branch whose head a fork shows: one that doesn't end in the
+ * built-in default over one that does, then `children` when it defines head
  * below the fork, or a named slot that does, then the deepest definition, the
  * deepest leaf and the first slot name.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (selectDefaultMetadataBranch)
  */
-function selectAppPageHeadBranchAtFork(
+export function selectAppPageHeadBranchAtFork(
   candidates: readonly AppPageHeadBranchCandidate[],
   forkDepth: number,
 ): AppPageHeadBranchCandidate {
   let selected = candidates[0];
   for (const candidate of candidates.slice(1)) {
+    // Next.js weighs this before anything else: a built-in default never
+    // replaces a branch the app defines, whatever its depth or slot name.
+    if (selected.builtinFallback !== candidate.builtinFallback) {
+      if (!candidate.builtinFallback) selected = candidate;
+      continue;
+    }
     const selectedIsChildren = selected.key === "children";
     if (selectedIsChildren !== (candidate.key === "children")) {
       const children = selectedIsChildren ? selected : candidate;
@@ -1950,6 +1972,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
   ];
 
   const slots: {
+    builtinFallback: boolean;
     definitionDepth: number;
     /** The directories whose files the branch carries: a `__DEFAULT__` segment's owner's. */
     directories: readonly string[];
@@ -1969,6 +1992,8 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
       // with its default.tsx as the page and none of the directory's files.
       // The files above the fork, merged before it, stay its owner's.
       slots.push({
+        // No default.tsx: Next.js gives the slot its built-in default.
+        builtinFallback: !parallelRoute.defaultPageModule,
         definitionDepth: segments.some((segment) => definesAppPageHead(segment.module))
           ? rootDepth
           : -1,
@@ -1997,6 +2022,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
         ])
       : slotSegments;
     slots.push({
+      builtinFallback: false,
       definitionDepth: maxDepth([...ownDepths, ...fileDepths(directories, rootDepth, pageDepth)]),
       directories,
       forkDepth: rootDepth - 1,
@@ -2009,6 +2035,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
   // below it picked, and the slots of its own directory, in loader-tree order.
   let children: AppPageHeadBranchCandidate = {
     branch: -1,
+    builtinFallback: false,
     definitionDepth: maxDepth(routeDefinitionDepths),
     key: "children",
     leafDepth: routePageDepth,
@@ -2023,6 +2050,7 @@ function planParallelAppPageHead<TModule extends AppPageHeadModule>(options: {
         ? [
             {
               branch,
+              builtinFallback: slot.builtinFallback,
               definitionDepth: Math.max(sharedDefinitionDepth, slot.definitionDepth),
               key: slot.name,
               leafDepth: slot.leafDepth,

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "pathslash";
 import { parseAst, type Alias, type ESTree } from "vite";
+import { findInstalledPackageDir } from "../utils/installed-package.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { canonicalizeFilePath, NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
@@ -15,6 +16,17 @@ import {
 // Adapter Worker entries are small module graphs. The cap only bounds startup
 // work if an entry unexpectedly reaches a large part of its package.
 const MAX_HOST_ENTRY_FILES = 64;
+
+let warnedSkippedHostEntryFile = false;
+
+function warnSkippedHostEntryFile(file: string, error: unknown): void {
+  if (warnedSkippedHostEntryFile) return;
+  warnedSkippedHostEntryFile = true;
+  console.warn(
+    `[vinext] Could not read ${file} while collecting the adapter entry's dependencies to pre-bundle; ` +
+      `its imports will be found on first load instead (${error instanceof Error ? error.message : String(error)}).`,
+  );
+}
 
 /**
  * Collect the bare imports reachable from an adapter-owned multi-stage entry.
@@ -69,7 +81,16 @@ export function collectHostEntryOptimizeDepsIncludes(
     let specifiers: string[];
     try {
       specifiers = runtimeImportSpecifiers(fs.readFileSync(file, "utf-8"), lang);
-    } catch {
+    } catch (error) {
+      // A relative import is followed by its literal path, so `./x.js` written
+      // for a `./x.ts` source (which Vite resolves) is missing here: expected.
+      // Anything else (a parse error, a permission error) is reported once;
+      // the entry's other imports are still collected, and the skipped file's
+      // dependencies are found by the optimizer on first load, as without
+      // these includes.
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        warnSkippedHostEntryFile(file, error);
+      }
       continue;
     }
 
@@ -175,23 +196,4 @@ function findOwningPackageName(file: string, owners: Map<string, string | null>)
   }
   owners.set(fileDirectory, owner);
   return owner;
-}
-
-/**
- * Resolve `packageName` from `directory` to its real package directory,
- * walking up through node_modules directories like Node and Vite do. Returns
- * null unless that directory is inside node_modules, so linked packages do not
- * count.
- */
-function findInstalledPackageDir(directory: string, packageName: string): string | null {
-  while (true) {
-    const packageDir = path.join(directory, "node_modules", packageName);
-    if (fs.existsSync(path.join(packageDir, "package.json"))) {
-      const realPackageDir = canonicalizeFilePath(packageDir);
-      return NODE_MODULES_PATH_RE.test(realPackageDir) ? realPackageDir : null;
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) return null;
-    directory = parent;
-  }
 }

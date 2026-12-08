@@ -611,6 +611,59 @@ describe("handleImageOptimization source size limit for every type", () => {
       });
     }
 
+    if (name === "AVIF") {
+      it("reads an ftyp box that spans the limit only up to the limit", async () => {
+        // Detection reads enough to know the source holds the whole box, but
+        // never past `maximumResponseBody`: a box declaring 4096 bytes under a
+        // 100-byte limit stops the read at the limit, not at the box's end.
+        const box = [0, 0, 0x10, 0, ...avifBox.slice(4)];
+        const fetchFrom = (bytes: Uint8Array) => {
+          const source = chunkedSource(bytes, 10);
+          return {
+            source,
+            fetchAsset: async () =>
+              new Response(source.body, { headers: { "Content-Type": "image/png" } }),
+          };
+        };
+        const past = fetchFrom(padded(box, 4096));
+        const response = await handleImageOptimization(
+          imageRequest,
+          {
+            fetchAsset: past.fetchAsset,
+            // Reads its whole input before it resolves, as Cloudflare Images does.
+            transformImage: async (input) => {
+              await new Response(input).arrayBuffer();
+              return new Response("transformed");
+            },
+          },
+          undefined,
+          { maximumResponseBody: LIMIT },
+        );
+        expect(response.status).toBe(413);
+        // The chunks up to the limit, the one past it and one buffered ahead.
+        expect(past.source.pulled).toBeLessThanOrEqual(LIMIT / 10 + 3);
+
+        // A source within the limit holds less than its box declares, so it
+        // is no AVIF: it keeps its label and reaches the optimizer whole.
+        const within = fetchFrom(padded(box, LIMIT / 2));
+        let received = 0;
+        const served = await handleImageOptimization(
+          imageRequest,
+          {
+            fetchAsset: within.fetchAsset,
+            transformImage: async (input) => {
+              received = (await new Response(input).arrayBuffer()).byteLength;
+              return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+            },
+          },
+          undefined,
+          { maximumResponseBody: LIMIT },
+        );
+        expect(served.status).toBe(200);
+        expect(received).toBe(LIMIT / 2);
+      });
+    }
+
     it(`does not answer 413 for a ${name} source at the limit`, async () => {
       // Including one that declares more than it is, as only bytes read count.
       const atLimit: Delivery[] = [

@@ -25,9 +25,9 @@ const VALID_ATTR_NAME = /^[a-zA-Z][\w.-]*$/;
 const EVENT_HANDLER_ATTR_NAME = /^on/i;
 
 type RenderOptions = {
-  /** The request's CSP nonce, for scripts without their own. */
+  /** The Document's CSP nonce. */
   scriptNonce?: string;
-  /** `crossOrigin` from next.config, for scripts without their own. */
+  /** The Document's `crossOrigin`, from next.config. */
   crossOrigin?: string;
 };
 
@@ -43,21 +43,24 @@ function renderScriptTag(
   let attrs = "";
   if (script.id) attrs += renderAttribute("id", script.id);
   if (script.src) attrs += renderAttribute("src", script.src);
-  const nonce = script.nonce ?? options.scriptNonce;
+  // Next.js's Document sets `nonce` and `crossOrigin` after the script's own
+  // props, so they win: an inline script takes the Document's nonce only
+  // (`getBeforeInteractiveInlineScripts`), a `src` script keeps its own nonce
+  // first (`getPreNextScripts`), and both take the Document's crossOrigin,
+  // dropping the script's own (pages/_document.tsx).
+  const nonce = script.src ? script.nonce || options.scriptNonce : options.scriptNonce;
   if (nonce) attrs += renderAttribute("nonce", nonce);
-  let hasCrossOrigin = false;
   for (const [name, value] of Object.entries(script.attributes ?? {})) {
     if (!VALID_ATTR_NAME.test(name) || EVENT_HANDLER_ATTR_NAME.test(name)) continue;
-    // `defer` and the marker are decided below.
+    // `defer`, `crossorigin` and the marker are decided here.
     const lowerName = name.toLowerCase();
-    if (lowerName === "defer" || lowerName === "data-nscript") continue;
-    if (lowerName === "crossorigin") hasCrossOrigin = true;
+    if (lowerName === "defer" || lowerName === "data-nscript" || lowerName === "crossorigin") {
+      continue;
+    }
     if (value === true) attrs += renderAttribute(name, "");
     else if (typeof value === "string") attrs += renderAttribute(name, value);
   }
-  if (!hasCrossOrigin && options.crossOrigin) {
-    attrs += renderAttribute("crossorigin", options.crossOrigin);
-  }
+  if (options.crossOrigin) attrs += renderAttribute("crossorigin", options.crossOrigin);
   if (defer) attrs += " defer";
   attrs += ' data-nscript="beforeInteractive"';
   const body = script.content === undefined ? "" : escapeInlineContent(script.content, "script");
@@ -68,11 +71,10 @@ function renderPreloadLink(script: PagesBeforeInteractiveScript, options: Render
   let attrs = renderAttribute("rel", "preload");
   attrs += renderAttribute("href", script.src ?? "");
   attrs += renderAttribute("as", "script");
-  const nonce = script.nonce ?? options.scriptNonce;
-  if (nonce) attrs += renderAttribute("nonce", nonce);
-  const ownCrossOrigin = script.attributes?.crossorigin;
-  const crossOrigin = typeof ownCrossOrigin === "string" ? ownCrossOrigin : options.crossOrigin;
-  if (crossOrigin !== undefined) attrs += renderAttribute("crossorigin", crossOrigin);
+  // Next.js preloads with the Document's nonce and crossOrigin only, not the
+  // script's own (`getPreloadMainLinks` in pages/_document.tsx).
+  if (options.scriptNonce) attrs += renderAttribute("nonce", options.scriptNonce);
+  if (options.crossOrigin) attrs += renderAttribute("crossorigin", options.crossOrigin);
   return `<link${attrs} />`;
 }
 

@@ -664,39 +664,46 @@ function forEachShellRow(
   }
 }
 
-const SETTLE_OPTIMISTIC_ROUTE_ROWS_TIMEOUT_MS = 50;
-
 /**
  * Flight parses a row the first time it is read, and a row that renders a
  * client component then waits for its module. Reads the entries a mirroring
- * loading shell commits and rebinds until they resolve, so they read
- * synchronously when it is committed. The navigation's request waits for this,
- * so a module that is slow to load gives up the shell, left pending, rather
- * than holding the navigation.
+ * loading shell commits and rebinds, awaiting each row and module they wait
+ * on, so they read synchronously when it is committed.
+ *
+ * The navigation's request waits for this. It stops when `superseded`
+ * settles, the navigation's own response: from then on the response, not the
+ * shell, is what the navigation commits, so a module still loading gives up
+ * the shell, left pending, rather than holding the navigation. Next.js spawns
+ * that request beside its optimistic tree (`spawnDynamicRequests`,
+ * client/components/render-tree.ts in v16.4.6).
+ *
+ * Reading a lazy calls its `_init` with its `_payload`, as React's
+ * reconciler resolves one (`resolveLazy`), and a promise's `status`/`value`
+ * follow React's thenable convention, which Next.js sets on its own
+ * (client/components/render-tree.ts, `createDeferredRsc`).
  */
-export async function settleOptimisticRouteRows(elements: AppElements): Promise<void> {
+export async function settleOptimisticRouteRows(
+  elements: AppElements,
+  superseded: PromiseLike<unknown>,
+): Promise<void> {
   if (elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY] !== "LoadingBoundary") return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), SETTLE_OPTIMISTIC_ROUTE_ROWS_TIMEOUT_MS);
-  });
-  try {
-    // Each pass reads a level deeper.
-    for (let pass = 0; pass <= MAX_SHELL_READ_DEPTH; pass++) {
-      const pending: PromiseLike<unknown>[] = [];
-      forEachShellRow(elements, (value, read) =>
-        visitUnreadLazies(value, read, (thrown) => {
-          // A pending lazy throws its thenable; a failed one throws its error.
-          if (isUnknownRecord(thrown) && typeof Reflect.get(thrown, "then") === "function") {
-            pending.push(thrown as unknown as PromiseLike<unknown>);
-          }
-        }),
-      );
-      if (pending.length === 0) return;
-      if ((await Promise.race([Promise.allSettled(pending), timeout])) === "timeout") return;
-    }
-  } finally {
-    clearTimeout(timer);
+  const stop = Promise.resolve(superseded).then(
+    () => "superseded" as const,
+    () => "superseded" as const,
+  );
+  // Each pass reads a level deeper.
+  for (let pass = 0; pass <= MAX_SHELL_READ_DEPTH; pass++) {
+    const pending: PromiseLike<unknown>[] = [];
+    forEachShellRow(elements, (value, read) =>
+      visitUnreadLazies(value, read, (thrown) => {
+        // A pending lazy throws its thenable; a failed one throws its error.
+        if (isUnknownRecord(thrown) && typeof Reflect.get(thrown, "then") === "function") {
+          pending.push(thrown as unknown as PromiseLike<unknown>);
+        }
+      }),
+    );
+    if (pending.length === 0) return;
+    if ((await Promise.race([Promise.allSettled(pending), stop])) === "superseded") return;
   }
 }
 

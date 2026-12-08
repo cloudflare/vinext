@@ -3639,6 +3639,58 @@ export default { plugins: [cloudflare()] };
     // tmpDir has no vite config
     expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
   });
+
+  // The config is read as an AST: a `//` inside a string is not a comment, and
+  // text that only looks like a call is not one.
+  it("reads the call past a string that contains //", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";
+const cdn = "//cdn.example.com"; export default { plugins: [cloudflare({ configPath: "./wrangler.jsonc" })] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("does not count a call written inside a string", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";
+const hint = "add cloudflare() to plugins";
+export default { plugins: [] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
+  it("detects default imports and inline requires of the plugin", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import CloudflarePlugin from "@cloudflare/vite-plugin";
+export default { plugins: [CloudflarePlugin["cloudflare"]()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `module.exports = { plugins: [require("@cloudflare/vite-plugin").cloudflare()] };\n`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("reports a config that does not parse instead of calling it plugin-less", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";\nexport default { plugins: [cloudflare() };\n`,
+    );
+    expect(() => viteConfigHasCloudflarePlugin(tmpDir)).toThrow(/Could not parse vite\.config\.ts/);
+  });
 });
 
 // ─── hasWranglerConfig ───────────────────────────────────────────────────────

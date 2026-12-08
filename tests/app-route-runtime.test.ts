@@ -8,6 +8,7 @@ import {
   resolveAppRouteBuildRuntime,
   resolveAppRouteBuildRuntimes,
 } from "../packages/vinext/src/build/app-route-runtime.js";
+import { loadMdxEsmReader } from "../packages/vinext/src/utils/mdx-scan.js";
 import type { AppRoute } from "../packages/vinext/src/routing/app-router.js";
 
 const roots: string[] = [];
@@ -141,23 +142,56 @@ describe("App route build runtime", () => {
     ).toBe("edge");
   });
 
-  it("extracts MDX ESM runtime exports without matching fenced examples", async () => {
+  it("reads an MDX runtime from the parser's ESM nodes only", async () => {
+    const readMdxEsm = await loadMdxEsmReader(process.cwd());
+    expect(readMdxEsm).not.toBeNull();
     const { paths } = await createRouteFiles({
       "edge.mdx": `export const runtime =
   "edge"
 
 # Edge content
 `,
-      "example.mdx": `# Runtime documentation
+      "fenced.mdx": `# Runtime documentation
 
 \`\`\`tsx
 export const runtime = "edge"
 \`\`\`
 `,
+      "commented.mdx": `{/* export const runtime = "edge" */}
+
+# Still on Node.js
+`,
+      "multiline.mdx": `export const metadata = {
+  title: "Runtime",
+  description: "export const runtime = 'nodejs' in a string",
+}
+export const runtime =
+  "edge"
+
+# Edge content
+`,
+    });
+    const runtimeOf = (filePath: string) =>
+      resolveAppRouteBuildRuntime(route({ pagePath: filePath }), readMdxEsm);
+
+    expect(runtimeOf(paths["edge.mdx"])).toBe("edge");
+    // An export inside a code fence, or commented out in a JSX expression, is
+    // content, not ESM.
+    expect(runtimeOf(paths["fenced.mdx"])).toBe("nodejs");
+    expect(runtimeOf(paths["commented.mdx"])).toBe("nodejs");
+    // A multi-line export object and the runtime after it are one ESM node,
+    // read as JavaScript: the export text inside the object's string is not.
+    expect(runtimeOf(paths["multiline.mdx"])).toBe("edge");
+  });
+
+  it("refuses to guess an MDX runtime without the MDX parser", async () => {
+    const { paths } = await createRouteFiles({
+      "page.mdx": `export const runtime = "edge"\n\n# Edge content\n`,
     });
 
-    expect(resolveAppRouteBuildRuntime(route({ pagePath: paths["edge.mdx"] }))).toBe("edge");
-    expect(resolveAppRouteBuildRuntime(route({ pagePath: paths["example.mdx"] }))).toBe("nodejs");
+    expect(() => resolveAppRouteBuildRuntime(route({ pagePath: paths["page.mdx"] }))).toThrow(
+      /needs @mdx-js\/mdx/,
+    );
   });
 
   it("does not inherit layout runtime for route handlers", async () => {

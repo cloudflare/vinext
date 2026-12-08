@@ -383,6 +383,9 @@ describe("App Router route tree prefetch", () => {
     const sidebar = data.tree.slots?.children?.slots?.sidebar;
     expect(sidebar?.name).toBe("__DEFAULT__");
     expect(sidebar?.slots).toBeNull();
+    // Head inlining targets a page bundle terminal only
+    // (collect-segment-data.tsx: isBundleTerminal && isPageSegment).
+    expect((sidebar?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
   });
 
   it("leaves dynamic segment siblings unknown until segment-local metadata exists", async () => {

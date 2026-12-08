@@ -592,3 +592,50 @@ describe("resolveHybridClientRouteOwner", () => {
     expect(resolveHybridClientRouteOwner("/base/a", "/base")).toBe("app");
   });
 });
+
+// Ported from Next.js test/e2e/app-dir/pages-to-app-routing (v16.4.6): an App
+// route that begins with a dynamic segment, shadowed by a Pages dynamic route
+// that also matches the URL. Next.js detects it through the client router
+// filter's normalized patterns (hasDynamicFilterCandidate,
+// shared/lib/router/router.ts:1580-1607). vinext's Pages router resolves the
+// owner from both exact manifests before navigating, so the more specific
+// App route wins the same way it does on the server.
+describe("resolveHybridClientRouteOwner cross-router shadowing", () => {
+  it("hands /en/about to the App route over a Pages [locale]/[category] route", () => {
+    installWindow({
+      app: [appRoute([":locale", "about"])],
+      pages: [pagesRoute([":locale", "some-page"]), pagesRoute([":locale", ":category"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+    // A real Pages dynamic route stays a client navigation.
+    expect(resolveHybridClientRouteOwner("/en/products", "")).toBe("pages");
+    expect(resolveHybridClientRouteOwner("/en/some-page", "")).toBe("pages");
+  });
+
+  it("hands App routes to the App Router under basePath", () => {
+    installWindow({
+      app: [appRoute([":locale", "about"])],
+      pages: [pagesRoute([":locale", "some-page"]), pagesRoute([":locale", ":category"])],
+    });
+    expect(resolveHybridClientRouteOwner("/base/en/about", "/base")).toBe("app");
+  });
+
+  it("hands App routes to the App Router over a Pages catch-all", () => {
+    installWindow({
+      app: [appRoute([":lang"]), appRoute([":lang", "about"])],
+      pages: [pagesRoute([], false), pagesRoute([":slug+"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+  });
+
+  it("keeps the root on a Pages optional catch-all that owns it", () => {
+    installWindow({
+      app: [appRoute([":lang"]), appRoute([":lang", "about"])],
+      pages: [pagesRoute([":slug*"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/", "")).toBe("pages");
+  });
+});

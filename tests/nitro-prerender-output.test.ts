@@ -9,9 +9,9 @@ import {
 } from "../packages/vinext/src/build/nitro-prerender-output.js";
 import {
   NITRO_PRERENDER_DIR_KEY,
-  resetNitroPrerenderSeedForTests,
   withNitroPrerenderSeed,
 } from "../packages/vinext/src/server/nitro-prerender-seed.js";
+import type { PrerenderFiles } from "../packages/vinext/src/server/prerender-files.js";
 
 // #3431: a Nitro build's server output (`.output/server`) has to carry the
 // prerender output, the way `vinext start` reads it from `dist/server`, and
@@ -35,7 +35,6 @@ const dirSymbol = Symbol.for(NITRO_PRERENDER_DIR_KEY);
 afterEach(() => {
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   Reflect.deleteProperty(globalThis, dirSymbol);
-  resetNitroPrerenderSeedForTests();
   vi.restoreAllMocks();
 });
 
@@ -123,8 +122,8 @@ describe("withNitroPrerenderSeed", () => {
     Reflect.set(globalThis, dirSymbol, pathToFileURL(`${serverDir}/`).href);
     vi.spyOn(console, "log").mockImplementation(() => {});
     const order: string[] = [];
-    const seed = vi.fn(async (dir: string) => {
-      order.push(`seed:${path.resolve(dir)}`);
+    const seed = vi.fn(async (dir: string | PrerenderFiles) => {
+      order.push(`seed:${typeof dir === "string" ? path.resolve(dir) : "files"}`);
       return 2;
     });
     const entry = withNitroPrerenderSeed(

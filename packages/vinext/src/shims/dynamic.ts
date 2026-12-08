@@ -27,6 +27,7 @@ import React, { type ComponentType } from "react";
 import { useIsAppRouterTree as useIsAppRouterTreeContext } from "./app-router-tree-context.js";
 import { DynamicPreloadChunks } from "./dynamic-preload-chunks.js";
 import { LoadableContext } from "./loadable-context.js";
+import { loadableRegistry as registry, type Initializer } from "./internal/loadable-registry.js";
 import type {
   DynamicOptions,
   DynamicOptionsLoadingProps,
@@ -267,43 +268,6 @@ type LoadableTimingOptions = {
   timeout?: number | null;
 };
 
-type Initializer = (ids: readonly (string | number)[] | undefined) => unknown;
-
-type LoadableRegistry = {
-  all: Set<Initializer>;
-  ready: Initializer[];
-  /** Set once the browser has hydrated: later dynamic() calls load on render. */
-  initialized: boolean;
-  /**
-   * Server preloads (see trackPreload()) still in flight. A request that
-   * starts while another request is preloading waits for them too, instead
-   * of rendering their loading state (Next.js renders it, then mismatches on
-   * hydration). So a preload that never settles holds every request, where
-   * Next.js holds only the one that started it.
-   */
-  inFlight: Set<Promise<unknown>>;
-};
-
-function createLoadableRegistry(): LoadableRegistry {
-  return { all: new Set(), ready: [], initialized: false, inFlight: new Set() };
-}
-
-// In the browser, on a global symbol like LoadableContext, so duplicate
-// module instances share one registry and the single `__NEXT_PRELOADREADY`
-// hook flushes it. The server loads this module once per module runner, and
-// each keeps its own, so one dev server (or one before a restart) never
-// flushes another's loaders.
-const LOADABLE_REGISTRY_KEY = Symbol.for("vinext.loadableRegistry");
-const registry: LoadableRegistry = isServer
-  ? createLoadableRegistry()
-  : ((globalThis as typeof globalThis & { [LOADABLE_REGISTRY_KEY]?: LoadableRegistry })[
-      LOADABLE_REGISTRY_KEY
-    ] ??= createLoadableRegistry());
-
-/** For tests: server preloads registered and not yet started. */
-export function _pendingServerPreloadCount(): number {
-  return registry.all.size;
-}
 
 /**
  * Whether dynamic() calls register for Pages Router preloading. Pure App

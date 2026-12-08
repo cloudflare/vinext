@@ -1,4 +1,12 @@
-export type ServerActionClient = typeof import("./app-browser-server-action-client.js");
+/**
+ * The part of the Server Action client chunk the browser entry calls. The
+ * chunk's module satisfies it, and so does the stand-in a reloading document
+ * resolves actions with.
+ */
+export type ServerActionClient = Pick<
+  typeof import("./app-browser-server-action-client.js"),
+  "invokeClientServerAction"
+>;
 
 export type ServerActionClientLoader = {
   /**
@@ -72,6 +80,9 @@ export async function loadServerActionClientOrReload(
     if (!reload()) throw error;
     // The document is reloading. Resolve the action with no result, as the
     // action client does after an action redirect that hard-navigates.
-    return { invokeClientServerAction: async () => undefined } as unknown as ServerActionClient;
+    const reloadingClient: ServerActionClient = {
+      invokeClientServerAction: async () => undefined,
+    };
+    return reloadingClient;
   }
 }

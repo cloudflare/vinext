@@ -51,7 +51,9 @@ async function revealAndClick(page: Page, href: string): Promise<void> {
   await page.waitForTimeout(300);
   await expect(page.locator("#team-loading")).toHaveCount(0);
   open();
-  await page.unroute(matcher);
+  // Let the held handler continue its request before the route goes away;
+  // a plain unroute handles the held request itself first.
+  await page.unrouteAll({ behavior: "wait" });
 }
 
 test.describe("Next.js compat: optimistic routing rewrite detection", () => {

@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "pathslash";
+// Null for a linked workspace package: source the app owns, not a dependency
+// the optimizer would pre-bundle.
+import { findInstalledPackageDir } from "../utils/installed-package.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
-import { canonicalizeFilePath, NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 
 // Startup bound for the directive walk. A package past it stays excluded, as
@@ -73,21 +75,6 @@ export function findPrebundlableFrameworkExcludes(
     if (packageHasNoDirectives(packageDir)) prebundlable.push(id);
   }
   return prebundlable;
-}
-
-function findInstalledPackageDir(directory: string, packageName: string): string | null {
-  while (true) {
-    const packageDir = path.join(directory, "node_modules", packageName);
-    if (fs.existsSync(path.join(packageDir, "package.json"))) {
-      const realPackageDir = canonicalizeFilePath(packageDir);
-      // A linked workspace package is source the app owns, not a dependency
-      // the optimizer would pre-bundle.
-      return NODE_MODULES_PATH_RE.test(realPackageDir) ? realPackageDir : null;
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) return null;
-    directory = parent;
-  }
 }
 
 /**

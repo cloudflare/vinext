@@ -310,7 +310,7 @@ describe("app fallback renderer factory", () => {
     );
 
     const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
-    expect(payload.__srcPage).toEqual(["foo", "bar", "(..)(..)hoge", "page"]);
+    expect(payload.__srcPage).toEqual(["foo", "bar", "!KC4uKSguLilob2dl", "page"]);
   });
 
   it("passes request to createRscOnErrorHandler at call time", async () => {
@@ -461,7 +461,7 @@ describe("app fallback renderer factory", () => {
     );
 
     const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
-    expect(payload.__srcPage).toEqual(["foo", "bar", "(..)(..)hoge", "page"]);
+    expect(payload.__srcPage).toEqual(["foo", "bar", "!KC4uKSguLilob2dl", "page"]);
   });
 
   it("uses opts.layouts override instead of route.layouts", async () => {

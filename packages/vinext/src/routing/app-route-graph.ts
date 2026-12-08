@@ -18,6 +18,12 @@ import { patternToNextFormat, validateRoutePatterns } from "./route-validation.j
 import { findPrunedRoutePathnames } from "./strict-route-matching-check.js";
 import { compareFolderNames, compareStrings } from "../utils/compare.js";
 import { createAppRouteGraphInterceptionId } from "./app-route-ids.js";
+import {
+  createAppElementsWireLayoutId,
+  createAppElementsWireSlotId,
+  createAppElementsWireTemplateId,
+  encodeAppElementsWireTreePath,
+} from "../server/app-elements-wire-key.js";
 
 type InterceptingRoute = {
   /** Graph-owned identity for this interception edge. */
@@ -583,17 +589,12 @@ function createAppRouteGraphRouteHandlerId(pattern: string): string {
   return `route-handler:${pattern}`;
 }
 
-function createAppRouteGraphLayoutId(treePath: string): string {
-  return `layout:${treePath}`;
-}
-
-function createAppRouteGraphTemplateId(treePath: string): string {
-  return `template:${treePath}`;
-}
-
-function createAppRouteGraphSlotId(slotName: string, ownerTreePath: string): string {
-  return `slot:${slotName}:${ownerTreePath}`;
-}
+// Same strings as the AppElements wire ids: tree paths as segment request
+// keys, so graph ids, payload ids and segment-cache keys agree and carry no
+// bracket pattern names.
+const createAppRouteGraphLayoutId = createAppElementsWireLayoutId;
+const createAppRouteGraphTemplateId = createAppElementsWireTemplateId;
+const createAppRouteGraphSlotId = createAppElementsWireSlotId;
 
 function createAppRouteGraphDefaultId(slotId: string): string {
   return `default:${slotId}`;
@@ -607,7 +608,7 @@ function createAppRouteGraphSiblingInterceptSlotId(sourcePattern: string): strin
 }
 
 function createAppRouteGraphRootBoundaryId(treePath: string): RootBoundaryId {
-  return `root-boundary:${treePath}`;
+  return `root-boundary:${encodeAppElementsWireTreePath(treePath)}`;
 }
 
 const compareStableStrings = compareStrings;

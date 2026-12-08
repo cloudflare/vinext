@@ -1,12 +1,87 @@
 import fs from "node:fs";
 import path from "pathslash";
-import { NITRO_PRERENDER_DIR_KEY } from "../server/nitro-prerender-seed.js";
+import {
+  NITRO_PRERENDER_ASSETS_KEY,
+  NITRO_PRERENDER_DIR_KEY,
+} from "../server/nitro-prerender-seed.js";
 
 /**
  * The directory, inside Nitro's server output, that holds the shipped
  * prerender output (`vinext-prerender.json` and `prerendered-routes/`).
  */
 export const NITRO_PRERENDER_OUTPUT_DIR = "vinext-prerender";
+
+/** The virtual Nitro plugin that carries the output on a Worker preset. */
+export const NITRO_PRERENDER_ASSETS_PLUGIN_ID = "#vinext/nitro-prerender-assets";
+
+type NitroPrerenderAssetsOptions = {
+  dev?: boolean;
+  node?: boolean;
+  preset?: string;
+  plugins?: string[];
+  virtual?: Record<string, string | (() => string)>;
+};
+
+/**
+ * Whether a Nitro build inlines the prerender output into its server bundle:
+ * a preset without a filesystem (`node: false`: Cloudflare, Deno Deploy, the
+ * Vercel and Netlify edge presets) can't read files shipped beside its entry.
+ */
+export function usesNitroPrerenderAssets(options: NitroPrerenderAssetsOptions): boolean {
+  return !options.dev && options.node === false && options.preset !== "nitro-prerender";
+}
+
+/**
+ * The virtual Nitro plugin's source: every file of the prerender output,
+ * base64-encoded by its relative path, recorded on `globalThis` under
+ * {@link NITRO_PRERENDER_ASSETS_KEY} for nitro-prerender-seed.ts. Only the
+ * manifest and the rendered routes are included; the rest of the directory
+ * holds the build's server metadata.
+ */
+export function createNitroPrerenderAssetsPlugin(manifestDir: string | undefined): string {
+  const files: Record<string, string> = {};
+  const manifestPath = manifestDir ? path.join(manifestDir, "vinext-prerender.json") : null;
+  if (manifestDir && manifestPath && fs.existsSync(manifestPath)) {
+    files["vinext-prerender.json"] = fs.readFileSync(manifestPath).toString("base64");
+    const routesDir = path.join(manifestDir, "prerendered-routes");
+    for (const file of listFiles(routesDir)) {
+      files[`prerendered-routes/${file}`] = fs
+        .readFileSync(path.join(routesDir, file))
+        .toString("base64");
+    }
+  }
+  return [
+    `const files = ${JSON.stringify(files)};`,
+    `export default function vinextPrerenderAssets() {`,
+    `  globalThis[Symbol.for(${JSON.stringify(NITRO_PRERENDER_ASSETS_KEY)})] ??= files;`,
+    `}`,
+    ``,
+  ].join("\n");
+}
+
+/**
+ * Register the Nitro plugin that carries the prerender output on a preset
+ * without a filesystem. Nitro's own server assets can't carry it: under Vite,
+ * a bundled `.html` asset is parsed as an HTML entry and fails the build.
+ * vinext's services are built before the Nitro bundle, so a Nitro plugin,
+ * bundled with it, hands the files over. Nitro creates its virtual modules
+ * when its environment is configured, before the prerender phase, but renders
+ * one when it bundles it, after that phase wrote the output, so the source
+ * reads the directory then.
+ */
+export function registerNitroPrerenderAssetsPlugin(
+  options: NitroPrerenderAssetsOptions,
+  getManifestDir: () => string | undefined,
+): void {
+  if (!usesNitroPrerenderAssets(options)) return;
+  options.virtual ??= {};
+  options.virtual[NITRO_PRERENDER_ASSETS_PLUGIN_ID] = () =>
+    createNitroPrerenderAssetsPlugin(getManifestDir());
+  options.plugins ??= [];
+  if (!options.plugins.includes(NITRO_PRERENDER_ASSETS_PLUGIN_ID)) {
+    options.plugins.push(NITRO_PRERENDER_ASSETS_PLUGIN_ID);
+  }
+}
 
 type NitroBundleOutput = {
   type: string;

@@ -1,3 +1,4 @@
+import { decodeAppElementsWireTreePath } from "../packages/vinext/src/server/app-elements-wire-key.js";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -379,7 +380,11 @@ function createTestRouteManifest(routes: readonly TestRouteManifestRoute[]): Rou
       rootBoundaries.set(rootBoundaryId, {
         id: rootBoundaryId,
         layoutId: rootLayoutId,
-        treePath: route.rootBoundaryId?.replace(/^root-boundary:/, "") ?? "/",
+        treePath:
+          route.rootBoundaryId === null
+            ? "/"
+            : (decodeAppElementsWireTreePath(route.rootBoundaryId.replace(/^root-boundary:/, "")) ??
+              "/"),
       });
     }
   }
@@ -506,13 +511,13 @@ function createRootChangeRouteManifest(
       id: options.currentRouteId ?? "route:/initial",
       layoutIds: [AppElementsWire.encodeLayoutId("/(marketing)")],
       pattern: options.currentPattern ?? "/initial",
-      rootBoundaryId: "root-boundary:/(marketing)",
+      rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
     },
     {
       id: options.targetRouteId ?? "route:/dashboard",
       layoutIds: [AppElementsWire.encodeLayoutId("/(dashboard)")],
       pattern: options.targetPattern ?? "/dashboard",
-      rootBoundaryId: "root-boundary:/(dashboard)",
+      rootBoundaryId: "root-boundary:/!KGRhc2hib2FyZCk",
     },
   ]);
 }
@@ -3609,13 +3614,13 @@ describe("app browser entry state helpers", () => {
               id: "route:/marketing",
               layoutIds: [AppElementsWire.encodeLayoutId("/(marketing)")],
               pattern: "/marketing",
-              rootBoundaryId: "root-boundary:/(marketing)",
+              rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
             },
             {
               id: "route:/marketing-hmr",
               layoutIds: [AppElementsWire.encodeLayoutId("/(shop)")],
               pattern: "/marketing",
-              rootBoundaryId: "root-boundary:/(shop)",
+              rootBoundaryId: "root-boundary:/!KHNob3Ap",
             },
           ]),
         performHardNavigation,
@@ -7626,7 +7631,7 @@ describe("app browser entry previousNextUrl helpers", () => {
   });
 
   it("installs fresh server template output when its own dynamic param changes", async () => {
-    const templateId = "template:/template/[section]";
+    const templateId = "template:/template/$d$section";
     const previousTemplate = React.createElement("h1", null, "alpha template");
     const nextTemplate = React.createElement("h1", null, "beta template");
     const state = createState({
@@ -7737,7 +7742,7 @@ describe("app browser entry previousNextUrl helpers", () => {
     const state = createState({
       bfcacheIds: {
         "layout:/": "0",
-        "layout:/blog/[slug]": "_b_2_",
+        "layout:/blog/$d$slug": "_b_2_",
       },
       elements: createResolvedElements(
         "route:/blog/[slug]",
@@ -7745,15 +7750,15 @@ describe("app browser entry previousNextUrl helpers", () => {
         null,
         {
           "layout:/": React.createElement("div", null, "root layout"),
-          "layout:/blog/[slug]": previousLayout,
+          "layout:/blog/$d$slug": previousLayout,
           [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
             "layout:/": "/",
-            "layout:/blog/[slug]": "/blog/[slug]?slug=hello-world",
+            "layout:/blog/$d$slug": "/blog/[slug]?slug=hello-world",
           },
         },
-        ["layout:/", "layout:/blog/[slug]"],
+        ["layout:/", "layout:/blog/$d$slug"],
       ),
-      layoutIds: ["layout:/", "layout:/blog/[slug]"],
+      layoutIds: ["layout:/", "layout:/blog/$d$slug"],
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/blog/hello-world",
         { slug: "hello-world" },
@@ -7763,15 +7768,15 @@ describe("app browser entry previousNextUrl helpers", () => {
 
     const nextState = await applyApprovedTestCommit(state, {
       extraEntries: {
-        "layout:/blog/[slug]": nextLayout,
+        "layout:/blog/$d$slug": nextLayout,
         "page:/blog/[slug]": React.createElement("main", null, "getting-started"),
         [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
           "layout:/": "/",
-          "layout:/blog/[slug]": "/blog/[slug]?slug=getting-started",
+          "layout:/blog/$d$slug": "/blog/[slug]?slug=getting-started",
           "page:/blog/[slug]": "/blog/[slug]?slug=getting-started",
         },
       },
-      layoutIds: ["layout:/", "layout:/blog/[slug]"],
+      layoutIds: ["layout:/", "layout:/blog/$d$slug"],
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/blog/getting-started",
         { slug: "getting-started" },
@@ -7781,12 +7786,12 @@ describe("app browser entry previousNextUrl helpers", () => {
       targetHref: "https://example.com/blog/getting-started",
     });
 
-    expect(nextState.elements["layout:/blog/[slug]"]).toBe(nextLayout);
-    expect(nextState.bfcacheIds["layout:/blog/[slug]"]).not.toBe("_b_2_");
+    expect(nextState.elements["layout:/blog/$d$slug"]).toBe(nextLayout);
+    expect(nextState.bfcacheIds["layout:/blog/$d$slug"]).not.toBe("_b_2_");
   });
 
   it("does not preserve a previous default slot when its dynamic owner identity changes", async () => {
-    const layoutId = "layout:/blog/[slug]";
+    const layoutId = "layout:/blog/$d$slug";
     const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
     const previousSlot = React.createElement("aside", null, "hello-world sidebar");
     const nextSlot = React.createElement("aside", null, "getting-started sidebar");

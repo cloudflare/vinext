@@ -3,22 +3,17 @@ import type { AppPageStoreDecision } from "./app-page-cache-finalizer.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import { NEXTJS_CACHE_HEADER, VINEXT_CACHE_HEADER } from "./headers.js";
-import { generateETag, generatesETags, isPageNotModified } from "./http-conditional.js";
+import {
+  generateETag,
+  generatesETags,
+  isPageNotModified,
+  type PageConditionalRequest,
+} from "./http-conditional.js";
 
-/** The request headers Next.js's `fresh` reads to answer a page with a 304. */
-export type AppPageConditionalRequest = {
-  cacheControl?: string;
-  ifModifiedSince?: string;
-  ifNoneMatch?: string;
-};
-
-export function readAppPageConditionalRequest(request: Request): AppPageConditionalRequest {
-  return {
-    cacheControl: request.headers.get("Cache-Control") ?? undefined,
-    ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
-    ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
-  };
-}
+export {
+  readPageConditionalRequest as readAppPageConditionalRequest,
+  type PageConditionalRequest as AppPageConditionalRequest,
+} from "./http-conditional.js";
 
 /**
  * Send an App page document as Next.js sends a static one. `sendRenderResult`
@@ -35,7 +30,7 @@ export function readAppPageConditionalRequest(request: Request): AppPageConditio
 export function sendAppPageDocument(
   response: Response,
   html: string,
-  request: AppPageConditionalRequest | undefined,
+  request: PageConditionalRequest | undefined,
 ): Response {
   if (!generatesETags()) return response;
   const etag = generateETag(html);
@@ -62,22 +57,6 @@ export function sendAppPageDocument(
   return notModified;
 }
 
-let storedMissStreamsForTesting = false;
-
-/**
- * Test-only seam: stream a stored MISS as it renders, without waiting for its
- * store decision, so tests of the streamed render pipeline can observe it.
- * Never set outside tests; no configuration reaches it.
- */
-export function streamStoredAppPageMissesForTesting(streams: boolean): void {
-  storedMissStreamsForTesting = streams;
-}
-
-/** Whether a MISS the render may store waits for its store decision. */
-export function buffersStoredAppPageMiss(): boolean {
-  return !storedMissStreamsForTesting;
-}
-
 /**
  * Send a MISS once its store decision is made, as Next.js's response cache
  * stores a page before it sends it (server/response-cache/index.ts) and sends
@@ -89,7 +68,7 @@ export function buffersStoredAppPageMiss(): boolean {
 export async function sendStoredAppPageDocument(
   rendered: Response,
   stored: Promise<AppPageStoreDecision>,
-  request: AppPageConditionalRequest | undefined,
+  request: PageConditionalRequest | undefined,
   options: { isRscRequest?: boolean } = {},
 ): Promise<Response> {
   // The rendered body drains the render, which then ends its request context.

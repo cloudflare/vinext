@@ -6,9 +6,11 @@ import {
 } from "../packages/vinext/src/shims/internal/closed-param-hints.js";
 import {
   createFlightRouterStateFromRouteTree,
+  parseRouteTreePrefetchBody,
   type FlightRouterStateLike,
   type PrefetchedRouteTree,
 } from "../packages/vinext/src/shims/internal/app-prefetched-route-tree.js";
+import { createRouteTreePrefetchResponse } from "../packages/vinext/src/server/app-route-tree-prefetch.js";
 
 // The assertions of Next.js test/e2e/app-dir/segment-cache-dynamic-params
 // (v16.4.6), which read these bits from history's FlightRouterState.
@@ -49,35 +51,65 @@ const catalogTree = node(
   ),
 );
 
-describe("applyClosedParamHints", () => {
-  const catalog = () =>
-    createFlightRouterStateFromRouteTree(catalogTree, "/catalog/en/products/allowed/details", "");
+const catalogPath = "/catalog/en/products/allowed/details";
+const history = (tree: PrefetchedRouteTree) =>
+  createFlightRouterStateFromRouteTree(tree, catalogPath, "");
 
+describe("applyClosedParamHints", () => {
   it("marks every parameter in a closed tuple but not its static segments", () => {
-    const tree = applyClosedParamHints(catalog(), ["lang", "slug"]);
+    const tree = history(applyClosedParamHints(catalogTree, ["lang", "slug"]));
     expect(closedSegments(tree)).toEqual(["[lang]", "[slug]"]);
     expect(hasClosedParamDescendants(tree)).toBe(true);
   });
 
   it("does not mark an open dynamic route as closed", () => {
-    const tree = applyClosedParamHints(catalog(), []);
+    const tree = history(applyClosedParamHints(catalogTree, []));
     expect(closedSegments(tree)).toEqual([]);
     expect(hasClosedParamDescendants(tree)).toBe(false);
   });
 
-  it("clears an inherited hint when navigating to an open sibling", () => {
-    const closed = applyClosedParamHints(catalog(), ["slug"]);
-    expect(closedSegments(closed)).toEqual(["[slug]"]);
-    const open = applyClosedParamHints(closed, []);
+  it("clears hints a tree already carried", () => {
+    const closed = applyClosedParamHints(catalogTree, ["slug"]);
+    expect(closedSegments(history(closed))).toEqual(["[slug]"]);
+    const open = history(applyClosedParamHints(closed, []));
     expect(closedSegments(open)).toEqual([]);
     expect(hasClosedParamDescendants(open)).toBe(false);
   });
 
   it("keeps the tree's other hint bits", () => {
-    const tree = catalog();
-    tree[4] = 0b1;
-    expect(applyClosedParamHints(tree, ["slug"])[4]).toBe(
+    const tree = { ...catalogTree, prefetchHints: 0b1 };
+    expect(applyClosedParamHints(tree, ["slug"]).prefetchHints).toBe(
       0b1 | PREFETCH_HINT_SUBTREE_HAS_CLOSED_PARAMS,
     );
+  });
+});
+
+describe("route tree prefetch closed-param hints", () => {
+  const route = {
+    layouts: [null],
+    layoutTreePositions: [0],
+    page: null,
+    routeSegments: ["catalog", "[lang]", "products", "[slug]", "details"],
+  };
+
+  // The /_tree response carries the bits, so the tree the client writes to
+  // history from it has them too.
+  it("marks a closed route's params in the /_tree response", async () => {
+    const response = await createRouteTreePrefetchResponse(route, {
+      closedParamNames: ["lang", "slug"],
+    });
+    const tree = parseRouteTreePrefetchBody(await response.text());
+    if (tree === null) throw new Error("Expected a route tree");
+    const state = history(tree);
+    expect(closedSegments(state)).toEqual(["[lang]", "[slug]"]);
+    expect(hasClosedParamDescendants(state)).toBe(true);
+  });
+
+  it("leaves an open route's /_tree response unmarked", async () => {
+    const response = await createRouteTreePrefetchResponse(route, { closedParamNames: [] });
+    const tree = parseRouteTreePrefetchBody(await response.text());
+    if (tree === null) throw new Error("Expected a route tree");
+    expect(closedSegments(history(tree))).toEqual([]);
+    expect(hasClosedParamDescendants(history(tree))).toBe(false);
   });
 });

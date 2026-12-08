@@ -17,11 +17,11 @@
  * The plugins apply to no environment when `compiler.emotion` is off.
  */
 import { createHash } from "node:crypto";
-import fs from "node:fs";
 import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
 import { parseSync, type Plugin, type ResolvedConfig } from "vite";
 import type { EmotionConfig } from "../config/next-config.js";
+import { findPackageDir } from "../utils/installed-package.js";
 import { isForeignNodeModule, packageNameFromSpecifier } from "../utils/package-name.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
@@ -247,13 +247,6 @@ function createOptimizeDepsPlugin(
   };
 }
 
-function isPackageInstalled(root: string, name: string): boolean {
-  for (let dir = root; ; dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, "node_modules", name, "package.json"))) return true;
-    if (path.dirname(dir) === dir) return false;
-  }
-}
-
 export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
   const context: EmotionTransformContext = { root: "", development: false };
   return {
@@ -284,7 +277,8 @@ export function createEmotionPlugin(options: EmotionPluginOptions): Plugin {
       // Checks the package is installed rather than resolving the runtime with
       // Node's CommonJS conditions, which an ESM-only runtime does not export.
       const runtimePackage = packageNameFromSpecifier(importSource);
-      if (!runtimePackage || !isPackageInstalled(context.root, runtimePackage)) return;
+      // A linked runtime counts too: it is still what the pragma imports.
+      if (!runtimePackage || !findPackageDir(context.root, runtimePackage)) return;
       for (const optimizeDeps of optimizers) {
         for (const id of [`${importSource}/jsx-runtime`, `${importSource}/jsx-dev-runtime`]) {
           if (optimizeDeps.include?.includes(id)) continue;

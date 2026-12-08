@@ -2305,6 +2305,38 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
   });
 
+  // Next.js buffers only a page it generates statically, and streams a dynamic
+  // one. A render without a shared policy streams ahead of its admission.
+  it("streams an App page MISS without a shared policy ahead of admission", async () => {
+    dispatchWithIdentity(false);
+    let releaseAdmission!: () => void;
+    const admissionGate = new Promise<void>((resolve) => {
+      releaseAdmission = resolve;
+    });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page");
+      return (
+        deferResponseStoreAdmission(response, async (completed) => {
+          await admissionGate;
+          return completed;
+        }) ?? response
+      );
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      ctx,
+    );
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("page");
+    releaseAdmission();
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+  });
+
   it("sends an App page's RSC payload MISS without an ETag", async () => {
     dispatchWithIdentity(false, { isRscRequest: true });
     stages.response.mockImplementation(async () => {

@@ -584,6 +584,16 @@ test("a failed regeneration's retry window follows Next.js", () => {
     window({ "Cloudflare-CDN-Cache-Control": "public, max-age=31536000, stale-while-revalidate=60" }),
     { freshSeconds: 3, expireSeconds: 31_536_060 },
   );
+  // vinext's data cache stores `revalidate = false` as ten years.
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=315360000" }), {
+    freshSeconds: 3,
+    expireSeconds: 315_360_000,
+  });
+  // Under a year is a numeric `revalidate`, clamped to 30 s.
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=31535999" }), {
+    freshSeconds: 30,
+    expireSeconds: 31_535_999,
+  });
   // No stale serving: the retry window only, so the entry still hard-expires.
   assert.deepEqual(window({ "Cache-Control": "s-maxage=60, stale-while-revalidate=60" }), {
     freshSeconds: 30,

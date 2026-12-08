@@ -104,11 +104,16 @@ export async function isrGet(key: string): Promise<ISRCacheEntry | null> {
 export async function isrGetFallbackShell(
   key: string,
   part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
 ): Promise<ISRCacheEntry | null> {
   const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  const context = {
+    ...(part === undefined ? {} : { appPageShellPart: part }),
+    ...(guard?.cacheRead === undefined ? {} : { cacheRead: guard.cacheRead }),
+  };
   const stored = await getDataCacheHandler().get(
     key,
-    part === undefined ? undefined : { appPageShellPart: part },
+    Object.keys(context).length === 0 ? undefined : context,
   );
   // An adapter whose page reads are the data cache's has no packaged shell to
   // add: it would only read the data cache again.
@@ -125,6 +130,17 @@ export async function isrGetFallbackShell(
  * this union in sync.
  */
 export type AppPageShellPart = "document" | "rsc";
+
+/**
+ * Ties a path's own shell write to the read that found its page's key free,
+ * so a handler that can write conditionally drops the write when a page was
+ * stored in between: `cacheRead` is the CacheHandler token a fill passes to
+ * its read and its write, `staleEntry` the stale shell the write refreshes.
+ */
+export type AppPageShellWriteGuard = {
+  cacheRead?: object;
+  staleEntry?: CacheHandlerValue;
+};
 
 /**
  * Whether {@link isrGet} reads the data cache, where {@link isrGetFallbackShell}
@@ -169,10 +185,13 @@ export async function isrSetFallbackShell(
   data: CachedAppPageValue,
   policy: IsrWritePolicy,
   part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
 ): Promise<void> {
   const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
   await getDataCacheHandler().set(key, data, {
     ...(part === undefined ? {} : { appPageShellPart: part }),
+    ...(guard?.cacheRead === undefined ? {} : { cacheRead: guard.cacheRead }),
+    ...(guard?.staleEntry === undefined ? {} : { staleEntry: guard.staleEntry }),
     cacheControl: policy.cacheControl,
     revalidate: policy.cacheControl.revalidate,
     tags: policy.tags ?? [],
@@ -263,6 +282,7 @@ export type AppPageCacheSetter = (
 export type AppPageShellGetter = (
   key: string,
   part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
 ) => Promise<ISRCacheEntry | null>;
 
 /** Store a shell, naming the page part a path's own shell is stored under. */
@@ -271,6 +291,7 @@ export type AppPageShellSetter = (
   data: CachedAppPageValue,
   policy: IsrWritePolicy,
   part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
 ) => Promise<void>;
 
 export type PrerenderedAppPageMetadata = {
@@ -626,10 +647,13 @@ export function appIsrCacheKey(
   buildId = process.env.__VINEXT_BUILD_ID,
 ): string {
   // Keep incompatible App cache identities unreachable even when generateBuildId is stable.
-  // v3: a Cache Components page's own PPR shell is stored under its page's
+  // Page v3: a Cache Components page's own PPR shell is stored under its page's
   // HTML and RSC keys (Next.js's `ssgCacheKey` APP_PAGE entry with `postponed`),
-  // where a v2 reader would serve the shell as the finished page.
-  const prefix = buildId ? `app:v3:${buildId}` : "app:v3";
+  // where a v2 reader would serve the shell as the finished page. Route-handler
+  // entries didn't change, so they keep v2 and survive a deploy.
+  const isRouteHandler = suffix === "route" || suffix.startsWith("route:");
+  const version = isRouteHandler ? "app:v2" : "app:v3";
+  const prefix = buildId ? `${version}:${buildId}` : version;
   return buildCacheKey(prefix, pathname, suffix);
 }
 

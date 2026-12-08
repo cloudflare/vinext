@@ -3576,6 +3576,19 @@ describe("MetadataHead rendering", () => {
     expect(() => renderMetadataToHtml({ openGraph })).toThrow("Invalid OpenGraph type: product");
   });
 
+  // Next.js tests `'type' in og`, so an explicit `type: undefined` is an
+  // invalid type, and it renders every item of a list field, an empty one
+  // included (metadata-elements.tsx:660, 712-716, 1155-1157).
+  it("throws on an explicit undefined Open Graph type and keeps empty list items", () => {
+    const openGraph = { type: undefined } as unknown as OpenGraphInput;
+    expect(() => renderMetadataToHtml({ openGraph })).toThrow("Invalid OpenGraph type: undefined");
+    expect(renderMetadataToHtml({ openGraph: { title: "T" } })).not.toContain("og:type");
+    const html = renderMetadataToHtml({
+      openGraph: { type: "article", tags: ["", "t2"], section: "" } as OpenGraphInput,
+    });
+    expect(openGraphTagList(html)).toBe("og:type=article article:tag= article:tag=t2");
+  });
+
   it("renders twitter:site and twitter:creator:id", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {

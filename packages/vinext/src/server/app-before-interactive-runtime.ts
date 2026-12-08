@@ -167,19 +167,34 @@ export async function loadBeforeInteractiveRuntimeRecords(
     });
 
   let pending = Promise.resolve();
-  const enqueueRecord = (record: BeforeInteractiveRuntimeRecord): void => {
+  // Next.js's `loadScriptsInSequence` (client/app-bootstrap.ts) chains the
+  // document's records with `reduce`: a record that fails rejects the chain,
+  // so no later one is inserted, and only hydration still runs after it logs
+  // the error. Next.js loads no record a streamed boundary pushes later; vinext
+  // loads those as they arrive, each failure reported on its own, as no
+  // sequence of Next.js's covers them.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/client/app-bootstrap.ts
+  let failure: { error: unknown } | null = null;
+  const enqueueRecord = (record: BeforeInteractiveRuntimeRecord, inSequence: boolean): void => {
     const [src] = record;
     const deferredLoad = src ? createDeferredLoad() : undefined;
     // Published at once, so a Script hydrating before the load settles (or an
     // afterInteractive copy of the same src) subscribes to this load.
     if (src && deferredLoad) scriptCache.set(src, deferredLoad.promise);
-    // A failed record is reported and the next one still loads, as hydration
-    // still runs after a failure in Next.js's `loadScriptsInSequence`.
-    pending = pending
-      .then(() => loadRecord(record, deferredLoad))
-      .catch((error: unknown) => {
+    pending = pending.then(async () => {
+      if (inSequence && failure) {
+        // Never inserted; a Script waiting on it hears why, rather than
+        // waiting forever.
+        deferredLoad?.reject(failure.error);
+        return;
+      }
+      try {
+        await loadRecord(record, deferredLoad);
+      } catch (error: unknown) {
+        if (inSequence) failure = { error };
         console.error(error);
-      });
+      }
+    });
   };
 
   const records = Array.isArray(scope.__next_s) ? scope.__next_s : [];
@@ -188,12 +203,12 @@ export async function loadBeforeInteractiveRuntimeRecords(
   const push = records.push.bind(records);
   records.push = (...newRecords: BeforeInteractiveRuntimeRecord[]) => {
     const length = push(...newRecords);
-    for (const record of newRecords) enqueueRecord(record);
+    for (const record of newRecords) enqueueRecord(record, false);
     return length;
   };
   scope.__next_s = records;
 
-  for (const record of initialRecords) enqueueRecord(record);
+  for (const record of initialRecords) enqueueRecord(record, true);
   let observedPending = pending;
   while (true) {
     await observedPending;

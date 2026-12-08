@@ -15,6 +15,7 @@ import {
   APP_DYNAMIC_STALE_TIME_KEY,
   APP_ROUTE_HEAD_ID_PREFIX,
 } from "./app-elements.js";
+import { applyClosedParamHints } from "../shims/internal/closed-param-hints.js";
 
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
@@ -67,6 +68,12 @@ export type TreePrefetch = {
 
 type RouteTreePrefetchResponseOptions = {
   buildId?: string | null;
+  /**
+   * The route's params that only accept build-time values. Like Next.js's
+   * transport tree, the response marks their segments with the closed-param
+   * hints, which the client keeps in each history entry's tree.
+   */
+  closedParamNames?: readonly string[];
   deploymentId?: string;
   measuredSizes?: AppRouteTreePrefetchSizes;
   prefetchInlining?: PrefetchInliningConfig;
@@ -514,9 +521,18 @@ function computePrefetchHints(
   }
 
   let inlinedBytes = didInlineIntoChild ? acceptingChildInlinedBytes : smallestChildInlinedBytes;
+  // The head goes to the first page segment that is a bundle terminal (it
+  // emits a static response of its own) with budget room: a layout or a
+  // `__DEFAULT__` leaf can't take it, because a page may read params a layout
+  // can't, and a segment that inlined into its child has no response to carry
+  // it. Next.js 16.4.6 collect-segment-data.tsx computePrefetchHints
+  // (isBundleTerminal && isPageSegment). vinext has no statically
+  // prefetch-disabled segments, the other case Next.js excludes.
+  const isBundleTerminal = !didInlineIntoChild;
   if (
     !headInlineState.inlined &&
-    !hasChildren &&
+    isBundleTerminal &&
+    node.name === PAGE_SEGMENT &&
     headGzipSize !== null &&
     inlinedBytes + headGzipSize < config.maxBundleSize
   ) {
@@ -587,7 +603,12 @@ export async function createRouteTreePrefetchResponse(
   route: AppRouteTreePrefetchRoute,
   options: RouteTreePrefetchResponseOptions = {},
 ): Promise<Response> {
-  const tree = await createRouteTreePrefetch(route, options);
+  const routeTree = await createRouteTreePrefetch(route, options);
+  // Applied per response, not in the build's precomputed tree: a param
+  // matching policy's closed names are known only once a request resolved it.
+  const tree = options.closedParamNames?.length
+    ? applyClosedParamHints(routeTree, options.closedParamNames)
+    : routeTree;
   const headers = new Headers({
     "Cache-Control": "no-store",
     "Content-Type": VINEXT_RSC_CONTENT_TYPE,

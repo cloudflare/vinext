@@ -880,14 +880,14 @@ describe("App Router optimistic routing", () => {
     // by its params (its vary path).
     const leafLayoutIdentity = deriveBfcacheSegmentIdentity({
       boundSegmentKey: blogRouteStateKey("post-3"),
-      graphId: "layout:/blog/[slug]",
+      graphId: "layout:/blog/$d$slug",
       kind: "layout",
       rootBoundaryId: "/",
     });
     expect(
       learn({
         [pageId]: blogPageIdentity("post-3"),
-        "layout:/blog/[slug]": leafLayoutIdentity,
+        "layout:/blog/$d$slug": leafLayoutIdentity,
       }),
     ).toBeNull();
     // A named slot's identity nests its owner's state key, which the
@@ -1484,7 +1484,8 @@ describe("App Router optimistic routing", () => {
         deferred(keyedSuspense("", createElement("p"))),
       ),
     } as AppElements;
-    await settleOptimisticRouteRows(elements);
+    // No response arrives meanwhile, so it waits for every row and module.
+    await settleOptimisticRouteRows(elements, new Promise(() => {}));
     const template = learnBlogShell(elements, "post-3");
     const payload = commitBlogShell(template, "post-4");
     expect(readKeyedSuspense(payload![pageId]).segmentKey).toBe(blogRouteStateKey("post-4"));
@@ -1496,7 +1497,7 @@ describe("App Router optimistic routing", () => {
     expect(isValidElement(slot.props.children)).toBe(true);
   });
 
-  it("gives up a shell whose rows don't resolve rather than hold the navigation", async () => {
+  it("gives up a shell whose rows don't resolve once the navigation's response arrives", async () => {
     vi.useFakeTimers();
     try {
       const routeId = routeElementId("post-3");
@@ -1513,18 +1514,40 @@ describe("App Router optimistic routing", () => {
           _payload: {},
         },
       } as unknown as AppElements;
+      let respond!: (response: Response) => void;
+      const response = new Promise<Response>((resolve) => {
+        respond = resolve;
+      });
       let settled = false;
-      const settling = settleOptimisticRouteRows(elements).then(() => {
+      const settling = settleOptimisticRouteRows(elements, response).then(() => {
         settled = true;
       });
-      await vi.advanceTimersByTimeAsync(49);
+      // No timer bounds it: time alone never gives the shell up.
+      await vi.advanceTimersByTimeAsync(10_000);
       expect(settled).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
+      respond(new Response(null));
       await settling;
       expect(commitBlogShell(learnBlogShell(elements, "post-3"), "post-4")).toBeNull();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("gives up the shell when the navigation's request fails", async () => {
+    const shell = createBlogMirroredLoadingShellElements("post-3");
+    const elements = {
+      ...shell,
+      [routeElementId("post-3")]: {
+        $$typeof: Symbol.for("react.lazy"),
+        _init: () => {
+          throw new Promise<never>(() => {});
+        },
+        _payload: {},
+      },
+    } as unknown as AppElements;
+    await expect(
+      settleOptimisticRouteRows(elements, Promise.reject(new Error("offline"))),
+    ).resolves.toBeUndefined();
   });
 
   it("commits the shell learned from the target URL itself", () => {
@@ -1536,9 +1559,9 @@ describe("App Router optimistic routing", () => {
           ...createBlogMirroredLoadingShellElements(slug),
           [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
             [AppElementsWire.encodePageId(`/blog/${slug}`, null)]: blogPageIdentity(slug),
-            "layout:/blog/[slug]": deriveBfcacheSegmentIdentity({
+            "layout:/blog/$d$slug": deriveBfcacheSegmentIdentity({
               boundSegmentKey: blogRouteStateKey(slug),
-              graphId: "layout:/blog/[slug]",
+              graphId: "layout:/blog/$d$slug",
               kind: "layout",
               rootBoundaryId: "/",
             }),
@@ -1601,7 +1624,7 @@ describe("App Router optimistic routing", () => {
         {
           defaultId: null,
           id: "route:/:teamID/sub/:folder::slot:/[teamID]/@slot",
-          ownerLayoutId: "layout:/[teamID]",
+          ownerLayoutId: "layout:/$d$teamID",
           routeId: "route:/:teamID/sub/:folder",
           routeSegments: ["[...catchAll]"],
           slotId,
@@ -1687,7 +1710,7 @@ describe("App Router optimistic routing", () => {
         {
           defaultId: null,
           id: `${routeId}::${slotId}`,
-          ownerLayoutId: "layout:/[teamID]",
+          ownerLayoutId: "layout:/$d$teamID",
           routeId,
           routeSegments: ["[teamID]", "sub", "pinned", "[[...slotFolder]]"],
           slotId,

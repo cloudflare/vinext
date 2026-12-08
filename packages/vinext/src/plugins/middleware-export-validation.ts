@@ -122,6 +122,10 @@ function findProxyRuntimeConfig(ast: ESTree.Program): ProxyRuntimeConfig | null 
     }
   }
 
+  // An empty `runtime = ""` is rejected too. Next.js checks a truthy resolved
+  // runtime (get-page-static-info.ts:857-864), but parsePagesSegmentConfig
+  // already failed the build on it (`z.enum([...])` in
+  // segment-config/pages/pages-segment-config.ts), only with another message.
   if ((runtime ?? configRuntime) === null) return null;
   return { configNamesEdge, configStart };
 }

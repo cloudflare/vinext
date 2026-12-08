@@ -219,6 +219,10 @@ export async function markAppRouteDetectedOnPrefetch(
   locale?: string | false,
 ): Promise<void> {
   if (typeof window === "undefined") return;
+  // Next.js's `_bfl` is a no-op unless `__NEXT_CLIENT_ROUTER_FILTER_ENABLED`
+  // (shared/lib/router/router.ts:1126), so `experimental.clientRouterFilter:
+  // false` leaves every prefetch unmarked.
+  if (window.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ === true) return;
   // Route handlers are App routes too: Next.js builds the filter from every
   // App path, `route.ts` and interception routes included.
   if (

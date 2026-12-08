@@ -124,10 +124,15 @@ export async function generateClientEntry(
   const clientRewrites = toClientRewrites(nextConfig.rewrites);
   // Static redirect sources of the client router filter, published only with
   // `experimental.clientRouterFilterRedirects` (see client-router-filter.ts).
+  // `experimental.clientRouterFilter: false` turns the filter off, so a
+  // prefetch never marks a path as an App route (see client-router-filter.ts).
   const clientRouterFilterRedirectsScript =
-    nextConfig.clientRouterFilterRedirects.length > 0
+    (nextConfig.clientRouterFilter
+      ? ""
+      : "window.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ = true;\n") +
+    (nextConfig.clientRouterFilterRedirects.length > 0
       ? `window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ${JSON.stringify(nextConfig.clientRouterFilterRedirects)};\n`
-      : "";
+      : "");
   const clientMiddlewareMatchers = compileClientMiddlewareMatchers(options.middlewareMatcher);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
   const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");

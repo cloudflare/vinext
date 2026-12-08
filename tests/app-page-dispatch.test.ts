@@ -149,7 +149,6 @@ import {
   setCdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
-import { streamStoredAppPageMissesForTesting } from "../packages/vinext/src/server/app-page-etag.js";
 
 // handleSsr's build-time modules. The stand-in Flight client hands SSR the
 // payload the stand-in Flight render last serialized, once it has read the
@@ -236,18 +235,6 @@ type TestRoute = {
   unauthorizeds?: readonly ({ default?: unknown } | null | undefined)[];
 };
 type DispatchOptions = Parameters<typeof dispatchAppPage<TestRoute>>[0];
-
-// These tests cover the streamed render pipeline: a MISS that streams under
-// the pending policy while its cache write decides. vinext buffers a stored
-// MISS, as Next.js does, so these tests use the test-only seam that streams
-// it; tests/app-page-etag.test.ts and the "buffered stored MISS" tests don't.
-beforeEach(() => {
-  streamStoredAppPageMissesForTesting(true);
-});
-afterEach(() => {
-  streamStoredAppPageMissesForTesting(false);
-  vi.unstubAllEnvs();
-});
 
 function createStream(chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -8412,6 +8399,10 @@ describe("app page dispatch", () => {
     expect(response.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
+    // Next.js removes the cache state from the 500.
+    expect(response.headers.has("x-vinext-cache")).toBe(false);
+    expect(response.headers.has("x-nextjs-cache")).toBe(false);
+    expect(response.headers.has("ETag")).toBe(false);
     // Like Next.js 16.4.6 (vercel/next.js#99037), a document keeps what the
     // render recovered, its error boundary included, and a Flight response is
     // empty so the router falls back to a document load.

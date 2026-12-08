@@ -979,7 +979,7 @@ describe("app page route wiring helpers", () => {
       routeSegments: ["(marketing)", "blog", "[slug]"],
     });
 
-    expect(entries.map((entry) => entry.id)).toEqual(["layout:/", "layout:/(marketing)"]);
+    expect(entries.map((entry) => entry.id)).toEqual(["layout:/", "layout:/!KG1hcmtldGluZyk"]);
     expect(entries.map((entry) => entry.treePath)).toEqual(["/", "/(marketing)"]);
   });
 
@@ -1143,9 +1143,9 @@ describe("app page route wiring helpers", () => {
         "layout:/",
         `list ${segmentKey(["(marketing)"])}`,
         `list ${segmentKey(["(marketing)", "chat"])}`,
-        "list layout:/(marketing)/chat/[id]",
-        "template:/(marketing)/chat",
-        "layout:/(marketing)/chat/[id]",
+        "list layout:/!KG1hcmtldGluZyk/chat/$d$id",
+        "template:/!KG1hcmtldGluZyk/chat",
+        "layout:/!KG1hcmtldGluZyk/chat/$d$id",
         "list page:/chat/a",
         "page:/chat/a",
       ]);
@@ -1331,13 +1331,13 @@ describe("app page route wiring helpers", () => {
       expect(collectBfcacheSpine(shell["route:/chat/a"])).toEqual([
         "layout:/",
         `list ${segmentKey(["chat"])}`,
-        "list layout:/chat/[id]",
+        "list layout:/chat/$d$id",
       ]);
       expect(collectBfcacheSpine(build()["route:/chat/a"])).toEqual([
         "layout:/",
         `list ${segmentKey(["chat"])}`,
-        "list layout:/chat/[id]",
-        "layout:/chat/[id]",
+        "list layout:/chat/$d$id",
+        "layout:/chat/$d$id",
         "list page:/chat/a",
         "page:/chat/a",
       ]);
@@ -1394,12 +1394,12 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(elements.__route).toBe("route:/blog/post");
-    expect(elements.__srcPage).toEqual(["(marketing)", "blog", "[slug]", "page"]);
-    expect(elements.__layoutIds).toEqual(["layout:/", "layout:/(marketing)"]);
+    expect(elements.__srcPage).toEqual(["!KG1hcmtldGluZyk", "blog", "$d$slug", "page"]);
+    expect(elements.__layoutIds).toEqual(["layout:/", "layout:/!KG1hcmtldGluZyk"]);
     expect(elements.__rootLayout).toBe("/");
     expect(elements["layout:/"]).toBeDefined();
-    expect(elements["layout:/(marketing)"]).toBeDefined();
-    expect(elements["template:/(marketing)"]).toBeDefined();
+    expect(elements["layout:/!KG1hcmtldGluZyk"]).toBeDefined();
+    expect(elements["template:/!KG1hcmtldGluZyk"]).toBeDefined();
     expect(elements["page:/blog/post"]).toBeDefined();
     expect(elements["slot:sidebar:/"]).toBeDefined();
     expect(elements["route:/blog/post"]).toBeDefined();
@@ -3579,7 +3579,7 @@ describe("app page route wiring helpers", () => {
 
       // The root layout sits above the param, so it's the one the client holds.
       expect(teamB[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/"]);
-      expect(teamB["layout:/[team]"]).toBeDefined();
+      expect(teamB["layout:/$d$team"]).toBeDefined();
     });
 
     it.each<{ name: string; overrides: Partial<Parameters<typeof buildAppPageElements>[0]> }>([
@@ -5138,7 +5138,7 @@ describe("app page route wiring helpers", () => {
     const changedRootBoundary = AppElementsWire.readMetadata(
       buildElements({
         pageId: "page:/photos/[id]",
-        rootBoundaryId: "root-boundary:/(shell)",
+        rootBoundaryId: "root-boundary:/!KHNoZWxsKQ",
         routeId: "route:/photos/[id]",
       }),
     ).bfcacheSegmentIdentities;
@@ -5182,7 +5182,7 @@ describe("app page route wiring helpers", () => {
               error: null,
               errors: [null],
               ids: {
-                layouts: ["graph-layout:/", "graph-layout:/[teamID]"],
+                layouts: ["graph-layout:/", "graph-layout:/$d$teamID"],
                 page: "graph-page:/[teamID]/dashboard",
                 rootBoundary: "graph-root:/",
                 route: "graph-route:/[teamID]/dashboard",
@@ -6200,7 +6200,7 @@ describe("app page route wiring helpers", () => {
         routePath: `/${id}`,
         rootNotFoundModule: null,
       });
-    const slotId = "slot:aside:/[id]";
+    const slotId = "slot:aside:/$d$id";
     const mounted = build("1", null);
     expect(mounted[slotId]).toBeDefined();
     const identities = mounted[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] as Record<string, string>;
@@ -7055,7 +7055,7 @@ describe("app page route wiring helpers", () => {
 
     const routeEntry = build("gone", false);
     const rootLayoutSlot = findSlotById(routeEntry, "layout:/");
-    const shopLayoutSlot = findSlotById(routeEntry, "layout:/[lang]/shop");
+    const shopLayoutSlot = findSlotById(routeEntry, "layout:/$d$lang/shop");
     if (!rootLayoutSlot || !shopLayoutSlot) throw new Error("Expected both layout slots");
     const pageNotFound = findElementByTypeName(shopLayoutSlot.props.children, "NotFoundBoundary");
     if (!pageNotFound) throw new Error("Expected a page-level NotFoundBoundary");
@@ -7072,7 +7072,7 @@ describe("app page route wiring helpers", () => {
       if (!boundary) throw new Error(`Expected the [lang] ${boundaryName}`);
       // The boundary replaces the shop layout, which also covers that
       // layout's own notFound() below a loading.tsx (issue #4045).
-      expect(findSlotById(boundary.props.children, "layout:/[lang]/shop")).not.toBeNull();
+      expect(findSlotById(boundary.props.children, "layout:/$d$lang/shop")).not.toBeNull();
       // It clears when the shop segment below it changes, not on the route
       // reset key, so a rewrite to a sibling page keeps the fallback.
       expect(boundary.props.resetKey).toBe(JSON.stringify(["lang|en|d", "shop"]));
@@ -7088,7 +7088,7 @@ describe("app page route wiring helpers", () => {
     // layout, so moving between the two never remounts that layout's subtree.
     const siblingEntry = build("item", true);
     const siblingRootSlot = findSlotById(siblingEntry, "layout:/");
-    const siblingShopSlot = findSlotById(siblingEntry, "layout:/[lang]/shop");
+    const siblingShopSlot = findSlotById(siblingEntry, "layout:/$d$lang/shop");
     if (!siblingRootSlot || !siblingShopSlot) throw new Error("Expected both layout slots");
     const siblingLangBoundary = findBoundaryWithFallback(
       siblingRootSlot.props.children,
@@ -7096,7 +7096,7 @@ describe("app page route wiring helpers", () => {
       "LangNotFound",
     );
     if (!siblingLangBoundary) throw new Error("Expected the [lang] NotFoundBoundary");
-    expect(findSlotById(siblingLangBoundary.props.children, "layout:/[lang]/shop")).not.toBeNull();
+    expect(findSlotById(siblingLangBoundary.props.children, "layout:/$d$lang/shop")).not.toBeNull();
     // The segment below it is still shop, so its reset key is unchanged. Like
     // Next.js it still clears when the visible pathname changes, even if only
     // a deeper param does.
@@ -7141,7 +7141,7 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: rootNotFound,
     })["route:/cart/items"];
 
-    const groupLayoutSlot = findSlotById(routeEntry, "layout:/(shop)");
+    const groupLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap");
     if (!groupLayoutSlot) throw new Error("Expected the group layout slot");
     const groupBoundary = findBoundaryWithFallback(
       groupLayoutSlot.props.children,
@@ -7149,8 +7149,8 @@ describe("app page route wiring helpers", () => {
       "RootNotFound",
     );
     if (!groupBoundary) throw new Error("Expected the root not-found inside the group layout");
-    expect(findSlotById(groupBoundary.props.children, "layout:/(shop)/cart")).not.toBeNull();
-    const cartLayoutSlot = findSlotById(routeEntry, "layout:/(shop)/cart");
+    expect(findSlotById(groupBoundary.props.children, "layout:/!KHNob3Ap/cart")).not.toBeNull();
+    const cartLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap/cart");
     if (!cartLayoutSlot) throw new Error("Expected the cart layout slot");
     const pageBoundary = findElementByTypeName(cartLayoutSlot.props.children, "NotFoundBoundary");
     if (!pageBoundary) throw new Error("Expected a page-level NotFoundBoundary");
@@ -7210,8 +7210,8 @@ describe("app page route wiring helpers", () => {
         builtInTypeName,
       );
       if (!rootBoundary) throw new Error("Expected the built-in page inside the root layout");
-      expect(findSlotById(rootBoundary.props.children, "layout:/(shop)")).not.toBeNull();
-      const groupLayoutSlot = findSlotById(routeEntry, "layout:/(shop)");
+      expect(findSlotById(rootBoundary.props.children, "layout:/!KHNob3Ap")).not.toBeNull();
+      const groupLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap");
       if (!groupLayoutSlot) throw new Error("Expected the group layout slot");
       const groupBoundary = findBoundaryWithFallback(
         groupLayoutSlot.props.children,
@@ -7219,12 +7219,12 @@ describe("app page route wiring helpers", () => {
         builtInTypeName,
       );
       if (!groupBoundary) throw new Error("Expected the built-in page inside the group layout");
-      expect(findSlotById(groupBoundary.props.children, "layout:/(shop)/cart")).not.toBeNull();
+      expect(findSlotById(groupBoundary.props.children, "layout:/!KHNob3Ap/cart")).not.toBeNull();
       // Like every access boundary, a built-in page clears when the visible
       // pathname or the segment below it changes.
       expect(rootBoundary.props.resetKey).toBe(JSON.stringify(["(shop)"]));
       expect(groupBoundary.props.resetKey).toBe(JSON.stringify(["(shop)", "cart"]));
-      const cartLayoutSlot = findSlotById(routeEntry, "layout:/(shop)/cart");
+      const cartLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap/cart");
       if (!cartLayoutSlot) throw new Error("Expected the cart layout slot");
       expect(findElementByTypeName(cartLayoutSlot.props.children, boundaryTypeName)).toBeNull();
     },
@@ -7264,7 +7264,7 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: null,
     })["route:/(site)/[lang]/shop/[id]"];
 
-    const rootLayoutSlot = findSlotById(routeEntry, "layout:/(site)/[lang]");
+    const rootLayoutSlot = findSlotById(routeEntry, "layout:/!KHNpdGUp/$d$lang");
     if (!rootLayoutSlot) throw new Error("Expected the root layout slot");
     const siteBoundary = findBoundaryWithFallback(
       rootLayoutSlot.props.children,
@@ -7272,8 +7272,8 @@ describe("app page route wiring helpers", () => {
       "SiteNotFound",
     );
     if (!siteBoundary) throw new Error("Expected the site not-found inside the root layout");
-    expect(findSlotById(siteBoundary.props.children, "layout:/(site)/[lang]/shop")).not.toBeNull();
-    const shopLayoutSlot = findSlotById(routeEntry, "layout:/(site)/[lang]/shop");
+    expect(findSlotById(siteBoundary.props.children, "layout:/!KHNpdGUp/$d$lang/shop")).not.toBeNull();
+    const shopLayoutSlot = findSlotById(routeEntry, "layout:/!KHNpdGUp/$d$lang/shop");
     if (!shopLayoutSlot) throw new Error("Expected the shop layout slot");
     // The page's signal goes up to it, so the shop layout does not render.
     const pageBoundary = findElementByTypeName(shopLayoutSlot.props.children, "NotFoundBoundary");
@@ -7420,13 +7420,13 @@ describe("app page route wiring helpers", () => {
           error: null,
           errors: [null, null],
           ids: {
-            layouts: ["graph-layout:/", "graph-layout:/[tenant]"],
+            layouts: ["graph-layout:/", "graph-layout:/$d$tenant"],
             page: "graph-page:/[tenant]/settings",
             rootBoundary: "graph-root:/",
             route: "graph-route:/[tenant]/settings",
             routeHandler: null,
             slots: {},
-            templates: ["graph-template:/[tenant]"],
+            templates: ["graph-template:/$d$tenant"],
           },
           layoutTreePositions: [0, 1],
           layouts: [{ default: RootLayout }, { default: GroupLayout }],
@@ -7442,9 +7442,9 @@ describe("app page route wiring helpers", () => {
         rootNotFoundModule: null,
       });
     const tenantAIdentity = AppElementsWire.readMetadata(buildTenantElements("a"))
-      .bfcacheSegmentIdentities["template:/[tenant]"];
+      .bfcacheSegmentIdentities["template:/$d$tenant"];
     const tenantBIdentity = AppElementsWire.readMetadata(buildTenantElements("b"))
-      .bfcacheSegmentIdentities["template:/[tenant]"];
+      .bfcacheSegmentIdentities["template:/$d$tenant"];
     expect(tenantAIdentity).toBeTypeOf("string");
     expect(tenantBIdentity).not.toBe(tenantAIdentity);
 
@@ -7680,7 +7680,7 @@ describe("app page route wiring helpers", () => {
       const boundary = findSuspenseWithFallback(routeEntry, "DashboardLoading");
       expect(boundary?.key).toBe(stableKey);
       expect(
-        findSlotById(boundary?.props.children, "layout:/dashboard/(protected)"),
+        findSlotById(boundary?.props.children, "layout:/dashboard/!KHByb3RlY3RlZCk"),
       ).not.toBeNull();
     }
   });
@@ -7742,7 +7742,7 @@ describe("app page route wiring helpers", () => {
 
     const stableKey = JSON.stringify(["dashboard", "(protected)"]);
     const slotId = AppElementsWire.encodeSlotId("panel", "/");
-    const templateId = "template:/dashboard/(protected)";
+    const templateId = "template:/dashboard/!KHByb3RlY3RlZCk";
     for (const [routeSegments, routePath] of [
       [["dashboard", "(protected)"], "/dashboard"],
       [["dashboard", "(protected)", "settings"], "/dashboard/settings"],
@@ -7942,7 +7942,7 @@ describe("app page route wiring helpers", () => {
         rootNotFoundModule: null,
       });
 
-    const layoutId = "layout:/dashboard/(protected)";
+    const layoutId = "layout:/dashboard/!KHByb3RlY3RlZCk";
     for (const [routeSegments, routePath] of [
       [["dashboard", "(protected)"], "/dashboard"],
       [["dashboard", "(protected)", "settings"], "/dashboard/settings"],
@@ -8049,7 +8049,7 @@ describe("app page route wiring helpers", () => {
       countSuspenseWithFallback(withDependency["page:/dashboard/settings"], "DashboardLoading"),
     ).toBe(0);
     const withoutDependency = buildElements(false);
-    const templateId = "template:/dashboard/(protected)";
+    const templateId = "template:/dashboard/!KHByb3RlY3RlZCk";
     expect(withoutDependency[templateId]).toBeDefined();
     expect(countSuspenseWithFallback(withoutDependency[templateId], "DashboardLoading")).toBe(0);
     const routeBoundary = findSuspenseWithFallback(
@@ -8263,7 +8263,7 @@ describe("app page route wiring helpers", () => {
         routePath: "/dashboard/settings",
         rootNotFoundModule: null,
         renderMode,
-      })["layout:/dashboard/(protected)"];
+      })["layout:/dashboard/!KHByb3RlY3RlZCk"];
 
     // A loading shell renders no per-segment boundaries in the route entry, so
     // an included layout keeps its nearest ancestor loading even when the
@@ -8326,7 +8326,7 @@ describe("app page route wiring helpers", () => {
       renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
     });
 
-    const templateEntry = elements["template:/dashboard/(protected)"];
+    const templateEntry = elements["template:/dashboard/!KHByb3RlY3RlZCk"];
     expect(templateEntry).toBeDefined();
     expect(countSuspenseWithFallback(templateEntry, "RootLoading")).toBe(0);
   });
@@ -8369,7 +8369,7 @@ describe("app page route wiring helpers", () => {
     const keys = ["1", "2"].map((id) => {
       const elements = buildElements(id);
       const layoutKey = findSuspenseWithFallback(
-        elements["layout:/products/[id]"],
+        elements["layout:/products/$d$id"],
         "ProductsLoading",
       )?.key;
       const routeKey = findSuspenseWithFallback(
@@ -8444,9 +8444,9 @@ describe("app page route wiring helpers", () => {
 
     const boundaries = await countEntrySuspenseBoundaries(elements, [
       "page:/en/testing",
-      "layout:/[lang]",
-      "template:/[lang]",
-      "layout:/[lang]/testing",
+      "layout:/$d$lang",
+      "template:/$d$lang",
+      "layout:/$d$lang/testing",
       AppElementsWire.encodeSlotId("sidebar", "/[lang]/testing"),
     ]);
 
@@ -8456,9 +8456,9 @@ describe("app page route wiring helpers", () => {
     // fallback a second time.
     expect(boundaries).toEqual({
       "page:/en/testing": 0,
-      "layout:/[lang]": 1,
-      "template:/[lang]": 0,
-      "layout:/[lang]/testing": 0,
+      "layout:/$d$lang": 1,
+      "template:/$d$lang": 0,
+      "layout:/$d$lang/testing": 0,
       [AppElementsWire.encodeSlotId("sidebar", "/[lang]/testing")]: 0,
     });
   });

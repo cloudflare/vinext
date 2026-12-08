@@ -106,11 +106,7 @@ import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js"
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
-import {
-  buffersStoredAppPageMiss,
-  sendStoredAppPageDocument,
-  type AppPageConditionalRequest,
-} from "./app-page-etag.js";
+import { sendStoredAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
 import {
   copyLinkHeaderProvenance,
   getFrameworkLinkHeader,
@@ -1212,16 +1208,18 @@ async function renderAppPageLifecycleImpl(
         ? finalizePrerenderRenderError(await bufferPrerenderResponse(devRscResponse))
         : devRscResponse;
 
-    // Next.js stores an RSC MISS before it sends it, as the payload it stored,
-    // a Buffer without an ETag, or an empty 500 when the render reported an
-    // error. So a payload whose store decision is pending waits for it.
+    // Next.js stores an RSC MISS of a page it generates statically before it
+    // sends it, as the payload it stored, a Buffer without an ETag, or an empty
+    // 500 when the render reported an error. So such a payload waits for its
+    // store decision. As for a document, a speculative write streams.
     let resolveRscStored: ((decision: AppPageStoreDecision) => void) | undefined;
     const rscDecided: { stored?: AppPageStoreDecision } = {};
-    const rscStored = buffersStoredAppPageMiss()
-      ? new Promise<AppPageStoreDecision>((resolve) => {
-          resolveRscStored = resolve;
-        })
-      : null;
+    const rscStored =
+      options.isProduction && rscResponsePolicy.cacheState === "MISS"
+        ? new Promise<AppPageStoreDecision>((resolve) => {
+            resolveRscStored = resolve;
+          })
+        : null;
     const streamedRsc = finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
       onStoreDecision: rscStored
         ? (decision) => {
@@ -1369,13 +1367,18 @@ async function renderAppPageLifecycleImpl(
       status?: number;
     },
   ): Response | Promise<Response> => {
-    // Next.js stores a page before it sends it, and sends the string it stored
-    // with its ETag, answering a request it matches with a 304, or a 500 when
-    // the render reported an error. So a document whose store decision is
-    // pending waits for it.
+    // Next.js stores a page it generates statically before it sends it (one
+    // with an ISR cache key, build/templates/app-page-runtime.ts), and sends
+    // the string it stored with its ETag, answering a request it matches with
+    // a 304, or a 500 when the render reported an error. So a document whose
+    // route policy stores it waits for its store decision, which needs the
+    // whole render: the dynamic usage it checks is known only once the body
+    // completes. A speculative write, for a page whose route Next.js would
+    // have classified at build, streams instead: such a page may turn dynamic
+    // inside a Suspense boundary, which Next.js streams.
     let resolveStored: ((decision: AppPageStoreDecision) => void) | undefined;
     const decided: { stored?: AppPageStoreDecision } = {};
-    const stored = buffersStoredAppPageMiss()
+    const stored = write.htmlResponsePolicy.shouldWriteToCache
       ? new Promise<AppPageStoreDecision>((resolve) => {
           resolveStored = resolve;
         })

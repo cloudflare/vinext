@@ -3152,6 +3152,12 @@ describe("prerenderPages — getStaticPaths dot segments (#4583)", () => {
             fatal: true,
           },
           {
+            route: "/malformed-string-path/:a",
+            status: "error",
+            error: "URI malformed",
+            fatal: true,
+          },
+          {
             route: "/mismatched-string-path/:a",
             status: "error",
             error:

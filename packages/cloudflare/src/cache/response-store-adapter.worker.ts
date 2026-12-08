@@ -24,6 +24,7 @@ import {
   generateETag,
   generatesETags,
   isPageNotModified,
+  readPageConditionalRequest,
 } from "vinext/internal/server/http-conditional";
 import { loadVinextRequestStage } from "vinext/server/request-stage";
 import { loadVinextResponseStage } from "vinext/server/response-stage";
@@ -412,8 +413,8 @@ function storeKeyRequest(url: string): Request {
 /**
  * What a data revalidator replays beside the render: whether its entry is a
  * shell, its page's keys, and whether the entry is a part of a path's own
- * shell. Entries stored before page keys were replayed carry
- * the data cache's `SHELL_REPLAY`, which reads as a shell without page keys.
+ * shell. Each field is optional: a shell with no page keys serializes as
+ * `{"shell":true}`.
  */
 function parseDataReplay(value: unknown): {
   ownShell: boolean;
@@ -729,6 +730,13 @@ async function forStorage(response: Response, responseStageProps: unknown): Prom
   });
 }
 
+/** Whether the stage renders an App page, whose MISS Next.js stores before it sends it. */
+function isAppPageStage(responseStageProps: unknown): boolean {
+  if (responseStageProps === null || typeof responseStageProps !== "object") return false;
+  const kind = Reflect.get(responseStageProps, "kind");
+  return kind === "app-page" || kind === "app-not-found";
+}
+
 /**
  * Whether Next.js sends this App page document with its ETag on a MISS too.
  * Its response cache buffers a page it stores into the string it sends
@@ -737,18 +745,9 @@ async function forStorage(response: Response, responseStageProps: unknown): Prom
  * stores it, so the adapter buffers it to send its ETag, which replaces one the
  * page set, as `sendEtagResponse` does.
  */
-/** Whether the stage renders an App page, whose MISS Next.js stores before it sends it. */
-function isAppPageStage(responseStageProps: unknown): boolean {
-  if (responseStageProps === null || typeof responseStageProps !== "object") return false;
-  const kind = Reflect.get(responseStageProps, "kind");
-  return kind === "app-page" || kind === "app-not-found";
-}
-
 function sendsAppPageContentEtag(responseStageProps: unknown, rendered: Response): boolean {
-  if (responseStageProps === null || typeof responseStageProps !== "object") return false;
-  const kind = Reflect.get(responseStageProps, "kind");
   return (
-    (kind === "app-page" || kind === "app-not-found") &&
+    isAppPageStage(responseStageProps) &&
     generatesETags() &&
     answersConditionalRequest(responseStageProps, rendered.status)
   );
@@ -756,14 +755,7 @@ function sendsAppPageContentEtag(responseStageProps: unknown, rendered: Response
 
 /** Whether a request's validators match a page's ETag, as Next.js's `fresh` checks. */
 function isRequestFresh(request: Request, etag: string): boolean {
-  return isPageNotModified(
-    {
-      cacheControl: request.headers.get("Cache-Control") ?? undefined,
-      ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
-      ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
-    },
-    etag,
-  );
+  return isPageNotModified(readPageConditionalRequest(request), etag);
 }
 
 /**
@@ -1052,7 +1044,11 @@ const handler = {
         // Next.js sends an App page it stores as what it stored, so the page
         // waits for admission and sends a copy of the admitted body: for a
         // document, the one without this request's client trace metadata.
-        const sendsStoredPage = !capture.notModified && isAppPageStage(props);
+        // Only a page whose render declared a shared policy waits, as Next.js
+        // buffers only a page it generates statically; any other streams, as
+        // Next.js streams a dynamic one, since admission needs the whole body.
+        const sendsStoredPage =
+          !capture.notModified && isAppPageStage(props) && isCacheable(rendered, stageRequest);
         const admission = sendsStoredPage
           ? capture.admittedResponse.then((admitted) => [admitted, admitted.clone()] as const)
           : undefined;

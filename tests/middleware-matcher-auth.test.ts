@@ -376,14 +376,17 @@ async function assertHybridPagesEncodedDataAliasAuthGuard(baseUrl: string): Prom
     expect(body, pathname).toBe("blocked by middleware");
   }
 
-  // Next.js answers 404 here. vinext answers an unmatched hybrid `_next/data`
-  // URL with `200 {}`, so only the missing page props and middleware header
-  // are asserted.
+  // The alias names no page, so as in Next.js (router-server.ts:900-915) the
+  // hybrid app's data miss renders the App not-found route with a 404, not
+  // the page's props or a matched-path JSON answer.
   const aliasPath = dataPath("/%2573taff/panel");
   const alias = await fetch(`${baseUrl}${aliasPath}`, {
     headers: { ...guardHeaders, ...dataHeaders },
   });
   const aliasBody = await alias.text();
+  expect(alias.status, aliasPath).toBe(404);
+  expect(alias.headers.get("content-type"), aliasPath).toContain("text/html");
+  expect(alias.headers.get("x-nextjs-matched-path"), aliasPath).toBeNull();
   expect(alias.headers.get("x-auth-guard"), aliasPath).toBeNull();
   expect(aliasBody, aliasPath).not.toContain("protected pages staff");
 }

@@ -8,7 +8,6 @@ import { magicStringTransformResult } from "./transform-result.js";
 import { withPositionedError } from "./worker-use-server.js";
 
 type RscTransforms = typeof import("@vitejs/plugin-rsc/transforms");
-type Program = Awaited<ReturnType<typeof parseAstAsync>>;
 
 const PLUGIN_NAME = "vinext:inline-server-actions";
 
@@ -56,7 +55,7 @@ export async function createInlineServerActionPlugin(options: {
       const hasRscPlugin = config.plugins.some((plugin) => plugin.name === "rsc");
       if (!pluginApi && options.allowMissingRsc && !hasRscPlugin) return;
       if (!pluginApi?.manager.serverReferences) {
-        throw new Error("vinext: Server Actions require @vitejs/plugin-rsc 0.5.34 or newer.");
+        throw new Error("vinext: Server Actions require @vitejs/plugin-rsc 0.5.39 or newer.");
       }
       manager = pluginApi.manager;
     },
@@ -79,34 +78,22 @@ export async function createInlineServerActionPlugin(options: {
         }
 
         const reference = manager.serverReferences.resolve(id, "rsc");
-        const actionId = (name: string | undefined) => {
-          if (name === undefined) {
-            throw new Error(`vinext: could not bind inline Server Action captures (${id}).`);
-          }
-          return JSON.stringify(`${reference.referenceKey}#${name}`);
-        };
-        // plugin-rsc calls `decode` before the same function's `runtime`, and
-        // `encode` right after it.
-        const decodedNames = getCapturingActionNames(transforms, code, ast);
-        let decodeIndex = 0;
-        let encodingName: string | undefined;
+        // plugin-rsc passes `encode` and `decode` the hoisted name `runtime`
+        // registers, so captures bind to their own action id.
+        const actionId = (name: string) => JSON.stringify(`${reference.referenceKey}#${name}`);
         const directives: Array<{ start: number; end: number }> = [];
         const result = await withPositionedError(this, () =>
           transforms.transformHoistInlineDirective(code, ast, {
             directive: "use server",
             rejectNonAsyncFunction: true,
             runtime: (value, name, meta) => {
-              encodingName = name;
               directives.push(findUseServerDirective(meta.valueNode));
               return `$$ReactServer.registerServerReference(${value}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(name)})`;
             },
-            encode: (value) => {
-              const name = encodingName;
-              encodingName = undefined;
-              return `$$vinextBoundArgs.encryptActionBoundArgs(${actionId(name)}, ${value})`;
-            },
-            decode: (value) =>
-              `await $$vinextBoundArgs.decryptActionBoundArgs(${actionId(decodedNames[decodeIndex++])}, ${value})`,
+            encode: (value, name) =>
+              `$$vinextBoundArgs.encryptActionBoundArgs(${actionId(name)}, ${value})`,
+            decode: (value, name) =>
+              `await $$vinextBoundArgs.decryptActionBoundArgs(${actionId(name)}, ${value})`,
           }),
         );
         if (!result.output.hasChanged()) {
@@ -131,26 +118,6 @@ export async function createInlineServerActionPlugin(options: {
       },
     },
   };
-}
-
-/** Names of the inline actions that close over values, in transform order. */
-function getCapturingActionNames(transforms: RscTransforms, code: string, ast: Program): string[] {
-  const names: string[] = [];
-  let decoded = false;
-  transforms.transformHoistInlineDirective(code, ast, {
-    directive: "use server",
-    runtime: (_value, name) => {
-      if (decoded) names.push(name);
-      decoded = false;
-      return "";
-    },
-    encode: (value) => value,
-    decode: (value) => {
-      decoded = true;
-      return value;
-    },
-  });
-  return names;
 }
 
 function findUseServerDirective(node: TransformHoistInlineDirectiveMeta["valueNode"]): {

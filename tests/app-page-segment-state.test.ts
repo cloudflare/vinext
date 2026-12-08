@@ -19,6 +19,18 @@ describe("app page segment state keys", () => {
     ).toBe("team|alpha|d");
   });
 
+  // A fallback shell renders without the param's value; its state key (and
+  // the BFCache identity built from it, sent in the payload) names the param
+  // by its segment request key part, never by `[team]`.
+  it("names a param with no value without a bracket pattern", () => {
+    expect(resolveAppPageRouteStateKey(["[team]", "[...rest]", "settings"], {})).toBe(
+      JSON.stringify(["team|$d$team|d", "rest|$c$rest|c", "settings"]),
+    );
+    expect(resolveAppPagePatternStateKey([":team", "settings"], {})).toBe(
+      JSON.stringify(["team|$d$team|d", "settings"]),
+    );
+  });
+
   it("skips route groups when selecting the state key below a tree position", () => {
     expect(
       resolveAppPageSegmentStateKey(["(marketing)", "blog", "[slug]"], 0, {

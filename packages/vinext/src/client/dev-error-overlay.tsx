@@ -102,7 +102,7 @@ export function installConsoleErrorInterception(): void {
   if (typeof window === "undefined" || consoleErrorIntercepted) return;
   consoleErrorIntercepted = true;
   window.console.error = function error(...args: unknown[]) {
-    const { error: replayedError } = parseConsoleArgs(args);
+    const { environmentName, error: replayedError } = parseConsoleArgs(args);
     // React logs a component error as (error, ...) and a warning as
     // (format, ...values); a logged Error may also come second, after a label.
     // https://github.com/facebook/react/blob/d50323eb845c5fde0d720cae888bf35dedd05506/packages/react-reconciler/src/ReactFiberErrorLogger.js#L78
@@ -128,6 +128,7 @@ export function installConsoleErrorInterception(): void {
       queueMicrotask(() =>
         reportDevError(consoleError, {
           componentStack: ownerStack,
+          environmentName: environmentName ?? undefined,
           expand: false,
           source: "console",
         }),
@@ -337,7 +338,6 @@ function reportViteHmrError(payload: ViteHmrErrorPayload): void {
   // Vite build errors describe the current failed HMR update, so they replace
   // the whole overlay snapshot instead of stacking with older runtime or Vite
   // errors from previous edits.
-  console.log("[K2DBG] vite:error", performance.now().toFixed(0), JSON.stringify(payload).slice(0,300)); // K2DBG
   dismissOverlay();
   reportDevError(normalized.message, { source: "vite" });
 }
@@ -358,9 +358,13 @@ export function normalizeViteHmrError(payload: ViteHmrErrorPayload): NormalizedV
 
 function reportDevError(
   error: unknown,
-  options: { source: Source; componentStack?: string; expand?: boolean },
+  options: {
+    source: Source;
+    componentStack?: string;
+    environmentName?: string;
+    expand?: boolean;
+  },
 ): void {
-  console.log("[K2DBG] report", performance.now().toFixed(0), options.source, String((error as {message?:unknown})?.message ?? error).slice(0,200)); // K2DBG
 
   if (typeof window === "undefined") return;
 
@@ -368,12 +372,20 @@ function reportDevError(
   // listeners, which list it in its console report's place.
   if (options.source !== "console") rememberReported(error);
 
-  const message =
+  const reportedMessage =
     error instanceof Error
       ? error.message
       : typeof error === "string"
         ? error
         : safeStringify(error);
+  // The environment shows as its own label, so like Next.js's
+  // GenericErrorDescription the message drops the "[ Server ] " prefix a
+  // replayed log may carry.
+  const environmentPrefix = options.environmentName ? `[ ${options.environmentName} ] ` : "";
+  const message =
+    environmentPrefix && reportedMessage.startsWith(environmentPrefix)
+      ? reportedMessage.slice(environmentPrefix.length)
+      : reportedMessage;
   const stack = error instanceof Error ? error.stack : undefined;
 
   ensureMounted();
@@ -387,7 +399,8 @@ function reportDevError(
       projectRoot: undefined,
       codeFrame: undefined,
       componentStack: options.componentStack,
-      dedupeKey: `${error instanceof Error ? error.name : ""}: ${message}\n${stack ?? ""}`,
+      environmentName: options.environmentName,
+      dedupeKey: `${error instanceof Error ? error.name : ""}: ${reportedMessage}\n${stack ?? ""}`,
     },
     { expand: options.expand },
   );
@@ -691,6 +704,11 @@ function DevErrorOverlay({
             <span data-testid="vinext-dev-error-title" style={badgeStyle}>
               {SOURCE_LABEL[error.source]}
             </span>
+            {error.environmentName ? (
+              <span data-testid="vinext-dev-error-environment-name" style={environmentLabelStyle}>
+                {error.environmentName}
+              </span>
+            ) : null}
             {total > 1 ? (
               <div data-testid="vinext-dev-error-pagination" style={paginationStyle}>
                 <button
@@ -1732,6 +1750,20 @@ const headerActionsStyle: React.CSSProperties = {
   alignItems: "center",
   gap: 8,
   flex: "0 0 auto",
+};
+
+// Next.js's ENVIRONMENT_NAME_LABEL_STYLES: a neutral monospace tag beside the
+// error type.
+const environmentLabelStyle: React.CSSProperties = {
+  padding: "2px 6px",
+  borderRadius: 6,
+  background: "var(--vinext-overlay-code-bg)",
+  color: "var(--vinext-overlay-fg)",
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  fontSize: 12,
+  fontWeight: 600,
+  lineHeight: "20px",
+  whiteSpace: "nowrap",
 };
 
 const badgeStyle: React.CSSProperties = {

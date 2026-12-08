@@ -965,6 +965,7 @@ export function generateRscEntry(
     deferEagerImports: Boolean(instrumentationPath),
     routes,
     routeRuntimes: config?.routeRuntimes,
+    readMdxEsm: config?.readMdxEsm,
     metadataRoutes,
     globalErrorPath,
     globalNotFoundPath:
@@ -1788,6 +1789,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   buildId: process.env.__VINEXT_BUILD_ID ?? null,
   ${prefetchInlining ? "collectPrefetchHints: __collectPrefetchHints," : ""}
   ensureRouteLoaded: __ensureRouteLoaded,
+  resolveClosedParamNames: __resolveRouteClosedParamNames,
   async isDynamicParamsMiss(route, params, pathname) {
     if (!route.isDynamic) return false;
     const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);

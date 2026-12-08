@@ -1,8 +1,13 @@
 import { createInlineScriptTag } from "./html.js";
 import { createNavigationRuntimeRscMetadataScript } from "./app-ssr-stream.js";
 import type { ISRCacheEntry } from "./isr-cache.js";
+import {
+  isAppPprDynamicFallbackShellHtml,
+  PPR_DYNAMIC_FALLBACK_SHELL_MARKER,
+} from "./app-ppr-shell-marker.js";
 
-const PPR_DYNAMIC_FALLBACK_SHELL_MARKER = "<!--vinext-ppr-dynamic-fallback-shell-->";
+export { isAppPprDynamicFallbackShellHtml };
+
 const PPR_SHELL_STATE_TRAILER_START = "<!--vinext-ppr-shell-state:";
 const PPR_SHELL_STATE_TRAILER_END = "-->";
 
@@ -31,12 +36,6 @@ export type AppPagePprFallbackCacheShell = {
 
 export function markAppPprDynamicFallbackShellHtml(html: string): string {
   return html + PPR_DYNAMIC_FALLBACK_SHELL_MARKER;
-}
-
-export function isAppPprDynamicFallbackShellHtml(html: string): boolean {
-  // A shell's marker ends its document. A path's own shell shares its page's
-  // keys, so a page that renders the same comment inside it is still a page.
-  return html.endsWith(PPR_DYNAMIC_FALLBACK_SHELL_MARKER);
 }
 
 /**

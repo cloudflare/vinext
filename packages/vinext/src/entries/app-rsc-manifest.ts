@@ -15,7 +15,11 @@ import {
 import { resolveShimRuntimeModule } from "./runtime-entry-module.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
-import { resolveAppRouteBuildRuntime, type AppRouteRuntime } from "../build/app-route-runtime.js";
+import {
+  resolveAppRouteBuildRuntime,
+  type AppRouteRuntime,
+  type ReadMdxEsm,
+} from "../build/app-route-runtime.js";
 import {
   isAppRouteRuntimeSharedModule,
   withAppRouteRuntime,
@@ -65,6 +69,8 @@ type BuildAppRscManifestCodeOptions = {
   routes: AppRoute[];
   /** Precomputed effective runtimes aligned with `routes`. */
   routeRuntimes?: readonly AppRouteRuntime[];
+  /** Reads the ESM of `.mdx` segments when `routeRuntimes` isn't given. */
+  readMdxEsm?: ReadMdxEsm | null;
   metadataRoutes?: MetadataFileRoute[];
   globalErrorPath?: string | null;
   /**
@@ -885,7 +891,8 @@ export function buildAppRscManifestCode(
   const routeEntries = buildRouteEntries(
     routes,
     imports,
-    options.routeRuntimes ?? routes.map(resolveAppRouteBuildRuntime),
+    options.routeRuntimes ??
+      routes.map((route) => resolveAppRouteBuildRuntime(route, options.readMdxEsm)),
   );
 
   const rootRoute = findRootBoundaryRoute(routes);

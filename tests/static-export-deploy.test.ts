@@ -12,17 +12,24 @@ import {
   findWranglerConfigFile,
   writeStaticExportWranglerConfig,
 } from "../packages/cloudflare/src/static-export-deploy.js";
+import { resolveProjectWranglerPath } from "../packages/vinext/src/utils/project-wrangler.js";
 
 // The repo root does not install Wrangler; a Cloudflare project gets it as the
-// peer of @cloudflare/vite-plugin, so read it from the cf-app-basic fixture's.
-const { experimental_readRawConfig: readRawConfig } = createRequire(
-  path.join(
-    fs.realpathSync(
-      path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin"),
-    ),
-    "package.json",
-  ),
-)("wrangler") as { experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown } };
+// peer of @cloudflare/vite-plugin. Resolve it from the cf-app-basic fixture the
+// way `vinext deploy` resolves a project's Wrangler, only when a test reads TOML.
+const CF_FIXTURE = path.resolve(import.meta.dirname, "fixtures/cf-app-basic");
+function readRawConfig(args: { config: string }): { rawConfig: unknown } {
+  const wranglerPath = resolveProjectWranglerPath(CF_FIXTURE);
+  if (!wranglerPath) {
+    throw new Error(
+      `Wrangler is not installed for ${CF_FIXTURE} (it comes with @cloudflare/vite-plugin). Run \`pnpm install\` at the repo root so the fixture's dependencies are linked.`,
+    );
+  }
+  const wrangler = createRequire(wranglerPath)(wranglerPath) as {
+    experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown };
+  };
+  return wrangler.experimental_readRawConfig(args);
+}
 
 describe("createStaticExportWranglerConfig", () => {
   it("keeps identity, routing and asset serving, and drops the Worker and its bindings", () => {

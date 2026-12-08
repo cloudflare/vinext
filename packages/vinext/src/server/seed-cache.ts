@@ -58,9 +58,11 @@ import {
   addPregeneratedRoute,
   clearPregeneratedConcretePaths,
   normalizePregeneratedPathname,
+  setPrerenderedAppRoutePatterns,
 } from "./pregenerated-concrete-paths.js";
 import {
   readPrerenderManifest,
+  getPrerenderedAppRoutePatterns,
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
   getRenderedRouteHandlerRoutes,
@@ -163,6 +165,7 @@ export async function seedMemoryCacheFromPrerender(
   // previous build are never visible to the new server process.
   clearPregeneratedConcretePaths();
   setSeededPrerenderedPages(false);
+  setPrerenderedAppRoutePatterns(null);
 
   const files = typeof source === "string" ? createFsPrerenderFiles(source) : source;
   const manifest =
@@ -173,6 +176,9 @@ export async function seedMemoryCacheFromPrerender(
 
   const { buildId, routes } = manifest;
   if (!buildId || !Array.isArray(routes)) return 0;
+  // A MISS of a route the build generated statically is buffered, as Next.js
+  // reads its prerender manifest for `isSSG` (app-page-render.ts).
+  setPrerenderedAppRoutePatterns(getPrerenderedAppRoutePatterns(manifest));
 
   const trailingSlash = manifest.trailingSlash ?? false;
   // Relative to the directory holding the manifest, which `files` reads from.

@@ -89,8 +89,6 @@ const MAX_CACHE_TAG_HEADER_BYTES = 16 * 1024;
 /** How long past its revalidate a current Store's hit can still be marked fresh: write latency. */
 const STALE_FRESH_HIT_GRACE_MS = 5_000;
 const DATA_REVALIDATOR_ID = "vinext:data";
-/** The data revalidator argument that marks its entry as a shell. */
-const SHELL_REPLAY = JSON.stringify({ shell: true });
 /**
  * Marks a path's own shell stored under its page's key, which is never served.
  * Only the data cache writes it: the gateway removes it from every response it
@@ -354,8 +352,6 @@ async function cacheRequest(key: string, path = DATA_ENTRY_PATH): Promise<Reques
  * What a data revalidator replays beside the render: whether its entry is a
  * shell, which regenerates as one, its page's keys, under which the replay
  * stores a path's own shell, and whether the entry is a part of that shell.
- * A shell alone serializes as {@link SHELL_REPLAY}, which entries stored
- * before page keys were replayed carry.
  */
 function serializeReplay(
   shell: boolean,
@@ -881,4 +877,4 @@ export default function createResponseStoreDataCacheAdapter(): CacheHandler {
   return new WorkersResponseStoreCacheHandler();
 }
 
-export { CACHE_FUNCTION_REVALIDATOR_ID, DATA_REVALIDATOR_ID, SHELL_REPLAY };
+export { CACHE_FUNCTION_REVALIDATOR_ID, DATA_REVALIDATOR_ID };

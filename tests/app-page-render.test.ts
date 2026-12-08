@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 import {
@@ -16,7 +16,6 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
-import { streamStoredAppPageMissesForTesting } from "../packages/vinext/src/server/app-page-etag.js";
 import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
@@ -94,17 +93,6 @@ import {
 } from "../packages/vinext/src/shims/fetch-cache.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 
-// These tests cover the streamed render pipeline: a MISS that streams under
-// the pending policy while its cache write decides. vinext buffers a stored
-// MISS, as Next.js does, so these tests use the test-only seam that streams
-// it; tests/app-page-etag.test.ts and the "buffered stored MISS" tests don't.
-beforeEach(() => {
-  streamStoredAppPageMissesForTesting(true);
-});
-afterEach(() => {
-  streamStoredAppPageMissesForTesting(false);
-  vi.unstubAllEnvs();
-});
 
 function captureRecord(value: ReactNode | AppOutgoingElements): Record<string, unknown> {
   if (!isAppElementsRecord(value)) {
@@ -322,7 +310,10 @@ describe("clearRequestContext timing — issue #660", () => {
     expect(contextCleared).toHaveLength(1);
   });
 
-  it("does not call clearRequestContext before the ISR-cacheable HTML stream body is consumed", async () => {
+  // Next.js stores an ISR page before it sends it, so its render reads the
+  // whole body first: the context is cleared once that body is consumed, before
+  // the response returns, and never while the render still streams.
+  it("clears the request context of an ISR-cacheable HTML render once its body is consumed", async () => {
     const common = createCommonOptions();
     const contextCleared: string[] = [];
 
@@ -349,13 +340,9 @@ describe("clearRequestContext timing — issue #660", () => {
       revalidateSeconds: 30,
     });
 
-    // Context must NOT be cleared yet — stream hasn't been consumed.
-    expect(contextCleared).toHaveLength(0);
-
-    // Consume the stream.
-    await response.text();
-
-    // Context must be cleared after the stream is fully consumed.
+    // The stored MISS was buffered, so its stream has been consumed once.
+    expect(contextCleared).toHaveLength(1);
+    await expect(response.text()).resolves.toBe("<html>cached</html>");
     expect(contextCleared).toHaveLength(1);
   });
 });
@@ -905,11 +892,10 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).toHaveBeenCalledOnce();
   });
 
-  it("streams lazy HTML while pending dynamic usage determines the cache write", async () => {
+  function lazyDynamicRender(revalidateSeconds: number | null) {
     const common = createCommonOptions();
     const streamGate = createDeferred();
     let dynamicUsed = false;
-
     const responsePromise = renderAppPageLifecycle({
       ...common.options,
       omitPendingDynamicCacheState: true,
@@ -931,8 +917,15 @@ describe("app page render lifecycle", () => {
           });
         },
       }),
-      revalidateSeconds: 60,
+      revalidateSeconds,
     });
+    return { common, responsePromise, streamGate };
+  }
+
+  // A speculative write, for a page with no revalidate, streams: Next.js
+  // classifies the route at build and streams a dynamic one.
+  it("streams lazy HTML while pending dynamic usage determines a speculative cache write", async () => {
+    const { common, responsePromise, streamGate } = lazyDynamicRender(null);
 
     const timeout = Symbol("timeout");
     const response = await Promise.race([
@@ -945,9 +938,31 @@ describe("app page render lifecycle", () => {
       throw new Error("Expected renderAppPageLifecycle to return a Response before stream pull");
     }
 
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBeNull();
     streamGate.resolve();
+    await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+    await Promise.all(common.waitUntilPromises.splice(0));
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  // Next.js stores an ISR page before it sends it, so the response waits for
+  // the render, and one that turned dynamic is sent as it rendered, unstored.
+  it("sends an ISR render that turned dynamic once complete, unstored and uncached", async () => {
+    const { common, responsePromise, streamGate } = lazyDynamicRender(60);
+
+    const timeout = Symbol("timeout");
+    await expect(
+      Promise.race([
+        responsePromise,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]),
+    ).resolves.toBe(timeout);
+    streamGate.resolve();
+    const response = await responsePromise;
+
+    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    expect(response.headers.get("x-vinext-cache")).toBeNull();
+    expect(response.headers.has("ETag")).toBe(false);
     await expect(response.text()).resolves.toBe("<html>dynamic</html>");
     await Promise.all(common.waitUntilPromises.splice(0));
     expect(common.isrSet).not.toHaveBeenCalled();
@@ -5000,8 +5015,8 @@ describe("outgoing RSC payload metadata", () => {
     process.env.__VINEXT_BUILD_ID = "deploy-test";
     const { options, getCapturedElement } = createRscOptions({
       element: {
-        [APP_ROOT_LAYOUT_KEY]: "/(shop)",
-        "layout:/(shop)": "shop-layout",
+        [APP_ROOT_LAYOUT_KEY]: "/!KHNob3Ap",
+        "layout:/!KHNob3Ap": "shop-layout",
         "page:/shop": "shop-page",
       },
     });
@@ -5020,12 +5035,12 @@ describe("outgoing RSC payload metadata", () => {
       schemaVersion: ARTIFACT_COMPATIBILITY_SCHEMA_VERSION,
       graphVersion: createArtifactCompatibilityGraphVersion({
         routePattern: "/test",
-        rootBoundaryId: "/(shop)",
+        rootBoundaryId: "/!KHNob3Ap",
       }),
       deploymentVersion: "deploy-test",
       appElementsSchemaVersion: APP_ELEMENTS_SCHEMA_VERSION,
       rscPayloadSchemaVersion: RSC_PAYLOAD_SCHEMA_VERSION,
-      rootBoundaryId: "/(shop)",
+      rootBoundaryId: "/!KHNob3Ap",
       renderEpoch: null,
     });
   });
@@ -5255,8 +5270,8 @@ describe("dev error reporting for invalid dynamic usage — issue #1195", () => 
 });
 
 describe("buffered stored MISS", () => {
-  beforeEach(() => {
-    streamStoredAppPageMissesForTesting(false);
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   function render(

@@ -256,13 +256,24 @@ export function resolveAutoAppRoutePrefetch(
   //
   // Next.js parity:
   // test/e2e/app-dir/segment-cache/encoded-slash-params/encoded-slash-params.test.ts
+  //
+  // Only the encoded delimiter keeps the static shell out too: the shell is
+  // keyed like any other payload. A root-level route still prefetches its
+  // static shell, which no navigation reuses as the page, as Next.js does
+  // (test/e2e/app-dir/segment-cache/optimistic-routing-rewrite-detection-regression
+  // reads the root-level [teamSlug] page's Suspense fallback from it).
   const isFullyDynamicRootRoute =
     route.patternParts.length === 1 && route.patternParts[0]?.startsWith(":");
-  const hasCacheComponentsLearningOnlyDynamicPath =
+  const hasCacheComponentsEncodedPathDelimiter =
     route.isDynamic &&
     String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
-    (ENCODED_PATH_DELIMITER_RE.test(routeUrl.pathname) ||
-      (isFullyDynamicRootRoute && !requiresRouteTreePrefetch));
+    ENCODED_PATH_DELIMITER_RE.test(routeUrl.pathname);
+  const hasCacheComponentsLearningOnlyDynamicPath =
+    hasCacheComponentsEncodedPathDelimiter ||
+    (route.isDynamic &&
+      String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+      isFullyDynamicRootRoute &&
+      !requiresRouteTreePrefetch);
   // Next.js's automatic prefetch of a route it renders dynamically never
   // renders the page. It stops at the nearest loading boundary below the shared
   // layout, or sends only the route tree when there is none
@@ -280,9 +291,9 @@ export function resolveAutoAppRoutePrefetch(
   // The page's static shell never renders search params, so an href with a
   // query string can prefetch the shell too, but not the page itself.
   const canPrefetchPageShell =
-    !hasCacheComponentsLearningOnlyDynamicPath &&
-    (requiresRouteTreePrefetch || !rendersDynamically);
-  const canPrefetchPage = !hasSearchParams && canPrefetchPageShell;
+    !hasCacheComponentsEncodedPathDelimiter && (requiresRouteTreePrefetch || !rendersDynamically);
+  const canPrefetchPage =
+    !hasSearchParams && !hasCacheComponentsLearningOnlyDynamicPath && canPrefetchPageShell;
   // A dynamic route's active parallel branches come from the click-time target
   // tree, so a navigation can't reuse a full render of its page. A page under
   // a loading boundary prefetches its loading shell instead, so a navigation
@@ -315,7 +326,7 @@ export function resolveAutoAppRoutePrefetch(
   // every query string of a page shares the one shell.
   const staticShell =
     (canPrefetchPageShell ||
-      (route.instant === "runtime" && !hasCacheComponentsLearningOnlyDynamicPath)) &&
+      (route.instant === "runtime" && !hasCacheComponentsEncodedPathDelimiter)) &&
     interceptionContext === null &&
     process.env.NODE_ENV === "production" &&
     String(process.env.__NEXT_CACHE_COMPONENTS) === "true";

@@ -106,7 +106,10 @@ describe("App beforeInteractive runtime records", () => {
     expect(loadedScripts.has("second")).toBe(true);
   });
 
-  it("continues after an initial source fails so later records can load", async () => {
+  // Next.js's loadScriptsInSequence chains the records with reduce, so a
+  // failed record skips every later one, and only hydration still runs.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/client/app-bootstrap.ts
+  it("stops at an initial source that fails, as Next.js's sequence does", async () => {
     const scope: RuntimeScope = {
       __next_s: [
         ["/missing.js", {}],
@@ -121,22 +124,41 @@ describe("App beforeInteractive runtime records", () => {
 
     await loadBeforeInteractiveRuntimeRecords(scope, document);
 
-    expect(scripts).toHaveLength(2);
-    expect(scripts[1]?.text).toBe("window.afterFailure = true");
+    expect(scripts).toHaveLength(1);
+    expect(consoleError).toHaveBeenCalledTimes(1);
     expect(consoleError).toHaveBeenCalledWith(error);
     consoleError.mockRestore();
   });
 
-  it("publishes a rejected source load while continuing later records", async () => {
+  it("still loads a record a streamed boundary pushes after the sequence failed", async () => {
+    // Next.js loads no late record at all; vinext loads each as it arrives,
+    // outside the document's sequence.
+    const scope: RuntimeScope = { __next_s: [["/missing.js", {}]] };
+    const error = new Error("blocked script");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { document, scripts } = createRuntimeDocument((script) => {
+      if (script.src) queueMicrotask(() => script.onerror?.(error));
+    });
+
+    await loadBeforeInteractiveRuntimeRecords(scope, document);
+    scope.__next_s.push([0, { children: "window.late = true" }]);
+
+    await vi.waitFor(() => expect(scripts).toHaveLength(2));
+    expect(scripts[1]?.text).toBe("window.late = true");
+    consoleError.mockRestore();
+  });
+
+  it("publishes a rejected source load, and rejects the later sources it skips", async () => {
     const scope: RuntimeScope = {
       __next_s: [
         ["/failed.js", {}],
-        [0, { children: "window.afterFailure = true" }],
+        ["/skipped.js", {}],
       ],
     };
     const error = new Error("failed runtime script");
     const onReady = vi.fn();
     const onError = vi.fn();
+    const onSkippedError = vi.fn();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const { document, scripts } = createRuntimeDocument((script) => {
       if (script.src) queueMicrotask(() => script.onerror?.(error));
@@ -147,13 +169,19 @@ describe("App beforeInteractive runtime records", () => {
     scope.__VINEXT_APP_SCRIPT__?.("src:/failed.js", { src: "/failed.js", onReady, onError });
     // A remount subscribes again; the failure is reported once.
     scope.__VINEXT_APP_SCRIPT__?.("src:/failed.js", { src: "/failed.js", onReady, onError });
+    scope.__VINEXT_APP_SCRIPT__?.("src:/skipped.js", {
+      src: "/skipped.js",
+      onReady,
+      onError: onSkippedError,
+    });
     await bootstrap;
     await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(error));
+    await vi.waitFor(() => expect(onSkippedError).toHaveBeenCalledWith(error));
 
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onReady).not.toHaveBeenCalled();
+    expect(scripts).toHaveLength(1);
     expect(scripts[0]?.attrs["data-vinext-script-status"]).toBe("error");
-    expect(scripts[1]?.text).toBe("window.afterFailure = true");
     consoleError.mockRestore();
   });
 

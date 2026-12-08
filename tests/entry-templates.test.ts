@@ -1216,7 +1216,7 @@ describe("App Router generated manifest construction", () => {
       ]);
       expect(decoded.segmentGraph.routes.get("route:/admin/:id")?.layoutIds).toEqual([
         "layout:/",
-        "layout:/(protected)/admin",
+        "layout:/!KHByb3RlY3RlZCk/admin",
       ]);
       expect(decoded.segmentGraph.interceptionsBySlotId.size).toBe(1);
       expect([...decoded.segmentGraph.interceptions.values()][0]?.sourcePagePath).toBe(
@@ -2499,12 +2499,12 @@ describe("App Router generated manifest construction", () => {
       expect(routeEntry).not.toContain(appDir);
       expect(routeEntry).toContain('"route":"route:/blog/:slug"');
       expect(routeEntry).toContain('"page":"page:/blog/:slug"');
-      expect(routeEntry).toContain('"layout:/(marketing)/blog/[slug]"');
-      expect(routeEntry).toContain('"template:/(marketing)/blog/[slug]"');
+      expect(routeEntry).toContain('"layout:/!KG1hcmtldGluZyk/blog/$d$slug"');
+      expect(routeEntry).toContain('"template:/!KG1hcmtldGluZyk/blog/$d$slug"');
       expect(routeEntry).toContain(
-        '"modal@(marketing)/blog/[slug]/@modal":"slot:modal:/(marketing)/blog/[slug]"',
+        '"modal@(marketing)/blog/[slug]/@modal":"slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"',
       );
-      expect(routeEntry).toContain('id: "slot:modal:/(marketing)/blog/[slug]"');
+      expect(routeEntry).toContain('id: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3752,6 +3752,21 @@ describe("Pages Router entry template", () => {
         createValidFileMatcher(),
       );
       expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
+      expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__");
+
+      // `experimental.clientRouterFilter: false` turns the whole filter off,
+      // redirect sources included (Next.js build/define-env.ts:245).
+      const filterOff = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({
+          i18n,
+          experimental: { clientRouterFilter: false, clientRouterFilterRedirects: true },
+          redirects,
+        }),
+        createValidFileMatcher(),
+      );
+      expect(filterOff).toContain("window.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ = true;\n");
+      expect(filterOff).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -42,7 +42,9 @@ async function clickHeld(page: Page, href: string): Promise<{ release(): Promise
   return {
     async release() {
       open();
-      await page.unroute(matcher);
+      // Let the held handler continue its request before the route goes
+      // away; a plain unroute handles the held request itself first.
+      await page.unrouteAll({ behavior: "wait" });
     },
   };
 }

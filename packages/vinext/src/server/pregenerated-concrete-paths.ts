@@ -3,6 +3,7 @@ import { normalizePath } from "./normalize-path.js";
 
 declare global {
   var __VINEXT_PREGENERATED_CONCRETE_PATHS: unknown;
+  var __VINEXT_PRERENDERED_APP_ROUTES: unknown;
 }
 
 /** Stable post-build module populated after prerendering completes. */
@@ -45,12 +46,49 @@ export function getRenderedConcreteUrlPathsForRoute(
   return concreteUrlPathsByRoute.get(routePattern);
 }
 
+// On a global symbol: the production server seeds through its own module
+// instance, and the server entry's render reads through another.
+const PRERENDERED_APP_ROUTES_KEY = Symbol.for("vinext.prerenderedAppRoutes");
+
+type PrerenderedAppRoutesGlobal = typeof globalThis & {
+  [PRERENDERED_APP_ROUTES_KEY]?: ReadonlySet<string> | null;
+};
+
+/**
+ * Record the App page route patterns the build's prerender manifest lists, or
+ * `null` when this deployment has no prerender manifest.
+ */
+export function setPrerenderedAppRoutePatterns(patterns: Iterable<string> | null): void {
+  (globalThis as PrerenderedAppRoutesGlobal)[PRERENDERED_APP_ROUTES_KEY] = patterns
+    ? new Set(patterns)
+    : null;
+}
+
+/**
+ * Whether the build generated an App page route statically, as Next.js reads
+ * its prerender manifest for `isSSG`, or `undefined` when no manifest was
+ * loaded (dev, or a server built without a prerender step).
+ */
+export function isPrerenderedAppRoutePattern(routePattern: string): boolean | undefined {
+  const patterns = (globalThis as PrerenderedAppRoutesGlobal)[PRERENDERED_APP_ROUTES_KEY];
+  return patterns ? patterns.has(routePattern) : undefined;
+}
+
 /**
  * Populate the registry from `globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS`.
  * No-op when the global is not set (Node path — seed-cache handles it later).
  * Pathnames are normalised so they match the runtime `cleanPathname`.
  */
 export function initPregeneratedPathsFromGlobals(): void {
+  // A Worker's build writes the prerendered App routes whenever it has a
+  // prerender manifest, so its absence means there is none.
+  const prerenderedAppRoutes = globalThis.__VINEXT_PRERENDERED_APP_ROUTES;
+  if (
+    Array.isArray(prerenderedAppRoutes) &&
+    prerenderedAppRoutes.every((pattern) => typeof pattern === "string")
+  ) {
+    setPrerenderedAppRoutePatterns(prerenderedAppRoutes);
+  }
   const raw = globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;
   const data = parsePregeneratedConcretePaths(raw);
   if (!data) return;

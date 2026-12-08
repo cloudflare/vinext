@@ -122,6 +122,7 @@ import {
   finalizeAppRscResponse,
   isAppRscResponseConfigHeadersApplied,
   isStreamedActionRedirectResponse,
+  loadConfigHeaders,
   markAppRscApplicationResponse,
   markAppRscRouteHandlerResponse,
   markAppRscResponseConfigHeadersApplied,
@@ -269,7 +270,6 @@ import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 // resolution again: with ESM loader hooks registered (Sentry, OpenTelemetry
 // via module.register()), each one is a synchronous hooks-thread round trip.
 const loadConfigMatchers = memoizeModuleLoader(() => import("../config/config-matchers.js"));
-const loadConfigHeaders = memoizeModuleLoader(() => import("./config-headers.js"));
 const loadAppMiddleware = memoizeModuleLoader(() => import("./app-middleware.js"));
 const loadFetchCache = memoizeModuleLoader(() => import("vinext/shims/fetch-cache"));
 
@@ -887,6 +887,12 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
     params: AppPageParams,
     pathname: string,
   ) => Promise<boolean>;
+  /**
+   * The params a loaded page only accepts at their build-time values, which
+   * its route tree prefetch marks with the closed-param hints. Absent in the
+   * request-only stage, like `isDynamicParamsMiss`.
+   */
+  resolveClosedParamNames?: (route: TRoute) => readonly string[];
   ensureInstrumentation?: (ctx: ExecutionContextLike | null) => Promise<void>;
   /**
    * Register cache adapters configured via the vinext() `cache` option. Wired
@@ -3745,7 +3751,21 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     }
 
-    if (pagesDataRequest) {
+    // With middleware, Next.js routes a Pages data request by the page path it
+    // names, and router-server.ts sends a hybrid app's miss to the App
+    // not-found route (`/_not-found`, which an App build always has), as any
+    // unmatched request (router-server.ts:900-915). Only an invoke of the
+    // Pages `/404` route answers a data request with JSON `{}` (:497-508), so
+    // the miss falls through to the not-found render below.
+    const pagesDataMissRendersAppNotFound =
+      pagesDataRequest != null &&
+      !match &&
+      pagesNoFallbackRoutes.size === 0 &&
+      runMiddleware &&
+      (middlewareContext.status === null ||
+        middlewareContext.status === 200 ||
+        middlewareContext.status === 404);
+    if (pagesDataRequest && !pagesDataMissRendersAppNotFound) {
       options.clearRequestContext();
       // Answered in the uncached request stage, as when every Pages route
       // that matched rejected the path, so a staged response stage and its
@@ -3774,14 +3794,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         if (resolvedUrl !== originalResolvedUrl) {
           headers.set("x-nextjs-rewrite", resolvedUrl);
         }
-        // An App match is served (the Pages client hard-navigates to it). A
-        // miss goes to the App not-found route in Next.js router-server.ts, so
-        // unlike a Pages-only app it gets a 404 without a matched path.
-        if (!match) {
-          return labelRequestStageAnswer(
-            withUnmatchedRouteCacheControl(new Response("{}", { status: 404, headers })),
-          );
-        }
+        // An App match is served (the Pages client hard-navigates to it).
         headers.set("x-nextjs-matched-path", matchPathname(canonicalPathname));
         return labelRequestStageAnswer(new Response("{}", { status: 200, headers }));
       }
@@ -3957,6 +3970,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (isRouteTreePrefetch) {
       const response = await createRouteTreePrefetchResponse(route, {
         buildId: options.buildId,
+        closedParamNames: options.resolveClosedParamNames?.(route),
         prefetchInlining: options.prefetchInlining,
       });
       options.clearRequestContext();

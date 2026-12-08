@@ -10,10 +10,8 @@ import { afterEach, describe, it, expect, vi } from "vite-plus/test";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
 import { renderToReadableStream } from "react-dom/server.edge";
-import dynamic, {
-  _pendingServerPreloadCount,
-  flushPreloads,
-} from "../packages/vinext/src/shims/dynamic.js";
+import dynamic, { flushPreloads } from "../packages/vinext/src/shims/dynamic.js";
+import { pendingServerPreloadCount } from "../packages/vinext/src/shims/internal/loadable-registry.js";
 import { withAppRouterTree } from "../packages/vinext/src/shims/app-router-tree-context.js";
 import { createLoadableModuleCollector } from "../packages/vinext/src/shims/loadable-context.js";
 
@@ -261,7 +259,7 @@ describe("next/dynamic outside an App Router tree (Pages Router loadable)", () =
     for (let i = 0; i < 3; i++) {
       await renderDynamicToHtml(() => withAppRouterTree(React.createElement(AppPage)));
     }
-    expect(_pendingServerPreloadCount()).toBe(0);
+    expect(pendingServerPreloadCount()).toBe(0);
   });
 
   it("still renders a dynamic() shared with an App Router tree loaded in a Pages tree", async () => {

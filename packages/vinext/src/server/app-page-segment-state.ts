@@ -1,5 +1,6 @@
 import type { AppPageParams } from "./app-page-boundary.js";
 import { isCatchAllSegment, isOptionalCatchAllSegment } from "../routing/utils.js";
+import { createSegmentRequestKeyPart } from "./app-segment-request-key.js";
 
 export const APP_PAGE_SEGMENT_KEY = "__PAGE__";
 export const APP_PAGE_DEFAULT_SEGMENT_KEY = "__DEFAULT__";
@@ -91,15 +92,18 @@ function resolveSingleSegmentStateKey(segment: string, params: AppPageParams): s
     return segment;
   }
 
-  return `${param.name}|${formatSegmentStateParamValue(param, params, segment)}|${param.type}`;
+  const value = formatSegmentStateParamValue(param, params, formatSegmentParamPattern(param));
+  return `${param.name}|${value}|${param.type}`;
 }
 
 const SEGMENT_PARAM_TYPES: readonly AppPageSegmentParamType[] = ["d", "c", "oc"];
 
+// The token for a param with no value (a fallback shell renders without it):
+// its segment request key part (`$d$teamSlug`), not the folder name, so a
+// state key or BFCache identity in a payload never carries a bracket pattern
+// name (segment-value-encoding.ts keeps params out of keys the same way).
 function formatSegmentParamPattern(param: AppPageSegmentParam): string {
-  if (param.type === "oc") return `[[...${param.name}]]`;
-  if (param.type === "c") return `[...${param.name}]`;
-  return `[${param.name}]`;
+  return createSegmentRequestKeyPart([param.name, "", param.type]);
 }
 
 /**

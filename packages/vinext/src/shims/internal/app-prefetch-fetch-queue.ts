@@ -15,12 +15,26 @@ const MAX_INTENT_APP_PREFETCH_REQUESTS = 12;
 /** Requests waiting for a slot, of both priorities; see `takeNextQueuedAppPrefetch`. */
 const defaultAppPrefetchQueue: Array<() => void> = [];
 /**
- * Each queued request's place in the queue, as Next.js's prefetch scheduler
- * orders its tasks (compareQueuePriority in scheduler.ts): the most recently
- * hovered link's first, then the highest sort ID, i.e. the most recently
- * scheduled or rescheduled.
+ * Which stage of a prefetch a request is, as Next.js's scheduler phases its
+ * tasks (`PrefetchPhase`, client/components/segment-cache/scheduler.ts:244-248):
+ * a route tree before an App Shell, and an App Shell before the rest.
  */
-type AppPrefetchQueueOrder = { intent: boolean; sortId: number };
+export const APP_PREFETCH_PHASE_ROUTE_TREE = 2;
+export const APP_PREFETCH_PHASE_SHELL = 1;
+export const APP_PREFETCH_PHASE_SPECULATIVE = 0;
+export type AppPrefetchPhase =
+  | typeof APP_PREFETCH_PHASE_ROUTE_TREE
+  | typeof APP_PREFETCH_PHASE_SHELL
+  | typeof APP_PREFETCH_PHASE_SPECULATIVE;
+
+/**
+ * Each queued request's place in the queue, as Next.js's prefetch scheduler
+ * orders its tasks (compareQueuePriority, scheduler.ts:2695-2716): the most
+ * recently hovered link's first, then the earlier phase (a route tree ahead of
+ * segment data), then the highest sort ID, i.e. the most recently scheduled or
+ * rescheduled.
+ */
+type AppPrefetchQueueOrder = { intent: boolean; phase: AppPrefetchPhase; sortId: number };
 const appPrefetchQueueOrders = new WeakMap<() => void, AppPrefetchQueueOrder>();
 let appPrefetchSortIdCounter = 0;
 /** Only one queued request keeps the hover priority: the latest hovered link's. */
@@ -195,7 +209,10 @@ function takeNextQueuedAppPrefetch(): (() => void) | undefined {
     if (
       best === undefined ||
       (order.intent && !best.intent) ||
-      (order.intent === best.intent && order.sortId > best.sortId)
+      (order.intent === best.intent && order.phase > best.phase) ||
+      (order.intent === best.intent &&
+        order.phase === best.phase &&
+        order.sortId > best.sortId)
     ) {
       best = order;
       bestIndex = index;
@@ -277,8 +294,9 @@ export function releaseAppPrefetchFetchSlot(response: Response): void {
  * A "high" request is a hovered link's: it takes the hover priority and the
  * larger hover bandwidth, and starts at once when that has room. A "low" one
  * waits for one of the default slots. Among queued requests of a priority, the
- * one with the highest `sortId` runs first; by default each request gets a new
- * one, so the most recently scheduled runs first.
+ * one in the earliest `phase` runs first, then the one with the highest
+ * `sortId`; by default each request gets a new one, so the most recently
+ * scheduled runs first.
  *
  * `isWanted` is checked when a queued request reaches a free slot. Returning
  * false drops it without fetching, like a cancelled Next.js prefetch task. A
@@ -289,6 +307,7 @@ export function scheduleAppPrefetchFetch(
   priority: "low" | "high",
   isWanted?: () => boolean,
   sortId: number = allocateAppPrefetchSortId(),
+  phase: AppPrefetchPhase = APP_PREFETCH_PHASE_SPECULATIVE,
 ): Promise<Response> {
   const controller = new AbortController();
   if (priority === "high" && revalidationCooldownTimer !== null) {
@@ -368,7 +387,7 @@ export function scheduleAppPrefetchFetch(
     controller.abort();
     rejectPromise(controller.signal.reason);
   };
-  const order: AppPrefetchQueueOrder = { intent: false, sortId };
+  const order: AppPrefetchQueueOrder = { intent: false, phase, sortId };
   appPrefetchQueueOrders.set(runner, order);
   defaultAppPrefetchQueue.push(runner);
   appPrefetchFetchControls.set(promise, {

@@ -225,11 +225,32 @@ function markerSpecifier(
   return `${packageName}/${path.relative(path.dirname(manifestPath), resolved)}`;
 }
 
-// Whether the module's rendered (tree-shaken) code still calls something with
-// `specifier`, as its `require` call renders: `__require("pkg")`, `load?.("pkg")`.
-function rendersRequireCall(code: string, specifier: string): boolean {
-  const quoted = escapeRegExp(specifier);
-  return new RegExp(`[\\w$)\\]]\\s*(?:\\?\\.\\s*)?\\(\\s*(["'\`])${quoted}\\1\\s*[,)]`).test(code);
+// The static strings the module's rendered (tree-shaken) code passes as the
+// first argument of a call or `import()`, which is how its `require` calls
+// render: `__require("pkg")`, `load?.("pkg")`, `(0, r)("pkg")`. Parsed, so a
+// string or comment that merely spells such a call doesn't count. `null` when
+// the rendered code doesn't parse on its own: the caller then keeps every
+// marker, tracing the source's calls as Nitro traces imports, before
+// tree-shaking.
+function renderedCallArguments(code: string): Set<string> | null {
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(code);
+  } catch {
+    return null;
+  }
+  const values = new Set<string>();
+  walkAst(program, (node) => {
+    const argument =
+      node.type === "CallExpression"
+        ? node.arguments[0]
+        : node.type === "ImportExpression"
+          ? node.source
+          : undefined;
+    const value = staticStringValue(argument as ESTree.Node | undefined);
+    if (value !== null) values.add(value);
+  });
+  return values;
 }
 
 /**
@@ -384,12 +405,10 @@ export function createNitroRequiredExternalsPlugin(options: {
           // Rendered code is copied out of Rolldown on each read.
           const renderedCode = specifiers && chunk.modules[id]?.code;
           if (!renderedCode) continue;
+          const called = renderedCallArguments(renderedCode);
           for (const [specifier, marker] of specifiers) {
             // Vite renders an external `require()` of a subpath as the marker id.
-            if (
-              rendersRequireCall(renderedCode, specifier) ||
-              rendersRequireCall(renderedCode, marker)
-            ) {
+            if (!called || called.has(specifier) || called.has(marker)) {
               required.add(marker);
             }
           }

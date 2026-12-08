@@ -9151,7 +9151,7 @@ describe("createAppRscHandler", () => {
   // The interception id names the tree of the source the later phase routes
   // back to, so a supplemental refresh renders it.
   it("accepts an interception id from a source afterFiles rewrites route back", async () => {
-    const interceptionId = "interception:slot:modal:/members/[id]:/members/[id]->/photos/:id";
+    const interceptionId = "interception:slot:modal:/members/$d$id:/members/[id]->/photos/:id";
     const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
     const sourceRoute = createPageRoute({
       isDynamic: true,
@@ -9192,7 +9192,7 @@ describe("createAppRscHandler", () => {
   // A supplemental refresh names an intercepted tree the rewritten source
   // never rendered.
   it("rejects an interception id from a source rewritten to a page without the intercept", async () => {
-    const interceptionId = "interception:slot:modal:/members/[id]:/members/[id]->/photos/:id";
+    const interceptionId = "interception:slot:modal:/members/$d$id:/members/[id]->/photos/:id";
     const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
     const sourceRoute = createPageRoute({
       isDynamic: true,
@@ -12096,7 +12096,7 @@ describe("createAppRscHandler", () => {
               routeSegments: ["(g)"],
               slots: {
                 modal: {
-                  id: "slot:modal:/(g)",
+                  id: "slot:modal:/!KGcp",
                   intercepts: [
                     {
                       sourceMatchPattern: "/",
@@ -17143,24 +17143,24 @@ describe("createAppRscHandler", () => {
     expect(renderPagesFallback).not.toHaveBeenCalled();
   });
 
-  it("returns middleware-enabled hybrid Pages data misses as a 404", async () => {
+  it("renders App not-found for middleware-enabled hybrid Pages data misses", async () => {
     // Next.js router-server.ts sends a hybrid app's miss to the App not-found
-    // route rather than the Pages-only JSON matched-path response, sent with
-    // the never-cache policy even under a matching next.config rule.
+    // route (`/_not-found`, :900-915), as any unmatched request. Only an
+    // invoke of the Pages `/404` route answers a data request with JSON `{}`
+    // (:497-508). As an unmatched route's 404, it is never cached.
+    const renderNotFound = vi.fn(async () => new Response("app not found", { status: 404 }));
     const handler = createHandler({
       configHeaders: [
         {
           source: "/:path*",
-          headers: [
-            { key: "Cache-Control", value: "public, max-age=3600" },
-            { key: "x-config", value: "config" },
-          ],
+          headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
         },
       ],
       matchRoute: () => null,
       middlewareModule: {
         default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
       },
+      renderNotFound,
       renderPagesFallback: async () => null,
     });
 
@@ -17170,13 +17170,12 @@ describe("createAppRscHandler", () => {
     );
 
     expect(response.status).toBe(404);
-    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(renderNotFound).toHaveBeenCalledTimes(1);
+    expect(await response.text()).toBe("app not found");
     expect(response.headers.get("x-nextjs-matched-path")).toBeNull();
-    expect(response.headers.get("x-config")).toBe("config");
     expect(response.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
-    expect(await response.text()).toBe("{}");
   });
 
   it("does not normalize hybrid Pages data requests outside basePath", async () => {

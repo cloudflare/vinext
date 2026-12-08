@@ -16,9 +16,9 @@
  * source without a compiled worker entry, a single core, Bun or Deno,
  * `VINEXT_TRANSFORM_WORKERS=0`) or a worker fails, the transform runs
  * in-process. A transform that throws on the worker is re-run in-process so
- * the caller sees the same error. A task that a worker does not answer within
- * `WORKER_TASK_TIMEOUT_MS` disables the pool and re-runs in-process, so a
- * wedged worker can't hang a build. The one behavioural difference is stack
+ * the caller sees the same error. A busy worker that answers nothing within
+ * `WORKER_TASK_TIMEOUT_MS` disables the pool and its tasks re-run in-process,
+ * so a wedged worker can't hang a build. The one behavioural difference is stack
  * depth: workers get a larger stack than the main thread (see
  * `WORKER_STACK_SIZE_MB`), so an AST walk that overflows in-process can
  * succeed on a worker.
@@ -44,7 +44,10 @@ const MAX_WORKERS = 2;
 const WORKER_IDLE_TIMEOUT_MS = 10_000;
 // A worker answers a task in well under a second plus its own start-up. Treat
 // a much longer silence as a wedged worker: give up on the pool and finish
-// in-process instead of leaving the build waiting forever.
+// in-process instead of leaving the build waiting forever. The clock runs per
+// busy worker and restarts on each answer, so it measures the task the worker
+// is on, never the time a task spends queued behind others (a large build can
+// queue many).
 const WORKER_TASK_TIMEOUT_MS = 60_000;
 // Worker threads default to a 4 MB stack, half the usual 8 MB main thread.
 // vite's native `parseAst` recurses on the calling thread and overflowing it
@@ -96,11 +99,16 @@ export type PureTransformPool = {
   close(): Promise<void>;
 };
 
-type PoolWorker = { worker: Worker; pending: number; idleTimer?: NodeJS.Timeout };
+type PoolWorker = {
+  worker: Worker;
+  pending: number;
+  idleTimer?: NodeJS.Timeout;
+  /** Armed while the worker has tasks; fires if it stops answering. */
+  watchdog?: NodeJS.Timeout;
+};
 
 type PendingTask = {
   owner: PoolWorker;
-  timeout: NodeJS.Timeout;
   settle: (response: PureTransformResponse | undefined) => void;
 };
 
@@ -126,11 +134,11 @@ export function createPureTransformPool(options: {
     // recognised as expected and don't disable the pool.
     const terminated = workers.splice(0).map((owner) => {
       clearTimeout(owner.idleTimer);
+      clearTimeout(owner.watchdog);
       return owner.worker.terminate().catch(() => undefined);
     });
     for (const [id, task] of tasks) {
       tasks.delete(id);
-      clearTimeout(task.timeout);
       task.settle(undefined);
     }
     return Promise.all(terminated);
@@ -148,14 +156,28 @@ export function createPureTransformPool(options: {
     void owner.worker.terminate().catch(() => undefined);
   }
 
+  // Unref'd so a pending watchdog never keeps the process alive on its own.
+  function armWatchdog(owner: PoolWorker): void {
+    clearTimeout(owner.watchdog);
+    owner.watchdog = setTimeout(() => {
+      if (workers.includes(owner)) void shutDown();
+    }, taskTimeoutMs).unref();
+  }
+
   function acquire(owner: PoolWorker): void {
     if (owner.pending++ > 0) return;
     clearTimeout(owner.idleTimer);
     owner.worker.ref();
+    armWatchdog(owner);
   }
 
   function release(owner: PoolWorker): void {
-    if (--owner.pending > 0) return;
+    if (--owner.pending > 0) {
+      // The worker answered and moves on to its next queued task.
+      armWatchdog(owner);
+      return;
+    }
+    clearTimeout(owner.watchdog);
     // An idle worker must never keep the process alive.
     owner.worker.unref();
     owner.idleTimer = setTimeout(() => retire(owner), WORKER_IDLE_TIMEOUT_MS).unref();
@@ -169,7 +191,6 @@ export function createPureTransformPool(options: {
       const task = tasks.get(response.id);
       if (!task) return;
       tasks.delete(response.id);
-      clearTimeout(task.timeout);
       release(owner);
       task.settle(response);
     });
@@ -213,13 +234,8 @@ export function createPureTransformPool(options: {
           }
         };
         const id = nextTaskId++;
-        // Unref'd so a pending timeout never keeps the process alive on its own.
-        const timeout = setTimeout(() => {
-          if (tasks.has(id)) void shutDown();
-        }, taskTimeoutMs).unref();
         tasks.set(id, {
           owner,
-          timeout,
           settle(response) {
             if (!response || "error" in response) runInProcess();
             else resolve(response.result && workerResult(response.result, transform, args));
@@ -231,7 +247,6 @@ export function createPureTransformPool(options: {
           owner.worker.postMessage(request);
         } catch {
           tasks.delete(id);
-          clearTimeout(timeout);
           release(owner);
           runInProcess();
         }

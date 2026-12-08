@@ -29,7 +29,8 @@ import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 // changes at runtime, so re-running import() on every request only pays
 // resolution again: with ESM loader hooks registered (Sentry, OpenTelemetry
 // via module.register()), each one is a synchronous hooks-thread round trip.
-const loadConfigHeaders = memoizeModuleLoader(() => import("./config-headers.js"));
+// The RSC handler shares this loader rather than memoizing the module twice.
+export const loadConfigHeaders = memoizeModuleLoader(() => import("./config-headers.js"));
 
 type FinalizeAppRscResponseOptions = {
   basePath: string;

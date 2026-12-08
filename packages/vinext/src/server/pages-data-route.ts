@@ -45,11 +45,13 @@ type NextDataMatch = {
  *
  * The prefix and suffix comparisons are byte-exact, so a case variant
  * (`/_NEXT/data/...`, `/_next/DATA/...`) is an ordinary pathname and never a
- * Pages data request. This mirrors Next.js, where the same matcher is built
- * with `{ sensitive: true }` — see vercel/next.js#99481 (commit 445ccb3),
- * which added `sensitive` after `getPathMatch` matched case-insensitively by
- * default. Keep the comparisons exact: a case-insensitive rewrite of this
- * predicate would let a non-canonical URL reach the data endpoint, and the
+ * Pages data request. This mirrors Next.js 16.4.6, which tells a data request
+ * by plain string comparisons: `pathHasPrefix(normalized, '/_next/data') &&
+ * normalized.endsWith('.json')` in server/lib/router-utils/resolve-routes.ts,
+ * and the prefix and suffix of NextDataPathnameNormalizer
+ * (server/normalizers/request/next-data.ts). Keep the comparisons exact: a
+ * case-insensitive rewrite of this predicate would let a non-canonical URL
+ * reach the data endpoint, and the
  * match must not depend on filesystem case behavior either (Node's static
  * asset lookup is case-sensitive; macOS and Windows are not).
  */

@@ -1,3 +1,4 @@
+import { decodeAppElementsWireTreePath } from "../packages/vinext/src/server/app-elements-wire-key.js";
 import { describe, expect, it } from "vite-plus/test";
 import {
   NAVIGATION_TRACE_SCHEMA_VERSION,
@@ -189,7 +190,11 @@ function createTestRouteManifest(routes: readonly TestManifestRoute[]): RouteMan
       rootBoundaries.set(rootBoundaryId, {
         id: rootBoundaryId,
         layoutId: rootLayoutId,
-        treePath: route.rootBoundaryId?.replace(/^root-boundary:/, "") ?? "/",
+        treePath:
+          route.rootBoundaryId === null
+            ? "/"
+            : (decodeAppElementsWireTreePath(route.rootBoundaryId.replace(/^root-boundary:/, "")) ??
+              "/"),
       });
     }
   }
@@ -736,14 +741,14 @@ describe("navigationPlanner root-boundary decisions", () => {
     (lane) => {
       const routeManifest = createTestRouteManifest([
         {
-          layoutIds: ["layout:/(pin)"],
+          layoutIds: ["layout:/!KHBpbik"],
           pattern: "/pin",
-          rootBoundaryId: "root-boundary:/(pin)",
+          rootBoundaryId: "root-boundary:/!KHBpbik",
         },
         {
-          layoutIds: ["layout:/(site)"],
+          layoutIds: ["layout:/!KHNpdGUp"],
           pattern: "/",
-          rootBoundaryId: "root-boundary:/(site)",
+          rootBoundaryId: "root-boundary:/!KHNpdGUp",
         },
       ]);
       const currentSnapshot: RouteSnapshot = {
@@ -1164,9 +1169,9 @@ describe("navigationPlanner root-boundary decisions", () => {
   });
 
   it("replaces the slots the whole intercepting route renders, whatever the direct target leaves in its default", () => {
-    const layoutIds = ["layout:/", "layout:/club/[slug]"];
+    const layoutIds = ["layout:/", "layout:/club/$d$slug"];
     const asideSlot = "slot:aside:/";
-    const modalSlot = "slot:modal:/club/[slug]";
+    const modalSlot = "slot:modal:/club/$d$slug";
     const currentSnapshot: RouteSnapshot = {
       ...createRouteSnapshot(
         "/",
@@ -1174,7 +1179,7 @@ describe("navigationPlanner root-boundary decisions", () => {
         [],
         [
           createSlotBinding(asideSlot, "layout:/", "default"),
-          createSlotBinding(modalSlot, "layout:/club/[slug]", "active"),
+          createSlotBinding(modalSlot, "layout:/club/$d$slug", "active"),
         ],
       ),
       displayUrl: "https://example.com/club/static/pics/1",
@@ -1193,7 +1198,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       ...targetSnapshot,
       slotBindings: [
         createSlotBinding(asideSlot, "layout:/", "default"),
-        createSlotBinding(modalSlot, "layout:/club/[slug]", "default"),
+        createSlotBinding(modalSlot, "layout:/club/$d$slug", "default"),
       ],
     });
 
@@ -1220,7 +1225,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       matchedUrl: "/club/static",
       routeId: "route:/club/static",
     };
-    const ownerLayoutIds = ["layout:/", "layout:/(shared)/club/[slug]"];
+    const ownerLayoutIds = ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"];
     const wholeSnapshot = (id: string): RouteSnapshot => ({
       ...createRouteSnapshot("/", ownerLayoutIds),
       displayUrl: `https://example.com/club/static/pics/${id}`,
@@ -1248,7 +1253,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     // A direct target under another root layout.
     const fromSource = planFlightResponseFromSnapshots({
       currentSnapshot: sourceSnapshot,
-      routeManifest: routeManifest(["layout:/(direct)"], "root-boundary:/(direct)"),
+      routeManifest: routeManifest(["layout:/!KGRpcmVjdCk"], "root-boundary:/!KGRpcmVjdCk"),
       targetSnapshot: wholeSnapshot("1"),
     });
     expect(fromSource.kind).toBe("proposeCommit");
@@ -1260,7 +1265,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const betweenTargets = planFlightResponseFromSnapshots({
       currentSnapshot: wholeSnapshot("1"),
       routeManifest: routeManifest(
-        ["layout:/", "layout:/(direct)/club/[slug]/pics/[id]"],
+        ["layout:/", "layout:/!KGRpcmVjdCk/club/$d$slug/pics/$d$id"],
         "root-boundary:/",
       ),
       targetSnapshot: wholeSnapshot("2"),
@@ -1275,7 +1280,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const unproven = planFlightResponseFromSnapshots({
       currentSnapshot: sourceSnapshot,
       routeManifest: routeManifest(["layout:/"], "root-boundary:/"),
-      targetSnapshot: { ...wholeSnapshot("1"), layoutIds: ["layout:/(shared)/club/[slug]"] },
+      targetSnapshot: { ...wholeSnapshot("1"), layoutIds: ["layout:/!KHNoYXJlZCk/club/$d$slug"] },
     });
     expect(unproven.kind).toBe("proposeCommit");
     if (unproven.kind !== "proposeCommit") throw new Error("Expected proposeCommit decision");
@@ -1285,7 +1290,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     // Nor does a root layout the manifest doesn't know.
     const underUnknownRoot = (id: string): RouteSnapshot => ({
       ...wholeSnapshot(id),
-      layoutIds: ["layout:/(other)", "layout:/(other)/club/[slug]"],
+      layoutIds: ["layout:/!KG90aGVyKQ", "layout:/!KG90aGVyKQ/club/$d$slug"],
       rootBoundaryId: "/(other)",
     });
     const unknownRoot = planFlightResponseFromSnapshots({
@@ -1307,7 +1312,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const wholeSnapshot: RouteSnapshot = {
       ...createRouteSnapshot(
         "/",
-        ["layout:/", "layout:/(shared)/club/[slug]"],
+        ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"],
         [],
         [createSlotBinding(peekSlot, "layout:/", "default")],
       ),
@@ -1353,7 +1358,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       },
       {
         id: "route:/club/[slug]/pics/[id]",
-        layoutIds: ["layout:/", "layout:/(shared)/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"],
         pattern: "/club/:slug/pics/:id",
         rootBoundaryId: "root-boundary:/",
       },
@@ -1897,20 +1902,20 @@ describe("navigationPlanner root-boundary decisions", () => {
   it("approves manifest-declared dynamic interception topology with concrete wire route ids", () => {
     const routeManifest = createTestRouteManifest([
       {
-        layoutIds: ["layout:/", "layout:/[locale]", "layout:/[locale]/feed"],
+        layoutIds: ["layout:/", "layout:/$d$locale", "layout:/$d$locale/feed"],
         pattern: "/:locale/feed",
         rootBoundaryId: "root-boundary:/",
         interceptions: [
           {
-            ownerLayoutId: "layout:/[locale]/feed",
-            slotId: "slot:modal:/[locale]/feed",
+            ownerLayoutId: "layout:/$d$locale/feed",
+            slotId: "slot:modal:/$d$locale/feed",
             sourcePattern: "/:locale/feed",
             targetPattern: "/:locale/photos/:id",
           },
         ],
       },
       {
-        layoutIds: ["layout:/", "layout:/[locale]", "layout:/[locale]/photos"],
+        layoutIds: ["layout:/", "layout:/$d$locale", "layout:/$d$locale/photos"],
         pattern: "/:locale/photos/:id",
         rootBoundaryId: "root-boundary:/",
       },
@@ -1925,13 +1930,13 @@ describe("navigationPlanner root-boundary decisions", () => {
         null,
         [],
         [],
-        [createSlotBinding("slot:modal:/[locale]/feed", "layout:/[locale]/feed", "active")],
+        [createSlotBinding("slot:modal:/$d$locale/feed", "layout:/$d$locale/feed", "active")],
       ),
       displayUrl: "https://example.com/en/photos/42",
       interception: createInterceptionSnapshot({
         sourceMatchedUrl: "/en/feed",
         sourceRouteId: "route:/en/feed",
-        slotId: "slot:modal:/[locale]/feed",
+        slotId: "slot:modal:/$d$locale/feed",
         targetMatchedUrl: "/en/photos/42",
         targetRouteId: "route:/en/photos/42",
       }),
@@ -1953,8 +1958,8 @@ describe("navigationPlanner root-boundary decisions", () => {
     expect(decision.proposal.reason).toBe("interceptedCurrentRootBoundary");
     expect(decision.proposal.preserveElementIds).toEqual([
       "layout:/",
-      "layout:/[locale]",
-      "layout:/[locale]/feed",
+      "layout:/$d$locale",
+      "layout:/$d$locale/feed",
     ]);
   });
 

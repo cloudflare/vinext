@@ -135,6 +135,9 @@ import {
   cancelAppPrefetchFetch,
   isAppPrefetchFetchHeldByRevalidationCooldown,
   isAppPrefetchFetchQueued,
+  APP_PREFETCH_PHASE_ROUTE_TREE,
+  APP_PREFETCH_PHASE_SHELL,
+  type AppPrefetchPhase,
   markGatedAppPrefetchFetch,
   promoteAppPrefetchFetch,
   releaseAppPrefetchFetchSlot,
@@ -3793,7 +3796,7 @@ const _appRouter: AppRouterInstance = {
         }
       }
       prefetched.add(cacheKey);
-      const fetchFullRscPayload = () =>
+      const fetchFullRscPayload = (phase?: AppPrefetchPhase) =>
         scheduleAppPrefetchFetch(
           (signal) =>
             fetch(rscUrl, {
@@ -3803,12 +3806,15 @@ const _appRouter: AppRouterInstance = {
               signal,
             }),
           "low",
+          undefined,
+          undefined,
+          phase,
         );
       const fetchPromise =
         reusable && kind === "auto" && requiresRouteTreePrefetch
           ? markGatedAppPrefetchFetch(
               fetchRouteTreeGatedPrefetch({
-                fetchFullRscPayload,
+                fetchFullRscPayload: () => fetchFullRscPayload(),
                 fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
                   scheduleAppPrefetchFetch(
                     (signal) =>
@@ -3819,6 +3825,9 @@ const _appRouter: AppRouterInstance = {
                         signal,
                       }),
                     "low",
+                    undefined,
+                    undefined,
+                    APP_PREFETCH_PHASE_ROUTE_TREE,
                   ),
                 fullHref,
                 headers,
@@ -3830,7 +3839,7 @@ const _appRouter: AppRouterInstance = {
               policy.prefetchStage === "shell" &&
               policy.prefetchesAtRuntime !== true
             ? fetchAppShellWithRuntimeFallback(
-                fetchFullRscPayload(),
+                fetchFullRscPayload(APP_PREFETCH_PHASE_SHELL),
                 async () => {
                   const runtimeHeaders = new Headers(headers);
                   applyPrefetchRequestKindHeaders(runtimeHeaders, true);

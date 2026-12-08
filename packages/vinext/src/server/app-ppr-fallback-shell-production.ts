@@ -18,7 +18,12 @@ import {
   type AppPagePprFallbackCacheShell,
 } from "./app-ppr-fallback-shell.js";
 import type { GeneratedStaticParamsMemo } from "./app-page-request.js";
-import { isrCacheControl, type AppPageShellPart, type ISRCacheEntry } from "./isr-cache.js";
+import {
+  isrCacheControl,
+  type AppPageShellPart,
+  type AppPageShellWriteGuard,
+  type ISRCacheEntry,
+} from "./isr-cache.js";
 import { normalizePregeneratedPathname } from "./pregenerated-concrete-paths.js";
 import { encodePrerenderRouteParams } from "./prerender-route-params.js";
 import {
@@ -221,8 +226,8 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   }
   const { isrSetFallbackShell } = options;
   if (isrSetFallbackShell) {
-    const write = ([writeKey, writeValue, part]: ShellWrite) =>
-      isrSetFallbackShell(writeKey, writeValue, { cacheControl, tags }, part);
+    const write = ([writeKey, writeValue, part, guard]: ShellWrite) =>
+      isrSetFallbackShell(writeKey, writeValue, { cacheControl, tags }, part, guard);
     const [document, ...parts] = unstored;
     // An RSC request trusts the shell's RSC part, so it's stored only once the
     // document is, which the next dynamic render can produce again.
@@ -258,33 +263,51 @@ export async function produceAppPprFallbackShell<TRoute extends AppPageDispatchR
   };
 }
 
-/** A shell's key and value, and the page part a path's own shell is stored under. */
-type ShellWrite = [key: string, value: CachedAppPageValue, part?: AppPageShellPart];
+/**
+ * A shell's key and value, the page part a path's own shell is stored under,
+ * and what ties its write to the read that found that part free.
+ */
+type ShellWrite = [
+  key: string,
+  value: CachedAppPageValue,
+  part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
+];
 
-/** The writes whose key holds no stored page. */
+/**
+ * The writes whose key holds no stored page, each guarded by its read.
+ *
+ * The read alone can't keep a page stored after it from being overwritten by
+ * the shell, so the write carries the read's `cacheRead` token, and the stale
+ * shell it refreshes, as a fill does: a handler that writes conditionally (the
+ * Response Store's `replacesRevision`) then drops it, and the memory handler
+ * never lets a path's own shell replace a page (`MemoryCacheHandler.set`).
+ */
 async function withoutStoredPages<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   writes: readonly ShellWrite[],
 ): Promise<ShellWrite[]> {
   // Read once more right before writing: this costs one read per production,
   // not per request.
-  const stored = await Promise.all(
-    writes.map(async ([key, , part]) => {
+  const guarded = await Promise.all(
+    writes.map(async ([key, value, part]): Promise<ShellWrite | null> => {
+      const cacheRead = {};
       try {
-        return isAppPprStoredPage(
-          await (options.isrGetFallbackShell
-            ? options.isrGetFallbackShell(key, part)
-            : options.isrGet(key)),
-        );
+        const found = await (options.isrGetFallbackShell
+          ? options.isrGetFallbackShell(key, part, { cacheRead })
+          : options.isrGet(key));
+        if (isAppPprStoredPage(found)) return null;
+        const staleEntry = found?.isStale ? found.value : undefined;
+        return [key, value, part, { cacheRead, ...(staleEntry ? { staleEntry } : {}) }];
       } catch (isrReadError) {
         // A page may be stored there, so that part isn't written. A later
         // dynamic render produces it again.
         console.error("[vinext] ISR fallback shell cache read error:", isrReadError);
-        return true;
+        return null;
       }
     }),
   );
-  return writes.filter((_write, index) => !stored[index]);
+  return guarded.filter((write): write is ShellWrite => write !== null);
 }
 
 /**

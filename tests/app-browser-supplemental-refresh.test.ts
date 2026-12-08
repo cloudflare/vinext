@@ -81,14 +81,14 @@ describe("parallel route supplemental refreshes", () => {
     const primary: AppElements = {
       ...AppElementsWire.createMetadataEntries({
         interceptionContext: "/club/static",
-        layoutIds: ["layout:/", "layout:/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/club/$d$slug"],
         rootLayoutTreePath: "/",
         routeId: "route:/club/static/pics/1",
         slotBindings: [
           {
             activeRouteId: "route:/club/static/pics/1",
-            ownerLayoutId: "layout:/club/[slug]",
-            slotId: "slot:modal:/club/[slug]",
+            ownerLayoutId: "layout:/club/$d$slug",
+            slotId: "slot:modal:/club/$d$slug",
             state: "active",
           },
         ],
@@ -96,7 +96,7 @@ describe("parallel route supplemental refreshes", () => {
       }),
       "page:/club/static/pics/1": "club default",
       "route:/club/static/pics/1": "club layout",
-      "slot:modal:/club/[slug]": "pic modal",
+      "slot:modal:/club/$d$slug": "pic modal",
     };
     const sourcePage: AppElements = {
       ...AppElementsWire.createMetadataEntries({
@@ -191,14 +191,14 @@ describe("parallel route supplemental refreshes", () => {
       ...AppElementsWire.createMetadataEntries({
         bfcacheSegmentIdentities: { [sidebarSegmentId]: "sidebar default" },
         interceptionContext: "/club/static",
-        layoutIds: ["layout:/", "layout:/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/club/$d$slug"],
         rootLayoutTreePath: "/",
         routeId: "route:/club/static/pics/1",
         slotBindings: [
           {
             activeRouteId: "route:/club/static/pics/1",
-            ownerLayoutId: "layout:/club/[slug]",
-            slotId: "slot:modal:/club/[slug]",
+            ownerLayoutId: "layout:/club/$d$slug",
+            slotId: "slot:modal:/club/$d$slug",
             state: "active",
           },
           { ownerLayoutId: "layout:/", slotId: "slot:sidebar:/", state: "default" },
@@ -208,7 +208,7 @@ describe("parallel route supplemental refreshes", () => {
       [sidebarSegmentId]: "sidebar default segment",
       "page:/club/static/pics/1": "club default",
       "slot:children:/": "club layout",
-      "slot:modal:/club/[slug]": "pic modal",
+      "slot:modal:/club/$d$slug": "pic modal",
     };
     const renderOf = (pathname: string, sidebar: string): AppElements =>
       bindAppElementsSlotRefreshPathname(
@@ -253,7 +253,7 @@ describe("parallel route supplemental refreshes", () => {
     expect(merged[sidebarSegmentId]).toBe("sidebar static segment");
     expect(merged["slot:children:/"]).toBe("club layout");
     expect(merged["page:/club/static/pics/1"]).toBe("club default");
-    expect(merged["slot:modal:/club/[slug]"]).toBe("pic modal");
+    expect(merged["slot:modal:/club/$d$slug"]).toBe("pic modal");
     expect(Object.hasOwn(merged, "page:/club/static")).toBe(false);
     const metadata = AppElementsWire.readMetadata(merged);
     expect(metadata.wholeInterceptionSource).toBe("/club/static");
@@ -368,7 +368,7 @@ describe("parallel route supplemental refreshes", () => {
       ...primary,
       ...AppElementsWire.createMetadataEntries({
         interceptionContext: "/club/static",
-        layoutIds: ["layout:/", "layout:/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/club/$d$slug"],
         rootLayoutTreePath: "/",
         routeId: "route:/club/static/pics/1",
         slotBindings: [
@@ -456,7 +456,7 @@ describe("parallel route supplemental refreshes", () => {
       ...panelPrimary,
       ...AppElementsWire.createMetadataEntries({
         interceptionContext: "/club/static",
-        layoutIds: ["layout:/", "layout:/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/club/$d$slug"],
         rootLayoutTreePath: "/",
         routeId: "route:/club/static/pics/1",
         slotBindings: [

@@ -5,6 +5,8 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
   resolveInterceptLayoutsBesidePage,
+  selectAppPageHeadBranchAtFork,
+  type AppPageHeadBranchCandidate,
   type AppPageHeadParallelRoute,
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
@@ -3239,6 +3241,42 @@ describe("app page head resolution with parallelRouteMetadata", () => {
     });
     await expect(deepest.metadata).resolves.toMatchObject({ title: "foo deeper title" });
     await expect(lexical.metadata).resolves.toMatchObject({ title: "bar lexical title" });
+  });
+
+  it("never picks a slot's built-in default over a branch the app defines", () => {
+    // selectDefaultMetadataBranch compares isBuiltinFallback before the slot
+    // name, the depths and the children rule: `@a` has no default.tsx, so it
+    // loses to `@b`'s default.tsx though "a" sorts first.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts (selectDefaultMetadataBranch)
+    const slot = (
+      branch: number,
+      key: string,
+      builtinFallback: boolean,
+      depths: { definition?: number; leaf?: number } = {},
+    ): AppPageHeadBranchCandidate => ({
+      branch,
+      builtinFallback,
+      definitionDepth: depths.definition ?? 1,
+      key,
+      leafDepth: depths.leaf ?? 2,
+    });
+    expect(selectAppPageHeadBranchAtFork([slot(0, "a", true), slot(1, "b", false)], 1).branch).toBe(
+      1,
+    );
+    expect(selectAppPageHeadBranchAtFork([slot(1, "b", false), slot(0, "a", true)], 1).branch).toBe(
+      1,
+    );
+    // Even a deeper definition doesn't let the built-in default win.
+    expect(
+      selectAppPageHeadBranchAtFork(
+        [slot(1, "b", false), slot(0, "a", true, { definition: 3, leaf: 4 })],
+        1,
+      ).branch,
+    ).toBe(1);
+    // Between two of the same kind the rest of the order still applies.
+    expect(selectAppPageHeadBranchAtFork([slot(1, "b", true), slot(0, "a", true)], 1).branch).toBe(
+      0,
+    );
   });
 
   it("starts every branch's generators before their parent resolves", async () => {

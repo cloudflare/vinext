@@ -136,6 +136,21 @@ describe("Pages Router records app routes as detected on prefetch", () => {
     expect(Router.components["/dashboard"]).toEqual({ __appRouter: true });
   });
 
+  // Next.js's `_bfl` only runs with `__NEXT_CLIENT_ROUTER_FILTER_ENABLED`
+  // (shared/lib/router/router.ts:1126), which `experimental.clientRouterFilter:
+  // false` turns off (build/define-env.ts:245).
+  it("does not mark a prefetched App Router target when the client router filter is off", async () => {
+    const fakeWindow = installFakeBrowserGlobals([
+      { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+    ]) as FakeWindow & Record<string, unknown>;
+    fakeWindow.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ = true;
+
+    const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+    await Router.prefetch("/dashboard");
+
+    expect(Router.components["/dashboard"]).toBeUndefined();
+  });
+
   it("does not mark unrelated routes that are not in the App Router manifest", async () => {
     installFakeBrowserGlobals([
       { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },

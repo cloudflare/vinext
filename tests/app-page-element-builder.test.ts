@@ -2758,7 +2758,7 @@ describe("buildPageElements", () => {
       pattern: "/café",
       slots: {
         "modal@café/@modal": {
-          id: "slot:modal:/café",
+          id: "slot:modal:/!Y2Fm6Q",
           name: "modal",
           default: createSyntheticPageModule(() => null),
           layoutIndex: 1,
@@ -2774,7 +2774,7 @@ describe("buildPageElements", () => {
         opts: {
           interceptionContext: "/caf%C3%A9",
           interceptSourceMatchedUrl: "/caf%C3%A9",
-          interceptSlotId: "slot:modal:/café",
+          interceptSlotId: "slot:modal:/!Y2Fm6Q",
           interceptSlotKey: "modal@café/@modal",
           interceptPage: createSyntheticPageModule(() =>
             React.createElement("div", null, "Intercepted"),
@@ -2788,7 +2788,7 @@ describe("buildPageElements", () => {
     expect(record[APP_INTERCEPTION_KEY]).toEqual({
       sourceMatchedUrl: "/café",
       sourceRouteId: "route:/café",
-      slotId: "slot:modal:/café",
+      slotId: "slot:modal:/!Y2Fm6Q",
       targetMatchedUrl: "/photos/café",
       targetRouteId: "route:/photos/café",
     });
@@ -4341,7 +4341,7 @@ describe("buildPageElements", () => {
               generateMetadata: () => ({ title: "Pic modal" }),
             } as AppPageModule,
             interceptParams: { id: "1", slug: "static" },
-            interceptSlotId: "slot:modal:/club/[slug]",
+            interceptSlotId: "slot:modal:/club/$d$slug",
             interceptSlotKey: "modal",
             interceptSourceMatchedUrl: "/club/static",
             interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4460,7 +4460,7 @@ describe("buildPageElements", () => {
             generateMetadata: () => ({ description: "Pic modal" }),
           } as AppPageModule,
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4667,7 +4667,7 @@ describe("buildPageElements", () => {
               React.createElement("div", null, "pic modal"),
             ),
             interceptParams: { id: "1", slug: "static" },
-            interceptSlotId: "slot:modal:/club/[slug]",
+            interceptSlotId: "slot:modal:/club/$d$slug",
             interceptSlotKey: "modal",
             interceptSourceMatchedUrl: "/club/static",
             interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4683,13 +4683,13 @@ describe("buildPageElements", () => {
       React.createElement("div", null, "club default"),
     );
     expect(await bindingsFor(ownerDefault)).toContainEqual({
-      ownerLayoutId: "layout:/club/[slug]",
-      slotId: "slot:children:/club/[slug]",
+      ownerLayoutId: "layout:/club/$d$slug",
+      slotId: "slot:children:/club/$d$slug",
       state: "default",
     });
     expect(await bindingsFor(null)).toContainEqual({
-      ownerLayoutId: "layout:/club/[slug]",
-      slotId: "slot:children:/club/[slug]",
+      ownerLayoutId: "layout:/club/$d$slug",
+      slotId: "slot:children:/club/$d$slug",
       state: "unmatched",
     });
   });
@@ -4737,7 +4737,7 @@ describe("buildPageElements", () => {
             React.createElement("div", null, "pic modal"),
           ),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4854,7 +4854,7 @@ describe("buildPageElements", () => {
       (record[APP_SLOT_BINDINGS_KEY] as unknown as { slotId: string }[]).map(
         (binding) => binding.slotId,
       ),
-    ).not.toContain("slot:side:/club/(children)");
+    ).not.toContain("slot:side:/club/!KGNoaWxkcmVuKQ");
     const head = await resolveEntryHead(elements, "__vinext_streaming_metadata_body:").metadata;
     expect(head).toMatchObject({ title: "Pic modal" });
     expect(head?.description).toBeUndefined();
@@ -5076,7 +5076,7 @@ describe("buildPageElements", () => {
             React.createElement("div", null, "pic modal"),
           ),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -5126,7 +5126,7 @@ describe("buildPageElements", () => {
           ),
           interceptPage: createSyntheticPageModuleWithoutDefault(),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -5303,10 +5303,10 @@ describe("buildPageElements", () => {
       const metadata = AppElementsWire.readMetadata(elements);
       const retained = [
         "page:/members/7",
-        "layout:/members/[id]",
+        "layout:/members/$d$id",
         // The slot owner's template wraps only its children, not the slot.
         "template:/members",
-        "template:/members/[id]",
+        "template:/members/$d$id",
         "slot:sidebar:/members",
         "__vinext_route_head:route:/members/7",
         "__vinext_streaming_metadata_body:route:/members/7",
@@ -5538,7 +5538,7 @@ describe("buildPageElements", () => {
       const pageNotFound = notFoundModule("Member page not found");
       const { options } = createSourceFixture({
         interceptPage: { generateMetadata: () => notFound() },
-        interceptSlotId: "slot:modal:/(shell)/members",
+        interceptSlotId: "slot:modal:/!KHNoZWxsKQ/members",
         route: {
           // app/(shell)/not-found.tsx sits above the members layout that owns
           // the slot, on a segment without a layout of its own.
@@ -5919,7 +5919,7 @@ describe("buildPageElements", () => {
         {
           kind: "slot",
           opts: {
-            interceptSlotId: "slot:modal:/[lang]/feed",
+            interceptSlotId: "slot:modal:/$d$lang/feed",
             interceptSlotKey: "modal",
             interceptSourcePageSegments: ["[lang]", "feed", "@modal", "(..)photos", "[id]"],
             rendersInterceptionSource: true,
@@ -6099,9 +6099,9 @@ describe("buildPageElements", () => {
       expect(AppElementsWire.readMetadata(elements).retainedElementIds).toEqual([]);
       for (const id of [
         "page:/members/7",
-        "layout:/members/[id]",
+        "layout:/members/$d$id",
         "template:/members",
-        "template:/members/[id]",
+        "template:/members/$d$id",
         "slot:sidebar:/members",
         "__vinext_route_head:route:/members/7",
       ]) {

@@ -10,6 +10,7 @@ import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./ap
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
   getParallelRouteModules,
+  NO_APP_PAGE_HEAD_MODULE,
   placeAppPageSegmentFiles,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
@@ -314,7 +315,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           fallbackLeaf: item.branch.kind,
           includeWhenEmpty: true,
           ...(item.branch.kind === "default" ? {} : { leafBranchSegments: item.branch.segments }),
-          module: {} as TModule,
+          module: NO_APP_PAGE_HEAD_MODULE,
           moduleRoute: createAppMetadataModuleRoute(item.leafDirectory, options.errorConvention),
           params: runParams ?? options.params,
           routeSegments: item.leafDirectory,

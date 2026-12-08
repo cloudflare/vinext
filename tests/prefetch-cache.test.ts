@@ -1893,7 +1893,7 @@ describe("prefetch cache eviction", () => {
   });
 
   describe("mounted slots that the rendered route does not own", () => {
-    const productSlots = "slot:reviews:/shop/[slug]";
+    const productSlots = "slot:reviews:/shop/$d$slug";
 
     function installRouteManifest(): void {
       (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
@@ -1912,7 +1912,7 @@ describe("prefetch cache eviction", () => {
               },
               {
                 isDynamic: true,
-                layoutIds: ["layout:/", "layout:/shop/[slug]"],
+                layoutIds: ["layout:/", "layout:/shop/$d$slug"],
                 pageId: "page:/shop/:slug",
                 paramNames: ["slug"],
                 patternParts: ["shop", ":slug"],

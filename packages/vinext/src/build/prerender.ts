@@ -1289,13 +1289,8 @@ export async function prerenderPages({
               assertNormalizedPagePath(
                 normalizeStaticPathname(pathEntry)
                   .split("/")
-                  .map((segment) => {
-                    try {
-                      return escapePathDelimiters(decodeURIComponent(segment), true);
-                    } catch {
-                      return segment;
-                    }
-                  })
+                  // A malformed escape throws, failing the build as in Next.js.
+                  .map((segment) => escapePathDelimiters(decodeURIComponent(segment), true))
                   .join("/"),
               );
             }
@@ -1322,7 +1317,8 @@ export async function prerenderPages({
             }
           } catch (e) {
             entryError = (e as Error).message;
-            entryFatal = e instanceof PagePathMismatchError;
+            // A string path Next.js can't decode fails `next build` too.
+            entryFatal = e instanceof PagePathMismatchError || e instanceof URIError;
             break;
           }
         }
