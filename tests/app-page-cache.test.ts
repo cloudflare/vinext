@@ -1137,6 +1137,7 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: true,
       scheduledKey: "html:/stale",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale", "html:/stale"],
     },
     {
@@ -1145,6 +1146,7 @@ describe("app page cache helpers", () => {
       html: "",
       renderDocument: true,
       scheduledKey: "html:/stale",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale"],
     },
     {
@@ -1153,6 +1155,7 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale:prefetch-loading-shell",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale:prefetch-loading-shell"],
     },
     {
@@ -1161,6 +1164,7 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale:photo",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale:photo"],
     },
     {
@@ -1169,11 +1173,13 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale",
+      // It renders dynamically instead (cloudflare/vinext#4517).
+      servedCacheState: null,
       stored: ["rsc:/stale"],
     },
   ] as const)(
     "regenerates the document beside the RSC entry only for $label",
-    async ({ options, html, renderDocument, scheduledKey, stored }) => {
+    async ({ options, html, renderDocument, scheduledKey, servedCacheState, stored }) => {
       const scheduled: Array<{ key: string; renderFn: () => Promise<void> }> = [];
       const isrSet = vi.fn<AppPageCacheSetter>(async () => {});
       const renderFreshPageForCache = vi.fn(async () => ({
@@ -1213,7 +1219,7 @@ describe("app page cache helpers", () => {
         ...options,
       });
 
-      expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(response?.headers.get("x-vinext-cache") ?? null).toBe(servedCacheState);
       expect(scheduled.map(({ key }) => key)).toEqual([scheduledKey]);
       await scheduled[0].renderFn();
       expect(renderFreshPageForCache).toHaveBeenCalledWith({ renderDocument });
@@ -1222,6 +1228,63 @@ describe("app page cache helpers", () => {
       if (storedHtml) {
         expect(storedHtml.html).toBe("<h1>fresh</h1>");
         expect(storedHtml.rscData).toBeUndefined();
+      }
+    },
+  );
+
+  // Regression: cloudflare/vinext#4517, from Next.js #100854
+  // (test/production/app-dir/cache-components-static-navigation). Under PPR a
+  // navigation reuses a fresh stored payload, and renders a stale one
+  // dynamically while it regenerates in the background.
+  it.each([
+    { label: "fresh", isStale: false, cacheState: "HIT", regenerations: 0 },
+    { label: "stale", isStale: true, cacheState: null, regenerations: 1 },
+  ] as const)(
+    "answers a dynamic RSC request under PPR from a $label entry as Next.js does",
+    async ({ isStale, cacheState, regenerations }) => {
+      const scheduled: Array<() => Promise<void>> = [];
+      const recordCacheOutcome = vi.fn();
+      const response = await readAppPageCacheResponse({
+        cleanPathname: "/static",
+        clearRequestContext() {},
+        isDynamicRscRequest: true,
+        isRoutePPREnabled: true,
+        isRscRequest: true,
+        async isrGet() {
+          return buildISRCacheEntry(
+            buildCachedAppPageValue("", new TextEncoder().encode("stored-flight").buffer),
+            isStale,
+          );
+        },
+        isrHtmlKey(pathname) {
+          return "html:" + pathname;
+        },
+        isrRscKey(pathname) {
+          return "rsc:" + pathname;
+        },
+        isrSet: vi.fn<AppPageCacheSetter>(async () => {}),
+        recordCacheOutcome,
+        revalidateSeconds: 60,
+        async renderFreshPageForCache() {
+          return {
+            ...queryInvariantRegenObservations(),
+            usedDynamicApi: false,
+            html: "<h1>fresh</h1>",
+            rscData: new TextEncoder().encode("fresh-flight").buffer,
+            tags: [],
+          };
+        },
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduled.push(renderFn);
+        },
+      });
+
+      expect(response?.headers.get("x-vinext-cache") ?? null).toBe(cacheState);
+      expect(scheduled).toHaveLength(regenerations);
+      if (isStale) {
+        expect(recordCacheOutcome).toHaveBeenCalledWith(
+          expect.objectContaining({ outcome: "miss", reason: "stale-dynamic-rsc" }),
+        );
       }
     },
   );

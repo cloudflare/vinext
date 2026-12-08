@@ -22,6 +22,7 @@ import {
 } from "../server/bfcache-identity.js";
 import type { CacheEntryReuseProof } from "../server/cache-proof.js";
 import { RenderedPageEntryContext } from "./caught-not-found-boundaries.js";
+import { SegmentActivityContext } from "./internal/segment-activity-context.js";
 import {
   getBfcacheIdMapContext,
   getBfcacheSegmentIdContext,
@@ -506,6 +507,7 @@ function BfcacheActivitySlotBoundary({
     id,
     latestActiveEntry,
   );
+  const isActive = React.useContext(SegmentActivityContext);
 
   return (
     <>
@@ -517,14 +519,16 @@ function BfcacheActivitySlotBoundary({
           key={entry.stateKey}
           mode={entry.stateKey === activeStateKey ? "visible" : "hidden"}
         >
-          <BfcacheEntryProviders
-            entry={entry}
-            fallbackElements={elements}
-            fallbackSegmentId={id}
-            fallbackStateKeyMap={stateKeyMap}
-            retainedKeysReports={getRetainedKeysReports(entry.stateKey)}
-            SegmentContext={SegmentContext}
-          />
+          <SegmentActivityContext.Provider value={isActive && entry.stateKey === activeStateKey}>
+            <BfcacheEntryProviders
+              entry={entry}
+              fallbackElements={elements}
+              fallbackSegmentId={id}
+              fallbackStateKeyMap={stateKeyMap}
+              retainedKeysReports={getRetainedKeysReports(entry.stateKey)}
+              SegmentContext={SegmentContext}
+            />
+          </SegmentActivityContext.Provider>
         </React.Activity>
       ))}
     </>

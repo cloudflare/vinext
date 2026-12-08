@@ -4487,3 +4487,86 @@ describe("static-shell prefetch", () => {
     expect(peekStaticShellPrefetchForNavigation(rscUrl)).toBeNull();
   });
 });
+
+// Regression: cloudflare/vinext#4515. Next.js keeps the payload
+// router.experimental_prepare() requested until the prepared navigation
+// commits (vercel/next.js#101050), however long that takes; it doesn't age
+// out like a prefetch.
+describe("router.experimental_prepare payload lifetime", () => {
+  async function loadWithPrepare() {
+    vi.stubEnv("__NEXT_PREPARE_NAVIGATION", "true");
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("payload", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    const router = navigation.appRouterInstance as unknown as {
+      experimental_prepare: (href: string) => { push(): void };
+    };
+    const seed = async (start: () => void) => {
+      const calls = fetch.mock.calls.length;
+      start();
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === calls + 1);
+      const rscUrl = toRscUrlString(fetch.mock.calls[calls]![0]);
+      const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, null);
+      await waitForPrefetchSetup(
+        () => navigation.getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded",
+      );
+      return rscUrl;
+    };
+    return {
+      advance: (ms: number) => {
+        now += ms;
+      },
+      navigation,
+      router,
+      seed,
+    };
+  }
+
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("keeps a prepared payload past a prefetch's lifetime until a navigation consumes it", async () => {
+    const { advance, navigation, router, seed } = await loadWithPrepare();
+    const preparedRscUrl = await seed(() => router.experimental_prepare("/dashboard"));
+    const prefetchedRscUrl = await seed(() =>
+      navigation.appRouterInstance.prefetch("/settings", { kind: "full" }),
+    );
+
+    advance(DAY);
+
+    expect(navigation.consumePrefetchResponse(prefetchedRscUrl, null, null)).toBeNull();
+    const consumed = navigation.consumePrefetchResponse(preparedRscUrl, null, null);
+    expect(consumed).not.toBeNull();
+    // The data keeps its own lifetime once a navigation owns it.
+    expect(consumed?.expiresAt ?? 0).toBeLessThan(Number.POSITIVE_INFINITY);
+
+    // Consumed: a later prefetch of the URL ages out again.
+    const laterRscUrl = await seed(() =>
+      navigation.appRouterInstance.prefetch("/dashboard", { kind: "full" }),
+    );
+    advance(DAY);
+    expect(navigation.consumePrefetchResponse(laterRscUrl, null, null)).toBeNull();
+  });
+
+  it("stops keeping a prepared payload once the cache is invalidated", async () => {
+    const { advance, navigation, router, seed } = await loadWithPrepare();
+    await seed(() => router.experimental_prepare("/dashboard"));
+
+    navigation.invalidatePrefetchCache({ pingVisibleLinks: false });
+    const refetchedRscUrl = await seed(() =>
+      navigation.appRouterInstance.prefetch("/dashboard", { kind: "full" }),
+    );
+    advance(DAY);
+
+    expect(navigation.consumePrefetchResponse(refetchedRscUrl, null, null)).toBeNull();
+  });
+});

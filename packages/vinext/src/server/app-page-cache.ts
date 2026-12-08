@@ -66,6 +66,7 @@ export type AppPageCacheOutcomeMetric = Readonly<{
     | "query-variant-unproven"
     | "read-error"
     | "served"
+    | "stale-dynamic-rsc"
     | "stale-empty-entry";
 }>;
 type AppPageCacheOutcomeRecorder = (metric: AppPageCacheOutcomeMetric) => void;
@@ -788,6 +789,23 @@ export async function readAppPageCacheResponse(
           throw error;
         }
       });
+
+      if (options.isDynamicRscRequest === true) {
+        // Like Next.js (cloudflare/vinext#4517, vercel/next.js#100854), a
+        // navigation or runtime prefetch under PPR reuses a stored payload only
+        // while it's fresh: a stale one renders dynamically while the
+        // regeneration scheduled above runs in the background. A document
+        // request still gets the stale page.
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/app-page-runtime.ts
+        recordAppPageCacheOutcome(options.recordCacheOutcome, {
+          artifact,
+          cacheKey: isrKey,
+          outcome: "miss",
+          reason: "stale-dynamic-rsc",
+        });
+        options.isrDebug?.("MISS (stale entry, dynamic RSC request)", options.cleanPathname);
+        return null;
+      }
 
       const staleResponse = buildAppPageCachedResponse(cachedValue, {
         cacheState: "STALE",

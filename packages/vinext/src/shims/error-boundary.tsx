@@ -11,6 +11,7 @@ import DefaultGlobalError from "./default-global-error.js";
 import { handleAppNavigationFailure } from "../client/app-nav-failure-handler.js";
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { SegmentActivityContext } from "./internal/segment-activity-context.js";
 import { forbidden, notFound, unauthorized } from "./navigation-errors.js";
 import {
   consumeCaughtNotFoundBoundary,
@@ -54,13 +55,26 @@ type CapturedError = {
 type RedirectBoundaryState = {
   redirect: string | null;
   redirectType: "push" | "replace" | null;
+  /** A handled redirect is waiting for its segment to be shown. */
+  handledRedirect: boolean;
   previousResetKey: string | null;
 };
 
 type RedirectBoundaryProps = {
   children?: React.ReactNode;
+  /** False while the segment is a hidden (retained) Activity entry. */
+  isActive?: boolean;
   resetKey?: string | null;
 };
+
+// Like Next.js's unresolvedThenable
+// (packages/next/src/client/components/unresolved-thenable.ts).
+const unresolvedThenable = { then: () => {} } as PromiseLike<void>;
+
+function SuspendForever(): React.ReactNode {
+  React.use(unresolvedThenable);
+  return null;
+}
 
 type ErrorBoundaryInnerProps = {
   isImplicitRootErrorBoundary?: boolean;
@@ -165,6 +179,7 @@ export class RedirectErrorBoundary extends React.Component<
     this.state = {
       redirect: null,
       redirectType: null,
+      handledRedirect: false,
       previousResetKey: normalizeBoundaryResetKey(props.resetKey),
     };
   }
@@ -176,25 +191,35 @@ export class RedirectErrorBoundary extends React.Component<
   static getDerivedStateFromProps(
     props: RedirectBoundaryProps,
     state: RedirectBoundaryState,
-  ): RedirectBoundaryState | null {
+  ): Partial<RedirectBoundaryState> | null {
     const resetKey = normalizeBoundaryResetKey(props.resetKey);
-    if (resetKey === state.previousResetKey) return null;
-    return { redirect: null, redirectType: null, previousResetKey: resetKey };
+    if (resetKey !== state.previousResetKey) {
+      return {
+        redirect: null,
+        redirectType: null,
+        handledRedirect: false,
+        previousResetKey: resetKey,
+      };
+    }
+    if (state.handledRedirect && props.isActive !== false) {
+      // Render the children again, which remounts them.
+      return { handledRedirect: false };
+    }
+    return null;
   }
 
   static getDerivedStateFromError(error: unknown): Omit<RedirectBoundaryState, "previousResetKey"> {
     if (isRedirectError(error)) {
-      // Next.js parity: an outer RedirectBoundary that has already started
-      // handling a redirect marks the error as `handled` so that, if React
-      // re-throws the same error during a retry render, an inner boundary
-      // doesn't re-dispatch the same `router.replace()`. Vinext doesn't
-      // currently emit `handled` itself (we never assign it on the error
-      // object), but we keep the branch so behavior matches Next.js if a
-      // host or future change ever does.
+      // A Server Action's redirect (ServerActionRedirectError), which the
+      // router already navigated to. It only reaches a boundary because the
+      // action's rejection is stored in the caller's state (useActionState)
+      // and thrown again on every render. Remounting the subtree is the only
+      // way to clear it. Next.js: packages/next/src/client/components/redirect-boundary.tsx
       if ("handled" in error && error.handled) {
         return {
           redirect: null,
           redirectType: null,
+          handledRedirect: true,
         };
       }
 
@@ -208,6 +233,7 @@ export class RedirectErrorBoundary extends React.Component<
       return {
         redirect: result.url,
         redirectType: result.type,
+        handledRedirect: false,
       };
     }
 
@@ -230,12 +256,27 @@ export class RedirectErrorBoundary extends React.Component<
       );
     }
 
+    if (this.state.handledRedirect) {
+      // The segment is hidden (cloudflare/vinext#5044), so it doesn't remount
+      // yet: remounting now would rebuild it from the data it had before the
+      // action, and an uncontrolled input would keep that stale defaultValue
+      // when the segment is shown again. Nothing from this render commits, so
+      // the rejection is thrown again when the segment is shown, and the
+      // remount happens then, with current data.
+      return <SuspendForever />;
+    }
+
     return this.props.children;
   }
 }
 
 export function RedirectBoundary({ children, resetKey }: RedirectBoundaryProps) {
-  return <RedirectErrorBoundary resetKey={resetKey}>{children}</RedirectErrorBoundary>;
+  const isActive = React.useContext(SegmentActivityContext);
+  return (
+    <RedirectErrorBoundary isActive={isActive} resetKey={resetKey}>
+      {children}
+    </RedirectErrorBoundary>
+  );
 }
 
 /**

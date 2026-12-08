@@ -583,12 +583,54 @@ function resolvePrefetchedRscResponseExpiresAt(
           : Math.max(seconds * 1000, MIN_PREFETCH_STALE_TIME_MS));
 }
 
+/**
+ * When the entry stops being reusable: never, while a prepared navigation
+ * holds it. Use resolvePrefetchCacheEntryDataExpiresAt for the lifetime of
+ * the data itself.
+ */
 function resolvePrefetchCacheEntryExpiresAt(entry: PrefetchCacheEntry): number {
+  if (isPinnedForPreparedNavigation(entry)) return Number.POSITIVE_INFINITY;
+  return resolvePrefetchCacheEntryDataExpiresAt(entry);
+}
+
+function resolvePrefetchCacheEntryDataExpiresAt(entry: PrefetchCacheEntry): number {
   if (entry.expiresAt !== undefined) return entry.expiresAt;
   if (entry.snapshot) {
     return resolveCachedRscResponseExpiresAt(entry.timestamp, entry.snapshot, PREFETCH_CACHE_TTL);
   }
   return entry.timestamp + PREFETCH_CACHE_TTL;
+}
+
+/**
+ * Prefetches that `router.experimental_prepare()` started, by their options.
+ * Next.js keeps a prepared navigation's payload until it's committed
+ * (vercel/next.js#101050), however long that takes, so its cache entry is
+ * pinned: exempt from expiry and from byte-budget eviction until a navigation
+ * consumes it or the cache is invalidated.
+ */
+const preparedNavigationPrefetchOptions = new WeakSet<PrefetchOptions>();
+/** Pinned cache keys, normalized like a navigation's lookup. */
+const preparedNavigationPins = new Set<string>();
+
+function getPreparedNavigationPinKey(cacheKey: string): string {
+  const { interceptionContext, rscUrl } = AppElementsWire.decodeCacheKey(cacheKey);
+  return AppElementsWire.encodeCacheKey(
+    normalizeRscCacheLookupUrl(rscUrl) ?? rscUrl,
+    interceptionContext,
+  );
+}
+
+function isPinnedForPreparedNavigation(entry: PrefetchCacheEntry): boolean {
+  if (preparedNavigationPins.size === 0 || entry.cacheKeys === undefined) return false;
+  for (const key of entry.cacheKeys) {
+    if (preparedNavigationPins.has(getPreparedNavigationPinKey(key))) return true;
+  }
+  return false;
+}
+
+function unpinPreparedNavigation(cacheKeys: Iterable<string>): void {
+  if (preparedNavigationPins.size === 0) return;
+  for (const key of cacheKeys) preparedNavigationPins.delete(getPreparedNavigationPinKey(key));
 }
 
 export function resolvePrefetchCacheEntryMountedSlotsHeader(
@@ -964,8 +1006,9 @@ export function seedStaticShellPrefetchFromVaryingShell(
     ) {
       continue;
     }
-    const expiresAt = resolvePrefetchCacheEntryExpiresAt(source);
-    if (expiresAt <= now) continue;
+    if (resolvePrefetchCacheEntryExpiresAt(source) <= now) continue;
+    // The seeded entry keeps the data's lifetime, not the source's pin.
+    const expiresAt = resolvePrefetchCacheEntryDataExpiresAt(source);
     // Only a shell from a stage at least as deep stands in for this one.
     const sourceRank = getStaticShellEntryRank(source);
     if (sourceRank === null || !doesStaticShellRankCover(sourceRank, wanted)) continue;
@@ -1114,7 +1157,10 @@ function evictPrefetchCacheIfNeeded(): void {
       const entry = cache.get(oldest);
       if (entry) {
         const entrySize = getPrefetchCacheEntrySize(entry);
-        if (entry.pending !== undefined && entrySize === 0) {
+        if (
+          (entry.pending !== undefined && entrySize === 0) ||
+          isPinnedForPreparedNavigation(entry)
+        ) {
           touchPrefetchCacheEntry(cache, oldest, entry);
           inspectedEntries += 1;
           continue;
@@ -1184,7 +1230,7 @@ const retainedPrefetchInvalidations = new Set<RetainedPrefetchInvalidation>();
 function retainPrefetchInvalidationAfterConsume(entry: PrefetchCacheEntry): void {
   const callbacks = entry.onInvalidateCallbacks;
   if (callbacks === undefined || callbacks.size === 0) return;
-  retainPrefetchInvalidation(callbacks, resolvePrefetchCacheEntryExpiresAt(entry));
+  retainPrefetchInvalidation(callbacks, resolvePrefetchCacheEntryDataExpiresAt(entry));
 }
 
 function retainPrefetchInvalidation(
@@ -1230,6 +1276,9 @@ function deletePrefetchCacheEntry(
   adjustPrefetchCacheByteSize(cache, -getPrefetchCacheEntrySize(entry));
   entry.cacheKeys = undefined;
   if (notify) {
+    // Invalidated: a prepared navigation now fetches when it commits. A
+    // replacement (notify false) keeps the pin for the entry that follows.
+    unpinPreparedNavigation(cacheKeys);
     notifyPrefetchInvalidated(entry);
   } else {
     clearPrefetchInvalidation(entry);
@@ -1312,7 +1361,10 @@ function schedulePrefetchInvalidation(cacheKey: string, entry: PrefetchCacheEntr
   if (entry.onInvalidateCallbacks === undefined || entry.onInvalidateCallbacks.size === 0) return;
 
   clearPrefetchInvalidation(entry);
-  const delay = Math.max(0, resolvePrefetchCacheEntryExpiresAt(entry) - Date.now());
+  // A pinned entry is only invalidated when the cache is; its subscribers
+  // hear about it then.
+  if (isPinnedForPreparedNavigation(entry)) return;
+  const delay = Math.max(0, resolvePrefetchCacheEntryDataExpiresAt(entry) - Date.now());
   entry.invalidationTimer = setTimeout(() => {
     invalidatePrefetchCacheEntry(cacheKey);
   }, delay);
@@ -1373,6 +1425,7 @@ export function invalidatePrefetchCache(options: InvalidatePrefetchCacheOptions 
     deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, true);
   }
   prefetched.clear();
+  preparedNavigationPins.clear();
   // Each callback removes its own record before running, which Set iteration
   // tolerates; a record retained by a callback is fired too, which is the
   // correct outcome for a full cache invalidation.
@@ -2032,7 +2085,7 @@ export function peekPrefetchResponseForNavigation(
   if (entry.expiresAt !== undefined || entry.snapshot.expiresAt !== undefined) {
     return {
       ...entry.snapshot,
-      expiresAt: resolvePrefetchCacheEntryExpiresAt(entry),
+      expiresAt: resolvePrefetchCacheEntryDataExpiresAt(entry),
     };
   }
   return entry.snapshot;
@@ -2099,7 +2152,10 @@ function consumeMatchedPrefetchResponse(
     // Navigation takes ownership of the payload; the entry is deleted, but the
     // invalidation subscription outlives it (see retainedPrefetchInvalidations).
     retainPrefetchInvalidationAfterConsume(entry);
+    const consumedCacheKeys = [...(entry.cacheKeys ?? [cacheKey])];
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, false);
+    // The prepared navigation committed with this payload.
+    unpinPreparedNavigation(consumedCacheKeys);
     const snapshot = entry.snapshot;
     // Only synthesize `expiresAt` onto the returned snapshot when the entry (or
     // its snapshot) already carried one. Entries that never had an explicit
@@ -2108,7 +2164,7 @@ function consumeMatchedPrefetchResponse(
     if (entry.expiresAt !== undefined || entry.snapshot.expiresAt !== undefined) {
       return {
         ...snapshot,
-        expiresAt: resolvePrefetchCacheEntryExpiresAt(entry),
+        expiresAt: resolvePrefetchCacheEntryDataExpiresAt(entry),
         ...(entry.preparedElements ? { preparedElements: entry.preparedElements } : {}),
       };
     }
@@ -3056,6 +3112,10 @@ const _appRouter: AppRouterInstance = {
       // Link's equivalent guard.
       if (setup.cancelled) return;
       const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
+      if (options !== undefined && preparedNavigationPrefetchOptions.has(options)) {
+        // Pinned before any branch below creates or reuses the entry.
+        preparedNavigationPins.add(getPreparedNavigationPinKey(cacheKey));
+      }
       const prefetched = getPrefetchedUrls();
       // The exact request is still fresh as a learning-only prefetch, including
       // a full prefetch kept that way because its page rendered dynamically. A
@@ -3232,14 +3292,17 @@ if (process.env.__NEXT_PREPARE_NAVIGATION) {
    * a refresh or Server Action clears it with the rest of the navigation
    * cache, as Next.js invalidates its bfcache.
    *
-   * Difference from Next.js: the prepared payload follows a full prefetch's
-   * lifetime here, so a commit long after preparing fetches fresh data
-   * instead of showing the old payload.
+   * Like Next.js, the prepared payload is kept until it's committed, however
+   * long that takes (see preparedNavigationPins).
    */
   _appRouter.experimental_prepare = (href: string): PreparedNavigation => {
     assertSafeNavigationUrl(href);
     const preparedHref = isServer ? href : new URL(href, window.location.href).href;
-    if (!isServer) _appRouter.prefetch(preparedHref, { kind: "full" });
+    if (!isServer) {
+      const prefetchOptions: PrefetchOptions = { kind: "full" };
+      preparedNavigationPrefetchOptions.add(prefetchOptions);
+      _appRouter.prefetch(preparedHref, prefetchOptions);
+    }
     let didCommit = false;
     const commit = (kind: "push" | "replace", options?: NavigateOptions): void => {
       if (didCommit) {

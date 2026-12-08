@@ -4208,6 +4208,108 @@ describe("app browser navigation controller", () => {
       }
     });
 
+    // Regression: cloudflare/vinext#2897. Next.js runs a Server Action on
+    // actionQueue.state, which a navigation replaces when its reducer
+    // returns, before React commits it. An action queued behind the
+    // navigation starts from the destination, not from the page being left.
+    it("hands Server Actions the state a navigation dispatched before React commits it", async () => {
+      const { controller, detach } = await renderQueuedCommit();
+
+      try {
+        expect(controller.waitForUserNavigationDispatch()).toBeNull();
+        const base = controller.getServerActionBaseState();
+        expect(base.href).toBe("https://example.com/dashboard");
+        expect(base.state.routeId).toBe("route:/dashboard");
+      } finally {
+        detach();
+      }
+    });
+
+    it("holds Server Actions until a pending navigation dispatches its state", async () => {
+      const harness = createControllerHarness();
+      const navId = harness.controller.beginNavigation();
+      const dispatched = harness.controller.waitForUserNavigationDispatch();
+      expect(dispatched).not.toBeNull();
+      let released = false;
+      void dispatched!.then(() => {
+        released = true;
+      });
+
+      try {
+        await Promise.resolve();
+        expect(released).toBe(false);
+
+        const pendingRouterState = harness.controller.beginPendingBrowserRouterState();
+        void renderCurrentStateNavigationPayload(harness.controller, {
+          payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+          actionType: "navigate",
+          createNavigationCommitEffect: () => createCommitEffectMock(),
+          historyUpdateMode: "push",
+          navigationSnapshot: harness.stateRef.current.navigationSnapshot,
+          nextElements: Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, "dashboard"),
+            }),
+          ),
+          operationLane: "navigation",
+          params: {},
+          pendingRouterState,
+          previousNextUrl: null,
+          targetHref: "https://example.com/dashboard",
+          navId,
+        });
+        await pendingRouterState.promise;
+        await vi.waitFor(() => expect(released).toBe(true));
+      } finally {
+        harness.detach();
+      }
+    });
+
+    // Regression: cloudflare/vinext#4728. A same-URL action that settles
+    // while the navigation it started from is dispatched but not committed
+    // must not hand React its tree first: the navigation's commit would then
+    // land on a state the action already replaced. Its caller gets the result
+    // now (a pending action holds the navigation's transition, so waiting
+    // for the commit would never end), and its tree follows the commit.
+    it("applies a same-URL action tree only after the navigation it started from commits", async () => {
+      const { controller, detach, renderId, setBrowserRouterState, stateRef } =
+        await renderQueuedCommit();
+      stubWindow("https://example.com/dashboard");
+      const base = controller.getServerActionBaseState();
+      const callsBeforeAction = setBrowserRouterState.mock.calls.length;
+
+      try {
+        const result = await controller.commitSameUrlNavigatePayload(
+          Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, "revalidated"),
+            }),
+          ),
+          base.state.navigationSnapshot,
+          { data: "action-result", ok: true },
+          base.state,
+          {
+            startedNavigationId: controller.getActiveNavigationId(),
+            targetHref: base.href,
+          },
+        );
+        expect(result).toBe("action-result");
+        expect(setBrowserRouterState.mock.calls.length).toBe(callsBeforeAction);
+
+        // React commits the navigation; BrowserRoot publishes its state.
+        stateRef.current = base.state;
+        controller.beginNavigationRenderCommit(renderId);
+        controller.commitNavigationRender(renderId);
+
+        await vi.waitFor(() =>
+          expect(setBrowserRouterState.mock.calls.length).toBeGreaterThan(callsBeforeAction),
+        );
+        expect(stateRef.current.activeOperation).toMatchObject({ lane: "server-action" });
+      } finally {
+        detach();
+      }
+    });
+
     it("only publishes when a raw history write flushes the committing render", async () => {
       const { commitEffect, controller, detach, renderId } = await renderQueuedCommit();
 

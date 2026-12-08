@@ -141,6 +141,7 @@ import {
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
 import { createAppBrowserRefreshQueue } from "./app-browser-refresh-queue.js";
+import { createAppBrowserServerActionQueue } from "./app-browser-server-action-queue.js";
 import {
   consumeInitialFormState,
   createVinextHydrateRootOptions,
@@ -433,18 +434,28 @@ const browserNavigationController = createAppBrowserNavigationController({
   syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
     historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
 });
+// Server Actions run one at a time, behind the navigation in flight (#2897).
+const serverActionQueue = createAppBrowserServerActionQueue({
+  waitForUserNavigationDispatch: () => browserNavigationController.waitForUserNavigationDispatch(),
+});
 const discardedServerActionRefreshScheduler = hasServerActions
   ? createDiscardedServerActionRefreshScheduler({
       runRefresh() {
-        clearClientNavigationCaches();
-        void getNavigationRuntime()?.functions.navigate?.(
-          window.location.href,
-          0,
-          "refresh",
-          undefined,
-          undefined,
-          true,
-        );
+        const refresh = () => {
+          clearClientNavigationCaches();
+          void getNavigationRuntime()?.functions.navigate?.(
+            window.location.href,
+            0,
+            "refresh",
+            undefined,
+            undefined,
+            true,
+          );
+        };
+        // Next.js's needsRefresh dispatches an ACTION_REFRESH through the
+        // action queue, so it runs after the actions queued behind the
+        // discarded one, not over them.
+        if (!serverActionQueue.queueBehindActions(refresh)) refresh();
       },
     })
   : {
@@ -885,11 +896,15 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
 }
 
 function createActionInitiationSnapshot() {
-  const routerState = getBrowserRouterState();
+  // The latest state the router approved, like Next.js's actionQueue.state:
+  // the queue starts an action once a pending navigation handed React its
+  // state, which may not have committed yet (#2897). Reading the committed
+  // state would send the action from the page being left.
+  const base = browserNavigationController.getServerActionBaseState();
   return createServerActionInitiationSnapshot({
-    href: window.location.href,
+    href: base.href,
     navigationId: browserNavigationController.getActiveNavigationId(),
-    routerState,
+    routerState: base.state,
   });
 }
 
@@ -2118,108 +2133,106 @@ function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap): void {
 }
 
 function registerServerActionCallback(): void {
-  setServerCallback((id, args) => {
-    const releaseCacheInvalidationGuard = historyController.beginCacheInvalidationGuard();
-    const actionInitiation = createActionInitiationSnapshot();
-    return loadServerActionClient!()
-      .then(({ invokeClientServerAction }) =>
-        invokeClientServerAction(id, args, actionInitiation, {
-          basePath: __basePath,
-          clearClientNavigationCaches,
-          clearDynamicClientNavigationCaches,
-          clientRscCompatibilityId,
-          commitSameUrlNavigatePayload,
-          navigationPlanner,
-          performHardNavigation: (url, historyMode) =>
-            browserNavigationController.performHardNavigation(url, historyMode),
-          renderRedirectPayload(elements, target, actionInitiation, revalidation) {
-            // Action redirects bypass navigateClientSide. Reset the previous
-            // link's pending indicator when this action still owns navigation;
-            // a stale action must not clear a newer link's pending state.
-            if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
-              getNavigationRuntime()?.functions.notifyLinkNavigationStart?.();
-            }
-            // A refresh (another action's revalidation of this page, say) can
-            // commit while the action runs. A redirect rendered from the
-            // action's starting state would then be rejected as superseded by
-            // that commit, so render it from the current state while the page
-            // still shows the URL the action started on. The navigation id
-            // stays the action's, so the existing commit checks against newer
-            // navigation ids are unchanged.
-            const redirectState =
-              (hasBrowserRouterState()
-                ? resolveServerActionRedirectState(
-                    actionInitiation,
-                    getBrowserRouterState(),
-                    browserNavigationController.getActiveNavigationId(),
-                  )
-                : null) ?? actionInitiation.routerState;
-            const hashIdx = target.href.indexOf("#");
-            const hash = hashIdx !== -1 ? target.href.slice(hashIdx) : "";
-            const actionScrollIntent = beginAppRouterScrollIntent(hash || null);
-            if (target.type === "push") saveScrollPosition();
-            // The redirect's render intercepts from the context the action
-            // sent, like a navigation's, and fetches the source page beneath
-            // it when the current state doesn't show that page.
-            let payload = Promise.resolve(elements);
-            const sourcePageRefreshes = resolveUnheldSourcePageRefreshes(
-              elements,
-              new URL(target.href, window.location.href),
-              actionInitiation.routerState.previousNextUrl,
-            );
-            if (sourcePageRefreshes.length > 0) {
-              const sourcePageHandle = serverActionSupplementalRefreshCoordinator.begin({
-                activeNavigationId: browserNavigationController.getActiveNavigationId(),
-                startedNavigationId: actionInitiation.navigationId,
-              });
-              payload = supplyUnheldSourcePages(
-                payload,
-                sourcePageRefreshes,
-                sourcePageHandle.signal,
-              )
-                .finally(() => sourcePageHandle.finish())
-                .then(requireCompleteSupplementalRefresh);
-            }
-            void renderNavigationPayload({
-              actionType: target.type === "push" ? "navigate" : "replace",
-              historyUpdateMode: target.type === "push" ? "push" : "replace",
-              navigationInitiationState: redirectState,
-              navigationSnapshot: createClientNavigationRenderSnapshot(
-                target.href,
-                redirectState.navigationSnapshot.params,
-                target.renderedPathAndSearch,
-              ),
-              navId: actionInitiation.navigationId,
-              // The action may have started during a refresh and holds its
-              // id; the redirect leaves the refreshed page all the same.
-              onCommittedState: () =>
-                browserNavigationController.markNonRefreshNavigation(actionInitiation.navigationId),
-              operationLane: resolveServerActionOperationLane(revalidation),
-              params: {},
-              payload,
-              payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
-              pendingRouterState: null,
-              // The action, and so its redirect's render, sent the context of
-              // the state it began in. Like Next.js, the redirect's entry keeps
-              // it when that render intercepted; any other render clears it.
-              previousNextUrl: actionInitiation.routerState.previousNextUrl,
-              scrollIntent: actionScrollIntent,
-              targetHref: target.href,
-            }).catch(() => {
-              // A newer navigation aborts the source page's fetch, and owns
-              // the document now.
-              if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
-                browserNavigationController.performHardNavigation(target.href);
-              }
+  setServerCallback((id, args) => serverActionQueue.enqueueAction(() => runServerAction(id, args)));
+}
+
+function runServerAction(id: string, args: unknown[]): Promise<unknown> {
+  const releaseCacheInvalidationGuard = historyController.beginCacheInvalidationGuard();
+  const actionInitiation = createActionInitiationSnapshot();
+  return loadServerActionClient!()
+    .then(({ invokeClientServerAction }) =>
+      invokeClientServerAction(id, args, actionInitiation, {
+        basePath: __basePath,
+        clearClientNavigationCaches,
+        clearDynamicClientNavigationCaches,
+        clientRscCompatibilityId,
+        commitSameUrlNavigatePayload,
+        navigationPlanner,
+        performHardNavigation: (url, historyMode) =>
+          browserNavigationController.performHardNavigation(url, historyMode),
+        renderRedirectPayload(elements, target, actionInitiation, revalidation) {
+          // Action redirects bypass navigateClientSide. Reset the previous
+          // link's pending indicator when this action still owns navigation;
+          // a stale action must not clear a newer link's pending state.
+          if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
+            getNavigationRuntime()?.functions.notifyLinkNavigationStart?.();
+          }
+          // A refresh (another action's revalidation of this page, say) can
+          // commit while the action runs. A redirect rendered from the
+          // action's starting state would then be rejected as superseded by
+          // that commit, so render it from the current state while the page
+          // still shows the URL the action started on. The navigation id
+          // stays the action's, so the existing commit checks against newer
+          // navigation ids are unchanged.
+          const redirectState =
+            (hasBrowserRouterState()
+              ? resolveServerActionRedirectState(
+                  actionInitiation,
+                  getBrowserRouterState(),
+                  browserNavigationController.getActiveNavigationId(),
+                )
+              : null) ?? actionInitiation.routerState;
+          const hashIdx = target.href.indexOf("#");
+          const hash = hashIdx !== -1 ? target.href.slice(hashIdx) : "";
+          const actionScrollIntent = beginAppRouterScrollIntent(hash || null);
+          if (target.type === "push") saveScrollPosition();
+          // The redirect's render intercepts from the context the action
+          // sent, like a navigation's, and fetches the source page beneath
+          // it when the current state doesn't show that page.
+          let payload = Promise.resolve(elements);
+          const sourcePageRefreshes = resolveUnheldSourcePageRefreshes(
+            elements,
+            new URL(target.href, window.location.href),
+            actionInitiation.routerState.previousNextUrl,
+          );
+          if (sourcePageRefreshes.length > 0) {
+            const sourcePageHandle = serverActionSupplementalRefreshCoordinator.begin({
+              activeNavigationId: browserNavigationController.getActiveNavigationId(),
+              startedNavigationId: actionInitiation.navigationId,
             });
-          },
-          syncCurrentHistoryState: (previousNextUrl, bfcacheIds) =>
-            historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
-          syncServerActionHttpFallbackHead,
-        }),
-      )
-      .finally(releaseCacheInvalidationGuard);
-  });
+            payload = supplyUnheldSourcePages(payload, sourcePageRefreshes, sourcePageHandle.signal)
+              .finally(() => sourcePageHandle.finish())
+              .then(requireCompleteSupplementalRefresh);
+          }
+          void renderNavigationPayload({
+            actionType: target.type === "push" ? "navigate" : "replace",
+            historyUpdateMode: target.type === "push" ? "push" : "replace",
+            navigationInitiationState: redirectState,
+            navigationSnapshot: createClientNavigationRenderSnapshot(
+              target.href,
+              redirectState.navigationSnapshot.params,
+              target.renderedPathAndSearch,
+            ),
+            navId: actionInitiation.navigationId,
+            // The action may have started during a refresh and holds its
+            // id; the redirect leaves the refreshed page all the same.
+            onCommittedState: () =>
+              browserNavigationController.markNonRefreshNavigation(actionInitiation.navigationId),
+            operationLane: resolveServerActionOperationLane(revalidation),
+            params: {},
+            payload,
+            payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+            pendingRouterState: null,
+            // The action, and so its redirect's render, sent the context of
+            // the state it began in. Like Next.js, the redirect's entry keeps
+            // it when that render intercepted; any other render clears it.
+            previousNextUrl: actionInitiation.routerState.previousNextUrl,
+            scrollIntent: actionScrollIntent,
+            targetHref: target.href,
+          }).catch(() => {
+            // A newer navigation aborts the source page's fetch, and owns
+            // the document now.
+            if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
+              browserNavigationController.performHardNavigation(target.href);
+            }
+          });
+        },
+        syncCurrentHistoryState: (previousNextUrl, bfcacheIds) =>
+          historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+        syncServerActionHttpFallbackHead,
+      }),
+    )
+    .finally(releaseCacheInvalidationGuard);
 }
 
 // Reports the errors that only the HTML render threw, as Next.js's
@@ -2466,6 +2479,9 @@ function bootstrapHydration(
     });
     const navigationCacheGeneration = clientNavigationCacheGeneration;
     discardedServerActionRefreshScheduler.markNavigationStart();
+    // Next.js discards the pending action on NAVIGATE and RESTORE only; a
+    // refresh waits behind it instead.
+    if (navigationKind !== "refresh") serverActionQueue.discardRunningAction();
 
     // Loop variables for inline redirect following. On a redirect, these are
     // updated and the loop continues without returning or re-entering navigateRsc,
@@ -3703,7 +3719,12 @@ function bootstrapHydration(
       };
     },
     navigate: navigateRsc,
-    queueRefresh: (refresh) => refreshQueue.queueRefresh(refresh),
+    queueRefresh: (refresh) =>
+      // Behind the Server Actions first, then behind the navigation in
+      // flight when it runs, as Next.js queues ACTION_REFRESH.
+      serverActionQueue.queueBehindActions(() => {
+        if (!refreshQueue.queueRefresh(refresh)) refresh();
+      }) || refreshQueue.queueRefresh(refresh),
     readVisitedResponseForFullPrefetch: (rscUrls, interceptionContext, mountedSlotsHeader) =>
       findVisitedResponseForFullPrefetch(
         visitedResponseCache,

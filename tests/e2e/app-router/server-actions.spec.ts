@@ -136,14 +136,19 @@ test.describe("Server Actions", () => {
     const savePosted = page.waitForRequest(isActionPost);
     await page.click('[data-testid="save-btn"]');
     await savePosted;
-    const redirectPosted = page.waitForRequest(isActionPost);
+    await expect.poll(() => release.filter(Boolean).length).toBe(1);
+    // Server Actions run one at a time, as in Next.js (#2897): the redirect
+    // action sends its request only once save settled, from the state save's
+    // refresh committed.
     await page.click('[data-testid="redirect-btn"]');
-    await redirectPosted;
-    await expect.poll(() => release.filter(Boolean).length).toBe(2);
+    const redirectPosted = page.waitForRequest(isActionPost);
 
     release[0]();
     await expect(page.locator('[data-testid="rendered-at"]')).not.toHaveText(firstRender ?? "");
     await expect(page).toHaveURL(`${BASE}${path}`);
+    await redirectPosted;
+    await expect.poll(() => release.filter(Boolean).length).toBe(2);
+    expect(posted).toBe(2);
 
     release[1]();
     await expect(page).toHaveURL(`${BASE}/about`);
