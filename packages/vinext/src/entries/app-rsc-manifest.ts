@@ -7,6 +7,7 @@ import {
   type AppRoute,
 } from "../routing/app-router.js";
 import {
+  findSlotPageDirectorySegments,
   findSlotPageTreePosition,
   interceptLayoutSlotModuleList,
   interceptLayoutSlotModulePaths,
@@ -539,6 +540,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         configLayoutTreePositions: ${JSON.stringify(slot.configLayoutTreePositions ?? [])},
         ${configLayoutSlotFields(slot, imports)},
         pageTreePosition: ${findSlotPageTreePosition(slot) ?? "null"},
+        pageDirectorySegments: ${JSON.stringify(findSlotPageDirectorySegments(slot))},
         loading: null,
         __loadLoading: ${slot.loadingPath ? imports.getLazyLoaderVar(slot.loadingPath) : "null"},
         loadings: ${moduleArray(slot.loadingPaths?.length ?? 0)},

@@ -249,10 +249,45 @@ export type Metadata = {
     faxNumbers?: string | string[];
     locale?: string;
     alternateLocale?: string | string[];
-    type?: string;
+    determiner?: "a" | "an" | "the" | "auto" | "";
+    countryName?: string;
+    ttl?: number;
+    type?:
+      | "article"
+      | "book"
+      | "music.song"
+      | "music.album"
+      | "music.playlist"
+      | "music.radio_station"
+      | "profile"
+      | "website"
+      | "video.tv_show"
+      | "video.other"
+      | "video.movie"
+      | "video.episode";
+    // The fields of each type (Next.js's opengraph-types.ts); each renders
+    // only under its own `type`.
     publishedTime?: string;
     modifiedTime?: string;
-    authors?: string[];
+    expirationTime?: string;
+    authors?: OGList<string | URL>;
+    section?: string | null;
+    tags?: OGList<string>;
+    isbn?: string | null;
+    releaseDate?: string | null;
+    firstName?: string | null;
+    lastName?: string | null;
+    username?: string | null;
+    gender?: string | null;
+    duration?: number | null;
+    albums?: OGList<string | URL | OGMusicEntry>;
+    songs?: OGList<string | URL | OGMusicEntry>;
+    musicians?: OGList<string | URL>;
+    creators?: OGList<string | URL>;
+    actors?: OGList<string | URL | OGActor>;
+    directors?: OGList<string | URL>;
+    writers?: OGList<string | URL>;
+    series?: string | URL | null;
   } | null;
   twitter?: {
     card?: string;
@@ -396,6 +431,12 @@ type OGAudioDescriptor = {
 };
 
 type OGAudio = string | URL | OGAudioDescriptor;
+
+type OGList<T> = T | T[] | null;
+
+type OGMusicEntry = { url: string | URL; disc?: number; track?: number };
+
+type OGActor = { url: string | URL; role?: string };
 
 type SocialImageDescriptor = {
   url: string | URL;
@@ -1050,6 +1091,162 @@ function resolveMetadataUrl(
   return result;
 }
 
+const ROBOTS_DIRECTIVES = [
+  "noarchive",
+  "nosnippet",
+  "noimageindex",
+  "nocache",
+  "notranslate",
+  "indexifembedded",
+  "nositelinkssearchbox",
+  "unavailable_after",
+  "max-video-preview",
+  "max-image-preview",
+  "max-snippet",
+] as const;
+
+type RobotsDirectives = { index?: boolean; follow?: boolean; [key: string]: unknown };
+
+/**
+ * Ported from Next.js's resolveRobotsValue
+ * (packages/next/src/lib/metadata/resolvers/resolve-basics.ts): `index` and
+ * `follow` first, then the known directives in that fixed order, whatever the
+ * object's key order. Only `index` and `follow` have a `no` form; any other
+ * directive set to `false` is left out (there is no `nosnippet` for
+ * `snippet: false`, and `nosnippet: false` renders nothing). Unknown keys are
+ * ignored.
+ */
+function resolveRobotsValue(robots: string | RobotsDirectives | undefined): string | null {
+  if (!robots) return null;
+  if (typeof robots === "string") return robots;
+
+  const values: string[] = [];
+  if (robots.index) values.push("index");
+  else if (typeof robots.index === "boolean") values.push("noindex");
+  if (robots.follow) values.push("follow");
+  else if (typeof robots.follow === "boolean") values.push("nofollow");
+
+  for (const directive of ROBOTS_DIRECTIVES) {
+    const value = robots[directive];
+    if (value === undefined || value === false) continue;
+    values.push(
+      typeof value === "boolean" ? directive : `${directive}:${String(value as string | number)}`,
+    );
+  }
+  return values.join(", ");
+}
+
+type OpenGraphMetadata = NonNullable<Metadata["openGraph"]>;
+
+function toOpenGraphList<T>(value: OGList<T> | undefined): T[] {
+  return value == null ? [] : Array.isArray(value) ? value : [value];
+}
+
+/**
+ * `og:type` and the tags of that type, in the order Next.js's
+ * createMetadataElements renders them
+ * (packages/next/src/lib/metadata/metadata-elements.tsx). Next.js renders them
+ * last in the Open Graph block, and the per-type fields (article times,
+ * authors, section, ...) only under their own type: `publishedTime` without
+ * `type: "article"` renders nothing. An unknown type throws there, as here.
+ *
+ * Next.js's resolveOpenGraph turns only some list fields into arrays per type
+ * (e.g. `songs` of a `music.album` stays a string and is then iterated
+ * character by character); every list field is normalized here instead.
+ */
+function openGraphTypeTags(og: OpenGraphMetadata): [property: string, content: string][] {
+  const tags: [string, string][] = [];
+  const tag = (property: string, value: string | number | URL | null | undefined) => {
+    if (value != null && value !== "") tags.push([property, String(value)]);
+  };
+  const each = (property: string, values: OGList<string | URL> | undefined) => {
+    for (const value of toOpenGraphList(values)) if (value) tag(property, value);
+  };
+  const entries = (
+    property: string,
+    values: OGList<string | URL | OGMusicEntry | OGActor> | undefined,
+  ) => {
+    for (const value of toOpenGraphList(values)) {
+      if (typeof value === "string" || value instanceof URL) {
+        tag(property, value);
+        continue;
+      }
+      if (value.url) tag(property, value.url);
+      if ("disc" in value) tag(`${property}:disc`, value.disc);
+      if ("track" in value) tag(`${property}:track`, value.track);
+      if ("role" in value) tag(`${property}:role`, value.role);
+    }
+  };
+
+  const type = og.type;
+  if (type == null) return tags;
+  switch (type) {
+    case "website":
+    case "video.tv_show":
+    case "video.other":
+      tag("og:type", type);
+      break;
+    case "article":
+      tag("og:type", type);
+      tag("article:published_time", og.publishedTime);
+      tag("article:modified_time", og.modifiedTime);
+      tag("article:expiration_time", og.expirationTime);
+      each("article:author", og.authors);
+      tag("article:section", og.section);
+      each("article:tag", og.tags);
+      break;
+    case "book":
+      tag("og:type", type);
+      tag("book:isbn", og.isbn);
+      tag("book:release_date", og.releaseDate);
+      each("book:author", og.authors);
+      each("book:tag", og.tags);
+      break;
+    case "profile":
+      tag("og:type", type);
+      tag("profile:first_name", og.firstName);
+      tag("profile:last_name", og.lastName);
+      tag("profile:username", og.username);
+      tag("profile:gender", og.gender);
+      break;
+    case "music.song":
+      tag("og:type", type);
+      tag("music:duration", og.duration);
+      entries("music:album", og.albums);
+      each("music:musician", og.musicians);
+      break;
+    case "music.album":
+      tag("og:type", type);
+      entries("music:song", og.songs);
+      each("music:musician", og.musicians);
+      tag("music:release_date", og.releaseDate);
+      break;
+    case "music.playlist":
+      tag("og:type", type);
+      entries("music:song", og.songs);
+      each("music:creator", og.creators);
+      break;
+    case "music.radio_station":
+      tag("og:type", type);
+      each("music:creator", og.creators);
+      break;
+    case "video.movie":
+    case "video.episode":
+      tag("og:type", type);
+      entries("video:actor", og.actors);
+      each("video:director", og.directors);
+      each("video:writer", og.writers);
+      tag("video:duration", og.duration);
+      tag("video:release_date", og.releaseDate);
+      each("video:tag", og.tags);
+      if (type === "video.episode" && og.series) tag("video:series", og.series);
+      break;
+    default:
+      throw new Error(`Invalid OpenGraph type: ${String(type)}`);
+  }
+  return tags;
+}
+
 /** A segment's effective metadataBase, with the route's pathname and trailingSlash. */
 type MetadataUrlContext = {
   metadataBase: URL | null | undefined;
@@ -1393,36 +1590,11 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
 
   // Robots
   if (metadata.robots) {
-    if (typeof metadata.robots === "string") {
-      elements.push(<meta key={key++} name="robots" content={metadata.robots} />);
-    } else {
-      const { googleBot, ...robotsRest } = metadata.robots;
-      const robotParts: string[] = [];
-      for (const [k, v] of Object.entries(robotsRest)) {
-        if (v === true) robotParts.push(k);
-        else if (v === false) robotParts.push(`no${k}`);
-        else if (typeof v === "string" || typeof v === "number") robotParts.push(`${k}:${v}`);
-      }
-      if (robotParts.length > 0) {
-        elements.push(<meta key={key++} name="robots" content={robotParts.join(", ")} />);
-      }
-      // googlebot
-      if (googleBot) {
-        if (typeof googleBot === "string") {
-          elements.push(<meta key={key++} name="googlebot" content={googleBot} />);
-        } else {
-          const gbParts: string[] = [];
-          for (const [k, v] of Object.entries(googleBot)) {
-            if (v === true) gbParts.push(k);
-            else if (v === false) gbParts.push(`no${k}`);
-            else if (typeof v === "string" || typeof v === "number") gbParts.push(`${k}:${v}`);
-          }
-          if (gbParts.length > 0) {
-            elements.push(<meta key={key++} name="googlebot" content={gbParts.join(", ")} />);
-          }
-        }
-      }
-    }
+    const robots = resolveRobotsValue(metadata.robots);
+    if (robots) elements.push(<meta key={key++} name="robots" content={robots} />);
+    const googleBot =
+      typeof metadata.robots === "string" ? null : resolveRobotsValue(metadata.robots.googleBot);
+    if (googleBot) elements.push(<meta key={key++} name="googlebot" content={googleBot} />);
   }
 
   // Abstract
@@ -1457,6 +1629,11 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
   // Open Graph
   if (metadata.openGraph) {
     const og = metadata.openGraph;
+    // Next.js's order (createMetadataElements in metadata-elements.tsx):
+    // determiner, title, description, url, site_name, locale, country_name,
+    // ttl, the media and list tags, then og:type with its type's tags.
+    if (og.determiner)
+      elements.push(<meta key={key++} property="og:determiner" content={og.determiner} />);
     const ogTitle = renderedTitle(og.title);
     if (ogTitle) elements.push(<meta key={key++} property="og:title" content={ogTitle} />);
     if (og.description)
@@ -1466,21 +1643,11 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
     }
     if (og.siteName)
       elements.push(<meta key={key++} property="og:site_name" content={og.siteName} />);
-    if (og.type) elements.push(<meta key={key++} property="og:type" content={og.type} />);
     if (og.locale) elements.push(<meta key={key++} property="og:locale" content={og.locale} />);
-    if (og.publishedTime)
-      elements.push(
-        <meta key={key++} property="article:published_time" content={og.publishedTime} />,
-      );
-    if (og.modifiedTime)
-      elements.push(
-        <meta key={key++} property="article:modified_time" content={og.modifiedTime} />,
-      );
-    if (og.authors) {
-      for (const author of og.authors) {
-        elements.push(<meta key={key++} property="article:author" content={author} />);
-      }
-    }
+    if (og.countryName)
+      elements.push(<meta key={key++} property="og:country_name" content={og.countryName} />);
+    if (og.ttl != null)
+      elements.push(<meta key={key++} property="og:ttl" content={String(og.ttl)} />);
     if (og.images) {
       const imgList =
         typeof og.images === "string" || og.images instanceof URL
@@ -1573,6 +1740,9 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
       for (const content of Array.isArray(value) ? value : [value]) {
         elements.push(<meta key={key++} property={property} content={content} />);
       }
+    }
+    for (const [property, content] of openGraphTypeTags(og)) {
+      elements.push(<meta key={key++} property={property} content={content} />);
     }
   }
 
