@@ -27,6 +27,10 @@ import {
   applyPrerenderCacheTagsHeader,
 } from "./prerender-cache-life-header.js";
 import { markPrerenderRenderError } from "./prerender-render-error.js";
+import {
+  printDebugThrownValueForProspectiveRender,
+  shouldPrintProspectiveRenderErrors,
+} from "./prospective-render-errors.js";
 import { isEdgeRuntime } from "./app-segment-config.js";
 import {
   hasNonStaticAppRouteHandlerMethods,
@@ -169,6 +173,10 @@ export async function prerenderCacheComponentsAppRouteHandler(
     timedOut = true;
     settle();
   }, options.prospectiveTimeoutMs);
+  const printProspectiveError = (error: unknown): void => {
+    if (prospectiveController.signal.aborted || !shouldPrintProspectiveRenderErrors()) return;
+    printDebugThrownValueForProspectiveRender(error, options.route);
+  };
   options.consumeDynamicUsage();
   _setResumeDataCacheCollector(resumeDataCache);
   try {
@@ -186,15 +194,20 @@ export async function prerenderCacheComponentsAppRouteHandler(
       options.run,
     );
     // Like Next.js, the prospective pass's own error is ignored: the final
-    // pass runs the handler again and reports it.
+    // pass runs the handler again and reports it. Build debugging prints it
+    // unless the pass was aborted (app-route/module.ts:611-646 in 16.4.6).
     void Promise.resolve(result).then(
       (response) => {
         if (response instanceof Response) void response.body?.cancel().catch(() => {});
         settle();
       },
-      () => settle(),
+      (error: unknown) => {
+        printProspectiveError(error);
+        settle();
+      },
     );
-  } catch {
+  } catch (error) {
+    printProspectiveError(error);
     settle();
   }
   try {

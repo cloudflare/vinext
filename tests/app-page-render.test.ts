@@ -479,6 +479,52 @@ describe("app page render lifecycle", () => {
     await recovered.text();
   });
 
+  // Like Next.js's `workStore.invalidDynamicUsageError` (app-render.tsx), a
+  // timed-out "use cache" fill that user code caught still fails the
+  // prerender, dynamic or not (test/e2e/app-dir/use-cache-hanging).
+  it("marks and logs a prerender whose render recorded an invalid dynamic usage error", async () => {
+    const timeout = new Error('Route "/static": A `"use cache"` function took too long');
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const isDynamic of [false, true]) {
+        let recorded: unknown = timeout;
+        const response = await runWithHeadersContext(
+          headersContextFromRequest(new Request("https://example.test/static")),
+          () =>
+            renderAppPageLifecycle({
+              ...createCommonOptions().options,
+              isPrerender: true,
+              isProduction: true,
+              consumeInvalidDynamicUsageError() {
+                const error = recorded;
+                recorded = null;
+                return error;
+              },
+              renderToReadableStream() {
+                if (isDynamic) markDynamicUsage();
+                return createStream(["flight-data"]);
+              },
+            }),
+        );
+        expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+        await response.text();
+      }
+      expect(errorLog).toHaveBeenCalledWith(timeout);
+
+      // A runtime render leaves the error to the dev reporter.
+      const runtime = await renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: false,
+        isProduction: true,
+        consumeInvalidDynamicUsageError: () => timeout,
+      });
+      expect(runtime.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      await runtime.text();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   it("leaves unmarked a prerender that turned dynamic or a PPR fallback shell's aborted render", async () => {
     const reportError = (usesDynamicApi: boolean) => ({
       renderToReadableStream(
@@ -1829,8 +1875,48 @@ describe("app page render lifecycle", () => {
       expect(common.isrSet).not.toHaveBeenCalled();
       expect(clearRequestContext).toHaveBeenCalled();
       expect(consoleError).toHaveBeenCalledWith(
-        'useSearchParams() should be wrapped in a suspense boundary at page "/search". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout',
+        expect.stringMatching(
+          /^useSearchParams\(\) should be wrapped in a suspense boundary at page "\/search"\. Read more: https:\/\/nextjs\.org\/docs\/messages\/missing-suspense-with-csr-bailout\n/,
+        ),
       );
+      expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("fails a prerender with a 500 that fails the build when useSearchParams() bails out outside Suspense", async () => {
+    // Next.js logs the hook's stack and rethrows the bail-out, which fails
+    // `next build` (app-render.tsx:10371-10378 in 16.4.6). The build's
+    // prerender only fails a speculative route whose 500 carries the marker.
+    const common = createCommonOptions();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bailout = new BailoutToCSRError("useSearchParams()");
+    bailout.stack = `Error: ${bailout.message}\n    at SearchParams (app/page.js:6:3)`;
+
+    try {
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        async loadSsrHandler() {
+          return {
+            async handleSsr() {
+              throw bailout;
+            },
+          };
+        },
+        routePattern: "/",
+      });
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
+      expect(common.isrSet).not.toHaveBeenCalled();
+      expect(consoleError).toHaveBeenCalledWith(
+        'useSearchParams() should be wrapped in a suspense boundary at page "/". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout\n    at SearchParams (app/page.js:6:3)',
+      );
+      await response.text();
     } finally {
       consoleError.mockRestore();
     }

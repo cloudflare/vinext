@@ -952,7 +952,7 @@ describe("analyzeConfig", () => {
 
     const items = analyzeConfig(tmpDir);
     const status = (name: string) => items.find((i) => i.name === name)?.status;
-    expect(status("cacheHandler")).toBe("unsupported");
+    expect(status("cacheHandler")).toBe("supported");
     expect(status("cacheHandlers")).toBe("unsupported");
     expect(status("compiler.relay")).toBe("unsupported");
     expect(status("experimental.dynamicIO")).toBe("unsupported");
@@ -1022,13 +1022,13 @@ describe("analyzeConfig", () => {
       "next.config.mjs",
       `export default {
         basePath: "/app",
-        cacheHandler: "./cache-handler.js",
+        cacheHandlers: { default: "./handler.js" },
         images: { domains: [] },
       };`,
     );
 
     const items = analyzeConfig(tmpDir);
-    expect(items[0].status).toBe("unsupported"); // cacheHandler
+    expect(items[0].status).toBe("unsupported"); // cacheHandlers
     expect(items[items.length - 1].status).toBe("supported"); // basePath
   });
 });

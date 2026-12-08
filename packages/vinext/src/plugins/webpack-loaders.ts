@@ -14,12 +14,20 @@
  * (./webpack-loader-runner.ts). The plugin is only added to an environment
  * that has rules.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
 import { transformWithOxc, type Environment, type Plugin, type Rollup } from "vite";
 import type { TurbopackRule } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { escapeRegExp } from "../utils/regex.js";
+import {
+  parseModuleRecord,
+  quotedStringAt,
+  SCRIPT_MODULE_ID_RE,
+  scriptParserLanguage,
+} from "./ast-utils.js";
 import { createLoaderRunner } from "./webpack-loader-runner.js";
 import { matchWebpackRules, webpackRulesUseIssuer } from "./webpack-module-rules.js";
 
@@ -35,7 +43,22 @@ type MatchInput = {
   query: string;
   content: () => string;
   builtins: ReadonlySet<string>;
+  /**
+   * The media type of a `data:` URL source. Like Turbopack's
+   * `AssetIdent::content_type`, files have none and a rename (`as`) clears it.
+   */
+  contentType?: string;
 };
+
+/**
+ * A `data:` URL import as Turbopack makes it a source (turbopack-core
+ * resolve/parse.rs `DATA_URI_REMAINDER`, data_uri_source.rs): media type,
+ * then an optional `;encoding`, then the payload.
+ */
+const DATA_URI_RE = /^data:([^;,]*)(?:;([^,]+))?,(.*)$/;
+const DATA_URI_ID_PREFIX = "\0vinext-data-uri:";
+
+type DataUriModule = { content: Buffer; contentType: string };
 
 const BUILTIN_CONDITIONS = new Set([
   "browser",
@@ -205,26 +228,113 @@ function createTurbopackLoadPlugin(
     }
   }
   const runner = createLoaderRunner(root);
+  // `data:` URL imports a rule applies to, by virtual id. Only rules with a
+  // `contentType` condition can tell data URLs apart, so only they need it.
+  const dataUris = rules.some((rule) => conditionUsesContentType(rule.condition))
+    ? new Map<string, DataUriModule>()
+    : null;
 
   return {
     name: "vinext:webpack-loaders:turbopack-rules",
+    ...(dataUris && {
+      // Turbopack resolves `import x from "data:text/plain,..."` to a source
+      // named `data:<hash>` in the importer's directory, with the media type
+      // as its content type, and runs it through the rules like a file
+      // (turbopack-core resolve/mod.rs `Request::DataUri`). Vite leaves data
+      // URL imports to the runtime (Node and browsers only run JavaScript
+      // ones), so the specifiers a rule applies to are pointed at a virtual
+      // module, which `load` runs the rules on.
+      transform: {
+        filter: { id: { include: SCRIPT_MODULE_ID_RE, exclude: /^\0/ }, code: "data:" },
+        handler(code, id) {
+          const lang = scriptParserLanguage(id);
+          const record = lang && parseModuleRecord(code, lang);
+          if (!record) return null;
+          // Static sources carry their value; a dynamic import's is read
+          // from its span (a literal, or nothing to rewrite).
+          const spans: Array<{ start: number; end: number; value?: string }> = [
+            ...record.staticImports.map((entry) => entry.moduleRequest),
+            ...record.staticExports.flatMap((entry) =>
+              entry.entries.flatMap((item) => (item.moduleRequest ? [item.moduleRequest] : [])),
+            ),
+            ...record.dynamicImports.map((entry) => entry.moduleRequest),
+          ];
+          const importerDir = path.dirname(stripQuery(id));
+          const builtinsFor = (file: string) =>
+            ruleBuiltins(this.environment, file, transpiledPackages);
+          let output: MagicString | undefined;
+          const seen = new Set<number>();
+          for (const span of spans) {
+            if (seen.has(span.start)) continue;
+            seen.add(span.start);
+            const specifier = span.value ?? quotedStringAt(code, span);
+            if (specifier === null || !specifier.startsWith("data:")) continue;
+            const parsed = DATA_URI_RE.exec(specifier);
+            if (!parsed) continue;
+            const [, mediaType = "", encoding = "", data = ""] = parsed;
+            const file = path.join(
+              importerDir,
+              `data:${createHash("sha256").update(specifier).digest("hex").slice(0, 12)}`,
+            );
+            const contentType = mediaType.split(";")[0]!;
+            // Decoded on demand: an import no rule applies to keeps its
+            // runtime meaning, whatever its encoding.
+            let decoded: Buffer | undefined;
+            const content = () => (decoded ??= decodeDataUri(encoding, data, specifier));
+            let text: string | undefined;
+            const input: MatchInput = {
+              relativePath: toSlash(path.relative(root, file)),
+              query: "",
+              content: () => (text ??= content().toString("utf8")),
+              builtins: builtinsFor(file),
+              contentType,
+            };
+            if (!rules.some((rule) => ruleHasEffect(rule) && matchesRule(rule, input))) continue;
+            const virtualId = DATA_URI_ID_PREFIX + file;
+            dataUris.set(virtualId, { content: content(), contentType });
+            output ??= new MagicString(code);
+            output.overwrite(span.start, span.end, JSON.stringify(virtualId));
+          }
+          if (!output) return null;
+          return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };
+        },
+      },
+      resolveId: {
+        filter: { id: new RegExp(`^${escapeRegExp(DATA_URI_ID_PREFIX)}`) },
+        handler: (id) => (dataUris.has(id) ? id : null),
+      },
+    }),
     load: {
-      filter: { id: { include: ruleIdFilter(rules), exclude: /^\0/ } },
+      filter: {
+        id: dataUris
+          ? {
+              include: [ruleIdFilter(rules), new RegExp(`^${escapeRegExp(DATA_URI_ID_PREFIX)}`)],
+              exclude: new RegExp(`^\\0(?!${escapeRegExp(DATA_URI_ID_PREFIX.slice(1))})`),
+            }
+          : { include: ruleIdFilter(rules), exclude: /^\0/ },
+      },
       async handler(id) {
         const retypedKey = `${this.environment.name}\0${id}`;
         retypedModules.delete(retypedKey);
+        const dataUri = id.startsWith(DATA_URI_ID_PREFIX) ? dataUris?.get(id) : undefined;
+        if (id.startsWith(DATA_URI_ID_PREFIX) && !dataUri) return null;
         if (VITE_SPECIAL_QUERY_RE.test(id)) return null;
-        const queryIndex = id.search(/[?#]/);
-        const file = queryIndex === -1 ? id : id.slice(0, queryIndex);
+        const sourceId = dataUri ? id.slice(DATA_URI_ID_PREFIX.length) : id;
+        const queryIndex = dataUri ? -1 : sourceId.search(/[?#]/);
+        const file = queryIndex === -1 ? sourceId : sourceId.slice(0, queryIndex);
         if (!path.isAbsolute(file)) return null;
-        const query = queryIndex === -1 ? "" : requestQuery(id.slice(queryIndex));
+        const query = queryIndex === -1 ? "" : requestQuery(sourceId.slice(queryIndex));
 
         let content: Buffer;
-        try {
-          content = await fs.promises.readFile(file);
-        } catch (error) {
-          if (isMissingFileError(error)) return null;
-          throw error;
+        if (dataUri) {
+          content = dataUri.content;
+        } else {
+          try {
+            content = await fs.promises.readFile(file);
+          } catch (error) {
+            if (isMissingFileError(error)) return null;
+            throw error;
+          }
         }
 
         const environment = this.environment;
@@ -233,6 +343,7 @@ function createTurbopackLoadPlugin(
         const builtins = ruleBuiltins(environment, file, transpiledPackages);
 
         let relativePath = toSlash(path.relative(root, file));
+        let contentType = dataUri?.contentType;
         let map: Rollup.SourceMapInput | undefined;
         let ran = false;
         let moduleType: string | null = null;
@@ -250,6 +361,7 @@ function createTurbopackLoadPlugin(
             query,
             content: () => (passText ??= passContent.toString("utf8")),
             builtins,
+            contentType,
           };
           for (const [index, rule] of rules.entries()) {
             if (processed.has(index) || !matchesRule(rule, input)) continue;
@@ -280,6 +392,9 @@ function createTurbopackLoadPlugin(
             const renamed = rule.as?.replaceAll("*", relativePath);
             if (renamed && renamed !== relativePath) {
               relativePath = renamed;
+              // `AssetIdent::rename_as` also drops the content type, so a
+              // renamed data URL no longer matches `contentType` conditions.
+              contentType = undefined;
               processed.add(index);
               continue restart;
             }
@@ -299,6 +414,13 @@ function createTurbopackLoadPlugin(
           retypedModules.add(retypedKey);
           return { code: result.code, map: result.map, moduleType: "js" };
         }
+        if (dataUri && moduleType === "asset") {
+          // vinext emits assets from their file on disk (static image
+          // pipeline); a data URL has none.
+          throw new Error(
+            `[vinext] a \`type: "asset"\` rule can't apply to a data: URL import (${path.relative(root, file)})`,
+          );
+        }
         const typed = moduleType && typedModule(moduleType, content, file);
         if (typed) {
           retypedModules.add(retypedKey);
@@ -315,7 +437,15 @@ function createTurbopackLoadPlugin(
           }
           return typed;
         }
-        if (!ran) return null;
+        if (!ran) {
+          if (!dataUri) return null;
+          // The import was pointed here because a rule matched; the rule's
+          // module type (`css`, `wasm`, `node`) has no data URL handoff.
+          throw new Error(
+            `[vinext] the \`type: ${JSON.stringify(moduleType)}\` rule matching ${path.relative(root, file)} ` +
+              "is not supported for data: URL imports",
+          );
+        }
 
         const code = content.toString("utf8");
         const sourceExtension = path.extname(file);
@@ -591,11 +721,30 @@ function stripQuery(id: string): string {
 function ruleIdFilter(rules: readonly TurbopackRule[]): RegExp {
   const suffixes = new Set<string>();
   for (const rule of rules) {
+    // Only data URL sources have a content type; files never match.
+    if (conditionRequiresContentType(rule.condition)) continue;
     const suffix = /[^*?[\]{}]*$/.exec(rule.glob)?.[0] ?? "";
     if (suffix === "") return /^/;
     suffixes.add(escapeRegExp(suffix));
   }
+  if (suffixes.size === 0) return /(?!)/;
   return new RegExp(`(?:${[...suffixes].join("|")})(?:[?#]|$)`);
+}
+
+/** Whether a condition can only hold for a source with a content type. */
+function conditionRequiresContentType(condition: unknown): boolean {
+  if (condition === null || typeof condition !== "object") return false;
+  const item = condition as Record<string, unknown>;
+  if ("all" in item) {
+    return Array.isArray(item.all) && item.all.some(conditionRequiresContentType);
+  }
+  if ("any" in item) {
+    return (
+      Array.isArray(item.any) && item.any.length > 0 && item.any.every(conditionRequiresContentType)
+    );
+  }
+  if ("not" in item) return false;
+  return item.contentType != null;
 }
 
 /** The id's query without the parameters Vite adds, as Turbopack's `?…` query. */
@@ -617,17 +766,56 @@ function matchesRule(rule: TurbopackRule, input: MatchInput): boolean {
 // `./`-prefixed relative requests, so `./app/**` and `**/x` both work), any
 // other glob the basename.
 function matchesGlob(glob: string, relativePath: string): boolean {
-  let regExp = GLOB_CACHE.get(glob);
-  if (!regExp) {
-    regExp = new RegExp(`^${globToRegExpSource(glob)}$`);
-    GLOB_CACHE.set(glob, regExp);
-  }
+  const regExp = globRegExp(glob);
   if (!glob.includes("/")) return regExp.test(path.basename(relativePath));
   const request = relativePath.startsWith("../") ? relativePath : `./${relativePath}`;
   return regExp.test(glob.startsWith("./") || glob.startsWith("../") ? request : relativePath);
 }
 
 const GLOB_CACHE = new Map<string, RegExp>();
+
+function globRegExp(glob: string): RegExp {
+  let regExp = GLOB_CACHE.get(glob);
+  if (!regExp) {
+    regExp = new RegExp(`^${globToRegExpSource(glob)}$`);
+    GLOB_CACHE.set(glob, regExp);
+  }
+  return regExp;
+}
+
+/** Whether a rule does anything to a module it matches. */
+function ruleHasEffect(rule: TurbopackRule): boolean {
+  return rule.loaders.length > 0 || rule.type !== null;
+}
+
+/** Whether a rule condition (or a nested one) tests the content type. */
+function conditionUsesContentType(condition: unknown): boolean {
+  if (condition === null || typeof condition !== "object") return false;
+  const item = condition as Record<string, unknown>;
+  if (item.contentType != null) return true;
+  const children = [
+    ...(Array.isArray(item.all) ? item.all : []),
+    ...(Array.isArray(item.any) ? item.any : []),
+    ...("not" in item ? [item.not] : []),
+  ];
+  return children.some(conditionUsesContentType);
+}
+
+/**
+ * A data URL's payload, like `DataUriSource::content`: base64, or
+ * percent-encoded text without an encoding. Any other encoding fails.
+ */
+function decodeDataUri(encoding: string, data: string, specifier: string): Buffer {
+  if (encoding === "base64") return Buffer.from(data, "base64");
+  if (encoding !== "") {
+    throw new Error(`[vinext] Unsupported data URL encoding "${encoding}" in ${specifier}`);
+  }
+  try {
+    return Buffer.from(decodeURIComponent(data), "utf8");
+  } catch (error) {
+    throw new Error(`[vinext] Malformed data URL ${specifier}`, { cause: error });
+  }
+}
 
 /**
  * Turbopack's glob syntax (turbo-tasks-fs globset.rs) as a regular
@@ -726,8 +914,19 @@ function matchesCondition(condition: unknown, input: MatchInput): boolean {
       return false;
     }
   }
-  // Only `data:` URL sources have a content type.
-  if (item.contentType != null) return false;
+  // Only `data:` URL sources have a content type (rule_condition.rs
+  // `ContentTypeGlob` / `ContentTypeEsRegex`); a file never matches.
+  if (item.contentType != null) {
+    if (input.contentType === undefined) return false;
+    if (item.contentType instanceof RegExp) {
+      if (!testRegExp(item.contentType, input.contentType)) return false;
+    } else if (
+      typeof item.contentType !== "string" ||
+      !globRegExp(item.contentType).test(input.contentType)
+    ) {
+      return false;
+    }
+  }
   if (item.content instanceof RegExp && !testRegExp(item.content, input.content())) return false;
   return true;
 }

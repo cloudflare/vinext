@@ -28,6 +28,7 @@ import path, { toSlash } from "pathslash";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import MagicString from "magic-string";
 import {
+  createIdResolver,
   normalizePath,
   preprocessCSS,
   type Plugin,
@@ -36,7 +37,8 @@ import {
   type SassPreprocessorOptions,
 } from "vite";
 import { markCssUrlAssetReferences, rebaseCssUrlAssetReferences } from "../build/css-url-assets.js";
-import { NODE_MODULES_PATH_RE } from "../utils/path.js";
+import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
+import { SASS_MODULE_EXCLUDED_ID_RE } from "./sass-install-check.js";
 
 type AdditionalData = string | ((source: string, filename: string) => string | Promise<string>);
 
@@ -306,15 +308,15 @@ function findSassImportStatementEnd(code: string, start: number, indentedSyntax:
   return end;
 }
 
-function rewriteSassTildeCssImportsWithReplacements(
+/**
+ * Each `@import` statement of a Sass stylesheet, as its `[start, end)` range.
+ * An `@import` inside a string, a comment or parentheses, or a longer at-rule
+ * name such as `@imports`, is not one.
+ */
+function* sassImportStatements(
   code: string,
-  id: string,
-  root: string,
-): { code: string; replacements: SassTildeReplacement[] } | null {
-  let output = "";
-  let changed = false;
-  const replacements: SassTildeReplacement[] = [];
-  const indentedSyntax = /\.sass(?:$|[?#])/.test(id);
+  indentedSyntax: boolean,
+): Generator<{ start: number; end: number }> {
   let parentheses = 0;
 
   for (let index = 0; index < code.length;) {
@@ -322,7 +324,6 @@ function rewriteSassTildeCssImportsWithReplacements(
     const token = scanSassToken(code, index, parentheses);
 
     if (token.kind !== "char") {
-      output += code.slice(index, token.end);
       index = token.end;
       continue;
     }
@@ -333,29 +334,134 @@ function rewriteSassTildeCssImportsWithReplacements(
     if (
       char === "@" &&
       code.slice(index, index + 7) === "@import" &&
-      isSassStatementStart(code, index, indentedSyntax)
+      isSassStatementStart(code, index, indentedSyntax) &&
+      !/[\w-]/.test(code[index + 7] ?? "")
     ) {
-      const afterKeyword = code[index + 7];
-      if (afterKeyword && /[\w-]/.test(afterKeyword)) {
-        output += char;
-        index++;
-        continue;
-      }
-
       const end = findSassImportStatementEnd(code, index + 7, indentedSyntax);
-      const statement = code.slice(index, end);
-      const rewritten = rewriteImportStatement(statement, index, id, root, replacements);
-      changed ||= rewritten !== statement;
-      output += rewritten;
+      yield { start: index, end };
       index = end;
       continue;
     }
 
-    output += char;
     index++;
   }
+}
 
-  return changed ? { code: output, replacements } : null;
+function isIndentedSassId(id: string): boolean {
+  return /\.sass(?:$|[?#])/.test(id);
+}
+
+function rewriteSassTildeCssImportsWithReplacements(
+  code: string,
+  id: string,
+  root: string,
+): { code: string; replacements: SassTildeReplacement[] } | null {
+  let output = "";
+  let changed = false;
+  let copied = 0;
+  const replacements: SassTildeReplacement[] = [];
+
+  for (const { start, end } of sassImportStatements(code, isIndentedSassId(id))) {
+    const statement = code.slice(start, end);
+    const rewritten = rewriteImportStatement(statement, start, id, root, replacements);
+    changed ||= rewritten !== statement;
+    output += code.slice(copied, start) + rewritten;
+    copied = end;
+  }
+
+  return changed ? { code: output + code.slice(copied), replacements } : null;
+}
+
+// A target Sass keeps as a plain CSS `@import` (sass-lang.com/documentation/
+// at-rules/import#plain-css-imports): a `.css` URL, an `http://`/`https://`
+// or protocol-relative URL, or a URL followed by a media query.
+const SASS_PLAIN_CSS_URL_RE = /(?:\.css|^(?:https?:)?\/\/.*)$/i;
+// What css-loader leaves alone instead of resolving (Next's cssFileResolve,
+// build/webpack/config/blocks/css/loaders/file-resolve.ts): a root-relative
+// path or a URL with a scheme. Sass interpolation can't be resolved before
+// Sass runs.
+const UNRESOLVED_CSS_IMPORT_RE = /^(?:\/|[a-z][a-z\d+.-]*:)|#\{/i;
+
+export type SassPlainCssImport = {
+  /** The import target as written. */
+  value: string;
+  /** Offset of the target in the stylesheet. */
+  start: number;
+};
+
+/**
+ * The plain CSS `@import`s of a Sass stylesheet whose targets a bundler
+ * resolves as modules: the targets Sass leaves in its output for Vite's CSS
+ * pipeline, minus root-relative paths and URLs with a scheme.
+ */
+export function findSassPlainCssImports(code: string, id: string): SassPlainCssImport[] {
+  const imports: SassPlainCssImport[] = [];
+
+  for (const { start, end } of sassImportStatements(code, isIndentedSassId(id))) {
+    let parentheses = 0;
+    // Each comma-separated target starts after `@import` or a top-level `,`.
+    let segmentStart = start + 7;
+    for (let index = segmentStart; index <= end;) {
+      const token = index < end ? scanSassToken(code, index, parentheses) : null;
+      if (token && token.kind !== "char") {
+        index = token.end;
+        continue;
+      }
+      const char = code[index];
+      if (token && char === "(") parentheses++;
+      if (token && char === ")") parentheses = Math.max(0, parentheses - 1);
+      if (!token || (char === "," && parentheses === 0)) {
+        const target = readSassImportTarget(code, segmentStart, index);
+        if (target?.value && !UNRESOLVED_CSS_IMPORT_RE.test(target.value)) imports.push(target);
+        segmentStart = index + 1;
+      }
+      index++;
+    }
+  }
+
+  return imports;
+}
+
+/**
+ * The plain CSS target of the `@import` target list entry in
+ * `code[start, end)`, or null when Sass loads it as a Sass import.
+ */
+function readSassImportTarget(code: string, start: number, end: number): SassPlainCssImport | null {
+  let index = start;
+  while (index < end) {
+    if (/\s/.test(code[index]!)) {
+      index++;
+      continue;
+    }
+    const token = scanSassToken(code, index, 0);
+    if (token.kind !== "comment") break;
+    index = token.end;
+  }
+
+  // The rest of the entry, after the URL: a media query makes the import plain.
+  const hasModifiers = (from: number) => code.slice(from, end).replace(/;\s*$/, "").trim() !== "";
+
+  const quote = code[index];
+  if (quote === '"' || quote === "'") {
+    const token = scanSassToken(code, index, 0);
+    if (token.kind !== "string" || token.close >= end) return null;
+    const value = code.slice(index + 1, token.close);
+    if (!SASS_PLAIN_CSS_URL_RE.test(value) && !hasModifiers(token.end)) return null;
+    return { value, start: index + 1 };
+  }
+
+  if (code.slice(index, index + 4).toLowerCase() !== "url(") return null;
+  let valueStart = index + 4;
+  while (/\s/.test(code[valueStart] ?? "")) valueStart++;
+  const urlQuote = code[valueStart];
+  if (urlQuote === '"' || urlQuote === "'") {
+    const token = scanSassToken(code, valueStart, 0);
+    if (token.kind !== "string" || token.close >= end) return null;
+    return { value: code.slice(valueStart + 1, token.close), start: valueStart + 1 };
+  }
+  const close = code.indexOf(")", valueStart);
+  if (close === -1 || close >= end) return null;
+  return { value: code.slice(valueStart, close).trimEnd(), start: valueStart };
 }
 
 function renderSassTildeRewrite(
@@ -450,6 +556,82 @@ export function createSassTildeCssImportPlugin(): Plugin {
         const rewritten = renderSassTildeRewrite(code, id, root);
         if (!rewritten) return null;
         return rewritten;
+      },
+    },
+  };
+}
+
+/** Next's message for an `@import` that can't be resolved. */
+export function sassCssImportNotFoundMessage(root: string, id: string, target: string): string {
+  return (
+    `./${path.relative(root, stripViteModuleQuery(id))}\n` +
+    `Module not found: Can't resolve '${target}'\n` +
+    "\nhttps://nextjs.org/docs/messages/module-not-found"
+  );
+}
+
+/**
+ * Fails a Sass entry stylesheet whose plain CSS `@import` can't be resolved,
+ * with Next's "Module not found" message.
+ *
+ * webpack's css-loader resolves the `@import`s Sass leaves in its output and
+ * reports `Module not found: Can't resolve '<target>'`, as Turbopack does
+ * (test/e2e/app-dir/scss/npm-import-bad). Vite's CSS pipeline only logs
+ * "Unable to resolve `@import`" and then fails reading the bare target as a
+ * file (ENOENT), which no longer names the import. The Sass importer API never
+ * sees plain CSS imports, so this reads the stylesheet before `vite:css`
+ * compiles it and resolves each target with the options Vite's own CSS
+ * `@import` resolution uses (`createCSSResolvers` in Vite's css plugin: the
+ * `css` resolver for PostCSS, the `sass` one for Lightning CSS). Registered
+ * after vinext:sass-tilde-css-imports, so `~pkg/x.css` is checked as
+ * `pkg/x.css`. Partials Sass loads itself are left to Vite.
+ */
+export function createSassCssImportResolutionPlugin(): Plugin {
+  let config: ResolvedConfig;
+  let resolve: ReturnType<typeof createIdResolver> | undefined;
+
+  return {
+    name: "vinext:sass-css-import-resolution",
+    enforce: "pre",
+
+    configResolved(resolvedConfig) {
+      config = resolvedConfig;
+    },
+
+    transform: {
+      // `?raw`, `?url` and worker requests never reach Vite's CSS pipeline.
+      filter: {
+        id: { include: SASS_STYLESHEET_RE, exclude: SASS_MODULE_EXCLUDED_ID_RE },
+        code: "@import",
+      },
+      async handler(code, id) {
+        const imports = findSassPlainCssImports(code, id);
+        if (imports.length === 0) return null;
+
+        resolve ??=
+          config.css.transformer === "lightningcss"
+            ? createIdResolver(config, {
+                extensions: [".scss", ".sass", ".css"],
+                mainFields: ["sass", "style"],
+                conditions: ["sass", "style", "development|production"],
+                tryIndex: true,
+                tryPrefix: "_",
+                preferRelative: true,
+              })
+            : createIdResolver(config, {
+                extensions: [".css"],
+                mainFields: ["style"],
+                conditions: ["style", "development|production"],
+                tryIndex: false,
+                preferRelative: true,
+              });
+
+        const importer = stripViteModuleQuery(id);
+        for (const target of imports) {
+          if (await resolve(this.environment, target.value, importer)) continue;
+          this.error(sassCssImportNotFoundMessage(config.root, id, target.value), target.start);
+        }
+        return null;
       },
     },
   };

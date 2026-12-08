@@ -75,6 +75,7 @@ import {
 import { collectPrerenderedPagesEntries } from "./prerendered-pages-entries.js";
 import { setSeededPrerenderedPages } from "./seeded-prerendered-pages.js";
 import { readPrerenderText, type PrerenderFiles } from "./prerender-files.js";
+import { FULL_SEGMENT_REQUEST_KEY } from "./app-segment-request-key.js";
 import type {
   PrerenderManifest,
   PrerenderManifestPostponedShell,
@@ -277,7 +278,9 @@ export async function seedMemoryCacheFromPrerender(
         staleSeconds,
         tags,
         route.segments?.entry === "rsc"
-          ? readSegmentData(files, prerenderDir, artifactPathname, route.segments.keys)
+          ? readSegmentData(files, prerenderDir, artifactPathname, route.segments.keys, () =>
+              files.read(path.join(prerenderDir, getRscOutputPath(artifactPathname))),
+            )
           : undefined,
       );
       seeded++;
@@ -484,6 +487,8 @@ function readSegmentData(
   prerenderDir: string,
   pathname: string,
   keys: readonly string[],
+  /** The entry's payload, which a `/_full` file left out repeats. */
+  readPayload: () => Uint8Array | null,
 ): AppPageSegmentData | undefined {
   const segmentData: Record<string, ArrayBuffer> = {};
   for (const key of keys) {
@@ -493,7 +498,11 @@ function readSegmentData(
     } catch {
       return undefined;
     }
-    const bytes = files.read(path.join(prerenderDir, relativePath));
+    // Nitro's bundle leaves out a `/_full` that is the payload byte for byte
+    // (build/nitro-prerender-output.ts isPayloadCopy).
+    const bytes =
+      files.read(path.join(prerenderDir, relativePath)) ??
+      (key === FULL_SEGMENT_REQUEST_KEY ? readPayload() : null);
     if (bytes === null) return undefined;
     segmentData[key] = toArrayBuffer(bytes);
   }
@@ -565,7 +574,13 @@ async function seedStaticShell(
   const rscData = files.read(
     path.join(prerenderDir, getStaticShellRscOutputPath(artifactPathname)),
   );
-  const segmentData = readSegmentData(files, prerenderDir, artifactPathname, segments.keys);
+  const segmentData = readSegmentData(
+    files,
+    prerenderDir,
+    artifactPathname,
+    segments.keys,
+    () => rscData,
+  );
   if (rscData === null || segmentData === undefined) return false;
 
   const cachePathname = normalizePregeneratedPathname(artifactPathname);

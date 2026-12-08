@@ -221,6 +221,7 @@ function createHandler(overrides: Partial<TestHandlerOptions> = {}) {
       fallback: [],
     },
     createPprFallbackShells: overrides.createPprFallbackShells,
+    readRouteTreeSkeleton: overrides.readRouteTreeSkeleton,
     draftModeSecret: overrides.draftModeSecret ?? "test-draft-secret",
     devForwardedMiddlewareContextKey:
       overrides.devForwardedMiddlewareContextKey ?? TEST_FORWARDED_MW_CTX_KEY,
@@ -1972,7 +1973,7 @@ describe("createAppRscHandler", () => {
       prefetchRouterState: { pathAndSearch: "/source", routeId: "route:/source" },
       renderMode: "prefetch-loading-shell",
     });
-    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/__PAGE__");
+    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_full");
     const contextualUrl = await createRscRequestUrl("/docs/about", headers);
 
     await handler(
@@ -2004,7 +2005,7 @@ describe("createAppRscHandler", () => {
           ? { pathAndSearch: "/source", routeId: "route:/source" }
           : undefined,
       });
-      if (segmentPrefetch) headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/__PAGE__");
+      if (segmentPrefetch) headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_full");
       const url = await createRscRequestUrl("/docs/about", headers);
       return new Request(new URL(url, "https://example.test"), { headers });
     }
@@ -2068,7 +2069,7 @@ describe("createAppRscHandler", () => {
       "keeps a stored %s for a segment header without Next-Router-Prefetch",
       async (status) => {
         const headers = createRscRequestHeaders();
-        headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/__PAGE__");
+        headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_full");
         const url = await createRscRequestUrl("/docs/about", headers);
         const handler = createHandler({ matchRequestRoute: matchRoute, matchRoute });
 
@@ -2432,7 +2433,7 @@ describe("createAppRscHandler", () => {
       const handler = createHandler({ configHeaders: [] });
       const rscSelectors = {
         "Next-Router-Prefetch": "1",
-        "Next-Router-Segment-Prefetch": "/__PAGE__",
+        "Next-Router-Segment-Prefetch": "/_full",
         "Next-Router-State-Tree": crypto.randomUUID(),
         "Next-Url": `/${crypto.randomUUID()}`,
         RSC: "0",
@@ -6936,6 +6937,52 @@ describe("createAppRscHandler", () => {
     expect(clearRequestContext).toHaveBeenCalledOnce();
   });
 
+  // Next.js answers a segment prefetch from the render of the request that
+  // asked, after its middleware ran once (app-page-runtime.ts:2121-2175,
+  // v16.4.6). A cold `/_tree` under Cache Components renders the page's static
+  // shell in that same request, so its middleware never runs a second time.
+  it("runs middleware once for a cold route-tree prefetch that renders the static shell", async () => {
+    const middleware = vi.fn(
+      () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+    );
+    const skeleton = new TextEncoder().encode("SKELETON").buffer as ArrayBuffer;
+    let stored: ArrayBuffer | null = null;
+    const readRouteTreeSkeleton = vi.fn(async () => stored);
+    const dispatchMatchedPage = vi.fn(async ({ request }: { request: Request }) => {
+      expect(request.headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_index");
+      stored = skeleton;
+      return new Response("index segment", { headers: { "x-nextjs-postponed": "2" } });
+    });
+    const handler = createHandler({
+      configHeaders: [],
+      createPprFallbackShells: () => [],
+      dispatchMatchedPage,
+      isDev: false,
+      middlewareModule: { default: middleware },
+      readRouteTreeSkeleton,
+    });
+
+    const headers = createRscRequestHeaders();
+    headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+    const rscUrl = await createRscRequestUrl("/docs/about", headers);
+
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      const response = await handler(
+        new Request(`https://example.test${rscUrl}`, { headers }),
+        null,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("SKELETON");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(middleware).toHaveBeenCalledTimes(1);
+    expect(dispatchMatchedPage).toHaveBeenCalledTimes(1);
+    expect(readRouteTreeSkeleton).toHaveBeenCalledTimes(2);
+  });
+
   // Next.js rejects a dynamicParams = false miss while routing, so it serves
   // /_not-found with the never-cache 404 policy.
   describe("a dynamicParams = false miss", () => {
@@ -7192,6 +7239,52 @@ describe("createAppRscHandler", () => {
 
       expect(response.status).toBe(404);
       expect(notFoundLang).toBeUndefined();
+    });
+
+    // Ported from Next.js test/e2e/app-dir/dynamic-params-request-modes ("can
+    // try a less specific route after rejecting a closed matcher"), v16.4.6:
+    // resolve-routes.ts skips the page that rejected the path and renders the
+    // next matching route, before any fallback rewrite.
+    it("renders a less specific route after the dispatch rejects the params", async () => {
+      const specificRoute = createPageRoute({
+        isDynamic: true,
+        params: ["slug"],
+        pattern: "/overlap/:slug",
+        routeSegments: ["overlap", "[slug]"],
+      });
+      const catchAllRoute = createPageRoute({
+        isDynamic: true,
+        params: ["rest"],
+        pattern: "/overlap/:rest+",
+        routeSegments: ["overlap", "[...rest]"],
+      });
+      const matchOverlap = (pathname: string, excludedRoutes?: ReadonlySet<TestRoute>) => {
+        const rest = /^\/overlap\/(.+)$/.exec(pathname)?.[1];
+        if (!rest) return null;
+        if (!rest.includes("/") && excludedRoutes?.has(specificRoute) !== true) {
+          return { params: { slug: rest }, route: specificRoute };
+        }
+        if (excludedRoutes?.has(catchAllRoute) === true) return null;
+        return { params: { rest: rest.split("/") }, route: catchAllRoute };
+      };
+      const dispatchMatchedPage = vi.fn<DispatchMatchedPage>(async (options) => {
+        if (options.route === specificRoute) {
+          expect(options.resumeRoutingAfterMiss?.()).toBe(true);
+          return new Response(null, { status: 404 });
+        }
+        return new Response(`catch-all ${String(options.params.rest)}`);
+      });
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedPage,
+        matchRequestRoute: matchOverlap,
+        matchRoute: matchOverlap,
+      });
+
+      const response = await handler(new Request("https://example.test/overlap/unlisted"), null);
+
+      expect(await response.text()).toBe("catch-all unlisted");
+      expect(dispatchMatchedPage).toHaveBeenCalledTimes(2);
     });
 
     describe("with fallback rewrites", () => {

@@ -29,6 +29,7 @@ import { isUnknownRecord } from "../utils/cache-control-metadata.js";
 import type { KvDataAdapterOptions } from "./kv-data-adapter.js";
 import {
   createKvCacheEntryWrite,
+  FULL_SEGMENT_KEY,
   validateTag,
   type KVCacheEntry,
   type SerializedIncrementalCacheValue,
@@ -678,7 +679,7 @@ function validateCacheEntry(raw: unknown): KVCacheEntry | null {
  */
 function restoreArrayBuffers(value: SerializedIncrementalCacheValue): IncrementalCacheValue | null {
   if (value.kind === "APP_PAGE") {
-    const { segmentData: storedSegmentData, ...page } = value;
+    const { segmentData: storedSegmentData, segmentFullIsRscData, ...page } = value;
     let rscData: ArrayBuffer | undefined;
     if (typeof page.rscData === "string") {
       const decoded = safeBase64ToArrayBuffer(page.rscData);
@@ -696,6 +697,11 @@ function restoreArrayBuffers(value: SerializedIncrementalCacheValue): Incrementa
         const decoded = typeof encoded === "string" ? safeBase64ToArrayBuffer(encoded) : null;
         if (!decoded) return null;
         segmentData[key] = decoded;
+      }
+      // Stored once, as the entry's payload (kv-entry.ts serializeForJSON).
+      if (segmentFullIsRscData === true) {
+        if (!rscData) return null;
+        segmentData[FULL_SEGMENT_KEY] = rscData.slice(0);
       }
     }
     return { ...page, rscData, ...(segmentData ? { segmentData } : {}) };

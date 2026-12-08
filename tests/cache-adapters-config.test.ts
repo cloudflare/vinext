@@ -229,6 +229,71 @@ describe("generateCacheAdaptersModule", () => {
     }
   });
 
+  it("registers next.config's cacheHandler in each export shape Next.js accepts", async () => {
+    // Next.js loads `cacheHandler` with interopDefault and constructs it with
+    // the incremental cache's options (server/lib/incremental-cache/index.ts).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-next-cache-handler-"));
+    try {
+      const stub = path.join(dir, "stub.mjs");
+      fs.writeFileSync(
+        stub,
+        [
+          "export const log = [];",
+          "export function registerDataCacheHandler(create) { log.push(create()); }",
+        ].join("\n"),
+      );
+      const handlerClass = (label: string) =>
+        `class Handler { constructor(options) { this.label = ${JSON.stringify(label)}; this.options = options; } async get() { return null; } async set() {} }`;
+      const handlers = {
+        "esm.mjs": `export default ${handlerClass("esm default export")};`,
+        "cjs.cjs": `module.exports = ${handlerClass("cjs module exports")};`,
+        "cjs-default.cjs": `Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = ${handlerClass("cjs default export")};`,
+      };
+      const { log } = await import(stub);
+      for (const [file, source] of Object.entries(handlers)) {
+        const handlerPath = path.join(dir, file);
+        fs.writeFileSync(handlerPath, source);
+        const code = generateCacheAdaptersModule(undefined, {
+          path: handlerPath,
+          maxMemoryCacheSize: 1024,
+        }).replace(/"vinext\/shims\/[^"]+"/g, JSON.stringify(stub));
+        const registrar = path.join(dir, `registrar-${file}.mjs`);
+        fs.writeFileSync(registrar, code);
+        const { registerConfiguredCacheAdapters } = await import(registrar);
+        registerConfiguredCacheAdapters();
+      }
+      expect(log.map((handler: { label: string }) => handler.label)).toEqual([
+        "esm default export",
+        "cjs module exports",
+        "cjs default export",
+      ]);
+      expect(log[0].options).toMatchObject({ maxMemoryCacheSize: 1024, revalidatedTags: [] });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a cache.data adapter take the slot over next.config's cacheHandler", () => {
+    const code = generateCacheAdaptersModule(
+      { data: { adapter: "my-data-adapter" } },
+      { path: "/app/cache-handler.js" },
+    );
+    expect(code).toContain(`import __vinextDataAdapterFactory from "my-data-adapter";`);
+    expect(code).not.toContain("/app/cache-handler.js");
+  });
+
+  it("keeps the cdn adapter beside next.config's cacheHandler", () => {
+    const code = generateCacheAdaptersModule(
+      { cdn: { adapter: "my-cdn-adapter" } },
+      { path: "/app/cache-handler.js" },
+    );
+    expect(code).toContain(`import * as __vinextNextCacheHandlerModule from "/app/cache-handler.js";`);
+    expect(code).toContain(`import __vinextCdnAdapterFactory from "my-cdn-adapter";`);
+    expect(code).toContain(
+      "export function registerConfiguredCacheAdapters(env) {\n  __vinextRegisterNextConfigCacheHandler();",
+    );
+  });
+
   it("escapes adapter specifiers so absolute paths are safe", () => {
     // require.resolve() yields an absolute path which may contain characters
     // that must not break the generated import statement.

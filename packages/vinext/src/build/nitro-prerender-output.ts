@@ -45,6 +45,7 @@ export function createNitroPrerenderAssetsPlugin(manifestDir: string | undefined
     files["vinext-prerender.json"] = fs.readFileSync(manifestPath).toString("base64");
     const routesDir = path.join(manifestDir, "prerendered-routes");
     for (const file of listFiles(routesDir)) {
+      if (isPayloadCopy(routesDir, file)) continue;
       files[`prerendered-routes/${file}`] = fs
         .readFileSync(path.join(routesDir, file))
         .toString("base64");
@@ -104,6 +105,27 @@ function listFiles(dir: string, prefix = ""): string[] {
   });
 }
 
+const FULL_SEGMENT_FILE_SUFFIX = ".segments/_full.segment.rsc";
+
+/**
+ * Whether `file` is a `/_full` segment response that repeats its entry's
+ * payload byte for byte, as Next.js's collectSegmentData makes it
+ * (collect-segment-data.tsx): the entry's static shell payload for a Cache
+ * Components page, else its `.rsc`. It isn't shipped a second time; the seed
+ * restores it from that payload (server/seed-cache.ts readSegmentData).
+ */
+function isPayloadCopy(routesDir: string, file: string): boolean {
+  if (!file.endsWith(FULL_SEGMENT_FILE_SUFFIX)) return false;
+  const base = file.slice(0, -FULL_SEGMENT_FILE_SUFFIX.length);
+  const payloadFile = [`${base}.static-shell.rsc`, `${base}.rsc`]
+    .map((candidate) => path.join(routesDir, candidate))
+    .find((candidate) => fs.existsSync(candidate));
+  return (
+    payloadFile !== undefined &&
+    fs.readFileSync(path.join(routesDir, file)).equals(fs.readFileSync(payloadFile))
+  );
+}
+
 /**
  * Ship the build's prerender output with Nitro's server bundle.
  *
@@ -132,6 +154,7 @@ export function emitNitroPrerenderOutput(options: {
   emitAsset(`${NITRO_PRERENDER_OUTPUT_DIR}/vinext-prerender.json`, fs.readFileSync(manifestPath));
   const routesDir = path.join(manifestDir, "prerendered-routes");
   for (const file of listFiles(routesDir)) {
+    if (isPayloadCopy(routesDir, file)) continue;
     emitAsset(
       `${NITRO_PRERENDER_OUTPUT_DIR}/prerendered-routes/${file}`,
       fs.readFileSync(path.join(routesDir, file)),

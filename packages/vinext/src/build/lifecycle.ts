@@ -294,6 +294,33 @@ function removeBuildMetadata(dir: string, keepDir: string | null): void {
 
 type BuildPrerenderResult = PrerenderResult | null;
 
+/**
+ * Next.js's static-export warning about API routes and middleware
+ * (packages/next/src/export/index.ts:646-668, v16.4.6). `next build` with
+ * `output: "export"` runs exportApp with `buildExport: false`
+ * (build/index.ts:1079-1083), which warns when the build has an API route or
+ * a middleware/proxy, since neither runs on a static host. Returns null when
+ * there is nothing to warn about.
+ */
+export function staticExportServerFeaturesWarning(options: {
+  output: ResolvedNextConfig["output"];
+  hasMiddleware: boolean;
+  prerenderResult: BuildPrerenderResult | undefined;
+}): string | null {
+  if (options.output !== "export") return null;
+  const hasApiRoutes =
+    options.prerenderResult?.routes.some(
+      (route) => route.status === "skipped" && route.reason === "api",
+    ) ?? false;
+  if (!hasApiRoutes && !options.hasMiddleware) return null;
+  return (
+    "Statically exporting a Next.js application via `next export` disables API routes and middleware.\n" +
+    "This command is meant for static-only hosts, and is not necessary to make your application static.\n" +
+    "Pages in your application without server-side data dependencies will be automatically statically exported by `next build`, including pages powered by `getStaticProps`.\n" +
+    "Learn more: https://nextjs.org/docs/messages/api-routes-static-export"
+  );
+}
+
 /** The prerender phase a host ran before it packaged the server build. */
 type HostPrerender = { result: BuildPrerenderResult | undefined };
 
@@ -373,7 +400,8 @@ async function runBuildPrerender(
 async function finalizeBuild(
   builder: ViteBuilder,
   context: BuildLifecycleContext,
-  hostPrerender: HostPrerender | null = null,
+  hostPrerender: HostPrerender | null,
+  onCompiled: () => void,
 ): Promise<void> {
   if (context.hasAppDir && context.hasPagesDir && !context.skipHybridPagesBundle) {
     await withEnvironment(
@@ -391,6 +419,9 @@ async function finalizeBuild(
         ),
     );
   }
+  // Every bundle is written now, the hybrid Pages server included; static
+  // generation comes next, as in `next build`.
+  onCompiled();
 
   if (context.deferPostBuild) {
     return;
@@ -414,6 +445,15 @@ async function finalizeBuild(
   // the build metadata in `.vite/` private, and Next.js's `out/` has no such
   // files. Nothing reads them once the build is done. Files `public/.vite/`
   // copied in stay, as Next.js copies all of public/.
+  const staticExportWarning = staticExportServerFeaturesWarning({
+    output: context.nextConfig.output,
+    hasMiddleware:
+      context.traceRootEntries?.some((entry) => entry === "middleware" || entry === "proxy") ??
+      false,
+    prerenderResult,
+  });
+  if (staticExportWarning) console.warn(staticExportWarning);
+
   if (context.nextConfig.output === "export") {
     const clientOutDir = buildOutput.clientOutDir ?? path.join("dist", "client");
     const publicDir = builder.environments.client?.config.publicDir;
@@ -476,6 +516,17 @@ async function finalizeBuild(
   console.log("\n  Build complete.\n");
 }
 
+/**
+ * A compile duration in seconds as `next build` prints it, ported from
+ * `durationToString` in packages/next/src/build/duration-to-string.ts.
+ */
+export function formatCompileDuration(seconds: number): string {
+  if (seconds > 120) return `${(seconds / 60).toFixed(1)}min`;
+  if (seconds > 40) return `${seconds.toFixed(0)}s`;
+  if (seconds > 2) return `${seconds.toFixed(1)}s`;
+  return `${(seconds * 1000).toFixed(0)}ms`;
+}
+
 export function createBuildLifecyclePlugins(options: {
   createContext: () => BuildLifecycleContext;
   isEnabled: (builder: Pick<ViteBuilder, "config">) => boolean;
@@ -500,6 +551,17 @@ export function createBuildLifecyclePlugins(options: {
   let outputPrepared = false;
   // Set when the prerender phase ran before a host packaged the server.
   let hostPrerender: HostPrerender | null = null;
+  // `next build` logs "Compiled successfully in <duration>" once its bundles
+  // are written and before static generation (packages/next/src/build/index.ts,
+  // after turbopackBuild/webpackBuild). Deployments and the Next.js test suite
+  // read that line as the sign the build compiled.
+  let compileStartedAt: number | null = null;
+  const logCompiled = () => {
+    if (compileStartedAt === null) return;
+    const seconds = (performance.now() - compileStartedAt) / 1000;
+    compileStartedAt = null;
+    console.log(`  ✓ Compiled successfully in ${formatCompileDuration(seconds)}`);
+  };
   const createContext = (): BuildLifecycleContext => ({
     ...options.createContext(),
     deferPostBuild: options.shouldDeferPostBuild?.(),
@@ -528,6 +590,8 @@ export function createBuildLifecyclePlugins(options: {
         if (!options.isEnabled({ config })) return;
         const context = createContext();
         if (context.deferPostBuild) return;
+        // The host's own packaging is not compilation of the app.
+        logCompiled();
         const result = await runBuildPrerender(
           context,
           resolveServerBuildOutput(context, (name) => config.environments[name]),
@@ -560,7 +624,7 @@ export function createBuildLifecyclePlugins(options: {
         if (!options.isEnabled(builder)) return;
         const prerendered = hostPrerender;
         hostPrerender = null;
-        await finalizeBuild(builder, createContext(), prerendered);
+        await finalizeBuild(builder, createContext(), prerendered, logCompiled);
         options.onComplete?.();
       },
     },
@@ -590,7 +654,10 @@ export function createBuildLifecyclePlugins(options: {
       buildApp: {
         order: "pre",
         async handler(builder) {
-          if (!options.isEnabled(builder) || !options.shouldBuildPlainPages()) return;
+          if (!options.isEnabled(builder)) return;
+          // Ordered pre, this runs before Vite builds any environment.
+          compileStartedAt = performance.now();
+          if (!options.shouldBuildPlainPages()) return;
           for (const name of ["client", "ssr"]) {
             const environment = builder.environments[name];
             if (environment && !environment.isBuilt) await builder.build(environment);

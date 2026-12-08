@@ -72,8 +72,24 @@ async function encryptCaptures(referenceId: string, captures: unknown[]): Promis
       return id;
     }
   })();
-  const stream = renderToReadableStream(captures, { temporaryReferences });
+  // Like Next.js (app-render/encryption.ts `encryptActionBoundArgs`), a
+  // capture Flight can't serialize (a plain function, a class instance) fails
+  // the encryption with Flight's message, so the render using the function
+  // fails, and a prerender fails the build. The error is created before any
+  // await to keep the caller's stack; Flight's own stack is useless here.
+  const error = new Error();
+  let didCatchError = false;
+  const stream = renderToReadableStream(captures, {
+    temporaryReferences,
+    onError(cause: unknown) {
+      // Only the first error is reported, as Next.js does.
+      if (didCatchError) return;
+      didCatchError = true;
+      error.message = cause instanceof Error ? cause.message : String(cause);
+    },
+  });
   const bytes = await new Response(stream).arrayBuffer();
+  if (didCatchError) throw error;
   return encryptActionBoundArgs(
     JSON.stringify({
       version: 1,

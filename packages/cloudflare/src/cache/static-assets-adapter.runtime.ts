@@ -17,7 +17,11 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { getRequestContext, isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import type { StaticAssetsAdapterOptions } from "./static-assets-adapter.js";
 import {
+  FULL_SEGMENT_KEY,
+  PACKED_SEGMENTS_LENGTH_BYTES,
+  segmentAssetKey,
   STATIC_ASSET_CACHE_PATH,
+  type PackedSegmentsHeader,
   type StaticAssetCacheIndex,
   type StaticAssetCacheMetadata,
 } from "./static-assets-adapter.shared.js";
@@ -74,36 +78,42 @@ function isMetadata(value: unknown): value is StaticAssetCacheMetadata {
 }
 
 /**
- * Split an `rsc` entry's file into its payload and the segment responses the
- * build packed after it. Null when the ranges don't fit the file: the index
- * and the file disagree, so neither is trusted.
+ * Split a packed `rsc` entry's file into its payload and the segment
+ * responses the build packed after it ({@link PackedSegmentsHeader}). Null
+ * when the header can't be read or a range doesn't fit the file: the entry is
+ * corrupted, so none of it is trusted.
  */
 function unpackSegments(
   file: ArrayBuffer,
-  segments: StaticAssetCacheMetadata["segments"],
-): { rscData: ArrayBuffer; segmentData?: Record<string, ArrayBuffer> } | null {
-  if (segments === undefined) return { rscData: file };
+): { rscData: ArrayBuffer; segmentData: Record<string, ArrayBuffer> } | null {
+  if (file.byteLength < PACKED_SEGMENTS_LENGTH_BYTES) return null;
+  const headerByteLength = new DataView(file).getUint32(0);
+  const bodyStart = PACKED_SEGMENTS_LENGTH_BYTES + headerByteLength;
+  if (bodyStart > file.byteLength) return null;
+  let header: unknown;
+  try {
+    header = JSON.parse(
+      new TextDecoder().decode(new Uint8Array(file, PACKED_SEGMENTS_LENGTH_BYTES, headerByteLength)),
+    );
+  } catch {
+    return null;
+  }
+  const bodyByteLength = file.byteLength - bodyStart;
   const fits = (start: unknown, end: unknown): start is number =>
     Number.isSafeInteger(start) &&
     Number.isSafeInteger(end) &&
     (start as number) >= 0 &&
     (start as number) <= (end as number) &&
-    (end as number) <= file.byteLength;
-  if (
-    segments === null ||
-    typeof segments !== "object" ||
-    !fits(0, segments.rscByteLength) ||
-    segments.ranges === null ||
-    typeof segments.ranges !== "object"
-  ) {
-    return null;
-  }
+    (end as number) <= bodyByteLength;
+  if (header === null || typeof header !== "object") return null;
+  const { rscByteLength, ranges } = header as Partial<PackedSegmentsHeader>;
+  if (!fits(0, rscByteLength) || ranges === null || typeof ranges !== "object") return null;
   const segmentData: Record<string, ArrayBuffer> = {};
-  for (const [key, range] of Object.entries(segments.ranges)) {
+  for (const [key, range] of Object.entries(ranges)) {
     if (!Array.isArray(range) || !fits(range[0], range[1])) return null;
-    segmentData[key] = file.slice(range[0], range[1]);
+    segmentData[key] = file.slice(bodyStart + range[0], bodyStart + range[1]);
   }
-  return { rscData: file.slice(0, segments.rscByteLength), segmentData };
+  return { rscData: file.slice(bodyStart, bodyStart + rscByteLength!), segmentData };
 }
 
 async function readPostponed(response: Response | undefined): Promise<string | undefined> {
@@ -210,7 +220,9 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
         status: metadata.status,
       };
     } else if (metadata.kind === "rsc") {
-      const unpacked = unpackSegments(await bodyResponse.arrayBuffer(), metadata.segments);
+      const file = await bodyResponse.arrayBuffer();
+      const unpacked: { rscData: ArrayBuffer; segmentData?: Record<string, ArrayBuffer> } | null =
+        metadata.packedSegments === true ? unpackSegments(file) : { rscData: file };
       if (!unpacked) return null;
       value = {
         kind: "APP_PAGE",
@@ -219,6 +231,8 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
         headers: metadata.headers,
         postponed: undefined,
         ...(unpacked.segmentData ? { segmentData: unpacked.segmentData } : {}),
+        // Read one at a time with getSegment().
+        ...(metadata.segmentsApart === true ? { segmentDataStoredApart: true as const } : {}),
         prerendered: true,
         status: metadata.status,
       };
@@ -236,6 +250,32 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
       ...(metadata.cacheControl ? { cacheControl: metadata.cacheControl } : {}),
       value,
     };
+  }
+
+  /**
+   * One segment response of an `rsc` entry stored with `segmentsApart`: its
+   * own asset, or, for a `/_full` that is the payload, the entry's file. Null
+   * for an entry without them or a key it doesn't have (no such asset).
+   */
+  async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+    const id = await cacheAssetId(key);
+    const metadata: unknown = (await this.loadIndex())?.[id];
+    if (!isMetadata(metadata) || metadata.kind !== "rsc" || metadata.segmentsApart !== true) {
+      return null;
+    }
+    const assetName =
+      segmentKey === FULL_SEGMENT_KEY && metadata.fullIsPayload === true
+        ? `${id}.rsc`
+        : `${await cacheAssetId(segmentAssetKey(key, segmentKey))}.segment`;
+    const response = await this.assets.fetch(
+      `${assetReadOrigin()}${STATIC_ASSET_CACHE_PATH}/${assetName}`,
+    );
+    if (response.ok) return response.arrayBuffer();
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 404) return null;
+    throw new Error(
+      `[vinext] Static Assets cache: reading segment ${segmentKey} returned ${response.status}`,
+    );
   }
 
   async set(

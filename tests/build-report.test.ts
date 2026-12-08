@@ -687,9 +687,20 @@ describe("formatBuildReport", () => {
     expect(formatBuildReport(rows)).toContain("○");
   });
 
-  it("uses ◐ symbol for ISR routes", () => {
+  it("prints ISR routes with Next.js's static symbol, not ◐", () => {
+    // ◐ is Next.js's Partial Prerender (build/utils.ts getTreeViewSymbol).
     const rows = [{ pattern: "/blog", type: "isr" as const, revalidate: 60 }];
-    expect(formatBuildReport(rows)).toContain("◐");
+    expect(formatBuildReport(rows)).toContain("─ ○ /blog");
+    expect(formatBuildReport(rows)).not.toContain("◐");
+  });
+
+  it("uses ◐ symbol for partially prerendered routes", () => {
+    const rows = [{ pattern: "/:dyn", type: "ppr" as const }];
+    const out = formatBuildReport(rows);
+    expect(out).toContain("◐ /[dyn]");
+    expect(out).toContain(
+      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+    );
   });
 
   it("uses ƒ symbol for dynamic (SSR) routes", () => {
@@ -697,9 +708,10 @@ describe("formatBuildReport", () => {
     expect(formatBuildReport(rows)).toContain("ƒ");
   });
 
-  it("uses λ symbol for API routes", () => {
+  it("prints API routes as dynamic, like Next.js", () => {
     const rows = [{ pattern: "/api/hello", type: "api" as const }];
-    expect(formatBuildReport(rows)).toContain("λ");
+    expect(formatBuildReport(rows)).toContain("─ ƒ /api/hello");
+    expect(formatBuildReport(rows)).not.toContain("λ");
   });
 
   it("includes ISR revalidate interval in seconds", () => {
@@ -727,32 +739,31 @@ describe("formatBuildReport", () => {
     expect(out).toContain("─ ○ /");
   });
 
-  it("prints a legend line with only the types that appear", () => {
+  it("prints Next.js's legend rows for only the symbols that appear", () => {
     const rows = [
       { pattern: "/", type: "static" as const },
       { pattern: "/api/x", type: "api" as const },
     ];
     const out = formatBuildReport(rows);
-    expect(out).toContain("○ Static");
-    expect(out).toContain("λ API");
-    // ISR and Dynamic not in legend since no such rows
-    expect(out).not.toContain("◐ ISR");
-    expect(out).not.toContain("ƒ Dynamic");
+    expect(out).toContain("○  (Static)   prerendered as static content");
+    expect(out).toContain("ƒ  (Dynamic)  server-rendered on demand");
+    expect(out).not.toContain("(SSG)");
+    expect(out).not.toContain("(Partial Prerender)");
   });
 
-  it("sorts legend entries alphabetically by label", () => {
+  it("orders the legend as Next.js does: Static, SSG, Partial Prerender, Dynamic", () => {
     const rows = [
       { pattern: "/", type: "static" as const },
       { pattern: "/blog", type: "isr" as const, revalidate: 60 },
       { pattern: "/dash", type: "ssr" as const },
-      { pattern: "/api/x", type: "api" as const },
+      { pattern: "/docs/:slug", type: "static" as const, prerenderedPaths: ["/docs/a"] },
+      { pattern: "/shell/:id", type: "ppr" as const },
     ];
     const out = formatBuildReport(rows);
-    const legendLine = out.split("\n").find((l) => l.includes("○") && l.includes("λ")) ?? "";
-    // Alphabetical: API, Dynamic, ISR, Static
-    expect(legendLine.indexOf("API")).toBeLessThan(legendLine.indexOf("Dynamic"));
-    expect(legendLine.indexOf("Dynamic")).toBeLessThan(legendLine.indexOf("ISR"));
-    expect(legendLine.indexOf("ISR")).toBeLessThan(legendLine.indexOf("Static"));
+    const legend = out.split("\n").filter((line) => /^ {2}[○●◐ƒ] {2}\(/.test(line));
+    expect(legend.map((line) => line.trim().slice(0, 1))).toEqual(["○", "●", "◐", "ƒ"]);
+    expect(out).toContain("(uses generateStaticParams)");
+    expect(formatBuildReport(rows, "pages")).toContain("(uses getStaticProps)");
   });
 
   it("does not print unknown note when no unknown routes", () => {
@@ -766,7 +777,7 @@ describe("formatBuildReport", () => {
       { pattern: "/about", type: "unknown" as const },
     ];
     const out = formatBuildReport(rows);
-    expect(out).toContain("? Unknown");
+    expect(out).toContain("?  (Unknown)");
     expect(out).toContain("could not be classified");
     expect(out).toContain("future release");
   });
@@ -780,14 +791,16 @@ describe("formatBuildReport", () => {
       { pattern: "/dashboard", type: "ssr" as const },
     ];
     const out = formatBuildReport(rows, "pages");
-    expect(out).toContain("Route (pages)");
-    expect(out).toContain("┌ ○ /");
-    expect(out).toContain("├ λ /api/posts");
-    expect(out).toContain("├ ◐ /blog/:slug");
-    expect(out).toContain("60s");
-    expect(out).toContain("└ ƒ /dashboard");
-    // Legend is alphabetical: API, Dynamic, ISR, Static
-    expect(out).toContain("λ API  ƒ Dynamic  ◐ ISR  ○ Static");
+    expect(out.split("\n").map((line) => line.trimEnd())).toEqual([
+      "  Route (pages)",
+      "  ┌ ○ /",
+      "  ├ ƒ /api/posts",
+      "  ├ ○ /blog/[slug]  (60s)",
+      "  └ ƒ /dashboard",
+      "",
+      "  ○  (Static)   prerendered as static content",
+      "  ƒ  (Dynamic)  server-rendered on demand",
+    ]);
   });
 });
 
@@ -1047,6 +1060,55 @@ describe("buildReportRows with prerender details", () => {
       prerenderedPaths: ["/blog/a", "/blog/b"],
     });
   });
+
+  it("reports a route whose Cache Components shell postponed as a partial prerender", async () => {
+    // test/e2e/app-dir/cache-components-errors/module-scope.test.ts expects
+    // "◐ /[dyn]" for a dynamic route without generateStaticParams, whose
+    // fallback shell postpones, and "○" for the static pages beside it.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": "export default function Root({ children }) { return children; }",
+      "server/page.tsx": "export default function Server() { return null; }",
+      "[dyn]/page.tsx": "export default function Dyn() { return null; }",
+      "partial/page.tsx": "export default function Partial() { return null; }",
+    });
+    const rows = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [
+          {
+            route: "/server",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "app",
+          },
+          {
+            route: "/:dyn",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "app",
+            path: "/[dyn]",
+            fallback: true,
+          },
+          {
+            route: "/partial",
+            status: "skipped",
+            reason: "dynamic",
+            postponedShell: {} as never,
+          },
+        ],
+      },
+    });
+    const typeOf = (pattern: string) => rows.find((row) => row.pattern === pattern)?.type;
+
+    expect(typeOf("/server")).toBe("static");
+    expect(typeOf("/:dyn")).toBe("ppr");
+    expect(typeOf("/partial")).toBe("ppr");
+    const out = formatBuildReport(rows);
+    expect(out).toContain("○ /server");
+    expect(out).toContain("◐ /[dyn]");
+  });
 });
 
 describe("formatBuildReport with generated paths", () => {
@@ -1064,18 +1126,19 @@ describe("formatBuildReport with generated paths", () => {
     expect(out.split("\n").map((line) => line.trimEnd())).toEqual([
       "  Route (app)",
       "  ┌ ○ /",
-      "  ├ ● /blog/:slug",
+      "  ├ ● /blog/[slug]",
       "  │ ├ /blog/a",
       "  │ ├ /blog/b",
       "  │ ├ /blog/c",
       "  │ └ [+2 more paths]",
-      "  └ ● /docs/:slug",
+      "  └ ● /docs/[slug]",
       "    ├ /a",
       "    ├ /b",
       "    ├ /c",
       "    └ /d",
       "",
-      "  ● SSG  ○ Static",
+      "  ○  (Static)  prerendered as static content",
+      "  ●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
     ]);
   });
 });

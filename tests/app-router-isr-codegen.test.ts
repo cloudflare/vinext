@@ -259,6 +259,9 @@ describe("generateRscEntry ISR code generation", () => {
     expect(code).toContain("return __isrHtmlKey(pathname)");
     expect(code).toContain("buildAppPageRscKey(pathname)");
     expect(code).toContain("return __isrRscKey(pathname)");
+    // The static shell is read under the runtime's build id, so it's seeded under it.
+    expect(code).toContain("buildAppPageStaticShellKey(pathname)");
+    expect(code).toContain("return __isrStaticShellRscKey(pathname)");
     expect(code).toContain("buildAppPageFallbackShellKey(pathname, suffix)");
     expect(code).toContain("return __isrFallbackShellKey(pathname, suffix)");
     expect(code).toContain("writeAppPageEntry(key, data, metadata)");

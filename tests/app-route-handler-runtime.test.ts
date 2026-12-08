@@ -7,6 +7,7 @@ import {
   markKnownDynamicAppRoute,
 } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import { NextRequest, NextURL } from "../packages/vinext/src/shims/server.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 
 describe("app route handler runtime helpers", () => {
   it("collects exported route handler methods and auto-adds HEAD for GET", () => {
@@ -36,6 +37,41 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.request.headers.get("x-test-ping")).toBe("pong");
     expect(tracked.didAccessDynamicRequest()).toBe(true);
     expect(accesses).toEqual(["request.headers"]);
+  });
+
+  // Next.js's static generation without Cache Components stops a handler at
+  // the first tracked read with a DynamicServerError, which the handler may
+  // catch (packages/next/src/server/route-modules/app-route/module.ts,
+  // trackDynamic; test/e2e/app-dir/dynamic-data).
+  it("throws a DynamicServerError at a tracked read during legacy static generation", () => {
+    const accesses: string[] = [];
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/routes/url"), {
+      routePattern: "/routes/url",
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
+
+    const read = (property: () => unknown) =>
+      workUnitAsyncStorage.run({ type: "prerender-legacy" }, () => {
+        try {
+          property();
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return null;
+      });
+    expect(read(() => tracked.request.url)).toBe(
+      "Dynamic server usage: Route /routes/url couldn't be rendered statically because it used `request.url`. See more info here: https://nextjs.org/docs/messages/dynamic-server-error",
+    );
+    expect(read(() => tracked.request.nextUrl.toString())).toContain("`nextUrl.toString`");
+    // vinext's host-derived reads mark the route dynamic without stopping it.
+    expect(read(() => tracked.request.nextUrl.hostname)).toBeNull();
+    expect(accesses).toEqual(["request.url", "nextUrl.toString", "nextUrl.hostname"]);
+    expect(tracked.didAccessDynamicRequest()).toBe(true);
+
+    // A request render only records the read.
+    expect(tracked.request.url).toBe("https://example.com/routes/url");
   });
 
   // Next.js hands a `force-dynamic` handler the NextRequest itself; only the

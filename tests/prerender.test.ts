@@ -40,6 +40,7 @@ import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/s
 import {
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SEGMENT_DATA_PATH,
@@ -53,6 +54,7 @@ import {
   getOutputPath,
   getRscOutputPath,
   getSegmentOutputPath,
+  getStaticExportSegmentOutputPath,
   getStaticShellRscOutputPath,
 } from "../packages/vinext/src/utils/prerender-output-paths.js";
 
@@ -74,22 +76,29 @@ function findRoute(
 }
 
 /**
- * Start a stand-in prerender server. Unless the test answers it itself, its
- * segment data collection endpoint answers 404, as the real server does for a
- * path with no segment data, so a test about something else never sees it.
+ * Start a stand-in prerender server. Unless the test answers them itself, its
+ * segment data and prefetch hint collection endpoints answer 404, as the real
+ * server does for a path with none, so a test about something else never
+ * sees them.
  */
-function listen(server: Server, options: { answersSegmentData?: boolean } = {}): Promise<number> {
-  if (!options.answersSegmentData) {
+function listen(
+  server: Server,
+  options: { answersSegmentData?: boolean; answersPrefetchHints?: boolean } = {},
+): Promise<number> {
+  const unanswered = new Set<string>();
+  if (!options.answersSegmentData) unanswered.add(VINEXT_PRERENDER_SEGMENT_DATA_PATH);
+  if (!options.answersPrefetchHints) unanswered.add(VINEXT_PRERENDER_PREFETCH_HINTS_PATH);
+  if (unanswered.size > 0) {
     const handlers = server.listeners("request") as Array<
       (req: IncomingMessage, res: ServerResponse) => void
     >;
     server.removeAllListeners("request");
     server.on("request", (req: IncomingMessage, res: ServerResponse) => {
       const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH) {
+      if (unanswered.has(pathname)) {
         req.resume();
         res.statusCode = 404;
-        res.end("no segment data");
+        res.end("no matching route");
         return;
       }
       for (const handler of handlers) handler(req, res);
@@ -2959,6 +2968,92 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
     }
   });
 
+  // Ported from Next.js test/e2e/app-dir/ppr-missing-root-params (single and
+  // nested), v16.4.6: under partial prerendering a root param has no fallback
+  // shell, so generateStaticParams must give it a value
+  // (build/static-paths/app.ts validateParams).
+  it("fails a Cache Components route whose generators leave a root param out", async () => {
+    const root = tmpDir("vinext-prerender-missing-root-params-");
+    const outDir = path.join(root, "out");
+    const files: Record<string, string> = {
+      "app/[lang]/layout.tsx":
+        "export default function Root({ children }) { return <html><body>{children}</body></html>; }\n",
+      "app/[lang]/page.tsx": "export default function Page() { return null; }\n",
+      "app/[lang]/blog/[slug]/page.tsx":
+        "export async function generateStaticParams() { return [{ slug: 'hello-world' }]; }\nexport default function Page() { return null; }\n",
+    };
+    for (const [file, source] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), source);
+    }
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/__vinext/prerender/static-params") {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          url.searchParams.get("pattern") === "/:lang/blog/:slug"
+            ? JSON.stringify([{ slug: "hello-world" }])
+            : "null",
+        );
+        return;
+      }
+      res.statusCode = 500;
+      res.end("a route missing its root params should not render at build time");
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = await appRouter(path.join(root, "app"));
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config: await resolveNextConfig({ cacheComponents: true }),
+        _prodServer: { port },
+      });
+
+      expect(result.routes).toContainEqual({
+        route: "/:lang",
+        status: "error",
+        error:
+          "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang], please provide at least one value.",
+        fatal: true,
+      });
+      expect(result.routes).toContainEqual({
+        route: "/:lang/blog/:slug",
+        status: "error",
+        error:
+          "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang]/blog/[slug], please provide at least one value.",
+        fatal: true,
+      });
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("names every missing root param", async () => {
+    const { createMissingRootParamsError } = await import(
+      "../packages/vinext/src/build/prerender.js"
+    );
+    expect(
+      createMissingRootParamsError("/[lang]/[region]", ["lang", "region"], [{ lang: "en" }])
+        ?.message,
+    ).toBe(
+      "Required root params (lang, region) were not provided in generateStaticParams for /[lang]/[region], please provide at least one value for each.",
+    );
+    expect(
+      createMissingRootParamsError("/[lang]/[region]", ["lang", "region"], [
+        { lang: "en", region: "us" },
+      ]),
+    ).toBeNull();
+  });
+
   // Next.js never runs a force-dynamic (or revalidate = 0) page during the
   // build, even when generateStaticParams() lists paths for it: static
   // generation bails out before the page component is rendered. The params
@@ -3893,6 +3988,7 @@ describe("prerenderApp — prefetch hint collection", () => {
     cacheControl: string;
     cacheTags?: string;
     hintsStatus: number;
+    prefetchInlining?: boolean;
   }) {
     const root = tmpDir("vinext-prerender-prefetch-hints-");
     const outDir = path.join(root, "out");
@@ -3941,7 +4037,7 @@ describe("prerenderApp — prefetch hint collection", () => {
       );
     });
 
-    const port = await listen(server);
+    const port = await listen(server, { answersPrefetchHints: true });
     try {
       const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
       const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
@@ -3949,7 +4045,7 @@ describe("prerenderApp — prefetch hint collection", () => {
       const routes = await appRouter(appDir);
       const config = await resolveNextConfig({
         cacheComponents: true,
-        experimental: { prefetchInlining: true },
+        experimental: { prefetchInlining: options.prefetchInlining ?? true },
       });
       const result = await prerenderApp({
         mode: "default",
@@ -3993,6 +4089,20 @@ describe("prerenderApp — prefetch hint collection", () => {
     expect(hintRequests).toHaveLength(1);
     expect(route).toMatchObject({ route: "/", status: "rendered" });
     expect(route).not.toHaveProperty("prefetchHints");
+  });
+
+  // Next.js builds a hint tree for every prerendered route; without inlining
+  // it carries the base hints only (collect-segment-data.tsx, `inlining === false`).
+  it("collects the route's hint tree with prefetchInlining off too", async () => {
+    const { hintRequests, route } = await prerenderRootPage({
+      cacheControl: "s-maxage=31536000",
+      hintsStatus: 200,
+      prefetchInlining: false,
+    });
+
+    expect(hintRequests).toHaveLength(1);
+    expect(new URLSearchParams(hintRequests[0].search).get("pattern")).toBe("/");
+    expect(route).toMatchObject({ route: "/", status: "rendered", prefetchHints: HINT_TREE });
   });
 
   it("skips an ordinary dynamic route without invoking the collector", async () => {
@@ -4071,6 +4181,9 @@ describe("prerenderApp — per-segment prefetch output", () => {
     segmentBody?: unknown;
     /** Answer the endpoint with a page instead of its JSON. */
     segmentHtml?: string;
+    /** The route's prefetch hint tree; without it, hint collection answers 404. */
+    hintTree?: unknown;
+    mode?: "default" | "export";
   }) {
     const root = tmpDir("vinext-prerender-segments-");
     const outDir = path.join(root, "out");
@@ -4106,6 +4219,12 @@ describe("prerenderApp — per-segment prefetch output", () => {
         });
         return;
       }
+      if (url.pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH) {
+        req.resume();
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(options.hintTree));
+        return;
+      }
       if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
@@ -4122,19 +4241,23 @@ describe("prerenderApp — per-segment prefetch output", () => {
       );
     });
 
-    const port = await listen(server, { answersSegmentData: true });
+    const port = await listen(server, {
+      answersSegmentData: true,
+      answersPrefetchHints: options.hintTree !== undefined,
+    });
     try {
       const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
       const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
       const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
       const routes = await appRouter(appDir);
-      // Hint collection is another endpoint, covered above.
+      // Hint collection is another endpoint, covered above; here only the
+      // segment answer's ShouldAttemptStaticShell bit on its tree is.
       const config = await resolveNextConfig({
         cacheComponents: options.cacheComponents,
         experimental: { prefetchInlining: false },
       });
       const result = await prerenderApp({
-        mode: "default",
+        mode: options.mode ?? "default",
         rscBundlePath: path.join(root, "dist", "server", "index.js"),
         routes,
         outDir,
@@ -4267,6 +4390,60 @@ describe("prerenderApp — per-segment prefetch output", () => {
     }
   });
 
+  // Next.js puts the page-global ShouldAttemptStaticShell hint on every node
+  // of the route's tree (collect-segment-data.tsx, `baseHints`).
+  describe("the ShouldAttemptStaticShell hint", () => {
+    const HINT_TREE = {
+      name: "",
+      param: null,
+      prefetchHints: 64,
+      slots: { children: { name: "__PAGE__", param: null, prefetchHints: 0, slots: null } },
+    };
+    const shellAnswer = (shouldAttemptStaticShell: boolean) => ({
+      entry: "static-shell",
+      value: { rscData: b64("shell"), segmentData: { "/_tree": b64("tree") } },
+      cacheControl: { revalidate: false },
+      tags: [],
+      shouldAttemptStaticShell,
+    });
+
+    it("goes on every node of the route's hint tree when the segment answer reports it", async () => {
+      const result = await prerenderWithSegments({
+        cacheComponents: true,
+        segmentStatus: 200,
+        segmentBody: shellAnswer(true),
+        hintTree: HINT_TREE,
+      });
+      try {
+        const { PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL: bit } =
+          await import("../packages/vinext/src/server/app-route-tree-prefetch.js");
+        expect(result.route).toMatchObject({
+          status: "rendered",
+          prefetchHints: {
+            prefetchHints: 64 | bit,
+            slots: { children: { prefetchHints: bit, slots: null } },
+          },
+        });
+      } finally {
+        result.cleanup();
+      }
+    });
+
+    it("leaves the tree as collected when the segment answer does not", async () => {
+      const result = await prerenderWithSegments({
+        cacheComponents: true,
+        segmentStatus: 200,
+        segmentBody: shellAnswer(false),
+        hintTree: HINT_TREE,
+      });
+      try {
+        expect(result.route).toMatchObject({ status: "rendered", prefetchHints: HINT_TREE });
+      } finally {
+        result.cleanup();
+      }
+    });
+  });
+
   // A server that answers the endpoint with anything but its JSON is broken,
   // and fails the path like any other prerender failure.
   it("fails the path when the server answers segment data collection with a page", async () => {
@@ -4308,6 +4485,53 @@ describe("prerenderApp — per-segment prefetch output", () => {
     expect(() => getSegmentOutputPath("/a", "/../b")).toThrow(/mismatch/);
     expect(getStaticShellRscOutputPath("/")).toBe("index.static-shell.rsc");
     expect(getStaticShellRscOutputPath("/index")).toBe("index/index.static-shell.rsc");
+  });
+
+  // Next.js's export (export/index.ts, convertSegmentPathToStaticExportFilename)
+  // and the URL its client requests (segment-cache/cache.ts,
+  // addSegmentPathToUrlInOutputExportMode).
+  it("names an export's segment files after the URL its client requests", () => {
+    expect(getStaticExportSegmentOutputPath("/", "/_tree")).toBe("__next._tree.txt");
+    expect(getStaticExportSegmentOutputPath("/blog/a/", "/$d$slug/__PAGE__")).toBe(
+      "blog/a/__next.$d$slug.__PAGE__.txt",
+    );
+    expect(getStaticExportSegmentOutputPath("/index", "/_index")).toBe("index/__next._index.txt");
+    expect(() => getStaticExportSegmentOutputPath("/a/..", "/_tree")).toThrow(/mismatch/);
+  });
+
+  it("leaves out, without failing the path, segments whose file name is too long", async () => {
+    const longKey = `/${"a".repeat(250)}`;
+    const result = await prerenderWithSegments({
+      cacheComponents: false,
+      segmentStatus: 200,
+      segmentBody: { entry: "rsc", segmentData: { "/_tree": b64("tree"), [longKey]: b64("x") } },
+    });
+    try {
+      expect(result.route).toMatchObject({ status: "rendered" });
+      expect(result.route).not.toHaveProperty("segments");
+      // All or none: the short one isn't written alone.
+      expect(result.files.some((file) => file.includes(".segments"))).toBe(false);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("writes an export's segments where its client requests them, and lists none", async () => {
+    const result = await prerenderWithSegments({
+      cacheComponents: false,
+      mode: "export",
+      segmentStatus: 200,
+      segmentBody: { entry: "rsc", segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") } },
+    });
+    try {
+      expect(result.read("__next._tree.txt")).toBe("tree");
+      expect(result.read("__next.__PAGE__.txt")).toBe("page");
+      expect(result.files.some((file) => file.includes(".segments"))).toBe(false);
+      expect(result.route).toMatchObject({ status: "rendered" });
+      expect(result.route).not.toHaveProperty("segments");
+    } finally {
+      result.cleanup();
+    }
   });
 
   it("writes each path's segment listing into the prerender index", () => {

@@ -400,6 +400,9 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  // Asks a page for its static shell entry; only the prerender's own internal
+  // request carries it (app-rsc-handler.ts re-attaches it there).
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_LINK_HEADER,
   VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,

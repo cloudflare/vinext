@@ -1727,6 +1727,65 @@ describe("app page route wiring helpers", () => {
     expect(html.indexOf('data-slot-layout="nested"')).toBeLessThan(html.indexOf("data-slot-page"));
   });
 
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+  // ("keeps a complete nested parallel route matcher"): @outer/layout gets
+  // @outer/@inner/specific beside @outer/specific at /nested-parallel/specific.
+  it("renders the slots of a parallel slot's own layout", async () => {
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        { "data-slot-layout": "outer" },
+        readChildren(props.children),
+        createElement("section", { "data-nested-slot": "inner" }, readChildren(props.inner)),
+      );
+    }
+    const InnerPage = () => createElement("p", null, "nested inner specific page");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["specific"],
+        slots: {
+          outer: {
+            configLayoutPageSlots: [],
+            configLayoutSlotModules: [null, null, null, null, null, { default: InnerPage }],
+            configLayoutSlots: [{ isDefault: false, layoutIndex: -1, name: "inner", segmentCount: 1 }],
+            configLayoutTreePositions: [],
+            configLayouts: [],
+            default: null,
+            error: null,
+            layout: { default: OuterLayout },
+            layoutIndex: 0,
+            loading: null,
+            name: "outer",
+            page: { default: SlotPage },
+            routeSegments: ["specific"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/specific",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/specific");
+    expect(html).toContain(
+      '<section data-nested-slot="inner"><p>nested inner specific page</p></section>',
+    );
+    expect(html.indexOf('data-slot-layout="outer"')).toBeLessThan(html.indexOf("data-slot-page"));
+  });
+
   // Issue #4810: the RSC payload carries the route's server-component font
   // rules, for the browser to add after a client navigation. The element
   // renders nothing on the server, so the document is unchanged.

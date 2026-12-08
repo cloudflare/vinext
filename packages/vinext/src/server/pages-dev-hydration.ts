@@ -65,7 +65,6 @@ export function createPagesDevHydrationScript(options: PagesDevHydrationOptions)
     : "";
   const createElement = options.appModuleSource
     ? `
-  const appModule = await import(${safeJsonStringify(options.appModuleSource)});
   const AppComponent = appModule.default;
   window.__VINEXT_APP__ = AppComponent;
   const appRouter = ${options.forceRouterReady ? "{ ...Router, isReady: true }" : "Router"};
@@ -127,6 +126,10 @@ async function hydrate() {
     };
   }
 
+  // _app loads before the page, as Next.js's hydrate() awaits the /_app
+  // entrypoint before the page's (client/index.tsx:836-891): each module's
+  // CSS is inserted when it evaluates, so the order decides CSS precedence.
+  ${options.appModuleSource ? `const appModule = await import(${safeJsonStringify(options.appModuleSource)});` : ""}
   const pageModule = await import(${safeJsonStringify(options.pageModuleSource)});
   const PageComponent = pageModule.default;
   let element;

@@ -45,6 +45,12 @@ import renamed from "./sample.renamed";
 import Logo from "./logo.svg";
 // @ts-expect-error -- module made by a loader
 import note from "./note.mdx";
+// @ts-expect-error -- data URL made a module by a contentType rule
+import textData from "data:text/plain,Hello World";
+// @ts-expect-error -- data URL made a module by a contentType rule
+import jsData from 'data:text/javascript,export default "Hello JS"';
+// @ts-expect-error -- data URL made a module by a contentType rule
+import imageData from "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 export default function Page() {
   return (
@@ -80,6 +86,9 @@ export default function Page() {
       <p id="json-named">{settingsName}</p>
       <p id="json-type">{JSON.stringify(site)}</p>
       <p id="json-type-named">{siteName}</p>
+      <p id="data-text">{textData}</p>
+      <p id="data-js">{jsData}</p>
+      <p id="data-image">{imageData}</p>
       <p className="tinted">tinted</p>
     </main>
   );

@@ -36,6 +36,7 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { assertValidRevalidate } from "./internal/validate-revalidate.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import {
   createPprFallbackShellSuspensePromise,
@@ -933,6 +934,9 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
   const fixedKey = JSON.stringify([fn.toString(), keyParts ?? null]);
   const tags = encodeCacheTags(options?.tags ?? []);
+  // Like Next.js, an invalid `revalidate` fails where unstable_cache() is
+  // called, naming the callback.
+  assertValidRevalidate(options?.revalidate, `unstable_cache ${fn.name || fn.toString()}`);
   const revalidateSeconds = options?.revalidate;
 
   const cachedFn = async (...args: Parameters<T>) => {

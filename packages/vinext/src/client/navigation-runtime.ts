@@ -113,6 +113,12 @@ export type NavigationRuntimeFunctions = {
   queueRefresh?: (refresh: () => void) => boolean;
   preparePrefetchResponse?: (response: Response) => Promise<unknown>;
   /**
+   * Decodes a Flight response as it is, for the segment cache's `/_tree` and
+   * segment bodies, which aren't elements maps. Rejects another deployment's
+   * payload, as preparePrefetchResponse does.
+   */
+  decodeFlightResponse?: (response: Response) => Promise<unknown>;
+  /**
    * The visited (BFCache) response a full prefetch can be fulfilled from, and
    * until when a navigation would still reuse it (null if it wouldn't).
    */
@@ -206,6 +212,7 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "notifyLinkNavigationStart")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "pingVisibleLinks")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "preparePrefetchResponse")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "decodeFlightResponse")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "queueRefresh")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitShallowUrlUpdate")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "readVisitedResponseForFullPrefetch")) &&

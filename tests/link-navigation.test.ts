@@ -4283,7 +4283,7 @@ describe("Link prefetch scheduling", () => {
       const fullHeaders = fullFetchInit?.headers as Headers | undefined;
       expect(fullHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBeNull();
       expect(fullHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(fullHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/__PAGE__");
+      expect(fullHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_full");
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();
@@ -4347,9 +4347,12 @@ describe("Link prefetch scheduling", () => {
       );
       expect(shellHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
 
-      const { readPrefetchedRouteTree } =
-        await import("../packages/vinext/src/shims/internal/app-prefetched-route-tree.js");
-      expect(readPrefetchedRouteTree("/shared/a/b/c")).toEqual(tree);
+      // The tree lives on the segment cache's route entry for the URL.
+      const { readRouteEntry } =
+        await import("../packages/vinext/src/shims/internal/app-segment-cache.js");
+      expect(readRouteEntry({ nextUrl: null, pathname: "/shared/a/b/c", search: "" })?.tree).toEqual(
+        tree,
+      );
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();

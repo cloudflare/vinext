@@ -123,6 +123,34 @@ export async function isrGetFallbackShell(
 }
 
 /**
+ * One segment response of an entry {@link isrGet} returned marked
+ * `segmentDataStoredApart`, read from the same source: its bytes, or null
+ * when the entry has no such segment. Throws when the read fails.
+ */
+export async function isrGetSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+  const adapter = getCdnCacheAdapter();
+  return adapter.getSegment ? adapter.getSegment(key, segmentKey) : null;
+}
+
+/**
+ * One segment response of a shell {@link isrGetFallbackShell} returned marked
+ * `segmentDataStoredApart`, asked of the sources in the order the shell was
+ * read from: the data cache, then the adapter that packages the build's
+ * shells. Null when neither has it; throws when a read fails.
+ */
+export async function isrGetFallbackShellSegment(
+  key: string,
+  segmentKey: string,
+): Promise<ArrayBuffer | null> {
+  const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  const handler = getDataCacheHandler();
+  const stored = handler.getSegment ? await handler.getSegment(key, segmentKey) : null;
+  if (stored || isrGetReadsFallbackShells()) return stored;
+  const packaged = getExplicitCdnCacheAdapter();
+  return packaged?.getSegment ? packaged.getSegment(key, segmentKey) : null;
+}
+
+/**
  * Which of its page's parts a path's own shell is stored under: the document,
  * or the RSC payload, beside which it holds the values the shell was built
  * with. Data cache handlers receive it as the `appPageShellPart` context

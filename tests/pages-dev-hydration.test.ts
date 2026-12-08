@@ -47,6 +47,11 @@ describe("createPagesDevHydrationScript", () => {
       script.indexOf('const appModule = await import("/pages/_app.tsx");'),
     );
     expect(preloadReadyIndex).toBeLessThan(script.indexOf("hydrateRoot("));
+    // _app loads before the page, as in Next.js's hydrate()
+    // (client/index.tsx:836), so _app's CSS is inserted first.
+    expect(script.indexOf('const appModule = await import("/pages/_app.tsx");')).toBeLessThan(
+      script.indexOf('const pageModule = await import("/pages/index.tsx");'),
+    );
   });
 
   it("generates the forced-ready error hydration entry", () => {

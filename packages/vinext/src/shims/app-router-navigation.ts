@@ -144,7 +144,16 @@ import {
   scheduleAppPrefetchFetch,
   waitForAppPrefetchUnlessHeldByRevalidationCooldown,
 } from "./internal/app-prefetch-fetch-queue.js";
-import { rememberPrefetchedRouteTree } from "./internal/app-prefetched-route-tree.js";
+import { clearSegmentCache, getSegmentCache } from "./internal/app-segment-cache.js";
+import { enterNavigatorOperation } from "./internal/app-router-queue.js";
+import { createSegmentRequestUrl } from "./internal/app-segment-fetch.js";
+import {
+  assembleSegmentCacheNavigation,
+  createSegmentCacheSnapshotFields,
+  prefetchRouteSegmentsAfterTree,
+  SEGMENT_CACHE_SERVED_STATUS,
+  writeCommittedPayloadIntoSegmentCache,
+} from "./internal/app-segment-navigation.js";
 
 const HAS_PAGES_ROUTER = process.env.__VINEXT_HAS_PAGES_ROUTER !== "false";
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
@@ -477,9 +486,8 @@ export function applyPrefetchRequestKindHeaders(
  * without a runtime hint sends a static request first, and only when its
  * response reports a hole for request data (`needsRuntimeRequest`) does it
  * send the runtime shell request, serially, never raced. `fetchRuntime`
- * sends that request; `onNeedsRuntime` records the hint, so later App Shell
- * prefetches of the route go straight to it, as Next.js's
- * `ShouldAttemptStaticShell` hint steers them.
+ * sends that request. A route whose tree has `ShouldAttemptStaticShell`
+ * unset skips the static attempt (the prefetch policy reads the bit).
  *
  * A navigation can't promote the runtime request through this promise, so
  * it's marked gated (see markGatedAppPrefetchFetch).
@@ -487,14 +495,12 @@ export function applyPrefetchRequestKindHeaders(
 export function fetchAppShellWithRuntimeFallback(
   staticFetch: Promise<Response>,
   fetchRuntime: () => Promise<Response>,
-  onNeedsRuntime: () => void,
 ): Promise<Response> {
   return markGatedAppPrefetchFetch(
     staticFetch.then((response) => {
       if (!response.ok || response.headers.get(VINEXT_NEEDS_RUNTIME_REQUEST_HEADER) !== "1") {
         return response;
       }
-      onNeedsRuntime();
       // The static attempt is dropped: the runtime shell is a superset of it.
       releaseAppPrefetchFetchSlot(response);
       void response.body?.cancel().catch(() => {});
@@ -706,6 +712,21 @@ export function resolvePrefetchCacheEntryMountedSlotsHeader(
 ): string | null {
   if (entry.mountedSlotsHeader !== undefined) return entry.mountedSlotsHeader;
   return entry.snapshot?.mountedSlotsHeader ?? null;
+}
+
+/** The route params a response named (`X-Vinext-Params`), or null. */
+function readSnapshotParams(
+  snapshot: CachedRscResponse,
+): Record<string, string | string[]> | null {
+  if (!snapshot.paramsHeader) return null;
+  try {
+    const params: unknown = JSON.parse(decodeURIComponent(snapshot.paramsHeader));
+    return typeof params === "object" && params !== null && !Array.isArray(params)
+      ? (params as Record<string, string | string[]>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeRscCacheLookupUrl(rscUrl: string): string | null {
@@ -1318,80 +1339,58 @@ export function peekStaticShellPrefetchForNavigation(
 }
 
 /**
- * Seed a static-shell prefetch of `rscUrl` from a settled, fresh shell
- * prefetched for another URL, when `resolveSnapshot` returns that shell for
- * this URL. Like Next.js's segment cache, a shell is reused for any params its
- * render didn't read (`varyParams`), so the prefetch needs no request. A
- * complete shell is the whole page, so a navigation consumes it.
+ * Seed a prefetch of `rscUrl` from the segment cache, when it holds every
+ * segment of the URL's route (design §4.4): Next.js's segment cache serves a
+ * URL from segments prefetched for other URLs that agree with it on the
+ * params each read (`varyParams`), so neither the prefetch nor the navigation
+ * needs a request. Only the whole page seeds: a partial assembly stays in the
+ * segment cache, where a navigation reads it directly as the static shell it
+ * shows while the page renders (`assembleSegmentCacheNavigation`), and a
+ * prefetch fetches the segments it lacks. The prefetch buffer never holds a
+ * second copy of a route served per segment.
  */
-export function seedStaticShellPrefetchFromVaryingShell(
+export function seedPrefetchFromSegmentCache(
   rscUrl: string,
   interceptionContext: string | null,
   mountedSlotsHeader: string | null,
-  resolveSnapshot: (source: CachedRscResponse, sourceHref: string) => CachedRscResponse | null,
+  targetHref: string,
   onInvalidate?: () => void,
-  stage?: StaticShellPrefetchStage,
 ): boolean {
-  if (interceptionContext !== null) return false;
-  const wanted = getWantedStaticShellRank(stage);
+  const assembled = assembleSegmentCacheNavigation(targetHref, interceptionContext);
+  if (assembled === null || !assembled.complete) return false;
   const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
   const cache = getPrefetchCache();
-  const now = Date.now();
-  for (const [sourceCacheKey, source] of cache) {
-    if (
-      source.prefetchKind !== "static-shell" ||
-      (source.snapshot?.staticShell !== "partial" && source.snapshot?.staticShell !== "complete") ||
-      source.snapshot.varyParams === undefined ||
-      source.pending !== undefined
-    ) {
-      continue;
-    }
-    if (resolvePrefetchCacheEntryExpiresAt(source) <= now) continue;
-    // The seeded entry keeps the data's lifetime, not the source's pin.
-    const expiresAt = resolvePrefetchCacheEntryDataExpiresAt(source);
-    // Only a shell from a stage at least as deep stands in for this one.
-    const sourceRank = getStaticShellEntryRank(source);
-    if (sourceRank === null || !doesStaticShellRankCover(sourceRank, wanted)) continue;
-    const sourceKey = AppElementsWire.decodeCacheKey(sourceCacheKey);
-    if (sourceKey.interceptionContext !== null || sourceCacheKey === cacheKey) continue;
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(source, mountedSlotsHeader, null)) continue;
-    const sourceHref = normalizeRscCacheLookupUrl(sourceKey.rscUrl);
-    if (sourceHref === null) continue;
-    const snapshot = resolveSnapshot(source.snapshot, sourceHref);
-    if (snapshot === null) continue;
-
-    const existing = cache.get(cacheKey);
-    // The URL's own pending prefetch it supersedes hands over its subscribers.
-    const supersededCallbacks = existing?.onInvalidateCallbacks;
-    if (existing) {
-      deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, existing, false);
-    }
-    const size = snapshot.buffer.byteLength;
-    const entry: PrefetchCacheEntry = {
-      cacheForNavigation: snapshot.staticShell === "complete",
-      cacheKeys: new Set([cacheKey]),
-      expiresAt,
-      mountedSlotsHeader: resolvePrefetchCacheEntryMountedSlotsHeader(source),
-      optimisticRouteShell: source.optimisticRouteShell,
-      outcome: "cache-seeded",
-      prefetchKind: "static-shell",
-      size,
-      snapshot: { ...snapshot, url: rscUrl },
-      ...(source.stage === undefined ? {} : { stage: source.stage }),
-      timestamp: source.timestamp,
-    };
-    for (const callback of supersededCallbacks ?? []) {
-      addPrefetchInvalidationCallback(entry, callback);
-    }
-    addPrefetchInvalidationCallback(entry, onInvalidate);
-    cache.set(cacheKey, entry);
-    adjustPrefetchCacheByteSize(cache, size);
-    getPrefetchedUrls().add(cacheKey);
-    schedulePrefetchInvalidation(cacheKey, entry);
-    evictPrefetchCacheIfNeeded();
-    return true;
+  const existing = cache.get(cacheKey);
+  // The URL's own pending prefetch it supersedes hands over its subscribers.
+  const supersededCallbacks = existing?.onInvalidateCallbacks;
+  if (existing) {
+    deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, existing, false);
   }
-  return false;
+  const snapshot: CachedRscResponse = createSegmentCacheSnapshotFields(assembled, rscUrl);
+  const now = Date.now();
+  const entry: PrefetchCacheEntry = {
+    cacheForNavigation: true,
+    cacheKeys: new Set([cacheKey]),
+    // The segments keep their own lifetimes; the seed is as fresh as the
+    // static window, and a later lookup seeds again from the segment cache.
+    expiresAt: now + Math.max(PREFETCH_CACHE_TTL, MIN_PREFETCH_STALE_TIME_MS),
+    mountedSlotsHeader,
+    outcome: "cache-seeded",
+    preparedElements: assembled.elements,
+    prefetchKind: "navigation",
+    size: 0,
+    snapshot,
+    timestamp: now,
+  };
+  for (const callback of supersededCallbacks ?? []) {
+    addPrefetchInvalidationCallback(entry, callback);
+  }
+  addPrefetchInvalidationCallback(entry, onInvalidate);
+  cache.set(cacheKey, entry);
+  getPrefetchedUrls().add(cacheKey);
+  schedulePrefetchInvalidation(cacheKey, entry);
+  evictPrefetchCacheIfNeeded();
+  return true;
 }
 
 /**
@@ -1862,6 +1861,9 @@ export function invalidatePrefetchCache(options: InvalidatePrefetchCacheOptions 
   }
   prefetched.clear();
   preparedNavigationPins.clear();
+  // The segment cache is the same data by segment: a refresh, revalidation
+  // or server action drops it too, as Next.js's `revalidateEntireCache`.
+  clearSegmentCache();
   // Each callback removes its own record before running, which Set iteration
   // tolerates; a record retained by a callback is fired too, which is the
   // correct outcome for a full cache invalidation.
@@ -1944,6 +1946,11 @@ export function invalidateDynamicPrefetchCache(committedHrefs: readonly string[]
     retainPrefetchInvalidationAfterConsume(entry);
     deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, false);
   }
+  // Segments a navigation or a runtime prefetch rendered hold dynamic data;
+  // static segments stay, as Next.js keeps its static prefetches.
+  getSegmentCache().segments.deleteWhere(
+    (segment) => segment.fetchStrategy === "navigation" || segment.fetchStrategy === "runtime",
+  );
 }
 
 /**
@@ -2306,7 +2313,8 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   const routeTreeHeaders = new Headers(headers);
   routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-  const routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
+  // An export requests the tree's static file, which a header can't select.
+  const routeTreeRscUrl = await createSegmentRequestUrl(fullHref, routeTreeHeaders, "/_tree");
   const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
   let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
   if (routeTreeEntry === undefined) {
@@ -2327,10 +2335,26 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   }
   await routeTreeEntry?.pending?.catch(() => {});
   routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
-  // A navigation to the href copies this tree's prefetch hints into its
-  // history entry, as Next.js's router does from the route cache.
   if (routeTreeEntry?.snapshot) {
-    rememberPrefetchedRouteTree(fullHref, routeTreeEntry.snapshot.buffer);
+    // The route entry keeps the tree, which a navigation to the href copies
+    // into its history entry, as Next.js's router does from its route cache.
+    // Like Next.js's segment cache, the route's segments follow its tree,
+    // each only when no URL that agrees with this one on its params already
+    // brought it. A response the per-segment cache didn't serve (a dynamic
+    // page without Cache Components) leaves the whole-page prefetch below.
+    const servedBySegments = await prefetchRouteSegmentsAfterTree({
+      baseHeaders: headers,
+      compatibilityId: routeTreeEntry.snapshot.compatibilityIdHeader ?? null,
+      fallbackTtlMs: PREFETCH_CACHE_TTL,
+      href: fullHref,
+      interceptionContext,
+      send: fetchRouteTree,
+      treeBody: routeTreeEntry.snapshot.buffer,
+      treeHeaders: restoreRscResponse(routeTreeEntry.snapshot).headers,
+    });
+    // Not Flight, so the buffer cache keeps no entry: a navigation assembles
+    // the page from the segment cache (seedPrefetchFromSegmentCache).
+    if (servedBySegments) return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
   }
   const renderedPathAndSearch = routeTreeEntry?.snapshot?.renderedPathAndSearch;
   if (renderedPathAndSearch) {
@@ -2504,6 +2528,23 @@ export function prefetchRscResponse(
             entry.preparedElements = preparedElements;
             if (behavior.layoutsFromShell?.() === true) {
               entry.snapshot = { ...snapshot, layoutsFromShell: true };
+            }
+            // A full prefetch's payload is the page's dynamic data, so it
+            // feeds the segment cache through the one writer (design §4.3),
+            // for as long as the entry itself lives.
+            if (entry.dynamicStaleTime === "full-prefetch" && entry.expiresAt !== undefined) {
+              const pageUrl = normalizeRscCacheLookupUrl(rscUrl);
+              const params = readSnapshotParams(snapshot);
+              if (pageUrl !== null && params !== null) {
+                writeCommittedPayloadIntoSegmentCache(
+                  preparedElements,
+                  pageUrl,
+                  params,
+                  entry.expiresAt - Date.now(),
+                  interceptionContext,
+                  "full",
+                );
+              }
             }
           } catch {
             // Preparation is an acceleration only. Keep the buffered response
@@ -3371,6 +3412,8 @@ function pingVisibleLinksOnceNavigationsSettle(): void {
 const _appRouter: AppRouterInstance = {
   bfcacheId: INITIAL_BFCACHE_ID,
   push(href: string, options?: NavigateOptions): void {
+    // The navigator's push() (Next.js client/components/navigator.ts).
+    enterNavigatorOperation();
     assertSafeNavigationUrl(href);
     if (isServer) return;
     // An imperative navigation supersedes any <Link>-owned pending state.
@@ -3398,6 +3441,7 @@ const _appRouter: AppRouterInstance = {
     releaseScheduledAppRouterNavigationAfterCurrentTask(releaseNavigation);
   },
   replace(href: string, options?: NavigateOptions): void {
+    enterNavigatorOperation();
     assertSafeNavigationUrl(href);
     if (isServer) return;
     notifyAppNavigationStart(href);
@@ -3430,6 +3474,7 @@ const _appRouter: AppRouterInstance = {
   },
   refresh(): void {
     if (isServer) return;
+    enterNavigatorOperation();
     const runtime = getNavigationRuntime()?.functions;
     // Drop cached RSC payloads for every previously-visited / prefetched route
     // before re-fetching. Next.js's refresh-reducer invalidates the entire
@@ -3530,7 +3575,6 @@ const _appRouter: AppRouterInstance = {
       const policyModulesLoad = Promise.all([
         import("./internal/app-route-prefetch-policy.js"),
         import("./internal/app-prefetch-rsc-request.js"),
-        import("./internal/app-static-shell-vary-params.js"),
       ]);
       const hybridOwnerLoad = HAS_CLIENT_REWRITES ? preloadHybridClientRouteOwner() : null;
       // An early return below leaves these unawaited.
@@ -3585,13 +3629,11 @@ const _appRouter: AppRouterInstance = {
         {
           hasAppRouteInstantConfig,
           isAppRoutePrefetchDisabled,
-          markAppRouteShellNeedsRuntime,
           resolveAutoAppRoutePrefetch,
           resolveFullAppRoutePrefetch,
           resolvePartialAppRoutePrefetch,
         },
         { resolveAppPrefetchRscRequest },
-        { createVaryingStaticShellResolver },
       ] = await policyModulesLoad;
       if (setup.cancelled) return;
       // Like Next.js, a page that exports `prefetch = "force-disabled"` is
@@ -3637,7 +3679,8 @@ const _appRouter: AppRouterInstance = {
         headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
         headers.set(
           NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
-          __prefetchInlining || requiresRouteTreePrefetch ? "/__PAGE__" : "1",
+          // The page's whole stored payload, as Next.js asks for it.
+          __prefetchInlining || requiresRouteTreePrefetch ? "/_full" : "1",
         );
       }
       const hasSearchParams = new URL(fullHref, window.location.href).search !== "";
@@ -3762,13 +3805,12 @@ const _appRouter: AppRouterInstance = {
         policy.staticShell === true &&
         rewrittenPrefetchHref === null;
       const seedFromOtherShell = () =>
-        seedStaticShellPrefetchFromVaryingShell(
+        seedPrefetchFromSegmentCache(
           rscUrl,
           interceptionContext,
           mountedSlotsHeader,
-          createVaryingStaticShellResolver(fullHref),
+          fullHref,
           options?.onInvalidate,
-          policy.prefetchStage,
         );
       if (canReuseOtherShell && seedFromOtherShell()) return;
       // Another query string's shell still in flight serves this URL once it
@@ -3859,9 +3901,38 @@ const _appRouter: AppRouterInstance = {
                     "low",
                   );
                 },
-                () => markAppRouteShellNeedsRuntime(rewrittenPrefetchHref ?? fullHref),
               )
-            : fetchFullRscPayload();
+            : policy.staticShell === true &&
+                policy.prefetchStage === undefined &&
+                policy.prefetchesAtRuntime !== true
+              ? // A static shell is the route's segments: its tree, then each
+                // segment the cache misses, with the whole shell only when the
+                // server can't serve them one by one. A runtime prefetch is a
+                // render for the request.
+                markGatedAppPrefetchFetch(
+                  fetchRouteTreeGatedPrefetch({
+                    fetchFullRscPayload: () => fetchFullRscPayload(),
+                    fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+                      scheduleAppPrefetchFetch(
+                        (signal) =>
+                          fetch(routeTreeRscUrl, {
+                            headers: routeTreeHeaders,
+                            credentials: "include",
+                            priority: "low" as RequestInit["priority"],
+                            signal,
+                          }),
+                        "low",
+                        undefined,
+                        undefined,
+                        APP_PREFETCH_PHASE_ROUTE_TREE,
+                      ),
+                    fullHref,
+                    headers,
+                    interceptionContext,
+                    mountedSlotsHeader,
+                  }),
+                )
+              : fetchFullRscPayload();
       const sharedBehavior = {
         fallbackTtlMs:
           policy.fallbackTtl === "dynamic" ? DYNAMIC_NAVIGATION_CACHE_TTL : PREFETCH_CACHE_TTL,

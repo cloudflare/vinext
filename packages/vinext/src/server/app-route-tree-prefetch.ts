@@ -92,6 +92,12 @@ type RouteTreePrefetchResponseOptions = {
   deploymentId?: string;
   measuredSizes?: AppRouteTreePrefetchSizes;
   prefetchInlining?: PrefetchInliningConfig;
+  /**
+   * The page's stored route skeleton (its entry's `/_tree` segment data,
+   * server/app-segment-data.ts), sent after row 0: a standalone Flight
+   * stream the client decodes apart from the tree row.
+   */
+  skeleton?: ArrayBuffer | null;
 };
 
 export type PrefetchInliningConfig =
@@ -766,5 +772,15 @@ export async function createRouteTreePrefetchResponse(
   } = { tree, staleTime: -1 };
   if (options.buildId) payload.buildId = options.buildId;
 
-  return new Response(`0:${JSON.stringify(payload)}\n`, { headers });
+  const treeRow = `0:${JSON.stringify(payload)}\n`;
+  if (!options.skeleton || options.skeleton.byteLength === 0) {
+    return new Response(treeRow, { headers });
+  }
+  // Row 0 stays the tree's JSON line, which every reader parses up to the
+  // first newline; the skeleton follows it.
+  const treeBytes = new TextEncoder().encode(treeRow);
+  const body = new Uint8Array(treeBytes.byteLength + options.skeleton.byteLength);
+  body.set(treeBytes, 0);
+  body.set(new Uint8Array(options.skeleton), treeBytes.byteLength);
+  return new Response(body, { headers });
 }

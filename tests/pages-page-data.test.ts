@@ -383,6 +383,25 @@ function createOptions(
 }
 
 describe("pages page data", () => {
+  // Ported from Next.js: test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+  // render.tsx throws for getStaticPaths without getStaticProps, which fails
+  // `next build` when it renders the listed paths.
+  it("rejects a page that exports getStaticPaths without getStaticProps", async () => {
+    const getStaticPaths = vi.fn(() => ({ paths: ["/posts/post"], fallback: true }));
+    await expect(
+      resolvePagesPageData(
+        createOptions({
+          pageModule: { getStaticPaths },
+          route: { isDynamic: true },
+        }),
+      ),
+    ).rejects.toThrow(
+      "getStaticPaths was added without a getStaticProps in /posts/[slug]. Without getStaticProps, getStaticPaths does nothing",
+    );
+    expect(getStaticPaths).not.toHaveBeenCalled();
+  });
+
   it("preserves omitted and explicit false revalidation as indefinite", () => {
     expect(resolvePagesRevalidateSeconds({})).toBe(false);
     expect(resolvePagesRevalidateSeconds({ revalidate: false })).toBe(false);

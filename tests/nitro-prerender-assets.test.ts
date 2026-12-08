@@ -112,6 +112,53 @@ describe("createNitroPrerenderAssetsPlugin", () => {
     expect(files.read("prerendered-routes/missing.html")).toBeNull();
   });
 
+  // Next.js's collectSegmentData stores the whole payload as `/_full`
+  // (collect-segment-data.tsx); the bundle carries those bytes once, and the
+  // seed restores the segment from the entry's payload.
+  it("inlines a `/_full` segment that repeats its entry's payload once", async () => {
+    const manifestDir = makeServerDir({
+      "vinext-prerender.json": JSON.stringify({
+        buildId: "build-1",
+        routes: [
+          {
+            route: "/",
+            status: "skipped",
+            reason: "dynamic",
+            path: "/",
+            segments: { entry: "static-shell", keys: ["/_tree", "/_full"], revalidate: false },
+          },
+        ],
+      }),
+      "prerendered-routes/index.static-shell.rsc": "shell payload",
+      "prerendered-routes/index.segments/_tree.segment.rsc": "tree",
+      "prerendered-routes/index.segments/_full.segment.rsc": "shell payload",
+      // Another page's `/_full` that differs from its payload stays.
+      "prerendered-routes/other.rsc": "other payload",
+      "prerendered-routes/other.segments/_full.segment.rsc": "something else",
+    });
+
+    await runPlugin(createNitroPrerenderAssetsPlugin(manifestDir));
+    const assets = Reflect.get(globalThis, assetsSymbol) as Record<string, string>;
+    expect(Object.keys(assets)).not.toContain("prerendered-routes/index.segments/_full.segment.rsc");
+    expect(Object.keys(assets)).toContain("prerendered-routes/other.segments/_full.segment.rsc");
+
+    const shells: Array<Record<string, string>> = [];
+    await seedMemoryCacheFromPrerender(decodeNitroPrerenderAssets(assets), {
+      buildAppPageStaticShellKey: (pathname) => `shell:${pathname}`,
+      writeAppPageFallbackShellEntry: async (_key, data) => {
+        shells.push(
+          Object.fromEntries(
+            Object.entries(data.segmentData ?? {}).map(([key, bytes]) => [
+              key,
+              new TextDecoder().decode(bytes),
+            ]),
+          ),
+        );
+      },
+    });
+    expect(shells).toEqual([{ "/_tree": "tree", "/_full": "shell payload" }]);
+  });
+
   it("inlines nothing when the build prerendered nothing", async () => {
     await runPlugin(createNitroPrerenderAssetsPlugin(undefined));
     expect(Reflect.get(globalThis, assetsSymbol)).toEqual({});

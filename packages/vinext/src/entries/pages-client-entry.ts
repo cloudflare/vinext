@@ -301,6 +301,22 @@ async function hydrate() {
     return;
   }
 
+  // _app loads before the page, as Next.js's hydrate() awaits the /_app
+  // entrypoint before the page's (client/index.tsx:836-891). The order is
+  // observable: each module's CSS is inserted when it evaluates, so loading
+  // the page first put the page's styles before _app's global CSS
+  // (test/e2e/css-features css-modules-ordering).
+  ${
+    hasApp
+      ? `
+  let AppComponent;
+  try {
+    const appModule = await appLoader();
+    AppComponent = appModule.default;
+  } catch {}
+  `
+      : ""
+  }
   const pageModule = await loader();
   const PageComponent = pageModule.default;
   if (!PageComponent) {
@@ -312,16 +328,14 @@ async function hydrate() {
   ${
     hasApp
       ? `
-  try {
-    const appModule = await appLoader();
-    const AppComponent = appModule.default;
+  if (AppComponent) {
     window.__VINEXT_APP__ = AppComponent;
     element = React.createElement(AppComponent, {
       ...props,
       Component: PageComponent,
       router: Router,
     });
-  } catch {
+  } else {
     element = React.createElement(PageComponent, pageProps);
   }
   `

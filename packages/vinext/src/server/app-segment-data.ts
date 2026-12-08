@@ -15,19 +15,22 @@
  *   and `Next-Router-Segment-Prefetch: <key>`. The query (`_rsc`, `dpl`) never
  *   selects data.
  * - Response: `Content-Type: text/x-component`, `x-nextjs-postponed: 2`,
- *   `Vary` with the router headers. A key outside the route's tree is a 404; a
- *   key in it whose data isn't stored is rendered then.
- * - Body: the Flight encoding of a {@link SegmentPrefetchBody}; `/_tree` keeps
- *   its JSON row (server/app-route-tree-prefetch.ts).
+ *   `Vary` with the router headers, and the entry's `Cache-Control` as
+ *   Next.js derives it from its revalidate and expire (app-page-runtime.ts,
+ *   v16.4.6, 2067-2119). A key outside the route's tree is a 404; a key in it
+ *   whose data isn't stored is rendered then.
+ * - Body: the Flight encoding of a {@link SegmentPrefetchBody}.
+ * - `/_tree`: its JSON row 0 (the route tree, computed per request), then,
+ *   when the page's entry is stored, the stored `/_tree` value: a standalone
+ *   Flight stream of a {@link SegmentPrefetchBody} whose `rsc` is the route
+ *   skeleton (`route:` entries and `__` metadata). The client splits the body
+ *   at the first newline and decodes the rest on its own.
  */
 
 import { cloneElement, isValidElement } from "react";
 import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { AppPageParams } from "./app-page-boundary.js";
-import {
-  canonicalizeAppPageParams,
-  createAppPageSegmentStateKeyRebinder,
-} from "./app-page-segment-state.js";
+import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import {
   AppElementsWire,
   APP_DYNAMIC_STALE_TIME_KEY,
@@ -45,6 +48,7 @@ import {
   FULL_SEGMENT_REQUEST_KEY,
   HEAD_SEGMENT_REQUEST_KEY,
   PAGE_SEGMENT,
+  TREE_SEGMENT_REQUEST_KEY,
   createSegmentRequestKeyPart,
   getSegmentParam,
   type SegmentParam,
@@ -113,9 +117,47 @@ export type AppPageElementVaryParams = {
 
 /** The Flight prerender of the RSC environment (`react-server-dom` static). */
 export type AppSegmentFlightPrerender = (
-  model: SegmentPrefetchBody,
+  /** A segment's body, or its elements alone for the completeness probe. */
+  model: unknown,
   options: { onError: (error: unknown) => string | void; signal?: AbortSignal },
 ) => Promise<{ prelude: ReadableStream<Uint8Array> }>;
+
+/**
+ * Hands a page render's own segment split to the segment prefetch that asked
+ * for the render (server/app-segment-prefetch.ts), so a payload rendered on
+ * demand is split once: by the RSC entry's write, whose result the response
+ * reuses. `arm` takes that write; `collected` resolves with what it split, or
+ * null when the render scheduled no write or the write split nothing.
+ */
+export type AppPageSegmentDataSink = {
+  arm(write: Promise<unknown>): void;
+  settle(segmentData: AppPageSegmentData | null): void;
+  collected(): Promise<AppPageSegmentData | null>;
+};
+
+export function createAppPageSegmentDataSink(): AppPageSegmentDataSink {
+  let armed = false;
+  let resolve!: (segmentData: AppPageSegmentData | null) => void;
+  // The first settlement wins: the collector's result, else the write's end.
+  const result = new Promise<AppPageSegmentData | null>((settle) => {
+    resolve = settle;
+  });
+  return {
+    arm(write) {
+      armed = true;
+      void write.then(
+        () => resolve(null),
+        () => resolve(null),
+      );
+    },
+    settle(segmentData) {
+      resolve(segmentData);
+    },
+    collected() {
+      return armed ? result : Promise.resolve(null);
+    },
+  };
+}
 
 export type CollectAppPageSegmentDataOptions = {
   buildId?: string | null;
@@ -216,10 +258,16 @@ function rewriteParamValues(
       try {
         resolved = (lazy._init as (payload: unknown) => unknown)(lazy._payload);
         isResolved = true;
-      } catch {
-        // A hole the payload left (a postponed part of a partial shell), or a
-        // row that errored: re-encoded as it is.
-        state.pending = true;
+      } catch (thrown) {
+        // A row still pending (a hole of a partial shell, which the open
+        // decode keeps pending) throws its chunk; it's re-encoded as it is,
+        // and stays a hole. Anything else is a row the render errored, which
+        // re-encodes as that error.
+        if (isThenable(thrown)) {
+          state.pending = true;
+        } else {
+          console.error("[vinext] Segment data collection read an errored row:", thrown);
+        }
       }
       if (isResolved) {
         const next = rewriteParamValues(resolved, rewrite, state, depth + 1);
@@ -250,7 +298,14 @@ function rewriteParamValues(
     }
   } else if (isThenable(value)) {
     // A decoded row the payload streams later: fulfilled ones are walked, a
-    // pending one is a hole.
+    // pending one is a hole. A row that arrived but isn't initialized yet
+    // (React's `resolved_model`) initializes when its `then` is called.
+    if (value.status !== "fulfilled" && value.status !== "rejected" && value.status !== "pending") {
+      value.then(
+        () => {},
+        () => {},
+      );
+    }
     if (value.status === "fulfilled") {
       const fulfilled = (value as { value?: unknown }).value;
       const next = rewriteParamValues(fulfilled, rewrite, state, depth + 1);
@@ -312,11 +367,49 @@ function createParamValueRewrite(
     const name = names[0]!;
     segment.set(value, createSegmentRequestKeyPart([name, "", paramTypes.get(name)!]));
   }
-  const rebind = createAppPageSegmentStateKeyRebinder(params, {});
   return {
     collisions,
-    rewrite: { segment, stateKey: rebind ?? ((key) => key) },
+    rewrite: { segment, stateKey: createStateKeyTokenizer(paramTypes) },
   };
+}
+
+/**
+ * Rewrites each param's state key (`name|value|type`, alone or inside a JSON
+ * array key, app-page-segment-state.ts) to its unset token, whatever the
+ * value: a slot's keys are built from its own params (app-page-route-wiring
+ * `slotParams`), which a route's params needn't hold, so the name is matched
+ * and the value never needs to be known.
+ */
+function createStateKeyTokenizer(
+  paramTypes: ReadonlyMap<string, SegmentParam["paramType"]>,
+): (stateKey: string) => string {
+  const tokenize = (stateKey: string): string => {
+    if (stateKey.startsWith("[")) {
+      let parts: unknown;
+      try {
+        parts = JSON.parse(stateKey);
+      } catch {
+        return stateKey;
+      }
+      if (!Array.isArray(parts)) return stateKey;
+      let changed = false;
+      const next = parts.map((part: unknown) => {
+        if (typeof part !== "string") return part;
+        const tokenized = tokenize(part);
+        if (tokenized !== part) changed = true;
+        return tokenized;
+      });
+      return changed ? JSON.stringify(next) : stateKey;
+    }
+    const first = stateKey.indexOf("|");
+    const last = stateKey.lastIndexOf("|");
+    if (first <= 0 || last === first) return stateKey;
+    const name = stateKey.slice(0, first);
+    const type = stateKey.slice(last + 1);
+    if (paramTypes.get(name) !== type) return stateKey;
+    return `${name}|${createSegmentRequestKeyPart([name, "", type])}|${type}`;
+  };
+  return tokenize;
 }
 
 type SegmentGroup = {
@@ -361,26 +454,61 @@ function waitForMacrotask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** Two render tasks: what Next.js waits before halting a segment's render. */
+async function waitForRenderTasks(): Promise<void> {
+  await waitForMacrotask();
+  await waitForMacrotask();
+}
+
+/**
+ * Whether the elements encode completely, without a hole: Next.js's
+ * completeness probe (collect-segment-data.tsx:1408-1430), a separate
+ * prerender of them that resolves within the render tasks only when nothing
+ * in them is still pending. Reading each value's status instead would count a
+ * row that arrived but isn't initialized as a hole.
+ */
+async function encodesCompletely(
+  rsc: Record<string, unknown>,
+  prerender: AppSegmentFlightPrerender,
+): Promise<boolean> {
+  const controller = new AbortController();
+  let complete = false;
+  const probe = prerender(rsc, { onError() {}, signal: controller.signal }).then(
+    async ({ prelude }) => {
+      complete = !controller.signal.aborted;
+      await prelude.cancel();
+    },
+    () => {},
+  );
+  await waitForRenderTasks();
+  controller.abort();
+  await probe;
+  return complete;
+}
+
 async function encodeSegmentBody(
-  body: SegmentPrefetchBody,
+  body: Omit<SegmentPrefetchBody, "isPartial">,
   prerender: AppSegmentFlightPrerender,
 ): Promise<ArrayBuffer> {
+  const isPartial = !(await encodesCompletely(body.rsc, prerender));
   const controller = new AbortController();
-  const result = prerender(body, {
-    onError(error) {
-      // A hole aborted at the end of the walk is postponed, not an error.
-      if (controller.signal.aborted) return;
-      console.error("[vinext] Segment prefetch encode error:", error);
+  const result = prerender(
+    { ...body, isPartial },
+    {
+      onError(error) {
+        // A hole halted at the end is postponed, not an error.
+        if (controller.signal.aborted) return;
+        console.error("[vinext] Segment prefetch encode error:", error);
+      },
+      signal: controller.signal,
     },
-    signal: controller.signal,
-  });
-  if (body.isPartial) {
-    // Like Next.js's collectSegmentData, the holes are left postponed: every
-    // row the payload holds is decoded already, so one task is enough for the
-    // complete parts to encode.
-    await waitForMacrotask();
-    controller.abort();
-  }
+  );
+  // Like Next.js (collect-segment-data.tsx:1389-1393), the render halts after
+  // two render tasks whatever it holds: every row the payload has is decoded
+  // already, so the complete parts are out, holes stay postponed, and a
+  // pending value the walk didn't see can't keep the response waiting.
+  await waitForRenderTasks();
+  controller.abort();
   const { prelude } = await result;
   return new Response(prelude).arrayBuffer();
 }
@@ -391,7 +519,8 @@ async function encodeSegmentBody(
  * collectSegmentData (server/app-render/collect-segment-data.tsx). Every node
  * of the route's tree gets a response, an empty one when no element belongs to
  * it, so a key in the tree is never a miss. Route-level entries (`route:`, the
- * payload metadata) stay out: they are the route skeleton, per URL.
+ * payload metadata) are the route skeleton, per URL, stored under `/_tree`
+ * (server/app-route-tree-prefetch.ts serves it after the tree).
  *
  * Returns null when the payload isn't an elements map.
  */
@@ -403,23 +532,29 @@ export async function collectAppPageSegmentData(
   const decode =
     options.decode ??
     (async (data: ArrayBuffer) =>
-      (await import("./app-prefetch-hints-flight.js")).decodePrerenderedFlight(data));
+      (await import("./app-prefetch-hints-flight.js")).decodePrerenderedFlight(data, {
+        keepOpen: true,
+      }));
   const decoded = await decode(rscData);
   if (!isPlainRecord(decoded)) return null;
-  // The decoder parses rows as they arrive; let it reach the end of the
-  // buffer before the walk reads which parts are holes.
+  // The whole buffer is enqueued at once; one render task later every row it
+  // holds is parsed, as Next.js waits after its decode
+  // (collect-segment-data.tsx:189-198). Holes stay pending: the stream never
+  // closes.
   await waitForMacrotask();
 
   const route = options.route;
   const keys = describeAppRouteSegmentKeys(route);
   const groups = new Map<string, SegmentGroup>();
   for (const header of keys.headers) groups.set(header, { rsc: {}, varyKeys: [] });
+  let placed = false;
   const add = (header: string | undefined, key: string, value: unknown, varyKey: string | null) => {
     if (header === undefined) return;
     const group = groups.get(header);
     if (!group) return;
     group.rsc[key] = value;
     group.varyKeys.push(varyKey);
+    placed = true;
   };
 
   const headerByTreeId = new Map<string, string>();
@@ -430,18 +565,23 @@ export async function collectAppPageSegmentData(
     headerByTreeId.set(AppElementsWire.encodeTemplateId(treePath), header);
   }
 
-  for (const [id, value] of Object.entries(decoded)) {
+  // What no segment holds is the route's skeleton (`route:` entries, the
+  // payload's `__` metadata, an intercepting page): per URL, served after the
+  // route tree in `/_tree`, as Next.js stores its route tree under that key
+  // (collect-segment-data.tsx:323-324).
+  const skeleton: Record<string, unknown> = {};
+  const place = (id: string, value: unknown): void => {
     if (id.startsWith(APP_ROUTE_HEAD_ID_PREFIX)) {
       add(HEAD_SEGMENT_REQUEST_KEY, SEGMENT_HEAD_ROLE_KEY, value, SEGMENT_HEAD_ROLE_KEY);
-      continue;
+      return;
     }
     if (id.startsWith(APP_STREAMING_METADATA_BODY_ID_PREFIX)) {
       add(HEAD_SEGMENT_REQUEST_KEY, SEGMENT_HEAD_BODY_ROLE_KEY, value, SEGMENT_HEAD_ROLE_KEY);
-      continue;
+      return;
     }
     if (id.startsWith(APP_STREAMING_METADATA_OUTLET_ID_PREFIX)) {
       add(HEAD_SEGMENT_REQUEST_KEY, SEGMENT_HEAD_OUTLET_ROLE_KEY, value, SEGMENT_HEAD_ROLE_KEY);
-      continue;
+      return;
     }
     const fallback = parseRouteFallbackId(id);
     if (fallback) {
@@ -452,10 +592,10 @@ export async function collectAppPageSegmentData(
         value,
         null,
       );
-      continue;
+      return;
     }
     const parsed = AppElementsWire.parseElementKey(id);
-    if (parsed === null) continue;
+    if (parsed === null) return;
     switch (parsed.kind) {
       case "layout":
         add(headerByTreeId.get(id), id, value, id);
@@ -480,6 +620,11 @@ export async function collectAppPageSegmentData(
       case "route":
         break;
     }
+  };
+  for (const [id, value] of Object.entries(decoded)) {
+    placed = false;
+    place(id, value);
+    if (!placed) skeleton[id] = value;
   }
 
   // Matched params are canonical (app-rsc-route-matching.ts), as are the
@@ -503,13 +648,30 @@ export async function collectAppPageSegmentData(
         {
           ...(buildId ? { buildId } : {}),
           rsc,
-          isPartial: state.pending,
           staleTime,
           varyParams: resolveVaryParams(group, options.varyParams, collisions),
         },
         options.prerender,
       );
     }),
+  );
+  const skeletonState: RewriteState = { memo: new Map(), pending: false };
+  // The skeleton names the URL's own params and concrete ids, so its values
+  // stay as rendered: only the walk for postponed holes runs.
+  const skeletonRsc = rewriteParamValues(
+    skeleton,
+    { segment: new Map(), stateKey: (key) => key },
+    skeletonState,
+    0,
+  ) as Record<string, unknown>;
+  segmentData[TREE_SEGMENT_REQUEST_KEY] = await encodeSegmentBody(
+    {
+      ...(buildId ? { buildId } : {}),
+      rsc: skeletonRsc,
+      staleTime,
+      varyParams: null,
+    },
+    options.prerender,
   );
   if (options.includeFull) segmentData[FULL_SEGMENT_REQUEST_KEY] = rscData.slice(0);
   return segmentData;

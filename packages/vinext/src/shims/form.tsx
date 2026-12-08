@@ -44,6 +44,7 @@ import {
   prefetchRscResponse,
   type PrefetchCacheEntry,
 } from "./app-router-navigation.js";
+import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { withBasePath } from "./url-utils.js";
 import { createRscRequestHeaders, createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
@@ -530,7 +531,9 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     if (hasAppNavigationRuntime()) {
       // App Router: preserve the same dangerous-scheme guard used by
       // router.push()/replace(), then use the shared navigator so URL/history
-      // publication stays aligned with the committed RSC tree.
+      // publication stays aligned with the committed RSC tree. Next.js
+      // calls router.push()/replace() here, the navigator's operations.
+      enterNavigatorOperation();
       assertSafeNavigationUrl(url);
       void navigateClientSide(url, replace ? "replace" : "push", scroll);
     } else {

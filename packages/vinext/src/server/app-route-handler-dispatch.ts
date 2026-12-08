@@ -8,7 +8,11 @@ import {
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
 } from "vinext/shims/fetch-cache";
-import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import {
+  runInWorkStoreScope,
+  runWithWorkStoreRoute,
+} from "vinext/shims/internal/work-store-scope";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import {
   consumeDynamicUsage,
@@ -230,8 +234,10 @@ async function runInRouteHandlerRevalidationContext(
     unstableCacheRevalidation: "foreground",
   });
 
+  // The regeneration runs outside dispatch, so it names its route itself.
+  const route = patternToNextRoute(options.routePattern);
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(async () => {
+    runInWorkStoreScope(() => runWithWorkStoreRoute(route, async () => {
       ensureFetchPatch();
       setCurrentFetchSoftTags(
         buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
@@ -249,7 +255,7 @@ async function runInRouteHandlerRevalidationContext(
         // owns and drains any synchronous next/cache invalidations here.
         await _drainPendingRevalidations();
       }
-    }),
+    })),
   );
   try {
     await revalidation;
@@ -261,7 +267,14 @@ async function runInRouteHandlerRevalidationContext(
 export async function dispatchAppRouteHandler(
   options: DispatchAppRouteHandlerOptions,
 ): Promise<Response> {
-  return traceResponseStart(await dispatchAppRouteHandlerImpl(options));
+  // Like Next.js's route module, whose work store names the route
+  // (server/route-modules/app-route/module.ts:1090,
+  // server/async-storage/work-store.ts:118).
+  return traceResponseStart(
+    await runWithWorkStoreRoute(patternToNextRoute(options.route.pattern), () =>
+      dispatchAppRouteHandlerImpl(options),
+    ),
+  );
 }
 
 async function dispatchAppRouteHandlerImpl(

@@ -31,6 +31,7 @@ import {
   createSegmentRequestKeyPart,
 } from "../../server/app-segment-request-key.js";
 import {
+  APP_ROUTE_TREE_KEY,
   SEGMENT_FALLBACK_ROLE_PREFIX,
   SEGMENT_HEAD_BODY_ROLE,
   SEGMENT_HEAD_OUTLET_ROLE,
@@ -80,6 +81,12 @@ function formatSegmentValue(value: string | string[] | undefined): string | unde
 export type ParamValueRebind = {
   stateKey: (key: string) => string;
   segment: ReadonlyMap<string, string>;
+  /**
+   * Renames a concrete element id (`route:<path>`, `page:<path>`, an id
+   * ending in the route id) when a skeleton learned for one URL serves
+   * another (`rebindRouteSkeleton`). Unset for segments, whose ids are roles.
+   */
+  id?: (value: string) => string;
 };
 
 /**
@@ -139,6 +146,7 @@ export function rebindParamValues(
   memo: Map<object, unknown> = new Map(),
   depth = 0,
 ): unknown {
+  if (typeof value === "string") return rebind.id === undefined ? value : rebind.id(value);
   if (depth > MAX_REBIND_DEPTH || typeof value !== "object" || value === null) return value;
   const memoized = memo.get(value);
   if (memoized !== undefined) return memoized;
@@ -203,9 +211,11 @@ export function rebindParamValues(
     let changed = false;
     const next: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
+      // Metadata records can be keyed by an element id (slot bindings).
+      const reboundKey = rebind.id === undefined ? key : rebind.id(key);
       const rebound = rebindParamValues(item, rebind, memo, depth + 1);
-      if (rebound !== item) changed = true;
-      next[key] = rebound;
+      if (rebound !== item || reboundKey !== key) changed = true;
+      next[reboundKey] = rebound;
     }
     result = changed ? next : value;
   }
@@ -225,6 +235,70 @@ export function resolveRoleElementId(role: string, routeId: string): string {
     return `${APP_ROUTE_FALLBACK_ID_PREFIX}${role.slice(SEGMENT_FALLBACK_ROLE_PREFIX.length)}:${routeId}`;
   }
   return role;
+}
+
+/**
+ * Renames the ids a URL's skeleton names after its concrete route id
+ * (`route:<path>`, `page:<path>`, the head and fallback ids that end in the
+ * route id, design §5.3) to another URL's. Null when the two are the same.
+ */
+export function createRouteIdRename(
+  fromRouteId: string,
+  toRouteId: string,
+): ((value: string) => string) | null {
+  if (fromRouteId === toRouteId) return null;
+  const fromPageId = resolveRoleElementId(SEGMENT_PAGE_ROLE, fromRouteId);
+  const toPageId = resolveRoleElementId(SEGMENT_PAGE_ROLE, toRouteId);
+  const routeIdPrefixes = [
+    APP_ROUTE_HEAD_ID_PREFIX,
+    APP_STREAMING_METADATA_BODY_ID_PREFIX,
+    APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
+  ];
+  return (value) => {
+    if (value === fromRouteId) return toRouteId;
+    if (value === fromPageId) return toPageId;
+    for (const prefix of routeIdPrefixes) {
+      if (value === `${prefix}${fromRouteId}`) return `${prefix}${toRouteId}`;
+    }
+    if (value.startsWith(APP_ROUTE_FALLBACK_ID_PREFIX) && value.endsWith(`:${fromRouteId}`)) {
+      return `${value.slice(0, value.length - fromRouteId.length)}${toRouteId}`;
+    }
+    return value;
+  };
+}
+
+/**
+ * A route skeleton learned for one URL, for another URL of the same route
+ * (optimistic routing, design §4.4): its concrete ids renamed to the
+ * target's, and the param values in its state keys and segment maps, which
+ * the server wrote concrete, rebound to the target's. The route tree names
+ * params, never values, so it's kept as is.
+ */
+export function rebindRouteSkeleton(
+  skeleton: Readonly<Record<string, unknown>>,
+  options: {
+    fromRouteId: string;
+    toRouteId: string;
+    from: TargetParams;
+    to: TargetParams;
+    params: Iterable<RouteParamRef>;
+  },
+): Record<string, unknown> {
+  const rename = createRouteIdRename(options.fromRouteId, options.toRouteId);
+  const values = createParamValueRebind(options.from, options.to, options.params);
+  if (rename === null && values === null) return { ...skeleton };
+  const rebind: ParamValueRebind = {
+    segment: values?.segment ?? new Map(),
+    stateKey: values?.stateKey ?? ((key) => key),
+    ...(rename === null ? {} : { id: rename }),
+  };
+  const memo = new Map<object, unknown>();
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(skeleton)) {
+    result[rename === null ? key : rename(key)] =
+      key === APP_ROUTE_TREE_KEY ? value : rebindParamValues(value, rebind, memo);
+  }
+  return result;
 }
 
 function normalizeWireValue(value: unknown): unknown {

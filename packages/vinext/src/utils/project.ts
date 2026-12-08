@@ -62,6 +62,11 @@ const require = createRequire(import.meta.url);
 export default require("./next.config.cjs");
 `;
 
+/** Whether `content` is the next.config.mjs vinext init generates, unedited. */
+export function isGeneratedNextConfigCjsLoader(content: string): boolean {
+  return content.replace(/\r\n/g, "\n") === NEXT_CONFIG_CJS_LOADER;
+}
+
 function usesCommonJsOnly(content: string): boolean {
   const usesCommonJs = /\bmodule\.exports\b|\bexports\.[A-Za-z_$]|\brequire\s*\(/.test(content);
   const usesEsm = /^\s*(?:import\s|export\s)/m.test(content);

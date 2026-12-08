@@ -64,6 +64,7 @@ describe("collectAppPageSegmentData", () => {
     expect(Object.keys(segments ?? {}).sort()).toEqual([
       "/_head",
       "/_index",
+      "/_tree",
       "/blog",
       "/blog/$d$slug",
       "/blog/$d$slug/__PAGE__",
@@ -118,6 +119,29 @@ describe("collectAppPageSegmentData", () => {
     });
     expect(JSON.parse(text(segments?.["/_index"])).varyParams).toEqual([]);
     expect(JSON.parse(text(segments?.["/blog/$d$slug"])).varyParams).toBeNull();
+  });
+
+  // Next.js stores its route tree under `/_tree` with the segments
+  // (collect-segment-data.tsx:323-324); vinext's is the route skeleton the
+  // client assembles a payload on, sent after the tree's row.
+  it("stores what no segment holds as the route skeleton under /_tree", async () => {
+    const routeId = AppElementsWire.encodeRouteId("/blog/[slug]", null);
+    const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
+      decode: async () => ({
+        ...payloadFor("hello"),
+        [routeId]: createElement("div", { "data-route": "skeleton" }),
+        __layoutIds: [rootLayoutId, slugLayoutId],
+      }),
+      params: { slug: "hello" },
+      prerender: jsonPrerender,
+      route,
+    });
+    const tree = JSON.parse(text(segments?.["/_tree"]));
+    expect(Object.keys(tree.rsc).sort()).toEqual([routeId, "__layoutIds"].sort());
+    expect(tree.varyParams).toBeNull();
+    for (const key of ["/_index", "/blog/$d$slug", "/blog/$d$slug/__PAGE__"]) {
+      expect(text(segments?.[key])).not.toContain("skeleton");
+    }
   });
 
   it("stores the whole payload as /_full only when asked", async () => {

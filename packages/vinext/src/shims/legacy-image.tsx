@@ -22,8 +22,12 @@
  *   remote sources (`isServerOptimizedRemoteUrl`, as vinext's next/image).
  *   Elsewhere one images.remotePatterns or images.domains allows loads
  *   directly, and vinext allows every remote host when neither is set.
- * - vinext generates no `blurDataURL` for static imports, so a static import
- *   with `placeholder="blur"` renders no placeholder (and no dev error).
+ * - A static import's `blurDataURL` comes from vinext's image imports
+ *   (build/static-image-blur.ts): a data URL in production, made with the
+ *   app's `sharp`, and the `/_next/image` URL of the blur size in development.
+ *   Only a production build without `sharp` has none, where Next.js (which
+ *   ships sharp) has one, so a static import without it renders no
+ *   placeholder rather than throwing.
  * - A `blurDataURL` that could close the quoted CSS `url("...")` gets no
  *   placeholder, rather than injecting CSS.
  * - React 19 always has `ReactDOM.preload`, so Next.js's `<Head>` preload
@@ -916,8 +920,9 @@ export default function Image({
             `Image with src "${srcString}" is smaller than 40x40. Consider removing the "placeholder='blur'" property to improve performance.`,
           );
         }
-        // vinext does not generate a blurDataURL for static imports, where
-        // Next.js always has one for the supported formats.
+        // A static import lacks a blurDataURL only in a production build
+        // without `sharp` (build/static-image-blur.ts), where Next.js, which
+        // ships sharp, would have one, so only a string src throws.
         if (!blurDataURL && typeof src === "string") {
           const VALID_BLUR_EXT = ["jpeg", "png", "webp", "avif"]; // should match next-image-loader
 

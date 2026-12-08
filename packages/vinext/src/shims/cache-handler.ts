@@ -78,6 +78,13 @@ export type CachedAppPageValue = {
    */
   segmentData?: AppPageSegmentData;
   /**
+   * Set, in place of `segmentData`, by a read of an adapter that stores each
+   * segment response apart from the entry (`getSegment`), so reading the
+   * entry doesn't download them: each is read on its own with the key the
+   * entry was read under. Never written: a write carries `segmentData`.
+   */
+  segmentDataStoredApart?: true;
+  /**
    * Set on a build-time prerender: by a read-only adapter whose entries are
    * prerenders, and by the startup seed from the build's prerendered output. A
    * prerender that reads the query is skipped as dynamic, so such an entry
@@ -134,6 +141,16 @@ export type CacheHandler = {
   ): Promise<void>;
   revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void>;
   resetRequestCache?(): void;
+  /**
+   * Read one segment response of the APP_PAGE entry stored under `key`, for
+   * a handler that stores them apart: its `get()` then returns the entry with
+   * `segmentDataStoredApart` instead of `segmentData`. `segmentKey` is the
+   * `Next-Router-Segment-Prefetch` value. Resolves to the response's bytes,
+   * or null when the entry has no such segment (or no entry exists); throws
+   * when the read itself fails. A handler that keeps them in the entry
+   * leaves this out, and readers use `get().segmentData`.
+   */
+  getSegment?(key: string, segmentKey: string): Promise<ArrayBuffer | null>;
 };
 
 export class NoOpCacheHandler implements CacheHandler {
@@ -603,6 +620,11 @@ class LazyDataCacheHandler implements CacheHandler {
     await (await this.resolve()).revalidateTag(tags, durations);
   }
 
+  async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+    const handler = await this.resolve();
+    return handler.getSegment ? handler.getSegment(key, segmentKey) : null;
+  }
+
   resetRequestCache(): void {
     this.loadedHandler?.resetRequestCache?.();
   }
@@ -806,6 +828,12 @@ export class TieredCacheHandler implements CacheHandler {
       this.front.revalidateTag(tags, durations),
       this.backing.revalidateTag(tags, durations),
     ]);
+  }
+
+  // An entry marked `segmentDataStoredApart` came from the backing (the front
+  // keeps the map it was written with), whose store holds its segments.
+  async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+    return this.backing.getSegment ? this.backing.getSegment(key, segmentKey) : null;
   }
 
   resetRequestCache(): void {

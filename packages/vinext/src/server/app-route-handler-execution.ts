@@ -305,6 +305,7 @@ export async function runAppRouteHandler(
       options.dynamicConfig === "error"
         ? options.dynamicConfig
         : "auto",
+    routePattern: options.routePattern,
     signal: options.requestSignal,
     staticGenerationErrorMessage(expression) {
       return getAppRouteStaticGenerationErrorMessage(options.routePattern, expression);

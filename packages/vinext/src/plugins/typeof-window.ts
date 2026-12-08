@@ -57,6 +57,16 @@ export type ConsumerEnvironmentReplacements = {
    * runtime branches out of the module graph, as webpack's DefinePlugin does.
    */
   nextRuntime?: string;
+  /**
+   * Compile-time `import.meta.env` built-ins. Turbopack inlines `SSR`, `DEV`,
+   * `PROD` and `MODE` and skips dependencies in the branches they make
+   * unreachable (turbopack-ecmascript `analyzer/well_known/mod.rs`,
+   * `WellKnownObjectKind::ImportMetaEnv`), so `if (!import.meta.env.SSR)
+   * require("client-only-dep")` never resolves the package on the server.
+   * Folding them before vite-plugin-commonjs hoists `require()` keeps those
+   * requires out of the module graph, as `nextRuntime` does.
+   */
+  importMetaEnv?: ImportMetaEnvReplacement;
   pruneUnreachableImports?: boolean;
   /**
    * Return null without walking the AST when folding cannot change the module's
@@ -64,6 +74,15 @@ export type ConsumerEnvironmentReplacements = {
    */
   onlyIfScannedImportsChange?: boolean;
 };
+
+export type ImportMetaEnvReplacement = {
+  SSR: boolean;
+  DEV: boolean;
+  PROD: boolean;
+  MODE: string;
+};
+
+const IMPORT_META_ENV_PRESCAN = /\bimport\s*\.\s*meta\s*\.\s*env\b/;
 
 type EnvironmentLike = {
   config: {
@@ -227,6 +246,69 @@ function evaluateNextRuntimeComparison(
   return node.operator === "==" || node.operator === "===" ? equal : !equal;
 }
 
+const IMPORT_META_ENV_KEYS = new Set<keyof ImportMetaEnvReplacement>([
+  "SSR",
+  "DEV",
+  "PROD",
+  "MODE",
+]);
+
+/** The built-in a plain `import.meta.env.X` (or `import.meta.env["X"]`) read names. */
+function importMetaEnvKey(node: ESTree.Node): keyof ImportMetaEnvReplacement | null {
+  if (node.type !== "MemberExpression") return null;
+  const env = node.object;
+  if (
+    env.type !== "MemberExpression" ||
+    env.computed ||
+    !isIdentifierNamed(env.property, "env") ||
+    env.object.type !== "MetaProperty" ||
+    !isIdentifierNamed(env.object.meta, "import") ||
+    !isIdentifierNamed(env.object.property, "meta")
+  ) {
+    return null;
+  }
+  const key = node.computed
+    ? stringLiteralValue(node.property)
+    : node.property.type === "Identifier"
+      ? node.property.name
+      : null;
+  return key !== null && IMPORT_META_ENV_KEYS.has(key as keyof ImportMetaEnvReplacement)
+    ? (key as keyof ImportMetaEnvReplacement)
+    : null;
+}
+
+function evaluateImportMetaEnvCondition(
+  node: ESTree.Node,
+  replacement: ImportMetaEnvReplacement,
+): boolean | null {
+  // `import.meta` cannot be shadowed, so no scope lookup is needed. The
+  // boolean built-ins fold wherever they appear: their value is the boolean.
+  const key = importMetaEnvKey(node);
+  if (key !== null) {
+    const value = replacement[key];
+    return typeof value === "boolean" ? value : null;
+  }
+  if (node.type === "UnaryExpression" && node.operator === "!") {
+    const value = evaluateImportMetaEnvCondition(node.argument, replacement);
+    return value === null ? null : !value;
+  }
+  if (node.type !== "BinaryExpression") return null;
+  if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
+
+  const leftKey = importMetaEnvKey(node.left);
+  const rightKey = leftKey === null ? importMetaEnvKey(node.right) : null;
+  const memberKey = leftKey ?? rightKey;
+  if (memberKey === null) return null;
+  const other = leftKey !== null ? node.right : node.left;
+  const value = replacement[memberKey];
+  const comparedValue =
+    typeof value === "boolean" ? booleanLiteralValue(other) : stringLiteralValue(other);
+  if (comparedValue === null) return null;
+
+  const equal = value === comparedValue;
+  return node.operator === "==" || node.operator === "===" ? equal : !equal;
+}
+
 type EvaluatedCondition = {
   value: boolean;
   effects: ESTree.Node[];
@@ -302,6 +384,10 @@ function evaluateConsumerCondition(
   }
   if (replacements.nextRuntime !== undefined) {
     const result = evaluateNextRuntimeComparison(node, replacements.nextRuntime, scope, isTest);
+    if (result !== null) return { value: result, effects: [], environment: true };
+  }
+  if (replacements.importMetaEnv !== undefined) {
+    const result = evaluateImportMetaEnvCondition(node, replacements.importMetaEnv);
     if (result !== null) return { value: result, effects: [], environment: true };
   }
   if (replacements.processBrowser === undefined) return null;
@@ -380,7 +466,14 @@ export function mayReplaceConsumerEnvironmentConditions(
     ((/\bprocess\b/.test(code) && /\bbrowser\b/.test(code)) || sourceEscapePattern.test(code));
   const mayContainNextRuntime =
     replacements.nextRuntime !== undefined && /\bNEXT_RUNTIME\b/.test(code);
-  return mayContainTypeofWindow || mayContainProcessBrowser || mayContainNextRuntime;
+  const mayContainImportMetaEnv =
+    replacements.importMetaEnv !== undefined && IMPORT_META_ENV_PRESCAN.test(code);
+  return (
+    mayContainTypeofWindow ||
+    mayContainProcessBrowser ||
+    mayContainNextRuntime ||
+    mayContainImportMetaEnv
+  );
 }
 
 export function replaceConsumerEnvironmentConditions(

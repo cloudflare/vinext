@@ -23,6 +23,7 @@ import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-
 import { parsePathPattern, type PathToken } from "../utils/path-to-regexp.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
+import { isGeneratedNextConfigCjsLoader } from "../utils/project.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -574,6 +575,13 @@ export type NextConfig = {
      */
     instrumentationClientRouterTransitionEvents?: boolean;
     /**
+     * Swaps the App Router's entry points (the navigator operations and the
+     * Server Action door) for the concurrent router queue in the browser
+     * bundle. In Next.js 16.4.6 the concurrent side is a stub whose every
+     * operation throws (client/components/concurrent-router-queue.ts).
+     */
+    concurrentRouterQueue?: boolean;
+    /**
      * Resolves each parallel route's metadata on its own branch and shows one
      * branch's head, as Next.js 16.4's opt-in resolver does
      * (lib/metadata/resolve-metadata-parallel.ts).
@@ -585,6 +593,8 @@ export type NextConfig = {
      * waits for it to return and runs again.
      */
     useOffline?: boolean;
+    /** Enables `with { type: "bytes" }` on ESM imports, as Turbopack does. */
+    turbopackImportTypeBytes?: boolean;
     /**
      * Enables App Router Segment Cache prefetch inlining. When provided as an
      * object, thresholds are resolved with Next.js defaults and non-finite
@@ -706,6 +716,12 @@ export type ResolvedNextConfig = {
   instrumentationInject: string[];
   cacheComponents: boolean;
   /**
+   * `experimental.useCache`, which Next.js backfills from `cacheComponents`
+   * when unset (server/config.ts). Only the route segment config check reads
+   * it: vinext compiles `"use cache"` either way.
+   */
+  useCache: boolean;
+  /**
    * Strict App Router route matching (Next.js's default since
    * vercel/next.js#97397): on unless `deprecated.looseRouteMatching` is set or
    * `experimental.explicitParallelRouteChildren` is `false`.
@@ -732,6 +748,8 @@ export type ResolvedNextConfig = {
   appNavFailHandling: boolean;
   /** `experimental.instrumentationClientRouterTransitionEvents`. */
   instrumentationClientRouterTransitionEvents: boolean;
+  /** `experimental.concurrentRouterQueue`. */
+  concurrentRouterQueue: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
    * `useRouter().experimental_gesturePush()`.
@@ -741,6 +759,8 @@ export type ResolvedNextConfig = {
   parallelRouteMetadata: boolean;
   /** `experimental.useOffline`: `next/offline` and the App Router's offline retry. */
   useOffline: boolean;
+  /** `experimental.turbopackImportTypeBytes`: `import x from "./f" with { type: "bytes" }`. */
+  turbopackImportTypeBytes: boolean;
   /**
    * Resolved `experimental.prefetchInlining` config. Next.js normalizes `true`
    * and partial object config into concrete thresholds.
@@ -782,6 +802,17 @@ export type ResolvedNextConfig = {
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
   /** Explicit module aliases preserved from wrapped next.config plugins. */
   aliases: Record<string, string>;
+  /**
+   * Alias keys mapped to `false` (`turbopack.resolveAlias` or the webpack
+   * `resolve.alias`): the request resolves to an empty module. A key with a
+   * `*` is a wildcard, like the string aliases.
+   */
+  emptyAliases: string[];
+  /**
+   * `experimental.turbopackLocalPostcssConfig`: a CSS file uses the PostCSS
+   * config nearest to it, falling back to the project root's.
+   */
+  turbopackLocalPostcssConfig: boolean;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
   allowedDevOrigins: string[];
   /** Extra allowed origins for server action CSRF validation (from experimental.serverActions.allowedOrigins). */
@@ -1034,6 +1065,14 @@ function isCjsError(e: unknown): boolean {
     msg.includes("__dirname is not defined") ||
     msg.includes("__filename is not defined")
   );
+}
+
+function readConfigSource(configPath: string): string {
+  try {
+    return fs.readFileSync(configPath, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 // Dev-server phase is the safe default for config loading: it enables all
@@ -1310,6 +1349,102 @@ function hasConfigProperty(config: NextConfig, propertyPath: string): boolean {
   return true;
 }
 
+/**
+ * The top-level keys of Next.js 16.4.6's next.config schema, a strictObject
+ * (packages/next/src/server/config-schema.ts:539-700).
+ */
+const NEXT_CONFIG_SCHEMA_KEYS = new Set([
+  "adapterPath",
+  "agentRules",
+  "allowedDevOrigins",
+  "assetPrefix",
+  "basePath",
+  "bundlePagesRouterDependencies",
+  "cacheComponents",
+  "cacheHandler",
+  "cacheHandlers",
+  "cacheLife",
+  "cacheMaxMemorySize",
+  "cleanDistDir",
+  "compiler",
+  "compress",
+  "configOrigin",
+  "crossOrigin",
+  "deprecated",
+  "deploymentId",
+  "supportsImmutableAssets",
+  "outputHashSalt",
+  "devIndicators",
+  "distDir",
+  "env",
+  "enablePrerenderSourceMaps",
+  "excludeDefaultMomentLocales",
+  "experimental",
+  "exportPathMap",
+  "generateBuildId",
+  "generateEtags",
+  "headers",
+  "htmlLimitedBots",
+  "httpAgentOptions",
+  "i18n",
+  "images",
+  "logging",
+  "modularizeImports",
+  "onDemandEntries",
+  "output",
+  "outputFileTracingRoot",
+  "outputFileTracingExcludes",
+  "outputFileTracingIncludes",
+  "pageExtensions",
+  "instrumentationClientInject",
+  "partialPrefetching",
+  "poweredByHeader",
+  "productionBrowserSourceMaps",
+  "reactCompiler",
+  "reactProductionProfiling",
+  "reactStrictMode",
+  "reactMaxHeadersLength",
+  "redirects",
+  "rewrites",
+  "sassOptions",
+  "serverExternalPackages",
+  "skipMiddlewareUrlNormalize",
+  "skipProxyUrlNormalize",
+  "skipTrailingSlashRedirect",
+  "staticPageGenerationTimeout",
+  "expireTime",
+  "target",
+  "trailingSlash",
+  "transpilePackages",
+  "turbopack",
+  "typescript",
+  "typedRoutes",
+  "useFileSystemPublicRoutes",
+  "webpack",
+  "watchOptions",
+]);
+
+/**
+ * Next.js validates the user config against its schema and warns about what
+ * fails (server/config.ts validateConfigSchema, :2667-2697). For a key the
+ * strict top-level object doesn't know, zod's `unrecognized_keys` issue reads
+ * "Unrecognized key(s) in object: 'a', 'b'", with no path at the top level
+ * (shared/lib/zod.ts processZodErrorMessage). Nested objects aren't checked
+ * here.
+ */
+export function unrecognizedNextConfigKeysWarning(
+  config: NextConfig,
+  configFileName: string,
+): string | null {
+  const unknownKeys = Object.keys(config).filter((key) => !NEXT_CONFIG_SCHEMA_KEYS.has(key));
+  if (unknownKeys.length === 0) return null;
+  return (
+    `Invalid ${configFileName} options detected: \n` +
+    `    Unrecognized key(s) in object: ${unknownKeys.map((key) => `'${key}'`).join(", ")}\n` +
+    "See more info here: https://nextjs.org/docs/messages/invalid-next-config"
+  );
+}
+
 const emittedConfigWarnings = new Set<string>();
 
 function warnConfigOnce(message: string): void {
@@ -1349,6 +1484,13 @@ function warnDeprecatedConfigOptions(config: NextConfig, configFileName: string)
 
   for (const [propertyPath, warning] of warnings) {
     if (hasConfigProperty(config, propertyPath)) warnConfigOnce(warning);
+  }
+  // Only a list with entries, as `userConfig.images?.domains?.length` in
+  // Next.js's checkDeprecations (server/config.ts).
+  if (config.images?.domains?.length) {
+    warnConfigOnce(
+      `\`images.domains\` is deprecated in favor of \`images.remotePatterns\`. Please update ${configFileName} to protect your application from malicious users.`,
+    );
   }
   // Next.js drops nullish nested values before warning about a moved key.
   const experimental = readOptionalRecord(config.experimental);
@@ -1428,7 +1570,13 @@ async function loadConfigViaRequire(
   try {
     return await unwrapConfig(require(configPath), phase);
   } catch (e) {
-    if (!shouldRetryAsCommonJs(e, configPath)) throw e;
+    // A `.cjs` config is CommonJS already, but a local `.js` file it requires
+    // (`require("./relay.config")`) is an ES module to Node in a
+    // `"type": "module"` package and throws "module is not defined". The
+    // shared loader compiles such dependencies as CommonJS, as Next.js loads
+    // them in the project vinext init made an ES module.
+    const nestedCommonJs = configPath.endsWith(".cjs") && isCjsError(e);
+    if (!nestedCommonJs && !shouldRetryAsCommonJs(e, configPath)) throw e;
     return await unwrapConfig(loadCommonJsModule(configPath), phase);
   }
 }
@@ -1574,9 +1722,18 @@ async function loadNextConfigWithPackageIdentity(
   } catch (e) {
     // If the error indicates a CJS file loaded in ESM context, retry with
     // createRequire which provides a proper CommonJS environment.
-    if (isCjsError(e) && (filename.endsWith(".js") || filename.endsWith(".cjs"))) {
+    // The next.config.mjs vinext init writes in front of a CommonJS config
+    // only requires next.config.cjs, so the retry loads that file.
+    const requirePath =
+      filename.endsWith(".js") || filename.endsWith(".cjs")
+        ? configPath
+        : filename === "next.config.mjs" &&
+            isGeneratedNextConfigCjsLoader(readConfigSource(configPath))
+          ? path.join(path.dirname(configPath), "next.config.cjs")
+          : null;
+    if (isCjsError(e) && requirePath !== null) {
       try {
-        return await loadConfigViaRequire(configPath, root, phase);
+        return await loadConfigViaRequire(requirePath, root, phase);
       } catch (e2) {
         warnConfigLoadFailure(filename, e2 as Error);
         throw e2;
@@ -2439,6 +2596,7 @@ export async function resolveNextConfig(
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
+      useCache: false,
       strictRouteMatching: true,
       explicitParallelRouteChildren: true,
       typedRoutes: false,
@@ -2446,9 +2604,11 @@ export async function resolveNextConfig(
       cachedNavigations: false,
       appNavFailHandling: false,
       instrumentationClientRouterTransitionEvents: false,
+      concurrentRouterQueue: false,
       gestureTransition: false,
       parallelRouteMetadata: false,
       useOffline: false,
+      turbopackImportTypeBytes: false,
       prefetchInlining: normalizePrefetchInliningConfig(undefined),
       staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
       useCacheTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT * 0.9,
@@ -2462,6 +2622,8 @@ export async function resolveNextConfig(
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
+      emptyAliases: [],
+      turbopackLocalPostcssConfig: false,
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],
@@ -2543,6 +2705,8 @@ export async function resolveNextConfig(
   }
 
   const configFileName = describeConfigSource(root, options.configSource);
+  const schemaWarning = unrecognizedNextConfigKeysWarning(config, configFileName);
+  if (schemaWarning) warnConfigOnce(schemaWarning);
   warnDeprecatedConfigOptions(config, configFileName);
   rejectRemovedExperimentalOptions(config, configFileName);
 
@@ -2989,6 +3153,8 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     instrumentationInject: readStringArray(config.instrumentationInject),
     cacheComponents,
+    useCache:
+      typeof experimental?.useCache === "boolean" ? experimental.useCache : cacheComponents,
     ...resolveStrictRouteMatching(config, experimental),
     // Next.js copies a moved `experimental.typedRoutes` over the top-level key
     // (warnOptionHasBeenMovedOutOfExperimental).
@@ -2999,9 +3165,11 @@ export async function resolveNextConfig(
     appNavFailHandling: experimental?.appNavFailHandling === true,
     instrumentationClientRouterTransitionEvents:
       experimental?.instrumentationClientRouterTransitionEvents === true,
+    concurrentRouterQueue: experimental?.concurrentRouterQueue === true,
     gestureTransition: experimental?.gestureTransition === true,
     parallelRouteMetadata: experimental?.parallelRouteMetadata === true,
     useOffline: experimental?.useOffline === true,
+    turbopackImportTypeBytes: experimental?.turbopackImportTypeBytes === true,
     prefetchInlining,
     ...resolveUseCacheTimeouts(config, experimental),
     redirects,
@@ -3014,6 +3182,8 @@ export async function resolveNextConfig(
     mdx,
     nextIntlCatalogLoader,
     aliases,
+    emptyAliases: extractTurboEmptyAliases(config),
+    turbopackLocalPostcssConfig: experimental?.turbopackLocalPostcssConfig === true,
     allowedDevOrigins,
     serverActionsAllowedOrigins,
     allowedRevalidateHeaderKeys: Array.isArray(experimental?.allowedRevalidateHeaderKeys)
@@ -3181,6 +3351,20 @@ function extractTurboAliases(config: NextConfig, root: string): Record<string, s
     ...normalizeAliasEntries(readOptionalRecord(experimentalTurbo?.resolveAlias), root),
     ...normalizeAliasEntries(readOptionalRecord(topLevelTurbopack?.resolveAlias), root),
   };
+}
+
+/**
+ * `resolveAlias` keys mapped to `false`. Next.js gives Turbopack an
+ * `ImportMapping::Empty` for them (next-core next_import_map.rs
+ * `export_value_to_import_mapping`): the request resolves to an empty module.
+ */
+function extractTurboEmptyAliases(config: NextConfig): string[] {
+  const experimental = readOptionalRecord(config.experimental);
+  const merged = {
+    ...readOptionalRecord(readOptionalRecord(experimental?.turbo)?.resolveAlias),
+    ...readOptionalRecord(readOptionalRecord(config.turbopack)?.resolveAlias),
+  };
+  return Object.keys(merged).filter((key) => merged[key] === false);
 }
 
 /**

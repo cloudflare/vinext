@@ -21,6 +21,7 @@ import {
 import { matchRoutePatternPrefix, matchRoutePatternRaw } from "../../routing/route-pattern.js";
 import { decodePercentEncodedUnreserved, splitPathSegments } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
+import { readRouteEntry } from "./app-segment-cache.js";
 
 declare global {
   // Window is an ambient interface from lib.dom; interface merging is required
@@ -80,8 +81,8 @@ export type AppRoutePrefetchPolicy = {
    * prefetch, so the server renders the shell for the request instead of
    * serving the stored one (`prefetchesAtRuntime` in
    * server/app-page-static-shell-prefetch.ts). A Partial Prefetching route's
-   * App Shell also asks for one once its static attempt reported a hole for
-   * request data (`markAppRouteShellNeedsRuntime`).
+   * App Shell also asks for one when its route tree's `ShouldAttemptStaticShell`
+   * hint is unset.
    */
   prefetchesAtRuntime?: true;
 };
@@ -128,20 +129,24 @@ const UNMATCHED_APP_ROUTE_PREFETCH: AppRoutePrefetchPolicy = {
   shouldPrefetch: true,
 };
 
-/**
- * Partial Prefetching routes whose static App Shell attempt reported a hole
- * for request data (`fetchAppShellWithRuntimeFallback`). Next.js reads that
- * from the build's `ShouldAttemptStaticShell` prefetch hint; vinext renders a
- * route's App Shell on its first prefetch, so the client learns it from that
- * response, and later App Shell prefetches of the route skip the static
- * attempt. Keyed by the manifest's route, so it holds for every param value.
- */
-const appShellRuntimeHintRoutes = new WeakSet<VinextLinkPrefetchRoute>();
+/** Next.js's `PrefetchHint.ShouldAttemptStaticShell` (shared/lib/app-router-types.ts). */
+const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
 
-/** Record that the href's route needs a runtime App Shell request. */
-export function markAppRouteShellNeedsRuntime(href: string): void {
-  const match = matchAppPrefetchRoute(href);
-  if (match !== null) appShellRuntimeHintRoutes.add(match.route);
+/**
+ * Whether the route's tree says its App Shell needs a runtime request: the
+ * build's prerender of its App Shell stage read request data, so the server
+ * left `ShouldAttemptStaticShell` unset (Next.js's scheduler reads the same
+ * bit, `pingSegmentInCacheComponentsTree`). The server stamps it on every
+ * node, so the root's is the route's. Unknown until the route's tree is
+ * cached: the static attempt goes first then, and its response's
+ * `needsRuntimeRequest` still sends the runtime request
+ * (`fetchAppShellWithRuntimeFallback`).
+ */
+function isAppShellStaticAttemptRuled(routeHref: string): boolean {
+  const url = new URL(routeHref, "http://vinext.local");
+  const tree =
+    readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null;
+  return tree !== null && (tree.prefetchHints & PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL) === 0;
 }
 
 export function canAutoPrefetchFullAppRoute(href: string): boolean {
@@ -363,7 +368,7 @@ export function resolveAutoAppRoutePrefetch(
     // reported a hole for request data.
     ...(staticShell &&
     (route.instant === "runtime" ||
-      (route.partialPrefetching === true && appShellRuntimeHintRoutes.has(route)))
+      (route.partialPrefetching === true && isAppShellStaticAttemptRuled(routeHref)))
       ? { prefetchesAtRuntime: true }
       : {}),
   };

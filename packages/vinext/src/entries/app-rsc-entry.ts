@@ -721,9 +721,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedRoutes) { return __routeMatcher.matchRoute(pathname, excludedRoutes); }
+function matchRequestRoute(pathname, excludedRoutes) { return __routeMatcher.matchRequestRoute(pathname, excludedRoutes); }
+function matchRawRequestRoute(pathname, excludedRoutes) { return __routeMatcher.matchRawRequestRoute(pathname, excludedRoutes); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -1068,7 +1068,7 @@ import {
   createRouteTreePrefetch as __createRouteTreePrefetch,
   measureAppRouteTreePrefetchSizes as __measureAppRouteTreePrefetchSizes,
 } from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
-    : ""
+    : `import { createRouteTreePrefetch as __createRouteTreePrefetch } from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
 }import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
 import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
 
@@ -1238,8 +1238,11 @@ import {
   appIsrHtmlKey as __isrHtmlKey,
   appIsrRscKey as __isrRscKey,
   appIsrRouteKey as __isrRouteKey,
+  appIsrStaticShellRscKey as __isrStaticShellRscKey,
   isrGet as __isrGet,
   isrGetFallbackShell as __isrGetFallbackShell,
+  isrGetFallbackShellSegment as __isrGetFallbackShellSegment,
+  isrGetSegment as __isrGetSegment,
   isrGetReadsFallbackShells as __isrGetReadsFallbackShells,
   isrPageReadsFindOwnShells as __isrPageReadsFindOwnShells,
   isrSet as __isrSet,
@@ -1629,16 +1632,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRoute(url, excludedRoutes);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRequestRoute(url, excludedRoutes);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedRoutes);
 }
 
 /**
@@ -1719,6 +1722,9 @@ export async function seedMemoryCacheFromPrerender(serverDir) {
     buildAppPageRscKey(pathname) {
       return __isrRscKey(pathname);
     },
+    buildAppPageStaticShellKey(pathname) {
+      return __isrStaticShellRscKey(pathname);
+    },
     buildAppRouteKey(pathname) {
       return __isrRouteKey(pathname);
     },
@@ -1783,7 +1789,18 @@ async function __collectPrefetchHints({ pathname, pattern, rscData }) {
   });
 }
 `
-    : ""
+    : `
+// Like Next.js's collectPrefetchHints with inlining off
+// (server/app-render/collect-segment-data.tsx, \`inlining === false\`): nothing
+// is measured, and the tree carries no inlining bits. The build still writes
+// it, so the page-global static-attempt hints reach every route.
+async function __collectPrefetchHints({ pathname, pattern }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  await __ensureRouteLoaded(match.route);
+  return __createRouteTreePrefetch(match.route, { prefetchInlining: false });
+}
+`
 }
 // Like Next.js's collectSegmentData (export/routes/app-page.ts), split a page's
 // prerendered Flight payload into its segment prefetch responses, for a page
@@ -1800,6 +1817,22 @@ async function __collectSegmentData({ pathname, pattern, rscData }) {
     route: match.route,
   });
 }
+// The route skeleton stored with a page's entry (its \`/_tree\` segment data),
+// which the route tree prefetch sends after the tree: the static shell's under
+// Cache Components, else the page's RSC entry's.
+// A store that keeps each segment apart (\`segmentDataStoredApart\`) is asked
+// for \`/_tree\` alone, from the source the entry was read from.
+async function __readRouteTreeSkeleton({ cachePathname, cleanPathname }) {
+  const key = ${
+    cacheComponents ? "__isrStaticShellRscKey(cachePathname)" : "__isrRscKey(cleanPathname)"
+  };
+  const cached = await ${cacheComponents ? "__isrGetFallbackShell" : "__isrGet"}(key);
+  const value = cached?.value?.value;
+  if (!cached || cached.isExpired === true || value?.kind !== "APP_PAGE") return null;
+  if (value.segmentData) return value.segmentData["/_tree"] ?? null;
+  if (value.segmentDataStoredApart !== true) return null;
+  return ${cacheComponents ? "__isrGetFallbackShellSegment" : "__isrGetSegment"}(key, "/_tree");
+}
 __setPagesClientAssets(__pagesClientAssets);
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 function __VINEXT_ACTION_OWNERS() { return ${actionOwners === undefined ? "__vinextActionOwners" : safeJsonStringify(actionOwners)}; }
@@ -1807,8 +1840,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   assetPrefix: __assetPrefix,
   basePath: __basePath,
   buildId: process.env.__VINEXT_BUILD_ID ?? null,
-  ${prefetchInlining ? "collectPrefetchHints: __collectPrefetchHints," : ""}
+  collectPrefetchHints: __collectPrefetchHints,
   collectSegmentData: __collectSegmentData,
+  readRouteTreeSkeleton: __readRouteTreeSkeleton,
   ensureRouteLoaded: __ensureRouteLoaded,
   resolveClosedParamNames: __resolveRouteClosedParamNames,
   async isDynamicParamsMiss(route, params, pathname) {
@@ -1988,6 +2022,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       isrDebug: __isrDebug,
       isrGet: __isrGet,
       isrGetFallbackShell: __isrGetFallbackShell,
+      isrGetFallbackShellSegment: __isrGetFallbackShellSegment,
+      isrGetSegment: __isrGetSegment,
       isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),
       isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),
       isrSetFallbackShell: __isrSetFallbackShell,

@@ -96,6 +96,8 @@ export type RouteEntry = {
   couldBeIntercepted: boolean;
   staleAt: number;
   buildId: string | null;
+  /** The deployment the tree came from (`x-vinext-rsc-compatibility-id`). */
+  compatibilityId: string | null;
   /** Settles when a pending entry does. */
   pending?: Promise<void>;
 };
@@ -118,6 +120,9 @@ export type SegmentEntry = {
   size: number;
   pending?: Promise<void>;
 };
+
+/** Route entries kept, least recently used dropped first. */
+const MAX_ROUTE_ENTRIES = 1000;
 
 /** Next's segment cache budget (cache-map.ts, 50 MB). */
 export const SEGMENT_CACHE_MAX_BYTES = 50 * 1024 * 1024;
@@ -208,6 +213,14 @@ export class CacheMap<V> {
     if (node) this.removeNode(key, node, false);
   }
 
+  /**
+   * Every stored value, most recently used first, without touching recency:
+   * optimistic routing scans them for another URL of a route.
+   */
+  valuesByRecency(): V[] {
+    return [...this.lru].reverse().map((node) => node.value);
+  }
+
   /** Drop every value `predicate` selects. */
   deleteWhere(predicate: (value: V) => boolean): void {
     for (const node of [...this.lru]) {
@@ -268,9 +281,9 @@ type SegmentCacheWindow = typeof globalThis & { __VINEXT_SEGMENT_CACHE__?: Segme
 
 export function createSegmentCache(maxBytes = SEGMENT_CACHE_MAX_BYTES): SegmentCache {
   return {
-    // Route entries hold no data, only a tree and a skeleton: counted at a
-    // nominal size so the budget is the segments'.
-    routes: new CacheMap<RouteEntry>(Number.POSITIVE_INFINITY),
+    // Route entries hold no data, only a tree and a skeleton: each counts as
+    // one, so the budget is a number of routes, LRU like the segments.
+    routes: new CacheMap<RouteEntry>(MAX_ROUTE_ENTRIES),
     segments: new CacheMap<SegmentEntry>(maxBytes),
   };
 }

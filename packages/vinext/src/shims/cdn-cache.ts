@@ -258,6 +258,16 @@ export type CdnCacheAdapter = {
    */
   get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null>;
 
+  /**
+   * Read one segment response of the APP_PAGE entry this adapter's `get()`
+   * returned for `key` marked `segmentDataStoredApart`, as
+   * `CacheHandler.getSegment` does: the bytes, null when the entry has no
+   * such segment, a throw when the read fails.
+   *
+   * Default: the data cache's.
+   */
+  getSegment?(key: string, segmentKey: string): Promise<ArrayBuffer | null>;
+
   /** Also supplies build-time PAGES entries for pages without getStaticProps. */
   readonly hasPrerenderedPages?: boolean;
 
@@ -342,6 +352,12 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const { getDataCacheHandler } = await import("./cache-handler.js");
     return getDataCacheHandler().get(key, ctx);
+  }
+
+  async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+    const { getDataCacheHandler } = await import("./cache-handler.js");
+    const handler = getDataCacheHandler();
+    return handler.getSegment ? handler.getSegment(key, segmentKey) : null;
   }
 
   async set(

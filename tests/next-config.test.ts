@@ -15,6 +15,7 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import { renameCJSConfigs } from "../packages/vinext/src/utils/project.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -168,6 +169,36 @@ describe("deprecated config warnings", () => {
       "`skipMiddlewareUrlNormalize` is deprecated. Please use `skipProxyUrlNormalize` instead in next.config.js.",
       "`experimental.instrumentationHook` is no longer needed, because `instrumentation.js` is available by default. You can remove it from next.config.js.",
     ]);
+  });
+
+  // Ported from Next.js: test/e2e/config-schema-check/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/config-schema-check/index.test.ts
+  it("warns once about top-level keys outside Next.js's config schema", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const message =
+      "Invalid next.config.js options detected: \n" +
+      "    Unrecognized key(s) in object: 'badKey', 'otherBadKey'\n" +
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config";
+
+    await resolveNextConfig({ badKey: "badValue", otherBadKey: 1 } as never);
+    await resolveNextConfig({ badKey: "badValue", otherBadKey: 1 } as never);
+    await resolveNextConfig({ basePath: "/docs", compress: true, generateEtags: true });
+
+    expect(warn.mock.calls.map(([warning]) => warning)).toEqual([message]);
+  });
+
+  it("warns that images.domains is deprecated only when it lists a domain", async () => {
+    // test/e2e/next-image-new/image-from-node-modules: "should warn when
+    // using images.domains config".
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const message =
+      "`images.domains` is deprecated in favor of `images.remotePatterns`. Please update next.config.js to protect your application from malicious users.";
+
+    await resolveNextConfig({ images: { domains: [] } });
+    expect(warn.mock.calls.map(([warning]) => warning)).not.toContain(message);
+
+    await resolveNextConfig({ images: { domains: ["i.imgur.com"] } });
+    expect(warn.mock.calls.map(([warning]) => warning)).toContain(message);
   });
 
   it("warns once across repeated config resolution", async () => {
@@ -381,6 +412,30 @@ module.exports = { basePath: values.basePath };
 
     const config = await loadNextConfig(tmpDir);
     expect(config?.basePath).toBe("/nested");
+  });
+
+  // Ported from Next.js: test/e2e/relay-graphql-swc-single-project, whose
+  // next.config.js reads `require('./relay.config')`. vinext init moves the
+  // config to next.config.cjs behind a generated next.config.mjs; Node then
+  // loads relay.config.js as an ES module and the build failed with "module
+  // is not defined in ES module scope".
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/relay-graphql-swc-single-project/next.config.js
+  it("loads a .js file the config vinext init moved to next.config.cjs requires", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "relay.config.js"),
+      `module.exports = {\n  src: './queries',\n  schema: './schema.graphql',\n  language: 'typescript',\n}\n`,
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `const relay = require('./relay.config')\n\nmodule.exports = {\n  compiler: {\n    relay,\n  },\n}\n`,
+    );
+    expect(renameCJSConfigs(tmpDir)).toContainEqual(["next.config.js", "next.config.cjs"]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.mjs"))).toBe(true);
+
+    const config = await loadNextConfig(tmpDir);
+    expect(config?.compiler).toEqual({
+      relay: { src: "./queries", schema: "./schema.graphql", language: "typescript" },
+    });
   });
 
   it("loads nested CommonJS .js dependencies from read-only symlink targets", async () => {
@@ -2721,6 +2776,18 @@ describe("resolveNextConfig instrumentationClientRouterTransitionEvents", () => 
   });
 });
 
+describe("resolveNextConfig concurrentRouterQueue", () => {
+  it("defaults experimental.concurrentRouterQueue to false, as Next.js 16.4.6 does", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.concurrentRouterQueue).toBe(false);
+  });
+
+  it("reads experimental.concurrentRouterQueue from next.config", async () => {
+    const resolved = await resolveNextConfig({ experimental: { concurrentRouterQueue: true } });
+    expect(resolved.concurrentRouterQueue).toBe(true);
+  });
+});
+
 describe("resolveNextConfig parallelRouteMetadata", () => {
   it("defaults experimental.parallelRouteMetadata to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -3224,10 +3291,12 @@ describe("detectNextIntlConfig", () => {
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
+      useCache: false,
       partialPrefetching: false,
       cachedNavigations: false,
       appNavFailHandling: false,
       instrumentationClientRouterTransitionEvents: false,
+      concurrentRouterQueue: false,
       gestureTransition: false,
       parallelRouteMetadata: false,
       useOffline: false,
@@ -3243,6 +3312,8 @@ describe("detectNextIntlConfig", () => {
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
+      emptyAliases: [],
+      turbopackLocalPostcssConfig: false,
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],

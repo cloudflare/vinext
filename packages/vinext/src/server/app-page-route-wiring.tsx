@@ -2267,7 +2267,7 @@ export function buildAppPageElements<
     }
     type BranchLayoutEntry = {
       component: AppPageComponent;
-      /** Index into the slot's `configLayouts`, whose slots it takes. */
+      /** Index into the slot's `configLayouts`, whose slots it takes (-1: the slot's own layout). */
       configLayoutIndex?: number;
       /** Index into the override's `layoutModules`, whose slots it takes. */
       overrideLayoutIndex?: number;
@@ -2323,7 +2323,14 @@ export function buildAppPageElements<
     if (slotLayoutComponent) {
       const rootEntries = branchLayouts.get(0) ?? [];
       branchLayouts.set(0, [
-        { component: slotLayoutComponent, params: slotOwnerParams },
+        {
+          component: slotLayoutComponent,
+          // The slot's own layout holds the `@slot` folders beside it, like
+          // any loader-tree segment (configLayoutSlots at layoutIndex -1).
+          // An intercepting route's tree brings its own layouts instead.
+          ...(hasSlotTreeOverride ? {} : { configLayoutIndex: -1 }),
+          params: slotOwnerParams,
+        },
         ...rootEntries,
       ]);
     }

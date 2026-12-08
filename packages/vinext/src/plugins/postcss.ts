@@ -268,3 +268,190 @@ async function loadTurbopackJsonPostcssConfig(
   );
   return { plugins };
 }
+
+/**
+ * The config names Turbopack looks for in each directory, in its order
+ * (turbopack-node/src/transforms/postcss.rs `postcss_configs`).
+ */
+const TURBOPACK_POSTCSS_CONFIG_FILES = [
+  ".postcssrc",
+  ".postcssrc.json",
+  ".postcssrc.yaml",
+  ".postcssrc.yml",
+  ".postcssrc.js",
+  ".postcssrc.mjs",
+  ".postcssrc.cjs",
+  ".postcssrc.ts",
+  ".postcssrc.mts",
+  ".postcssrc.cts",
+  ".config/postcssrc",
+  ".config/postcssrc.json",
+  ".config/postcssrc.yaml",
+  ".config/postcssrc.yml",
+  ".config/postcssrc.js",
+  ".config/postcssrc.mjs",
+  ".config/postcssrc.cjs",
+  ".config/postcssrc.ts",
+  ".config/postcssrc.mts",
+  ".config/postcssrc.cts",
+  "postcss.config.js",
+  "postcss.config.mjs",
+  "postcss.config.cjs",
+  "postcss.config.ts",
+  "postcss.config.mts",
+  "postcss.config.cts",
+  TURBOPACK_JSON_POSTCSS_CONFIG_FILE,
+];
+
+/**
+ * The PostCSS config nearest to `directory`: its own, else its parents' up
+ * to the filesystem root, like Turbopack's `find_context_file_or_package_key`
+ * (a `package.json` with a `postcss` key counts too).
+ */
+function findPostcssConfig(directory: string): string | null {
+  for (let dir = directory; ; ) {
+    for (const name of TURBOPACK_POSTCSS_CONFIG_FILES) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    const packageJson = path.join(dir, "package.json");
+    if (fs.existsSync(packageJson) && hasPackageJsonPostcssConfig(dir)) return packageJson;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+async function readPostcssConfig(configPath: string): Promise<unknown> {
+  const name = path.basename(configPath);
+  if (name === "package.json") {
+    return JSON.parse(fs.readFileSync(configPath, "utf-8")).postcss;
+  }
+  if (/\.ya?ml$/.test(name)) {
+    throw new Error(
+      `[vinext] ${configPath}: YAML PostCSS configs are not supported with experimental.turbopackLocalPostcssConfig`,
+    );
+  }
+  if (name.endsWith(".json") || name === ".postcssrc" || name === "postcssrc") {
+    return parseJson5(fs.readFileSync(configPath, "utf-8"), configPath);
+  }
+  return importExportWithCommonJsFallback(configPath);
+}
+
+/**
+ * A config's plugins, as Turbopack's PostCSS transform builds its processor
+ * (turbopack-node/js/src/transforms/postcss.ts `init`): a function config is
+ * called with `{ env: "development" }`, array entries are plugins, names or
+ * `[name, options]`, and object entries with truthy options are
+ * `require(name)(options)`.
+ */
+async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[]> {
+  let config = await readPostcssConfig(configPath);
+  if (typeof config === "function") config = await config({ env: "development" });
+  if (config === undefined) {
+    throw new Error(
+      `[vinext] PostCSS config ${configPath} is undefined (make sure to export an function or object from config file)`,
+    );
+  }
+  const rawPlugins = (config as { plugins?: unknown } | null)?.plugins;
+  let entries: unknown[];
+  if (Array.isArray(rawPlugins)) {
+    entries = rawPlugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
+  } else if (rawPlugins && typeof rawPlugins === "object") {
+    entries = Object.entries(rawPlugins).filter(([, options]) => options);
+  } else {
+    entries = [];
+  }
+  const req = createRequire(configPath);
+  return Promise.all(
+    entries.map(async (entry) => {
+      if (!Array.isArray(entry)) return entry;
+      const [plugin, options] = entry as [unknown, unknown];
+      let factory =
+        typeof plugin === "string" ? await loadPluginExport(req.resolve(plugin)) : plugin;
+      if (factory && typeof factory === "object" && "default" in factory) {
+        factory = (factory as { default: unknown }).default;
+      }
+      if (typeof factory !== "function") {
+        throw new Error(`[vinext] PostCSS plugin ${String(plugin)} in ${configPath} is not a function`);
+      }
+      return factory(options);
+    }),
+  );
+}
+
+type PostcssHelpers = {
+  result: {
+    opts: { from?: string };
+    messages: Array<Record<string, unknown>>;
+  };
+  postcss: (plugins: unknown[]) => {
+    process(
+      css: string,
+      options: Record<string, unknown>,
+    ): Promise<{
+      root: { nodes: unknown[] };
+      messages: Array<Record<string, unknown>>;
+    }>;
+  };
+};
+
+type PostcssRoot = {
+  source?: { input?: { file?: string; map?: { text?: string } } };
+  toString(): string;
+  removeAll(): void;
+  append(nodes: unknown[]): void;
+};
+
+/**
+ * `experimental.turbopackLocalPostcssConfig` (Next.js 16.4.6
+ * config-shared.ts; next-core next_client/context.rs and next_server/
+ * context.rs pick `PostCssConfigLocation::LocalPathOrProjectPath`): each CSS
+ * file is processed with the PostCSS config nearest to it, and only files
+ * under node_modules keep the project root's.
+ *
+ * Vite loads one PostCSS config for every file, so vinext hands it this
+ * single plugin as `css.postcss`, which runs the file's own config. It
+ * comes first in Vite's chain, where the config's plugins would be.
+ */
+export function createLocalPostcssConfig(projectRoot: string): { plugins: unknown[] } {
+  const pluginsByConfig = new Map<string, Promise<unknown[]>>();
+  const plugin = {
+    postcssPlugin: "vinext:local-postcss-config",
+    async Once(root: PostcssRoot, helpers: PostcssHelpers) {
+      const file = root.source?.input?.file ?? helpers.result.opts.from;
+      if (!file) return;
+      // Foreign code: the project root's config only (`PostCssConfigLocation::ProjectPath`).
+      const configPath = NODE_MODULES_SEGMENT_RE.test(path.relative(projectRoot, file))
+        ? findPostcssConfig(projectRoot)
+        : findPostcssConfig(path.dirname(file));
+      if (!configPath) return;
+      let plugins = pluginsByConfig.get(configPath);
+      if (!plugins) {
+        plugins = loadPostcssConfigPlugins(configPath);
+        pluginsByConfig.set(configPath, plugins);
+      }
+      const configPlugins = await plugins;
+      helpers.result.messages.push({
+        type: "dependency",
+        plugin: "vinext:local-postcss-config",
+        file: configPath,
+        parent: file,
+      });
+      if (configPlugins.length === 0) return;
+      // A separate run on the same source: the config's plugins see the whole
+      // stylesheet, and its nodes replace the root's for the plugins after.
+      const prev = root.source?.input?.map?.text;
+      const processed = await helpers.postcss(configPlugins).process(root.toString(), {
+        from: file,
+        map: { prev, inline: false, annotation: false, sourcesContent: true },
+      });
+      root.removeAll();
+      root.append(processed.root.nodes);
+      helpers.result.messages.push(...processed.messages);
+    },
+  };
+  return { plugins: [plugin] };
+}
+
+const NODE_MODULES_SEGMENT_RE = /(?:^|[\\/])node_modules(?:[\\/]|$)/;

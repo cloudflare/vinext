@@ -3,8 +3,9 @@
  *
  * vinext never depends on `sharp`: it is resolved from the application, the
  * way `next` lists it as an optional dependency. When the application has it
- * installed, the Node.js server and the build optimize images with it; when it
- * does not, images are served as-is, as before.
+ * installed, directly or as the optional dependency of its `next`, the Node.js
+ * server and the build optimize images with it; when it does not, images are
+ * served as-is, as before.
  *
  * Mirrors Next.js' packages/next/src/server/image-optimizer/sharp.ts.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/image-optimizer/sharp.ts
@@ -51,7 +52,7 @@ export function loadSharp(roots: readonly string[]): Promise<Sharp | null> {
   if (!pending) {
     pending = Promise.resolve().then(() => {
       for (const root of roots) {
-        const packageDir = findInstalledPackage(root, "sharp");
+        const packageDir = findSharpPackage(root);
         if (!packageDir) continue;
         try {
           const sharp = createRequire(path.join(root, "noop.js"))(packageDir) as Sharp;
@@ -82,6 +83,21 @@ function findInstalledPackage(root: string, name: string): string | null {
     if (parent === dir) return null;
     dir = parent;
   }
+}
+
+/**
+ * The `sharp` an application at `root` resolves: its own, or else the one its
+ * `next` installs as an optional dependency. Next.js requires sharp from its
+ * own package (getSharp in server/image-optimizer/transform.ts), so an app
+ * that only depends on `next` optimizes images with it. Under pnpm that copy
+ * isn't in the app's `node_modules`, only next to `next`'s real directory.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/package.json (optionalDependencies)
+ */
+export function findSharpPackage(root: string): string | null {
+  const own = findInstalledPackage(root, "sharp");
+  if (own) return own;
+  const next = findInstalledPackage(root, "next");
+  return next ? findInstalledPackage(fs.realpathSync(next), "sharp") : null;
 }
 
 const configured = new WeakSet<Sharp>();

@@ -543,6 +543,41 @@ if (!process.env.NEXT_RUNTIME) require("no-runtime-dep")`;
     expect(client?.code).not.toContain("server()");
   });
 
+  // Ported from Next.js: test/e2e/import-meta-env/app/page.tsx
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/import-meta-env/app/page.tsx
+  // The server build failed to resolve the dead-branch require() before.
+  it("folds import.meta.env built-ins before require() hoisting", () => {
+    const source = `const env = import.meta.env
+if (!import.meta.env.SSR) {
+  require('this-server-only-package-does-not-exist')
+}
+if (import.meta.env.DEV && import.meta.env.PROD) {
+  require('this-impossible-package-does-not-exist')
+}
+if (import.meta.env['MODE'] !== 'production') require('dev-only-dep')
+const label = import.meta.env.SSR ? 'server' : require('client-label')
+const unknown = import.meta.env.UNKNOWN ? require('unknown-dep') : null`;
+    const server = { SSR: true, DEV: false, PROD: true, MODE: "production" };
+
+    const result = replaceConsumerEnvironmentConditions(source, { importMetaEnv: server });
+    expect(result?.code).not.toContain("this-server-only-package-does-not-exist");
+    expect(result?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(result?.code).not.toContain("dev-only-dep");
+    expect(result?.code).not.toContain("client-label");
+    expect(result?.code).toContain("'server'");
+    // Only the built-ins are known at compile time; other keys stay reads.
+    expect(result?.code).toContain("require('unknown-dep')");
+    expect(result?.code).toContain("const env = import.meta.env");
+
+    const client = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: { SSR: false, DEV: true, PROD: false, MODE: "development" },
+    });
+    expect(client?.code).toContain("this-server-only-package-does-not-exist");
+    expect(client?.code).toContain("dev-only-dep");
+    expect(client?.code).toContain("client-label");
+    expect(client?.code).not.toContain("this-impossible-package-does-not-exist");
+  });
+
   it("keeps bare NEXT_RUNTIME reads whose value is used", () => {
     const source = `const runtime = process.env.NEXT_RUNTIME ?? "fallback"
 const name = process.env.NEXT_RUNTIME || "none"

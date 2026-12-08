@@ -103,6 +103,24 @@ export function assertPages404DoesNotReturnNotFound(
 }
 
 /**
+ * A page that exports getStaticPaths without getStaticProps fails its render,
+ * as in Next.js 16.4.6 packages/next/src/server/render.tsx:601-605. With no
+ * getStaticProps the page is automatically static, so `next build` renders it
+ * for each listed path and the error fails the build; in development the
+ * request answers with the error.
+ */
+export function assertPagesStaticPathsHaveStaticProps(
+  routePattern: string,
+  pageModule: Pick<PagesPageModule, "getStaticPaths" | "getStaticProps">,
+): void {
+  if (pageModule.getStaticPaths && !pageModule.getStaticProps) {
+    throw new Error(
+      `getStaticPaths was added without a getStaticProps in ${routePattern}. Without getStaticProps, getStaticPaths does nothing`,
+    );
+  }
+}
+
+/**
  * Next.js preserves an omitted/false Pages `revalidate` result as an indefinite
  * cache lifetime. The one-year sentinel is only an HTTP Cache-Control detail;
  * storing it as a revalidation deadline would incorrectly regenerate static
@@ -1180,6 +1198,7 @@ function finalizeCachedPagesResponse(
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  assertPagesStaticPathsHaveStaticProps(options.routePattern, options.pageModule);
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths

@@ -593,6 +593,8 @@ describe("vary params", () => {
         ["layout:/[locale]", new Set(["locale"])],
         ["layout:/[locale]/blog", new Set()],
         ["__PAGE__", new Set(["slug"])],
+        // Registered up front: a route with static metadata reads nothing.
+        ["__HEAD__", new Set()],
       ]),
     );
     expect(state.unattributedVaryParams).toEqual(new Set(["slug"]));

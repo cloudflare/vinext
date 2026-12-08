@@ -4542,6 +4542,11 @@ describe("Pages Router entry template", () => {
       expect(code).toContain("await appLoader()");
       expect(preloadReadyIndex).toBeGreaterThan(code.indexOf("await appLoader()"));
       expect(preloadReadyIndex).toBeLessThan(code.indexOf("hydrateRoot("));
+      // _app loads before the page, as in Next.js's hydrate()
+      // (client/index.tsx:836), so _app's CSS is inserted first.
+      expect(code.indexOf("await appLoader()")).toBeLessThan(
+        code.indexOf("const pageModule = await loader()"),
+      );
       expect(code).toContain("await hydrationCommitted;");
       expect(code).toContain("const shouldHydrateQuery =");
       expect(code).toContain("const initialMatchesMiddleware =");

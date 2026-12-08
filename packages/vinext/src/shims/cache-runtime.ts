@@ -2423,9 +2423,15 @@ async function runCachedFunctionWithContext<
   // revalidate resolves to the nested 0). Surfacing the throw there would
   // diverge from Next.js.
   //
+  // Like Next.js's `shouldReportNestedCacheError`, the error also needs the
+  // app's `default` profile to be prerenderable: when it is itself dynamic
+  // (`revalidate: 0` or a short `expire`), every cache is left out of
+  // prerenders by default, so a nested short life degrades nothing silently.
+  const defaultLife = cacheLifeProfiles.default;
   const shouldThrow =
     typeof process !== "undefined" &&
-    (process.env.VINEXT_PRERENDER === "1" || process.env.NODE_ENV === "development");
+    (process.env.VINEXT_PRERENDER === "1" || process.env.NODE_ENV === "development") &&
+    !isShortLivedCacheLife(defaultLife);
   if (shouldThrow && ctx.dynamicNestedCacheError) {
     if (effectiveLife.revalidate === 0 && !ctx.hasExplicitRevalidate) {
       throw createNestedCacheZeroRevalidateError(ctx.dynamicNestedCacheError);

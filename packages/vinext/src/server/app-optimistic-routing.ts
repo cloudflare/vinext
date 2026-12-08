@@ -8,6 +8,13 @@ import {
 } from "vinext/shims/error-boundary";
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { SegmentKeyBoundary } from "vinext/shims/slot";
+import {
+  getSegmentCache,
+  type RouteEntry,
+  type RouteEntryKey,
+  type SegmentCache,
+} from "vinext/shims/internal/app-segment-cache";
+import { predictRouteEntry } from "vinext/shims/internal/app-segment-navigation";
 import { isUnknownRecord } from "../utils/record.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { decodeMatchedParams, splitPathnameForRouteMatch } from "../routing/utils.js";
@@ -192,6 +199,56 @@ export function isOptimisticRoutePredictionMismatch(options: {
 }): boolean {
   const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
   return renderedRouteId !== null && renderedRouteId !== options.predictedRouteId;
+}
+
+/**
+ * The segment cache's route entry for `key` predicted from a cached entry of
+ * another URL the manifest matches to the same route, most recently used
+ * first (design §4.4), as Next.js's `readRouteCacheEntry` falls back to
+ * `matchKnownRoute`. `predictRouteEntry` refuses a source that can't stand
+ * for the target; one whose payload names another route (a rewrite) is
+ * refused here too.
+ */
+export function predictSegmentCacheRouteEntry(options: {
+  basePath: string;
+  key: RouteEntryKey;
+  routeManifest: BrowserRouteManifest;
+  /** A route a navigation proved rewritten (the template store's `isRetired`). */
+  isRetired?: (routeId: string) => boolean;
+  cache?: SegmentCache;
+  now?: number;
+}): RouteEntry | null {
+  const { basePath, key, routeManifest } = options;
+  const target = matchOptimisticRouteManifestRoute({ basePath, href: key.pathname, routeManifest });
+  if (target === null || options.isRetired?.(target.route.id) === true) return null;
+  const now = options.now ?? Date.now();
+  for (const source of (options.cache ?? getSegmentCache()).routes.valuesByRecency()) {
+    if (
+      source.status !== "fulfilled" ||
+      source.staleAt <= now ||
+      source.skeleton === null ||
+      source.key.pathname === key.pathname
+    ) {
+      continue;
+    }
+    const match = matchOptimisticRouteManifestRoute({
+      basePath,
+      href: source.key.pathname,
+      routeManifest,
+    });
+    if (match?.route.id !== target.route.id) continue;
+    if (
+      isOptimisticRoutePredictionMismatch({
+        elements: source.skeleton,
+        predictedRouteId: target.route.id,
+      })
+    ) {
+      continue;
+    }
+    const predicted = predictRouteEntry(source, key);
+    if (predicted !== null) return predicted;
+  }
+  return null;
 }
 function mergeParams(
   target: Record<string, string | string[]>,
@@ -1579,6 +1636,10 @@ export function createOptimisticRouteTemplateStore() {
     },
     getRetirementEpoch(): number {
       return retirementEpoch;
+    },
+    /** Whether a navigation proved the route's predictions wrong (`retire`). */
+    isRetired(routeId: string): boolean {
+      return retiredRouteIds.has(routeId);
     },
     retire(routeId: string, epoch: number): void {
       if (epoch !== retirementEpoch) return;

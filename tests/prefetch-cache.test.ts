@@ -2410,7 +2410,7 @@ describe("prefetch cache eviction", () => {
     const pageUrl = toRscUrlString(fetch.mock.calls[1]![0]);
     const pageHeaders = fetch.mock.calls[1]?.[1]?.headers as Headers | undefined;
     expect(pageHeaders?.get("Next-Router-Prefetch")).toBe("1");
-    expect(pageHeaders?.get("Next-Router-Segment-Prefetch")).toBe("/__PAGE__");
+    expect(pageHeaders?.get("Next-Router-Segment-Prefetch")).toBe("/_full");
     expect(pageUrl).not.toContain("%5BrootParam%5D");
 
     const pageCacheKey = AppElementsWire.encodeCacheKey(pageUrl, null);
@@ -5214,86 +5214,6 @@ describe("static-shell prefetch", () => {
       );
     }
 
-    // Like Next.js's segment cache, a shell is shared by the URLs of its route
-    // that agree on the params its render read.
-    it("reuses a partial shell for a URL with the same values for the params it read", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch();
-
-      await prefetch("/shop/electronics/phone", fetch, 1);
-      await prefetch("/shop/electronics/tablet", fetch, 1);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      const alias = findEntry("/shop/electronics/tablet");
-      expect(alias?.prefetchKind).toBe("static-shell");
-      expect(alias?.snapshot?.staticShell).toBe("partial");
-      // The shell renders with the URL's own params.
-      expect(JSON.parse(decodeURIComponent(alias!.snapshot!.paramsHeader!))).toEqual({
-        category: "electronics",
-        item: "tablet",
-      });
-      expect(alias?.snapshot?.renderedPathAndSearch).toBe("/shop/electronics/tablet");
-      expect(new TextDecoder().decode(alias!.snapshot!.buffer)).toBe("0:electronics");
-
-      await prefetch("/shop/clothing/shirt", fetch, 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
-    // With Partial Prefetching, each stage is its own shell: one from a
-    // shallower stage can't stand in for a deeper prefetch of another URL
-    // (vercel/next.js#99706).
-    it("reuses another URL's shell only for a stage it covers", async () => {
-      setUpShopRoute();
-      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
-      const fetch = mockShellFetch({ varyParams: [] });
-      const prefetchStage = async (href: string, kind: string, calls: number) => {
-        appRouterInstance.prefetch(href, { kind } as never);
-        await waitForPrefetchSetup(
-          () => fetch.mock.calls.length === calls && findEntry(href)?.outcome === "cache-seeded",
-        );
-      };
-
-      await prefetchStage("/shop/electronics/phone", "prefetch", 1);
-      await prefetchStage("/shop/electronics/tablet", "navigation", 2);
-      expect(findEntry("/shop/electronics/tablet")?.stage).toBe("navigation");
-      // Either shell covers a prefetch-stage one.
-      await prefetchStage("/shop/clothing/shirt", "prefetch", 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
-    it("reuses a complete shell as the page of a URL with another query string", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch({ staticShell: "complete", varyParams: ["category"] });
-
-      await prefetch("/shop/electronics/phone", fetch, 1);
-      await prefetch("/shop/electronics/phone?q=1", fetch, 1);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(findEntry("/shop/electronics/phone?q=1")?.cacheForNavigation).toBe(true);
-
-      const consumed = consumePrefetchResponse("/shop/electronics/phone?q=1");
-      expect(consumed?.staticShell).toBe("complete");
-      expect(consumed?.renderedPathAndSearch).toBe("/shop/electronics/phone?q=1");
-      expect(new TextDecoder().decode(consumed!.buffer)).toBe("0:electronics");
-      // The shell it was reused from stays cached for its own URL.
-      expect(findEntry("/shop/electronics/phone")?.cacheForNavigation).toBe(true);
-
-      // Ported from Next.js: test/e2e/app-dir/segment-cache/vary-params ("caches
-      // head segment when generateMetadata does not access params"). Another
-      // path with the same values for the params it read reuses its content
-      // without a request, but only as a shell: its tree keeps the segment
-      // values of its own path, so a navigation renders the path's own tree.
-      await prefetch("/shop/electronics/tablet", fetch, 1);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      const otherPath = findEntry("/shop/electronics/tablet");
-      expect(otherPath?.cacheForNavigation).toBe(false);
-      expect(otherPath?.snapshot?.staticShell).toBe("partial");
-      expect(otherPath?.snapshot?.renderedPathAndSearch).toBe("/shop/electronics/tablet");
-      // The shell it was reused from is still its own path's page.
-      expect(findEntry("/shop/electronics/phone")?.snapshot?.staticShell).toBe("complete");
-
-      await prefetch("/shop/clothing/shirt", fetch, 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
     function holdShellFetch(fetch: ReturnType<typeof mockShellFetch>): () => void {
       const respond = fetch.getMockImplementation()!;
       let release!: () => void;
@@ -5369,7 +5289,8 @@ describe("static-shell prefetch", () => {
     // Ported from Next.js: test/e2e/app-dir/segment-cache/prefetch-static-shell
     // An App Shell prefetch attempts a static request first, and sends the
     // runtime shell request only when the static response reports a hole for
-    // request data. Later prefetches of the route go straight to it.
+    // request data. A route whose tree has ShouldAttemptStaticShell unset goes
+    // straight to it (tests/app-segment-cache.test.ts).
     it("follows a static App Shell that needs a runtime request with a runtime one", async () => {
       setUpShopRoute({ isRuntime: false });
       (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
@@ -5389,10 +5310,6 @@ describe("static-shell prefetch", () => {
       const entry = findEntry("/shop/electronics/phone");
       expect(entry?.prefetchKind).toBe("static-shell");
       expect(entry?.stage).toBe("shell");
-
-      // The route's hint is learned: no static attempt for another URL.
-      await prefetch("/shop/clothing/shirt", fetch, 3);
-      expect(kinds).toEqual(["1", "3", "3"]);
     });
 
     it("keeps a static App Shell that needs no runtime request", async () => {
@@ -5405,69 +5322,6 @@ describe("static-shell prefetch", () => {
       expect(
         fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get("Next-Router-Prefetch")),
       ).toEqual(["1", "1"]);
-    });
-
-    it("hands a superseded pending prefetch's invalidation subscribers to the reused shell", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch();
-      await prefetch("/shop/electronics/phone", fetch, 1);
-
-      // The URL's own prefetch is still in flight when a navigation reuses
-      // another URL's shell for it.
-      const rscUrl = "/shop/electronics/tablet?_rsc=pending";
-      const onInvalidate = vi.fn();
-      prefetchRscResponse(rscUrl, new Promise<Response>(() => {}), null, null, { onInvalidate });
-      const { seedStaticShellPrefetchFromVaryingShell } =
-        await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const { createVaryingStaticShellResolver } =
-        await import("../packages/vinext/src/shims/internal/app-static-shell-vary-params.js");
-      expect(
-        seedStaticShellPrefetchFromVaryingShell(
-          rscUrl,
-          null,
-          null,
-          createVaryingStaticShellResolver("/shop/electronics/tablet"),
-        ),
-      ).toBe(true);
-      expect(findEntry("/shop/electronics/tablet")?.outcome).toBe("cache-seeded");
-
-      invalidatePrefetchCache();
-      expect(onInvalidate).toHaveBeenCalledTimes(1);
-    });
-
-    it("compares search strings only when the shell read them", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch({ varyParams: ["?"] });
-
-      await prefetch("/shop/electronics/phone?q=1", fetch, 1);
-      await prefetch("/shop/clothing/shirt?q=1", fetch, 1);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      await prefetch("/shop/clothing/shirt?q=2", fetch, 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
-    it("doesn't reuse a rewritten URL's shell", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch({
-        renderedPathAndSearch: "/shop/electronics/other",
-        varyParams: [],
-      });
-
-      await prefetch("/shop/electronics/phone", fetch, 1);
-      await prefetch("/shop/electronics/tablet", fetch, 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
-    it("doesn't reuse the shell of a URL rewritten to another query", async () => {
-      setUpShopRoute();
-      const fetch = mockShellFetch({
-        renderedPathAndSearch: "/shop/electronics/phone?q=2",
-        varyParams: ["?"],
-      });
-
-      await prefetch("/shop/electronics/phone?q=1", fetch, 1);
-      await prefetch("/shop/electronics/tablet?q=1", fetch, 2);
-      expect(fetch).toHaveBeenCalledTimes(2);
     });
   });
 

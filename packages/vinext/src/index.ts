@@ -329,6 +329,7 @@ import { createBuiltinUserlandRequirePlugin } from "./plugins/builtin-userland-r
 import { createCjsInteropEsModulePlugin } from "./plugins/cjs-interop-esmodule.js";
 import { createCjsDefaultImportInteropPlugin } from "./plugins/cjs-default-import-interop.js";
 import { createEdgeRuntimeConditionsPlugin } from "./plugins/edge-runtime-conditions.js";
+import { createEdgeRuntimeDeprecationPlugin } from "./plugins/edge-runtime-deprecation.js";
 import {
   APP_ROUTE_SCRIPT_MODULE_ID_RE,
   createAppRouteRuntimePlugin,
@@ -362,6 +363,7 @@ import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
 import { createEmotionMdxPlugin, createEmotionPlugin } from "./plugins/emotion.js";
 import { createNextSwcLoader } from "./plugins/next-swc.js";
 import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-css.js";
+import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
@@ -371,6 +373,10 @@ import {
 } from "./client/instrumentation-client-inject.js";
 import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-only.js";
 import { createAppSegmentConfigValidationPlugin } from "./plugins/app-segment-config-validation.js";
+import {
+  createIncompatibleSegmentConfigFileMatcher,
+  createIncompatibleSegmentConfigPlugin,
+} from "./plugins/app-incompatible-segment-config.js";
 import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image-default-export.js";
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
@@ -450,11 +456,12 @@ import {
   ModuleDependencyStore,
   type ModuleDependencyEntry,
 } from "./build/module-dependency-cache.js";
-import { resolvePostcssStringPlugins } from "./plugins/postcss.js";
+import { createLocalPostcssConfig, resolvePostcssStringPlugins } from "./plugins/postcss.js";
 import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
   createSassTsconfigPathImporters,
+  createSassCssImportResolutionPlugin,
   createSassTildeCssImportPlugin,
   createSassTildeImporter,
   createSassAwareFileSystemLoader,
@@ -541,6 +548,7 @@ import { createWorkerUseServerPlugins } from "./plugins/worker-use-server.js";
 import { createRequireContextPlugin } from "./plugins/require-context.js";
 import { createForeignTypeScriptPlugin } from "./plugins/foreign-typescript.js";
 import {
+  addCommonJsNamedExports,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
@@ -552,6 +560,8 @@ import {
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
+import { createEmptyAliasPlugin } from "./plugins/empty-alias.js";
+import { createConcurrentRouterQueuePlugin } from "./plugins/concurrent-router-queue.js";
 import { createServiceWorkerPlugin } from "./plugins/service-worker.js";
 import {
   appendHeadersRule,
@@ -607,6 +617,7 @@ import {
   STRICT_ROUTE_MATCHING_DEFAULT_WARNING,
 } from "./routing/strict-route-matching-check.js";
 import { reportNextBuildError } from "./build/build-error-report.js";
+import { findMetadataImageProcessingError } from "./server/metadata-route-build-data.js";
 import { createPureCssChunkPreloadsPlugin } from "./plugins/pure-css-chunk-preloads.js";
 import { isServerEnvironment } from "./plugins/environment.js";
 import {
@@ -1908,9 +1919,28 @@ function buildResolveAliasEntries(
                 tsconfigPathFallbacks[find],
               ),
             }
-          : { find, replacement },
+          : wildcardAliasEntry(find, replacement),
     ),
   ];
+}
+
+/**
+ * A next.config alias. A key with a `*` (Turbopack `resolveAlias` like
+ * `"@/*": "./app/*"`) is a wildcard: Turbopack's `AliasPattern::Wildcard`
+ * (turbopack-core resolve/alias_map.rs) matches a request with the key's
+ * prefix and suffix, and the target's `*` gets what was between. Vite's
+ * string `find` would only match the literal key.
+ */
+function wildcardAliasEntry(find: string, replacement: string): Alias {
+  const star = find.indexOf("*");
+  if (star === -1) return { find, replacement };
+  const prefix = escapeRegExp(find.slice(0, star));
+  const suffix = escapeRegExp(find.slice(star + 1));
+  return {
+    find: new RegExp(`^${prefix}(.*)${suffix}$`),
+    // Literal `$` in the target, then the capture for its `*`.
+    replacement: replacement.replaceAll("$", "$$$$").replace("*", () => "$1"),
+  };
 }
 
 // Vite 8 logs a deprecation warning when `resolve.alias` contains a
@@ -3488,7 +3518,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           return transformed;
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
-        return stripped === undefined ? transformed : { ...transformed, code: stripped };
+        if (stripped !== undefined) return { ...transformed, code: stripped };
+        // `module.exports = { foo }` exports `foo` to a named import, as in
+        // Next.js; the plugin's facade only has `exports.foo = …` names.
+        const named = addCommonJsNamedExports(code, transformed.code, id);
+        return named === undefined ? transformed : { ...transformed, code: named };
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never
@@ -3864,22 +3898,28 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // resolves `x`. vite-plugin-commonjs hoists every require() to a top-level
     // import before Vite's define runs, so fold those comparisons first. The
     // values match the `process.env.NEXT_RUNTIME` defines set above and in
-    // `vinext:compiler-define-server`.
+    // `vinext:compiler-define-server`. Turbopack inlines the `import.meta.env`
+    // built-ins the same way (test/e2e/import-meta-env), so those fold here
+    // too, with the values Vite's own define gives the environment.
     {
       name: "vinext:next-runtime-fold",
       enforce: "pre",
       transform: {
         filter: {
           id: { include: /\.[cm]?[jt]sx?(?:\?|$)/, exclude: /\/node_modules\// },
-          code: /\bNEXT_RUNTIME\b/,
+          code: /\bNEXT_RUNTIME\b|\bimport\s*\.\s*meta\s*\.\s*env\b/,
         },
         handler(code, id) {
           const isClient =
             this.environment.name === "client" || this.environment.config.consumer === "client";
+          const { isProduction, mode } = this.environment.config;
           // An Edge route's own module copy folds with "edge" (cloudflare/vinext#2935).
           return replaceConsumerEnvironmentConditions(
             code,
-            { nextRuntime: isClient ? "" : (runtimeFromId(id) ?? "nodejs") },
+            {
+              nextRuntime: isClient ? "" : (runtimeFromId(id) ?? "nodejs"),
+              importMetaEnv: { SSR: !isClient, DEV: !isProduction, PROD: isProduction, MODE: mode },
+            },
             id,
           );
         },
@@ -4061,6 +4101,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         fileMatcher.isAppLayoutFile(filePath) ||
         fileMatcher.isAppDefaultFile(filePath),
       stripExtension: (filePath) => fileMatcher.stripExtension(filePath),
+    }),
+    createIncompatibleSegmentConfigPlugin({
+      getAppDirs: () =>
+        hasAppDir
+          ? [...new Set([toSlash(appDir), toSlash(tryRealpathSync(appDir) ?? appDir)])]
+          : null,
+      getCacheComponents: () => nextConfig?.cacheComponents === true,
+      getUseCache: () => nextConfig?.useCache === true,
+      getRoot: () => root,
+      isCheckedFile: (filePath) =>
+        createIncompatibleSegmentConfigFileMatcher(fileMatcher.extensions)(filePath),
     }),
     // Next.js fails a metadata image route without a default export
     // (vercel/next.js#102835).
@@ -5038,7 +5089,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
         if (!config.css?.postcss || typeof config.css.postcss === "string") {
-          postcssOverride = await resolvePostcssStringPlugins(root);
+          // `experimental.turbopackLocalPostcssConfig`: each file's nearest
+          // config instead of the root's — see createLocalPostcssConfig.
+          postcssOverride = nextConfig.turbopackLocalPostcssConfig
+            ? createLocalPostcssConfig(root)
+            : await resolvePostcssStringPlugins(root);
         }
 
         // Translate `sassOptions` from next.config into Vite's
@@ -7302,7 +7357,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return generateRootParamsModule(routes.flatMap((route) => route.rootParamNames ?? []));
           }
           if (id === RESOLVED_CACHE_ADAPTERS) {
-            return generateCacheAdaptersModule(options.cache);
+            return generateCacheAdaptersModule(
+              options.cache,
+              nextConfig?.cacheHandler
+                ? {
+                    path: toSlash(path.resolve(root, nextConfig.cacheHandler)),
+                    maxMemoryCacheSize: nextConfig.cacheMaxMemorySize,
+                  }
+                : undefined,
+            );
           }
           if (id === RESOLVED_CDN_CACHE_ADAPTER) {
             return generateCdnCacheAdapterModule(options.cache);
@@ -7529,6 +7592,19 @@ export const loadServerActionClient = ${
         getMdxOptions: () => nextConfig.mdx,
       },
     ),
+    // Like Turbopack, a Pages Router app without an `app` directory fails the
+    // build when a module other than `pages/_app` imports first-party global
+    // CSS (test/e2e/app-dir/scss/invalid-global).
+    createPagesGlobalCssImportsPlugin({
+      getRoot: () => root,
+      isEnabled: () => hasPagesDir && !hasAppDir,
+      getPagesRoots: async () =>
+        new Set([...(await getPagesClientRoots())].map((filePath) => canonicalize(filePath))),
+      getAppFile: () => {
+        const appFile = findFileWithExts(pagesDir, "_app", fileMatcher);
+        return appFile ? canonicalize(appFile) : null;
+      },
+    }),
     {
       name: "vinext:pages-client-assets-resolver",
       // The resolver and writer share a build-scoped destination registry.
@@ -8021,6 +8097,22 @@ export const loadServerActionClient = ${
       },
     },
     {
+      // A static metadata image (favicon, icon, Open Graph image...) that
+      // doesn't decode fails the build, as Turbopack's image processing does
+      // for `next build` (server/metadata-route-build-data.ts).
+      name: "vinext:metadata-image-check",
+      apply: "build",
+      buildStart() {
+        if (!hasAppDir) return;
+        if (this.environment && this.environment.name !== "rsc") return;
+        const error = findMetadataImageProcessingError(
+          scanMetadataFiles(appDir, fileMatcher.extensions),
+          root,
+        );
+        if (error) throw reportNextBuildError(error);
+      },
+    },
+    {
       // A project that declares `"type": "commonjs"` makes Node read every
       // `.js` the server build writes as CommonJS, so the generated ESM
       // (Server Actions entry included) fails to load (#4565). Next.js gives
@@ -8160,6 +8252,8 @@ export const loadServerActionClient = ${
         isVirtualEntryFacade(id, VIRTUAL_CLIENT_ENTRY),
     ),
     createSassTildeCssImportPlugin(),
+    // After the tilde rewrite, so the targets it checks are the final ones.
+    createSassCssImportResolutionPlugin(),
     // Stub node:async_hooks in client builds — see src/plugins/async-hooks-stub.ts
     asyncHooksStubPlugin,
     // Mark ESM required from dev-transformed CJS as `__esModule`, like the
@@ -8168,6 +8262,33 @@ export const loadServerActionClient = ${
     // Read the default of a CommonJS module that says `__esModule` the way
     // Turbopack does — see src/plugins/cjs-default-import-interop.ts
     createCjsDefaultImportInteropPlugin(),
+    // Warn once that the Edge Runtime is deprecated when a route declares it,
+    // as Next.js does — see src/plugins/edge-runtime-deprecation.ts
+    createEdgeRuntimeDeprecationPlugin((filePath) => {
+      const file = toSlash(filePath);
+      // Module ids are real paths; the configured directories may not be.
+      const inside = (dir: string) =>
+        isPathInside(toSlash(dir), file) ||
+        isPathInside(toSlash(tryRealpathSync(dir) ?? dir), file);
+      const isMiddleware =
+        middlewarePath !== null &&
+        [middlewarePath, tryRealpathSync(middlewarePath) ?? middlewarePath].some(
+          (candidate) => toSlash(candidate) === file,
+        );
+      // Proxy always runs on Node.js; Next.js rejects a runtime config there.
+      if (isMiddleware) return path.basename(file).startsWith("proxy.") ? null : "pages";
+      if (hasPagesDir && inside(pagesDir) && fileMatcher.isPageFile(file)) return "pages";
+      if (
+        hasAppDir &&
+        inside(appDir) &&
+        (fileMatcher.isAppRouterPage(file) ||
+          fileMatcher.isAppRouterRoute(file) ||
+          fileMatcher.isAppLayoutFile(file))
+      ) {
+        return "app";
+      }
+      return null;
+    }),
     // Resolve packages imported only by Edge-runtime code with the Edge
     // runtime's conditions — see src/plugins/edge-runtime-conditions.ts
     createEdgeRuntimeConditionsPlugin(() =>
@@ -10265,13 +10386,23 @@ export const loadServerActionClient = ${
           if (!middlewarePath) return null;
           const modulePath = stripViteModuleQuery(id);
           if (canonicalizePageTransformPath(modulePath) !== canonicalMiddlewarePath) return null;
-          validateMiddlewareModuleExports(
-            code,
-            modulePath,
-            middlewarePath,
-            isProxyFile(middlewarePath),
-            this.environment?.config?.command === "build",
-          );
+          const isBuild = this.environment?.config?.command === "build";
+          try {
+            validateMiddlewareModuleExports(
+              code,
+              modulePath,
+              middlewarePath,
+              isProxyFile(middlewarePath),
+              isBuild,
+            );
+          } catch (error) {
+            // Printed unindented in builds, as `next build` prints the
+            // Turbopack issue: Vite's CLI indents every line of the error a
+            // plugin throws, so test/e2e/app-dir/proxy-missing-export and
+            // proxy-runtime never found the message (build/build-error-report.ts).
+            if (isBuild && error instanceof Error) throw reportNextBuildError(error);
+            throw error;
+          }
           return null;
         },
       },
@@ -11985,6 +12116,10 @@ export const loadServerActionClient = ${
     // Handle `import x from '*.wasm?module'` — see
     // src/plugins/wasm-module-import.ts. Fixes #1351.
     createWasmModuleImportPlugin(),
+    // `resolveAlias` keys mapped to `false` — see src/plugins/empty-alias.ts.
+    createEmptyAliasPlugin(() => nextConfig?.emptyAliases ?? []),
+    // `experimental.concurrentRouterQueue` — see src/plugins/concurrent-router-queue.ts.
+    createConcurrentRouterQueuePlugin(() => nextConfig?.concurrentRouterQueue === true),
     // `navigator.serviceWorker.register(new URL(..., import.meta.url))` —
     // see src/plugins/service-worker.ts.
     createServiceWorkerPlugin({
@@ -11994,9 +12129,12 @@ export const loadServerActionClient = ${
         ...workerBundlePlugins(mainConfig),
       ],
     }),
-    // `with { type: "json" }` on extensionless targets — see
+    // `with { type: "json" }` on extensionless targets, and Turbopack's
+    // `type: "text"` / `type: "bytes"` — see
     // src/plugins/json-import-attributes.ts (cloudflare/vinext#3757).
-    createJsonImportAttributesPlugin(),
+    createJsonImportAttributesPlugin({
+      isBytesImportEnabled: () => nextConfig?.turbopackImportTypeBytes === true,
+    }),
     createOgHarfbuzzPlugin(),
     {
       // @vercel/og WASM patch — universal (workerd + Node.js)

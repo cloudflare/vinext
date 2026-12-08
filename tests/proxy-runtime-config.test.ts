@@ -9,7 +9,7 @@
  * only logs the error.
  */
 import path from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { validateMiddlewareModuleExports } from "../packages/vinext/src/plugins/middleware-export-validation.js";
 import { buildAppFixture } from "./helpers.js";
 
@@ -24,8 +24,20 @@ function validateBuild(source: string, filePath = "/app/proxy.ts", isProxy = tru
 
 describe("proxy runtime segment config", () => {
   it("fails the build with Turbopack's issue for config.runtime 'edge'", async () => {
-    await expect(buildAppFixture(FIXTURE_DIR)).rejects.toThrow(
-      "./proxy.ts:3:14\n" +
+    // Printed unindented, as `next build` prints it, because Vite's CLI
+    // indents every line of an error a plugin throws and the deploy suite
+    // matches the message line by line (build/build-error-report.ts).
+    const printed: string[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+    try {
+      await expect(buildAppFixture(FIXTURE_DIR)).rejects.toThrow("reported above");
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(printed.join("\n")).toContain(
+      "> Build error occurred\nError: ./proxy.ts:3:14\n" +
         "Error: Next.js can't recognize the exported `config` field in route. Proxy does not support Edge runtime.\n" +
         "The exported configuration object in a source file needs to have a very specific format from which some properties can be statically parsed at compiled-time.\n" +
         "https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config",

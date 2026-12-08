@@ -82,6 +82,7 @@ import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
   assertPages404DoesNotReturnNotFound,
+  assertPagesStaticPathsHaveStaticProps,
   buildPagesRedirectProps,
   getPagesRouteParams,
   matchesPagesStaticPath,
@@ -1172,6 +1173,7 @@ export function createSSRHandler(
               return;
             }
           }
+          assertPagesStaticPathsHaveStaticProps(routePattern, pageModule);
         }
 
         // Load every dynamic() before data fetching, like Next.js's

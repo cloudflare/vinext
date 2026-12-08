@@ -83,6 +83,61 @@ describe("vinext:json-import-attributes", () => {
     expect(transform.call({}, code, "/app/page.js")).toBeNull();
   });
 
+  // Ported from Next.js: test/e2e/turbopack-import-with-type/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/turbopack-import-with-type/index.test.ts
+  it("serves `type: 'text'` as a string and `type: 'bytes'` (behind its flag) as a Uint8Array", async () => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-text-bytes-")));
+    const jsContent = `export const nope = 'nope'\n\nthrow new Error('please dont execute me')\n`;
+    fs.writeFileSync(path.join(root, "data.txt"), "hello world\n");
+    fs.writeFileSync(path.join(root, "data.bin"), "this is some data\n");
+    fs.writeFileSync(path.join(root, "data.json"), `{ "hello": "world" }\n`);
+    fs.writeFileSync(path.join(root, "some.js"), jsContent);
+    fs.writeFileSync(
+      path.join(root, "entry.js"),
+      [
+        `import text from "./data.txt" with { type: "text" };`,
+        `import jsAsText from "./some.js" with { type: "text" };`,
+        `import bytes from "./data.bin" with { type: "bytes" };`,
+        `import jsAsBytes from "./some.js" with { type: "bytes" };`,
+        `import json from "./data.json" with { type: "json" };`,
+        `import jsonAsText from "./data.json" with { type: "text" };`,
+        `export default { text, jsAsText, bytes, jsAsBytes, json, jsonAsText };`,
+      ].join("\n"),
+    );
+
+    await build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [createJsonImportAttributesPlugin({ isBytesImportEnabled: () => true }) as Plugin],
+      build: {
+        outDir: path.join(root, "dist"),
+        ssr: true,
+        rollupOptions: {
+          input: { entry: path.join(root, "entry.js") },
+          output: { format: "esm", entryFileNames: "[name].mjs" },
+        },
+      },
+    });
+
+    const { default: result } = (await import(
+      pathToFileURL(path.join(root, "dist", "entry.mjs")).href
+    )) as { default: Record<string, unknown> };
+    expect(result.text).toBe("hello world\n");
+    expect(result.jsAsText).toBe(jsContent);
+    expect(result.bytes).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(result.bytes as Uint8Array)).toBe("this is some data\n");
+    expect(new TextDecoder().decode(result.jsAsBytes as Uint8Array)).toBe(jsContent);
+    expect(result.json).toEqual({ hello: "world" });
+    expect(result.jsonAsText).toBe(`{ "hello": "world" }\n`);
+  });
+
+  it("leaves `type: 'bytes'` alone without experimental.turbopackImportTypeBytes", () => {
+    const transform = unwrapHook(createJsonImportAttributesPlugin().transform);
+    const code = `import bytes from "./data.bin" with { type: "bytes" };`;
+    expect(transform.call({}, code, "/app/route.js")).toBeNull();
+  });
+
   // From community PR cloudflare/vinext#3760: the whole vinext() pipeline.
   it("builds a Pages Router page importing an extensionless JSON file", async () => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-json-attributes-app-")));

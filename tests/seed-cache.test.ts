@@ -1238,6 +1238,44 @@ describe("seedMemoryCacheFromPrerender", () => {
       expect(html?.value).not.toHaveProperty("segmentData");
     });
 
+    // Two paths of one route share its segment keys; each keeps its own.
+    it("keeps two paths of one route apart", async () => {
+      const buildId = "segments-two-paths";
+      const keys = ["/_tree", "/$d$teamSlug/__PAGE__", "/!IWJhbmfpbmc"];
+      const files: Record<string, string> = {};
+      for (const team of ["acme", "globex"]) {
+        files[`${team}/dashboard.html`] = `<html>${team}</html>`;
+        files[`${team}/dashboard.rsc`] = `${team} payload`;
+        for (const key of keys) files[`${team}/dashboard.segments${key}.segment.rsc`] = `${team} ${key}`;
+      }
+      setupPrerenderFixture(
+        serverDir,
+        {
+          buildId,
+          routes: ["acme", "globex"].map((team) => ({
+            route: "/[teamSlug]/dashboard",
+            path: `/${team}/dashboard`,
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+            fallback: false,
+            segments: { entry: "rsc", keys },
+          })),
+        },
+        files,
+      );
+      await seedMemoryCacheFromPrerender(serverDir);
+
+      for (const team of ["acme", "globex"]) {
+        const rsc = await getCacheHandler().get(
+          appIsrCacheKey(`/${team}/dashboard`, "rsc", buildId),
+        );
+        expect(segmentText(rsc?.value)).toEqual(
+          Object.fromEntries(keys.map((key) => [key, `${team} ${key}`])),
+        );
+      }
+    });
+
     it("seeds a Cache Components page's static shell with its segments, a dynamic page's too", async () => {
       const buildId = "segments-shell";
       setupPrerenderFixture(

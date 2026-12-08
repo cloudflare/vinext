@@ -14,6 +14,7 @@
  * - test/e2e/turbopack-loader-config/index.test.ts
  * - test/e2e/app-dir/webpack-loader-module-type/webpack-loader-module-type.test.ts
  * - test/e2e/app-dir/import-meta-glob-text-type/import-meta-glob-text-type.test.ts
+ * - test/e2e/app-dir/turbopack-loader-content-type/turbopack-loader-content-type.test.ts
  * https://github.com/vercel/next.js/tree/v16.4.6/test/e2e/app-dir
  */
 import fs from "node:fs";
@@ -78,6 +79,10 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(JSON.parse(textOf(html, "raw")!)).toBe("# alpha\n\nsome markdown\n");
   expect(textOf(html, "raw-equals-text")).toBe("true");
   expect(textOf(html, "renamed-type")).toBe("renamed, not raw");
+  // `contentType` conditions match `data:` URL imports (turbopack-loader-content-type).
+  expect(textOf(html, "data-text")).toBe("TEXT:Hello World");
+  expect(textOf(html, "data-js")).toBe("Hello from loader");
+  expect(textOf(html, "data-image")).toMatch(/^IMAGE:\d+ bytes$/);
 }
 
 describe("turbopack.rules loaders in production", () => {

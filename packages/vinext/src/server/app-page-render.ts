@@ -101,6 +101,7 @@ import {
 import {
   bufferPrerenderResponse,
   createPrerenderRenderErrorTracker,
+  markPrerenderRenderError,
 } from "./prerender-render-error.js";
 import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
@@ -828,8 +829,21 @@ async function renderAppPageLifecycleImpl(
     response: Response,
     // Peeks, so the read leaves the render's later dynamic-usage checks as they were.
     isDynamic: () => boolean = () => dynamicUsageObserved || peekRenderDynamicUsage(),
-  ): Response =>
-    options.isPrerender === true ? prerenderRenderErrors.finalize(response, isDynamic) : response;
+  ): Response => {
+    if (options.isPrerender !== true) return response;
+    // Like Next.js, an invalid dynamic usage the render recorded (a timed-out
+    // "use cache" fill, a request API inside a cache) fails the prerender
+    // even when user code caught its error, dynamic render or not, and is
+    // logged for the build output. Ported from Next.js 16.4.6:
+    // packages/next/src/server/app-render/app-render.tsx
+    // (`workStore.invalidDynamicUsageError`, logDisallowedDynamicError).
+    const invalidDynamicUsageError = options.consumeInvalidDynamicUsageError?.();
+    if (invalidDynamicUsageError) {
+      console.error(invalidDynamicUsageError);
+      return markPrerenderRenderError(response);
+    }
+    return prerenderRenderErrors.finalize(response, isDynamic);
+  };
   const rscErrorTracker = createAppPageRscErrorTracker((error, requestInfo, errorContext) => {
     if (renderSpan) recordAppPageRenderError(renderSpan, error);
     prerenderRenderErrors.note(error);
@@ -1662,12 +1676,19 @@ async function renderAppPageLifecycleImpl(
       }
     },
     renderErrorBoundaryResponse(error) {
-      if (isCacheCandidateHtmlRender && isBailoutToCSRError(error)) {
-        // A gated useSearchParams() outside Suspense. Next.js rethrows the
-        // bail-out instead of rendering an error boundary, so the request
-        // fails with a 500 and nothing is stored.
+      if (
+        (isCacheCandidateHtmlRender || options.isPrerender === true) &&
+        isBailoutToCSRError(error)
+      ) {
+        // A gated useSearchParams() outside Suspense, or one a static render
+        // reached. Next.js rethrows the bail-out instead of rendering an error
+        // boundary, so the request fails with a 500, nothing is stored, and a
+        // build prerender fails `next build`, speculative or not
+        // (server/app-render/app-render.tsx:10371-10378 in 16.4.6). The stack
+        // after the message points at the component that called the hook.
+        const stack = error.stack?.slice(error.stack.indexOf("\n") + 1) ?? "";
         console.error(
-          `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout`,
+          `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout\n${stack}`,
         );
         bailedOutToClientRendering = true;
         options.clearRequestContext();
@@ -1677,6 +1698,9 @@ async function renderAppPageLifecycleImpl(
         applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
         const response = internalServerErrorResponse(undefined, { headers });
         applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+        // The build's prerender skips a speculative route that answers 500
+        // unless the response carries the render-error marker.
+        if (options.isPrerender === true) markPrerenderRenderError(response);
         return Promise.resolve(response);
       }
       // A route layout that threw is caught by the error boundary of a segment

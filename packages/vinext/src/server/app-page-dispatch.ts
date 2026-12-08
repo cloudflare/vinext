@@ -4,10 +4,16 @@ import type {
 } from "./app-page-route-wiring.js";
 import { type ReactNode } from "react";
 import type { AppPageSegmentData } from "vinext/shims/cache-handler";
-import type { AppPageElementVaryParams } from "./app-segment-data.js";
+import type {
+  AppPageElementVaryParams,
+  AppPageSegmentDataSink,
+} from "./app-segment-data.js";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
-import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import {
+  runInWorkStoreScope,
+  runWithWorkStoreRoute,
+} from "vinext/shims/internal/work-store-scope";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import {
   _captureRequestScopedCacheLifeAccessors,
@@ -59,6 +65,7 @@ import {
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
+import { runAppPageProspectiveRender } from "./app-page-prospective-render.js";
 import {
   resolveAppPageLayoutHttpAccessBoundary,
   resolveAppPageRootHttpAccessBoundaryTreePosition,
@@ -66,7 +73,10 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
+import {
+  patternToNextRoute,
+  routePattern as filesystemRoutePattern,
+} from "../routing/route-pattern.js";
 import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
@@ -231,8 +241,18 @@ function resolveEntrySegmentDataCollector<TRoute extends AppPageDispatchRoute>(
   ) {
     return undefined;
   }
-  return async (rscData) =>
-    (await loadAppPageStaticShellPrefetch()).collectAppPageEntrySegmentData(options, rscData);
+  const sink = options.segmentDataSink;
+  return async (rscData) => {
+    let segmentData: AppPageSegmentData | null = null;
+    try {
+      segmentData = await (
+        await loadAppPageStaticShellPrefetch()
+      ).collectAppPageEntrySegmentData(options, rscData);
+      return segmentData;
+    } finally {
+      sink?.settle(segmentData);
+    }
+  };
 }
 const loadAppPageCache = memoizeModuleLoader(() => import("./app-page-cache.js"));
 const loadAppPageCacheRender = memoizeModuleLoader(() => import("./app-page-cache-render.js"));
@@ -621,6 +641,13 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
    */
   isrGetFallbackShell?: AppPageShellGetter;
   /**
+   * One segment of an entry `isrGet` returned marked `segmentDataStoredApart`
+   * (null when the entry has none; throws when the read fails).
+   */
+  isrGetSegment?: (key: string, segmentKey: string) => Promise<ArrayBuffer | null>;
+  /** One segment of a shell `isrGetFallbackShell` returned stored apart. */
+  isrGetFallbackShellSegment?: (key: string, segmentKey: string) => Promise<ArrayBuffer | null>;
+  /**
    * Whether `isrGet` reads where `isrGetFallbackShell` does, so a page read is
    * its read of the path's own shell, stored under the page's keys.
    */
@@ -753,6 +780,11 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   scheduleFallbackShellRegeneration?: AppPageBackgroundRegenerator;
   scriptNonce?: string;
   searchParams: URLSearchParams;
+  /**
+   * A segment prefetch rendering the page on demand: the RSC entry's write
+   * hands it the segments it split (server/app-segment-prefetch.ts).
+   */
+  segmentDataSink?: AppPageSegmentDataSink;
   setNavigationContext: (context: {
     params: AppPageParams;
     pathname: string;
@@ -1196,7 +1228,20 @@ function filterParamMatchingFallbackShells<TRoute extends AppPageDispatchRoute>(
   };
 }
 
-export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
+/**
+ * Renders the matched page. Its work runs under the page's route name, which
+ * Next.js's work store carries as `workStore.route` for errors such as an
+ * invalid fetch `revalidate` (server/lib/patch-fetch.ts:588).
+ */
+export function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<Response> {
+  return runWithWorkStoreRoute(patternToNextRoute(options.route.pattern), () =>
+    dispatchMatchedAppPage(options),
+  );
+}
+
+async function dispatchMatchedAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
   // The build's request for a Cache Components page's static shell and its
@@ -1222,10 +1267,14 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
     ) {
       const segmentResponse = await serveAppPageSegmentPrefetch(options, segmentHeader, {
         isDraftMode: isDraftModeRequest(options.request, options.draftModeSecret),
-        renderPage: () =>
-          dispatchAppPage(
-            withRenderMode(withoutSegmentPrefetchHeaders(options), APP_RSC_RENDER_MODE_NAVIGATION),
-          ),
+        renderPage: (segmentDataSink) =>
+          dispatchAppPage({
+            ...withRenderMode(
+              withoutSegmentPrefetchHeaders(options),
+              APP_RSC_RENDER_MODE_NAVIGATION,
+            ),
+            segmentDataSink,
+          }),
       });
       if (segmentResponse) return segmentResponse;
     }
@@ -1470,7 +1519,9 @@ export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchR
       runWithPrerenderWorkUnit(
         () =>
           pprRuntime.run(pprFallbackShell, async () => {
-            const response = await dispatchAppPageInner(shellOptions);
+            const response = await runWithWorkStoreRoute(patternToNextRoute(route.pattern), () =>
+              dispatchAppPageInner(shellOptions),
+            );
             return new Response(response.body ? await response.text() : null, {
               headers: response.headers,
               status: response.status,
@@ -1654,7 +1705,9 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
           // One render, without a warmup: its abort waits for the caches it
           // reads, so the shell holds what they resolve to.
           pprRuntime.runSinglePass(pprFallbackShell, async () => {
-            const response = await dispatchAppPageInner(shellOptions);
+            const response = await runWithWorkStoreRoute(patternToNextRoute(route.pattern), () =>
+              dispatchAppPageInner(shellOptions),
+            );
             const body = response.body ? await response.arrayBuffer() : null;
             const shellState = pprRuntime.getState();
             isPartial = shellState?.hasDynamicBoundary === true;
@@ -2882,7 +2935,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           options.isEdgeRuntime,
         );
         return response && process.env.VINEXT_PRERENDER === "1" && failsBuild && !turnedDynamic
-          ? markPrerenderRenderError(response)
+          ? markPrerenderRenderError(response, false, buildError)
           : response;
       },
       renderSpecialError(specialError) {
@@ -2920,6 +2973,29 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // Like Next.js, the final render reads what the warmup collected instead of
     // running it again.
     _setResumeDataCacheSeed(resumeDataCache);
+  } else if (
+    options.pprRuntime &&
+    process.env.VINEXT_PRERENDER === "1" &&
+    !options.isRscRequest
+  ) {
+    // Like Next.js, a Cache Components prerender renders the page once
+    // prospectively first, and ignores what that render throws.
+    await runAppPageProspectiveRender({
+      async buildElement() {
+        const prospectiveBuildResult = await buildCurrentPageElement();
+        if (prospectiveBuildResult.response) {
+          // A page that fails to build here builds again for the final
+          // render, which decides; this attempt's failure is ignored.
+          pageBuildFailed = false;
+          await prospectiveBuildResult.response.body?.cancel().catch(() => {});
+          return null;
+        }
+        return prospectiveBuildResult.element;
+      },
+      renderToReadableStream: options.renderToReadableStream,
+      routePattern: route.pattern,
+      runtime: options.pprRuntime,
+    });
   }
 
   const navigationParams = resolveAppPageNavigationParams(
@@ -3186,6 +3262,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     scriptNonce: options.scriptNonce,
     onDynamicRender: produceConcreteShell,
     waitUntil(cachePromise) {
+      // The RSC entry's write splits the payload a segment prefetch is
+      // waiting on (server/app-segment-prefetch.ts).
+      options.segmentDataSink?.arm(cachePromise);
       onDemandCacheWrites?.push(cachePromise);
       getRequestExecutionContext()?.waitUntil(cachePromise);
     },

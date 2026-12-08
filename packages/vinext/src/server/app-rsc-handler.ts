@@ -936,6 +936,15 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
     pattern: string;
     rscData: Uint8Array;
   }) => Promise<AppPageSegmentData | null>;
+  /**
+   * The route skeleton stored with a page's entry (its `/_tree` segment data):
+   * the static shell's under Cache Components, else the RSC entry's. Null when
+   * the page has no stored entry, or an expired one.
+   */
+  readRouteTreeSkeleton?: (options: {
+    cachePathname: string;
+    cleanPathname: string;
+  }) => Promise<ArrayBuffer | null>;
   createPprFallbackShells?: (
     route: Pick<AppRscHandlerRoute, "params" | "pattern" | "rootParamNames">,
     params: AppPageParams,
@@ -960,8 +969,15 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
     interceptionId?: string | null,
     acceptsSourceWithoutSlot?: boolean,
   ) => AppRscRouteMatch<TRoute> | null;
-  matchRoute: (pathname: string) => AppRscRouteMatch<TRoute> | null;
-  matchRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
+  /** `excludedRoutes`: routes that already rejected the path, to route past. */
+  matchRoute: (
+    pathname: string,
+    excludedRoutes?: ReadonlySet<TRoute>,
+  ) => AppRscRouteMatch<TRoute> | null;
+  matchRequestRoute?: (
+    pathname: string,
+    excludedRoutes?: ReadonlySet<TRoute>,
+  ) => AppRscRouteMatch<TRoute> | null;
   /** `matchRequestRoute` without its decoded static page substitution. */
   matchRawRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
   /**
@@ -1311,6 +1327,49 @@ function withServerActionCacheControl(response: Response): Response {
   return withNeverCacheControl(response, SERVER_ACTION_CACHE_CONTROL);
 }
 
+/**
+ * The route skeleton `/_tree` sends after the tree (server/app-segment-data.ts):
+ * the one stored with the page's entry. Under Cache Components in production,
+ * a page without a stored shell gets one rendered first, through the root
+ * segment's prefetch, as its segment prefetches would render it; without
+ * Cache Components a page's entry is written by its prerender, its first
+ * request or an ISR regeneration, and `/_tree` never renders the page.
+ *
+ * `produceStaticShell` renders inside the `/_tree` request itself, after its
+ * middleware ran, as Next.js answers a segment prefetch from the render of the
+ * request that asked (app-page-runtime.ts:2121-2175): never a second request
+ * through the pipeline. Null where the page renders in another stage.
+ */
+async function readRouteTreeSkeleton<TRoute extends AppRscHandlerRoute>(
+  options: CreateAppRscHandlerOptions<TRoute>,
+  pathnames: { cachePathname: string; cleanPathname: string },
+  produceStaticShell: (() => Promise<Response>) | null,
+): Promise<ArrayBuffer | null> {
+  const read = options.readRouteTreeSkeleton;
+  if (!read) return null;
+  try {
+    const stored = await read(pathnames);
+    if (
+      stored ||
+      produceStaticShell === null ||
+      options.createPprFallbackShells === undefined ||
+      process.env.NODE_ENV !== "production"
+    ) {
+      return stored;
+    }
+    const response = await produceStaticShell();
+    await response.body?.cancel();
+    // Only a per-segment answer came from a stored shell.
+    if (response.status !== 200 || response.headers.get("x-nextjs-postponed") !== "2") {
+      return null;
+    }
+    return await read(pathnames);
+  } catch (error) {
+    console.error("[vinext] Route tree skeleton read error:", error);
+    return null;
+  }
+}
+
 async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   options: CreateAppRscHandlerOptions<TRoute>,
   request: Request,
@@ -1417,10 +1476,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
   const basePathState = { basePath: options.basePath, hadBasePath };
   let cleanPathnameIsRequestPathname = true;
-  const matchCleanPathname = () =>
+  const matchCleanPathname = (excludedRoutes?: ReadonlySet<TRoute>) =>
     cleanPathnameIsRequestPathname && options.matchRequestRoute
-      ? options.matchRequestRoute(requestPathname)
-      : options.matchRoute(cleanPathname);
+      ? options.matchRequestRoute(requestPathname, excludedRoutes)
+      : options.matchRoute(cleanPathname, excludedRoutes);
 
   if (
     interceptionIdHeader !== null &&
@@ -3593,8 +3652,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // Next.js skips a route it already tried, whatever the params.
   const rejectedRoutes = new Set<TRoute>();
   let shouldResumeRoutingAfterMiss = false;
+  // A less specific route that also matches the path is tried first, as
+  // resolve-routes.ts checks every dynamic route before the fallback rewrites
+  // and skips the pages it already invoked (`invokedOutputs`), so
+  // `/overlap/[...rest]` renders a path `/overlap/[slug]` rejected.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  const nextRouteAfterMiss = (): AppRscRouteMatch<TRoute> | null =>
+    match === null ? null : matchCleanPathname(new Set([...rejectedRoutes, match.route]));
   const canResumeRoutingAfterMiss = (): boolean =>
-    nextFallbackRewriteIndex < options.configRewrites.fallback.length;
+    nextFallbackRewriteIndex < options.configRewrites.fallback.length ||
+    nextRouteAfterMiss() !== null;
   const resumeRoutingAfterMiss = (): boolean => {
     if (!canResumeRoutingAfterMiss()) return false;
     shouldResumeRoutingAfterMiss = true;
@@ -3697,8 +3764,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         }
         const rewrittenPublicFileResponse = servePublicFileIfMatched();
         if (rewrittenPublicFileResponse) return rewrittenPublicFileResponse;
-        match = matchCleanPathname();
-        if (match && rejectedRoutes.has(match.route)) match = null;
+        match = matchCleanPathname(rejectedRoutes);
         const rewrittenStaticPagesResponse = await renderPagesForMatchKind("static");
         if (rewrittenStaticPagesResponse) {
           options.clearRequestContext();
@@ -4015,6 +4081,61 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         buildId: options.buildId,
         closedParamNames: options.resolveClosedParamNames?.(route),
         prefetchInlining: options.prefetchInlining,
+        // Draft mode renders every request, so it has no stored skeleton.
+        skeleton: isActiveDraftMode()
+          ? null
+          : await readRouteTreeSkeleton(
+              options,
+              { cachePathname, cleanPathname },
+              // A response stage renders the page in another stage, which
+              // stores the shell when the client asks for a segment.
+              matchedResponseStage
+                ? null
+                : () => {
+                    // The root segment's prefetch, as the client sends it,
+                    // dispatched in this request with its middleware's
+                    // result: it stores the page's static shell, skeleton
+                    // included.
+                    const headers = new Headers(request.headers);
+                    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_index");
+                    const rootParams = prepareRouteModule(route, () => {
+                      options.setNavigationContext({
+                        pathname: canonicalPathname,
+                        searchParams: resolvedSearchParams,
+                        params,
+                      });
+                      const matchedRootParams = pickRootParams(params, route.rootParamNames);
+                      setRootParams(matchedRootParams);
+                      return matchedRootParams;
+                    });
+                    return options.dispatchMatchedPage({
+                      bypassInterceptionContextCache,
+                      cachePathname,
+                      cleanPathname,
+                      displayPathname: canonicalPathname,
+                      formState: null,
+                      handlerStart,
+                      interceptionContext: interceptionSourceContext,
+                      interceptionId: interceptionIdHeader,
+                      interceptionPathname: cleanPathnameIsRequestPathname
+                        ? requestPathname
+                        : cleanPathname,
+                      isProgressiveActionRender: false,
+                      isRscRequest,
+                      middlewareContext,
+                      mountedSlotsHeader,
+                      params,
+                      renderedConcreteUrlPaths: getRenderedConcreteUrlPathsForRoute(route.pattern),
+                      rootParams,
+                      request: new Request(request.url, { headers }),
+                      renderedPathAndSearch: resolvedUrl,
+                      route,
+                      scriptNonce,
+                      searchParams: resolvedSearchParams,
+                      renderMode,
+                    });
+                  },
+            ),
       });
       options.clearRequestContext();
       return applyMiddlewareContextToResponse(response, middlewareContext);
@@ -4287,7 +4408,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   };
 
   let response = await finishRouting();
-  // Each resume starts at a later fallback rewrite, so this ends.
+  // Each resume rejects one more route or starts at a later fallback rewrite,
+  // so this ends.
   while (shouldResumeRoutingAfterMiss) {
     await response.body?.cancel();
     shouldResumeRoutingAfterMiss = false;
@@ -4303,7 +4425,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     bypassInterceptionContextCache = bypassInterceptionContextCacheBeforeMatch;
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
     if (match) rejectedRoutes.add(match.route);
-    match = null;
+    // The next route matching the same path, or none, so finishRouting tries
+    // the remaining fallback rewrites.
+    match = matchCleanPathname(rejectedRoutes);
     response = await finishRouting();
   }
   return response;
@@ -4470,6 +4594,12 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             }
           : null;
     const prerenderRouteParamsPayload = trustedPrerenderState?.routeParams ?? null;
+    // The build's request for a page's static shell entry, which its own
+    // segment-data endpoint dispatches: honoured only on a request the
+    // prerender's secret (or the request that carried it) vouches for.
+    const isTrustedPrerenderSegmentDataRequest =
+      trustedPrerenderState !== null &&
+      rawRequest.headers.get(VINEXT_PRERENDER_SEGMENT_DATA_HEADER) === "1";
     const isTrustedSpeculativePrerender = trustedPrerenderState?.speculative === true;
     const filteredHeaders = executionContext?.isInternalPagesRevalidation
       ? new Headers(rawRequest.headers)
@@ -4489,6 +4619,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     }
     if (isTrustedSpeculativePrerender) {
       filteredHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
+    }
+    if (isTrustedPrerenderSegmentDataRequest) {
+      filteredHeaders.set(VINEXT_PRERENDER_SEGMENT_DATA_HEADER, "1");
     }
     let appRequest = rawRequest;
     if (pagesDataNormalization?.isDataReq) {

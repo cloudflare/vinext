@@ -582,6 +582,77 @@ describe("KVCacheHandler", () => {
       });
     });
 
+    // Next.js's collectSegmentData stores the whole payload as `/_full`
+    // (collect-segment-data.tsx), which is the entry's rscData.
+    it("stores a `/_full` segment that is the payload once, and restores it on read", async () => {
+      const bytes = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_tree": bytes("tree"), "/_full": bytes("shell payload") },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.segmentData).toEqual({ "/_tree": Buffer.from("tree").toString("base64") });
+      expect(stored.value.segmentFullIsRscData).toBe(true);
+      store.set("cache:segments-full", write!.value);
+
+      const value = (await handler.get("segments-full"))!.value as Record<string, unknown> & {
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.segmentData["/_full"])).toBe("shell payload");
+      expect(new TextDecoder().decode(value.segmentData["/_tree"])).toBe("tree");
+      expect(value).not.toHaveProperty("segmentFullIsRscData");
+
+      // A `/_full` that differs from the payload is stored as it is.
+      const other = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_full": bytes("other") },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(JSON.parse(other!.value).value).toMatchObject({
+        segmentData: { "/_full": Buffer.from("other").toString("base64") },
+      });
+      expect(JSON.parse(other!.value).value).not.toHaveProperty("segmentFullIsRscData");
+    });
+
+    // KV caps a value at 25 MiB; segments roughly double an entry, so one they
+    // push past it is stored as it was before them.
+    it("stores an entry its segments push past KV's value limit without them", () => {
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("payload").buffer as ArrayBuffer,
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_tree": new ArrayBuffer(20 * 1024 * 1024) },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(Buffer.byteLength(write!.value)).toBeLessThan(25 * 1024 * 1024);
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.rscData).toBe(Buffer.from("payload").toString("base64"));
+      expect(stored.value).not.toHaveProperty("segmentData");
+    });
+
     it("keeps segmentData on an APP_PAGE entry without rscData", async () => {
       store.set(
         "cache:segments-no-rsc",

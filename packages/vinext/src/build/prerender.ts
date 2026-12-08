@@ -24,6 +24,7 @@ import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { buildPregeneratedConcretePathTable } from "../server/prerender-manifest.js";
+import { readPrerenderRenderErrorDetail } from "../server/prerender-render-error.js";
 import {
   paramsToJson,
   staticParamsFromJson,
@@ -76,7 +77,11 @@ import {
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../server/headers.js";
-import type { TreePrefetch } from "../server/app-route-tree-prefetch.js";
+import {
+  PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL,
+  withUniformPrefetchHints,
+  type TreePrefetch,
+} from "../server/app-route-tree-prefetch.js";
 import {
   encodePrerenderRouteParams,
   serializePrerenderRouteParamsHeader,
@@ -98,6 +103,7 @@ import {
   getPostponedOutputPath,
   getRscOutputPath,
   getSegmentOutputPath,
+  getStaticExportSegmentOutputPath,
   getStaticShellRscOutputPath,
   PagePathMismatchError,
 } from "../utils/prerender-output-paths.js";
@@ -187,7 +193,23 @@ class PrerenderRenderError extends Error {}
 // Next.js's message for a page whose prerender reported an error.
 const PRERENDER_RENDER_ERROR_MESSAGE = "Error occurred prerendering page";
 
-function prerenderRenderErrorResult(route: string): PrerenderRouteResult {
+/**
+ * A page whose prerender reported an error. Given the failure, it prints what
+ * Next.js's export worker does: the path's line, then the error the render
+ * carried (export/worker.ts:625-641 in 16.4.6).
+ */
+function prerenderRenderErrorResult(
+  route: string,
+  failure?: { path: string; headers: Headers },
+): PrerenderRouteResult {
+  if (failure) {
+    const detail = readPrerenderRenderErrorDetail(failure.headers);
+    // One write, so a concurrent route's output can't land between the two.
+    console.error(
+      `${PRERENDER_RENDER_ERROR_MESSAGE} "${failure.path}". Read more: https://nextjs.org/docs/messages/prerender-error` +
+        (detail ? `\n${detail}` : ""),
+    );
+  }
   return { route, status: "error", error: PRERENDER_RENDER_ERROR_MESSAGE, fatal: true };
 }
 
@@ -952,6 +974,37 @@ export function routeStaticParamSets(
     materializable.push(params);
   }
   return materializable;
+}
+
+/**
+ * Under partial prerendering a route's root params have no fallback shell, so
+ * its generateStaticParams must give every root param at least one value.
+ * `paramSets` are the sets the route's generators composed, before any is
+ * dropped as incomplete; a route without generators passes none.
+ *
+ * Ported from Next.js: packages/next/src/build/static-paths/app.ts
+ * (validateParams, v16.4.6 lines 342-363).
+ */
+export function createMissingRootParamsError(
+  page: string,
+  rootParamNames: readonly string[],
+  paramSets: readonly Record<string, unknown>[],
+): Error | null {
+  if (rootParamNames.length === 0) return null;
+  if (
+    paramSets.length > 0 &&
+    rootParamNames.every((name) => paramSets.every((params) => name in params))
+  ) {
+    return null;
+  }
+  if (rootParamNames.length === 1) {
+    return new Error(
+      `A required root parameter (${rootParamNames[0]}) was not provided in generateStaticParams for ${page}, please provide at least one value.`,
+    );
+  }
+  return new Error(
+    `Required root params (${rootParamNames.join(", ")}) were not provided in generateStaticParams for ${page}, please provide at least one value for each.`,
+  );
 }
 
 /**
@@ -2101,6 +2154,16 @@ export async function prerenderApp({
         error: error.message,
         fatal: true,
       });
+      // Partial prerendering needs a value for each root param: records the
+      // route's error when its composed sets lack one. `next build` prints
+      // the thrown Error itself, so the result reads `Error: ...`.
+      const rejectMissingRootParams = (paramSets: readonly Record<string, unknown>[]): boolean => {
+        if (config.cacheComponents !== true) return false;
+        const error = createMissingRootParamsError(nextPage, route.rootParamNames ?? [], paramSets);
+        if (!error) return false;
+        results.push({ route: route.pattern, status: "error", error: String(error), fatal: true });
+        return true;
+      };
 
       const configuredDynamicResult = (): PrerenderRouteResult =>
         mode === "export"
@@ -2134,6 +2197,7 @@ export async function prerenderApp({
 
           // Check: no function at all (Node build where map is populated from bundle exports)
           if (typeof generateStaticParamsFn !== "function") {
+            if (rejectMissingRootParams([])) continue;
             if (ensureStaticNavigation) {
               results.push(ensureStaticParamsError(createMissingGspErrorInStaticRoute(nextPage)));
               continue;
@@ -2188,6 +2252,7 @@ export async function prerenderApp({
                 break;
               }
             }
+            if (rejectMissingRootParams(paramSets ?? parentParamSets)) continue;
             // Check every final set, layout-only or composed with the page,
             // against the route before building its URL.
             if (paramSets !== null) {
@@ -2202,6 +2267,7 @@ export async function prerenderApp({
             if (mode === "export" && Array.isArray(results) && results.length === 0) {
               throw emptyStaticExportParamsError(route.pattern);
             }
+            if (rejectMissingRootParams(Array.isArray(results) ? results : [])) continue;
             // The resolver can reach the page after an empty layout result at
             // the same pattern, so check these sets against the route too.
             paramSets =
@@ -2441,7 +2507,10 @@ export async function prerenderApp({
           );
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
-            return prerenderRenderErrorResult(routePattern);
+            return prerenderRenderErrorResult(routePattern, {
+              path: urlPath,
+              headers: response.headers,
+            });
           }
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
           const routeCacheControl = response.headers.get(VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER);
@@ -2620,6 +2689,7 @@ export async function prerenderApp({
                 cacheControl,
                 linkHeader,
                 html: null,
+                responseHeaders: response.headers,
                 hasCacheComponentData,
                 ok,
                 requestCacheLife: null,
@@ -2640,6 +2710,7 @@ export async function prerenderApp({
               cacheControl,
               linkHeader,
               html,
+              responseHeaders: response.headers,
               hasCacheComponentData,
               ok: true,
               requestCacheLife: responseCacheLife ?? processCacheLife,
@@ -2665,7 +2736,10 @@ export async function prerenderApp({
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           return htmlRender.fatal
-            ? prerenderRenderErrorResult(routePattern)
+            ? prerenderRenderErrorResult(routePattern, {
+                path: urlPath,
+                headers: htmlRender.responseHeaders,
+              })
             : {
                 route: routePattern,
                 status: "error",
@@ -2674,7 +2748,12 @@ export async function prerenderApp({
         }
         // As in `next build`, an error the render reported fails the build,
         // even when a Suspense or error boundary caught it.
-        if (htmlRender.fatal) return prerenderRenderErrorResult(routePattern);
+        if (htmlRender.fatal) {
+          return prerenderRenderErrorResult(routePattern, {
+            path: urlPath,
+            headers: htmlRender.responseHeaders,
+          });
+        }
 
         // Detect dynamic usage via Cache-Control header. When headers(),
         // cookies(), connection(), noStore(), or a no-store fetch are called
@@ -2847,7 +2926,10 @@ export async function prerenderApp({
           );
           if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await rscRes.body?.cancel();
-            return prerenderRenderErrorResult(routePattern);
+            return prerenderRenderErrorResult(routePattern, {
+              path: urlPath,
+              headers: rscRes.headers,
+            });
           }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
@@ -2859,12 +2941,15 @@ export async function prerenderApp({
         }
 
         // Like Next.js's build (export/routes/app-page.ts collectPrefetchHints),
-        // measure the segment prefetch hints from the page's own Flight
-        // payload, so the route tree prefetch serves measured sizes instead of
-        // its runtime estimate. The server answers 404 for a path it does not
-        // match to this route (a rewrite or a route handler), which has none.
+        // every prerendered route gets a prefetch hint tree. With
+        // prefetchInlining it is measured from the page's own Flight payload,
+        // so the route tree prefetch serves measured sizes instead of its
+        // runtime estimate; without it the tree carries the base hints only
+        // (collect-segment-data.tsx, `inlining === false`). The server answers
+        // 404 for a path it does not match to this route (a rewrite or a route
+        // handler), which has none.
         let prefetchHints: TreePrefetch | undefined;
-        if (config.prefetchInlining && rscData !== null && !isFallback) {
+        if (rscData !== null && !isFallback) {
           const search = new URLSearchParams({ pathname: urlPath, pattern: routePattern });
           const hintsResponse = await rscHandler(
             new Request(`http://localhost${VINEXT_PRERENDER_PREFETCH_HINTS_PATH}?${search}`, {
@@ -2887,7 +2972,7 @@ export async function prerenderApp({
 
         // A dynamic page's own payload is a request's, so only a Cache
         // Components page, whose static shell is not, has segments then.
-        const segments =
+        const segmentResult =
           isFallback ||
           htmlRender.isSpecialError ||
           (isDynamicRender && config.cacheComponents !== true)
@@ -2901,6 +2986,15 @@ export async function prerenderApp({
                 outDir,
                 exportBasePath: mode === "export" ? (config.basePath ?? "") : null,
               });
+        const segments = segmentResult?.segments;
+        // Next.js puts the page-global ShouldAttemptStaticShell hint on every
+        // node of the route's tree (collect-segment-data.tsx, `baseHints`).
+        if (prefetchHints && segmentResult?.shouldAttemptStaticShell) {
+          prefetchHints = withUniformPrefetchHints(
+            prefetchHints,
+            PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL,
+          );
+        }
 
         if (isDynamicRender) {
           const postponedShell = await renderPostponedShell();
@@ -3134,6 +3228,9 @@ export async function prerenderApp({
   }
 }
 
+/** NAME_MAX of the common file systems (ext4, APFS, NTFS): one path part's length. */
+const MAX_FILE_NAME_BYTES = 255;
+
 type PrerenderSegmentDataResponse =
   | {
       entry: "static-shell";
@@ -3144,6 +3241,7 @@ type PrerenderSegmentDataResponse =
       };
       cacheControl: { revalidate: number | false; expire?: number; stale?: number };
       tags?: string[];
+      shouldAttemptStaticShell: boolean;
     }
   | { entry: "rsc"; segmentData: Record<string, string> };
 
@@ -3183,6 +3281,7 @@ function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentData
       ...(Array.isArray(value.tags)
         ? { tags: value.tags.filter((tag): tag is string => typeof tag === "string") }
         : {}),
+      shouldAttemptStaticShell: value.shouldAttemptStaticShell === true,
     };
   }
   throw new Error("unexpected segment data response");
@@ -3200,6 +3299,10 @@ function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentData
  * Each response is written as a file, and the returned manifest entry tells
  * the seeders which entry they join. Fallback shells have none here: their
  * segments are produced and stored on the first request.
+ *
+ * `shouldAttemptStaticShell` is the route's ShouldAttemptStaticShell hint, as
+ * the Cache Components answer reports it; the caller puts it on every node of
+ * the route's prefetch hint tree.
  */
 async function writePrerenderSegmentData(options: {
   rscHandler: (request: Request) => Promise<Response>;
@@ -3211,8 +3314,10 @@ async function writePrerenderSegmentData(options: {
   outDir: string;
   /** Export output is served as files under the basePath, and has no static shell entry. */
   exportBasePath: string | null;
-}): Promise<PrerenderManifestSegments | undefined> {
-  if (!options.cacheComponents && options.rscData === null) return undefined;
+}): Promise<{ segments?: PrerenderManifestSegments; shouldAttemptStaticShell: boolean }> {
+  if (!options.cacheComponents && options.rscData === null) {
+    return { shouldAttemptStaticShell: false };
+  }
   const search = new URLSearchParams({ pathname: options.urlPath, pattern: options.routePattern });
   const response = await options.rscHandler(
     new Request(`http://localhost${VINEXT_PRERENDER_SEGMENT_DATA_PATH}?${search}`, {
@@ -3227,7 +3332,7 @@ async function writePrerenderSegmentData(options: {
   );
   if (response.status === 404) {
     await response.body?.cancel();
-    return undefined;
+    return { shouldAttemptStaticShell: false };
   }
   if (!response.ok) {
     const detail = await response.text();
@@ -3257,30 +3362,55 @@ async function writePrerenderSegmentData(options: {
       );
     }
   }
+  const shouldAttemptStaticShell = data.entry === "static-shell" && data.shouldAttemptStaticShell;
+  const isExport = options.exportBasePath !== null;
   const basePath = options.exportBasePath?.replace(/^\/+|\/+$/g, "") ?? "";
   const prefix = basePath === "" ? "" : `${basePath}/`;
-  const writeFile = (relativePath: string, bytes: Uint8Array) => {
-    const fullPath = resolvePrerenderOutputFile(options.outDir, prefix + relativePath);
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, bytes);
-  };
-  for (const key of keys) {
-    writeFile(
-      getSegmentOutputPath(options.urlPath, key),
-      Buffer.from(segmentData[key]!, "base64"),
-    );
+  // An export is served by URL from a static host, so its files take the
+  // names its client requests; it has no data cache, so no static shell entry.
+  const files: Array<[relativePath: string, base64: string]> = keys.map((key) => [
+    prefix +
+      (isExport
+        ? getStaticExportSegmentOutputPath(options.urlPath, key)
+        : getSegmentOutputPath(options.urlPath, key)),
+    segmentData[key]!,
+  ]);
+  if (data.entry === "static-shell" && !isExport) {
+    files.push([getStaticShellRscOutputPath(options.urlPath), data.value.rscData]);
   }
-  if (data.entry === "rsc") return { entry: "rsc", keys };
-  if (options.exportBasePath !== null) return undefined;
-  writeFile(getStaticShellRscOutputPath(options.urlPath), Buffer.from(data.value.rscData, "base64"));
+  // `.segments` lengthens the route's last part past what its `.html` and
+  // `.rsc` files take; one the file system can't name only loses the
+  // segments, which then render on their first request.
+  const tooLong = files.find(([relativePath]) =>
+    relativePath.split("/").some((part) => Buffer.byteLength(part) > MAX_FILE_NAME_BYTES),
+  );
+  if (tooLong) {
+    console.warn(
+      `[vinext] prerenderApp: segment prefetch data for ${options.urlPath} left out: ${JSON.stringify(tooLong[0])} has a part longer than ${MAX_FILE_NAME_BYTES} bytes.`,
+    );
+    return { shouldAttemptStaticShell };
+  }
+  for (const [relativePath, base64] of files) {
+    const fullPath = resolvePrerenderOutputFile(options.outDir, relativePath);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, Buffer.from(base64, "base64"));
+  }
+  // Nothing seeds an export, so it lists no segments.
+  if (isExport) return { shouldAttemptStaticShell };
+  if (data.entry === "rsc") {
+    return { segments: { entry: "rsc", keys }, shouldAttemptStaticShell: false };
+  }
   return {
-    entry: "static-shell",
-    keys,
-    revalidate: data.cacheControl.revalidate,
-    ...(data.cacheControl.expire === undefined ? {} : { expire: data.cacheControl.expire }),
-    ...(data.cacheControl.stale === undefined ? {} : { stale: data.cacheControl.stale }),
-    ...(data.tags && data.tags.length > 0 ? { tags: data.tags } : {}),
-    ...(data.value.headers ? { headers: data.value.headers } : {}),
+    segments: {
+      entry: "static-shell",
+      keys,
+      revalidate: data.cacheControl.revalidate,
+      ...(data.cacheControl.expire === undefined ? {} : { expire: data.cacheControl.expire }),
+      ...(data.cacheControl.stale === undefined ? {} : { stale: data.cacheControl.stale }),
+      ...(data.tags && data.tags.length > 0 ? { tags: data.tags } : {}),
+      ...(data.value.headers ? { headers: data.value.headers } : {}),
+    },
+    shouldAttemptStaticShell,
   };
 }
 

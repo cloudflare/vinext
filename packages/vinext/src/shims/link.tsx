@@ -31,6 +31,7 @@ import {
   type NavigationRuntime,
 } from "../client/navigation-runtime.js";
 import { isDangerousScheme, reportBlockedDangerousNavigation } from "./url-safety.js";
+import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import {
   canLinkIntentPrefetch,
   canLinkPrefetch,
@@ -71,7 +72,6 @@ import {
   hasAppRouteInstantConfig,
   hasAppRouteInstantFalse,
   isAppRoutePrefetchDisabled,
-  markAppRouteShellNeedsRuntime,
   resolveAutoAppRoutePrefetch,
   resolveFullAppRoutePrefetch,
   createLinkPrefetchPartialError,
@@ -147,7 +147,6 @@ type AppPrefetchModules = [
   typeof import("./internal/app-prefetch-rsc-request.js"),
   typeof import("../server/app-rsc-render-mode.js"),
   typeof import("../server/headers.js"),
-  typeof import("./internal/app-static-shell-vary-params.js"),
 ];
 
 let appElementsModulePromise: Promise<AppElementsModule> | null = null;
@@ -172,7 +171,6 @@ function loadAppPrefetchModules(): Promise<AppPrefetchModules> {
     import("./internal/app-prefetch-rsc-request.js"),
     import("../server/app-rsc-render-mode.js"),
     import("../server/headers.js"),
-    import("./internal/app-static-shell-vary-params.js"),
   ]));
 }
 
@@ -496,7 +494,6 @@ function prefetchUrl(
               getStaticShellPrefetchRenderMode,
             },
             headersModule,
-            { createVaryingStaticShellResolver },
           ],
           hybridRouteOwner,
           routeManifestLoaded,
@@ -533,7 +530,7 @@ function prefetchUrl(
           readStaticShellPrefetchLayouts,
           seedFullPrefetchFromVisitedResponse,
           hasCoveringStaticShellPrefetch,
-          seedStaticShellPrefetchFromVaryingShell,
+          seedPrefetchFromSegmentCache,
           findPendingStaticShellPrefetchForSearch,
           waitForPendingStaticShellPrefetch,
           fetchAppShellWithRuntimeFallback,
@@ -648,7 +645,9 @@ function prefetchUrl(
           autoPrefetch.cacheForNavigation
         ) {
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
-          headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/__PAGE__");
+          // The page's whole stored payload, as Next.js's segment cache asks
+          // for it (`/_full`, segment-cache/cache.ts).
+          headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_full");
         } else if (shouldSendSegmentPrefetchHeaders) {
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
           headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
@@ -689,9 +688,18 @@ function prefetchUrl(
         // first and the inlined segment bundle once it lands
         // (segment-cache/scheduler.ts), so a second Link to the same href
         // sees the bundle pending and spawns nothing, and the navigation
-        // copies the tree's prefetch hints into its history entry.
+        // copies the tree's prefetch hints into its history entry. Without
+        // inlining, a static shell is the route's segments: the tree, then
+        // each segment the cache misses, and the whole shell only when the
+        // server can't serve them one by one (design §4.4). A Partial
+        // Prefetching stage or a runtime prefetch is a render for the
+        // request, not segments.
         const gateStaticShellViaRouteTree =
-          __prefetchInlining && mode === "auto" && autoPrefetch.staticShell === true;
+          mode === "auto" &&
+          autoPrefetch.staticShell === true &&
+          (__prefetchInlining ||
+            (autoPrefetch.prefetchStage === undefined &&
+              autoPrefetch.prefetchesAtRuntime !== true));
         const fetchFullRscPayload = gateStaticShellViaRouteTree
           ? (phase?: AppPrefetchPhase) =>
               markGatedAppPrefetchFetch(
@@ -894,13 +902,11 @@ function prefetchUrl(
         const canReuseOtherShell =
           autoPrefetch.staticShell === true && rewrittenPrefetchHref === null;
         const seedFromOtherShell = () =>
-          seedStaticShellPrefetchFromVaryingShell(
+          seedPrefetchFromSegmentCache(
             rscUrl,
             interceptionContext,
             mountedSlotsHeader,
-            createVaryingStaticShellResolver(fullHref),
-            undefined,
-            autoPrefetch.prefetchStage,
+            fullHref,
           );
         if (canReuseOtherShell && seedFromOtherShell()) return;
         // Another query string's shell still in flight serves this URL once
@@ -1022,7 +1028,6 @@ function prefetchUrl(
                       priority,
                     );
                   },
-                  () => markAppRouteShellNeedsRuntime(prefetchPolicyHref),
                 )
               : fetchFullRscPayload();
         trackOwnedLinkPrefetch(owned, fetchPromise);
@@ -2054,6 +2059,11 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         // Ignore URL parsing errors for relative/hash hrefs
       }
     }
+
+    // Next.js calls the navigator's navigate() here, after preventDefault()
+    // and onNavigate (client/app-dir/link.tsx); with the concurrent router
+    // queue it throws before any pending-link or router bookkeeping.
+    if (hasAppNavigationRuntime) enterNavigatorOperation();
 
     // Read the types at click time: after onClick and onNavigate, which may
     // still change them (as in Next.js), but before the module loads below

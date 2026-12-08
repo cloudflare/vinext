@@ -52,22 +52,36 @@ export type LoaderChainOptions = {
 
 export type LoaderChainResult = { content: Buffer; map: Rollup.SourceMapInput | null };
 
+/**
+ * Resolves `request` from `lookupDir` and evaluates it (and its
+ * dependencies) for a loader's `this.importModule()`: its exports, and every
+ * file it evaluated.
+ */
+export type ImportModuleEvaluator = (
+  request: string,
+  lookupDir: string,
+) => Promise<{ exports: unknown; dependencies: string[] }>;
+
 /** Resolves and runs loader chains for one project root, caching loaded loaders. */
-export function createLoaderRunner(root: string): {
+export function createLoaderRunner(
+  root: string,
+  options: { evaluateModule?: ImportModuleEvaluator } = {},
+): {
   run(plugin: Rollup.PluginContext, options: LoaderChainOptions): Promise<LoaderChainResult>;
 } {
   const requireFromRoot = createRequire(path.join(root, "package.json"));
   const cache = new Map<string, Promise<LoadedLoader>>();
+  const { evaluateModule } = options;
   return {
-    async run(plugin, options) {
+    async run(plugin, chainOptions) {
       const loaders = await Promise.all(
-        options.items.map((item) =>
-          loadLoader(cache, requireFromRoot, root, item.loader, options.resourceDir).then(
+        chainOptions.items.map((item) =>
+          loadLoader(cache, requireFromRoot, root, item.loader, chainOptions.resourceDir).then(
             (loaded): LoaderEntry => ({ ...loaded, options: item.options, data: {} }),
           ),
         ),
       );
-      return runLoaders(plugin, { ...options, loaders, root });
+      return runLoaders(plugin, { ...chainOptions, loaders, root, evaluateModule });
     },
   };
 }
@@ -139,7 +153,11 @@ async function importLoader(
   };
 }
 
-type RunOptions = LoaderChainOptions & { loaders: LoaderEntry[]; root: string };
+type RunOptions = LoaderChainOptions & {
+  loaders: LoaderEntry[];
+  root: string;
+  evaluateModule: ImportModuleEvaluator | undefined;
+};
 
 /**
  * webpack's loader-runner, as Turbopack calls it: pitch the loaders left to
@@ -239,6 +257,28 @@ async function runLoaders(
         );
         return undefined;
       };
+    },
+    // webpack 5's `this.importModule(request, options?, callback?)`
+    // (LoaderPlugin in Next.js 16.4.6 packages/next/src/compiled/webpack/
+    // bundle5.js; Turbopack: turbopack-node/js/src/transforms/
+    // webpack-loaders.ts:376): build the request at compile time and resolve
+    // with its exports, or call back with them. The request resolves from the
+    // resource's directory through the project's resolver (aliases
+    // included), and every evaluated file becomes a dependency, so a change
+    // to one re-runs the loader. webpack's `layer`/`publicPath`/`baseUri`
+    // options name its own chunk layers and asset URLs, which vinext's
+    // evaluation has no use for.
+    importModule(request: string, optionsOrCallback?: unknown, maybeCallback?: unknown) {
+      const callback = (
+        typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback
+      ) as ((error: unknown, exports?: unknown) => void) | undefined;
+      const promise = importModuleFor(plugin, options, request);
+      if (!callback) return promise;
+      promise.then(
+        (exports) => callback(null, exports),
+        (error: unknown) => callback(error),
+      );
+      return undefined;
     },
     emitWarning(warning: unknown) {
       plugin.warn(warning instanceof Error ? warning.message : String(warning));
@@ -386,6 +426,24 @@ function withLoaderPaths(error: unknown, loaders: readonly LoaderEntry[]): Error
     error.message += `\n  (from ${loaderPaths.join(", ")})`;
   }
   return error;
+}
+
+async function importModuleFor(
+  plugin: Rollup.PluginContext,
+  options: RunOptions,
+  request: string,
+): Promise<unknown> {
+  if (!options.evaluateModule) {
+    throw new Error(`[vinext] this.importModule() is not available to this loader (${request})`);
+  }
+  // Turbopack resolves the request from the resource's directory in its
+  // Node.js evaluation context (`lookupPath: resourceDir`), not in the
+  // context of the module being transformed: the evaluator does the same.
+  const { exports, dependencies } = await options.evaluateModule(request, options.resourceDir);
+  for (const dependency of new Set(dependencies)) {
+    if (path.isAbsolute(dependency)) plugin.addWatchFile(dependency);
+  }
+  return exports;
 }
 
 async function resolveRequest(

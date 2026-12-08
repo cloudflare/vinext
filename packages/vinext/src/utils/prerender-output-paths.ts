@@ -108,6 +108,24 @@ export function getSegmentOutputPath(urlPath: string, segmentKey: string): strin
   return filePath.replace(/^\//, "");
 }
 
+/**
+ * Determine the file of one per-segment prefetch response in `output:
+ * "export"`, which a static host serves by URL: Next.js's
+ * `<route>/__next<key with "/" as ".">.txt` (export/index.ts, beside
+ * `convertSegmentPathToStaticExportFilename`), the URL its client requests in
+ * export mode (segment-cache/cache.ts, `addSegmentPathToUrlInOutputExportMode`).
+ * Like Next.js it uses the route as requested, so neither trailingSlash nor
+ * the `/index` mapping applies, and the key, having no `/` left, stays in the
+ * route's directory. A route with a dot segment throws a
+ * {@link PagePathMismatchError}.
+ */
+export function getStaticExportSegmentOutputPath(urlPath: string, segmentKey: string): string {
+  toOutputUrlPath(urlPath);
+  const routeDir = urlPath.replace(/^\/+|\/+$/g, "");
+  const fileName = `__next${segmentKey.replace(/\//g, ".")}.txt`;
+  return routeDir === "" ? fileName : `${routeDir}/${fileName}`;
+}
+
 /** Determine the binary artifact path for a prerendered App Route response. */
 export function getAppRouteOutputPath(urlPath: string): string {
   if (urlPath === "/") return "index.route";

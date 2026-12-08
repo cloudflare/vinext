@@ -329,10 +329,20 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
   isRuntimePrefetch = false,
   prefetchStage?: PprFallbackShellPrefetchStage,
 ): Promise<CachedAppPageValue | null> {
+  return (await produceStaticShellEntry(options, key, isRuntimePrefetch, prefetchStage))?.value ?? null;
+}
+
+/** {@link produceStaticShell}, with the lifetime and tags the shell is stored with. */
+async function produceStaticShellEntry<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  key: string | null,
+  isRuntimePrefetch = false,
+  prefetchStage?: PprFallbackShellPrefetchStage,
+): Promise<AppPageStaticShellEntry | null> {
   const entry = await renderStaticShellEntry(options, isRuntimePrefetch, prefetchStage);
   if (entry === null) return null;
   const { cacheControl, tags, value } = entry;
-  if (key === null) return value;
+  if (key === null) return entry;
 
   if (options.isrSetFallbackShell) {
     const write = options.isrSetFallbackShell(key, value, { cacheControl, tags }).catch((error) => {
@@ -343,7 +353,7 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
     await write;
   }
   options.isrDebug?.("STORE (static shell)", options.cleanPathname);
-  return value;
+  return entry;
 }
 
 /**
@@ -392,10 +402,36 @@ async function readOrProduceStaticShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   prefetchStage?: "shell",
 ): Promise<CachedAppPageValue | null> {
+  return (await readOrProduceStaticShellEntry(options, prefetchStage))?.value ?? null;
+}
+
+/**
+ * A static shell as a segment prefetch serves it: the value, the cache state
+ * it was found in, and the lifetime it's stored with, from which the response
+ * gets its `Cache-Control` (app-page-runtime.ts, v16.4.6, 2067-2119). No
+ * lifetime for a shell rendered for the request and not stored.
+ */
+export type AppPageStaticShellRead = {
+  cacheControl?: CacheControlMetadata;
+  cacheState: "HIT" | "MISS" | "STALE";
+  /**
+   * One of a stored shell's segments, from the source it was read from, when
+   * the store keeps them apart (`segmentDataStoredApart`).
+   */
+  readSegment?: (segmentKey: string) => Promise<ArrayBuffer | null>;
+  value: CachedAppPageValue;
+};
+
+async function readOrProduceStaticShellEntry<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  prefetchStage?: "shell",
+): Promise<AppPageStaticShellRead | null> {
   const pathname = options.cachePathname ?? options.cleanPathname;
   const key =
     prefetchStage === "shell" ? appIsrAppShellRscKey(pathname) : appIsrStaticShellRscKey(pathname);
-  const produce = () => produceStaticShell(options, key, false, prefetchStage);
+  const produce = () => produceStaticShellEntry(options, key, false, prefetchStage);
+  const produced = (entry: AppPageStaticShellEntry | null): AppPageStaticShellRead | null =>
+    entry && { cacheControl: entry.cacheControl, cacheState: "MISS", value: entry.value };
 
   let cached: ISRCacheEntry | null;
   try {
@@ -418,12 +454,20 @@ async function readOrProduceStaticShell<TRoute extends AppPageDispatchRoute>(
       );
     }
     options.isrDebug?.(cached.isStale ? "STALE (static shell)" : "HIT (static shell)", key);
-    return cachedValue;
+    const readSegment = options.isrGetFallbackShell
+      ? options.isrGetFallbackShellSegment
+      : options.isrGetSegment;
+    return {
+      cacheControl: cached.value.cacheControl,
+      cacheState: cached.isStale ? "STALE" : "HIT",
+      readSegment: readSegment && ((segmentKey) => readSegment(key, segmentKey)),
+      value: cachedValue,
+    };
   }
 
   options.isrDebug?.("RENDER (static shell)", options.cleanPathname);
   try {
-    return await coalesceFallbackShellProduction(key, produce);
+    return produced(await coalesceFallbackShellProduction(key, produce));
   } catch (renderError) {
     options.isrDebug?.("MISS (static shell render error)", options.cleanPathname);
     console.error("[vinext] ISR static shell render error:", renderError);
@@ -440,18 +484,19 @@ async function readOrProduceStaticShell<TRoute extends AppPageDispatchRoute>(
 export async function readAppPageStaticShellForSegments<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   isDraftMode: boolean,
-): Promise<CachedAppPageValue | null> {
+): Promise<AppPageStaticShellRead | null> {
   if (!canServeStaticShell(options, isDraftMode)) return null;
   // A variant the shell isn't stored for renders for the request.
   if (options.mountedSlotsHeader || options.regeneratesDataEntry === true) {
     try {
-      return await produceStaticShell(options, null);
+      const value = await produceStaticShell(options, null);
+      return value && { cacheState: "MISS", value };
     } catch (renderError) {
       console.error("[vinext] ISR static shell render error:", renderError);
       return null;
     }
   }
-  return readOrProduceStaticShell(options);
+  return readOrProduceStaticShellEntry(options);
 }
 
 /**

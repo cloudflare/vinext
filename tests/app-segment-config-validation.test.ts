@@ -13,7 +13,10 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { validateAppSegmentConfigExports } from "../packages/vinext/src/plugins/app-segment-config-validation.js";
+import {
+  validateAppSegmentConfigExports,
+  validateAppSegmentConfigReexports,
+} from "../packages/vinext/src/plugins/app-segment-config-validation.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -80,6 +83,41 @@ describe("validateAppSegmentConfigExports", () => {
         false,
       ),
     ).not.toThrow();
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/app-edge/app-edge-invalid-reexport.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/app-edge/app-edge-invalid-reexport.test.ts
+// Turbopack fails the build on a segment config exported through a specifier
+// (crates/next-core/src/segment_config.rs, "It mustn't be reexported.").
+describe("validateAppSegmentConfigReexports", () => {
+  const validateReexports = (code: string) =>
+    validateAppSegmentConfigReexports(code, "/project/app/export/inherit/page.tsx");
+
+  it("rejects each re-exported segment config, in order", () => {
+    expect(() =>
+      validateReexports("export { default, runtime, preferredRegion } from '../basic/page'"),
+    ).toThrow(
+      "Next.js can't recognize the exported `runtime` field in route. It mustn't be reexported.\n\n" +
+        "Next.js can't recognize the exported `preferredRegion` field in route. It mustn't be reexported.",
+    );
+  });
+
+  it.each([
+    ["a local specifier", 'const dynamic = "force-static";\nexport { dynamic };'],
+    ["a renamed specifier", "const seconds = 60;\nexport { seconds as revalidate };"],
+    ["a re-export of config", "export { config } from './shared';"],
+  ])("rejects %s", (_name, code) => {
+    expect(() => validateReexports(`${code}\n${PAGE}`)).toThrow("It mustn't be reexported.");
+  });
+
+  it.each([
+    ["a declared export", 'export const runtime = "edge";'],
+    ["a re-exported default", "export { default } from './other';"],
+    ["a type-only specifier", "type runtime = string;\nexport type { runtime };"],
+    ["another name", "const region = 'iad1';\nexport { region };"],
+  ])("accepts %s", (_name, code) => {
+    expect(() => validateReexports(code)).not.toThrow();
   });
 });
 

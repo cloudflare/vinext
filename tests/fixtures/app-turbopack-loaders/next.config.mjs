@@ -86,6 +86,27 @@ export default {
       "*.logged.js": ["./loaders/logger.cjs"],
       // A CSS loader runs ahead of Vite's CSS pipeline.
       "*.tint.css": ["./loaders/tint.cjs"],
+      // `data:` URL imports by content type (turbopack-loader-content-type).
+      // Only data URLs have one, so no file matches these.
+      "*": [
+        {
+          condition: { contentType: "text/javascript" },
+          loaders: ["./loaders/content-js.cjs"],
+          as: "*.js",
+        },
+        // The rename above drops the content type, so this rule doesn't
+        // apply to the JavaScript data URL again.
+        {
+          condition: { contentType: "text/*" },
+          loaders: ["./loaders/content-text.cjs"],
+          as: "*.js",
+        },
+        {
+          condition: { contentType: /^image\// },
+          loaders: ["./loaders/content-image.cjs"],
+          as: "*.js",
+        },
+      ],
     },
   },
   // Like webpack-loader-set-environment-variable, the config also has a

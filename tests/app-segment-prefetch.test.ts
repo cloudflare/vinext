@@ -103,11 +103,140 @@ describe("serveAppPageSegmentPrefetch", () => {
     expect(response?.headers.get("x-nextjs-postponed")).toBeNull();
   });
 
-  it("answers /_full of a page without Cache Components with a 404, as Next.js stores none", async () => {
-    const response = await serveAppPageSegmentPrefetch(pageOptions(), "/_full", {
+  // Next.js sends a segment with the Cache-Control of the entry it was read
+  // from (app-page-runtime.ts, v16.4.6, 2067-2119 and 2121-2175), so shared
+  // caches hold it as long as the page.
+  it("caches a stored segment for the entry's revalidate and expire", async () => {
+    const isrGet = vi.fn(async () => ({
+      isStale: false,
+      value: {
+        cacheControl: { revalidate: 60, expire: 300 },
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new ArrayBuffer(0),
+          segmentData: { "/blog/$d$slug": new ArrayBuffer(1) },
+        },
+      },
+    }));
+    const response = await serveAppPageSegmentPrefetch(
+      pageOptions({ isrGet, revalidateSeconds: 60, expireSeconds: 300 }),
+      "/blog/$d$slug",
+      { isDraftMode: false, renderPage: vi.fn() },
+    );
+    expect(response?.headers.get("cache-control")).toContain("s-maxage=60");
+    expect(response?.headers.get("x-nextjs-cache")).toBe("HIT");
+  });
+
+  it("serves a stale entry's segment and has the page's read schedule its regeneration", async () => {
+    const isrGet = vi.fn(async () => ({
+      isStale: true,
+      value: {
+        cacheControl: { revalidate: 60, expire: 300 },
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new ArrayBuffer(0),
+          segmentData: { "/blog/$d$slug": new TextEncoder().encode("stale").buffer },
+        },
+      },
+    }));
+    const renderPage = vi.fn(async () => new Response("stale page"));
+    const response = await serveAppPageSegmentPrefetch(
+      pageOptions({ isrGet, revalidateSeconds: 60, expireSeconds: 300 }),
+      "/blog/$d$slug",
+      { isDraftMode: false, renderPage },
+    );
+    expect(renderPage).toHaveBeenCalledTimes(1);
+    expect(await response?.text()).toBe("stale");
+    expect(response?.headers.get("x-nextjs-cache")).toBe("STALE");
+  });
+
+  it("leaves a draft mode request to the ordinary prefetch render", async () => {
+    const isrGet = vi.fn(async () => null);
+    const response = await serveAppPageSegmentPrefetch(pageOptions({ isrGet }), "/blog/$d$slug", {
+      isDraftMode: true,
+      renderPage: vi.fn(),
+    });
+    expect(response).toBeNull();
+    expect(isrGet).not.toHaveBeenCalled();
+  });
+
+  it("reuses the entry write's split for a page rendered on demand", async () => {
+    // No prerender is given, so a second split here would have nothing to
+    // encode with: the body can only come from the write's.
+    const renderPage = vi.fn(
+      async (sink?: { arm(write: Promise<unknown>): void; settle(data: unknown): void }) => {
+        let finishWrite!: () => void;
+        sink?.arm(new Promise<void>((resolve) => (finishWrite = resolve)));
+        sink?.settle({ "/blog/$d$slug": new TextEncoder().encode("from the write").buffer });
+        finishWrite();
+        return new Response("payload", { headers: { "cache-control": "s-maxage=60" } });
+      },
+    );
+    const response = await serveAppPageSegmentPrefetch(pageOptions(), "/blog/$d$slug", {
+      isDraftMode: false,
+      renderPage,
+    });
+    expect(await response?.text()).toBe("from the write");
+    expect(response?.headers.get("cache-control")).toContain("s-maxage=60");
+  });
+
+  // Next.js's legacy prerender stores its whole flight data as `/_full`
+  // (app-render.tsx:10310, collect-segment-data.tsx:326-327, v16.4.6), and
+  // app-page-runtime.ts:2121-2160 serves any key the entry holds.
+  it("serves /_full of a page without Cache Components from its RSC entry's payload", async () => {
+    const isrGet = vi.fn(async () => ({
+      isStale: false,
+      value: {
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("whole payload").buffer,
+          segmentData: { "/blog/$d$slug": new ArrayBuffer(1) },
+        },
+      },
+    }));
+    const renderPage = vi.fn();
+    const response = await serveAppPageSegmentPrefetch(pageOptions({ isrGet }), "/_full", {
+      isDraftMode: false,
+      renderPage,
+    });
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-nextjs-postponed")).toBe("2");
+    expect(await response?.text()).toBe("whole payload");
+    expect(renderPage).not.toHaveBeenCalled();
+  });
+  // A store that keeps each segment apart (Static Assets) returns the entry
+  // without its segment map; the one segment asked for is read on its own.
+  it("reads a segment stored apart from the entry with getSegment", async () => {
+    const isrGet = vi.fn(async () => ({
+      isStale: false,
+      value: {
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new ArrayBuffer(0),
+          segmentDataStoredApart: true,
+        },
+      },
+    }));
+    const isrGetSegment = vi.fn(async (_key: string, segmentKey: string) =>
+      segmentKey === "/blog/$d$slug" ? new TextEncoder().encode("apart").buffer : null,
+    );
+    const options = pageOptions({ isrGet, isrGetSegment });
+
+    const hit = await serveAppPageSegmentPrefetch(options, "/blog/$d$slug", {
       isDraftMode: false,
       renderPage: vi.fn(),
     });
-    expect(response?.status).toBe(404);
+    expect(isrGetSegment).toHaveBeenCalledWith("app:rsc:/blog/hello", "/blog/$d$slug");
+    expect(await hit?.text()).toBe("apart");
+
+    const miss = await serveAppPageSegmentPrefetch(options, "/blog/$d$slug/__PAGE__", {
+      isDraftMode: false,
+      renderPage: vi.fn(),
+    });
+    expect(miss?.status).toBe(404);
   });
 });

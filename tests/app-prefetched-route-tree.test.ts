@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   createFlightRouterStateFromRouteTree,
   parseRouteTreePrefetchBody,
-  readPrefetchedRouteTree,
-  rememberPrefetchedRouteTree,
-  writePrefetchedRouteTreeToHistory,
   type PrefetchedRouteTree,
 } from "../packages/vinext/src/shims/internal/app-prefetched-route-tree.js";
+import { writeCommittedRouteTreeToHistory } from "../packages/vinext/src/shims/internal/app-history-route-tree.js";
+import {
+  clearSegmentCache,
+  readRouteEntry,
+} from "../packages/vinext/src/shims/internal/app-segment-cache.js";
+import { writeRouteEntryFromTree } from "../packages/vinext/src/shims/internal/app-segment-fetch.js";
 
 // PrefetchHint bits (shared/lib/app-router-types.ts in Next.js 16.4.6).
 const PARENT_INLINED_INTO_SELF = 0b100000;
@@ -51,6 +54,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearSegmentCache();
   vi.unstubAllGlobals();
 });
 
@@ -111,14 +115,33 @@ describe("prefetched route trees", () => {
     expect(slug[1].sidebar[0]).toBe("__DEFAULT__");
   });
 
+  // The tree a `/_tree` prefetch brought lives on the segment cache's route
+  // entry, which the history hook reads (app-history-route-tree.ts).
   it("writes the prefetched tree into the navigation's history entry", () => {
-    rememberPrefetchedRouteTree("/test-small-chain", new TextEncoder().encode(treeBody(smallChain)).buffer);
-    expect(readPrefetchedRouteTree("https://example.com/test-small-chain")).toEqual(smallChain);
+    const tree = parseRouteTreePrefetchBody(treeBody(smallChain))!;
+    writeRouteEntryFromTree(
+      { buildId: null, skeleton: null, staleTime: -1, tree },
+      {
+        couldBeIntercepted: false,
+        fallbackTtlMs: 30_000,
+        key: { nextUrl: null, pathname: "/test-small-chain", search: "" },
+      },
+    );
+    expect(
+      readRouteEntry({ nextUrl: null, pathname: "/test-small-chain", search: "" })?.tree,
+    ).toEqual(smallChain);
 
     const replace = vi.fn((state: unknown) => {
       historyState = state as HistoryState;
     });
-    writePrefetchedRouteTreeToHistory("/test-small-chain", "/test-small-chain", replace);
+    const write = (href: string) =>
+      writeCommittedRouteTreeToHistory({
+        elements: null,
+        href,
+        pathname: href,
+        replaceState: replace,
+      });
+    write("/test-small-chain");
     expect(replace).toHaveBeenCalledTimes(1);
     expect(historyState?.__vinext_historyIndex).toBe(1);
     expect(historyState?.__PRIVATE_NEXTJS_INTERNALS_TREE).toEqual({
@@ -128,9 +151,9 @@ describe("prefetched route trees", () => {
 
     // A later navigation without a prefetched tree drops the copied one, and
     // one with nothing to drop writes nothing.
-    writePrefetchedRouteTreeToHistory("/other", "/other", replace);
+    write("/other");
     expect(historyState).toEqual({ __vinext_historyIndex: 1 });
-    writePrefetchedRouteTreeToHistory("/other", "/other", replace);
+    write("/other");
     expect(replace).toHaveBeenCalledTimes(2);
   });
 });

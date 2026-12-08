@@ -236,7 +236,16 @@ export function createPprFallbackShellState(
       options.prefetchStage ?? (options.isRuntimePrefetch === true ? "prefetch" : "navigation"),
     routePattern: options.routePattern,
     varyParams: options.varyParams ?? null,
-    varyParamsByElement: options.varyParams ? new Map() : null,
+    // The page and its head are in every render; their params are only read
+    // through generateMetadata, generateViewport or the page's own props, so
+    // a route without those (static metadata) reads none, as its elements
+    // didn't register themselves.
+    varyParamsByElement: options.varyParams
+      ? new Map([
+          ["__PAGE__", new Set<string>()],
+          ["__HEAD__", new Set<string>()],
+        ])
+      : null,
     unattributedVaryParams: options.varyParams ? new Set() : null,
   };
 }

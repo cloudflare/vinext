@@ -472,3 +472,22 @@ describe("describeAppRouteSegmentKeys", () => {
     );
   });
 });
+
+describe("route tree prefetch skeleton", () => {
+  it("keeps row 0 the tree's JSON line and sends the stored skeleton after it", async () => {
+    const skeleton = new TextEncoder().encode('0:{"rsc":{}}\n').buffer as ArrayBuffer;
+    const route: AppRouteTreePrefetchRoute = {
+      layoutTreePositions: [0],
+      layouts: [smallModule],
+      page: smallModule,
+      routeSegments: ["products"],
+    };
+    const text = await (await createRouteTreePrefetchResponse(route, { skeleton })).text();
+    const newline = text.indexOf("\n");
+    expect(JSON.parse(text.slice(text.indexOf(":") + 1, newline)).tree.slots).toHaveProperty("children");
+    expect(text.slice(newline + 1)).toBe('0:{"rsc":{}}\n');
+
+    const without = await (await createRouteTreePrefetchResponse(route)).text();
+    expect(without.indexOf("\n")).toBe(without.length - 1);
+  });
+});

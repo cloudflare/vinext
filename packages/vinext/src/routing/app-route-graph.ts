@@ -231,7 +231,8 @@ type ParallelSlot = {
   /**
    * The parallel slots of configLayoutPaths, as an intercepting route's
    * layouts hold theirs (see resolveInterceptLayoutSlots): a slot's
-   * `nested/layout` with `@a` and `@b` gets both beside its page.
+   * `nested/layout` with `@a` and `@b` gets both beside its page. Slots with
+   * layoutIndex -1 belong to the slot's own root layout (`layoutPath`).
    */
   configLayoutSlots?: InterceptLayoutSlot[];
   /** Absolute path to the slot's loading component */
@@ -1295,14 +1296,17 @@ export async function buildAppRouteGraph(
   // page matcher that can only render a permanent not-found tree because a
   // sibling parallel slot has neither a matching page nor a default. Drop the
   // page routes Next.js prunes so such a URL falls through as it does there.
-  // Layout-only routes and route handlers are not page matchers in Next.js
-  // and are kept.
+  // That includes a route a slot page minted with no `children` page or
+  // default (pagePath null, as `/split-matcher/@slot/[...parts]/page` makes
+  // `/split-matcher/[...parts]`): in Next.js it is a page matcher like any
+  // other. Route handlers are not page matchers and are kept; a layout-only
+  // URL with no page anywhere never appears among the pruned pathnames.
   if (strictRouteMatchingEnabled) {
     const pruned = findPrunedRoutePathnames(appDir, scanMatcher);
     if (pruned.size > 0) {
       for (let index = routes.length - 1; index >= 0; index--) {
         const route = routes[index]!;
-        if (route.pagePath && pruned.has(patternToNextFormat(route.pattern))) {
+        if (route.routePath === null && pruned.has(patternToNextFormat(route.pattern))) {
           routes.splice(index, 1);
         }
       }
@@ -2091,9 +2095,26 @@ function resolveSlotConfigLayouts(
   "configLayoutPageSlots" | "configLayoutPaths" | "configLayoutSlots" | "configLayoutTreePositions"
 > {
   const configLayoutPaths = findSlotConfigLayoutPaths(slotDir, pagePath, matcher);
-  const { layoutPageSlots, layoutSlots } = pagePath
-    ? resolveInterceptLayoutSlots(configLayoutPaths, pagePath, matcher)
+  // The slot's own root layout (`slot.layoutPath`, rendered apart from
+  // configLayoutPaths) is a segment of the loader tree too, so it gets the
+  // `@slot` folders beside it: next-app-loader resolves the parallel segments
+  // of every segment it builds, the `@outer` one included
+  // (build/webpack/loaders/next-app-loader/index.ts:359-382, 933-960). Its
+  // slots take layoutIndex -1; the layouts below keep their indices.
+  const rootLayoutPath = findFile(slotDir, "layout", matcher);
+  const resolved = pagePath
+    ? resolveInterceptLayoutSlots(
+        rootLayoutPath ? [rootLayoutPath, ...configLayoutPaths] : configLayoutPaths,
+        pagePath,
+        matcher,
+      )
     : { layoutPageSlots: [], layoutSlots: [] };
+  const layoutPageSlots = rootLayoutPath
+    ? resolved.layoutPageSlots.slice(1)
+    : resolved.layoutPageSlots;
+  const layoutSlots = rootLayoutPath
+    ? resolved.layoutSlots.map((slot) => ({ ...slot, layoutIndex: slot.layoutIndex - 1 }))
+    : resolved.layoutSlots;
   return {
     configLayoutPageSlots: layoutPageSlots,
     configLayoutPaths,

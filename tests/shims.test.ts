@@ -11027,6 +11027,39 @@ describe('"use cache" runtime', () => {
     });
   });
 
+  it("does not throw the nested-dynamic error when the default cacheLife profile is itself dynamic (prerender)", async () => {
+    // Next.js test/e2e/app-dir/use-cache-default-profile-expire-zero: with
+    // `cacheLife: { default: { expire: 0 } }` every cache is left out of the
+    // prerender by default, so a short inner life under an outer without
+    // `cacheLife()` degrades nothing and stays a dynamic hole.
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { cacheLifeProfiles } =
+        await import("../packages/vinext/src/shims/cache-request-state.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      const previousDefault = cacheLifeProfiles.default;
+      cacheLifeProfiles.default = { ...previousDefault, expire: 0 };
+      try {
+        const innerCached = registerCachedFunction(async () => {
+          cacheLife({ expire: 60 });
+          return "inner";
+        }, "test:nested-default-dynamic-inner");
+        const outerCached = registerCachedFunction(
+          async () => `outer-${await innerCached()}`,
+          "test:nested-default-dynamic-outer",
+        );
+
+        await expect(outerCached()).resolves.toBe("outer-inner");
+      } finally {
+        cacheLifeProfiles.default = previousDefault;
+      }
+    });
+  });
+
   it("does not throw outside prerender/dev even with a nested dynamic inner cache", async () => {
     // Verifies the prerender gate: in production runtime SSR (no
     // VINEXT_PRERENDER, NODE_ENV !== "development"), nesting a dynamic

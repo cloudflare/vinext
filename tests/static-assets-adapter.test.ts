@@ -315,6 +315,80 @@ describe("staticAssetsAdapter", () => {
     });
   });
 
+  // A dynamic Cache Components path's own shell is packaged as a fallback
+  // shell is, under the page's own key, with the status of a notFound() error
+  // shell, as Next.js stores it (app-render.tsx) and seeding on Node does.
+  it.each([
+    { name: "own shell", responseStatus: undefined },
+    { name: "notFound() error shell", responseStatus: 404 },
+  ])("packages a dynamic path's $name with its postponed state", async ({ responseStatus }) => {
+    const root = createRoot();
+    const shellState = JSON.stringify({ prelude: true, postponed: { replayNodes: [] } });
+    write(
+      root,
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        routes: [
+          {
+            route: "/live/:id",
+            status: "skipped",
+            reason: "dynamic",
+            path: "/live/1",
+            postponedShell: {
+              revalidate: 60,
+              expire: 300,
+              headers: { link: "</a.css>; rel=preload; as=style" },
+              ...(responseStatus === undefined ? {} : { responseStatus }),
+            },
+          },
+          // Without its state, a shell can't resume, so it isn't packaged.
+          {
+            route: "/live/:id",
+            status: "skipped",
+            reason: "dynamic",
+            path: "/live/2",
+            postponedShell: { revalidate: 60 },
+          },
+        ],
+      }),
+    );
+    write(
+      root,
+      "dist/server/prerendered-routes/live/1.html",
+      "<!DOCTYPE html><h1>shell</h1><!--vinext-ppr-dynamic-fallback-shell-->",
+    );
+    write(root, "dist/server/prerendered-routes/live/1.postponed", shellState);
+    write(root, "dist/server/prerendered-routes/live/2.html", "<!DOCTYPE html><h1>shell</h1>");
+
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "dist/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+
+    const shell = await adapter.get(appIsrCacheKey("/live/1", "html", "build-a"));
+    expect(shell).toMatchObject({
+      cacheControl: { revalidate: 60, expire: 300 },
+      value: {
+        kind: "APP_PAGE",
+        html: "<!DOCTYPE html><h1>shell</h1><!--vinext-ppr-dynamic-fallback-shell-->",
+        headers: { link: "</a.css>; rel=preload; as=style" },
+        postponed: shellState,
+      },
+    });
+    expect(shell?.value?.kind === "APP_PAGE" ? shell.value.status : null).toBe(responseStatus);
+    await expect(adapter.get(appIsrCacheKey("/live/2", "html", "build-a"))).resolves.toBeNull();
+  });
+
   it("leaves out a fallback shell whose resume data cache is over the Workers Static Assets file size limit", async () => {
     const root = createRoot();
     write(
@@ -719,48 +793,86 @@ describe("staticAssetsAdapter", () => {
       };
     }
 
-    it("packs a page's segments into its entry file, read in one Assets fetch", async () => {
+    // A Link fires one request per segment, so each reads only its own bytes,
+    // and the page's navigation read only its payload.
+    it("stores each segment as its own asset, read one fetch at a time", async () => {
       const root = createRoot();
       const clientOutDir = path.join(root, "dist/client");
       const pageKey = writeSegmentBuild(root);
       await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
         clientOutDir,
       });
-      // The `.segments/` build files are not what the runtime reads.
+      // 3 of the page's and 2 of the shell's, under hashed names.
       const packaged = fs.readdirSync(path.join(clientOutDir, "_vinext/static-cache"));
-      expect(packaged.some((name) => name.includes("segment"))).toBe(false);
+      expect(packaged.filter((name) => /^[0-9a-f]{64}\.segment$/.test(name))).toHaveLength(5);
 
       const assets = assetsFrom(clientOutDir);
       const adapter = new StaticAssetsCacheAdapter(assets);
       await adapter.get("warm-the-index");
       assets.urls.length = 0;
 
-      const rsc = await adapter.get(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"));
+      const rscKey = appIsrCacheKey("/acme/dashboard", "rsc", "build-a");
+      const rsc = await adapter.get(rscKey);
       if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
       expect(decode(rsc.value.rscData!)).toBe("acme payload");
-      expect(segmentText(rsc.value.segmentData)).toEqual({
-        "/_tree": "acme tree",
-        "/_index": "acme root",
-        [pageKey]: "acme page",
-      });
+      expect(rsc.value.segmentData).toBeUndefined();
+      expect(rsc.value.segmentDataStoredApart).toBe(true);
       expect(assets.urls).toHaveLength(1);
 
-      const shell = await adapter.get(appIsrStaticShellRscKey("/globex/portal", "build-a"));
+      for (const [segmentKey, text] of [
+        ["/_tree", "acme tree"],
+        ["/_index", "acme root"],
+        [pageKey, "acme page"],
+      ] as const) {
+        assets.urls.length = 0;
+        expect(decode((await adapter.getSegment(rscKey, segmentKey))!)).toBe(text);
+        expect(assets.urls).toHaveLength(1);
+        expect(assets.urls[0]).toMatch(/\/_vinext\/static-cache\/[0-9a-f]{64}\.segment$/);
+      }
+      // A key the entry doesn't have, and an entry that has none.
+      expect(await adapter.getSegment(rscKey, "/_head")).toBeNull();
+      expect(
+        await adapter.getSegment(appIsrCacheKey("/acme/dashboard", "html", "build-a"), "/_tree"),
+      ).toBeNull();
+
+      const shellKey = appIsrStaticShellRscKey("/globex/portal", "build-a");
+      const shell = await adapter.get(shellKey);
       expect(shell).toMatchObject({
         cacheControl: { revalidate: 30, expire: 300 },
-        value: { kind: "APP_PAGE", headers: { "x-shell": "1" } },
+        value: { kind: "APP_PAGE", headers: { "x-shell": "1" }, segmentDataStoredApart: true },
       });
       if (shell?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
       expect(decode(shell.value.rscData!)).toBe("portal shell");
-      expect(segmentText(shell.value.segmentData)).toEqual({
-        "/_tree": "portal tree",
-        "/_head": "",
-      });
+      expect(decode((await adapter.getSegment(shellKey, "/_tree"))!)).toBe("portal tree");
+      expect(decode((await adapter.getSegment(shellKey, "/_head"))!)).toBe("");
+      // Two paths' segments never share an asset: the page's key differs.
+      expect(await adapter.getSegment(shellKey, pageKey)).toBeNull();
 
       // The page's HTML entry carries none.
       const html = await adapter.get(appIsrCacheKey("/acme/dashboard", "html", "build-a"));
       if (html?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
       expect(html.value.segmentData).toBeUndefined();
+      expect(html.value.segmentDataStoredApart).toBeUndefined();
+    });
+
+    it("throws when a segment read fails, rather than reporting no segment", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+        clientOutDir,
+      });
+      const assets = assetsFrom(clientOutDir);
+      const adapter = new StaticAssetsCacheAdapter({
+        async fetch(input: RequestInfo | URL) {
+          return String(input).endsWith(".segment")
+            ? new Response("unavailable", { status: 503 })
+            : assets.fetch(input);
+        },
+      });
+      await expect(
+        adapter.getSegment(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"), "/_tree"),
+      ).rejects.toThrow(/503/);
     });
 
     it("reads segment entries by their bare asset path under the request's Host", async () => {
@@ -808,22 +920,245 @@ describe("staticAssetsAdapter", () => {
       ]);
     });
 
+    // The index every isolate loads first doesn't grow with the segments:
+    // apart, their names are hashes of the keys; packed, their offsets are in
+    // the entry's own file.
+    it("keeps segment keys and offsets out of the index", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      const pageKey = writeSegmentBuild(root);
+      const indexPath = path.join(clientOutDir, "_vinext/static-cache/index.json");
+      for (const [maxAssetFiles, flag] of [
+        [undefined, '"segmentsApart":true'],
+        // html, rsc, the shell and index.json: no room left to store apart.
+        [4, '"packedSegments":true'],
+      ] as const) {
+        await finalizeCacheAdapterPrerenderOutput(
+          { cdn: staticAssetsAdapter(maxAssetFiles === undefined ? {} : { maxAssetFiles }) },
+          root,
+          { clientOutDir },
+        );
+        const index = fs.readFileSync(indexPath, "utf8");
+        expect(index).toContain(flag);
+        expect(index).not.toContain("/_tree");
+        expect(index).not.toContain(pageKey);
+      }
+    });
+
+    // Past the file limit, segments stay packed in the entry's file and are
+    // read with it, as `segmentData`.
+    it("packs the segments into the entry when the file limit leaves no room", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      const pageKey = writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput(
+        { cdn: staticAssetsAdapter({ maxAssetFiles: 4 }) },
+        root,
+        { clientOutDir },
+      );
+      const packaged = fs.readdirSync(path.join(clientOutDir, "_vinext/static-cache"));
+      expect(packaged.some((name) => name.endsWith(".segment"))).toBe(false);
+
+      const assets = assetsFrom(clientOutDir);
+      const adapter = new StaticAssetsCacheAdapter(assets);
+      await adapter.get("warm-the-index");
+      assets.urls.length = 0;
+      const rscKey = appIsrCacheKey("/acme/dashboard", "rsc", "build-a");
+      const rsc = await adapter.get(rscKey);
+      if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(decode(rsc.value.rscData!)).toBe("acme payload");
+      expect(segmentText(rsc.value.segmentData)).toEqual({
+        "/_tree": "acme tree",
+        "/_index": "acme root",
+        [pageKey]: "acme page",
+      });
+      expect(rsc.value.segmentDataStoredApart).toBeUndefined();
+      expect(assets.urls).toHaveLength(1);
+      // Readers use the map; getSegment has nothing apart to read.
+      expect(await adapter.getSegment(rscKey, "/_tree")).toBeNull();
+    });
+
+    function rewritePackedFiles(clientOutDir: string, contents: (id: string) => Buffer) {
+      const dir = path.join(clientOutDir, "_vinext/static-cache");
+      const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8")) as Record<
+        string,
+        { kind: string; packedSegments?: true }
+      >;
+      for (const [id, metadata] of Object.entries(index)) {
+        if (metadata.packedSegments) {
+          fs.writeFileSync(path.join(dir, `${id}.${metadata.kind}`), contents(id));
+        }
+      }
+    }
+
+    function packedFile(header: unknown, body: string, headerByteLength?: number) {
+      const headerBytes = Buffer.from(JSON.stringify(header));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(headerByteLength ?? headerBytes.byteLength);
+      return Buffer.concat([length, headerBytes, Buffer.from(body)]);
+    }
+
     it("misses an entry whose packed ranges don't fit its file", async () => {
       const root = createRoot();
       const clientOutDir = path.join(root, "dist/client");
       writeSegmentBuild(root);
+      await finalizeCacheAdapterPrerenderOutput(
+        { cdn: staticAssetsAdapter({ maxAssetFiles: 4 }) },
+        root,
+        { clientOutDir },
+      );
+      const key = appIsrCacheKey("/acme/dashboard", "rsc", "build-a");
+
+      rewritePackedFiles(clientOutDir, () =>
+        packedFile({ rscByteLength: 7, ranges: { "/_tree": [0, 1_000_000] } }, "payload"),
+      );
+      expect(await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(key)).toBeNull();
+
+      // A header length past the file's end.
+      rewritePackedFiles(clientOutDir, () =>
+        packedFile({ rscByteLength: 7, ranges: {} }, "payload", 1_000_000),
+      );
+      expect(await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(key)).toBeNull();
+
+      // A header that isn't JSON.
+      rewritePackedFiles(clientOutDir, () => Buffer.concat([Buffer.from([0, 0, 0, 3]), Buffer.from("{{{payload")]));
+      expect(await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(key)).toBeNull();
+    });
+
+    // Next.js's collectSegmentData stores the whole payload as `/_full`
+    // (collect-segment-data.tsx); its bytes are stored once, apart or packed.
+    describe("a `/_full` response that is the payload", () => {
+      function writeFullBuild(root: string) {
+        writeSegmentBuild(root);
+        const manifestPath = path.join(root, "dist/server/vinext-prerender.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        manifest.routes[0].segments.keys.push("/_full");
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+        write(
+          root,
+          "dist/server/prerendered-routes/acme/dashboard.segments/_full.segment.rsc",
+          "acme payload",
+        );
+      }
+      const allPackaged = (clientOutDir: string) => {
+        const dir = path.join(clientOutDir, "_vinext/static-cache");
+        return fs
+          .readdirSync(dir)
+          .filter((name) => name.endsWith(".rsc") || name.endsWith(".segment"))
+          .map((name) => fs.readFileSync(path.join(dir, name), "latin1"))
+          .join("\n");
+      };
+      const rscKey = appIsrCacheKey("/acme/dashboard", "rsc", "build-a");
+
+      it("is read from the entry's own file when stored apart", async () => {
+        const root = createRoot();
+        const clientOutDir = path.join(root, "dist/client");
+        writeFullBuild(root);
+        await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+          clientOutDir,
+        });
+        expect(allPackaged(clientOutDir).split("acme payload")).toHaveLength(2);
+        const adapter = new StaticAssetsCacheAdapter(assetsFrom(clientOutDir));
+        expect(decode((await adapter.getSegment(rscKey, "/_full"))!)).toBe("acme payload");
+      });
+
+      it("points at the payload when packed", async () => {
+        const root = createRoot();
+        const clientOutDir = path.join(root, "dist/client");
+        writeFullBuild(root);
+        await finalizeCacheAdapterPrerenderOutput(
+          { cdn: staticAssetsAdapter({ maxAssetFiles: 4 }) },
+          root,
+          { clientOutDir },
+        );
+        expect(allPackaged(clientOutDir).split("acme payload")).toHaveLength(2);
+        const rsc = await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(rscKey);
+        if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+        expect(segmentText(rsc.value.segmentData)["/_full"]).toBe("acme payload");
+        expect(decode(rsc.value.rscData!)).toBe("acme payload");
+      });
+    });
+
+    it("warns, naming the entry, when a page's segments can't be packed", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      writeSegmentBuild(root);
+      fs.rmSync(
+        path.join(root, "dist/server/prerendered-routes/acme/dashboard.segments/_tree.segment.rsc"),
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
         clientOutDir,
       });
-      const indexPath = path.join(clientOutDir, "_vinext/static-cache/index.json");
-      const index = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-      for (const metadata of Object.values(index) as Array<{ segments?: { ranges: object } }>) {
-        if (metadata.segments) metadata.segments.ranges = { "/_tree": [0, 1_000_000] };
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("/acme/dashboard"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("/_tree segment file is missing"));
+
+      // The entry keeps its payload, without segments.
+      const rsc = await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(
+        appIsrCacheKey("/acme/dashboard", "rsc", "build-a"),
+      );
+      if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(decode(rsc.value.rscData!)).toBe("acme payload");
+      expect(rsc.value.segmentData).toBeUndefined();
+    });
+
+    // Two concrete paths of one route share its segment keys; each path's
+    // entry keeps its own responses.
+    it("keeps two paths of one route apart", async () => {
+      const root = createRoot();
+      const clientOutDir = path.join(root, "dist/client");
+      const route = "/[teamSlug]/dashboard";
+      const keys = ["/_tree", "/$d$teamSlug/__PAGE__", "/!IWJhbmfpbmc"];
+      write(
+        root,
+        "dist/server/vinext-prerender.json",
+        JSON.stringify({
+          buildId: "build-a",
+          routes: ["/acme/dashboard", "/globex/dashboard"].map((pathname) => ({
+            route,
+            path: pathname,
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+            fallback: false,
+            segments: { entry: "rsc", keys },
+          })),
+        }),
+      );
+      const dir = "dist/server/prerendered-routes";
+      for (const team of ["acme", "globex"]) {
+        write(root, `${dir}/${team}/dashboard.html`, `<h1>${team}</h1>`);
+        write(root, `${dir}/${team}/dashboard.rsc`, `${team} payload`);
+        for (const key of keys) {
+          write(root, `${dir}/${team}/dashboard.segments${key}.segment.rsc`, `${team} ${key}`);
+        }
       }
-      fs.writeFileSync(indexPath, JSON.stringify(index));
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+        clientOutDir,
+      });
 
       const adapter = new StaticAssetsCacheAdapter(assetsFrom(clientOutDir));
-      expect(await adapter.get(appIsrCacheKey("/acme/dashboard", "rsc", "build-a"))).toBeNull();
+      for (const team of ["acme", "globex"]) {
+        const rscKey = appIsrCacheKey(`/${team}/dashboard`, "rsc", "build-a");
+        for (const key of keys) {
+          expect(decode((await adapter.getSegment(rscKey, key))!)).toBe(`${team} ${key}`);
+        }
+      }
+
+      // Packed, too.
+      await finalizeCacheAdapterPrerenderOutput(
+        { cdn: staticAssetsAdapter({ maxAssetFiles: 5 }) },
+        root,
+        { clientOutDir },
+      );
+      const packed = new StaticAssetsCacheAdapter(assetsFrom(clientOutDir));
+      for (const team of ["acme", "globex"]) {
+        const rsc = await packed.get(appIsrCacheKey(`/${team}/dashboard`, "rsc", "build-a"));
+        if (rsc?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+        expect(segmentText(rsc.value.segmentData)).toEqual(
+          Object.fromEntries(keys.map((key) => [key, `${team} ${key}`])),
+        );
+      }
     });
 
     it("leaves static shells out past the deploy's file limit, with a warning naming the option", async () => {

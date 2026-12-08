@@ -54,6 +54,9 @@ import {
   shouldRevalidateStaleCacheEntryInForeground,
 } from "./cache-request-state.js";
 import { getRegisteredCacheContext } from "./internal/cache-context-accessor.js";
+import { getOrCreateAls } from "./internal/als-registry.js";
+import { assertValidRevalidate } from "./internal/validate-revalidate.js";
+import { getWorkStoreRoute, isInsideWorkStoreScope } from "./internal/work-store-scope.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
   createPprFallbackShellAwaitedHole,
@@ -1133,6 +1136,37 @@ function resolveSegmentCacheDirective(
   return cacheDirective;
 }
 
+// unstable_cache (shims/cache.ts) marks its callbacks through this registry
+// key. Read through the registry rather than importing cache.ts, which would
+// pull the whole cache shim into the fetch runtime's module graph.
+const _unstableCacheAls = getOrCreateAls<boolean>("vinext.unstableCache.als");
+
+/**
+ * Rejects an invalid `next.revalidate`, as Next.js's patch-fetch.ts does
+ * before caching (server/lib/patch-fetch.ts:524-591). Like Next.js, only a
+ * fetch inside the work store is checked, and only the value that survives
+ * the cache config: an explicit opt-out (`no-store`, `no-cache`,
+ * `fetchCache = "force-no-store"` or `"only-no-store"`, or a call inside
+ * unstable_cache) replaces it with 0. Next.js also drops a value that
+ * conflicts with `cache`, but each conflict is either `revalidate: 0` (valid)
+ * or `cache: "no-store"` (an opt-out), so the opt-out check covers it.
+ */
+function validateFetchRevalidate(
+  revalidate: unknown,
+  requestCache: RequestCache | undefined,
+  fetchCacheMode: FetchCacheMode | null,
+): void {
+  if (revalidate === undefined || !isInsideWorkStoreScope()) return;
+  const optedOut =
+    requestCache === "no-store" ||
+    requestCache === "no-cache" ||
+    fetchCacheMode === "force-no-store" ||
+    fetchCacheMode === "only-no-store" ||
+    _unstableCacheAls.getStore() === true;
+  if (optedOut) return;
+  assertValidRevalidate(revalidate, getWorkStoreRoute() ?? "unknown route");
+}
+
 function getFetchCacheDirective(
   input: string | URL | Request,
   init: RequestInit | undefined,
@@ -1395,6 +1429,11 @@ function createPatchedFetch(): typeof globalThis.fetch {
     const nextOpts = (init as ExtendedRequestInit | undefined)?.next as
       | NextFetchOptions
       | undefined;
+    validateFetchRevalidate(
+      nextOpts?.revalidate,
+      getFetchCacheDirective(input, init),
+      state.currentFetchCacheMode,
+    );
     const hasWorkContext =
       isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
     const fetchIdx = hasWorkContext ? (state.nextFetchId ?? 1) + 1 : undefined;

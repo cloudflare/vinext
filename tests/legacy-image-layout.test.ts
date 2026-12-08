@@ -198,7 +198,8 @@ describe("legacy image blur placeholder", () => {
     expect(fallback.style).toBe(IMG_LAYOUT_STYLE);
   });
 
-  // vinext generates no blurDataURL for static imports (Next.js does).
+  // A production build without sharp gives a static import no blurDataURL
+  // (build/static-image-blur.ts), where Next.js, which ships sharp, has one.
   it("renders a static import without a blurDataURL with no placeholder", () => {
     const html = render({
       src: { src: "/_next/static/media/photo.jpg", width: 640, height: 320 },

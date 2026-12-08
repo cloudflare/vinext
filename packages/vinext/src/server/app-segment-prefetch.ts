@@ -12,7 +12,7 @@
  * render without the marker, which the client reads as "not served per
  * segment", as it reads Next.js's.
  */
-import type { CachedAppPageValue } from "vinext/shims/cache-handler";
+import type { CacheControlMetadata, CachedAppPageValue } from "vinext/shims/cache-handler";
 import type { AppPageDispatchRoute, DispatchAppPageOptions } from "./app-page-dispatch.js";
 import {
   readAppPageStaticShellForSegments,
@@ -31,31 +31,29 @@ import {
 } from "./app-route-tree-prefetch.js";
 import {
   collectAppPageSegmentData,
+  createAppPageSegmentDataSink,
   NEXT_DID_POSTPONE_HEADER,
   SEGMENT_DATA_POSTPONED_VALUE,
+  type AppPageSegmentDataSink,
   type AppSegmentFlightPrerender,
 } from "./app-segment-data.js";
 import {
   FULL_SEGMENT_REQUEST_KEY,
   parseSegmentPrefetchHeader,
 } from "./app-segment-request-key.js";
-import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
+import { applyCdnResponseHeaders, NO_STORE_CACHE_CONTROL } from "./cache-control.js";
+import { setCacheStateHeaders } from "./cache-headers.js";
+import { buildMissIsrCacheControl, decideIsr } from "./isr-decision.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
   NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+  NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   RSC_HEADER,
+  VINEXT_PARAMS_HEADER,
+  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
 import { getDeploymentId } from "../utils/deployment-id.js";
-
-/**
- * The header value vinext's own client sent before it fetched segments, for a
- * page's whole static-shell payload (shims/link.tsx). It reads like the root
- * page's segment key, so until the client sends Next.js's keys (design S4) it
- * keeps meaning the whole payload, and the root page's own segment is asked
- * for only by its tree.
- */
-const LEGACY_STATIC_SHELL_SEGMENT_HEADER = "/__PAGE__";
 
 /**
  * The `Next-Router-Segment-Prefetch` value of a segment prefetch: a request
@@ -71,33 +69,129 @@ export function readSegmentPrefetchHeader(request: Request): string | null {
     return null;
   }
   const header = request.headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
-  if (header === null || header === LEGACY_STATIC_SHELL_SEGMENT_HEADER) return null;
+  if (header === null) return null;
   const target = parseSegmentPrefetchHeader(header);
   return target === null || target.kind === "tree" ? null : header;
 }
 
-function createSegmentHeaders(): Headers {
+/**
+ * How a segment response may be cached, as Next.js sends it from the entry it
+ * read (app-page-runtime.ts, v16.4.6, 2067-2119 and 2121-2175): its revalidate
+ * and expire become `s-maxage` and `stale-while-revalidate`, so a shared cache
+ * holds each segment as long as the page. A response read from no stored entry
+ * is never cached.
+ */
+type SegmentResponseCache = {
+  cacheControl: string;
+  cacheState: "HIT" | "MISS" | "STALE" | null;
+};
+
+const UNSTORED_SEGMENT_CACHE: SegmentResponseCache = {
+  cacheControl: NO_STORE_CACHE_CONTROL,
+  cacheState: null,
+};
+
+function resolveSegmentResponseCache<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  read: { cacheControl?: CacheControlMetadata; cacheState: "HIT" | "MISS" | "STALE" },
+): SegmentResponseCache {
+  if (!read.cacheControl) return UNSTORED_SEGMENT_CACHE;
+  if (read.cacheState === "MISS") {
+    return {
+      cacheControl: buildMissIsrCacheControl(read.cacheControl.revalidate, read.cacheControl.expire),
+      cacheState: "MISS",
+    };
+  }
+  const { cacheControl } = decideIsr({
+    cacheControlMeta: read.cacheControl,
+    cacheState: read.cacheState,
+    expireSeconds: options.expireSeconds,
+    kind: "app-page",
+    revalidateSeconds: options.revalidateSeconds ?? false,
+  });
+  return { cacheControl, cacheState: read.cacheState };
+}
+
+function createSegmentHeaders(cache: SegmentResponseCache): Headers {
   const headers = new Headers({
-    // Like the static shell a prefetch gets, each client keeps it for the
-    // stale time its body carries; shared caches key segments themselves.
-    "Cache-Control": NO_STORE_CACHE_CONTROL,
     "Content-Type": VINEXT_RSC_CONTENT_TYPE,
     [NEXT_DID_POSTPONE_HEADER]: SEGMENT_DATA_POSTPONED_VALUE,
     Vary: VINEXT_RSC_VARY_HEADER,
   });
+  applyCdnResponseHeaders(headers, { cacheControl: cache.cacheControl });
+  if (cache.cacheState) setCacheStateHeaders(headers, cache.cacheState);
   applyRscCompatibilityIdHeader(headers);
   const deploymentId = getDeploymentId();
   if (deploymentId) headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
   return headers;
 }
 
-/** Next.js's answer for a key the segment data doesn't hold. */
-export function createSegmentPrefetchMissResponse(): Response {
-  return new Response(null, { headers: createSegmentHeaders(), status: 404 });
+/**
+ * Next.js's answer for a key the segment data doesn't hold, cached like the
+ * entry it was read from. A key outside the route's tree reads no entry.
+ */
+export function createSegmentPrefetchMissResponse(
+  cache: SegmentResponseCache = UNSTORED_SEGMENT_CACHE,
+): Response {
+  return new Response(null, { headers: createSegmentHeaders(cache), status: 404 });
 }
 
-function createSegmentPrefetchResponse(bytes: ArrayBuffer): Response {
-  return new Response(bytes, { headers: createSegmentHeaders(), status: 200 });
+function createSegmentPrefetchResponse(bytes: ArrayBuffer, cache: SegmentResponseCache): Response {
+  return new Response(bytes, { headers: createSegmentHeaders(cache), status: 200 });
+}
+
+function serveSegment(
+  segmentData: NonNullable<CachedAppPageValue["segmentData"]>,
+  header: string,
+  cache: SegmentResponseCache,
+  full?: { value: CachedAppPageValue; options: FullPayloadRequest },
+): Response {
+  // An RSC entry stores no `/_full` of its own: its payload is the whole
+  // page's, which Next.js's legacy prerender also stores as `/_full`
+  // (app-render.tsx:10310, collect-segment-data.tsx:326-327).
+  const bytes =
+    segmentData[header] ?? (header === FULL_SEGMENT_REQUEST_KEY ? full?.value.rscData : undefined);
+  if (!bytes) return createSegmentPrefetchMissResponse(cache);
+  const response = createSegmentPrefetchResponse(bytes, cache);
+  if (header === FULL_SEGMENT_REQUEST_KEY && full) {
+    applyFullPayloadHeaders(response.headers, full.value, full.options);
+  }
+  return response;
+}
+
+type FullPayloadRequest = Pick<
+  DispatchAppPageOptions<AppPageDispatchRoute>,
+  "params" | "renderedPathAndSearch"
+>;
+
+/**
+ * `/_full` is the whole static shell, which the client reads as it read the
+ * shell's own prefetch (app-page-static-shell-prefetch.ts
+ * buildStaticShellResponse): with the headers the shell was stored with
+ * (`X-Vinext-Static-Shell`, its stale time), the request's params, and the
+ * path it was rendered for.
+ */
+function applyFullPayloadHeaders(
+  headers: Headers,
+  value: CachedAppPageValue,
+  options: FullPayloadRequest,
+): void {
+  for (const [name, headerValue] of Object.entries(value.headers ?? {})) {
+    // The segment response's own content type, caching and vary stay.
+    if (headers.has(name)) continue;
+    for (const item of Array.isArray(headerValue) ? headerValue : [headerValue]) {
+      headers.append(name, item);
+    }
+  }
+  if (Object.keys(options.params).length > 0) {
+    headers.set(VINEXT_PARAMS_HEADER, encodeURIComponent(JSON.stringify(options.params)));
+  }
+  if (options.renderedPathAndSearch) {
+    headers.set(
+      VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+      encodeURIComponent(options.renderedPathAndSearch),
+    );
+  }
 }
 
 function routeOf<TRoute extends AppPageDispatchRoute>(
@@ -109,17 +203,32 @@ function routeOf<TRoute extends AppPageDispatchRoute>(
 }
 
 /**
- * Serve `header` from the entry's segment data. An entry stored before it had
- * segment data (an older build, or a cache handler that dropped the field)
- * is split for this request, not stored: its next write carries it.
+ * Serve `header` from the entry's segment data. An entry without it (a cache
+ * handler that drops the field, or an RSC entry written before segment data
+ * existed) is split again on every segment request, and never written back:
+ * only the page's own render knows the entry's tags, so the split is stored
+ * when the page next writes the entry (its regeneration). A static shell's key
+ * carries the build id, so a new build never reads an older shell.
  */
 async function serveFromEntry<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   value: CachedAppPageValue,
   header: string,
   includeFull: boolean,
+  cache: SegmentResponseCache,
+  readSegment?: (segmentKey: string) => Promise<ArrayBuffer | null>,
 ): Promise<Response | null> {
   let segmentData = value.segmentData;
+  // A store that keeps each segment apart reads only the one asked for; one
+  // it doesn't hold is the miss. A failed read is split from the payload.
+  if (!segmentData && value.segmentDataStoredApart === true && readSegment) {
+    try {
+      const bytes = await readSegment(header);
+      return serveSegment(bytes ? { [header]: bytes } : {}, header, cache, { value, options });
+    } catch (error) {
+      console.error("[vinext] Segment prefetch read error:", error);
+    }
+  }
   if (!segmentData) {
     if (!value.rscData || !options.prerenderToReadableStream) return null;
     try {
@@ -136,8 +245,7 @@ async function serveFromEntry<TRoute extends AppPageDispatchRoute>(
     }
     if (!segmentData) return null;
   }
-  const bytes = segmentData[header];
-  return bytes ? createSegmentPrefetchResponse(bytes) : createSegmentPrefetchMissResponse();
+  return serveSegment(segmentData, header, cache, { value, options });
 }
 
 /** Whether a rendered page response is one its route stores (static or ISR). */
@@ -150,13 +258,21 @@ function isStoredRender(response: Response): boolean {
   );
 }
 
+/** The cache state a rendered page response reports; a fresh render is a MISS. */
+function renderedCacheState(response: Response): "HIT" | "MISS" | "STALE" {
+  const state = response.headers.get(NEXTJS_CACHE_HEADER)?.toUpperCase();
+  return state === "HIT" || state === "STALE" ? state : "MISS";
+}
+
 export type ServeAppPageSegmentPrefetchOptions = {
   isDraftMode: boolean;
   /**
    * Render the page's navigation payload, which stores the page's RSC entry
-   * (with its segment data) when the page is static or ISR.
+   * (with its segment data) when the page is static or ISR, and reads a stored
+   * one as the page's own request does, scheduling its regeneration when it's
+   * stale. With a sink, the entry's write hands over the segments it split.
    */
-  renderPage: () => Promise<Response>;
+  renderPage: (segmentDataSink?: AppPageSegmentDataSink) => Promise<Response>;
 };
 
 /**
@@ -175,26 +291,55 @@ export async function serveAppPageSegmentPrefetch<TRoute extends AppPageDispatch
   }
 
   if (options.pprRuntime) {
-    // Cache Components: the static shell's entry carries the segments.
+    // Cache Components: the static shell's entry carries the segments. A
+    // stale shell was scheduled to regenerate as it was read.
     const shell = await readAppPageStaticShellForSegments(options, serveOptions.isDraftMode);
-    return shell ? serveFromEntry(options, shell, header, true) : null;
+    return shell
+      ? serveFromEntry(
+          options,
+          shell.value,
+          header,
+          true,
+          resolveSegmentResponseCache(options, shell),
+          shell.readSegment,
+        )
+      : null;
   }
 
   // Without Cache Components, a static or ISR page's RSC entry carries them,
-  // as Next.js collects them from its legacy prerender.
-  if (isFull) return createSegmentPrefetchMissResponse();
+  // as Next.js collects them from its legacy prerender, `/_full` included
+  // (app-render.tsx:10310 -> collect-segment-data.tsx:326-327), and serves
+  // any key its entry holds (app-page-runtime.ts:2121-2160).
   if (
     !options.isProduction ||
+    serveOptions.isDraftMode ||
     options.interceptionContext !== null ||
     options.request.method !== "GET"
   ) {
     return null;
   }
   try {
-    const cached = await options.isrGet(options.isrRscKey(options.cleanPathname, null));
+    const key = options.isrRscKey(options.cleanPathname, null);
+    const cached = await options.isrGet(key);
+    const { isrGetSegment } = options;
     const cachedValue = cached?.value.value;
     if (cached && cached.isExpired !== true && cachedValue?.kind === "APP_PAGE") {
-      const response = await serveFromEntry(options, cachedValue, header, false);
+      const cacheState = cached.isStale ? "STALE" : "HIT";
+      if (cached.isStale) {
+        // Like Next.js, which revalidates the page a stale segment was read
+        // from, the page's own read of its entry schedules the regeneration
+        // (app-page-cache.ts); its stale payload is not needed here.
+        const pageResponse = await serveOptions.renderPage();
+        await pageResponse.body?.cancel();
+      }
+      const response = await serveFromEntry(
+        options,
+        cachedValue,
+        header,
+        false,
+        resolveSegmentResponseCache(options, { cacheControl: cached.value.cacheControl, cacheState }),
+        isrGetSegment && ((segmentKey) => isrGetSegment(key, segmentKey)),
+      );
       if (response) return response;
     }
   } catch (isrReadError) {
@@ -204,23 +349,28 @@ export async function serveAppPageSegmentPrefetch<TRoute extends AppPageDispatch
   // No entry yet: render the page as its navigation would, which stores the
   // entry. Only a stored render has segments; a dynamic one is the ordinary
   // prefetch answer itself (the request renders as a navigation), without
-  // the per-segment marker.
-  const response = await serveOptions.renderPage();
+  // the per-segment marker. The entry's write splits the payload once, and
+  // the response reuses that split.
+  const sink = createAppPageSegmentDataSink();
+  const response = await serveOptions.renderPage(sink);
   if (!isStoredRender(response)) return response;
   const rscData = await response.arrayBuffer();
-  return serveFromEntry(
-    options,
-    {
-      kind: "APP_PAGE",
-      headers: undefined,
-      html: "",
-      postponed: undefined,
-      rscData,
-      status: undefined,
-    },
-    header,
-    false,
-  );
+  const cache: SegmentResponseCache = {
+    cacheControl: response.headers.get("cache-control") ?? NO_STORE_CACHE_CONTROL,
+    cacheState: renderedCacheState(response),
+  };
+  const rendered: CachedAppPageValue = {
+    kind: "APP_PAGE",
+    headers: undefined,
+    html: "",
+    postponed: undefined,
+    rscData,
+    status: undefined,
+  };
+  const collected = await sink.collected();
+  if (collected) return serveSegment(collected, header, cache, { value: rendered, options });
+  // The render wrote nothing (or was a stored entry's replay): split it here.
+  return serveFromEntry(options, rendered, header, false, cache);
 }
 
 function segmentDataToBase64(
@@ -272,7 +422,11 @@ export async function servePrerenderStaticShellSegmentData<TRoute extends AppPag
       },
       cacheControl: entry.cacheControl,
       tags: entry.tags,
-      shouldAttemptStaticShell: await shouldAttemptAppPageStaticShell(options).catch(() => false),
+      shouldAttemptStaticShell: await shouldAttemptAppPageStaticShell(options).catch((error) => {
+        // The hint is left off: the client then asks for the shell at runtime.
+        console.error("[vinext] App Shell attempt render error:", error);
+        return false;
+      }),
     }),
     { headers: PRERENDER_JSON_HEADERS },
   );

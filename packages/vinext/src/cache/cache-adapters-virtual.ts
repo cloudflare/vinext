@@ -271,15 +271,77 @@ function inlineOptions(adapter: string, options: Record<string, unknown> | undef
   }
 }
 
+/** next.config's `cacheHandler`: the handler module's filesystem path. */
+export type NextConfigCacheHandler = {
+  path: string;
+  /** next.config's `cacheMaxMemorySize`. */
+  maxMemoryCacheSize?: number;
+};
+
+/**
+ * Registers next.config's `cacheHandler` as the data cache handler. Like
+ * Next.js, which loads the module with `interopDefault` and constructs it with
+ * the incremental cache's options (server/lib/incremental-cache/index.ts),
+ * the class may be the module's default export, a CommonJS `module.exports`,
+ * or a CommonJS `exports.default`.
+ */
+function generateNextConfigCacheHandlerRegistration(handler: NextConfigCacheHandler): string {
+  return [
+    "// vinext: next.config `cacheHandler`.",
+    `import * as __vinextNextCacheHandlerModule from ${JSON.stringify(handler.path)};`,
+    `import { registerDataCacheHandler as __vinextRegisterDataCacheHandler } from "vinext/shims/cache-handler";`,
+    "",
+    "function __vinextNextCacheHandlerClass() {",
+    "  let value = __vinextNextCacheHandlerModule.default ?? __vinextNextCacheHandlerModule;",
+    "  if (typeof value !== 'function' && value && typeof value.default === 'function') value = value.default;",
+    "  if (typeof value !== 'function') {",
+    `    throw new Error(${JSON.stringify(`[vinext] next.config cacheHandler ${handler.path} must export a cache handler class.`)});`,
+    "  }",
+    "  return value;",
+    "}",
+    "",
+    "function __vinextRegisterNextConfigCacheHandler() {",
+    "  if (typeof process !== 'undefined' && process.env?.__VINEXT_PRERENDER_PATH_DISCOVERY === '1') return;",
+    "  __vinextRegisterDataCacheHandler(() => {",
+    "    const CacheHandler = __vinextNextCacheHandlerClass();",
+    "    return new CacheHandler({",
+    "      dev: process.env.NODE_ENV !== 'production',",
+    "      flushToDisk: false,",
+    "      revalidatedTags: [],",
+    `      maxMemoryCacheSize: ${JSON.stringify(handler.maxMemoryCacheSize)},`,
+    "    });",
+    "  });",
+    "}",
+    "",
+  ].join("\n");
+}
+
 /**
  * Generate the source of the `virtual:vinext-cache-adapters` module for the
  * given config. Always exports `registerConfiguredCacheAdapters(env)`.
  */
-export function generateCacheAdaptersModule(cache?: VinextCacheConfig): string {
+export function generateCacheAdaptersModule(
+  cache?: VinextCacheConfig,
+  nextCacheHandler?: NextConfigCacheHandler,
+): string {
   const data = cache?.data;
   const cdn = cache?.cdn;
   const dataProvidesBuildIdentity =
     !cdn?.adapter && data?.capabilities?.buildIdentity === "response-header";
+
+  // A `cache.data` adapter is vinext's own declaration of the data cache, so
+  // it takes the slot; otherwise next.config's `cacheHandler` fills it.
+  if (!data?.adapter && nextCacheHandler) {
+    return [
+      generateNextConfigCacheHandlerRegistration(nextCacheHandler),
+      cdn?.adapter
+        ? generateCacheAdaptersModule({ cdn }).replace(
+            "export function registerConfiguredCacheAdapters(env) {",
+            "export function registerConfiguredCacheAdapters(env) {\n  __vinextRegisterNextConfigCacheHandler();",
+          )
+        : "export function registerConfiguredCacheAdapters() {\n  __vinextRegisterNextConfigCacheHandler();\n}\n",
+    ].join("\n");
+  }
 
   // Nothing configured → a no-op so the unconditional import in the server
   // entries stays valid and tree-shakes to almost nothing.

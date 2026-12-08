@@ -277,8 +277,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "resolve.alias, resolve.extensions, MDX loader options and module.rules loaders (only without a turbopack config, as with next build --webpack) are carried over; webpack plugins and asset module types are ignored — migrate them to Vite plugins",
   },
   cacheHandler: {
-    status: "unsupported",
-    detail: "ignored; configure cache adapters with vinext({ cache }) in vite.config",
+    status: "supported",
+    detail: "used as the data cache handler unless vinext({ cache: { data } }) configures one",
   },
   cacheHandlers: {
     status: "unsupported",

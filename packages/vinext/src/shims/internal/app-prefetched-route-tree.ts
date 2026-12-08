@@ -1,6 +1,6 @@
 /**
- * The route trees (`/_tree` prefetch responses) the client has received, and
- * the FlightRouterState Next.js writes into each history entry from them.
+ * The route tree (`/_tree` prefetch response) shape, and the FlightRouterState
+ * Next.js writes into each history entry from it.
  *
  * Next.js's router syncs its tree into
  * `history.state.__PRIVATE_NEXTJS_INTERNALS_TREE` after every navigation
@@ -8,16 +8,14 @@
  * used a prefetched route tree, that tree carries the build's prefetch hints
  * (`PrefetchHint` bits at tuple index 4), copied from the `/_tree` response.
  * Vinext's router keeps no FlightRouterState, so it writes the same shape
- * from the prefetched route tree when a navigation commits.
- *
- * The store lives on `window`, like the prefetch cache, so every copy of this
- * module (Link's and the browser entry's) reads the same entries.
+ * from the route tree when a navigation commits
+ * (app-history-route-tree.ts). The segment cache's route entries keep the
+ * trees (app-segment-cache.ts).
  */
 
 export const NEXT_INTERNALS_TREE_HISTORY_STATE_KEY = "__PRIVATE_NEXTJS_INTERNALS_TREE";
 
 const PAGE_SEGMENT = "__PAGE__";
-const MAX_ROUTE_TREES = 64;
 
 type RouteTreeParam = { type: "d" | "c" | "oc" };
 
@@ -38,27 +36,6 @@ export type FlightRouterStateLike = [
   refresh: null,
   prefetchHints: number,
 ];
-
-type RouteTreeWindow = Window & {
-  __VINEXT_PREFETCHED_ROUTE_TREES__?: Map<string, PrefetchedRouteTree>;
-};
-
-function getRouteTreeStore(): Map<string, PrefetchedRouteTree> | null {
-  if (typeof window === "undefined") return null;
-  const w = window as RouteTreeWindow;
-  w.__VINEXT_PREFETCHED_ROUTE_TREES__ ??= new Map();
-  return w.__VINEXT_PREFETCHED_ROUTE_TREES__;
-}
-
-function routeTreeKey(href: string): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const url = new URL(href, window.location.href);
-    return url.pathname + url.search;
-  } catch {
-    return null;
-  }
-}
 
 function isRouteTree(value: unknown, depth = 0): value is PrefetchedRouteTree {
   if (depth > 256 || typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -102,29 +79,6 @@ export function parseRouteTreePrefetchBody(body: string): PrefetchedRouteTree | 
   } catch {
     return null;
   }
-}
-
-/** Remember the route tree a `/_tree` prefetch returned for `href`. */
-export function rememberPrefetchedRouteTree(href: string, body: ArrayBuffer | string): void {
-  const store = getRouteTreeStore();
-  const key = routeTreeKey(href);
-  if (store === null || key === null) return;
-  const tree = parseRouteTreePrefetchBody(
-    typeof body === "string" ? body : new TextDecoder().decode(body),
-  );
-  if (tree === null) return;
-  store.delete(key);
-  store.set(key, tree);
-  if (store.size > MAX_ROUTE_TREES) {
-    const oldest = store.keys().next().value;
-    if (oldest !== undefined) store.delete(oldest);
-  }
-}
-
-export function readPrefetchedRouteTree(href: string): PrefetchedRouteTree | null {
-  const key = routeTreeKey(href);
-  if (key === null) return null;
-  return getRouteTreeStore()?.get(key) ?? null;
 }
 
 function decodePathPart(part: string): string {
@@ -193,42 +147,4 @@ export function createFlightRouterStateFromRouteTree(
   };
 
   return convert(tree, 0);
-}
-
-/**
- * After a navigation to `href` commits its history entry, record the
- * prefetched route tree's FlightRouterState on it, or drop a tree the entry
- * kept from an earlier write when none was prefetched. `pathname` is the
- * committed pathname without basePath. `replaceState` is a state-only write.
- */
-export function writePrefetchedRouteTreeToHistory(
-  href: string,
-  pathname: string,
-  replaceState: (state: unknown) => void,
-): void {
-  if (typeof window === "undefined") return;
-  const current = window.history.state as Record<string, unknown> | null;
-  const hasTree =
-    typeof current === "object" &&
-    current !== null &&
-    NEXT_INTERNALS_TREE_HISTORY_STATE_KEY in current;
-  const tree = readPrefetchedRouteTree(href);
-  if (tree === null) {
-    if (hasTree) {
-      const rest = { ...current };
-      delete rest[NEXT_INTERNALS_TREE_HISTORY_STATE_KEY];
-      replaceState(rest);
-    }
-    return;
-  }
-  const key = routeTreeKey(href) ?? "";
-  const searchStart = key.indexOf("?");
-  const search = searchStart === -1 ? "" : key.slice(searchStart);
-  replaceState({
-    ...(typeof current === "object" && current !== null ? current : {}),
-    [NEXT_INTERNALS_TREE_HISTORY_STATE_KEY]: {
-      tree: createFlightRouterStateFromRouteTree(tree, pathname, search),
-      renderedSearch: search,
-    },
-  });
 }

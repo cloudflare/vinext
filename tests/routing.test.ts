@@ -17,6 +17,7 @@ import {
   invalidateAppRouteCache,
   type AppRoute,
 } from "../packages/vinext/src/routing/app-router.js";
+import { setStrictRouteMatching } from "../packages/vinext/src/routing/app-route-graph.js";
 import { toSlash } from "pathslash";
 import {
   createValidFileMatcher,
@@ -1446,6 +1447,96 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+  // ("keeps a complete nested parallel route matcher"): the slot's own
+  // @outer/layout gets @outer/@inner/specific beside @outer/specific.
+  it("records the slots a parallel slot's own layout holds", async () => {
+    await withTempDir("vinext-app-slot-root-layout-slots-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const outer = path.join(appDir, "nested-parallel", "@outer");
+      for (const dir of [
+        path.join(outer, "@inner", "specific"),
+        path.join(outer, "specific"),
+        path.join(appDir, "nested-parallel", "specific"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "nested-parallel", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "nested-parallel", "specific", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(outer, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(outer, "specific", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(outer, "@inner", "specific", "page.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const relative = (file: string) => path.relative(appDir, file);
+      const outerSlot = routes
+        .find((route) => route.pattern === "/nested-parallel/specific")!
+        .parallelSlots.find((slot) => slot.name === "outer")!;
+      expect(relative(outerSlot.pagePath!)).toBe("nested-parallel/@outer/specific/page.tsx");
+      expect(relative(outerSlot.layoutPath!)).toBe("nested-parallel/@outer/layout.tsx");
+      // The root layout renders apart from configLayoutPaths; its slots take
+      // layoutIndex -1.
+      expect(outerSlot.configLayoutPaths).toEqual([]);
+      expect(outerSlot.configLayoutPageSlots).toEqual([]);
+      expect(
+        outerSlot.configLayoutSlots?.map((slot) => ({
+          isDefault: slot.isDefault,
+          layoutIndex: slot.layoutIndex,
+          modulePath: relative(slot.modulePath),
+          name: slot.name,
+        })),
+      ).toEqual([
+        {
+          isDefault: false,
+          layoutIndex: -1,
+          modulePath: "nested-parallel/@outer/@inner/specific/page.tsx",
+          name: "inner",
+        },
+      ]);
+    });
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+  // ("omits the permanently-not-found matcher for %s", "keeps
+  // /split-matcher/%s while pruning the broader matcher", "keeps a named-only
+  // matcher when every declared slot matches"). A route minted by a slot
+  // catch-all, with no children page or default, is a page matcher strict
+  // route matching prunes.
+  it("prunes a slot-minted catch-all route strict route matching omits", async () => {
+    await withTempDir("vinext-app-pruned-slot-catchall-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const files = [
+        "layout.tsx",
+        "page.tsx",
+        "split-matcher/layout.tsx",
+        "split-matcher/foo/page.tsx",
+        "split-matcher/bar/page.tsx",
+        "split-matcher/@slot/[...parts]/page.tsx",
+        "named-catchall/layout.tsx",
+        "named-catchall/@catchall/[...slug]/page.tsx",
+        "named-catchall/@specific/foo/page.tsx",
+      ];
+      for (const file of files) {
+        await mkdir(path.dirname(path.join(appDir, file)), { recursive: true });
+        await writeFile(path.join(appDir, file), EMPTY_PAGE);
+      }
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const patterns = routes.map((route) => route.pattern);
+
+      expect(patterns).not.toContain("/split-matcher/:parts+");
+      expect(patterns).not.toContain("/named-catchall/:slug+");
+      expect(patterns).toEqual(
+        expect.arrayContaining(["/split-matcher/foo", "/split-matcher/bar", "/named-catchall/foo"]),
+      );
+      expect(matchAppRoute("/split-matcher/anything", routes)).toBeNull();
+      expect(matchAppRoute("/named-catchall/anything", routes)).toBeNull();
+    });
+  });
+
   // A folder without a layout renders only its children (Next.js:
   // create-component-tree.tsx), so its slots shape the URLs that exist but no
   // layout renders them. Ported from test/e2e/app-dir/parallel-routes-and-interception
@@ -2700,8 +2791,20 @@ describe("matchAppRoute - URL matching", () => {
       await writeFile(path.join(appDir, "box", "@panel", "page.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "box", "@panel", "default.tsx"), EMPTY_PAGE);
 
+      // Strict route matching prunes /box, whose children slot has no page
+      // or default (normalize-catchall-routes.ts, pruneUnrenderableRoutes).
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      expect((await appRouter(appDir)).some((r) => r.pattern === "/box")).toBe(false);
+
+      setStrictRouteMatching(false);
+      invalidateAppRouteCache();
+      let routes: AppRoute[];
+      try {
+        routes = await appRouter(appDir);
+      } finally {
+        setStrictRouteMatching(true);
+        invalidateAppRouteCache();
+      }
       const layoutRoute = routes.find((r) => r.pattern === "/box");
       const otherRoute = routes.find((r) => r.pattern === "/box/other");
 
@@ -2718,6 +2821,51 @@ describe("matchAppRoute - URL matching", () => {
         ownerTreePath: "/box",
         state: "active",
       });
+    });
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/explicit-parallel-route-children-detection ("finds route
+  // targets nested beneath an ordinary children branch")
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/explicit-parallel-route-children-detection/explicit-parallel-route-children-detection.test.ts
+  // `content` is a real children branch of /nested although its pages are all
+  // below named slots, so /nested/content/anything renders content's @left and
+  // @right with /nested's @sidebar catch-all beside them.
+  it("finds route targets nested beneath an ordinary children branch", async () => {
+    await withTempDir("vinext-app-nested-children-detection-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const nested = path.join(appDir, "nested");
+      for (const dir of [
+        path.join(nested, "@sidebar", "[...slug]"),
+        path.join(nested, "content", "@left", "[...slug]"),
+        path.join(nested, "content", "@right", "[...slug]"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@sidebar", "[...slug]", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "content", "layout.tsx"), EMPTY_PAGE);
+      for (const slot of ["@left", "@right"]) {
+        await writeFile(path.join(nested, "content", slot, "[...slug]", "page.tsx"), EMPTY_PAGE);
+      }
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const route = routes.find((r) => r.pattern === "/nested/content/:slug+");
+      expect(route).toBeDefined();
+      const slotPage = (name: string) =>
+        route!.parallelSlots.find((slot) => slot.name === name)?.pagePath;
+      expect(slotPage("sidebar")).toBe(
+        canonical(path.join(nested, "@sidebar", "[...slug]", "page.tsx")),
+      );
+      expect(slotPage("left")).toBe(
+        canonical(path.join(nested, "content", "@left", "[...slug]", "page.tsx")),
+      );
+      expect(slotPage("right")).toBe(
+        canonical(path.join(nested, "content", "@right", "[...slug]", "page.tsx")),
+      );
     });
   });
 

@@ -28,7 +28,23 @@ type SerializedCachedAppPageValue = Omit<CachedAppPageValue, "rscData" | "segmen
   rscData: string | undefined;
   /** Each segment response's bytes as base64, keyed like `segmentData`. */
   segmentData?: Record<string, string>;
+  /**
+   * The `/_full` segment response is the entry's `rscData` (Next.js's
+   * collectSegmentData stores the page's whole payload under it), so it isn't
+   * stored a second time; a read restores it from `rscData`.
+   */
+  segmentFullIsRscData?: true;
 };
+
+/** Next.js's `FULL_SEGMENT_REQUEST_KEY`: the whole page payload as a segment response. */
+export const FULL_SEGMENT_KEY = "/_full";
+
+/** Cloudflare KV caps a value at 25 MiB (https://developers.cloudflare.com/kv/platform/limits/). */
+const KV_VALUE_MAX_BYTES = 25 * 1024 * 1024;
+
+function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
+  return a.byteLength === b.byteLength && Buffer.from(a).equals(Buffer.from(b));
+}
 type SerializedCachedRouteValue = Omit<CachedRouteValue, "body"> & { body?: string };
 type SerializedCachedImageValue = Omit<CachedImageValue, "buffer"> & { buffer?: string };
 
@@ -203,7 +219,22 @@ export function createKvCacheEntryWrite(
   const metadataJson = JSON.stringify({ tags });
   const metadata = metadataJson.length <= 1024 ? { tags } : undefined;
 
-  return { value: JSON.stringify(entry), expirationTtl, metadata };
+  let value = JSON.stringify(entry);
+  // Segment responses add about the page's payload again. An entry they push
+  // past KV's value limit is stored without them, as before they existed:
+  // its segments are then split per request (server/app-segment-prefetch.ts).
+  if (
+    serializable?.kind === "APP_PAGE" &&
+    serializable.segmentData !== undefined &&
+    Buffer.byteLength(value) > KV_VALUE_MAX_BYTES
+  ) {
+    value = JSON.stringify({
+      ...entry,
+      value: { ...serializable, segmentData: undefined, segmentFullIsRscData: undefined },
+    });
+  }
+
+  return { value, expirationTtl, metadata };
 }
 
 /**
@@ -213,6 +244,9 @@ export function createKvCacheEntryWrite(
 export function serializeForJSON(value: IncrementalCacheValue): SerializedIncrementalCacheValue {
   if (value.kind === "APP_PAGE") {
     const { segmentData, ...page } = value;
+    const full = segmentData?.[FULL_SEGMENT_KEY];
+    const fullIsRscData =
+      full !== undefined && value.rscData !== undefined && sameBytes(full, value.rscData);
     return {
       ...page,
       rscData: value.rscData ? arrayBufferToBase64(value.rscData) : undefined,
@@ -221,10 +255,13 @@ export function serializeForJSON(value: IncrementalCacheValue): SerializedIncrem
       ...(segmentData
         ? {
             segmentData: Object.fromEntries(
-              Object.entries(segmentData).map(([key, bytes]) => [key, arrayBufferToBase64(bytes)]),
+              Object.entries(segmentData)
+                .filter(([key]) => !(fullIsRscData && key === FULL_SEGMENT_KEY))
+                .map(([key, bytes]) => [key, arrayBufferToBase64(bytes)]),
             ),
           }
         : {}),
+      ...(fullIsRscData ? { segmentFullIsRscData: true as const } : {}),
     };
   }
   if (value.kind === "APP_ROUTE") {
