@@ -21,6 +21,7 @@ import {
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
   hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   hasUncachedRequestRouting,
   hasVerbatimResponseVary,
   supportsCanonicalRscWarmup,
@@ -41,6 +42,8 @@ import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matc
 import { kvDataAdapter } from "../packages/cloudflare/src/cache/kv-data-adapter.js";
 import { cdnAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.js";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
+import { staticAssetsAdapter } from "../packages/cloudflare/src/cache/static-assets-adapter.js";
+import { localPrerenderHoldsPages } from "../packages/cloudflare/src/deploy.js";
 import {
   responseStoreAdapter,
   type ResponseStoreAdapterOptions,
@@ -700,6 +703,41 @@ describe("responseStoreAdapter builder", () => {
     // through the uploaded version's gateway.
     expect(typeof responseStoreAdapter().data.output.finalizePrerenderOutput).toBe("function");
     expect(hasCacheAdapterPrerenderOutput(responseStoreAdapter())).toBe(true);
+  });
+
+  // Traffic-aware route selection is pointless only when the local prerender
+  // leaves every page cached. A Response Store's output holds fallback shells
+  // alone, so its pages still need warming and TPR still selects them.
+  it("keeps traffic-aware warming when the prerender output holds no pages", () => {
+    expect(cacheAdapterPrerenderOutputHoldsPages(responseStoreAdapter())).toBe(false);
+    expect(
+      cacheAdapterPrerenderOutputHoldsPages({
+        cdn: workersCacheCdnAdapter(),
+        data: kvDataAdapter(),
+      }),
+    ).toBe(false);
+    expect(cacheAdapterPrerenderOutputHoldsPages({ data: kvDataAdapter() })).toBe(true);
+    expect(cacheAdapterPrerenderOutputHoldsPages({ cdn: staticAssetsAdapter() })).toBe(true);
+    expect(cacheAdapterPrerenderOutputHoldsPages(null)).toBe(false);
+
+    const holds = (cacheConfig: Parameters<typeof localPrerenderHoldsPages>[0]["cacheConfig"]) =>
+      localPrerenderHoldsPages({ cacheConfig, nextOutput: "", shouldPrerenderLocally: true });
+    expect(holds(responseStoreAdapter())).toBe(false);
+    expect(holds({ data: kvDataAdapter() })).toBe(true);
+    expect(
+      localPrerenderHoldsPages({
+        cacheConfig: responseStoreAdapter(),
+        nextOutput: "export",
+        shouldPrerenderLocally: true,
+      }),
+    ).toBe(true);
+    expect(
+      localPrerenderHoldsPages({
+        cacheConfig: { data: kvDataAdapter() },
+        nextOutput: "",
+        shouldPrerenderLocally: false,
+      }),
+    ).toBe(false);
   });
 
   it("can keep Response Store inside the application Worker", () => {

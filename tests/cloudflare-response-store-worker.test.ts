@@ -311,6 +311,117 @@ describe("Cloudflare Response Store Worker", () => {
     expect(store.fetch.mock.calls.map(([request]) => request.url)).toContain(puts[0].url);
   });
 
+  // Next.js regenerates an `unstable_onlyGenerated` page only when its
+  // response cache holds it, and otherwise answers 404 + REVALIDATED
+  // (route-modules/pages/pages-handler.ts:553, v16.4.6). The gateway asks the
+  // Store under the page's cookie-less GET identity.
+  describe("unstable_onlyGenerated revalidation", () => {
+    const identityRequest = new Request("https://cache-identity.vinext.invalid/post");
+    const identityProps = {
+      kind: "pages-page",
+      requestHost: "cache-identity.vinext.invalid",
+      resolvedUrl: "/post",
+    };
+    const run = async (lookup: () => Promise<Response>) => {
+      const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+      const store = {
+        fetch: vi.fn(async (_request: Request) => lookup()),
+        getTagExpiration: vi.fn(async () => 0),
+        purge: vi.fn(async () => mutationResult),
+        put: vi.fn(async () => mutationResult),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) =>
+        request.method === "HEAD"
+          ? dispatch(
+              request,
+              { ...identityProps, requestHost: "example.com" },
+              {
+                cache: "bypass",
+                revalidatedCacheIdentity: { props: identityProps, request: identityRequest },
+              },
+            )
+          : dispatch(request, { kind: "pages-api" }, { cache: "bypass" }),
+      );
+      const rendered: Request[] = [];
+      let revalidated: Response | undefined;
+      stages.response.mockImplementation(
+        async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+          if (request.method === "HEAD") {
+            rendered.push(request);
+            return new Response("<html>fresh</html>", {
+              headers: {
+                "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+                "Content-Type": "text/html; charset=utf-8",
+                "x-nextjs-cache": "REVALIDATED",
+                "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+              },
+            });
+          }
+          revalidated = await dispatchRequestStage(
+            new Request("https://example.com/post", {
+              headers: {
+                "x-prerender-revalidate": "secret",
+                "x-prerender-revalidate-if-generated": "1",
+              },
+              method: "HEAD",
+            }),
+          );
+          return new Response("revalidated");
+        },
+      );
+      await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/api/revalidate", { method: "POST" }),
+        {} as never,
+        { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+      );
+      return { rendered, revalidated: revalidated!, store };
+    };
+
+    it("answers a page the Store doesn't hold with 404 + REVALIDATED, rendering nothing", async () => {
+      const { rendered, revalidated, store } = await run(
+        async () =>
+          new Response(null, { headers: { "X-Workers-Response-Store": "MISS" }, status: 404 }),
+      );
+
+      expect(revalidated.status).toBe(404);
+      expect(revalidated.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+      expect(rendered).toHaveLength(0);
+      expect(store.purge).not.toHaveBeenCalled();
+      expect(store.put).not.toHaveBeenCalled();
+    });
+
+    it("regenerates and stores a page the Store holds", async () => {
+      const { rendered, revalidated, store } = await run(
+        async () =>
+          new Response("<html>old</html>", {
+            headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+          }),
+      );
+
+      expect(store.fetch).toHaveBeenCalled();
+      // The render's own check reads the data cache, which doesn't hold the
+      // gateway's pages, so it renders as a plain revalidation.
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0]!.headers.has("x-prerender-revalidate-if-generated")).toBe(false);
+      expect(revalidated.status).toBe(200);
+      expect(store.purge).toHaveBeenCalledOnce();
+      expect(store.put).toHaveBeenCalledOnce();
+    });
+
+    it("fails the call when the lookup fails, rather than skip a stored page", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { rendered, revalidated, store } = await run(async () => {
+        throw new Error("Store unavailable");
+      });
+
+      expect(revalidated.status).toBe(500);
+      expect(rendered).toHaveLength(0);
+      expect(store.put).not.toHaveBeenCalled();
+    });
+  });
+
   it("leaves a revalidation it can't store to res.revalidate()'s purge", async () => {
     const store = {
       fetch: vi.fn(),

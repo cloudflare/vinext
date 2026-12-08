@@ -33,7 +33,6 @@ import {
   increaseChunkByteLengths,
   type AdvanceableRenderStage,
 } from "vinext/shims/internal/staged-rendering";
-import { createAtomicTimerGroup } from "vinext/shims/internal/sequential-tasks";
 import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
 import {
@@ -117,62 +116,6 @@ export type RuntimePrerenderCacheTasks = {
   waitForSettled(): Promise<void>;
 };
 
-/**
- * Run `steps` one per task, as `runInSequentialTasks` does, except that a step
- * found with cache fills pending waits for them, then the rest run as a new
- * group. Once the render is aborted, nothing waits.
- */
-export function runStagesAfterCacheFills(
-  steps: Array<() => void>,
-  cacheTasks: RuntimePrerenderCacheTasks | null,
-  abortSignal: AbortSignal | null,
-): Promise<void> {
-  const isAborted = () => abortSignal?.aborted === true;
-  const whenAborted = () =>
-    new Promise<void>((resolve) => {
-      if (!abortSignal) return;
-      if (abortSignal.aborted) resolve();
-      else abortSignal.addEventListener("abort", () => resolve(), { once: true });
-    });
-  return new Promise((resolve, reject) => {
-    let next = 0;
-    const scheduleRest = () => {
-      const schedule = createAtomicTimerGroup();
-      const ids: Array<ReturnType<typeof setTimeout>> = [];
-      let isPaused = false;
-      for (let index = next; index < steps.length; index++) {
-        ids.push(
-          schedule(() => {
-            if (isPaused) return;
-            // The first step starts the render; it has nothing to wait for.
-            if (index > 0 && cacheTasks?.hasPending() && !isAborted()) {
-              isPaused = true;
-              for (const id of ids) clearTimeout(id);
-              next = index;
-              // An abort (the shell gave up on its caches) ends the wait: the
-              // remaining steps then run at once.
-              Promise.race([cacheTasks.waitForSettled(), whenAborted()]).then(scheduleRest, reject);
-              return;
-            }
-            try {
-              steps[index]!();
-            } catch (error) {
-              isPaused = true;
-              for (const id of ids) clearTimeout(id);
-              reject(error);
-              return;
-            }
-            next = index + 1;
-            if (next === steps.length) resolve();
-          }),
-        );
-      }
-    };
-    if (steps.length === 0) resolve();
-    else scheduleRest();
-  });
-}
-
 export type StageStep = {
   run: () => void;
   /**
@@ -184,9 +127,25 @@ export type StageStep = {
 
 /**
  * Consecutive empty tasks after which Flight is taken to have written what a
- * stage released. Flight's edge build schedules its work and its flushes with
- * `setTimeout(0)` (`pingTask`, `enqueueFlush`), one task each, and a stage's
- * data can take a few rounds of them; any bytes in a task start the count over.
+ * stage released. The rule rests on the FIFO order of zero-delay timers:
+ *
+ * - Flight's edge build (react-server-dom-webpack-server.edge.production.js,
+ *   19.3.1) pings a task whose data resolved with `setTimeout(performWork, 0)`
+ *   (`pingTask`, line 1317), and `performWork` flushes what it completed
+ *   synchronously (line 2236). One React round is one timer, queued behind
+ *   whatever was queued before the release's microtasks ran.
+ * - A round can write nothing and ping again (an async component awaiting
+ *   promises that resolve within microtasks), so one empty task doesn't prove
+ *   Flight is done; a run of them does in practice, hence the count.
+ *
+ * It's a bound, not an observation: the ping's timer is an anonymous closure
+ * on the global `setTimeout`, indistinguishable from a user's zero-delay
+ * timer, and vinext's server build minifies it. Next.js observes it instead:
+ * its Node Flight build schedules on `setImmediate`, and its fast-immediate
+ * patch drains those inside the stage's task
+ * (node-environment-extensions/fast-set-immediate.external.ts). Porting that
+ * for vinext's Node build of Flight (vinext:react-server-dom-node) is what
+ * makes this exact; on the edge build Next.js doesn't stage at all.
  */
 const FLIGHT_QUIET_TASKS = 4;
 /** An upper bound on the tasks a stage waits for Flight to go quiet. */

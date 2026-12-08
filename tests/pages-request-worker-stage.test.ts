@@ -1856,10 +1856,32 @@ describe("Pages Worker request stage", () => {
       "1",
     );
     expect(response.headers.has(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER)).toBe(false);
-    expect(dispatch.mock.calls[0]?.[1]).toMatchObject({
-      kind: "pages-page",
-      stagedHeaders: [],
-    });
+    // A getStaticProps page renders as its cookie-less GET, whose identity the
+    // transport stores the render under and, with `unstable_onlyGenerated`,
+    // asks whether the page was generated (pages-handler.ts:553, v16.4.6).
+    // Without a host-free identity, that GET is the page on this host.
+    const [, props, options] = dispatch.mock.calls[0]!;
+    expect(props).toMatchObject({ kind: "pages-page", stagedHeaders: null });
+    expect(options.cache).toBe("bypass");
+    expect(options.revalidatedCacheIdentity!.props).toBe(props);
+    expect(options.revalidatedCacheIdentity!.request.method).toBe("GET");
+    expect(options.revalidatedCacheIdentity!.request.url).toBe("https://example.com/page");
+    expect(options.revalidatedCacheIdentity!.request.headers.has("x-prerender-revalidate")).toBe(
+      false,
+    );
+
+    // A getServerSideProps page has no stored GET to revalidate.
+    dispatch.mockClear();
+    await handleRequestStage(
+      new Request("https://example.com/gssp", {
+        headers: { "x-prerender-revalidate": "build-secret" },
+        method: "HEAD",
+      }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch.mock.calls[0]?.[1]).toMatchObject({ stagedHeaders: [] });
     expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
   });
 

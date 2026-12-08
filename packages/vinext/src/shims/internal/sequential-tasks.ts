@@ -80,7 +80,7 @@ async function drainMicrotasks(): Promise<void> {
  * The group as one timer: every callback runs in its task. Each scheduled
  * callback gets that timer's handle, so `clearTimeout` on it after the group
  * started cancels nothing; callers stop later callbacks with a flag of their
- * own (runInSequentialTasks, runStagesAfterCacheFills).
+ * own, as runInSequentialTasks does.
  */
 function createSingleTaskTimerGroup(delayMs: number): (callback: () => void) => TimerHandle {
   const callbacks: Array<() => void> = [];
