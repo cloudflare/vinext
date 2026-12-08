@@ -179,6 +179,36 @@ export default async function Page() {
 
 See Cloudflare's [bindings documentation](https://developers.cloudflare.com/workers/runtime-apis/bindings/) for product-specific configuration, and the [Workers Vite plugin documentation](https://developers.cloudflare.com/workers/vite-plugin/) for the underlying development environment.
 
+### Database clients
+
+A Worker can't keep a connection open from one request to the next: a socket opened while handling one request is unusable in the next, and opening one in the module's global scope fails the deploy. A database client created once and kept in a module variable, even lazily, works on the request that created it and then fails, often on every other request. [Hyperdrive](https://developers.cloudflare.com/hyperdrive/) pools the connections to the database itself, so creating a client per request stays cheap.
+
+`cacheForRequest` from `vinext/cache` creates the client on its first use in a request and returns the same one for the rest of that request, across Server Components, Route Handlers, Server Actions, and Pages Router data functions:
+
+```ts
+// lib/db.ts
+import { env } from "cloudflare:workers";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { cacheForRequest } from "vinext/cache";
+import * as schema from "./schema";
+
+export const getDb = cacheForRequest(() =>
+  drizzle({ client: postgres(env.HYPERDRIVE.connectionString, { prepare: false }), schema }),
+);
+```
+
+```tsx
+import { getDb } from "@/lib/db";
+
+export default async function Page() {
+  const posts = await getDb().query.posts.findMany();
+  return <pre>{JSON.stringify(posts)}</pre>;
+}
+```
+
+Declare the binding with `bindings.hyperdrive({ id, dev: { connectionString } })` in `cloudflare.config.ts`; `dev.connectionString` is the database `vite dev` connects to. An async factory is cached as its promise, and a rejected promise is dropped so the next call retries. Outside a request, such as during a build, the factory runs on every call.
+
 ## Environment variables and secrets
 
 `NEXT_PUBLIC_*` variables and `next.config` `env` entries are inlined into the bundle at build time, as in Next.js.
