@@ -314,7 +314,7 @@ export function rewriteCommonJsDefaultImports(
   return output;
 }
 
-type DepsOptimizerLike = {
+export type DepsOptimizerLike = {
   metadata: {
     optimized: Record<string, { file: string; src?: string }>;
     discovered: Record<string, { file: string; src?: string }>;
@@ -322,7 +322,10 @@ type DepsOptimizerLike = {
 };
 
 /** The entry file a dependency Vite optimized was built from. */
-function optimizedDependencySource(optimizer: DepsOptimizerLike, file: string): string | null {
+export function optimizedDependencySource(
+  optimizer: DepsOptimizerLike,
+  file: string,
+): string | null {
   const { optimized, discovered } = optimizer.metadata;
   for (const info of [...Object.values(optimized), ...Object.values(discovered)]) {
     if (info.file === file) return info.src ?? null;

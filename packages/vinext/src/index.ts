@@ -295,6 +295,7 @@ import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createBuiltinUserlandRequirePlugin } from "./plugins/builtin-userland-require.js";
 import { createCjsInteropEsModulePlugin } from "./plugins/cjs-interop-esmodule.js";
 import { createCjsDefaultImportInteropPlugin } from "./plugins/cjs-default-import-interop.js";
+import { createEdgeRuntimeConditionsPlugin } from "./plugins/edge-runtime-conditions.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
@@ -7376,6 +7377,20 @@ export const loadServerActionClient = ${
     // Read the default of a CommonJS module that says `__esModule` the way
     // Turbopack does — see src/plugins/cjs-default-import-interop.ts
     createCjsDefaultImportInteropPlugin(),
+    // Resolve packages imported only by Edge-runtime code with the Edge
+    // runtime's conditions — see src/plugins/edge-runtime-conditions.ts
+    createEdgeRuntimeConditionsPlugin(() =>
+      root
+        ? {
+            root,
+            appDir: hasAppDir ? appDir : null,
+            pagesDir: hasPagesDir ? pagesDir : null,
+            middlewarePath,
+            instrumentationPath: projectInstrumentationPath ?? instrumentationPath,
+            extensionRegex: fileMatcher.extensionRegex,
+          }
+        : null,
+    ),
     createInstrumentationClientTransformPlugin(
       () => instrumentationClientPath,
       () => nextConfig.instrumentationClientRouteManifest,
