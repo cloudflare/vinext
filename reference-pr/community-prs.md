@@ -125,3 +125,4 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Why not cherry-picked: the PR (01/04/2026) edits `packages/vinext/src/deploy.ts`; the deploy now lives in `packages/cloudflare/src/deploy.ts` and reads the resolved next.config, so a regex over the config text (the PR's `detectStaticExport`) is no longer needed.
 - Kept from the PR: an assets-only Wrangler config for `output: "export"`, no Cloudflare Vite plugin required. The bot review's two findings on the PR (the deploy-time plugin guard, and `getMissingDeps` still asking for the plugin) are both handled.
 - Different: the config is derived from the project's own Wrangler config (name, account, routes, environments, asset serving) instead of generated from scratch, so custom domains and `--env` keep working.
+- Follow-up (3e836c76f): TOML configs (through the project's Wrangler parser) and cf projects (Build Output default Worker in assets-only mode) deploy assets-only too.
