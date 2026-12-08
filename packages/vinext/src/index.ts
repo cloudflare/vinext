@@ -284,6 +284,7 @@ import {
 } from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
+import { createBuiltinUserlandRequirePlugin } from "./plugins/builtin-userland-require.js";
 import { createCjsInteropEsModulePlugin } from "./plugins/cjs-interop-esmodule.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
@@ -5640,6 +5641,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : configuredPlugins
                 ? [configuredPlugins]
                 : []),
+            // Before Vite's own optimizer plugins, so `punycode/` reaches the
+            // userland package instead of the excluded builtin (#720).
+            createBuiltinUserlandRequirePlugin(),
             importMetaUrlCapability.optimizeDepsPlugin,
             createShimRequirePlugin(),
           ];

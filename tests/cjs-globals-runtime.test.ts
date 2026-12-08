@@ -917,6 +917,7 @@ export default function Page() {
         server?.config.environments[environment]?.optimizeDeps?.rolldownOptions?.plugins,
       ).toEqual(
         expect.arrayContaining([
+          expect.objectContaining({ name: "vinext:builtin-userland-require:optimize-deps" }),
           expect.objectContaining({ name: "vinext:import-meta-url:optimize-deps" }),
         ]),
       );
