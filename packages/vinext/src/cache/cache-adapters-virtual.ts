@@ -86,6 +86,11 @@ export type CacheAdapterBuildOutput = {
     clientOutDir: string;
     /** Holds vinext-prerender.json and prerendered-routes/. */
     serverDir: string;
+    /**
+     * Whether a CDN adapter is configured. It then stores pages and route
+     * responses, and the data cache keeps only fallback shells and data.
+     */
+    hasCdnAdapter: boolean;
   }) => Promise<void> | void;
 };
 
@@ -163,6 +168,7 @@ export async function finalizeCacheAdapterPrerenderOutput(
       root,
       clientOutDir: path.resolve(root, output.clientOutDir ?? path.join(outDir, "client")),
       serverDir: path.join(outDir, "server"),
+      hasCdnAdapter: Boolean(cache?.cdn?.adapter),
     });
   }
 }

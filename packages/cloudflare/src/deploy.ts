@@ -113,6 +113,7 @@ import {
   type WranglerVersionTraffic,
 } from "./version-deploy.js";
 import { buildVersionAnnotationArgs, resolveVersionAnnotations } from "./version-annotations.js";
+import { readKvPrerenderOutput, uploadKvPrerenderOutput } from "./cache/kv-prerender-output.js";
 import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
@@ -750,6 +751,40 @@ export function buildWranglerDeployArgs(
   }
   args.push(...buildVersionAnnotationArgs(options));
   return { args, env };
+}
+
+/**
+ * Upload the KV bulk files a KV data cache's prerender output left (#562), so
+ * the deployed Worker answers prerendered routes from KV on their first
+ * request. A failure leaves those routes to render on demand, which is what
+ * they did before, so it warns instead of failing the deploy.
+ */
+async function uploadPrerenderedKvEntries(
+  root: string,
+  serverDir: string,
+  options: { config?: string; env?: string },
+): Promise<void> {
+  const output = readKvPrerenderOutput(serverDir);
+  if (!output) return;
+  console.log(
+    `\n  Writing ${output.entries} prerendered cache entr${output.entries === 1 ? "y" : "ies"} to KV (${output.binding})...`,
+  );
+  try {
+    const wranglerBin = resolveWranglerBin(root);
+    const written = await uploadKvPrerenderOutput(output, {
+      file: process.execPath,
+      argsPrefix: [wranglerBin],
+      cwd: root,
+      ...options,
+    });
+    console.log(`  Wrote ${written} entr${written === 1 ? "y" : "ies"} to KV.`);
+  } catch (error) {
+    console.warn(
+      `\n  Warning: could not write the prerendered routes to KV (${formatUnknownError(error)}).` +
+        "\n  They render on their first request instead. Check that the KV namespace in your Wrangler" +
+        " config has an `id` and that Wrangler is installed.",
+    );
+  }
 }
 
 export function resolveDeploymentTool(root: string): DeploymentTool {
@@ -2719,6 +2754,14 @@ export async function deploy(options: DeployOptions): Promise<void> {
         clientOutDir: prerenderOutputDirs?.clientOutDir,
         outDir: prerenderOutputDirs?.outDir,
       });
+      await uploadPrerenderedKvEntries(
+        root,
+        path.join(path.resolve(info.root, prerenderOutputDirs?.outDir ?? "dist"), "server"),
+        {
+          config: wranglerOptions.config,
+          env: deploymentTool === "cf" ? undefined : wranglerOptions.env,
+        },
+      );
     }
   }
 

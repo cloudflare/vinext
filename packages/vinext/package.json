@@ -110,6 +110,10 @@
       "types": "./dist/server/prerendered-pages-entries.d.ts",
       "import": "./dist/server/prerendered-pages-entries.js"
     },
+    "./internal/server/seed-cache": {
+      "types": "./dist/server/seed-cache.d.ts",
+      "import": "./dist/server/seed-cache.js"
+    },
     "./internal/server/app-page-cache": {
       "types": "./dist/server/app-page-cache.d.ts",
       "import": "./dist/server/app-page-cache.js"

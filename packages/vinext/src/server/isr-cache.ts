@@ -195,14 +195,19 @@ export async function isrSet(
   data: IncrementalCacheValue | null,
   policy: IsrWritePolicy,
 ): Promise<void> {
-  await getCdnCacheAdapter().set(key, data, {
+  await getCdnCacheAdapter().set(key, data, isrWritePolicyContext(policy));
+}
+
+/** The CacheHandler `set()` context an ISR write passes for `policy`. */
+export function isrWritePolicyContext(policy: IsrWritePolicy): Record<string, unknown> {
+  return {
     cacheControl: policy.cacheControl,
     // `revalidate` is the legacy vinext CacheHandler context field. `expire`
     // and `stale` are newer metadata and intentionally only live inside
     // cacheControl.
     revalidate: policy.cacheControl.revalidate,
     tags: policy.tags ?? [],
-  });
+  };
 }
 
 export type AppPageCacheSetter = (
@@ -211,7 +216,7 @@ export type AppPageCacheSetter = (
   policy: IsrWritePolicy,
 ) => Promise<void>;
 
-type PrerenderedAppPageMetadata = {
+export type PrerenderedAppPageMetadata = {
   expireSeconds?: number;
   revalidateSeconds?: number;
   /** Client reuse bound from the prerender's `cacheLife`. */
@@ -226,7 +231,8 @@ type PrerenderedAppPageMetadata = {
   tags?: string[];
 };
 
-function prerenderedAppPageContext(
+/** The CacheHandler `set()` context a prerendered App Router page is seeded with. */
+export function prerenderedAppPageContext(
   key: string,
   metadata: PrerenderedAppPageMetadata,
 ): Record<string, unknown> {

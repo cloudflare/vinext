@@ -55,6 +55,24 @@ export function kvDataAdapter(options?: KvDataAdapterOptions) {
   return {
     adapter: fileURLToPath(import.meta.resolve("./kv-data-adapter.runtime.js")),
     options,
+    output: {
+      // The build writes the prerendered routes as Wrangler bulk files, which
+      // `vinext deploy` uploads to the namespace (#562).
+      async finalizePrerenderOutput({
+        serverDir,
+        hasCdnAdapter,
+      }: {
+        serverDir: string;
+        hasCdnAdapter?: boolean;
+      }) {
+        const { finalizeKvPrerenderOutput } = await import("./kv-prerender-output.js");
+        await finalizeKvPrerenderOutput({
+          serverDir,
+          hasCdnAdapter: hasCdnAdapter === true,
+          options,
+        });
+      },
+    },
     capabilities: {
       buildIdentity: "response-header" as const,
       warmup: "data-cache" as const,
