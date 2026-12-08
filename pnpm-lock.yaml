@@ -2289,6 +2289,8 @@ importers:
 
   tests/fixtures/interception-proxy-locale: {}
 
+  tests/fixtures/interception-proxy-locale-redirect: {}
+
   tests/fixtures/interception-source-authz: {}
 
   tests/fixtures/jsconfig-base-url: {}

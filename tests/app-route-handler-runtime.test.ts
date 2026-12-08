@@ -38,6 +38,35 @@ describe("app route handler runtime helpers", () => {
     expect(accesses).toEqual(["request.headers"]);
   });
 
+  // Next.js hands a `force-dynamic` handler the NextRequest itself; only the
+  // other modes go through proxyNextRequest()
+  // (packages/next/src/server/route-modules/app-route/module.ts).
+  it("hands force-dynamic route handlers the unproxied NextRequest", () => {
+    const accesses: string[] = [];
+    const cf = { colo: "SYD" };
+    const request = new Request("https://example.com/demo?q=1", {
+      headers: { "x-test-ping": "pong" },
+    });
+    Object.defineProperty(request, "cf", { configurable: true, value: cf });
+    const tracked = createTrackedAppRouteRequest(request, {
+      requestMode: "force-dynamic",
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
+
+    // A Proxy is not a NextRequest of its own: the class's private fields
+    // and a native rewrap (`new Request(req)`) see the real request.
+    expect(tracked.request).toBeInstanceOf(NextRequest);
+    expect(new Request(tracked.request).headers.get("x-test-ping")).toBe("pong");
+    expect(tracked.request.headers.get("x-test-ping")).toBe("pong");
+    expect(tracked.request.nextUrl.searchParams.get("q")).toBe("1");
+    expect(Reflect.get(tracked.request, "cf")).toBe(cf);
+    expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")?.value).toBe(cf);
+    expect(tracked.didAccessDynamicRequest()).toBe(false);
+    expect(accesses).toEqual([]);
+  });
+
   it("stubs request-specific fields for force-static route handlers", () => {
     const accesses: string[] = [];
     const options = {

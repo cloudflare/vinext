@@ -13,6 +13,7 @@ import {
 } from "vinext/shims/request-context";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runWithMiddlewareRequestHeaders } from "vinext/shims/headers";
 import { normalizePath } from "./normalize-path.js";
 import {
   MIDDLEWARE_HEADER_PREFIX,
@@ -168,7 +169,7 @@ function middlewareExpectedExport(isProxy: boolean): string {
   return isProxy ? "proxy" : "middleware";
 }
 
-function middlewareDisplayPath(filePath: string): string {
+export function middlewareDisplayPath(filePath: string): string {
   const fileName = path.basename(filePath);
   return path.basename(path.dirname(filePath)) === "src" ? `./src/${fileName}` : `./${fileName}`;
 }
@@ -658,7 +659,12 @@ async function executeMiddlewareModule(
             name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
-          () => middlewareFn(nextRequest, fetchEvent),
+          // headers() inside middleware is a live view of the NextRequest it
+          // receives, as in Next.js, so its writes to request.headers show up.
+          () =>
+            runWithMiddlewareRequestHeaders(nextRequest.headers, () =>
+              middlewareFn(nextRequest, fetchEvent),
+            ),
         ),
       ),
     );

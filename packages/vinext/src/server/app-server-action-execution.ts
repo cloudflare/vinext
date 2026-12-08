@@ -24,8 +24,7 @@ import {
   setRootParams,
 } from "vinext/shims/root-params";
 import { isExternalUrl } from "../utils/external-url.js";
-import { splitPathSegments } from "../routing/utils.js";
-import { addBasePathToPathname, hasBasePath, stripBasePath } from "../utils/base-path.js";
+import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import { applyCdnResponseHeaders, SERVER_ACTION_CACHE_CONTROL } from "./cache-control.js";
 import {
   ACTION_FORWARDED_HEADER,
@@ -182,8 +181,6 @@ type ProgressiveServerActionSideEffects = {
   /** Resolved revalidation kind to emit via `x-action-revalidated`. */
   revalidationKind: ActionRevalidationKind;
 };
-
-type AppServerActionRouteRuntime = "edge" | "experimental-edge" | "nodejs" | null;
 
 type ProgressiveServerActionResult =
   | ({
@@ -453,7 +450,6 @@ export type HandleServerActionRscRequestOptions<
   resolveRouteFetchCacheMode?: (route: TRoute) => FetchCacheMode | null;
   resolveRouteRevalidateSeconds?: (route: TRoute) => number | null;
   resolveRouteDynamicConfig?: (route: TRoute) => string | null | undefined;
-  resolveRouteRuntime?: (route: TRoute) => AppServerActionRouteRuntime;
   request: Request;
   sanitizeErrorForClient: (error: unknown) => unknown;
   searchParams: URLSearchParams;
@@ -1093,62 +1089,6 @@ function resolveInternalActionRedirectTarget(
   } catch {
     return null;
   }
-}
-
-function isAncestorRouteRedirect(targetPathname: string, currentPathname: string): boolean {
-  return targetPathname !== "/" && currentPathname.startsWith(`${targetPathname}/`);
-}
-
-function isStaleChildSiblingRouteRedirect(
-  targetPathname: string,
-  currentPathname: string,
-): boolean {
-  const targetSegments = splitPathSegments(targetPathname);
-  const currentSegments = splitPathSegments(currentPathname);
-  // Only deeper-to-shallower redirects can be stale in the Next.js worker
-  // model (same-depth siblings share the same page worker). The depth guard
-  // ensures we don't misclassify same-level redirects.
-  if (targetSegments.length === 0 || currentSegments.length <= targetSegments.length) {
-    return false;
-  }
-
-  let commonPrefixLength = 0;
-  const maxPrefixLength = Math.min(targetSegments.length, currentSegments.length);
-  while (
-    commonPrefixLength < maxPrefixLength &&
-    targetSegments[commonPrefixLength] === currentSegments[commonPrefixLength]
-  ) {
-    commonPrefixLength++;
-  }
-
-  return commonPrefixLength > 0 && commonPrefixLength < targetSegments.length;
-}
-
-function normalizeRuntime(runtime: AppServerActionRouteRuntime): "edge" | "nodejs" {
-  if (runtime === "edge" || runtime === "experimental-edge") {
-    return "edge";
-  }
-  return "nodejs";
-}
-
-function shouldUseForwardedActionRedirectStatus<TRoute extends AppServerActionRoute>(options: {
-  actionWasForwarded: boolean;
-  currentPathname: string;
-  currentRoute: TRoute | null;
-  resolveRouteRuntime?: (route: TRoute) => AppServerActionRouteRuntime;
-  targetPathname: string;
-  targetRoute: TRoute | null;
-}): boolean {
-  if (options.actionWasForwarded) return true;
-  if (isAncestorRouteRedirect(options.targetPathname, options.currentPathname)) return true;
-  if (isStaleChildSiblingRouteRedirect(options.targetPathname, options.currentPathname)) {
-    return true;
-  }
-  if (!options.currentRoute || !options.targetRoute || !options.resolveRouteRuntime) return false;
-
-  const currentRuntime = normalizeRuntime(options.resolveRouteRuntime(options.currentRoute));
-  const targetRuntime = normalizeRuntime(options.resolveRouteRuntime(options.targetRoute));
-  return currentRuntime !== targetRuntime;
 }
 
 /**
@@ -1823,8 +1763,12 @@ export async function handleServerActionRscRequest<
       );
       if (!redirectTarget) {
         options.clearRequestContext();
+        // A fetch action's redirect is not an HTTP redirect: the client reads
+        // x-action-redirect, so the response stays 200 even without a body
+        // (Next.js action-handler.ts sets res.statusCode = 200 for every
+        // fetch-action redirect; only the MPA form path answers 303).
         return new Response(null, {
-          status: 303,
+          status: 200,
           headers: withoutRscBodyHeaders(redirectHeaders),
         });
       }
@@ -1864,31 +1808,18 @@ export async function handleServerActionRscRequest<
         targetResponse?.body?.cancel().catch(() => {});
         options.clearRequestContext();
         return new Response(null, {
-          status: 303,
+          status: 200,
           headers: withoutRscBodyHeaders(redirectHeaders),
         });
       }
 
       mergeActionRedirectTargetHeaders(redirectHeaders, targetResponse.headers);
-      const targetPathname = stripBasePath(redirectTarget.pathname, options.basePath ?? "");
-      const targetMatch = options.matchRoute(targetPathname);
-      const currentMatch = options.currentRouteMatch;
-      const redirectResponseStatus = shouldUseForwardedActionRedirectStatus({
-        actionWasForwarded,
-        currentPathname: options.cleanPathname,
-        currentRoute: currentMatch?.route ?? null,
-        resolveRouteRuntime: options.resolveRouteRuntime,
-        targetPathname,
-        targetRoute: targetMatch?.route ?? null,
-      })
-        ? 200
-        : 303;
 
       return markStreamedActionRedirectResponse(
         markAppRscResponseConfigHeadersApplied(
           createServerActionRscResponse(
             targetResponse.body,
-            { status: redirectResponseStatus, headers: redirectHeaders },
+            { status: 200, headers: redirectHeaders },
             options.clearRequestContext,
           ),
         ),

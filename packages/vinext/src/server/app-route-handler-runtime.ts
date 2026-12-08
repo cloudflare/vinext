@@ -504,6 +504,26 @@ export function createTrackedAppRouteRequest(
         ? Reflect.get(nextRequest, "cf", nextRequest)
         : sourceCfMetadata;
     const hasCfMetadata = sourceCfAccessor !== undefined || rawCfMetadata !== undefined;
+    if (requestMode === "force-dynamic") {
+      // Next.js hands a `force-dynamic` handler the NextRequest itself, not
+      // proxyNextRequest(): nothing is tracked, since the route never caches.
+      // Ported from packages/next/src/server/route-modules/app-route/module.ts.
+      if (
+        hasCfMetadata &&
+        Reflect.get(nextRequest, "cf", nextRequest) === undefined &&
+        Reflect.getOwnPropertyDescriptor(nextRequest, "cf")?.configurable !== false
+      ) {
+        // Keep the Workers metadata a rebuilt NextRequest would drop.
+        Object.defineProperty(nextRequest, "cf", {
+          configurable: true,
+          enumerable: sourceCfDescriptor?.enumerable ?? false,
+          ...(sourceCfAccessor
+            ? { get: () => Reflect.apply(sourceCfAccessor, requestWithOverrides, []) }
+            : { value: rawCfMetadata, writable: false }),
+        });
+      }
+      return nextRequest;
+    }
     const originalCfDescriptor =
       sourceCfDescriptor ?? Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
     const accessCf = <T>(read: () => T, forceStaticValue: T): T => {

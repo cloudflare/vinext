@@ -18,6 +18,7 @@ import {
   toLinkPrefetchRoutes,
 } from "../packages/vinext/src/entries/app-browser-entry.js";
 import {
+  appLayoutRouteMissFiles,
   buildAppRscManifestCode,
   rootBoundaryFiles,
   rootBoundaryRouteFiles,
@@ -1852,6 +1853,12 @@ describe("App Router generated manifest construction", () => {
       "/tmp/test/app/layout.tsx",
       "/tmp/test/app/not-found.tsx",
     ]);
+    // A route miss renders these at any URL, so their server actions are
+    // owned everywhere, as in Next.js's /_not-found entry.
+    expect(appLayoutRouteMissFiles(routes)).toEqual([
+      "/tmp/test/app/layout.tsx",
+      "/tmp/test/app/not-found.tsx",
+    ]);
     expect(manifest.rootLayoutVars).toHaveLength(1);
     expect(imports).toContain(
       `import * as ${manifest.rootLayoutVars[0]} from "/tmp/test/app/layout.tsx";`,
@@ -1912,6 +1919,8 @@ describe("App Router generated manifest construction", () => {
     ]);
     // Nor does any render load a route group's boundaries outside its routes.
     expect(rootBoundaryFiles(routes)).toEqual([]);
+    // Without app/layout, app/not-found alone owns route-miss actions.
+    expect(appLayoutRouteMissFiles(routes)).toEqual([]);
   });
 
   it("renders app/not-found in an app with only route handlers, also below a nearer not-found", () => {

@@ -139,28 +139,27 @@ function setCookieNameValue(setCookie: string): { name: string; value: string } 
   return { name, value };
 }
 
+// Middleware replaces the parsed cookie map instead of mutating it, so a
+// `cookies()` value read before the override keeps its snapshot, as in Next.js,
+// where `cookies()` stays a parsed snapshot while `headers()` is a live view.
 function rebuildCookiesFromHeader(ctx: HeadersContext, cookieHeader: string | null): void {
-  ctx.cookies.clear();
-  if (cookieHeader === null) return;
-
-  const nextCookies = parseEdgeRequestCookieHeader(cookieHeader);
-  for (const [name, value] of nextCookies) {
-    ctx.cookies.set(name, value);
-  }
+  ctx.cookies = cookieHeader === null ? new Map() : parseEdgeRequestCookieHeader(cookieHeader);
 }
 
 function mergeMiddlewareSetCookies(ctx: HeadersContext, rawHeader: string | null): boolean {
   if (rawHeader === null) return false;
 
-  let merged = false;
+  let nextCookies: Map<string, string> | null = null;
   for (const setCookie of splitMiddlewareSetCookieHeader(rawHeader)) {
     const entry = setCookieNameValue(setCookie);
     if (!entry) continue;
-    ctx.cookies.set(entry.name, entry.value);
-    merged = true;
+    nextCookies ??= new Map(ctx.cookies);
+    nextCookies.set(entry.name, entry.value);
   }
 
-  return merged;
+  if (!nextCookies) return false;
+  ctx.cookies = nextCookies;
+  return true;
 }
 
 /**
@@ -530,15 +529,13 @@ export function runWithHeadersContext<T>(
  * resulting request header set to the live `HeadersContext`. When an override
  * list is present, omitted headers are deleted as part of the rebuild.
  *
- * Cached `readonlyHeaders` and `readonlyCookies` snapshots on the
- * HeadersContext must be invalidated whenever this function rebuilds the
- * underlying `headers`/`cookies`. Otherwise a middleware that reads
- * `headers()` (or `cookies()`) before returning a request-header override —
- * for example `@clerk/nextjs`, whose `clerkClient()` reads `headers()` via
- * `buildRequestLike()` during middleware execution — primes a sealed snapshot
- * built from the *pre*-override request, and any subsequent `headers()` call
- * from a Server Component would return that stale snapshot instead of the
- * middleware-modified view.
+ * The `headers()` view reads through `ctx.headers`, so replacing it here keeps
+ * an existing view live across the override: a middleware that read
+ * `headers()` first (for example `@clerk/nextjs`, whose `clerkClient()` reads
+ * it via `buildRequestLike()`) and a Server Component that reads it later both
+ * see the overridden headers. `cookies()` intentionally stays a parsed
+ * snapshot, so its cached wrappers are invalidated when the Cookie header
+ * changes.
  */
 export function applyMiddlewareRequestHeaders(middlewareResponseHeaders: Headers): void {
   const state = _getState();
@@ -556,10 +553,6 @@ export function applyMiddlewareRequestHeaders(middlewareResponseHeaders: Headers
 
   if (nextHeaders) {
     ctx.headers = nextHeaders;
-    // Invalidate any sealed snapshot of the pre-override headers. A middleware
-    // that read `headers()` before returning the override (e.g. clerkMiddleware)
-    // would otherwise leak the pre-override view into the Server Component.
-    ctx.readonlyHeaders = undefined;
     const nextCookieHeader = nextHeaders.get("cookie");
     if (previousCookieHeader !== nextCookieHeader) {
       rebuildCookiesFromHeader(ctx, nextCookieHeader);
@@ -576,6 +569,44 @@ export function applyMiddlewareRequestHeaders(middlewareResponseHeaders: Headers
 
 /** Methods on `Headers` that mutate state. Hoisted to module scope — static. */
 const _HEADERS_MUTATING_METHODS = new Set(["set", "delete", "append"]);
+
+/**
+ * Internal request headers that stay on the request for framework plumbing but
+ * are hidden from userland `headers()`. Lowercased, as the view matches them.
+ * Ported from Next.js: packages/next/src/server/async-storage/request-store.ts
+ * (`HIDDEN_REQUEST_HEADERS`).
+ */
+const _HIDDEN_REQUEST_HEADERS: ReadonlySet<string> = new Set(
+  [...FLIGHT_HEADERS, NEXT_REQUEST_ID_HEADER, NEXT_HTML_REQUEST_ID_HEADER].map((header) =>
+    header.toLowerCase(),
+  ),
+);
+
+/**
+ * Run middleware with `headers()` reading through the `NextRequest` it was
+ * handed, so the writes middleware makes to `request.headers` show up in
+ * `headers()`, including through a view it read before writing. Next.js builds
+ * the Proxy's request store from that `NextRequest` itself
+ * (packages/next/src/server/web/adapter.ts, `createRequestStoreForAPI`). The
+ * request context keeps its own headers afterwards: those writes reach the
+ * render only through `NextResponse.next({ request: { headers } })`.
+ */
+export async function runWithMiddlewareRequestHeaders<T>(
+  requestHeaders: Headers,
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  const ctx = _getState().headersContext;
+  if (!ctx) return await fn();
+  const contextHeaders = ctx.headers;
+  ctx.headers = requestHeaders;
+  try {
+    return await fn();
+  } finally {
+    // Middleware may have applied a request-header override meanwhile; only
+    // undo the swap made here.
+    if (ctx.headers === requestHeaders) ctx.headers = contextHeaders;
+  }
+}
 
 class ReadonlyHeadersError extends Error {
   constructor() {
@@ -625,10 +656,13 @@ function _decorateRequestApiPromise<T extends object>(
       return Array.from(new Set([...Reflect.ownKeys(promiseTarget), ...Reflect.ownKeys(target)]));
     },
     getOwnPropertyDescriptor(promiseTarget, prop) {
-      return (
-        Reflect.getOwnPropertyDescriptor(promiseTarget, prop) ??
-        Reflect.getOwnPropertyDescriptor(target, prop)
-      );
+      const own = Reflect.getOwnPropertyDescriptor(promiseTarget, prop);
+      if (own) return own;
+      const borrowed = Reflect.getOwnPropertyDescriptor(target, prop);
+      // A proxy may only report a property non-configurable when its own
+      // target has it so (the inspect hook of a sealed headers view does), so
+      // a property read through from the request API is configurable here.
+      return borrowed ? { ...borrowed, configurable: true } : undefined;
     },
   });
 }
@@ -696,20 +730,90 @@ function _decorateSuspendingRequestApiPromise<T extends object>(
   });
 }
 
-function _sealHeaders(headers: Headers): Headers {
-  return new Proxy(
-    headersProxyTarget(() => headers),
-    {
-      get(_target, prop) {
-        if (typeof prop === "string" && _HEADERS_MUTATING_METHODS.has(prop)) {
-          throw new ReadonlyHeadersError();
-        }
+type SealedHeaderMethods = Pick<
+  Headers,
+  | "get"
+  | "has"
+  | "getSetCookie"
+  | "keys"
+  | "values"
+  | "entries"
+  | "forEach"
+  | typeof Symbol.iterator
+>;
 
-        const value = Reflect.get(headers, prop, headers);
-        return typeof value === "function" ? value.bind(headers) : value;
-      },
+/**
+ * The read methods of the `headers()` view: each reads the current source and
+ * hides the internal names, so the view never copies the request headers and
+ * never deletes from them. Ported from Next.js `HeadersAdapter.seal`
+ * (packages/next/src/server/web/spec-extension/adapters/headers.ts).
+ */
+function _createHidingHeaderMethods(
+  getSource: () => Headers,
+  sealed: Headers,
+  isHidden: (name: string) => boolean,
+): SealedHeaderMethods {
+  function* entries(): HeadersIterator<[string, string]> {
+    for (const entry of getSource().entries()) {
+      if (!isHidden(entry[0])) yield entry;
+    }
+  }
+
+  return {
+    entries,
+    [Symbol.iterator]: entries,
+    get: (name) => (isHidden(name) ? null : getSource().get(name)),
+    has: (name) => (isHidden(name) ? false : getSource().has(name)),
+    getSetCookie: () => (isHidden("set-cookie") ? [] : getSource().getSetCookie()),
+    *keys(): HeadersIterator<string> {
+      for (const [name] of entries()) yield name;
     },
-  );
+    *values(): HeadersIterator<string> {
+      for (const [, value] of entries()) yield value;
+    },
+    forEach(callbackfn, thisArg) {
+      for (const [name, value] of entries()) {
+        callbackfn.call(thisArg, value, name, sealed);
+      }
+    },
+  };
+}
+
+/**
+ * A read-only, live view of the request headers `getSource()` returns, with
+ * `hidden` names filtered on every read. Next.js restored this live view so
+ * writes Proxy makes after the first `headers()` call stay visible
+ * (vercel/next.js#97166).
+ */
+function _sealHeaders(getSource: () => Headers, hidden: ReadonlySet<string>): Headers {
+  const isHidden = (name: string): boolean => hidden.has(String(name).toLowerCase());
+  let methods: SealedHeaderMethods;
+  const sealed = new Proxy(headersProxyTarget(getSource), {
+    get(_target, prop) {
+      if (typeof prop === "string" && _HEADERS_MUTATING_METHODS.has(prop)) {
+        throw new ReadonlyHeadersError();
+      }
+
+      switch (prop) {
+        case Symbol.iterator:
+          return methods[Symbol.iterator];
+        case "get":
+        case "has":
+        case "getSetCookie":
+        case "keys":
+        case "values":
+        case "entries":
+        case "forEach":
+          return methods[prop];
+      }
+
+      const source = getSource();
+      const value = Reflect.get(source, prop, source);
+      return typeof value === "function" ? value.bind(source) : value;
+    },
+  });
+  methods = _createHidingHeaderMethods(getSource, sealed, isHidden);
+  return sealed;
 }
 
 function _wrapMutableCookies(cookies: RequestCookies): RequestCookies {
@@ -769,13 +873,11 @@ function _getReadonlyCookies(ctx: HeadersContext): RequestCookies {
 
 function _getReadonlyHeaders(ctx: HeadersContext): Headers {
   if (!ctx.readonlyHeaders) {
-    const cleaned = new Headers(ctx.headers);
-    for (const header of FLIGHT_HEADERS) {
-      cleaned.delete(header);
-    }
-    cleaned.delete(NEXT_REQUEST_ID_HEADER);
-    cleaned.delete(NEXT_HTML_REQUEST_ID_HEADER);
-    ctx.readonlyHeaders = _sealHeaders(cleaned);
+    // Read through `ctx.headers` on every access instead of copying it, so
+    // the view stays live across middleware writes and request-header
+    // overrides, as Next.js's `getHeaders()` does
+    // (packages/next/src/server/async-storage/request-store.ts).
+    ctx.readonlyHeaders = _sealHeaders(() => ctx.headers, _HIDDEN_REQUEST_HEADERS);
   }
 
   return ctx.readonlyHeaders;
@@ -859,6 +961,9 @@ export function headersContextFromRequest(
     headers: headersProxy,
     get cookies(): Map<string, string> {
       return getCookies();
+    },
+    set cookies(value: Map<string, string>) {
+      _cookies = value;
     },
     draftModeSecret: options?.draftModeSecret,
   } satisfies HeadersContext;

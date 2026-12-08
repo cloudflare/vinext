@@ -2223,7 +2223,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,

@@ -246,6 +246,7 @@ import {
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { isNonHtmlSecFetchDest } from "./non-html-sec-fetch-dest.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type RequestContext = ReturnType<typeof requestContextFromRequest>;
@@ -256,6 +257,9 @@ type StaticParamsMap = AppPrerenderStaticParamsMap;
 type RootParamNamesMap = AppPrerenderRootParamNamesMap;
 
 type AppRscMiddlewareContext = AppMiddlewareContext;
+
+/** Redirect statuses an interception source authorization may follow once. */
+const FOLLOWABLE_SOURCE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Decode an interception context to the canonical source pathname it names.
@@ -2317,103 +2321,228 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // The request headers source middleware left, which the source's config
     // rewrites match as they would a direct request's.
     let sourceRulesHeadersContext: ReturnType<typeof headersContextFromRequest> | null = null;
+    // The source the client claimed before a followed source middleware
+    // redirect: the redirect target must resolve back to exactly this route and
+    // params.
+    let sourceRedirectClaimedMatch: typeof interceptionSourceMatch | null = null;
     if (runMiddleware && !droppedSource) {
-      const sourceUrl = new URL(userlandRequest.url);
-      sourceUrl.search = new URL(resolvedUrl, url).search;
-      // Source middleware must see the URL a direct request to the source
-      // carries: the raw, still-encoded context, under the basePath the
-      // target's rewrites resolved to.
-      const sourceUrlPathname = resolvedPathnameHasBasePath
-        ? restoreBasePath(sourceRequestPathname, options.basePath)
-        : sourceRequestPathname;
-      sourceUrl.pathname = sourceUrlPathname;
-      if (sourceUrl.pathname !== sourceUrlPathname) {
+      // Runs source middleware as a direct request to `rawSourcePathname`
+      // would see it. Returns null when that pathname cannot be carried by a
+      // request URL.
+      const runSourceMiddleware = async (
+        rawSourcePathname: string,
+        decodedSourcePathname: string,
+      ): Promise<{
+        headersContext: ReturnType<typeof headersContextFromRequest>;
+        result: ApplyAppMiddlewareResult;
+        url: URL;
+      } | null> => {
+        const sourceUrl = new URL(userlandRequest.url);
+        sourceUrl.search = new URL(resolvedUrl, url).search;
+        // Source middleware must see the URL a direct request to the source
+        // carries: the raw, still-encoded context, under the basePath the
+        // target's rewrites resolved to.
+        const sourceUrlPathname = resolvedPathnameHasBasePath
+          ? restoreBasePath(rawSourcePathname, options.basePath)
+          : rawSourcePathname;
+        sourceUrl.pathname = sourceUrlPathname;
+        if (sourceUrl.pathname !== sourceUrlPathname) return null;
+        // Clone before rebuilding the URL so runtimes that transfer Request bodies
+        // cannot disturb the original Server Action branch. Release the temporary
+        // clone when reconstruction leaves it readable.
+        const sourceRequest = userlandRequest.body ? userlandRequest.clone() : userlandRequest;
+        const sourceMiddlewareRequest = cloneRequestWithUrl(sourceRequest, sourceUrl.href);
+        // Hybrid dev attaches the target route's middleware result so the RSC
+        // entry does not execute it twice. This is a distinct source route and
+        // must run middleware itself rather than replaying the target's decision.
+        sourceMiddlewareRequest.headers.delete(VINEXT_MW_CTX_HEADER);
+        // Strip Flight headers on this owned branch before applyAppMiddleware so
+        // it does not need another body tee solely to hide transport metadata.
+        // Source middleware sees the client's own headers, as a direct request to
+        // the source carries them, never what the target's middleware set.
+        for (const header of FLIGHT_HEADERS) sourceMiddlewareRequest.headers.delete(header);
+        const sourceMiddlewareContext: AppRscMiddlewareContext = {
+          headers: null,
+          requestHeaders: null,
+          status: null,
+        };
+        const sourceHeadersContext = headersContextFromRequest(sourceMiddlewareRequest, {
+          draftModeSecret: options.draftModeSecret,
+        });
+        // Keep source authorization in a child request context. In particular,
+        // NextResponse.next({ request: { headers } }) mutates the live headers
+        // context; allowing those overrides to escape would make the target render
+        // observe headers from a different route. Next.js renders the intercepted
+        // tree under the target's request alone.
+        let result: ApplyAppMiddlewareResult;
+        try {
+          result = await runWithHeadersContext(sourceHeadersContext, () =>
+            runMiddleware({
+              cleanPathname: decodedSourcePathname,
+              // Deliberately not the request's `middlewareContext`. This run decides
+              // whether the source route may render; it does not contribute headers
+              // or status to the target's response, which belongs to another route.
+              context: sourceMiddlewareContext,
+              externalRewriteRequest: request,
+              hadBasePath: resolvedPathnameHasBasePath,
+              isDataRequest: isMiddlewareDataRequest,
+              // The request discards whatever the middleware of a /_not-found
+              // source or of one without the slot answers, so it must not fetch
+              // an external rewrite for either.
+              proxyExternalRewrite: !isRouteMissSource && !rawSourceLacksSlot,
+              request: sourceMiddlewareRequest,
+              // From the spelling a direct request uses: a basePath root drops
+              // its slash in `sourceUrl`, while a direct request keeps `/docs/`.
+              restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(
+                normalizePathTrailingSlash(sourceUrlPathname, options.trailingSlash ?? false),
+                options,
+              ),
+              validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
+            }),
+          );
+        } finally {
+          // Release every temporary branch owned by source authorization. Some
+          // runtimes transfer sourceRequest into sourceMiddlewareRequest; the
+          // body-state checks make the cleanup safe in both transfer and tee cases.
+          if (
+            sourceMiddlewareRequest.body &&
+            !sourceMiddlewareRequest.bodyUsed &&
+            !sourceMiddlewareRequest.body.locked
+          ) {
+            // Cancellation marks this throwaway branch as released immediately,
+            // but its promise may not settle until another tee branch finishes.
+            // Do not delay Server Action dispatch on a streaming request body.
+            void sourceMiddlewareRequest.body.cancel().catch(() => {});
+          }
+          if (
+            sourceRequest !== userlandRequest &&
+            sourceRequest.body &&
+            !sourceRequest.bodyUsed &&
+            !sourceRequest.body.locked
+          ) {
+            void sourceRequest.body.cancel().catch(() => {});
+          }
+        }
+        if (!dispatchResponseStage && result.pathnameEligible) {
+          markRouteCacheabilityDynamic(
+            result.matched
+              ? "middleware matched this request"
+              : "middleware is eligible for this pathname",
+          );
+        }
+        return { headersContext: sourceHeadersContext, result, url: sourceUrl };
+      };
+      // The client names a source by its matched route path when the public URL
+      // does not fit the source pattern (an unprefixed default locale: `/tips`
+      // renders `/[locale]/tips`, so it sends `/ja/tips`), as Next.js sends
+      // `Next-Url` from its router tree. Middleware that serves that locale
+      // unprefixed redirects the internal spelling back to `/tips`. Next.js
+      // never runs middleware for the source (its interception is a
+      // header-gated config rewrite, lib/generate-interception-routes-rewrites.ts),
+      // so the redirect never reaches it. Follow one such redirect and
+      // authorize its target as a direct request to it, as #3654 requires.
+      //
+      // Returns the source context the redirect names when it may be followed:
+      // middleware's own same-origin redirect that keeps the basePath, sets no
+      // cookie (following drops the response, and the cookie with it), keeps a
+      // non-GET method only as 307/308 does, and names a pathname the client
+      // could send as its context. Otherwise null, and the redirect answers.
+      // The query it names is not followed: the target is authorized with the
+      // claimed source's query, the one the source renders with.
+      const followableSourceRedirect = (
+        result: Extract<ApplyAppMiddlewareResult, { kind: "response" }>,
+        sourceUrl: URL,
+      ): string | null => {
+        // An external rewrite's 3xx is the upstream's answer, not middleware's.
+        if (result.externalRewrite) return null;
+        const { response } = result;
+        if (!FOLLOWABLE_SOURCE_REDIRECT_STATUSES.has(response.status)) return null;
+        if (
+          request.method !== "GET" &&
+          request.method !== "HEAD" &&
+          response.status !== 307 &&
+          response.status !== 308
+        ) {
+          return null;
+        }
+        if (response.headers.has("set-cookie")) return null;
+        const location = response.headers.get("location");
+        if (location === null) return null;
+        let target: URL;
+        try {
+          target = new URL(location, sourceUrl);
+        } catch {
+          return null;
+        }
+        if (target.origin !== sourceUrl.origin) return null;
+        let pathname = target.pathname;
+        if (resolvedPathnameHasBasePath && options.basePath) {
+          if (!hasBasePath(pathname, options.basePath)) return null;
+          pathname = stripBasePath(pathname, options.basePath);
+        }
+        return isValidInterceptionSourceContext(pathname) ? pathname : null;
+      };
+      const sourceRun = await runSourceMiddleware(
+        sourceRequestPathname,
+        decodedSourceRequestPathname,
+      );
+      if (sourceRun === null) {
         options.clearRequestContext();
         setInterceptionResponseUncacheable(true);
         return badRequestResponse();
       }
-      // Clone before rebuilding the URL so runtimes that transfer Request bodies
-      // cannot disturb the original Server Action branch. Release the temporary
-      // clone when reconstruction leaves it readable.
-      const sourceRequest = userlandRequest.body ? userlandRequest.clone() : userlandRequest;
-      const sourceMiddlewareRequest = cloneRequestWithUrl(sourceRequest, sourceUrl.href);
-      // Hybrid dev attaches the target route's middleware result so the RSC
-      // entry does not execute it twice. This is a distinct source route and
-      // must run middleware itself rather than replaying the target's decision.
-      sourceMiddlewareRequest.headers.delete(VINEXT_MW_CTX_HEADER);
-      // Strip Flight headers on this owned branch before applyAppMiddleware so
-      // it does not need another body tee solely to hide transport metadata.
-      // Source middleware sees the client's own headers, as a direct request to
-      // the source carries them, never what the target's middleware set.
-      for (const header of FLIGHT_HEADERS) sourceMiddlewareRequest.headers.delete(header);
-      const sourceMiddlewareContext: AppRscMiddlewareContext = {
-        headers: null,
-        requestHeaders: null,
-        status: null,
-      };
-      const sourceHeadersContext = headersContextFromRequest(sourceMiddlewareRequest, {
-        draftModeSecret: options.draftModeSecret,
-      });
-      // Keep source authorization in a child request context. In particular,
-      // NextResponse.next({ request: { headers } }) mutates the live headers
-      // context; allowing those overrides to escape would make the target render
-      // observe headers from a different route. Next.js renders the intercepted
-      // tree under the target's request alone.
-      let sourceMiddlewareResult: ApplyAppMiddlewareResult;
-      try {
-        sourceMiddlewareResult = await runWithHeadersContext(sourceHeadersContext, () =>
-          runMiddleware({
-            cleanPathname: decodedSourceRequestPathname,
-            // Deliberately not the request's `middlewareContext`. This run decides
-            // whether the source route may render; it does not contribute headers
-            // or status to the target's response, which belongs to another route.
-            context: sourceMiddlewareContext,
-            externalRewriteRequest: request,
-            hadBasePath: resolvedPathnameHasBasePath,
-            isDataRequest: isMiddlewareDataRequest,
-            // The request discards whatever the middleware of a /_not-found
-            // source or of one without the slot answers, so it must not fetch
-            // an external rewrite for either.
-            proxyExternalRewrite: !isRouteMissSource && !rawSourceLacksSlot,
-            request: sourceMiddlewareRequest,
-            // From the spelling a direct request uses: a basePath root drops
-            // its slash in `sourceUrl`, while a direct request keeps `/docs/`.
-            restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(
-              normalizePathTrailingSlash(sourceUrlPathname, options.trailingSlash ?? false),
-              options,
-            ),
-            validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
-          }),
-        );
-      } finally {
-        // Release every temporary branch owned by source authorization. Some
-        // runtimes transfer sourceRequest into sourceMiddlewareRequest; the
-        // body-state checks make the cleanup safe in both transfer and tee cases.
-        if (
-          sourceMiddlewareRequest.body &&
-          !sourceMiddlewareRequest.bodyUsed &&
-          !sourceMiddlewareRequest.body.locked
-        ) {
-          // Cancellation marks this throwaway branch as released immediately,
-          // but its promise may not settle until another tee branch finishes.
-          // Do not delay Server Action dispatch on a streaming request body.
-          void sourceMiddlewareRequest.body.cancel().catch(() => {});
+      let sourceMiddlewareResult = sourceRun.result;
+      let sourceHeadersContext = sourceRun.headersContext;
+      let sourceUrl = sourceRun.url;
+      if (sourceMiddlewareResult.kind === "response" && !dropsRefusedSource()) {
+        const redirectedPathname = followableSourceRedirect(sourceMiddlewareResult, sourceUrl);
+        if (redirectedPathname !== null) {
+          void sourceMiddlewareResult.response.body?.cancel().catch(() => {});
+          // The target must already be canonical and must not be redirected by
+          // next.config, as a direct request to it would be: only one redirect
+          // is followed.
+          const redirectedRun =
+            (options.skipTrailingSlashRedirect ||
+              normalizeTrailingSlashPathname(redirectedPathname, options.trailingSlash) === null) &&
+            !configMatchers?.matchRedirect(
+              matchPathname(redirectedPathname),
+              options.configRedirects,
+              // The request the followed run carries: the target's headers and
+              // resolved query after its middleware, as a direct request to the
+              // redirect target would match them.
+              requestContextForResolvedUrl(
+                buildPostMwRequestContext(userlandRequest),
+                resolvedUrl,
+                url,
+              ),
+              currentBasePathState(),
+              dispatchResponseStage ? undefined : markConditionalRedirectCacheability,
+            )
+              ? await runSourceMiddleware(
+                  redirectedPathname,
+                  decodeInterceptionSourcePathname(redirectedPathname),
+                )
+              : null;
+          // A target that needs a further redirect, or that middleware answers
+          // itself, authorizes nothing: fail closed, as for a config-redirected
+          // source.
+          if (redirectedRun === null || redirectedRun.result.kind !== "continue") {
+            if (redirectedRun?.result.kind === "response") {
+              void redirectedRun.result.response.body?.cancel().catch(() => {});
+            }
+            options.clearRequestContext();
+            return notFoundResponse();
+          }
+          sourceRedirectClaimedMatch = interceptionSourceMatch;
+          sourceMiddlewareResult = redirectedRun.result;
+          sourceHeadersContext = redirectedRun.headersContext;
+          sourceUrl = redirectedRun.url;
+          // The source's rules now start at the redirect target, and the route
+          // they reach must be proven to be the claimed one below.
+          sourceRulesPathname = redirectedPathname;
+          sourceRulesResolvedUrl = redirectedPathname + sourceUrl.search;
+          didRewriteSource = true;
         }
-        if (
-          sourceRequest !== userlandRequest &&
-          sourceRequest.body &&
-          !sourceRequest.bodyUsed &&
-          !sourceRequest.body.locked
-        ) {
-          void sourceRequest.body.cancel().catch(() => {});
-        }
-      }
-      if (!dispatchResponseStage && sourceMiddlewareResult.pathnameEligible) {
-        markRouteCacheabilityDynamic(
-          sourceMiddlewareResult.matched
-            ? "middleware matched this request"
-            : "middleware is eligible for this pathname",
-        );
       }
       if (sourceMiddlewareResult.kind === "externalRewrite") {
         // Reported only for a source the request drops when middleware answers.
@@ -2591,11 +2720,24 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             new URL(resolvedUrl, url).searchParams.toString()
         );
       };
-      const mayInterceptSource = await mayInterceptRewrittenSource();
+      // A followed redirect must lead back to the exact route and params the
+      // client claimed; reaching another source (another locale, say) would
+      // let the redirect pick the interception context.
+      const mayInterceptSource =
+        (await mayInterceptRewrittenSource()) &&
+        (sourceRedirectClaimedMatch === null ||
+          (interceptionSourceMatch !== null &&
+            isSameInterceptionSource(sourceRedirectClaimedMatch, {
+              params: interceptionSourceMatch.authorizationParams ?? interceptionSourceMatch.params,
+              route: interceptionSourceMatch.authorizationRoute ?? interceptionSourceMatch.route,
+            })));
       // A source a rule proxies elsewhere never renders here, so the request
       // renders the target directly, as for a page without the intercept.
       if (didRewriteSourceExternally) rewroteToNonInterceptingSource = true;
-      if (!mayInterceptSource && !dropsRefusedSource()) {
+      // A followed redirect stands for the source the client claimed, so a
+      // target that is no longer that source is refused rather than dropped
+      // to a direct render of the target.
+      if (!mayInterceptSource && (sourceRedirectClaimedMatch !== null || !dropsRefusedSource())) {
         options.clearRequestContext();
         return notFoundResponse();
       }
@@ -3413,6 +3555,24 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     };
 
     if (!match) {
+      // A subresource request (an <img>, a font, a manifest...) can never show
+      // HTML, so an unknown path answers a plain-text 404 instead of rendering
+      // the not-found route and its layouts. `document`, `iframe` and `empty`
+      // (fetch/XHR, RSC) destinations still render it. Matches Next.js:
+      // packages/next/src/server/lib/router-server.ts and
+      // build/templates/app-page-runtime.ts (`isNonHtmlSecFetchDest`).
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        isNonHtmlSecFetchDest(request.headers.get("sec-fetch-dest"))
+      ) {
+        options.clearRequestContext();
+        const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
+        mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+        return withUnmatchedRouteCacheControl(
+          new Response(request.method === "HEAD" ? null : "Not Found", { status: 404, headers }),
+        );
+      }
+
       // Dev-only favicon short-circuit: browsers auto-request /favicon.ico on
       // every page load. Don't compile/render the not-found page for it.
       // Check `canonicalPathname` (the original browser-requested URL) so a

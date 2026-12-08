@@ -31,7 +31,10 @@ describe("metadata routes integration (App Router)", () => {
 
   beforeAll(async () => {
     ({ server, baseUrl } = await startFixtureServer(APP_FIXTURE_DIR, { appRouter: true }));
-  });
+    // The first request compiles the app-basic RSC graph, which takes 15-35 s
+    // on a loaded machine; pay it here so it doesn't time out the first test.
+    await (await fetch(`${baseUrl}/robots.txt`)).text();
+  }, 120_000);
 
   afterAll(async () => {
     await server.close();
@@ -485,6 +488,27 @@ describe("metadata routes integration (App Router)", () => {
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text).toBe("og:my-post");
+  });
+
+  // Ported from cloudflare/vinext#3794 and #3800 (james-elicx). Next.js
+  // compiles metadata files into Route Handlers (app-route/module.ts).
+  it("returns 404 when a dynamic opengraph-image calls notFound()", async () => {
+    const res = await fetch(`${baseUrl}/blog/missing/opengraph-image`);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe("");
+  });
+
+  it("redirects when a dynamic opengraph-image calls redirect()", async () => {
+    const res = await fetch(`${baseUrl}/blog/moved/opengraph-image`, { redirect: "manual" });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toBe("/blog/hello-world/opengraph-image");
+  });
+
+  it("sends cookies set by a dynamic opengraph-image", async () => {
+    const res = await fetch(`${baseUrl}/blog/cookie/opengraph-image`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("og:cookie");
+    expect(res.headers.getSetCookie()).toEqual(["og-visited=cookie; Path=/"]);
   });
 
   // Next.js matches static segments before [param] (getSortedRoutes), so a

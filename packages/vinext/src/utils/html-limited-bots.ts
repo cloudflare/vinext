@@ -13,9 +13,10 @@
 // Next.js's list predates Meta's UA migration and still only carries the
 // legacy `facebookexternalhit`. Users can still override via the
 // `htmlLimitedBots` config, which replaces this default entirely.
-// The leading token boundary keeps the broad `*-Google` contract without
-// retrying the greedy token match at every character of a non-matching UA.
-const HTML_LIMITED_BOT_UA_RE_STRING = String.raw`(?:^|[^\w-])[\w-]+-Google|Google-[\w-]+|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|meta-externalagent|meta-externalfetcher|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight`;
+// The unanchored single-character `[\w-]-Google` / `Google-[\w-]` still match
+// every crawler with a `-Google` suffix or `Google-` prefix, without a greedy
+// token scan (Next.js: vercel/next.js#100604).
+const HTML_LIMITED_BOT_UA_RE_STRING = String.raw`[\w-]-Google|Google-[\w-]|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|meta-externalagent|meta-externalfetcher|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight`;
 
 // Headless browser bot (executes JS). Mirrors Next.js
 // `HEADLESS_BROWSER_BOT_UA_RE` in
@@ -23,6 +24,29 @@ const HTML_LIMITED_BOT_UA_RE_STRING = String.raw`(?:^|[^\w-])[\w-]+-Google|Googl
 // Matches "Googlebot" but NOT "Mediapartners-Google" / "AdsBot-Google" /
 // other Google crawlers, which are covered by the HTML-limited list.
 const HEADLESS_BROWSER_BOT_UA_RE = /Googlebot(?!-)|Googlebot$/i;
+
+// No real User-Agent comes near this length; skipping the bot regexes for a
+// longer one bounds the work done on attacker-controlled input, including a
+// possibly expensive configured `htmlLimitedBots` pattern. An oversized UA is
+// treated as a non-bot. Ported from Next.js
+// packages/next/src/shared/lib/router/utils/is-bot.ts (vercel/next.js#100604,
+// after 16.4.6).
+export const MAX_USER_AGENT_LENGTH = 1024;
+
+let didWarnOversizedUserAgent = false;
+
+export function isOversizedUserAgent(userAgent: string): boolean {
+  if (userAgent.length <= MAX_USER_AGENT_LENGTH) return false;
+  // As in Next.js: warn once (in every mode) so the skip stays observable
+  // without logging per request.
+  if (!didWarnOversizedUserAgent) {
+    didWarnOversizedUserAgent = true;
+    console.warn(
+      `Received a User-Agent string longer than ${MAX_USER_AGENT_LENGTH} bytes. Skipping bot detection for this request.`,
+    );
+  }
+  return true;
+}
 
 const htmlLimitedBotRegexCache = new Map<string, RegExp>();
 
@@ -53,7 +77,7 @@ export function getHtmlLimitedBotRegex(htmlLimitedBots: string | undefined): Reg
  * to both streaming metadata gating and bot-aware fallback rendering.
  */
 export function isBotUserAgent(userAgent: string, htmlLimitedBots?: string): boolean {
-  if (!userAgent) return false;
+  if (!userAgent || isOversizedUserAgent(userAgent)) return false;
   if (HEADLESS_BROWSER_BOT_UA_RE.test(userAgent)) return true;
   return getHtmlLimitedBotRegex(htmlLimitedBots).test(userAgent);
 }

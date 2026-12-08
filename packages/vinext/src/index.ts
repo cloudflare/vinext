@@ -102,6 +102,7 @@ import {
 } from "./entries/app-rsc-entry.js";
 import {
   appDirectoryNotFoundPath,
+  appLayoutRouteMissFiles,
   rootBoundaryFiles,
   rootBoundaryRouteFiles,
 } from "./entries/app-rsc-manifest.js";
@@ -242,7 +243,12 @@ import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-co
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
-import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
+import {
+  getMetadataImageRouteKind,
+  invalidateMetadataFileCache,
+  scanMetadataFiles,
+  type MetadataFileRoute,
+} from "./server/metadata-routes.js";
 
 import {
   runPagesRequest,
@@ -329,6 +335,7 @@ import {
 } from "./client/instrumentation-client-inject.js";
 import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-only.js";
 import { createAppSegmentConfigValidationPlugin } from "./plugins/app-segment-config-validation.js";
+import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image-default-export.js";
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
@@ -2453,6 +2460,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     (output) => output !== undefined,
   );
   let root: string;
+  // The dynamic metadata image route files of the last metadata scan, by
+  // their path and real path, for the metadata image default export check.
+  let metadataImageRouteFiles: {
+    routes: readonly MetadataFileRoute[];
+    files: ReadonlySet<string>;
+  } | null = null;
   const projectReactViewTransitionExports = new Map<
     "default" | "react-server",
     ReadonlySet<ViewTransitionApiName>
@@ -3694,6 +3707,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         fileMatcher.isAppLayoutFile(filePath) ||
         fileMatcher.isAppDefaultFile(filePath),
       stripExtension: (filePath) => fileMatcher.stripExtension(filePath),
+    }),
+    // Next.js fails a metadata image route without a default export
+    // (vercel/next.js#102835).
+    createMetadataImageDefaultExportPlugin({
+      getRoot: () => root,
+      isMetadataImageRouteFile: (filePath) => {
+        if (!hasAppDir) return false;
+        const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
+        if (metadataImageRouteFiles?.routes !== metadataRoutes) {
+          const files = new Set<string>();
+          for (const route of metadataRoutes) {
+            if (!route.isDynamic || getMetadataImageRouteKind(route) === null) continue;
+            files.add(toSlash(route.filePath));
+            files.add(toSlash(tryRealpathSync(route.filePath) ?? route.filePath));
+          }
+          metadataImageRouteFiles = { routes: metadataRoutes, files };
+        }
+        return metadataImageRouteFiles.files.has(filePath);
+      },
     }),
     createPagesNodeExternalsPlugin({
       getRoot: () => root,
@@ -6591,6 +6623,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 // Without app/layout, every 404 without a matched route renders
                 // app/not-found, which no route may list.
                 appDirectoryNotFoundPath(routes, appNotFoundPath),
+                // With app/layout, a route miss at any URL renders it and its
+                // not-found, as Next.js's /_not-found entry does, so their
+                // actions run there instead of being forwarded to a route.
+                // With global-not-found, route misses render that instead.
+                ...(nextConfig?.globalNotFound ? [] : appLayoutRouteMissFiles(routes)),
               ].filter((path): path is string => path !== null);
               clientReferenceRoutes = this.environment.config.command === "build" ? routes : null;
               fontOwnerRoutes = routes;
@@ -10564,7 +10601,11 @@ export const loadServerActionClient = ${
           // could not hand to Nitro. Worker presets have no node_modules
           // output at all.
           const serverDir = nitro.options.output?.serverDir;
-          if (serverDir && nitro.options.node !== false && nitro.options.preset !== "nitro-prerender") {
+          if (
+            serverDir &&
+            nitro.options.node !== false &&
+            nitro.options.preset !== "nitro-prerender"
+          ) {
             writeNitroTraceIncludes = () => traceIncludes.write(serverDir);
           }
         },
@@ -10592,13 +10633,18 @@ export const loadServerActionClient = ${
         async handler(source, importer, resolveOptions) {
           if (!hasNitroPlugin || !importer) return null;
           const environmentName = this.environment?.name;
-          if (environmentName !== "rsc" && environmentName !== "ssr" && environmentName !== "nitro") {
+          if (
+            environmentName !== "rsc" &&
+            environmentName !== "ssr" &&
+            environmentName !== "nitro"
+          ) {
             return null;
           }
           const importerPath = toSlash(importer);
           const isDependencyImporter =
             importerPath.includes("/node_modules/") ||
-            (nitroBuildDir !== undefined && isPathInsideOrEqual(toSlash(nitroBuildDir), importerPath));
+            (nitroBuildDir !== undefined &&
+              isPathInsideOrEqual(toSlash(nitroBuildDir), importerPath));
           if (!isDependencyImporter) return null;
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,

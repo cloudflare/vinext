@@ -148,6 +148,25 @@ export function rootBoundaryRouteFiles(
   return [...rootRouteLayoutPaths(findRootBoundaryRoute(routes)), ...rootBoundaryFiles(routes)];
 }
 
+/**
+ * With `app/layout`, the files a route miss renders at any URL: the app
+ * directory's layout and its not-found. Next.js's /_not-found entry holds
+ * them, so their server actions run wherever a route miss renders; no route
+ * pattern names an unmatched URL. Without `app/layout`, see
+ * {@link appDirectoryNotFoundPath}.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+export function appLayoutRouteMissFiles(routes: readonly AppRoute[]): string[] {
+  if (!routes.some(hasAppDirectoryLayout)) return [];
+  const rootRoute = findRootBoundaryRoute(routes);
+  const notFoundPath = rootRouteBoundaryPath(
+    rootRoute,
+    rootRoute?.notFoundPaths,
+    rootRoute?.notFoundPath,
+  );
+  return [...rootRouteLayoutPaths(rootRoute), ...(notFoundPath ? [notFoundPath] : [])];
+}
+
 type ImportAllocator = {
   getImportVar(filePath: string): string;
   /**
