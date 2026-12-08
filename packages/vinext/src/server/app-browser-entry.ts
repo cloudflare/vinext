@@ -3514,6 +3514,15 @@ function bootstrapHydration(
     beginDocumentNavigation: () => {
       void holdRefreshesForDocumentLoad();
     },
+    holdActionRefreshes: () => {
+      discardedServerActionRefreshScheduler.markNavigationStart();
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        discardedServerActionRefreshScheduler.markNavigationSettled();
+      };
+    },
     clearNavigationCaches: clearClientNavigationCaches,
     commitHashNavigation: (href, historyUpdateMode, scroll) => {
       // Like a new navigation, a same-document history change shows that a

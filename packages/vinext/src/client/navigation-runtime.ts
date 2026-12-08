@@ -89,6 +89,11 @@ export type NavigationRuntimeFunctions = {
    * action's refresh cannot reload the current URL over it.
    */
   beginDocumentNavigation?: () => void;
+  /**
+   * Holds server action refreshes until the returned release is called, while
+   * `<Link>` decides whether its click becomes a document load.
+   */
+  holdActionRefreshes?: () => () => void;
   clearNavigationCaches?: (options?: { pingVisibleLinks?: boolean }) => void;
   commitHashNavigation?: (
     href: string,
@@ -194,6 +199,7 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
   if (!isUnknownRecord(value)) return false;
   return (
     isOptionalRuntimeFunction(Reflect.get(value, "beginDocumentNavigation")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "holdActionRefreshes")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "clearNavigationCaches")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitHashNavigation")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "navigateExternal")) &&

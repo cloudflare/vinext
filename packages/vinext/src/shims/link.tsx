@@ -111,6 +111,17 @@ function loadNavigationModule(): Promise<NavigationModule> {
   }));
 }
 
+/** Whether following an external href loads a document (http, https). */
+function isDocumentNavigationUrl(href: string): boolean {
+  if (href.startsWith("//")) return true;
+  try {
+    const { protocol } = new URL(href);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function loadHybridClientRouteOwnerModule(): Promise<HybridClientRouteOwnerModule> {
   return (hybridClientRouteOwnerModulePromise ??=
     import("./internal/hybrid-client-route-owner.js").then((module) => {
@@ -1612,7 +1623,11 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         // we have to take over because the browser's default click navigation
         // pushes to history rather than replacing the current entry.
         // See `.nextjs-ref/packages/next/src/client/link.tsx` `linkClicked`.
-        getNavigationRuntime()?.functions.beginDocumentNavigation?.();
+        // Only an http(s) URL loads a document: a mailto: or tel: link opens
+        // its handler and leaves this page alive, with no load to wait for.
+        if (isDocumentNavigationUrl(resolvedHref)) {
+          getNavigationRuntime()?.functions.beginDocumentNavigation?.();
+        }
         if (replace) {
           e.preventDefault();
           window.location.replace(resolvedHref);
@@ -1691,17 +1706,31 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // is no RSC stream to suspend on, so the soft-navigation bookkeeping
     // (`setPending`, `setLinkForCurrentNavigation`) would be a no-op at best
     // and a stale `useLinkStatus` indicator at worst.
-    const hybridOwnerModule =
-      HAS_PAGES_ROUTER && hasAppNavigationRuntime
-        ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
+    // While the owner module loads, this may still become a document load, so
+    // server action refreshes wait for the decision.
+    const releaseOwnerRefreshHold =
+      HAS_PAGES_ROUTER && hasAppNavigationRuntime && loadedHybridClientRouteOwnerModule === null
+        ? (getNavigationRuntime()?.functions.holdActionRefreshes?.() ?? null)
         : null;
-    const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath);
+    let hybridOwner: ReturnType<HybridClientRouteOwnerModule["resolveHybridClientRouteOwner"]>;
+    try {
+      const hybridOwnerModule =
+        HAS_PAGES_ROUTER && hasAppNavigationRuntime
+          ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
+          : null;
+      hybridOwner =
+        hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath) ?? null;
+    } catch (error) {
+      releaseOwnerRefreshHold?.();
+      throw error;
+    }
     if (
       HAS_PAGES_ROUTER &&
       hasAppNavigationRuntime &&
       ["pages", "document"].includes(hybridOwner ?? "")
     ) {
       getNavigationRuntime()?.functions.beginDocumentNavigation?.();
+      releaseOwnerRefreshHold?.();
       if (replace) {
         window.location.replace(absoluteFullHref);
       } else {
@@ -1709,6 +1738,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       }
       return;
     }
+    releaseOwnerRefreshHold?.();
 
     // App Router: delegate to navigateClientSide which handles scroll save,
     // hash-only changes, RSC fetch, and two-phase URL commit.
