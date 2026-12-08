@@ -244,6 +244,7 @@ import {
   validateHybridRouteConflicts,
 } from "./server/hybrid-route-priority.js";
 import { proxyExternalRequest } from "./config/config-matchers.js";
+import { collectConfigSources, compileConfigSource } from "./config/config-source.js";
 import { encodeMiddlewareRequestHeaders } from "./utils/middleware-request-headers.js";
 import {
   detectPackageManager,
@@ -3778,6 +3779,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           nextConfig = await resolveNextConfig(rawConfig, root, {
             dev: env?.command === "serve" && env?.isPreview !== true,
           });
+          // The dev server matches redirects, rewrites and headers in this
+          // process. Compile their sources now, like the generated entries
+          // do at build time, so the first request does not pay for it (#389).
+          if (env?.command === "serve" && env?.isPreview !== true) {
+            for (const source of collectConfigSources(nextConfig)) compileConfigSource(source);
+          }
 
           // Build-ID coordination across plugin instances.
           //
