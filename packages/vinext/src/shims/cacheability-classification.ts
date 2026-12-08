@@ -36,6 +36,8 @@ export type RouteCacheabilityState = {
   /** Optional admission budget override used by focused runtime tests. */
   captureBudget?: { maxBytes: number; reservedBytes: number };
   captureDeadlineAt: number;
+  /** Whether this request renders with Next.js Cache Components semantics. */
+  cacheComponents?: boolean;
   complete?: (outcome: RouteCacheabilityOutcome) => void;
   completion?: Promise<RouteCacheabilityOutcome>;
   /** Canonical framework tags most recently handed to the active CDN adapter. */
@@ -124,6 +126,17 @@ export function beginRouteCacheability(
     state.preserveResponseCachePolicy = false;
   }
   return true;
+}
+
+/** Record the route runtime's Cache Components mode for late admission checks. */
+export function setRouteCacheabilityCacheComponents(enabled: boolean): void {
+  const state = readRouteCacheabilityState();
+  if (state) state.cacheComponents = enabled;
+}
+
+/** Whether the active cacheability evaluation uses Cache Components semantics. */
+export function isRouteCacheabilityCacheComponentsEnabled(): boolean {
+  return readRouteCacheabilityState()?.cacheComponents === true;
 }
 
 /** Forget the route a dispatch began classifying when routing resumes after rejecting it. */

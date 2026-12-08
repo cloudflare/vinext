@@ -132,6 +132,55 @@ describe('"use cache" fill timeout (#1126)', () => {
   });
 });
 
+// #2996: Next.js aborts a timed fill's `timeoutAbortController` once the fill is
+// done (use-cache-wrapper.ts), so the composite signal it shares with a fallback
+// shell's render releases its listeners even when the shell never aborts.
+describe('"use cache" fill timeout cleanup (#2996)', () => {
+  it("aborts the fill's watch signal once a timed fill resolves", async () => {
+    vi.stubEnv("__VINEXT_USE_CACHE_TIMEOUT", "1");
+    const abort = vi.spyOn(AbortController.prototype, "abort");
+    try {
+      const quick = registerCachedFunction(async () => {
+        await delay(5);
+        return "done";
+      }, "use-cache-fill-timeout:cleanup-resolve");
+      await expect(runInPrerender(() => quick())).resolves.toBe("done");
+      const reasons = abort.mock.calls.map(([reason]) => reason);
+      expect(reasons).toContainEqual(
+        expect.objectContaining({
+          name: "AbortError",
+          message: 'The "use cache" fill has settled.',
+        }),
+      );
+    } finally {
+      abort.mockRestore();
+    }
+  });
+
+  it("aborts the fill's watch signal once a timed fill rejects on its own", async () => {
+    vi.stubEnv("__VINEXT_USE_CACHE_TIMEOUT", "1");
+    const abort = vi.spyOn(AbortController.prototype, "abort");
+    try {
+      const failing = registerCachedFunction(async () => {
+        await delay(5);
+        throw new Error("fill failed");
+      }, "use-cache-fill-timeout:cleanup-reject");
+      await expect(runInPrerender(() => failing())).rejects.toThrow("fill failed");
+      const reasons = abort.mock.calls.map(([reason]) => reason);
+      expect(reasons).toContainEqual(
+        expect.objectContaining({
+          name: "AbortError",
+          message: 'The "use cache" fill has settled.',
+        }),
+      );
+      // Not a timeout: a settled fill isn't recorded or reported as one.
+      expect(reasons.some((reason) => reason instanceof UseCacheTimeoutError)).toBe(false);
+    } finally {
+      abort.mockRestore();
+    }
+  });
+});
+
 function escape(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\`]/g, "\\$&");
 }

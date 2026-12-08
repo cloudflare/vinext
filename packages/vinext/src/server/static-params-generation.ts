@@ -97,6 +97,7 @@ export function runStaticParamsGeneration<T>(
     // request, not the generator.
     ctx.requestCache = new WeakMap();
     ctx._privateCache = new Map();
+    ctx._cacheInvocations = { pending: new Map(), completed: new Map() };
     ctx.headersContext = {
       headers: new Headers(),
       cookies: new Map(),

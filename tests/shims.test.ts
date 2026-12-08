@@ -6703,7 +6703,7 @@ describe("next/cache shim", () => {
     try {
       await unstable_cache(async (value: string) => value, ["x".repeat(1000)])("y".repeat(1000));
       expect(keys).toHaveLength(1);
-      expect(keys[0]).toMatch(/^unstable_cache:v4:[0-9a-f]{64}$/);
+      expect(keys[0]).toMatch(/^unstable_cache:v5:[0-9a-f]{64}$/);
     } finally {
       setCacheHandler(new MemoryCacheHandler());
     }
@@ -7246,6 +7246,79 @@ describe("next/cache shim", () => {
 
     expect(promise).toBeInstanceOf(Promise);
     await expect(promise).resolves.toBeUndefined();
+  });
+
+  // Adapted from cloudflare/vinext#3097 (@james-elicx). Ported from Next.js:
+  // test/e2e/app-dir/io/io.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/io/io.test.ts
+  it('io resolves inside actual "use cache" and unstable_cache scopes during prerender', async () => {
+    const { io, unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    setCacheHandler(new MemoryCacheHandler());
+    const controller = new AbortController();
+    const signalPrerenderBailout = vi.fn();
+    const publicCached = registerCachedFunction(async () => {
+      await io();
+      return "public-cache";
+    }, "test:io-inside-public-cache");
+    const unstableCached = unstable_cache(async () => {
+      await io();
+      return "unstable-cache";
+    }, ["io-inside-unstable-cache"]);
+
+    try {
+      await expect(
+        workUnitAsyncStorage.run(
+          {
+            type: "prerender",
+            renderSignal: controller.signal,
+            signalPrerenderBailout,
+          },
+          () => Promise.all([publicCached(), unstableCached()]),
+        ),
+      ).resolves.toEqual(["public-cache", "unstable-cache"]);
+      expect(signalPrerenderBailout).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      setCacheHandler(new MemoryCacheHandler());
+    }
+  });
+
+  it("io tells a cacheability probe's owner before hanging, and not a build prerender", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const callIo = (signalPrerenderBailout: (expression: string) => void) => {
+      const controller = new AbortController();
+      const promise = workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: controller.signal, signalPrerenderBailout },
+        io,
+      );
+      controller.abort();
+      return promise.catch(() => {});
+    };
+
+    const buildBailout = vi.fn();
+    await callIo(buildBailout);
+    expect(buildBailout).not.toHaveBeenCalled();
+
+    const probeBailout = vi.fn();
+    const context = {
+      waitUntil() {},
+      [CACHEABILITY_REQUEST_STATE]: { captureDeadlineAt: Infinity, mode: "probe" },
+    };
+    await runWithExecutionContext(context, () => callIo(probeBailout));
+    expect(probeBailout).toHaveBeenCalledWith("`io()`");
   });
 
   it("io rejects hanging promise on abort when prerendering", async () => {

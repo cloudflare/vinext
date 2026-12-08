@@ -6,8 +6,9 @@
  * shell's cached parts from the same values the shell was built from.
  *
  * Like Next.js, an RDC entry is used whatever its age; only a tag the current
- * request revalidated bypasses it. The collector records entries on cache hits
- * and fresh writes alike, so a shell that hit a warm entry still carries it.
+ * request revalidated after the entry was produced bypasses it. The collector
+ * records entries on cache hits and fresh writes alike, so a shell that hit a
+ * warm entry still carries it.
  *
  * Ported from Next.js: packages/next/src/server/resume-data-cache/
  * https://github.com/vercel/next.js/tree/canary/packages/next/src/server/resume-data-cache
@@ -49,6 +50,12 @@ export type UseCacheResumeDataCacheEntry = {
   body: string;
   cacheControl: CacheControlMetadata | undefined;
   tags: string[];
+  /**
+   * When the entry was produced (`Date.now()`), so a read can tell whether a
+   * tag the request revalidated came after it. Absent from shells stored by
+   * older builds; such an entry predates every revalidation.
+   */
+  timestamp?: number;
 };
 
 export type FetchResumeDataCacheEntry = CachedFetchValue["data"];

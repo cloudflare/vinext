@@ -49,7 +49,13 @@ export type CacheState = {
    */
   isOnDemandRevalidate: boolean;
   pendingCdnTagInvalidations: PendingCdnTagInvalidation[];
-  pendingRevalidatedTags: Set<string>;
+  /**
+   * Tags this request revalidated, each with when it last did so (`Date.now()`,
+   * the clock cache entry timestamps use). Like Next.js's
+   * `workStore.pendingRevalidatedTags`, the time lets a `"use cache"` read keep
+   * an entry produced after the revalidation; see `_isRevalidatedAfter`.
+   */
+  pendingRevalidatedTags: Map<string, number>;
   pendingRevalidations: Set<Promise<void>>;
   requestScopedCacheLife: CacheLifeConfig | null;
   /** Records the cache entries a fallback shell render reads or writes. */
@@ -71,7 +77,7 @@ const fallbackState = (globalState[FALLBACK_KEY] ??= {
   actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
   isOnDemandRevalidate: false,
   pendingCdnTagInvalidations: [],
-  pendingRevalidatedTags: new Set<string>(),
+  pendingRevalidatedTags: new Map<string, number>(),
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
   resumeDataCacheCollector: null,
@@ -100,7 +106,7 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Set<string>(),
+    pendingRevalidatedTags: new Map<string, number>(),
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
     resumeDataCacheCollector: null,
@@ -180,17 +186,77 @@ export function _getResumeDataCacheCollector(): ResumeDataCache | null {
   return getCacheState().resumeDataCacheCollector;
 }
 
-/** @internal */
+/**
+ * Record that this request revalidated `tag` now. Revalidating it again moves
+ * the time forward: like Next.js (`revalidate.ts`), the latest revalidation
+ * decides which entries are stale.
+ *
+ * @internal
+ */
 export function _markPendingRevalidatedTag(tag: string): void {
   if (!hasRequestScopedCacheState()) return;
-  getCacheState().pendingRevalidatedTags.add(tag);
+  getCacheState().pendingRevalidatedTags.set(tag, Date.now());
 }
 
-/** @internal */
+/**
+ * Whether this request revalidated any of `tags`, whenever it did. The fetch
+ * and `unstable_cache` reads use this, as Next.js's incremental cache does.
+ *
+ * @internal
+ */
 export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
   if (!hasRequestScopedCacheState()) return false;
   const pendingTags = getCacheState().pendingRevalidatedTags;
   return tags.some((tag) => pendingTags.has(tag));
+}
+
+/**
+ * Whether this request revalidated any of `tags` after a `"use cache"` entry
+ * dated `entryTimestamp` was produced, which makes the entry stale. Ported
+ * from Next.js's `isRevalidatedAfter` (use-cache-wrapper.ts): an entry
+ * produced after the revalidation already reflects it, so a Server Action
+ * that calls `updateTag()` and then reads the same cache twice runs it once,
+ * not twice. An entry without a usable timestamp predates every revalidation.
+ *
+ * Entry timestamps and revalidation times both come from `Date.now()`, so
+ * they compare on one clock. Its millisecond resolution can't order an entry
+ * and a revalidation made in the same millisecond, so a tie counts as stale,
+ * like the memory handler's tags manifest; `_nextCacheEntryTimestamp` keeps a
+ * generation that starts after this request's revalidation out of the tie.
+ *
+ * @internal
+ */
+export function _isRevalidatedAfter(
+  tags: readonly string[],
+  entryTimestamp: number | undefined,
+): boolean {
+  if (!hasRequestScopedCacheState()) return false;
+  const pendingTags = getCacheState().pendingRevalidatedTags;
+  if (pendingTags.size === 0) return false;
+  const timestamp =
+    typeof entryTimestamp === "number" && Number.isFinite(entryTimestamp) ? entryTimestamp : 0;
+  return tags.some((tag) => {
+    const revalidatedAt = pendingTags.get(tag);
+    return revalidatedAt !== undefined && revalidatedAt >= timestamp;
+  });
+}
+
+/**
+ * The timestamp for a `"use cache"` entry whose generation starts now: never
+ * at or before a revalidation this request already made, since the entry is
+ * produced after it. Without this, an entry generated in the millisecond of an
+ * `updateTag()` it follows would tie, and the next read would discard it.
+ *
+ * @internal
+ */
+export function _nextCacheEntryTimestamp(): number {
+  const now = Date.now();
+  if (!hasRequestScopedCacheState()) return now;
+  let latest = -Infinity;
+  for (const revalidatedAt of getCacheState().pendingRevalidatedTags.values()) {
+    if (revalidatedAt > latest) latest = revalidatedAt;
+  }
+  return latest >= now ? latest + 1 : now;
 }
 
 /**

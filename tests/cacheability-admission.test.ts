@@ -2123,6 +2123,50 @@ describe("single-request cacheability admission", () => {
     },
   );
 
+  // Adapted from cloudflare/vinext#3097 (@james-elicx). Next.js makes `io()`
+  // dynamic under Cache Components and a no-op under legacy prerendering.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/request/io.ts
+  it("demotes post-certification io only with Cache Components enabled", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { setRouteCacheabilityCacheComponents } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { raw } = staticManifestRoute();
+
+    const render = async (cacheComponents: boolean) => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        request,
+        raw,
+        "build-a",
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.frameworkResponseCachePolicy = new Headers({ "cache-control": "no-store" });
+      state.outcome = {
+        cacheable: true,
+        searchParamsUnread: true,
+        cacheControl: "s-maxage=60, stale-while-revalidate=540",
+      };
+
+      await runWithExecutionContext(context, async () => {
+        setRouteCacheabilityCacheComponents(cacheComponents);
+        await io();
+      });
+      return finalizeWorkerCacheabilityResponse(
+        new Response("conditional", { headers: { "Cache-Control": "no-store" } }),
+        context,
+      );
+    };
+
+    const cacheComponentsResponse = await render(true);
+    expect(cacheComponentsResponse.headers.get("Cache-Control")).toContain("no-store");
+    await expect(cacheComponentsResponse.text()).resolves.toBe("conditional");
+
+    const legacyResponse = await render(false);
+    expect(legacyResponse.headers.get("Cache-Control")).toContain("s-maxage=60");
+    await expect(legacyResponse.text()).resolves.toBe("conditional");
+  });
+
   it("does not add admission overhead for adapters that persist completed artifacts", () => {
     const base = { waitUntil() {} };
     expect(createWorkerCacheabilityAdmissionContext(base, request, null, "build-a", false)).toBe(
