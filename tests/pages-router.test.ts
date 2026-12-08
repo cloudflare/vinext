@@ -12476,6 +12476,27 @@ describe("custom App optional pageProps envelope parity", () => {
     await notFound.body?.cancel();
   });
 
+  // A `pages/404` is static in Next.js, so the cookies a 404 sets come from the
+  // custom App's getInitialProps drawing it. Next.js runs one Set over
+  // middleware's and the render's cookies, for a missing page and for a
+  // getStaticProps notFound alike.
+  it.each(["/missing-set-cookie?mwd", "/gsp-cookie/not-found-set-cookie?mwd"])(
+    "dedupes the custom App's Set-Cookie on a 404 against middleware's in production (%s)",
+    async (pathname) => {
+      const res = await fetch(`${prodUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+      await res.body?.cancel();
+    },
+  );
+
+  it("keeps middleware's cookie first on a getStaticProps notFound whose custom App appends it in production", async () => {
+    const res = await fetch(`${prodUrl}/gsp-cookie/not-found-append-cookie?mwd`);
+    expect(res.status).toBe(404);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/", "h=1; Path=/", "d=1; Path=/"]);
+    await res.body?.cancel();
+  });
+
   // Next.js dev sets its development page Cache-Control after the 404 render,
   // so custom App code cannot make a per-request notFound document cacheable.
   it("keeps the development Cache-Control on a getServerSideProps notFound in dev", async () => {
