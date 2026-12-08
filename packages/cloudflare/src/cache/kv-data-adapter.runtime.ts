@@ -229,7 +229,13 @@ export class KVCacheHandler implements CacheHandler {
 
   async get(key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const kvKey = this._entryKey(key);
-    const softTags = validUniqueTags(readStringArrayField(_ctx, "softTags"));
+    // Like Next.js's IncrementalCache, a fetch read's own tags count whatever
+    // the entry carries: another fetch of the same URL may have stored it
+    // under different tags. They are checked exactly like soft tags.
+    const softTags = validUniqueTags([
+      ...readStringArrayField(_ctx, "softTags"),
+      ...(_ctx?.kind === "FETCH" ? readStringArrayField(_ctx, "tags") : []),
+    ]);
     // Soft tags are known before the entry arrives, so their markers ride the
     // same hop instead of costing a round trip after it.
     const entryRead = this._entryReadOptions

@@ -363,7 +363,10 @@ export async function coalesceOnDemandResponse<R extends Response | null>(
       response.status !== 205 &&
       response.status !== 304;
     // An omitted body is released rather than held until it's collected.
-    if (!hasBody) await response.body?.cancel();
+    // Releasing it is best-effort: a render stream that already errored
+    // rejects cancel(), and that must not replace the status and headers of
+    // a response that has no body to read (HEAD, 204, 205, 304).
+    if (!hasBody) await response.body?.cancel().catch(() => {});
     return {
       body: hasBody ? new Uint8Array(await response.arrayBuffer()) : null,
       headers: [...response.headers.entries()] as Array<[string, string]>,

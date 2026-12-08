@@ -247,9 +247,13 @@ export default config;
 
 /**
  * Whether the project gets Tailwind from a Turbopack loader (as create-next-app
- * 16.4+ sets up in `turbopack.rules`) rather than from PostCSS, which is the
- * only way vinext compiles Tailwind. The config is not evaluated: a Next config
- * that names the loader, or a declared loader package, is enough.
+ * 16.4+ sets up in `turbopack.rules`) rather than from PostCSS. vinext runs
+ * `turbopack.rules` loaders too (src/plugins/webpack-loaders.ts). init still
+ * sets up `@tailwindcss/postcss`: like Next.js, Vite runs PostCSS after the
+ * loader, on CSS Tailwind has already compiled, so the output is unchanged,
+ * and `@tailwindcss/webpack` sits in a `webpack()` callback vinext skips when a
+ * Turbopack config exists. The config is not evaluated: a Next config that
+ * names the loader, or a declared loader package, is enough.
  */
 function usesTailwindTurbopackLoader(root: string): boolean {
   for (const file of NEXT_CONFIG_FILES) {
@@ -1377,11 +1381,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
   }
   if (tailwindPostcssSetup === "generate") {
     console.log(
-      `    ${terminalStyle.green("\u2713")} Generated postcss.config.mjs for Tailwind CSS (vinext does not run turbopack.rules loaders)`,
+      `    ${terminalStyle.green("\u2713")} Generated postcss.config.mjs for Tailwind CSS`,
     );
   } else if (tailwindPostcssSetup === "manual") {
     console.log(
-      `    ${terminalStyle.yellow("!")} Tailwind CSS is set up as a Turbopack loader, which vinext does not run; set up "@tailwindcss/postcss" or "@tailwindcss/vite" for vinext`,
+      `    ${terminalStyle.yellow("!")} Tailwind CSS is set up as a Turbopack loader; to compile it through Vite's CSS pipeline, set up "@tailwindcss/postcss" or "@tailwindcss/vite" for vinext`,
     );
   }
   if (configKeepingWorkerName) {

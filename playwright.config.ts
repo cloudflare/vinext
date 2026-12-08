@@ -90,6 +90,7 @@ const projectServers = {
     // one and fails it.
     isolatedTestMatch: [
       "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/interception-rebuild.spec.ts",
       "**/app-router/view-transition-types.spec.ts",
     ],
     testIgnore: [
@@ -98,6 +99,8 @@ const projectServers = {
       "**/app-router/nextjs-compat/prefetch-redirect.spec.ts",
       "**/app-router/nextjs-compat/route-handler-draft-cache.spec.ts",
       "**/app-router/nextjs-compat/segment-cache-client-params.spec.ts",
+      "**/app-router/nextjs-compat/segment-cache-revalidation.spec.ts",
+      "**/app-router/nextjs-compat/streaming-head-insertion.spec.ts",
       "**/app-router/isr.spec.ts",
     ],
     use: { baseURL: "http://localhost:4174" },
@@ -145,8 +148,11 @@ const projectServers = {
       "app-router/font-navigation.spec.ts",
       "app-router/preload-rejection.spec.ts",
       "app-router/external-rewrite-host-capture.spec.ts",
+      "app-router/external-redirect-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
+      "app-router/optimize-imports-resolution.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/instrumentation-client-inject.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {
@@ -165,6 +171,8 @@ const projectServers = {
       "prefetch-redirect.spec.ts",
       "route-handler-draft-cache.spec.ts",
       "segment-cache-client-params.spec.ts",
+      "segment-cache-revalidation.spec.ts",
+      "streaming-head-insertion.spec.ts",
     ],
     use: { baseURL: "http://localhost:4191" },
     server: {
@@ -222,6 +230,21 @@ const projectServers = {
       port: 4205,
       reuseExistingServer: false,
       timeout: 60_000,
+    },
+  },
+  // experimental.useOffline against a production build, where Links prefetch.
+  // Its own fixture: with the flag on, a failed RSC fetch waits for the network
+  // instead of falling back to a document load, which other specs rely on.
+  "app-router-use-offline": {
+    testDir: "./tests/e2e/app-router-use-offline",
+    use: { baseURL: "http://localhost:4319" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4319",
+      cwd: "./tests/fixtures/app-use-offline",
+      port: 4319,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
     },
   },
   "catch-error": {
@@ -627,6 +650,18 @@ const projectServers = {
       timeout: 60_000,
     },
   },
+  "app-ssr-external": {
+    testDir: "./tests/e2e/app-ssr-external",
+    use: { baseURL: "http://localhost:4241" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4241",
+      cwd: "./tests/fixtures/app-ssr-external",
+      port: 4241,
+      reuseExistingServer: !process.env.CI,
+      timeout: 60_000,
+    },
+  },
   "use-params-app-pages": {
     testDir: "./tests/e2e/use-params-app-pages",
     use: { baseURL: "http://localhost:4186" },
@@ -757,7 +792,8 @@ const projectServers = {
     },
   },
   "cloudflare-encoded-paths": {
-    testDir: "./tests/e2e/cloudflare-encoded-paths",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-encoded-paths/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4197" },
     server: {
       command: "npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4197",
@@ -769,7 +805,8 @@ const projectServers = {
     },
   },
   "cloudflare-dev-run-worker-first": {
-    testDir: "./tests/e2e/cloudflare-dev-run-worker-first",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-dev-run-worker-first/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4204" },
     server: {
       // Dev with the runWorkerFirst pattern that `vinext init` generates

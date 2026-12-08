@@ -88,6 +88,8 @@ type AppPageCacheRenderResult = {
    * matched route's read seed, as when the render regenerated that route.
    */
   revalidateSeconds?: number | null;
+  /** The first error the render reported that Next.js never stores a render with. */
+  reportedError?: { error: unknown };
   tags: string[];
   usedDynamicApi: boolean;
 };
@@ -330,6 +332,43 @@ function resolveRegenerationFailureCacheControl(
     // The client reuse bound belongs to the stored payload, which is unchanged.
     ...(previous.stale === undefined ? {} : { stale: previous.stale }),
   };
+}
+
+/**
+ * Re-stores a key's previous entry with a backoff policy after a failed render,
+ * as Next.js does. Another render can write the key too (an HTML one also
+ * writes the RSC key), so a newer entry is left alone. A missing one is
+ * restored, as Next.js restores unconditionally.
+ *
+ * A background regeneration never revives an expired entry, which must not be
+ * served. An on-demand revalidation does (`reviveExpired`), as Next.js
+ * re-stores whatever it read before it revalidated.
+ */
+export async function keepPreviousAppPageEntry(
+  cache: { isrGet: AppPageCacheGetter; isrSet: AppPageCacheSetter },
+  key: string,
+  previous: ISRCacheEntry,
+  options?: { reviveExpired?: boolean },
+): Promise<void> {
+  const previousValue = getCachedAppPageValue(previous);
+  const previousCacheControl = previous.value.cacheControl;
+  // Its tags come from its render observation; an entry without one can't be
+  // re-stored with the tags it was written with, so it is left alone.
+  const previousTags = previousValue?.renderObservation?.cacheTags;
+  if (!previousValue || !previousCacheControl || !previousTags) return;
+  if (previous.isExpired && options?.reviveExpired !== true) return;
+  try {
+    const current = await cache.isrGet(key);
+    if (!current || current.value.lastModified === previous.value.lastModified) {
+      await cache.isrSet(key, previousValue, {
+        cacheControl: resolveRegenerationFailureCacheControl(previousCacheControl),
+        tags: [...previousTags],
+      });
+    }
+  } catch (storeError) {
+    // Report the render's own failure, not the store's.
+    console.error(`[vinext] Failed to keep the previous entry for ${key}:`, storeError);
+  }
 }
 
 /**
@@ -632,28 +671,6 @@ export async function readAppPageCacheResponse(
       // render, as Next.js does. Another regeneration can write the key too (an
       // HTML one also writes the RSC key), so a newer entry is left alone. A
       // missing one is restored, as Next.js restores unconditionally.
-      const keepPreviousEntry = async (key: string, previous: ISRCacheEntry): Promise<void> => {
-        const previousValue = getCachedAppPageValue(previous);
-        const previousCacheControl = previous.value.cacheControl;
-        // Its tags come from its render observation; an entry without one can't
-        // be re-stored with the tags it was written with, so it is left alone.
-        // An expired one must not be served, so re-storing would revive it.
-        const previousTags = previousValue?.renderObservation?.cacheTags;
-        if (!previousValue || !previousCacheControl || !previousTags || previous.isExpired) return;
-        try {
-          const current = await options.isrGet(key);
-          if (!current || current.value.lastModified === previous.value.lastModified) {
-            await options.isrSet(key, previousValue, {
-              cacheControl: resolveRegenerationFailureCacheControl(previousCacheControl),
-              tags: [...previousTags],
-            });
-          }
-        } catch (storeError) {
-          // Report the regeneration's own failure, not the store's.
-          console.error(`[vinext] Failed to keep the previous entry for ${key}:`, storeError);
-        }
-      };
-
       // Preserve the legacy behavior from the inline generator: stale entries
       // still trigger background regeneration even if this request cannot use
       // the stale payload and will fall through to a fresh render.
@@ -704,6 +721,14 @@ export async function readAppPageCacheResponse(
             `Page changed from static to dynamic at runtime ${options.cleanPathname}` +
               "\nsee more here https://nextjs.org/docs/messages/app-static-to-dynamic-error",
           );
+        }
+        // And, as in `next build`, one whose render reported an error throws it.
+        // Ported from Next.js: packages/next/src/server/app-render/app-render.tsx
+        // (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+        // A render that turned dynamic, as a PPR regeneration's may, is excused
+        // whichever boundary failed, as vinext's build check excuses it.
+        if (revalidatedPage.reportedError && !revalidatedPage.usedDynamicApi) {
+          throw revalidatedPage.reportedError.error;
         }
         // An RSC request whose shell's special error has no document of its
         // own stores its RSC entry alone.
@@ -785,7 +810,7 @@ export async function readAppPageCacheResponse(
         } catch (error) {
           // Keep the previous entry under this key only: an RSC-triggered
           // regeneration must not write its payload under the HTML key.
-          await keepPreviousEntry(isrKey, cached);
+          await keepPreviousAppPageEntry(options, isrKey, cached);
           throw error;
         }
       });

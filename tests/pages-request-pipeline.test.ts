@@ -6,11 +6,19 @@ import {
   type MiddlewareResult,
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
-import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  MIDDLEWARE_SKIP_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import { applyLocaleToRoutes } from "../packages/vinext/src/config/config-matchers.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "../packages/vinext/src/server/pages-i18n.js";
 import { PRERENDER_REVALIDATE_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { NextRequest } from "../packages/vinext/src/shims/server.js";
 import {
   beginRouteCacheability,
@@ -615,10 +623,21 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-nextjs-matched-path")).toBeNull();
   });
 
-  it("returns middleware data misses as JSON with the requested matched path", async () => {
+  it("returns middleware data misses as a JSON 404 with the requested matched path", async () => {
+    // Next.js router-server.ts: a middleware app's data miss is `{}` with a 404,
+    // sent with the never-cache policy even under a matching next.config rule.
     const result = await runPagesRequest(
       makeRequest("/unknown"),
       baseDeps({
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [
+              { key: "Cache-Control", value: "public, max-age=3600" },
+              { key: "x-config", value: "config" },
+            ],
+          },
+        ],
         isDataReq: true,
         isDataRequest: true,
         hasMiddleware: true,
@@ -630,10 +649,51 @@ describe("middleware", () => {
 
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
-    expect(result.response.status).toBe(200);
+    expect(result.response.status).toBe(404);
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
+    expect(result.response.headers.get("x-config")).toBe("config");
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(await result.response.text()).toBe("{}");
+  });
+
+  it("keeps staged edge cache headers off middleware data misses", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/unknown"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "Cloudflare-CDN-Cache-Control", value: "max-age=3600" }],
+            },
+          ],
+          isDataReq: true,
+          isDataRequest: true,
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            responseHeaders: new Headers({ "CDN-Cache-Control": "max-age=3600" }),
+          }),
+          matchPageRoute: vi.fn().mockReturnValue(null),
+          renderPage: makeRenderPage(404, "not found"),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(result.response.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+      expect(result.response.headers.get("cdn-cache-control")).toBeNull();
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {
@@ -955,6 +1015,7 @@ describe("middleware", () => {
       "/bar",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1107,6 +1168,34 @@ describe("config headers", () => {
     if (result.type !== "response") return;
     expect(result.response.headers.get("X-Custom")).toBe("test");
   });
+
+  it.each(["middleware", "a config header"])(
+    "drops a prerender render error marker that %s sets",
+    async (source) => {
+      const marker = { key: "X-Vinext-Prerender-Render-Error", value: "1" };
+      const result = await runPagesRequest(
+        makeRequest("/foo"),
+        baseDeps(
+          source === "middleware"
+            ? {
+                hasMiddleware: true,
+                runMiddleware: makeMiddleware({
+                  responseHeaders: new Headers([[marker.key, marker.value]]),
+                }),
+                renderPage: makeRenderPage(200),
+              }
+            : {
+                configHeaders: [{ source: "/foo", headers: [marker] }],
+                renderPage: makeRenderPage(200),
+              },
+        ),
+      );
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(200);
+      expect(result.response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    },
+  );
 
   it("does not match percent-encoded static aliases", async () => {
     const result = await runPagesRequest(
@@ -1306,6 +1395,7 @@ describe("beforeFiles rewrites", () => {
       "/alias",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1397,6 +1487,7 @@ describe("beforeFiles rewrites", () => {
       "/gssp",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(matchPageRoute).toHaveBeenCalledWith("/gssp", expect.any(Request));
   });
@@ -1440,6 +1531,7 @@ describe("beforeFiles rewrites", () => {
       "/rewrite-no-basePath",
       { reportNoFallback: true },
       expect.any(Headers),
+      [],
     );
     expect(proxyExternal).not.toHaveBeenCalled();
   });
@@ -1466,6 +1558,7 @@ describe("beforeFiles rewrites", () => {
       "/to",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1496,6 +1589,7 @@ describe("beforeFiles rewrites", () => {
       "/to?keep=1&stage=1",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1524,6 +1618,7 @@ describe("beforeFiles rewrites", () => {
       "/destination?first=1&second=2",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get("x-nextjs-rewrite")).toBe("/destination?first=1&second=2");
   });
@@ -1706,6 +1801,7 @@ describe("API routes", () => {
       "/api/users",
       null,
       expect.any(Headers),
+      [],
     );
     // API responses default a missing content-type to octet-stream, not text/html.
     expect(result.defaultContentType).toBe("application/octet-stream");
@@ -2196,6 +2292,7 @@ describe("serveFilesystemRoute", () => {
       "/api/rewritten",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2237,6 +2334,7 @@ describe("serveFilesystemRoute", () => {
       "/api/from-middleware",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2328,6 +2426,7 @@ describe("serveFilesystemRoute", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
     expect(pageResult.type).toBe("response");
     expect(renderPage).toHaveBeenCalledWith(
@@ -2335,6 +2434,7 @@ describe("serveFilesystemRoute", () => {
       "/about",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 });
@@ -2413,6 +2513,7 @@ describe("afterFiles rewrites", () => {
       "/after-control",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2446,6 +2547,7 @@ describe("afterFiles rewrites", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2471,6 +2573,7 @@ describe("afterFiles rewrites", () => {
       "/rewritten",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2497,6 +2600,7 @@ describe("afterFiles rewrites", () => {
       "/static-page",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2529,6 +2633,7 @@ describe("afterFiles rewrites", () => {
         "/caf%C3%A9?q=1",
         undefined,
         expect.any(Headers),
+        [],
       );
     }
   });
@@ -2560,6 +2665,7 @@ describe("afterFiles rewrites", () => {
       "/resolved#section",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2603,6 +2709,7 @@ describe("afterFiles rewrites", () => {
       "/ssg?slug=first",
       { isDataReq: true },
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get(MIDDLEWARE_SKIP_HEADER)).toBeNull();
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/ssg");
@@ -2775,6 +2882,7 @@ describe("fallback rewrites on 404", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2838,6 +2946,7 @@ describe("fallback rewrites on 404", () => {
       "/resolved#section",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 });
@@ -2925,6 +3034,7 @@ describe("deferred error page re-render on 404", () => {
       "/fallback-target?from=fallback",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get("x-nextjs-rewrite")).toBe("/fallback-target?from=fallback");
   });

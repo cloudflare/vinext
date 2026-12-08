@@ -95,7 +95,7 @@ import {
   withResponseStageVary,
 } from "./response-stage-policy.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import { CACHEABILITY_REQUEST_STATE } from "vinext/shims/cacheability-classification";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 
@@ -305,8 +305,10 @@ function handleRequest(
   request = stripRequestUrlFragment(request);
   const url = new URL(request.url);
   const trace = async () => {
+    const receivedAt = getRequestReceivedTime();
     await pagesEntry.__ensureInstrumentation?.(platformCtx);
     return traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleRequestImpl(
           request,
@@ -514,9 +516,6 @@ async function handleRequestImpl(
     // `req.url`, matching prod-server's `originalRenderUrl` and Next.js.
     const originalRenderUrl = pathname + new URL(request.url).search;
     const dataNorm = normalizeDataRequest(request);
-    if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
-      return dataNorm.notFoundResponse;
-    }
     const isDataReq = dataNorm.isDataReq;
     if (isDataReq && dataNorm.normalizedPathname) {
       request = dataNorm.request;
@@ -564,7 +563,8 @@ async function handleRequestImpl(
       restoreLocaleRootTrailingSlash,
       middlewareRequest:
         isDataReq && vinextConfig?.skipProxyUrlNormalize ? middlewareRequest : undefined,
-      dataNotFoundResponse: vinextConfig?.skipProxyUrlNormalize ? dataNorm.notFoundResponse : null,
+      // Next.js runs middleware for a stale data URL before its JSON 404.
+      dataNotFoundResponse: dataNorm.notFoundResponse,
       authorizeOnDemandRevalidate:
         typeof authorizeOnDemandRevalidate === "function" ? authorizeOnDemandRevalidate : undefined,
       matchApiRoute: typeof matchApiRoute === "function" ? matchApiRoute : null,
@@ -590,7 +590,7 @@ async function handleRequestImpl(
               return result;
             }
           : null,
-      renderPage: (req, resolvedUrl, options, stagedHeaders) => {
+      renderPage: (req, resolvedUrl, options, stagedHeaders, middlewareSetCookies = []) => {
         // A page that may reject the path is speculative too: the route that
         // answers once routing resumes still needs the request body.
         if (
@@ -665,6 +665,9 @@ async function handleRequestImpl(
           // request-time handlers may read res.getHeader(), so their complete
           // pre-handler snapshot is part of the shared-stage identity.
           stagedHeaders: isSharedStaticPage ? null : [...(stagedHeaders ?? new Headers())],
+          ...(isSharedStaticPage || middlewareSetCookies.length === 0
+            ? {}
+            : { middlewareSetCookies: [...middlewareSetCookies] }),
         });
         const isHeadRequest = req.method.toUpperCase() === "HEAD";
         const props = responseStageProps();
@@ -738,7 +741,7 @@ async function handleRequestImpl(
           });
         });
       },
-      handleApi: (req, apiUrl, _ctx, stagedHeaders) => {
+      handleApi: (req, apiUrl, _ctx, stagedHeaders, middlewareSetCookies) => {
         const transportedPolicyHeaders = withResponseStageVary(
           responseStagePolicyHeaders,
           stagedHeaders.get("Vary"),
@@ -755,6 +758,9 @@ async function handleRequestImpl(
           protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
           requestHost: new URL(req.url).host,
           stagedHeaders: [...stagedHeaders],
+          ...(middlewareSetCookies.length === 0
+            ? {}
+            : { middlewareSetCookies: [...middlewareSetCookies] }),
         });
         const cache =
           forceCacheBypass || probeMode
@@ -941,7 +947,7 @@ async function handleRequestImpl(
     const result = await runPagesRequest(request, deps);
     if (result.type === "response") {
       let response = result.response;
-      if (sharedResponseHeaders && sharedOuterPolicyHeaders) {
+      if (sharedResponseHeaders && sharedOuterPolicyHeaders && !result.finalCachePolicy) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
       }
       // Middleware or a next.config redirect or external rewrite answered in

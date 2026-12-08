@@ -26,7 +26,15 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { preprocessCSS, type PreprocessCSSResult, type ResolvedConfig } from "vite";
+import MagicString from "magic-string";
+import {
+  normalizePath,
+  preprocessCSS,
+  type Plugin,
+  type PreprocessCSSResult,
+  type ResolvedConfig,
+  type SassPreprocessorOptions,
+} from "vite";
 import { markCssUrlAssetReferences, rebaseCssUrlAssetReferences } from "../build/css-url-assets.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 
@@ -38,6 +46,443 @@ type VitePreprocessorOptions = {
   // oxlint-disable-next-line typescript/no-explicit-any
   [key: string]: any;
 };
+
+// Vite's own additionalData type, which may also return `{ content, map }`.
+type ViteSassAdditionalData = NonNullable<SassPreprocessorOptions["additionalData"]>;
+type ViteSassAdditionalDataFunction = Exclude<ViteSassAdditionalData, string>;
+
+const SASS_STYLESHEET_RE = /\.(?:scss|sass)(?:$|[?#])/;
+const CSS_IMPORT_PATH_RE = /^~[^\s"')]+\.css(?:[?#][^\s"')]*)?$/;
+
+type SassTildeReplacement = {
+  start: number;
+  end: number;
+  value: string;
+};
+
+/**
+ * webpack's css-loader resolves `~pkg/file.css` in a CSS `@import` that Sass
+ * leaves for it (Sass keeps `@import` of a `.css` file, a `url()` or a
+ * media-qualified target as a plain CSS import). Vite's PostCSS import step
+ * reads the target as a path and fails with ENOENT, so vinext strips the
+ * tilde before Sass compiles. Next.js reference:
+ * test/e2e/app-dir/scss/npm-import-tilde.
+ */
+export function normalizeSassTildeCssImport(
+  source: string,
+  importer: string | undefined,
+  root: string,
+): string | null {
+  if (!source.startsWith("~") || !importer || !SASS_STYLESHEET_RE.test(importer)) return null;
+
+  const stripped = source.slice(1);
+  if (!stripped) return null;
+
+  return stripped.startsWith("/") ? normalizePath(path.resolve(root, `.${stripped}`)) : stripped;
+}
+
+function startsTildeCssImportTarget(statement: string, start: number): boolean {
+  let index = start;
+  while (index < statement.length) {
+    while (/\s/.test(statement[index] ?? "")) index++;
+
+    if (statement.slice(index, index + 2) === "/*") {
+      const end = statement.indexOf("*/", index + 2);
+      if (end === -1) return false;
+      index = end + 2;
+      continue;
+    }
+
+    if (statement.slice(index, index + 2) === "//") {
+      const end = statement.indexOf("\n", index + 2);
+      if (end === -1) return false;
+      index = end + 1;
+      continue;
+    }
+
+    break;
+  }
+
+  const quote = statement[index];
+  if (quote === '"' || quote === "'") {
+    const end = statement.indexOf(quote, index + 1);
+    return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index + 1, end));
+  }
+
+  if (statement.slice(index, index + 4).toLowerCase() !== "url(") return false;
+  index += 4;
+  while (/\s/.test(statement[index] ?? "")) index++;
+
+  const urlQuote = statement[index];
+  if (urlQuote === '"' || urlQuote === "'") {
+    const end = statement.indexOf(urlQuote, index + 1);
+    return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index + 1, end));
+  }
+
+  const end = statement.indexOf(")", index);
+  return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index, end).trimEnd());
+}
+
+function isSassStatementStart(code: string, index: number, indentedSyntax: boolean): boolean {
+  for (let current = index - 1; current >= 0;) {
+    const char = code[current];
+    if (indentedSyntax && (char === "\n" || char === "\r")) return true;
+    if (/\s/.test(char)) {
+      current--;
+      continue;
+    }
+
+    if (char === "/" && code[current - 1] === "*") {
+      const start = code.lastIndexOf("/*", current - 2);
+      if (start === -1) return false;
+      current = start - 1;
+      continue;
+    }
+
+    const lineStart = code.lastIndexOf("\n", current) + 1;
+    const lineComment = code.lastIndexOf("//", current);
+    if (lineComment >= lineStart && code[lineComment - 1] !== ":") {
+      current = lineComment - 1;
+      continue;
+    }
+
+    return char === "{" || char === ";" || char === "}";
+  }
+  return true;
+}
+
+function rewriteImportStatement(
+  statement: string,
+  statementStart: number,
+  id: string,
+  root: string,
+  replacements: SassTildeReplacement[],
+): string {
+  let output = "";
+  let parentheses = 0;
+  let expectsTarget = true;
+
+  for (let index = 0; index < statement.length;) {
+    const char = statement[index];
+    const next = statement[index + 1];
+
+    if (char === "/" && next === "*") {
+      const end = statement.indexOf("*/", index + 2);
+      const nextIndex = end === -1 ? statement.length : end + 2;
+      output += statement.slice(index, nextIndex);
+      index = nextIndex;
+      continue;
+    }
+
+    if (char === "/" && next === "/" && parentheses === 0 && statement[index - 1] !== ":") {
+      const end = statement.indexOf("\n", index + 2);
+      const nextIndex = end === -1 ? statement.length : end;
+      output += statement.slice(index, nextIndex);
+      index = nextIndex;
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      let end = index + 1;
+      while (end < statement.length) {
+        if (statement[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (statement[end] === char) break;
+        end++;
+      }
+      const value = statement.slice(index + 1, end);
+      const normalized =
+        expectsTarget && CSS_IMPORT_PATH_RE.test(value)
+          ? normalizeSassTildeCssImport(value, id, root)
+          : null;
+      output += normalized ? `${char}${normalized}${char}` : statement.slice(index, end + 1);
+      if (expectsTarget) {
+        expectsTarget = false;
+        if (normalized) {
+          replacements.push({
+            start: statementStart + index + 1,
+            end: statementStart + end,
+            value: normalized,
+          });
+        }
+      }
+      index = Math.min(end + 1, statement.length);
+      continue;
+    }
+
+    if (expectsTarget && statement.slice(index, index + 4).toLowerCase() === "url(") {
+      const valueStart = index + 4;
+      let contentStart = valueStart;
+      while (/\s/.test(statement[contentStart] ?? "")) contentStart++;
+      const quoted = statement[contentStart] === '"' || statement[contentStart] === "'";
+      if (!quoted) {
+        const close = statement.indexOf(")", contentStart);
+        if (close !== -1) {
+          let contentEnd = close;
+          while (contentEnd > contentStart && /\s/.test(statement[contentEnd - 1] ?? "")) {
+            contentEnd--;
+          }
+          const value = statement.slice(contentStart, contentEnd);
+          const normalized = CSS_IMPORT_PATH_RE.test(value)
+            ? normalizeSassTildeCssImport(value, id, root)
+            : null;
+          if (normalized) {
+            output += `${statement.slice(index, contentStart)}${normalized}${statement.slice(contentEnd, close + 1)}`;
+            expectsTarget = false;
+            replacements.push({
+              start: statementStart + contentStart,
+              end: statementStart + contentEnd,
+              value: normalized,
+            });
+            index = close + 1;
+            continue;
+          }
+        }
+        expectsTarget = false;
+      }
+    }
+
+    if (!expectsTarget && parentheses === 0 && char === ",") {
+      expectsTarget = startsTildeCssImportTarget(statement, index + 1);
+    }
+
+    if (char === "(") parentheses++;
+    if (char === ")") parentheses = Math.max(0, parentheses - 1);
+
+    output += char;
+    index++;
+  }
+
+  return output;
+}
+
+function rewriteSassTildeCssImportsWithReplacements(
+  code: string,
+  id: string,
+  root: string,
+): { code: string; replacements: SassTildeReplacement[] } | null {
+  let output = "";
+  let changed = false;
+  const replacements: SassTildeReplacement[] = [];
+  const indentedSyntax = /\.sass(?:$|[?#])/.test(id);
+  let parentheses = 0;
+
+  for (let index = 0; index < code.length;) {
+    const char = code[index];
+    const next = code[index + 1];
+
+    if (char === "/" && next === "*") {
+      const end = code.indexOf("*/", index + 2);
+      const nextIndex = end === -1 ? code.length : end + 2;
+      output += code.slice(index, nextIndex);
+      index = nextIndex;
+      continue;
+    }
+
+    if (char === "/" && next === "/" && parentheses === 0 && code[index - 1] !== ":") {
+      const end = code.indexOf("\n", index + 2);
+      const nextIndex = end === -1 ? code.length : end;
+      output += code.slice(index, nextIndex);
+      index = nextIndex;
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      let end = index + 1;
+      while (end < code.length) {
+        if (code[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (code[end] === char) break;
+        end++;
+      }
+      output += code.slice(index, end + 1);
+      index = Math.min(end + 1, code.length);
+      continue;
+    }
+
+    if (char === "(") parentheses++;
+    if (char === ")") parentheses = Math.max(0, parentheses - 1);
+
+    if (
+      char === "@" &&
+      code.slice(index, index + 7) === "@import" &&
+      isSassStatementStart(code, index, indentedSyntax)
+    ) {
+      const afterKeyword = code[index + 7];
+      if (afterKeyword && /[\w-]/.test(afterKeyword)) {
+        output += char;
+        index++;
+        continue;
+      }
+
+      let end = index + 7;
+      let quote: string | null = null;
+      let comment = false;
+      let lineComment = false;
+      let parentheses = 0;
+      while (end < code.length) {
+        const current = code[end];
+        const following = code[end + 1];
+        if (lineComment) {
+          if (current === "\n") {
+            lineComment = false;
+            if (indentedSyntax && parentheses === 0) break;
+          }
+        } else if (comment) {
+          if (current === "*" && following === "/") {
+            comment = false;
+            end += 2;
+            continue;
+          }
+        } else if (quote) {
+          if (current === "\\") {
+            end += 2;
+            continue;
+          }
+          if (current === quote) quote = null;
+        } else if (current === "/" && following === "*") {
+          comment = true;
+          end += 2;
+          continue;
+        } else if (
+          current === "/" &&
+          following === "/" &&
+          parentheses === 0 &&
+          code[end - 1] !== ":"
+        ) {
+          lineComment = true;
+          end += 2;
+          continue;
+        } else if (current === '"' || current === "'") {
+          quote = current;
+        } else if (current === "(") {
+          parentheses++;
+        } else if (current === ")") {
+          parentheses = Math.max(0, parentheses - 1);
+        } else if (current === ";" && parentheses === 0) {
+          end++;
+          break;
+        } else if (current === "\n" && indentedSyntax && parentheses === 0) {
+          break;
+        }
+        end++;
+      }
+
+      const statement = code.slice(index, end);
+      const rewritten = rewriteImportStatement(statement, index, id, root, replacements);
+      changed ||= rewritten !== statement;
+      output += rewritten;
+      index = end;
+      continue;
+    }
+
+    output += char;
+    index++;
+  }
+
+  return changed ? { code: output, replacements } : null;
+}
+
+function renderSassTildeRewrite(
+  code: string,
+  id: string,
+  root: string,
+): { code: string; map: ReturnType<MagicString["generateMap"]> } | null {
+  const rewritten = rewriteSassTildeCssImportsWithReplacements(code, id, root);
+  if (!rewritten) return null;
+
+  const output = new MagicString(code);
+  for (const replacement of rewritten.replacements) {
+    output.overwrite(replacement.start, replacement.end, replacement.value);
+  }
+  return {
+    code: output.toString(),
+    map: output.generateMap({ hires: "boundary", source: id, includeContent: true }),
+  };
+}
+
+export function rewriteSassTildeCssImports(code: string, id: string, root: string): string | null {
+  return rewriteSassTildeCssImportsWithReplacements(code, id, root)?.code ?? null;
+}
+
+/**
+ * `additionalData` is prepended inside Sass, after the transform plugin below
+ * has run, so tilde CSS imports it injects are rewritten here.
+ */
+export function wrapSassTildeAdditionalData(
+  additionalData: string,
+  root: string,
+  syntax?: "scss" | "sass",
+): string;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalDataFunction,
+  root: string,
+  syntax?: "scss" | "sass",
+): ViteSassAdditionalDataFunction;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalData,
+  root: string,
+  syntax?: "scss" | "sass",
+): ViteSassAdditionalData;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalData,
+  root: string,
+  syntax: "scss" | "sass" = "scss",
+): ViteSassAdditionalData {
+  if (typeof additionalData === "string") {
+    const syntheticFilename = path.join(root, `__vinext_additional_data.${syntax}`);
+    return rewriteSassTildeCssImports(additionalData, syntheticFilename, root) ?? additionalData;
+  }
+
+  const wrapped: ViteSassAdditionalDataFunction = async (source: string, filename: string) => {
+    const combined = await additionalData(source, filename);
+    if (typeof combined === "string") {
+      return rewriteSassTildeCssImports(combined, filename, root) ?? combined;
+    }
+
+    const rewritten = rewriteSassTildeCssImports(combined.content, filename, root);
+    if (rewritten === null) return combined;
+
+    // The user's map is kept as is instead of being composed with the
+    // rewrite's map (vinext has no source-map remapping dependency). The
+    // rewrite only shortens import targets in place and never adds or removes
+    // a line, so the map stays accurate line by line; only columns after a
+    // rewritten target on that same `@import` line drift by the removed `~`.
+    return { ...combined, content: rewritten };
+  };
+  return wrapped;
+}
+
+/**
+ * Rewrites tilde CSS imports in Sass entry stylesheets before `vite:css`
+ * compiles them. Partials Sass loads itself go through the tilde
+ * `FileImporter` (createSassTildeImporter) instead.
+ */
+export function createSassTildeCssImportPlugin(): Plugin {
+  let root: string;
+
+  return {
+    name: "vinext:sass-tilde-css-imports",
+    enforce: "pre",
+
+    configResolved(config) {
+      root = config.root;
+    },
+
+    transform: {
+      filter: { id: SASS_STYLESHEET_RE, code: "@import" },
+      handler(code, id) {
+        const rewritten = renderSassTildeRewrite(code, id, root);
+        if (!rewritten) return null;
+        return rewritten;
+      },
+    },
+  };
+}
 
 export type SassTsconfigPathAlias = {
   find: string;

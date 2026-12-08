@@ -354,7 +354,18 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
           .depsOptimizer;
         const rewrites: Rewrite[] = [];
         for (const candidate of candidates) {
-          const resolved = await this.resolve(candidate.source, id);
+          // This runs before define folding, so it also sees imports in
+          // branches that `process.browser` or `typeof window` later prune,
+          // such as a browser-only package in server code. Like Turbopack,
+          // which drops dead branches before resolving, an import that can't
+          // resolve here is left alone: if it survives the fold, the bundler
+          // reports it as usual.
+          let resolved: Awaited<ReturnType<typeof this.resolve>>;
+          try {
+            resolved = await this.resolve(candidate.source, id);
+          } catch {
+            continue;
+          }
           if (!resolved || resolved.id.startsWith("\0")) continue;
           let file = resolved.id.split("?")[0]!;
           // An optimized dependency is ESM now; what matters is its source.

@@ -295,7 +295,7 @@ function realPath(file: string): string | null {
   }
 }
 
-type TraceSelection = {
+export type TraceSelection = {
   /** Included files (matched path to real path) that some route keeps. */
   included: Map<string, string>;
   /**
@@ -305,7 +305,12 @@ type TraceSelection = {
   isTracedFileExcluded: (file: string, linked: string | null) => boolean;
 };
 
-function selectFiles(options: NitroTraceIncludesOptions): TraceSelection {
+/**
+ * Resolve the include and exclude globs against the server routes. Shared by
+ * the Nitro hooks and `output: "standalone"` (`build/standalone.ts`), which
+ * both ship one server, and so one file set, for every route.
+ */
+export function selectTraceFiles(options: NitroTraceIncludesOptions): TraceSelection {
   const { root, routes, includes, excludes } = options;
   // Patterns vinext cannot match exactly fail safe: such an include key
   // applies to every route, and such an exclude key or glob is ignored.
@@ -510,7 +515,7 @@ export function createNitroTraceIncludes(
   const apply = (tracedPackages: TracedPackages): void => {
     applied = true;
     pendingCopies = new Map();
-    const { included, isTracedFileExcluded } = selectFiles(options);
+    const { included, isTracedFileExcluded } = selectTraceFiles(options);
     // nf3 places the versions of a package with several versions through the
     // trace parents of their files, which it reads from `tracedFiles` after
     // this hook.

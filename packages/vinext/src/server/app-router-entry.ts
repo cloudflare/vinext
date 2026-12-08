@@ -76,7 +76,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
 } from "./worker-prerender-discovery.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import type { VinextRequestStageContext } from "./multi-stage.js";
 
 // Precompute the path components used for `_next/static/*` 404 short-circuit
@@ -111,9 +111,11 @@ export default {
     ctx?: ExecutionContextLike & VinextRequestStageContext,
   ): Promise<Response> {
     const handleFetch = async () => {
+      const receivedAt = getRequestReceivedTime();
       await __ensureInstrumentation(ctx);
       const url = new URL(request.url);
       return traceFrameworkRequest({
+        receivedAt,
         callback: async () =>
           applyCdnResponseIdentityHeaders(await handleRequest(request, env, ctx), request),
         getStatus: (response) => response?.status,

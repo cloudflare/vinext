@@ -56,6 +56,7 @@ const mocks = vi.hoisted(() => ({
     locales: string[];
   },
   ensureResponseInstrumentation: vi.fn(),
+  hasMiddleware: false,
   matchApiRoute: vi.fn((url: string) =>
     url === "/api/hello"
       ? { route: { dataKind: "dynamic", isDynamic: false, pattern: "/api/hello" } }
@@ -120,7 +121,9 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
     "/literal%name.js",
     "/literal%2Fname.js",
   ]),
-  hasMiddleware: false,
+  get hasMiddleware() {
+    return mocks.hasMiddleware;
+  },
   hasRequestAwareDocument: false,
   matchApiRoute: mocks.matchApiRoute,
   matchPageRoute: mocks.matchPageRoute,
@@ -963,6 +966,36 @@ describe("Pages Worker request stage", () => {
     expect(mocks.renderResponse).not.toHaveBeenCalled();
   });
 
+  // The response stage keeps these first when user code replaces Set-Cookie
+  // (Next.js patchSetHeaderWithCookieSupport); config cookies are not included.
+  it.each([
+    { name: "a middleware cookie", middlewareCookie: true, staged: ["mw=1; Path=/"] },
+    { name: "only a config cookie", middlewareCookie: false, staged: ["cfg=1; Path=/"] },
+  ])(
+    "marks only middleware's own Set-Cookie values for the response stage with $name",
+    async ({ middlewareCookie, staged }) => {
+      mocks.configHeaders.push({
+        source: "/:path*",
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
+      });
+      const responseHeaders = new Headers();
+      if (middlewareCookie) responseHeaders.append("Set-Cookie", "mw=1; Path=/");
+      mocks.runMiddleware.mockResolvedValue({ continue: true, responseHeaders });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("api"));
+
+      await handleRequestStage(
+        new Request("https://example.com/api/hello"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      const props = dispatch.mock.calls[0]?.[1];
+      expect(new Headers(props?.stagedHeaders ?? []).getSetCookie()).toEqual(staged);
+      expect(props?.middlewareSetCookies).toEqual(middlewareCookie ? staged : undefined);
+    },
+  );
+
   it("authenticates probes before filtering and bypasses the shared transport", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("probe"));
     const response = await handleRequestStage(
@@ -1458,6 +1491,61 @@ describe("Pages Worker request stage", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("cdn-cache-control")).toBe("public, max-age=60");
     await expect(response.text()).resolves.toBe("cached page");
+  });
+
+  // Next.js router-server.ts sets its never-cache policy on a data miss after
+  // middleware's response headers, so a middleware Cache-Control can't win.
+  it("keeps the never-cache policy on a middleware data miss", async () => {
+    mocks.hasMiddleware = true;
+    vi.resetModules();
+    try {
+      const { handleRequestStage: handleWithMiddleware } =
+        await import("../packages/vinext/src/server/pages-request-stage-entry.js");
+      mocks.matchPageRoute.mockImplementation(() => null);
+      mocks.normalizeDataRequest.mockImplementation((request: Request) => {
+        const url = new URL(request.url);
+        url.pathname = "/missing";
+        return {
+          isDataReq: true,
+          normalizedPathname: "/missing",
+          notFoundResponse: null,
+          request: new Request(url, request),
+        };
+      });
+      mocks.runMiddleware.mockResolvedValue({
+        continue: true,
+        responseHeaders: new Headers({ "Cache-Control": "public, s-maxage=3600" }),
+      });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(
+        async () => new Response("miss", { status: 404 }),
+      );
+
+      const response = await handleWithMiddleware(
+        new Request("https://example.com/_next/data/request-build/missing.json"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/en/missing");
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      await expect(response.text()).resolves.toBe("{}");
+    } finally {
+      mocks.hasMiddleware = false;
+      mocks.matchPageRoute.mockReset();
+      mocks.matchPageRoute.mockImplementation((url: string) => ({
+        route: {
+          dataKind: url.startsWith("/gssp") ? "server" : "static",
+          isDynamic: false,
+          pattern: url.startsWith("/gssp") ? "/gssp" : "/page",
+        },
+      }));
+      vi.resetModules();
+    }
   });
 
   // Next.js applies middleware/config response headers before rendering, and

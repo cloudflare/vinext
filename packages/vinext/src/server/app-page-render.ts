@@ -6,7 +6,7 @@ import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
 import { getPprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import { _getResumeDataCacheCollector } from "vinext/shims/cache-request-state";
-import { isResumeDataCacheEmpty, stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
+import { stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
@@ -94,7 +94,12 @@ import {
 import {
   applyPrerenderCacheLifeHeader,
   applyPrerenderCacheTagsHeader,
+  applyPrerenderLinkHeader,
 } from "./prerender-cache-life-header.js";
+import {
+  bufferPrerenderResponse,
+  createPrerenderRenderErrorTracker,
+} from "./prerender-render-error.js";
 import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
@@ -244,6 +249,8 @@ type RenderAppPageLifecycleOptionsBase = {
   renderErrorBoundaryResponse: (
     error: unknown,
     errorOrigin: "rsc" | "ssr",
+    /** The index of the route layout whose own component threw `error`, if one did. */
+    throwingLayoutIndex?: number,
   ) => Promise<Response | null>;
   renderPageSpecialError: (
     specialError: AppPageSpecialError,
@@ -257,6 +264,11 @@ type RenderAppPageLifecycleOptionsBase = {
     element: ReactNode | AppOutgoingElements,
     options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
   ) => Promise<{ prelude: ReadableStream<Uint8Array> }>;
+  /**
+   * Filled with whether the render reported an error that keeps it from being
+   * stored, read once its writes have settled.
+   */
+  renderFailedRef?: { value: (() => boolean) | null };
   routePattern: string;
   scriptNonce?: string;
   mountedSlotsHeader?: string | null;
@@ -763,8 +775,41 @@ async function renderAppPageLifecycleImpl(
     options.pprFallbackShellSignal === undefined
       ? getAppPageLayoutGate(options.element)
       : null;
+  // As in `next build`, a prerender of a route Next.js prerenders fails the
+  // build when its render reports an error, unless the render turned dynamic.
+  // Next.js renders an ISR page at runtime the same way, so such a render is
+  // never stored. A fallback shell's own abort ends its render on purpose.
+  // Ported from Next.js 16.4.6: packages/next/src/server/app-render/app-render.tsx
+  // (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+  const prerenderRenderErrors = createPrerenderRenderErrorTracker(
+    () =>
+      (options.isPrerender === true || options.isProduction) &&
+      options.isStaticEligible &&
+      options.pprFallbackShellSignal?.aborted !== true,
+  );
+  // A candidate's useSearchParams() outside Suspense fails its render too.
+  let bailedOutToClientRendering = false;
+  if (options.renderFailedRef) {
+    // Without PPR, Next.js fails a revalidation whose render turned dynamic
+    // anyway (app-page.ts's static-to-dynamic error), so one that reported an
+    // error fails whether or not it did. With PPR, Next.js postpones the
+    // dynamic holes vinext renders, so an error in one is excused, as the
+    // runtime ISR write is.
+    options.renderFailedRef.value = () =>
+      bailedOutToClientRendering ||
+      (options.isRoutePPREnabled === true
+        ? prerenderRenderErrors.failsBuild(consumeRenderDynamicUsage)
+        : prerenderRenderErrors.reported());
+  }
+  const finalizePrerenderRenderError = (
+    response: Response,
+    // Peeks, so the read leaves the render's later dynamic-usage checks as they were.
+    isDynamic: () => boolean = () => dynamicUsageObserved || peekRenderDynamicUsage(),
+  ): Response =>
+    options.isPrerender === true ? prerenderRenderErrors.finalize(response, isDynamic) : response;
   const rscErrorTracker = createAppPageRscErrorTracker((error, requestInfo, errorContext) => {
     if (renderSpan) recordAppPageRenderError(renderSpan, error);
+    prerenderRenderErrors.note(error);
     return baseOnError(error, requestInfo, errorContext);
   });
   // Defensive wrap for standalone callers. In the normal dispatch path this is
@@ -975,13 +1020,15 @@ async function renderAppPageLifecycleImpl(
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
-                  onSsrError: createAppPageSsrErrorHandler(
-                    options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
-                      ...errorContextOverrides,
-                      renderSource: "server-rendering",
-                    }),
-                    rscErrorTracker.isCapturedError,
-                  ),
+                  onSsrError: createAppPageSsrErrorHandler((error, requestInfo, errorContext) => {
+                    // The document is stored beside the payload, so its errors count.
+                    prerenderRenderErrors.note(error);
+                    return options.createRscOnErrorHandler(
+                      options.cleanPathname,
+                      options.routePattern,
+                      { ...errorContextOverrides, renderSource: "server-rendering" },
+                    )(error, requestInfo, errorContext);
+                  }, rscErrorTracker.isCapturedError),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
               }
@@ -1130,8 +1177,14 @@ async function renderAppPageLifecycleImpl(
             options.consumeInvalidDynamicUsageError,
           )
         : completionResponse;
+    // A prerender's payload is read whole first, so its render has reported
+    // every error by the time it is marked.
+    const rscResponseToFinalize =
+      options.isPrerender === true && devRscResponse.body
+        ? finalizePrerenderRenderError(await bufferPrerenderResponse(devRscResponse))
+        : devRscResponse;
 
-    return finalizeAppPageRscCacheResponse(devRscResponse, {
+    return finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
       capturedRscDataPromise:
         options.isProduction && shouldCaptureRscForCacheMetadata ? capturedRscDataRef.value : null,
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -1178,6 +1231,7 @@ async function renderAppPageLifecycleImpl(
       interceptionId: options.interceptionId,
       mountedSlotsHeader: options.mountedSlotsHeader,
       omitPendingDynamicCacheState: options.omitPendingDynamicCacheState,
+      renderReportedError: prerenderRenderErrors.reported,
       renderMode: options.renderMode,
       resolveRscRenderStatus,
       preserveClientResponseHeaders: rscResponsePolicy.cacheState !== "MISS",
@@ -1324,6 +1378,7 @@ async function renderAppPageLifecycleImpl(
         revalidateSeconds,
       }),
       linkHeader: write.linkHeader,
+      renderReportedError: prerenderRenderErrors.reported,
       // A special error's document isn't the page's.
       onDynamicRender: write.status === undefined ? options.onDynamicRender : undefined,
       resolveStoredStatus: write.resolveStoredStatus,
@@ -1343,10 +1398,11 @@ async function renderAppPageLifecycleImpl(
     resolveEarlyResponseCacheControl(options) === null;
 
   // Whether a prerender writes a special error that escaped the shell, as
-  // Next.js's build does. A speculative or fallback-shell prerender doesn't.
+  // Next.js's build does, for a route with or without segment config (a
+  // speculative prerender), so a redirect is written as its 307. A
+  // fallback-shell prerender doesn't.
   const mayPrerenderShellSpecialError = (): boolean =>
     options.isPrerender === true &&
-    options.isSpeculativePrerender !== true &&
     options.pprFallbackShellSignal === undefined &&
     shouldCaptureRscForCacheMetadata &&
     capturedRscDataRef.value !== null &&
@@ -1397,6 +1453,7 @@ async function renderAppPageLifecycleImpl(
     }
     applyPrerenderCacheLifeHeader(headers, requestCacheLife);
     applyPrerenderCacheTagsHeader(headers, cacheTags);
+    applyPrerenderLinkHeader(headers, getFrameworkLinkHeader(response.headers));
     // Recorded outside the response, which middleware can also produce, with
     // the redirect's own location. The prerender server marks the response.
     getRequestExecutionContext()?.recordPrerenderSpecialError?.({
@@ -1496,6 +1553,7 @@ async function renderAppPageLifecycleImpl(
         console.error(
           `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout`,
         );
+        bailedOutToClientRendering = true;
         options.clearRequestContext();
         const headers = new Headers();
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
@@ -1504,6 +1562,18 @@ async function renderAppPageLifecycleImpl(
         const response = internalServerErrorResponse(undefined, { headers });
         applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
         return Promise.resolve(response);
+      }
+      // A route layout that threw is caught by the error boundary of a segment
+      // above it, as Next.js nests a segment's error boundary inside its
+      // layout (create-component-tree.tsx), so the boundary renders without
+      // that layout. The outermost layout that threw is the one shown.
+      const layoutFailure = getAppPageLayoutGate(options.element)?.failure() ?? null;
+      if (layoutFailure && !resolveAppPageSpecialError(layoutFailure.error)) {
+        return options.renderErrorBoundaryResponse(
+          layoutFailure.error,
+          "rsc",
+          layoutFailure.layoutIndex,
+        );
       }
       const capturedRscError = rscErrorTracker.getCapturedError();
       return options.renderErrorBoundaryResponse(
@@ -1523,6 +1593,7 @@ async function renderAppPageLifecycleImpl(
       );
       const onSsrError: AppPageBoundaryOnError = (error, requestInfo, errorContext) => {
         if (renderSpan) recordAppPageRenderError(renderSpan, error);
+        prerenderRenderErrors.note(error);
         staticGenerationStatus.capture(error);
         return baseOnSsrError(error, requestInfo, errorContext);
       };
@@ -1635,8 +1706,36 @@ async function renderAppPageLifecycleImpl(
     },
   });
   options.onRenderComplete?.(htmlRender.renderComplete);
+  // A render no client waits on, such as a warm-up or a regeneration, is
+  // whole before it answers. As in Next.js, one that reported an error is a
+  // 500 that nothing stores.
+  const wholeRenderReportedError = (isDynamic: () => boolean): boolean =>
+    options.renderWholeDocument === true &&
+    options.isPrerender !== true &&
+    prerenderRenderErrors.failsBuild(isDynamic);
   if (htmlRender.response) {
     let shellResponse = htmlRender.response;
+    // So is one whose special error escaped the shell while another error was
+    // reported. A render that may be stored has settled its Flight render, and
+    // the boundary renders as its document streams, so its dynamic API use is
+    // known once its document is read.
+    if (
+      shellSpecialError &&
+      options.renderWholeDocument === true &&
+      options.isPrerender !== true &&
+      prerenderRenderErrors.reported()
+    ) {
+      shellResponse = await bufferPrerenderResponse(shellResponse);
+      if (wholeRenderReportedError(consumeRenderDynamicUsage)) {
+        const headers = new Headers(shellResponse.headers);
+        headers.delete("location");
+        headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        const response = new Response(shellResponse.body, { headers, status: 500 });
+        copyLinkHeaderProvenance(shellResponse.headers, response.headers);
+        return response;
+      }
+    }
     // The shell error's own document takes the winning error's status, and
     // is stored with it.
     if (
@@ -1669,11 +1768,11 @@ async function renderAppPageLifecycleImpl(
         shellResponse,
         shellSpecialError,
         prerenderedSpecialError,
-      );
+      ).then((response) => finalizePrerenderRenderError(response));
     }
     const response = applyIneligibleRouteCachePolicy(shellResponse, options);
     if (shellSpecialError) markPrerenderedDynamicShellSpecialError(response, shellSpecialError);
-    return response;
+    return finalizePrerenderRenderError(response);
   }
   let htmlStream = htmlRender.htmlStream;
   if (!htmlStream) {
@@ -1690,10 +1789,7 @@ async function renderAppPageLifecycleImpl(
       // again around its holes instead (see hasPlaceholderParamCache).
       prelude: prelude !== undefined && shellState?.hasPlaceholderParamCache !== true,
       postponed: prelude?.postponed ?? null,
-      resumeDataCache:
-        resumeDataCache && !isResumeDataCacheEmpty(resumeDataCache)
-          ? stringifyResumeDataCache(resumeDataCache)
-          : null,
+      resumeDataCache: resumeDataCache ? stringifyResumeDataCache(resumeDataCache) : null,
       // The build and shell production record the generated params themselves.
       generated: null,
     }));
@@ -1818,7 +1914,7 @@ async function renderAppPageLifecycleImpl(
     responseKind: "html",
   });
 
-  if (htmlRender.shellErrorRecovered) {
+  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {
     const response = buildAppPageHtmlResponse(safeHtmlStream, {
       cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
       draftCookie,
@@ -1833,7 +1929,7 @@ async function renderAppPageLifecycleImpl(
       timing: htmlResponseTiming,
     });
     applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
-    return response;
+    return finalizePrerenderRenderError(response, () => dynamicUsedDuringRender);
   }
 
   if (htmlResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
@@ -1852,7 +1948,10 @@ async function renderAppPageLifecycleImpl(
     );
 
     if (options.isPrerender === true) {
-      return isrResponse;
+      // The build stores only the renderer's Link; config and middleware
+      // values are applied again when the stored page is served.
+      applyPrerenderLinkHeader(isrResponse.headers, linkHeader);
+      return finalizePrerenderRenderError(isrResponse, () => dynamicUsedDuringRender);
     }
 
     return finalizeHtmlCacheWrite(isrResponse, {
@@ -1875,11 +1974,15 @@ async function renderAppPageLifecycleImpl(
       timing: htmlResponseTiming,
     }),
   );
+  if (options.isPrerender === true) applyPrerenderLinkHeader(response.headers, linkHeader);
+  // Marks the response in place.
+  finalizePrerenderRenderError(response, () => dynamicUsedDuringRender);
   return finalizeAppPageCacheabilityEvaluationResponse(response, {
     capturedDynamicUsageBeforeContextCleanup() {
       return dynamicUsedBeforeContextCleanup;
     },
     consumeDynamicUsage: consumeRenderDynamicUsage,
+    renderReportedError: prerenderRenderErrors.reported,
     consumeRenderObservationState,
     getPageTags() {
       return options.getPageTags();

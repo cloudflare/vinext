@@ -345,14 +345,17 @@ function skipsEdgeMetadataRoute(
   return true;
 }
 
-function isUseCacheFunction(value: MetadataRouteFunction | null): boolean {
-  return value !== null && Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true;
-}
-
 /**
- * Enumerate metadata URLs whose default export is an explicit public
- * `"use cache"` function. These are safe to invoke during prerendering and the
- * resulting response can be seeded as an App Route artifact.
+ * Enumerate the code-generated metadata URLs a Next.js build prerenders.
+ * Next.js compiles each into a GET Route Handler that is static unless it
+ * uses a request-time API or dynamic config (`dynamic = "force-dynamic"`,
+ * `revalidate = 0`), whether or not its default export is `"use cache"`. A
+ * render that turns out dynamic marks its prerender response with
+ * `revalidate: 0`, so the build skips it instead of storing it.
+ * `generateSitemaps` and `generateImageMetadata` give the ids below a static
+ * prefix; their generators still run under dynamic config, so their errors
+ * fail the build. A route under a dynamic segment is left to request time.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/utils.ts (isPageStatic)
  */
 export async function getPrerenderableMetadataRoutePaths(
   metadataRoutes: readonly MetadataRuntimeRoute[],
@@ -363,25 +366,32 @@ export async function getPrerenderableMetadataRoutePaths(
     if (!route.isDynamic) continue;
     const functions = getMetadataRouteFunctions(route);
     if (!functions.defaultExport || skipsEdgeMetadataRoute(route, functions)) continue;
-    if (route.servedUrl.includes("[") || !isUseCacheFunction(functions.defaultExport)) continue;
+    if (route.servedUrl.includes("[")) continue;
+    const forceDynamic =
+      route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0;
+    const toPrerenderable = (path: string): PrerenderableMetadataRoute => ({
+      path,
+      routePattern: route.servedUrl,
+      routeSegments: route.routeSegments ?? [],
+    });
 
-    if (route.type !== "sitemap" || !functions.generateSitemaps) {
-      paths.push({
-        path: route.servedUrl,
-        routePattern: route.servedUrl,
-        routeSegments: route.routeSegments ?? [],
-      });
-      continue;
-    }
-
-    const generateSitemaps = functions.generateSitemaps;
-    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
-    for (const path of generatedSitemapPaths(route, sitemaps)) {
-      paths.push({
-        path,
-        routePattern: route.servedUrl,
-        routeSegments: route.routeSegments ?? [],
-      });
+    if (route.type === "sitemap" && functions.generateSitemaps) {
+      const generateSitemaps = functions.generateSitemaps;
+      const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
+      const sitemapPaths = generatedSitemapPaths(route, sitemaps);
+      if (!forceDynamic) paths.push(...sitemapPaths.map(toPrerenderable));
+    } else if (functions.generateImageMetadata) {
+      // Next.js's generated generateStaticParams passes its plain params.
+      const generateImageMetadata = functions.generateImageMetadata;
+      const imageMetadata = await runMetadataRouteGenerator(
+        route,
+        async () => generateImageMetadata({ params: {} }),
+        true,
+      );
+      const imagePaths = generatedImagePaths(route, imageMetadata);
+      if (!forceDynamic) paths.push(...imagePaths.map(toPrerenderable));
+    } else if (!forceDynamic) {
+      paths.push(toPrerenderable(route.servedUrl));
     }
   }
 

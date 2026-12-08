@@ -4,10 +4,10 @@
  * 1.x lists `module` (ESM) before `node` (CommonJS), so its ESM barrel must be
  * analyzed and the import rewritten.
  */
-import { afterEach, describe, it, expect } from "vite-plus/test";
+import { afterAll, afterEach, describe, it, expect } from "vite-plus/test";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Plugin, ViteDevServer } from "vite-plus";
+import { createServer, type Plugin, type ViteDevServer } from "vite-plus";
 import { createOptimizeImportsPlugin } from "../packages/vinext/src/plugins/optimize-imports.js";
 import { toSlash } from "pathslash";
 import { buildAppFixture, startFixtureServer } from "./helpers.js";
@@ -20,6 +20,38 @@ function unwrapHook(hook: any): ((...args: any[]) => any) | undefined {
   return typeof hook === "function" ? hook : hook?.handler;
 }
 
+// The plugin resolves the barrel entry with Vite's resolver, so the transform
+// runs with one whose server environments use Vite's default conditions.
+let resolverServer: ViteDevServer | undefined;
+afterAll(async () => {
+  await resolverServer?.close();
+});
+
+async function resolverContext(envName: string) {
+  resolverServer ??= await createServer({
+    root: FIXTURE_ROOT,
+    configFile: false,
+    logLevel: "silent",
+    // No dependency scan: the fixture's real dev server owns its .vite cache.
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    environments: Object.fromEntries(
+      ["rsc", "ssr"].map((name) => [
+        name,
+        {
+          optimizeDeps: { noDiscovery: true, include: [] },
+          resolve: {
+            noExternal: true,
+            conditions: name === "rsc" ? ["react-server", "module", "node"] : ["module", "node"],
+          },
+        },
+      ]),
+    ),
+  });
+  const container = resolverServer.environments[envName].pluginContainer;
+  return { environment: { name: envName }, resolve: container.resolveId.bind(container) };
+}
+
 async function transformImport(
   packageName: string,
   envName: string,
@@ -27,13 +59,12 @@ async function transformImport(
 ) {
   const plugin = createOptimizeImportsPlugin(
     () => ({ optimizePackageImports: [packageName] }) as any,
-    () => FIXTURE_ROOT,
   ) as Plugin;
   await unwrapHook((plugin as any).buildStart)?.call(plugin);
 
   const transform = unwrapHook(plugin.transform)!;
   const result = await transform.call(
-    { ...plugin, environment: { name: envName } },
+    { ...plugin, ...(await resolverContext(envName)) },
     code,
     path.posix.join(FIXTURE_ROOT, "app/page.tsx"),
   );

@@ -563,9 +563,21 @@ test.describe("production server action ownership", () => {
 
   test("stops recursive forwarding after an owner rewrite", async ({ page }) => {
     const response = await postAction(page, "/ownership/report/public", app.actionIds.loop);
-    expect(response.status).toBe(200);
-    expect(response.body).toBe("{}");
+    expect(response.status).toBe(409);
+    expect(response.headers["x-nextjs-action-not-found"]).toBe("1");
+    expect(response.body).toBe("Server Action unavailable.");
     expect(response.body).not.toContain("LOOP_ACTION_EXECUTED");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/action-forward-loop/action-forward-loop.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/action-forward-loop/action-forward-loop.test.ts
+  test("renders the action-not-found error when a rewrite sends the action POST to a route that does not bundle it", async ({
+    page,
+  }) => {
+    await page.goto(`${app.baseUrl}/ownership/forward-loop/with-action`);
+    await waitForAppRouterHydration(page);
+    await page.click("#run-action");
+    await expect(page.locator("#action-not-found-error")).toBeVisible();
   });
 
   test("decodes only route-owned Server Actions as argument references", async ({ page }) => {

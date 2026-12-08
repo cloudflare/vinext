@@ -601,6 +601,109 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     });
   });
 
+  // A data entry may be read in the part of a page a stored shell holds, which
+  // resuming the shell skips: its replay renders the page whole, or the cached
+  // function never runs and the regeneration fails with "did not rewrite data
+  // key". A shell regenerates as the render that misses it stores it.
+  it("replays a data entry's render whole, and a shell's as a miss renders it", async () => {
+    dispatchWithIdentity();
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const dataCache = createResponseStoreDataCacheAdapter();
+    stages.response.mockImplementation(async () => {
+      if (!(await dataCache.get("html:/[slug]"))) {
+        await dataCache.set(
+          "html:/[slug]",
+          { kind: "APP_PAGE", html: "<!--fallback-->", status: 200 } as never,
+          { revalidate: 60, tags: [] },
+        );
+      }
+      if (!(await dataCache.get("data:/page"))) {
+        await dataCache.set(
+          "data:/page",
+          { kind: "FETCH", data: { body: "", headers: {}, url: "" }, revalidate: 60 } as never,
+          { revalidate: 60, tags: [] },
+        );
+      }
+      return new Response("rendered", { headers: { "Cache-Control": "no-store" } });
+    });
+    await (
+      await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+    ).text();
+
+    const regenerate = async (isShell: boolean) => {
+      const [url, entry] = [...entries.entries()].find(
+        ([, entry]) =>
+          entry.options?.revalidator?.id === "vinext:data" &&
+          entry.body.includes("APP_PAGE") === isShell,
+      )!;
+      stages.response.mockClear();
+      await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entry.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(url),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+      return stages.response.mock.calls[0]![5];
+    };
+
+    expect(await regenerate(false)).toEqual({ cache: "bypass", regeneratesDataEntry: true });
+    expect(await regenerate(true)).toEqual({ cache: "bypass" });
+  });
+
+  it("recomputes a data entry once when its replay reads it in two scopes", async () => {
+    dispatchWithIdentity();
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const dataCache = createResponseStoreDataCacheAdapter();
+    let computed = 0;
+    const reads: unknown[] = [];
+    stages.response.mockImplementation(async () => {
+      // As generateStaticParams and the page read one cached fetch.
+      for (let scope = 0; scope < 2; scope++) {
+        const read = await dataCache.get("data:/page");
+        reads.push(read?.value);
+        if (!read) {
+          computed++;
+          await dataCache.set(
+            "data:/page",
+            { kind: "FETCH", data: { body: String(computed), headers: {}, url: "" } } as never,
+            { revalidate: 60, tags: [] },
+          );
+        }
+      }
+      return new Response("rendered", { headers: { "Cache-Control": "no-store" } });
+    });
+    await (
+      await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+    ).text();
+    const [dataKey, dataEntry] = [...entries.entries()].find(
+      ([, entry]) => entry.options?.revalidator?.id === "vinext:data",
+    )!;
+    computed = 0;
+    reads.length = 0;
+
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: dataEntry.options!.revalidator!.args as string[],
+        id: "vinext:data",
+        reason: "stale",
+        request: new Request(dataKey),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+
+    expect(computed).toBe(1);
+    expect(reads).toEqual([
+      undefined,
+      expect.objectContaining({ data: expect.objectContaining({ body: "1" }) }),
+    ]);
+    expect(await regenerated.text()).toContain('"body":"1"');
+  });
+
   // A Pages page's custom _app can read the request host, so it regenerates
   // from the request that filled it, while the key names the identity.
   it("regenerates from the dispatch when the identity asks to", async () => {

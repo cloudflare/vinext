@@ -196,6 +196,9 @@ export function resolveAutoAppRoutePrefetch(
   // An export build has no server to run a rewrite, so an unmatched href
   // has no artifact to fetch.
   if (!match) return isExport ? NO_APP_ROUTE_PREFETCH : UNMATCHED_APP_ROUTE_PREFETCH;
+  // Document-only entries are route handlers: an RSC prefetch would run the
+  // handler and download its body, which a navigation can never reuse.
+  if (match.route.documentOnly === true) return NO_APP_ROUTE_PREFETCH;
 
   // Export builds only emit one full-route Flight artifact per pathname; they
   // have no server that can produce loading-shell, route-tree, or per-segment
@@ -242,28 +245,36 @@ export function resolveAutoAppRoutePrefetch(
     interceptionContext === null ? null : decodePercentEncodedUnreserved(interceptionContext),
     routeUrl.pathname,
   );
-  const isReusablePage =
+  const canPrefetchPage =
     !hasSearchParams &&
     !hasCacheComponentsLearningOnlyDynamicPath &&
+    (requiresRouteTreePrefetch || !rendersDynamically);
+  // A dynamic route's active parallel branches come from the click-time target
+  // tree, so a navigation can't reuse a full render of its page. A page under
+  // a loading boundary prefetches its loading shell instead, so a navigation
+  // can commit loading.js at once.
+  const isReusablePage =
+    canPrefetchPage &&
     (requiresRouteTreePrefetch ||
-      (!route.canPrefetchLoadingShell &&
-        route.requiresDynamicNavigationRequest !== true &&
-        !rendersDynamically));
+      (route.requiresDynamicNavigationRequest !== true && !route.canPrefetchLoadingShell));
   // Like Next.js, a Cache Components build prefetches a page's static shell,
   // so the prefetch never renders the page's dynamic holes. An intercepted
-  // page has none: it's never prerendered.
+  // page has none: it's never prerendered. A page under a loading boundary
+  // gets one too: Next.js prefetches its prerender, which stops at the
+  // boundary only where the page itself suspends.
   //
-  // A route that prefetches at runtime renders the prefetch with the request's
-  // search params and root params, so those hrefs get one too
-  // (`PrefetchHint.HasRuntimePrefetch`). So does a Partial Prefetching route's
-  // App Shell, which keeps the root params concrete and leaves the others to
-  // holes (vercel/next.js@643e34a).
+  // So does a dynamic route with parallel slots: Next.js's segment cache
+  // prefetches each slot's segments like any other, and the shell renders the
+  // slots the request has mounted. A page under root params gets its own
+  // shell, rendered with its root params, as Next.js prerenders a shell per
+  // root param value (build/static-paths/app.ts). A route that prefetches at
+  // runtime renders the prefetch with the request's search params, so those
+  // hrefs get one too (`PrefetchHint.HasRuntimePrefetch`). So does a Partial
+  // Prefetching route's App Shell, which keeps the root params concrete and
+  // leaves the others to holes (vercel/next.js@643e34a).
   const staticShell =
-    (isReusablePage ||
+    (canPrefetchPage ||
       (route.instant === "runtime" && !hasCacheComponentsLearningOnlyDynamicPath)) &&
-    (!requiresRouteTreePrefetch ||
-      route.instant === "runtime" ||
-      route.partialPrefetching === true) &&
     interceptionContext === null &&
     process.env.NODE_ENV === "production" &&
     String(process.env.__NEXT_CACHE_COMPONENTS) === "true";

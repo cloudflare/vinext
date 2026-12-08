@@ -30,6 +30,7 @@ import {
 import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -1473,6 +1474,11 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
+// Still a dynamic import, for the reason above; only its promise is cached, so
+// a request doesn't re-run module resolution (a synchronous hooks-thread round
+// trip with ESM loader hooks registered). cloudflare/vinext#2663 (@jlucaso1).
+const loadHeadersShim = memoizeModuleLoader(() => import("./headers.js"));
+
 export async function connection(): Promise<void> {
   const {
     getHeadersContext,
@@ -1480,7 +1486,7 @@ export async function connection(): Promise<void> {
     markRenderRequestApiUsage,
     suspendConnectionProbe,
     throwIfInsideCacheScope,
-  } = await import("./headers.js");
+  } = await loadHeadersShim();
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
     // A cache scope still fails to store what it computed after the error.

@@ -10,7 +10,7 @@ import { isExternalUrl, isHashOnlyChange } from "../packages/vinext/src/shims/ro
 import { extractVinextNextDataJson } from "../packages/vinext/src/client/vinext-next-data.js";
 import { compileClientMiddlewareMatchers } from "../packages/vinext/src/entries/pages-client-entry.js";
 import { toClientRewrites } from "../packages/vinext/src/client/client-rewrites.js";
-import type { NextRewrite } from "../packages/vinext/src/config/next-config.js";
+import type { HasCondition, NextRewrite } from "../packages/vinext/src/config/next-config.js";
 import { isValidModulePath } from "../packages/vinext/src/client/validate-module-path.js";
 import vinext from "../packages/vinext/src/index.js";
 import { safeJsonStringify } from "../packages/vinext/src/server/html.js";
@@ -2871,6 +2871,39 @@ describe("next/navigation shim", () => {
   // -------------------------------------------------------------------------
   // react-server re-exports
   // -------------------------------------------------------------------------
+  // Ported from Next.js: test/e2e/app-dir/app-esm-js/index.test.ts
+  // ("should not expose client-only navigation hooks in the react-server layer")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-esm-js/index.test.ts
+  // Next.js's navigation.react-server omits the client hooks entirely.
+  it("navigation.react-server omits the client-only hooks, like Next.js", async () => {
+    const rsc: Record<string, unknown> =
+      await import("../packages/vinext/src/shims/navigation.react-server.js");
+    for (const hook of [
+      "useRouter",
+      "usePathname",
+      "useSearchParams",
+      "useParams",
+      "useSelectedLayoutSegment",
+      "useSelectedLayoutSegments",
+      "useServerInsertedHTML",
+    ]) {
+      expect(hook in rsc, hook).toBe(false);
+    }
+    for (const api of [
+      "redirect",
+      "permanentRedirect",
+      "notFound",
+      "forbidden",
+      "unauthorized",
+      "unstable_rethrow",
+      "unstable_isUnrecognizedActionError",
+      "ReadonlyURLSearchParams",
+      "RedirectType",
+    ]) {
+      expect(api in rsc, api).toBe(true);
+    }
+  });
+
   it("navigation.react-server re-exports unstable_rethrow and stubs unstable_isUnrecognizedActionError", async () => {
     const rsc = await import("../packages/vinext/src/shims/navigation.react-server.js");
     expect(typeof rsc.unstable_rethrow).toBe("function");
@@ -18130,6 +18163,357 @@ describe("matchRedirect destination param substitution", () => {
       });
     }
   });
+
+  it("percent-encodes has captures substituted into an external redirect host", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirects = [
+      {
+        source: "/go",
+        has: [{ type: "query" as const, key: "tenant", value: "(?<tenant>.*)" }],
+        destination: "https://:tenant.example.com/:tenant?t=:tenant",
+        permanent: false,
+      },
+    ];
+    const match = (tenant: string) =>
+      matchRedirect("/go", redirects, { ...emptyCtx, query: new URLSearchParams({ tenant }) });
+
+    expect(match("acme")?.destination).toBe("https://acme.example.com/acme?t=acme");
+    // A decoded capture must not be able to end the authority and move the
+    // Location to another host. Path and query keep their verbatim rules.
+    for (const tenant of ["attacker.test#", "attacker.test/", "@attacker.test/", "a:1"]) {
+      const destination = match(tenant)!.destination;
+      expect(destination.startsWith("https://")).toBe(true);
+      expect(URL.canParse(destination)).toBe(false);
+    }
+    expect(match("attacker.test#")?.destination).toBe(
+      "https://attacker.test%23.example.com/attacker.test#?t=attacker.test#",
+    );
+  });
+
+  it("encodes a host capture after a scheme supplied by a param", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const result = matchRedirect(
+      "/go",
+      [
+        {
+          source: "/go",
+          has: [
+            { type: "query" as const, key: "proto", value: "(?<proto>.*)" },
+            { type: "query" as const, key: "h", value: "(?<h>.*)" },
+          ],
+          destination: ":proto::h.example.com/",
+          permanent: false,
+        },
+      ],
+      { ...emptyCtx, query: new URLSearchParams({ proto: "http", h: "attacker.test#" }) },
+    );
+
+    expect(result?.destination).toBe("http:attacker.test%23.example.com/");
+    expect(URL.canParse(result!.destination)).toBe(false);
+  });
+
+  it("encodes a host capture behind whitespace the URL parser ignores", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    for (const destination of [" https://:h.example.com/", "ht\ttps://:h.example.com/\n"]) {
+      const result = matchRedirect(
+        "/go",
+        [
+          {
+            source: "/go",
+            has: [{ type: "query" as const, key: "h", value: "(?<h>.*)" }],
+            destination,
+            permanent: false,
+          },
+        ],
+        { ...emptyCtx, query: new URLSearchParams({ h: "attacker.test#" }) },
+      );
+      expect(result?.destination).toBe("https://attacker.test%23.example.com/");
+    }
+  });
+
+  it("substitutes params verbatim after a non-special scheme without an authority", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirects = [
+      { source: "/mail/:email", destination: "mailto::email", permanent: false },
+      { source: "/call/:n", destination: "tel::n", permanent: false },
+    ];
+
+    expect(matchRedirect("/mail/team@example.com", redirects, emptyCtx)?.destination).toBe(
+      "mailto:team@example.com",
+    );
+    expect(matchRedirect("/call/+15550100", redirects, emptyCtx)?.destination).toBe(
+      "tel:+15550100",
+    );
+  });
+
+  it("follows each scheme's authority rules for non-http redirect destinations", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirect = (destination: string, value: string) =>
+      matchRedirect(
+        "/go",
+        [
+          {
+            source: "/go",
+            has: [{ type: "query" as const, key: "v", value: "(?<v>.*)" }],
+            destination,
+            permanent: false,
+          },
+        ],
+        { ...emptyCtx, query: new URLSearchParams({ v: value }) },
+      )?.destination;
+
+    // `\` is authority data in a non-special URL, so the param is still in
+    // the authority and gets encoded.
+    const nonSpecial = redirect("foo://safe.example\\:v/landing", "@attacker.test")!;
+    expect(nonSpecial).toBe("foo://safe.example\\%40attacker.test/landing");
+    expect(URL.canParse(nonSpecial)).toBe(false);
+    // `file:///` has an empty authority; the param after it is path text.
+    expect(redirect("file:///:v", "tmp/report.pdf")).toBe("file:///tmp/report.pdf");
+    expect(redirect("foo:///:v", "a/b")).toBe("foo:///a/b");
+  });
+
+  it("keeps a host-type capture redirect working", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    // Ported from Next.js test/integration/custom-routes (has-redirect-6).
+    const result = matchRedirect(
+      "/has-redirect-6",
+      [
+        {
+          source: "/has-redirect-6",
+          has: [{ type: "host" as const, key: "", value: "(?<subdomain>.*)-test.example.com" }],
+          destination: "https://:subdomain.example.com/some-path/end?a=b",
+          permanent: false,
+        },
+      ],
+      { ...emptyCtx, host: "hello-test.example.com" },
+    );
+
+    expect(result?.destination).toBe("https://hello.example.com/some-path/end?a=b");
+  });
+});
+
+// Ported from Next.js: test/e2e/custom-routes/custom-routes.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/custom-routes/custom-routes.test.ts
+// (has-redirect-2, has-rewrite-2, has-redirect-6) and the `matchHas` captures in
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
+describe("matchRedirect/matchRewrite has captures parity with Next.js matchHas", () => {
+  type Rule = { has?: HasCondition[]; missing?: HasCondition[]; destination: string };
+  type Request = {
+    headers?: Record<string, string>;
+    cookies?: Record<string, string>;
+    search?: string;
+    host?: string;
+  };
+
+  async function resolve(
+    kind: "redirect" | "rewrite",
+    rule: Rule,
+    request: Request,
+    source = "/source",
+    pathname = "/source",
+  ): Promise<string | null> {
+    const { matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const ctx = {
+      headers: new Headers(request.headers),
+      cookies: request.cookies ?? {},
+      query: new URLSearchParams(request.search),
+      host: request.host ?? "localhost",
+    };
+    const config = { source, ...rule };
+    if (kind === "rewrite") return matchRewrite(pathname, [config], ctx);
+    return matchRedirect(pathname, [{ ...config, permanent: false }], ctx)?.destination ?? null;
+  }
+
+  describe.each(["redirect", "rewrite"] as const)("%s", (kind) => {
+    // A condition without a value exposes the matched value under its key,
+    // reduced to letters (header keys are lowercased first, cookie keys are not).
+    // Destinations use the param in the path, so a rewrite does not also append
+    // it to the query.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "query key (has-redirect-2, has-rewrite-2)",
+        { has: [{ type: "query", key: "my-query" }], destination: "/dest/:myquery" },
+        { search: "?my-query=hellooo" },
+        "/dest/hellooo",
+      ],
+      [
+        "header key",
+        { has: [{ type: "header", key: "x-my-header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "header key lowercased before it is sanitized",
+        { has: [{ type: "header", key: "X-My-Header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key",
+        { has: [{ type: "cookie", key: "my-cookie" }], destination: "/dest/:mycookie" },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key keeps its case",
+        { has: [{ type: "cookie", key: "My-Cookie" }], destination: "/dest/:MyCookie" },
+        { cookies: { "My-Cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "key characters other than letters are dropped",
+        { has: [{ type: "query", key: "a_b-c1" }], destination: "/dest/:abc" },
+        { search: "?a_b-c1=hello" },
+        "/dest/hello",
+      ],
+      [
+        "host regex without named groups",
+        {
+          has: [{ type: "host", key: "", value: ".*\\.example\\.com" }],
+          destination: "/dest/:host",
+        },
+        { host: "sub.example.com" },
+        "/dest/sub.example.com",
+      ],
+      [
+        "value-less key beside named groups on the first duplicate query value",
+        {
+          has: [
+            { type: "query", key: "my-query" },
+            { type: "query", key: "role", value: "(?<role>.+)" },
+          ],
+          destination: "/dest/:myquery/:role",
+        },
+        { search: "?my-query=hellooo&role=admin&role=guest" },
+        "/dest/hellooo/admin",
+      ],
+    ])("captures the %s", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // A value regex exposes only its named groups, except that a host regex
+    // without named groups exposes the matched host as `host`.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "header",
+        {
+          has: [{ type: "header", key: "x-my-header", value: ".+" }],
+          destination: "/dest?value=:xmyheader",
+        },
+        { headers: { "x-my-header": "hello" } },
+        "/dest?value=:xmyheader",
+      ],
+      [
+        "cookie",
+        {
+          has: [{ type: "cookie", key: "my-cookie", value: ".+" }],
+          destination: "/dest?value=:mycookie",
+        },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest?value=:mycookie",
+      ],
+      [
+        "query",
+        {
+          has: [{ type: "query", key: "my-query", value: ".+" }],
+          destination: "/dest?value=:myquery",
+        },
+        { search: "?my-query=hello" },
+        "/dest?value=:myquery",
+      ],
+    ])("does not add the key for a %s value regex", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // Ported from has-redirect-6: named groups win over the group-less `host`
+    // capture, so `:host` stays a literal in the destination.
+    it("does not add `host` for a host regex with named groups (has-redirect-6)", async () => {
+      const rule: Rule = {
+        has: [{ type: "host", key: "", value: "(?<subdomain>.*)-test\\.example\\.com" }],
+        destination: "/dest/:subdomain?host=:host",
+      };
+      expect(await resolve(kind, rule, { host: "hello-test.example.com" })).toBe(
+        "/dest/hello?host=:host",
+      );
+    });
+
+    // Ported from has-redirect-2 and has-rewrite-2. Next.js appends a rewrite's
+    // captures to the destination query when the path uses none of them.
+    it("substitutes a value-less query key in the destination query (has-redirect-2, has-rewrite-2)", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/another?value=:myquery",
+      };
+      const request = { search: "?my-query=hellooo" };
+      expect(await resolve(kind, rule, request)).toBe(
+        kind === "redirect" ? "/another?value=hellooo" : "/another?value=hellooo&myquery=hellooo",
+      );
+      expect(await resolve(kind, rule, {})).toBeNull();
+    });
+
+    it("does not capture from missing conditions", async () => {
+      const rule: Rule = {
+        missing: [{ type: "query", key: "my-query" }],
+        destination: "/dest?value=:myquery",
+      };
+      expect(await resolve(kind, rule, {})).toBe("/dest?value=:myquery");
+      expect(await resolve(kind, rule, { search: "?my-query=hello" })).toBeNull();
+    });
+
+    // Next.js matchHas requires a truthy value for `has`, and treats a falsy
+    // value as absent for `missing`.
+    it.each<[string, HasCondition, Request]>([
+      ["query", { type: "query", key: "my-query" }, { search: "?my-query=" }],
+      ["header", { type: "header", key: "x-my-header" }, { headers: { "x-my-header": "" } }],
+      ["cookie", { type: "cookie", key: "my-cookie" }, { cookies: { "my-cookie": "" } }],
+    ])("treats an empty %s value as absent", async (_name, condition, request) => {
+      const destination = "/dest?value=:key";
+      expect(await resolve(kind, { has: [condition], destination }, request)).toBeNull();
+      expect(await resolve(kind, { missing: [condition], destination }, request)).toBe(destination);
+    });
+
+    // Next.js builds an array for a duplicate query key, so compiling a
+    // destination that uses its key throws. vinext instead captures the first
+    // value, like the duplicate-key conditions (#5094) and
+    // `URLSearchParams.get()`, and an empty first value still satisfies the
+    // presence check without being captured.
+    it("captures the first value of a value-less query condition on a duplicate key", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/dest/:myquery",
+      };
+      expect(await resolve(kind, rule, { search: "?my-query=a&my-query=b" })).toBe("/dest/a");
+      expect(
+        await resolve(kind, { ...rule, destination: "/dest" }, { search: "?my-query=&my-query=b" }),
+      ).toBe("/dest");
+    });
+
+    // A key without letters has no param name, so nothing is captured and a
+    // `:` in the destination (here the scheme) is left alone.
+    it("captures nothing for a key without letters", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "123" }],
+        destination: "https://example.com/dest",
+      };
+      expect(await resolve(kind, rule, { search: "?123=hello" })).toBe("https://example.com/dest");
+    });
+  });
+
+  it("captures a value-less has key in locale-static redirect rules", async () => {
+    const rule: Rule = {
+      has: [{ type: "query", key: "my-query" }],
+      destination: "/new?locale=:locale&value=:myquery",
+    };
+    const request = { search: "?my-query=hello" };
+    const source = "/:locale(en|fr)?/docs";
+    expect(await resolve("redirect", rule, request, source, "/docs")).toBe(
+      "/new?locale=&value=hello",
+    );
+    expect(await resolve("redirect", rule, request, source, "/fr/docs")).toBe(
+      "/new?locale=fr&value=hello",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -22102,6 +22486,265 @@ describe("Pages Router concurrent navigation", () => {
       );
       expect(win.history.pushState).not.toHaveBeenCalled();
     } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("throws incompatible-href-as when an inherited dynamic route gets an empty leading param", async () => {
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    Object.assign(win.location, {
+      pathname: "/ca/details",
+      href: "http://localhost/ca/details",
+    });
+    win.__NEXT_DATA__ = {
+      ...win.__NEXT_DATA__,
+      page: "/[zone]/details",
+      query: { zone: "ca" },
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      // `zone: ""` interpolates to `//details`, a protocol-relative URL.
+      await expect(Router.push({ query: { zone: "" } })).rejects.toThrow(
+        "The provided `as` value (//details) is incompatible with the `href` value (/[zone]/details). Read more: https://nextjs.org/docs/messages/incompatible-href-as",
+      );
+      expect(win.location.href).toBe("http://localhost/ca/details");
+      expect(win.history.pushState).not.toHaveBeenCalled();
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("rejects a root catch-all whose empty first segment interpolates to a // path", async () => {
+    // Next.js fetches same-origin data, then history.pushState throws a
+    // SecurityError for `//attacker.example/x`; the URL never leaves the app.
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    Object.assign(win.location, {
+      pathname: "/docs/a",
+      href: "http://localhost/docs/a",
+    });
+    win.__NEXT_DATA__ = {
+      ...win.__NEXT_DATA__,
+      page: "/[...slug]",
+      query: { slug: ["docs", "a"] },
+    };
+    (globalThis as any).window = win;
+    const message =
+      'The interpolated route path (//attacker.example/x) for the `href` value (/[...slug]) starts with "//" and would leave the current origin.';
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      await expect(
+        Router.push({
+          pathname: "/[...slug]",
+          query: { slug: ["", "attacker.example", "x"] },
+        }),
+      ).rejects.toThrow(message);
+      await expect(Router.push("/[...slug]?slug=&slug=attacker.example&slug=x")).rejects.toThrow(
+        message,
+      );
+      // The current route's params are inherited for a query-only update.
+      await expect(Router.push({ query: { slug: ["", "attacker.example", "x"] } })).rejects.toThrow(
+        message,
+      );
+      expect(win.location.href).toBe("http://localhost/docs/a");
+      expect(win.history.pushState).not.toHaveBeenCalled();
+
+      // Non-empty segments still interpolate and navigate.
+      await Router.push({ query: { slug: ["docs", "b"] } }, undefined, { shallow: true });
+      expect(win.history.pushState).toHaveBeenCalledWith(
+        expect.objectContaining({ __N: true }),
+        "",
+        "/docs/b",
+      );
+
+      // The app's own host is a same-origin URL, which stays a local path.
+      await Router.push({ query: { slug: ["", "localhost", "x"] } }, undefined, { shallow: true });
+      expect(win.history.pushState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ __N: true }),
+        "",
+        "/x",
+      );
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("keeps an empty root catch-all segment behind a non-default locale prefix", async () => {
+    // Next.js prefixes the interpolated `//attacker.example/x` with the locale
+    // as a plain string and navigates on the app origin to
+    // `/fr//attacker.example/x`. On the default locale nothing precedes it, so
+    // history.pushState rejects the protocol-relative URL.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+    const originalCustomEvent = globalThis.CustomEvent;
+    const pageModuleUrl = fixtureModuleUrl("fixtures/client-navigation-page.tsx");
+    const i18n = { locale: "fr", locales: ["en", "fr"], defaultLocale: "en" };
+    const slug = ["", "attacker.example", "x"];
+    const guardError = (path: string) =>
+      `The interpolated route path (${path}) for the \`href\` value (/[...slug]) starts with "//" and would leave the current origin.`;
+
+    // Every case starts on `/fr/a/b`, rendered by the root catch-all.
+    async function openCatchAllPage() {
+      const listeners = new Map<string, (event: any) => void>();
+      const { win, pushState } = createNavWindow();
+      Object.assign(win.location, { pathname: "/fr/a/b", href: "http://localhost/fr/a/b" });
+      Object.assign(win, {
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: i18n.locales,
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_PAGE_LOADERS__: { "/[...slug]": async () => import(pageModuleUrl) },
+        __VINEXT_PAGE_PATTERNS__: ["/[...slug]"],
+      });
+      win.addEventListener = vi.fn((type: string, handler: (event: any) => void) => {
+        listeners.set(type, handler);
+      });
+      win.__NEXT_DATA__ = { ...win.__NEXT_DATA__, page: "/[...slug]", query: { slug: ["a", "b"] } };
+      (globalThis as any).window = win;
+      const fetch = vi.fn(async (url: RequestInfo | URL) => {
+        const href = getFetchHref(url);
+        if (!href.startsWith("/fr/")) throw new Error(`Unexpected fetch: ${href}`);
+        return new Response(buildNavHtml("/[...slug]", pageModuleUrl, {}, i18n), { status: 200 });
+      });
+      globalThis.fetch = fetch;
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+      return { Router, win, pushState, fetch, listeners };
+    }
+
+    (globalThis as any).CustomEvent = class CustomEventMock {
+      constructor(public type: string) {}
+    } as any;
+    try {
+      for (const [url, shallow] of [
+        [{ pathname: "/[...slug]", query: { slug } }, false],
+        [{ query: { slug } }, true],
+      ] as const) {
+        const { Router, win, pushState, fetch, listeners } = await openCatchAllPage();
+        await expect(Router.push(url, undefined, { shallow })).resolves.toBe(true);
+        expect(pushState).toHaveBeenCalledTimes(1);
+        expect(pushState.mock.calls[0][2]).toBe("/fr//attacker.example/x");
+        expect(pushState.mock.calls[0][0]).toMatchObject({
+          url: "/[...slug]?slug=&slug=attacker.example&slug=x",
+          as: "/fr//attacker.example/x",
+        });
+        expect(Router.query).toEqual({ slug });
+        expect(Router.asPath).toBe("//attacker.example/x");
+        if (shallow) {
+          expect(fetch).not.toHaveBeenCalled();
+          continue;
+        }
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(getFetchHref(fetch.mock.calls[0][0])).toBe(
+          "/fr//attacker.example/x?slug=&slug=attacker.example&slug=x",
+        );
+
+        // Going back to the entry refetches it behind the same locale prefix.
+        const { installPagesRouterRuntime } =
+          await import("../packages/vinext/src/shims/pages-router-runtime.js");
+        installPagesRouterRuntime();
+        fetch.mockClear();
+        const completed = new Promise<void>((resolve) => {
+          Router.events.on("routeChangeComplete", () => resolve());
+        });
+        listeners.get("popstate")!({ state: win.history.state });
+        await completed;
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(getFetchHref(fetch.mock.calls[0][0])).toBe(
+          "/fr//attacker.example/x?slug=&slug=attacker.example&slug=x",
+        );
+      }
+
+      // The interpolated path has no locale of its own, even when its first
+      // segment looks like one.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await Router.push({ query: { slug: ["", "fr", "x"] } }, undefined, { shallow: true });
+        expect(pushState.mock.calls[0][2]).toBe("/fr//fr/x");
+        expect(Router.query).toEqual({ slug: ["", "fr", "x"] });
+      }
+      for (const [url, path] of [
+        [{ pathname: "/[...slug]", query: { slug } }, "//attacker.example/x"],
+        [{ query: { slug: ["", "fr", "x"] } }, "//fr/x"],
+      ] as const) {
+        const { Router, pushState } = await openCatchAllPage();
+        await expect(Router.push(url, undefined, { locale: "en", shallow: true })).rejects.toThrow(
+          guardError(path),
+        );
+        expect(pushState).not.toHaveBeenCalled();
+      }
+
+      // An explicit `as` is the caller's display URL: it is not rewritten, and
+      // only the route fetch target takes the prefixed `//` path.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await Router.push({ query: { slug } }, "/?q=/.//z", { shallow: true });
+        expect(pushState.mock.calls[0][2]).toBe("/fr?q=/.//z");
+        expect(Router.asPath).toBe("/?q=/.//z");
+      }
+      // A query-only `as` resolves to the route pattern, which Next.js
+      // interpolates again without the locale prefix: pushState rejects it.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await expect(Router.push({ query: { slug } }, "?q=1", { shallow: true })).rejects.toThrow(
+          guardError("//attacker.example/x"),
+        );
+        expect(pushState).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      (globalThis as any).CustomEvent = originalCustomEvent;
+    }
+  });
+
+  it("matches an explicit as against the route before interpolating the href query", async () => {
+    // Next.js Router.change() collapses `//details` to `/details`, then rejects
+    // it because `/details` does not match `/[id]/details` and `id` is empty.
+    const previousWindow = (globalThis as any).window;
+    const { win, pushState } = createNavWindow();
+    Object.assign(win, {
+      __VINEXT_LOCALE__: "en",
+      __VINEXT_LOCALES__: ["en", "fr"],
+      __VINEXT_DEFAULT_LOCALE__: "en",
+    });
+    (globalThis as any).window = win;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      await expect(Router.push("/[id]/details?id=", "//details")).rejects.toThrow(
+        "The provided `as` value (/details) is incompatible with the `href` value (/[id]/details). Read more: https://nextjs.org/docs/messages/incompatible-href-as",
+      );
+      expect(pushState).not.toHaveBeenCalled();
+
+      // Matching masks, locale-prefixed masks and masks whose params come from
+      // the href query still navigate.
+      await Router.push("/[id]/details", "/abc/details", { shallow: true });
+      expect(win.location.pathname).toBe("/abc/details");
+      await Router.push("/[id]/details", "/abc/details", { locale: "fr", shallow: true });
+      expect(win.location.pathname).toBe("/fr/abc/details");
+      await Router.push("/[id]/details?id=abc", "/custom-mask", { locale: "en", shallow: true });
+      expect(win.location.pathname).toBe("/custom-mask");
+    } finally {
+      error.mockRestore();
       vi.resetModules();
       if (previousWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = previousWindow;
@@ -35232,9 +35875,16 @@ describe("next/offline shim", () => {
     expect(typeof offline.useOffline).toBe("function");
   });
 
-  it("useOffline returns false (no-op stub)", async () => {
+  // Without experimental.useOffline the App Router mounts no OfflineProvider,
+  // so the context default (online) is what every render reads, as in Next.js.
+  it("useOffline reports online without an OfflineProvider", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
     const offline = await import("../packages/vinext/src/shims/offline.js");
-    expect(offline.useOffline()).toBe(false);
+    function Status() {
+      return React.createElement("span", null, offline.useOffline() ? "offline" : "online");
+    }
+    expect(renderToString(React.createElement(Status))).toBe("<span>online</span>");
   });
 });
 

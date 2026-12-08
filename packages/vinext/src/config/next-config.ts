@@ -125,54 +125,43 @@ async function withNextPackageIdentity<T>(callback: () => T | Promise<T>): Promi
   }
 }
 
+const BODY_SIZE_UNITS = {
+  b: 1,
+  kb: 1 << 10,
+  mb: 1 << 20,
+  gb: 1 << 30,
+  tb: 1024 ** 4,
+  pb: 1024 ** 5,
+} as const;
+const BODY_SIZE_PATTERN = /^([+-]?\d+(?:\.\d+)?) *(kb|mb|gb|tb|pb)$/i;
+
 /**
  * Parse a body size limit value (string or number) into bytes.
- * Accepts Next.js-style strings like "1mb", "500kb", "10mb", bare number strings like "1048576" (bytes),
- * and numeric values. Supports b, kb, mb, gb, tb, pb units.
- * Returns the default 1MB if the value is not provided or invalid.
- * Throws if the parsed value is less than 1.
+ * Mirrors Next.js's vendored bytes.parse() behavior for strings and passes
+ * numeric values through directly.
+ * Returns the default 1MB if the value is not provided.
+ * Throws Next.js's canonical config error if the value is invalid or less than 1 byte.
  */
-export function parseBodySizeLimit(value: string | number | undefined | null): number {
-  if (value === undefined || value === null) return 1 * 1024 * 1024;
+export function parseBodySizeLimit(value: unknown): number {
+  if (value === undefined) return 1 * 1024 * 1024;
   if (typeof value === "number") {
-    if (value < 1) throw new Error(`Body size limit must be a positive number, got ${value}`);
+    if (Number.isNaN(value) || value < 1) throwInvalidServerActionsBodySizeLimit();
     return value;
   }
-  const trimmed = value.trim();
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb|pb)?$/i);
-  if (!match) {
-    console.warn(
-      `[vinext] Invalid bodySizeLimit value: "${value}". Expected a number or a string like "1mb", "500kb". Falling back to 1MB.`,
-    );
-    return 1 * 1024 * 1024;
-  }
-  const num = parseFloat(match[1]);
-  const unit = (match[2] ?? "b").toLowerCase();
-  let bytes: number;
-  switch (unit) {
-    case "b":
-      bytes = Math.floor(num);
-      break;
-    case "kb":
-      bytes = Math.floor(num * 1024);
-      break;
-    case "mb":
-      bytes = Math.floor(num * 1024 * 1024);
-      break;
-    case "gb":
-      bytes = Math.floor(num * 1024 * 1024 * 1024);
-      break;
-    case "tb":
-      bytes = Math.floor(num * 1024 * 1024 * 1024 * 1024);
-      break;
-    case "pb":
-      bytes = Math.floor(num * 1024 * 1024 * 1024 * 1024 * 1024);
-      break;
-    default:
-      return 1 * 1024 * 1024;
-  }
-  if (bytes < 1) throw new Error(`Body size limit must be a positive number, got ${bytes}`);
+  if (typeof value !== "string") throwInvalidServerActionsBodySizeLimit();
+  const match = BODY_SIZE_PATTERN.exec(value);
+  const amount = match ? Number.parseFloat(match[1]) : Number.parseInt(value, 10);
+  const unit = (match ? match[2].toLowerCase() : "b") as keyof typeof BODY_SIZE_UNITS;
+  const bytes = Math.floor(BODY_SIZE_UNITS[unit] * amount);
+  if (Number.isNaN(bytes) || bytes < 1) throwInvalidServerActionsBodySizeLimit();
   return bytes;
+}
+
+function throwInvalidServerActionsBodySizeLimit(): never {
+  throw new Error(
+    "Server Actions Size Limit must be a valid number or filesize format larger than 1MB: " +
+      "https://nextjs.org/docs/app/api-reference/next-config-js/serverActions#bodysizelimit",
+  );
 }
 
 export type HasCondition = {
@@ -288,6 +277,28 @@ export type NextIntlCatalogLoader = {
   test: RegExp;
   /** The loader's `options`. */
   options: Record<string, unknown>;
+};
+
+/** A webpack loader and its options, from a `turbopack.rules` entry. */
+export type TurbopackLoaderItem = {
+  loader: string;
+  options: Record<string, unknown>;
+};
+
+/**
+ * One `turbopack.rules` item. A rule key with an array of items gives one
+ * rule per item, in order, as Next.js passes them to Turbopack.
+ */
+export type TurbopackRule = {
+  /** The rule's key: a basename glob, or a project-relative path glob if it has a `/`. */
+  glob: string;
+  loaders: TurbopackLoaderItem[];
+  /** `as`: renames the module after its loaders run (each `*` is the module's path). */
+  as: string | null;
+  /** The raw `condition`, matched like Turbopack's `ConditionItem`. */
+  condition: unknown;
+  /** `type`: the module type the rule gives the module after its loaders. */
+  type: string | null;
 };
 
 export type PrefetchInliningConfig =
@@ -449,8 +460,11 @@ export type NextConfig = {
   distDir?: string;
   /** File extensions treated as routable pages/routes (Next.js pageExtensions) */
   pageExtensions?: string[];
+  /** The workspace root file tracing (and Turbopack) start from. */
+  outputFileTracingRoot?: string;
   /** Turbopack-compatible module resolution options. */
   turbopack?: {
+    root?: string;
     resolveAlias?: Record<string, unknown>;
     resolveExtensions?: string[];
     [key: string]: unknown;
@@ -517,6 +531,12 @@ export type NextConfig = {
     /** Remove `console.*` calls from the client bundle. */
     removeConsole?: boolean | { exclude?: string[] };
     /**
+     * Emotion's SWC transform and `@emotion/react` JSX runtime.
+     * Mirrors Next.js `compiler.emotion`.
+     * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#emotion
+     */
+    emotion?: EmotionConfig;
+    /**
      * Inline compile-time constants in both client and server bundles.
      * Mirrors Next.js `compiler.define`.
      * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#define
@@ -544,6 +564,12 @@ export type NextConfig = {
      * `useRouter().experimental_gesturePush()`.
      */
     gestureTransition?: boolean;
+    /**
+     * Enables `useOffline()` from `next/offline` and the App Router's offline
+     * retry: a navigation, Server Action or prefetch that loses the network
+     * waits for it to return and runs again.
+     */
+    useOffline?: boolean;
     /**
      * Enables App Router Segment Cache prefetch inlining. When provided as an
      * object, thresholds are resolved with Next.js defaults and non-finite
@@ -636,6 +662,12 @@ export type ResolvedNextConfig = {
   output: "" | "export" | "standalone";
   /** Configured `distDir`, as written by the user (default `.next`). */
   distDir: string;
+  /**
+   * The configured workspace root: `outputFileTracingRoot`, else
+   * `turbopack.root`, made absolute. Unset when neither is configured; Next.js
+   * then infers it (see `utils/find-root.ts`).
+   */
+  outputFileTracingRoot: string | undefined;
   pageExtensions: string[];
   resolveExtensions: string[] | null;
   serverResolveExtensions: string[] | null;
@@ -680,6 +712,8 @@ export type ResolvedNextConfig = {
    * `useRouter().experimental_gesturePush()`.
    */
   gestureTransition: boolean;
+  /** `experimental.useOffline`: `next/offline` and the App Router's offline retry. */
+  useOffline: boolean;
   /**
    * Resolved `experimental.prefetchInlining` config. Next.js normalizes `true`
    * and partial object config into concrete thresholds.
@@ -723,6 +757,18 @@ export type ResolvedNextConfig = {
   forceSwcTransforms: boolean;
   /** Packages treated as application code by Turbopack's foreign-code condition. */
   turbopackTranspilePackages: string[];
+  /** Globs of `turbopack.rules` (and `experimental.turbo.rules`). */
+  turbopackRuleGlobs: string[];
+  /** `turbopack.rules`, one entry per rule item. vinext runs their loaders and module types. */
+  turbopackRules: TurbopackRule[];
+  /**
+   * The `module.rules` the `webpack()` callback adds, from the client and the
+   * server probe. Empty when the config has a Turbopack config, which makes
+   * `next build` ignore the webpack config.
+   */
+  webpackLoaderRules: { client: unknown[]; server: unknown[] };
+  /** Whether next.config has a `webpack` function, which may add loaders vinext doesn't run. */
+  customWebpackConfig: boolean;
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
   /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
@@ -807,6 +853,8 @@ export type ResolvedNextConfig = {
    * except the specified method names (case-insensitive).
    */
   removeConsole: boolean | { exclude: string[] };
+  /** Mirrors Next.js `compiler.emotion`; `false` when unset. */
+  emotion: EmotionConfig;
   /**
    * Mirrors Next.js `experimental.disableOptimizedLoading`. When `false`
    * (the default), Pages Router page scripts are emitted with `defer` in
@@ -1224,8 +1272,12 @@ function warnConfigOnce(message: string): void {
   console.warn(message);
 }
 
-function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
-  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+/** Names the active config source in messages: an inline config skips the disk file. */
+function describeConfigSource(root: string, configSource: string | undefined): string {
+  return configSource ?? path.basename(findNextConfigPath(root) ?? "next.config.js");
+}
+
+function warnDeprecatedConfigOptions(config: NextConfig, configFileName: string): void {
   const warnings = [
     [
       "experimental.middlewarePrefetch",
@@ -1266,6 +1318,42 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
       );
     }
   }
+}
+
+/**
+ * Next.js validates next.config against its schema before every build and dev
+ * start, with either bundler, and turns the unrecognized
+ * `experimental.turbopackPersistentCaching*` keys (renamed to
+ * `turbopackFileSystemCacheFor{Dev,Build}`) into fatal errors instead of
+ * warnings. Ported from `normalizeNextConfigZodErrors` and
+ * `validateConfigSchema` in packages/next/src/server/config.ts.
+ */
+function rejectRemovedExperimentalOptions(config: NextConfig, configFileName: string): void {
+  const experimental = readOptionalRecord(config.experimental);
+  if (!experimental) return;
+  // Zod reports every unrecognized key of `experimental` in one message, and
+  // Next.js matches the old option names inside that message.
+  const removedKeys = Object.keys(experimental).filter((key) =>
+    key.includes("turbopackPersistentCaching"),
+  );
+  if (removedKeys.length === 0) return;
+
+  const replacement = removedKeys.some((key) => key.includes("turbopackPersistentCachingForBuild"))
+    ? "turbopackFileSystemCacheForBuild"
+    : "turbopackFileSystemCacheForDev";
+  const error = [
+    `Unrecognized key(s) in object: ${removedKeys.map((key) => `'${key}'`).join(", ")} at "experimental"`,
+    `Use 'experimental.${replacement}' instead.`,
+    "Learn more: https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackFileSystemCache",
+  ];
+  throw new Error(
+    [
+      `Fatal next config errors found in ${configFileName} that must be fixed:`,
+      ...error.map((line) => `    ${line}`),
+      "These configuration options are required or have been migrated. Please update your configuration.",
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
+    ].join("\n"),
+  );
 }
 
 export async function resolveNextConfigInput(
@@ -1684,16 +1772,40 @@ function resolveHtmlLimitedBots(value: NextConfig["htmlLimitedBots"]): string | 
   return source;
 }
 
+/** Next.js `compiler.emotion`: `true` or an options object. */
+export type EmotionConfig =
+  | boolean
+  | {
+      autoLabel?: "never" | "dev-only" | "always";
+      labelFormat?: unknown;
+      importMap?: unknown;
+      sourceMap?: unknown;
+    };
+
+const EMOTION_AUTO_LABELS = new Set(["never", "dev-only", "always"]);
+
+function readEmotionConfig(value: unknown): EmotionConfig {
+  if (value === true) return true;
+  if (!isUnknownRecord(value)) return false;
+  return {
+    ...(typeof value.autoLabel === "string" && EMOTION_AUTO_LABELS.has(value.autoLabel)
+      ? { autoLabel: value.autoLabel as "never" | "dev-only" | "always" }
+      : {}),
+    // Next.js's config schema only warns about invalid values, and
+    // `getEmotionOptions` (build/swc/options.ts) passes these to SWC as
+    // written, so SWC rejects invalid ones under vinext as it does under Next.
+    ...(value.labelFormat !== undefined ? { labelFormat: value.labelFormat } : {}),
+    ...(value.importMap !== undefined ? { importMap: value.importMap } : {}),
+    ...(value.sourceMap !== undefined ? { sourceMap: value.sourceMap } : {}),
+  };
+}
+
 function readOptionalRecord(value: unknown): Record<string, unknown> | undefined {
   return isUnknownRecord(value) ? value : undefined;
 }
 
 function readOptionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-function readOptionalBodySizeLimit(value: unknown): string | number | undefined {
-  return typeof value === "string" || typeof value === "number" ? value : undefined;
 }
 
 function readStringArray(value: unknown): string[] {
@@ -2231,7 +2343,11 @@ export function resolveStrictRouteMatching(
 export async function resolveNextConfig(
   config: NextConfig | null,
   root: string = toSlash(process.cwd()),
-  options: { dev?: boolean } = {},
+  options: {
+    dev?: boolean;
+    /** Label for a config that does not come from `next.config.*` on disk. */
+    configSource?: string;
+  } = {},
 ): Promise<ResolvedNextConfig> {
   if (!config) {
     const buildId = await resolveBuildId(undefined);
@@ -2247,6 +2363,7 @@ export async function resolveNextConfig(
       typescript: {},
       output: "",
       distDir: ".next",
+      outputFileTracingRoot: undefined,
       pageExtensions: normalizePageExtensions(),
       resolveExtensions: null,
       serverResolveExtensions: null,
@@ -2258,6 +2375,7 @@ export async function resolveNextConfig(
       cachedNavigations: false,
       appNavFailHandling: false,
       gestureTransition: false,
+      useOffline: false,
       prefetchInlining: false,
       staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
       useCacheTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT * 0.9,
@@ -2277,6 +2395,10 @@ export async function resolveNextConfig(
       externalDir: false,
       forceSwcTransforms: false,
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
+      turbopackRuleGlobs: [],
+      turbopackRules: [],
+      webpackLoaderRules: { client: [], server: [] },
+      customWebpackConfig: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -2298,6 +2420,7 @@ export async function resolveNextConfig(
       deploymentId,
       sassOptions: null,
       removeConsole: false,
+      emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
       reactStrictMode: null,
@@ -2343,7 +2466,9 @@ export async function resolveNextConfig(
     );
   }
 
-  warnDeprecatedConfigOptions(config, root);
+  const configFileName = describeConfigSource(root, options.configSource);
+  warnDeprecatedConfigOptions(config, configFileName);
+  rejectRemovedExperimentalOptions(config, configFileName);
 
   const i18n = normalizeI18nConfig(config.i18n);
 
@@ -2474,9 +2599,14 @@ export async function resolveNextConfig(
   const staleTimes = resolveStaleTimes(experimental);
   const serverActionsConfig = readOptionalRecord(experimental?.serverActions);
   const serverActionsAllowedOrigins = readStringArray(serverActionsConfig?.allowedOrigins);
-  const serverActionsBodySizeLimitConfig = readOptionalBodySizeLimit(
-    serverActionsConfig?.bodySizeLimit,
-  );
+  const serverActionsBodySizeLimitConfig = serverActionsConfig?.bodySizeLimit;
+  if (
+    serverActionsBodySizeLimitConfig !== undefined &&
+    typeof serverActionsBodySizeLimitConfig !== "string" &&
+    typeof serverActionsBodySizeLimitConfig !== "number"
+  ) {
+    throwInvalidServerActionsBodySizeLimit();
+  }
   const serverActionsBodySizeLimit = parseBodySizeLimit(serverActionsBodySizeLimitConfig);
   // Preserve the verbatim config value (e.g. "2mb") for the "Body exceeded
   // {limit} limit" error message. Next.js surfaces the original string rather
@@ -2622,11 +2752,13 @@ export async function resolveNextConfig(
       Object.keys(webpackProbe.aliases).length > 0 ||
       webpackProbe.resolveExtensionsCustomized ||
       webpackProbe.instrumentationClientRouteManifest !== undefined ||
-      webpackProbe.nextIntlCatalogLoader !== null
+      webpackProbe.nextIntlCatalogLoader !== null ||
+      (!hasTurbopackConfig(config, experimental) &&
+        (webpackProbe.loaderRules.client.length > 0 || webpackProbe.loaderRules.server.length > 0))
     ) {
       console.warn(
         '[vinext] next.config option "webpack" is only partially supported. ' +
-          "vinext preserves resolve.alias, resolve.extensions, MDX loader settings, next-intl message catalog loaders, and instrumentation-client route manifests, but other webpack customization is ignored",
+          "vinext preserves resolve.alias, resolve.extensions, MDX loader settings, next-intl message catalog loaders, instrumentation-client route manifests, and module.rules loaders (when there is no Turbopack config), but other webpack customization is ignored",
       );
     } else {
       console.warn(
@@ -2643,11 +2775,33 @@ export async function resolveNextConfig(
   const pageExtensions = normalizePageExtensions(config.pageExtensions);
   const experimentalTurbo = readOptionalRecord(experimental?.turbo);
   const turbopack = readOptionalRecord(config.turbopack);
+  // Next.js copies the moved `experimental.outputFileTracingRoot` over the
+  // top-level option, resolves a relative root against the working directory,
+  // and prefers `outputFileTracingRoot` over `turbopack.root` when both are set
+  // (packages/next/src/server/config.ts).
+  const configuredRoot =
+    readOptionalString(experimental?.outputFileTracingRoot ?? config.outputFileTracingRoot) ||
+    readOptionalString(turbopack?.root);
+  const outputFileTracingRoot = configuredRoot ? path.resolve(configuredRoot) : undefined;
   const resolveExtensions = Array.isArray(turbopack?.resolveExtensions)
     ? readStringArray(turbopack.resolveExtensions)
     : Array.isArray(experimentalTurbo?.resolveExtensions)
       ? readStringArray(experimentalTurbo.resolveExtensions)
       : null;
+  const turbopackRuleGlobs = [
+    ...Object.keys(readOptionalRecord(turbopack?.rules) ?? {}),
+    ...Object.keys(readOptionalRecord(experimentalTurbo?.rules) ?? {}),
+  ];
+  const nextIntlCatalogLoader =
+    webpackProbe.nextIntlCatalogLoader ?? extractTurbopackNextIntlCatalogLoader(config, root);
+  // `next build` runs Turbopack, which ignores the `webpack()` callback; with
+  // a webpack config and no Turbopack config it refuses to build, so such an
+  // app builds with `--webpack` (packages/next/src/lib/turbopack-warning.ts
+  // uses the same test). vinext applies the webpack rules only in that case,
+  // so a config with both (as Next's own fixtures have) runs each loader once.
+  const webpackLoaderRules = hasTurbopackConfig(config, experimental)
+    ? { client: [], server: [] }
+    : webpackProbe.loaderRules;
 
   const buildId = await resolveBuildId(config.generateBuildId);
   const deploymentId = resolveDeploymentId(config.deploymentId);
@@ -2718,6 +2872,7 @@ export async function resolveNextConfig(
         : {},
     output: output === "export" || output === "standalone" ? output : "",
     distDir: typeof config.distDir === "string" && config.distDir.trim() ? config.distDir : ".next",
+    outputFileTracingRoot,
     pageExtensions,
     resolveExtensions: resolveExtensions ?? webpackProbe.resolveExtensions,
     serverResolveExtensions: resolveExtensions ?? webpackProbe.serverResolveExtensions,
@@ -2739,6 +2894,7 @@ export async function resolveNextConfig(
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
+    useOffline: experimental?.useOffline === true,
     prefetchInlining,
     ...resolveUseCacheTimeouts(config, experimental),
     redirects,
@@ -2747,8 +2903,7 @@ export async function resolveNextConfig(
     images,
     i18n,
     mdx,
-    nextIntlCatalogLoader:
-      webpackProbe.nextIntlCatalogLoader ?? extractTurbopackNextIntlCatalogLoader(config, root),
+    nextIntlCatalogLoader,
     aliases,
     allowedDevOrigins,
     serverActionsAllowedOrigins,
@@ -2762,6 +2917,10 @@ export async function resolveNextConfig(
     externalDir,
     forceSwcTransforms,
     turbopackTranspilePackages,
+    turbopackRuleGlobs,
+    turbopackRules: extractTurbopackRules(config, nextIntlCatalogLoader !== null),
+    webpackLoaderRules,
+    customWebpackConfig: typeof config.webpack === "function",
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
@@ -2795,6 +2954,11 @@ export async function resolveNextConfig(
         : isUnknownRecord(config.compiler?.removeConsole)
           ? { exclude: readStringArray(config.compiler!.removeConsole.exclude) }
           : false,
+    // Next.js copies a legacy `experimental.emotion` key, whatever its value,
+    // over `compiler.emotion` (warnOptionHasBeenMovedOutOfExperimental).
+    emotion: readEmotionConfig(
+      experimental && "emotion" in experimental ? experimental.emotion : config.compiler?.emotion,
+    ),
     // Next.js stores this under `experimental.disableOptimizedLoading`.
     // Default `false` matches Next.js: page scripts get `defer` in <head>.
     disableOptimizedLoading: experimental?.disableOptimizedLoading === true,
@@ -2909,6 +3073,80 @@ function extractTurboAliases(config: NextConfig, root: string): Record<string, s
   };
 }
 
+/**
+ * Whether the config configures Turbopack, by the test Next.js uses to decide
+ * whether a `webpack()` callback is a mistake (packages/next/src/lib/
+ * turbopack-warning.ts): a truthy `turbopack`, or any defined
+ * `experimental.turbo*` value.
+ */
+function hasTurbopackConfig(
+  config: NextConfig,
+  experimental: Record<string, unknown> | undefined,
+): boolean {
+  if (config.turbopack) return true;
+  const hasDefinedLeaf = (value: unknown): boolean =>
+    value !== undefined &&
+    (value === null ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      Object.values(value).some(hasDefinedLeaf));
+  return Object.entries(experimental ?? {}).some(
+    ([key, value]) => key.startsWith("turbo") && hasDefinedLeaf(value),
+  );
+}
+
+/**
+ * `turbopack.rules` as Next.js passes them to Turbopack (`serializeTurbopackRules`
+ * in packages/next/src/build/swc/index.ts, `webpack_rules` in next-core): a
+ * key's array gives one rule per item, a bare loader item is a rule with just
+ * that loader, and a loader string is a loader without options. Next.js 16.4
+ * does not read `experimental.turbo.rules`. next-intl's catalog loader rule is
+ * left to its own plugin.
+ */
+function extractTurbopackRules(
+  config: NextConfig,
+  hasNextIntlCatalogLoader: boolean,
+): TurbopackRule[] {
+  const rules = readOptionalRecord(readOptionalRecord(config.turbopack)?.rules);
+  if (!rules) return [];
+  const readLoader = (item: unknown): TurbopackLoaderItem | null => {
+    if (typeof item === "string") return { loader: item, options: {} };
+    if (!isUnknownRecord(item) || typeof item.loader !== "string") return null;
+    return { loader: item.loader, options: readOptionalRecord(item.options) ?? {} };
+  };
+  const result: TurbopackRule[] = [];
+  for (const [glob, entry] of Object.entries(rules)) {
+    for (const item of Array.isArray(entry) ? entry : [entry]) {
+      const isFullItem =
+        isUnknownRecord(item) && ("loaders" in item || "type" in item || "condition" in item);
+      const loaders = isFullItem
+        ? (Array.isArray(item.loaders) ? item.loaders : []).map(readLoader)
+        : [readLoader(item)];
+      if (loaders.some((loader) => loader === null)) continue;
+      const ruleLoaders = loaders as TurbopackLoaderItem[];
+      const type = isFullItem ? (readOptionalString(item.type) ?? null) : null;
+      if (ruleLoaders.length === 0 && type === null) continue;
+      // Known limitation: vinext runs the catalog loader through its own
+      // plugin, so a rule that chains other loaders with it runs only the
+      // catalog loader.
+      if (
+        hasNextIntlCatalogLoader &&
+        ruleLoaders.some((loader) => loader.loader === NEXT_INTL_CATALOG_LOADER)
+      ) {
+        continue;
+      }
+      result.push({
+        glob,
+        loaders: ruleLoaders,
+        as: isFullItem ? (readOptionalString(item.as) ?? null) : null,
+        condition: isFullItem ? item.condition : undefined,
+        type,
+      });
+    }
+  }
+  return result;
+}
+
 // With `TURBOPACK` set, `createNextIntlPlugin` adds no webpack hook and only
 // registers its catalog loader as a Turbopack rule:
 // `"*.json": { loaders: [catalogLoader], condition: { path: "{a,b}/**/*" } }`.
@@ -2965,6 +3203,7 @@ async function probeWebpackConfig(
   resolveExtensionsCustomized: boolean;
   instrumentationClientRouteManifest: string | undefined;
   instrumentationServerValueInjections: Record<string, unknown>;
+  loaderRules: { client: unknown[]; server: unknown[] };
 }> {
   if (typeof config.webpack !== "function") {
     return {
@@ -2976,6 +3215,7 @@ async function probeWebpackConfig(
       resolveExtensionsCustomized: false,
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
+      loaderRules: { client: [], server: [] },
     };
   }
 
@@ -2988,11 +3228,12 @@ async function probeWebpackConfig(
     });
     // Invoke loader callbacks for any side effects on `process.env`.
     // Next.js webpack loaders sometimes mutate `process.env.X = ...` at
-    // compile time (see issue #1500), and vinext otherwise never sees the
-    // value because we don't run the webpack loader pipeline. Calling each
-    // loader once with a dummy source lets build-time env mutations land in
-    // the shared Node process so they become visible to defines and
-    // server-side code during the same build.
+    // compile time (see issue #1500). vinext's loader runner only runs them
+    // once the build reaches the module, after the defines are computed (and
+    // not at all when a Turbopack config makes vinext skip webpack rules).
+    // Calling each loader once with a dummy source lets build-time env
+    // mutations land in the shared Node process so they become visible to
+    // defines and server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
     return {
       aliases: normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
@@ -3009,6 +3250,10 @@ async function probeWebpackConfig(
         serverProbe.rules,
         root,
       ),
+      // The rules for vinext's loader runner (plugins/webpack-loaders.ts):
+      // the server probe's for the RSC and SSR environments, as Next's server
+      // compilation uses them for both layers.
+      loaderRules: { client: clientProbe.rules, server: serverProbe.rules },
     };
   } catch {
     return {
@@ -3020,6 +3265,7 @@ async function probeWebpackConfig(
       resolveExtensionsCustomized: false,
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
+      loaderRules: { client: [], server: [] },
     };
   }
 }

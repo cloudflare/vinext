@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { describe, expect, it } from "vite-plus/test";
 
 describe("Next.js deploy harness", () => {
@@ -269,7 +272,7 @@ describe("Next.js deploy harness", () => {
 
     expect(script).toContain('if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then');
     expect(script).toContain(
-      '"${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1',
+      'PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1',
     );
     expect(script).toContain(
       '"${VINEXT_BIN}" build ${PRERENDER_BUILD_FLAG} >> "${BUILD_LOG}" 2>&1',
@@ -290,12 +293,115 @@ describe("Next.js deploy harness", () => {
   it("runs the installed vinext binary directly after pnpm install", () => {
     const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
 
-    expect(script).toContain('VINEXT_BIN="./node_modules/.bin/vinext"');
+    expect(script).toContain('VINEXT_BIN="${TEST_APP_DIR}/node_modules/.bin/vinext"');
     expect(script).toContain('if [ ! -x "${VINEXT_BIN}" ]; then');
-    expect(script).toContain('VITE_BIN="./node_modules/.bin/vite"');
+    expect(script).toContain('VITE_BIN="${TEST_APP_DIR}/node_modules/.bin/vite"');
     expect(script).toContain('"${VITE_BIN}" build');
     expect(script).toContain('"${VINEXT_BIN}" start --port "${PORT}" --hostname 127.0.0.1');
     expect(script).not.toContain("run_pnpm exec vinext");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+  // (and upward-distdir, import-meta-glob-monorepo, nx-handling), whose
+  // Next.js project lives below the workspace root the harness deploys from.
+  it("builds a monorepo fixture from its Next.js project directory", () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+    const findProjectDir = script.match(/PROJECT_DIR="\$\(node <<'EOF'\n([\s\S]*?)\nEOF\n\)"/)?.[1];
+    expect(findProjectDir).toBeDefined();
+    const projectDirOf = (fixture: string) =>
+      execFileSync(process.execPath, ["-e", findProjectDir!], {
+        cwd: path.resolve("tests/fixtures", fixture),
+        encoding: "utf8",
+      }).trim();
+
+    expect(projectDirOf("deploy-harness-monorepo")).toBe("apps/web");
+    // A root with its own app directory is the project.
+    expect(projectDirOf("app-basic")).toBe(".");
+
+    // Dependencies install at the root, where the logs and cleanup scripts
+    // also read their files; vinext runs in the project directory.
+    const install = script.indexOf("run_pnpm install");
+    const enterProject = script.indexOf('cd "${PROJECT_DIR}"');
+    expect(install).toBeGreaterThan(-1);
+    expect(enterProject).toBeGreaterThan(install);
+    expect(enterProject).toBeLessThan(script.indexOf('"${VINEXT_BIN}" init'));
+    expect(script).toContain('BUILD_LOG="${TEST_APP_DIR}/.vinext-deploy-build.log"');
+    expect(script).toContain('PID_FILE="${TEST_APP_DIR}/.vinext-deploy-server.pid"');
+    // vinext init must not install published packages over the harness's.
+    // Historical CLIs have no --no-install, so both init calls run with no-op
+    // package managers first on PATH.
+    expect(script.match(/PATH="\$\{INIT_PATH\}" "\$\{VINEXT_BIN\}" init /g)).toHaveLength(2);
+    const stubPath = script.match(/\nINIT_PATH="\$\{PATH\}"\n[\s\S]*?\nfi\n/)?.[0];
+    expect(stubPath).toBeDefined();
+    const testAppDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-init-path-"));
+    try {
+      const runInit = (projectDir: string) =>
+        execFileSync(
+          "bash",
+          [
+            "-c",
+            `${stubPath}PATH="\${INIT_PATH}" command -v pnpm; PATH="\${INIT_PATH}" pnpm add -D vinext`,
+          ],
+          {
+            cwd: testAppDir,
+            env: { ...process.env, TEST_APP_DIR: testAppDir, PROJECT_DIR: projectDir },
+            encoding: "utf8",
+          },
+        ).trim();
+      expect(runInit("apps/web")).toBe(path.join(testAppDir, ".vinext-init-bin", "pnpm"));
+      expect(fs.existsSync(path.join(testAppDir, "package.json"))).toBe(false);
+    } finally {
+      fs.rmSync(testAppDir, { recursive: true, force: true });
+    }
+  });
+
+  // Ported expectation from Next.js: test/e2e/app-dir/root-layout-render-once/index.test.ts
+  // The Next.js harness waits for `next start`'s ready log (test/lib/next-modes/next-start.ts)
+  // and sends no request, so the first request a test makes is the first one the app renders.
+  it("waits for the started server without sending it a request", async () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+    const waitFunctions = script.match(/\nwait_for_\w+\(\) \{[\s\S]*?\n\}\n/g);
+    const readinessCheck = script.match(/\nif ! wait_for_\w+ [^\n]*; then\n[\s\S]*?\nfi\n/)?.[0];
+    expect(waitFunctions).not.toBeNull();
+    expect(readinessCheck).toBeDefined();
+
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests++;
+      res.end("ok");
+    });
+    // Reserve a free port, then close it so the wait starts before anything listens.
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+
+    const wait = spawn(
+      "bash",
+      ["-c", [...waitFunctions!, readinessCheck!, "echo ready"].join("\n")],
+      {
+        env: { ...process.env, PORT: String(port), DEPLOYMENT_URL: `http://127.0.0.1:${port}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    wait.stdout.on("data", (chunk) => (stdout += chunk));
+    const closed = new Promise<number | null>((resolve) => wait.on("close", resolve));
+    try {
+      // Nothing listens yet, so the wait must still be pending.
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(wait.exitCode).toBeNull();
+      expect(stdout).toBe("");
+
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      expect(await closed).toBe(0);
+      expect(stdout).toBe("ready\n");
+    } finally {
+      wait.kill();
+      if (server.listening) await new Promise((resolve) => server.close(resolve));
+    }
+
+    expect(requests).toBe(0);
   });
 
   it("falls back to the historical commit when old bundles have no build ID", () => {

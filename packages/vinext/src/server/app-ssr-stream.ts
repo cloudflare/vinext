@@ -755,12 +755,468 @@ export function rewriteInlineCssStylesheetLinks(
 }
 
 /**
+ * A stylesheet an App Router render preinitializes before its payload, under
+ * the precedence plugin-rsc links server components' CSS with (it links
+ * client components' under "vite-rsc/client-reference"). React orders
+ * precedences as it first sees them, so this puts the layouts' CSS ahead of
+ * their client components', as Next.js links a root layout's CSS first.
+ * Without it, a client reference the payload passes as a prop, such as a
+ * segment's error.js, would come first: the Flight client reads it as it
+ * decodes the row, before the layouts' links render, and plugin-rsc links its
+ * stylesheets then.
+ */
+export const STYLESHEET_PRECEDENCE_ANCHOR = {
+  // Fetches nothing should a document keep it.
+  href: "data:,vinext-stylesheet-precedence",
+  precedence: "vite-rsc/importer-resources",
+} as const;
+
+// The link Fizz writes for it in the head, which the transform drops.
+const STYLESHEET_PRECEDENCE_ANCHOR_HTML = `<link rel="stylesheet" href="${STYLESHEET_PRECEDENCE_ANCHOR.href}" data-precedence="${STYLESHEET_PRECEDENCE_ANCHOR.precedence}"/>`;
+// The preload Fizz lists for it in its early Link header while the shell is
+// still pending.
+const STYLESHEET_PRECEDENCE_ANCHOR_LINK = `<${STYLESHEET_PRECEDENCE_ANCHOR.href}>; rel=preload; as="style"`;
+
+/**
+ * The room the anchor's preload takes in Fizz's Link header, with its
+ * separator. A render gives Fizz this much more than its `maxHeadersLength`,
+ * so the anchor leaves the real preloads all of theirs.
+ */
+export const STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH =
+  STYLESHEET_PRECEDENCE_ANCHOR_LINK.length + 2;
+
+/**
+ * Fizz's Link header without STYLESHEET_PRECEDENCE_ANCHOR's preload, cut to
+ * `maxHeadersLength` by whole entries, as Fizz cuts it.
+ */
+export function removeStylesheetPrecedenceAnchorLink(
+  link: string,
+  maxHeadersLength: number,
+): string {
+  let header = "";
+  for (const entry of link.split(", ")) {
+    if (entry.length === 0 || entry === STYLESHEET_PRECEDENCE_ANCHOR_LINK) continue;
+    const next = header.length === 0 ? entry : `${header}, ${entry}`;
+    if (next.length > maxHeadersLength) break;
+    header = next;
+  }
+  return header;
+}
+
+/**
  * Match the `<head ...>` opening tag in a chunk. Matches both bare `<head>`
  * and `<head class="foo">` shapes. Used to splice HTML immediately after the
  * opening tag so injected content runs before any React-emitted resource
  * hints (stylesheets, modulepreloads) that React Float hoists into `<head>`.
  */
 const HEAD_OPEN_RE = /<head\b[^>]*>/;
+
+const RAW_TEXT_ELEMENTS = new Set([
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+]);
+const CLOSING_TOKEN_LOOKAHEAD_LIMIT = 4096;
+
+type ClosingTokenMatch = { kind: "match"; length: number } | { kind: "none" } | { kind: "partial" };
+
+type HeadScannerState =
+  | "bogus-comment"
+  | "comment"
+  | "data"
+  | "end-tag-open"
+  | "markup-declaration-open"
+  | "plaintext"
+  | "raw-end-tag"
+  | "raw-text"
+  | "tag-body"
+  | "tag-name"
+  | "tag-open";
+
+function isHtmlTagDelimiter(character: string): boolean {
+  return character === ">" || character === "/" || /[\t\n\f\r ]/.test(character);
+}
+
+function matchClosingEndTag(
+  input: string,
+  index: number,
+  tagName: string,
+  final: boolean,
+): ClosingTokenMatch {
+  const prefix = "</" + tagName;
+  const candidate = input.slice(index, index + prefix.length).toLowerCase();
+  if (candidate.length < prefix.length) {
+    return !final && prefix.startsWith(candidate) ? { kind: "partial" } : { kind: "none" };
+  }
+  if (candidate !== prefix) return { kind: "none" };
+
+  let cursor = index + prefix.length;
+  if (cursor >= input.length) return final ? { kind: "none" } : { kind: "partial" };
+  if (!isHtmlTagDelimiter(input[cursor])) return { kind: "none" };
+
+  let quote: '"' | "'" | null = null;
+  for (; cursor < input.length; cursor++) {
+    const character = input[cursor];
+    if (quote) {
+      if (character === quote) quote = null;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ">") {
+      return { kind: "match", length: cursor - index + 1 };
+    }
+    if (cursor - index >= CLOSING_TOKEN_LOOKAHEAD_LIMIT) return { kind: "none" };
+  }
+
+  return final ? { kind: "none" } : { kind: "partial" };
+}
+
+type AsciiPrefixMatch = "match" | "none" | "partial";
+
+/** Compare an ASCII HTML token without allocating a lower-cased substring. */
+function matchAsciiPrefix(input: string, index: number, lowerCasePrefix: string): AsciiPrefixMatch {
+  const available = input.length - index;
+  const length = Math.min(available, lowerCasePrefix.length);
+  for (let offset = 0; offset < length; offset++) {
+    const code = input.charCodeAt(index + offset);
+    const lowerCaseCode = code >= 65 && code <= 90 ? code + 32 : code;
+    if (lowerCaseCode !== lowerCasePrefix.charCodeAt(offset)) return "none";
+  }
+  return available < lowerCasePrefix.length ? "partial" : "match";
+}
+
+function matchClosingTagSequence(
+  input: string,
+  index: number,
+  tagNames: readonly string[],
+  final: boolean,
+): ClosingTokenMatch {
+  let cursor = index;
+  for (let tagIndex = 0; tagIndex < tagNames.length; tagIndex++) {
+    const result = matchClosingEndTag(input, cursor, tagNames[tagIndex], final);
+    if (result.kind !== "match") return result;
+    cursor += result.length;
+    if (tagIndex + 1 < tagNames.length) {
+      while (/[\t\n\f\r ]/.test(input[cursor] ?? "")) {
+        cursor++;
+        if (cursor - index >= CLOSING_TOKEN_LOOKAHEAD_LIMIT) return { kind: "none" };
+      }
+      if (cursor >= input.length) return final ? { kind: "none" } : { kind: "partial" };
+    }
+  }
+  return { kind: "match", length: cursor - index };
+}
+
+/**
+ * Incrementally locate a real closing token outside inert HTML contexts.
+ *
+ * The insertion transform cannot use a substring search here: raw-text
+ * elements, comments, attributes, and template contents may all contain the
+ * same bytes without closing the document head. This deliberately small HTML
+ * tokenizer tracks exactly the contexts that affect a closing token. It
+ * retains no document data; the caller only holds a possible split-token
+ * prefix, preserving streaming and backpressure.
+ */
+class HtmlClosingTokenScanner {
+  #commentLength = 0;
+  #commentTail = "";
+  #declarationPrefix = "";
+  #quote: '"' | "'" | null = null;
+  #rawDoubleEscaped = false;
+  #rawEscaped = false;
+  #rawTag: string | null = null;
+  #rawBoundary = "";
+  #state: HeadScannerState = "data";
+  #tagIsEnd = false;
+  #tagName = "";
+  readonly #targetTags: readonly string[];
+  #templateDepth = 0;
+
+  constructor(targetTags: readonly string[]) {
+    this.#targetTags = targetTags.map((tag) => tag.toLowerCase());
+  }
+
+  scan(
+    input: string,
+    final: boolean,
+  ): { consumed: number; tokenIndex: number; tokenLength: number } {
+    for (let index = 0; index < input.length; index++) {
+      let character = input[index];
+
+      if (this.#state === "data") {
+        if (character !== "<") {
+          const nextTag = input.indexOf("<", index + 1);
+          if (nextTag === -1) {
+            return { consumed: input.length, tokenIndex: -1, tokenLength: 0 };
+          }
+          index = nextTag;
+          character = "<";
+        }
+
+        if (this.#templateDepth === 0) {
+          const match = matchClosingTagSequence(input, index, this.#targetTags, final);
+          if (match.kind === "match") {
+            return { consumed: index, tokenIndex: index, tokenLength: match.length };
+          }
+          if (match.kind === "partial") {
+            return { consumed: index, tokenIndex: -1, tokenLength: 0 };
+          }
+        }
+
+        this.#state = "tag-open";
+        continue;
+      }
+
+      if (this.#state === "tag-open") {
+        if (character === "/") {
+          this.#tagIsEnd = true;
+          this.#tagName = "";
+          this.#state = "end-tag-open";
+        } else if (character === "!") {
+          this.#declarationPrefix = "";
+          this.#state = "markup-declaration-open";
+        } else if (character === "?") {
+          this.#state = "bogus-comment";
+        } else if (/[A-Za-z]/.test(character)) {
+          this.#tagIsEnd = false;
+          this.#tagName = character.toLowerCase();
+          this.#state = "tag-name";
+        } else {
+          this.#state = "data";
+        }
+        continue;
+      }
+
+      if (this.#state === "end-tag-open") {
+        if (/[A-Za-z]/.test(character)) {
+          this.#tagName = character.toLowerCase();
+          this.#state = "tag-name";
+        } else {
+          this.#state = character === ">" ? "data" : "bogus-comment";
+        }
+        continue;
+      }
+
+      if (this.#state === "tag-name") {
+        if (character === ">") {
+          this.#finishTag();
+        } else if (isHtmlTagDelimiter(character)) {
+          this.#quote = null;
+          this.#state = "tag-body";
+        } else {
+          this.#tagName += character.toLowerCase();
+        }
+        continue;
+      }
+
+      if (this.#state === "tag-body" || this.#state === "raw-end-tag") {
+        if (this.#quote) {
+          if (character === this.#quote) this.#quote = null;
+          continue;
+        }
+        if (character === '"' || character === "'") {
+          this.#quote = character;
+        } else if (character === ">") {
+          if (this.#state === "raw-end-tag") {
+            this.#leaveRawText();
+          } else {
+            this.#finishTag();
+          }
+        }
+        continue;
+      }
+
+      if (this.#state === "markup-declaration-open") {
+        this.#declarationPrefix += character;
+        if (this.#declarationPrefix === "--") {
+          this.#commentLength = 0;
+          this.#commentTail = "";
+          this.#state = "comment";
+        } else if (this.#declarationPrefix.length >= 2) {
+          this.#state = character === ">" ? "data" : "bogus-comment";
+        }
+        continue;
+      }
+
+      if (this.#state === "comment") {
+        const closesAbruptly =
+          character === ">" &&
+          ((this.#commentLength <= 1 && this.#commentTail === "-".repeat(this.#commentLength)) ||
+            this.#commentTail.endsWith("--") ||
+            this.#commentTail.endsWith("--!"));
+        if (closesAbruptly) {
+          this.#commentLength = 0;
+          this.#commentTail = "";
+          this.#state = "data";
+        } else {
+          this.#commentLength++;
+          this.#commentTail = (this.#commentTail + character).slice(-3);
+        }
+        continue;
+      }
+
+      if (this.#state === "bogus-comment") {
+        if (character === ">") this.#state = "data";
+        continue;
+      }
+
+      if (this.#state === "raw-text") {
+        const rawTextEnd = this.#scanRawText(input, index, final);
+        if (rawTextEnd === input.length) {
+          return { consumed: input.length, tokenIndex: -1, tokenLength: 0 };
+        }
+        index = rawTextEnd;
+      }
+    }
+
+    return { consumed: input.length, tokenIndex: -1, tokenLength: 0 };
+  }
+
+  #finishTag(): void {
+    const name = this.#tagName;
+    const isEnd = this.#tagIsEnd;
+    this.#tagName = "";
+    this.#tagIsEnd = false;
+    this.#quote = null;
+
+    if (name === "template") {
+      this.#templateDepth = isEnd ? Math.max(0, this.#templateDepth - 1) : this.#templateDepth + 1;
+    }
+
+    if (!isEnd && name === "plaintext") {
+      this.#state = "plaintext";
+      return;
+    }
+
+    if (!isEnd && RAW_TEXT_ELEMENTS.has(name)) {
+      this.#rawTag = name;
+      this.#rawBoundary = "";
+      this.#rawEscaped = false;
+      this.#rawDoubleEscaped = false;
+      this.#state = "raw-text";
+      return;
+    }
+
+    this.#state = "data";
+  }
+
+  #leaveRawText(): void {
+    this.#quote = null;
+    this.#rawTag = null;
+    this.#rawBoundary = "";
+    this.#rawEscaped = false;
+    this.#rawDoubleEscaped = false;
+    this.#state = "data";
+  }
+
+  /**
+   * Scan raw-text data by jumping between token candidates instead of doing
+   * rolling-string work for every byte. Only an incomplete candidate at the
+   * end of a chunk is retained for the next call.
+   */
+  #scanRawText(input: string, start: number, final: boolean): number {
+    const rawTag = this.#rawTag;
+    if (!rawTag) {
+      this.#state = "data";
+      return start;
+    }
+
+    const boundaryLength = this.#rawBoundary.length;
+    const currentInput = start === 0 ? input : input.slice(start);
+    const rawInput = boundaryLength === 0 ? currentInput : this.#rawBoundary + currentInput;
+    this.#rawBoundary = "";
+    const closingPrefix = `</${rawTag}`;
+    let cursor = 0;
+
+    const retainPartial = (index: number): number => {
+      if (!final) this.#rawBoundary = rawInput.slice(index);
+      return input.length;
+    };
+    const inputIndex = (rawIndex: number): number => start + rawIndex - boundaryLength;
+
+    while (cursor < rawInput.length) {
+      const tagIndex = rawInput.indexOf("<", cursor);
+      const commentEndIndex =
+        rawTag === "script" && this.#rawEscaped && !this.#rawDoubleEscaped
+          ? rawInput.indexOf("-->", cursor)
+          : -1;
+
+      if (commentEndIndex !== -1 && (tagIndex === -1 || commentEndIndex < tagIndex)) {
+        this.#rawEscaped = false;
+        cursor = commentEndIndex + 3;
+        continue;
+      }
+
+      if (tagIndex === -1) {
+        if (!final && rawTag === "script" && this.#rawEscaped) {
+          if (rawInput.endsWith("--")) this.#rawBoundary = "--";
+          else if (rawInput.endsWith("-")) this.#rawBoundary = "-";
+        }
+        return input.length;
+      }
+
+      const closingMatch = matchAsciiPrefix(rawInput, tagIndex, closingPrefix);
+      if (closingMatch === "partial") return retainPartial(tagIndex);
+      if (closingMatch === "match") {
+        const delimiterIndex = tagIndex + closingPrefix.length;
+        if (delimiterIndex === rawInput.length) return retainPartial(tagIndex);
+        const delimiter = rawInput[delimiterIndex];
+        if (isHtmlTagDelimiter(delimiter)) {
+          if (rawTag === "script" && this.#rawDoubleEscaped) {
+            // In the HTML script-data-double-escaped state, `</script>` returns
+            // to escaped script data; it does not close the element yet.
+            this.#rawDoubleEscaped = false;
+            this.#rawEscaped = true;
+            cursor = delimiterIndex + 1;
+            continue;
+          }
+          if (delimiter === ">") {
+            this.#leaveRawText();
+          } else {
+            this.#quote = null;
+            this.#state = "raw-end-tag";
+          }
+          return inputIndex(delimiterIndex);
+        }
+      }
+
+      if (rawTag === "script" && !this.#rawDoubleEscaped) {
+        if (this.#rawEscaped) {
+          const openingMatch = matchAsciiPrefix(rawInput, tagIndex, "<script");
+          if (openingMatch === "partial") return retainPartial(tagIndex);
+          if (openingMatch === "match") {
+            const delimiterIndex = tagIndex + "<script".length;
+            if (delimiterIndex === rawInput.length) return retainPartial(tagIndex);
+            if (isHtmlTagDelimiter(rawInput[delimiterIndex])) {
+              this.#rawDoubleEscaped = true;
+              cursor = delimiterIndex + 1;
+              continue;
+            }
+          }
+        }
+
+        const commentMatch = matchAsciiPrefix(rawInput, tagIndex, "<!--");
+        if (commentMatch === "partial") return retainPartial(tagIndex);
+        if (commentMatch === "match") {
+          this.#rawEscaped = true;
+          cursor = tagIndex + 4;
+          continue;
+        }
+      }
+
+      cursor = tagIndex + 1;
+    }
+
+    return input.length;
+  }
+}
 
 /**
  * Final closing tags of the streamed HTML document. We track this suffix
@@ -774,7 +1230,6 @@ const HEAD_OPEN_RE = /<head\b[^>]*>/;
  * (see `createMoveSuffixStream` and `CLOSE_TAG`)
  */
 const DOCUMENT_CLOSE_SUFFIX = "</body></html>";
-const DOCUMENT_CLOSE_SUFFIX_BYTES = new TextEncoder().encode(DOCUMENT_CLOSE_SUFFIX);
 const HEAD_CLOSE_BYTES = new TextEncoder().encode("</head>");
 
 /**
@@ -870,6 +1325,7 @@ export function createTickBufferedTransform(
   let injected = mode === "resume";
   let preHeadInjected = mode === "resume";
   let suffixStripped = false;
+  let precedenceAnchorStripped = false;
   let buffered: string[] = [];
   // Fizz's bytes for `buffered`, kept so text the transform leaves unchanged
   // can be forwarded without re-encoding it. Unused with inline CSS, which
@@ -877,6 +1333,16 @@ export function createTickBufferedTransform(
   let bufferedBytes: Uint8Array[] = [];
   let decoderMayHoldBytes = false;
   let pendingHtml = "";
+  // A possible split `</head>` or `</body></html>` at the end of a batch,
+  // held until the next one tells whether it closes the element. Only one is
+  // held at a time: the document-close scan starts at the real `</head>`.
+  let pendingHeadClose = "";
+  let pendingDocumentClose = "";
+  // Scanners for the real closing tokens: a substring search would also hit a
+  // `</head>` or `</body></html>` inside a script, style, comment, attribute
+  // or template, which Fizz writes as-is.
+  const headCloseScanner = new HtmlClosingTokenScanner(["head"]);
+  const documentCloseScanner = new HtmlClosingTokenScanner(["body", "html"]);
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   // Computed once at transform creation: every flush is a hot path, so we
   // avoid re-running Object.keys() on the manifest per chunk. Gates both the
@@ -902,48 +1368,56 @@ export function createTickBufferedTransform(
   };
 
   /**
-   * Byte form of `stripDocumentCloseSuffix(html.slice(htmlStart))` for a batch
-   * whose bytes encode `html`: returns the bytes from `byteStart` (the byte
-   * offset of `htmlStart`) with the first suffix removed.
+   * Byte form of `stripDocumentCloseSuffix(html.slice(htmlStart), final)` for
+   * a batch whose bytes encode `html` from `htmlStart` on (no byte order mark
+   * in that range): returns the bytes from `byteStart` (the byte offset of
+   * `htmlStart`) with the real suffix removed, or without a held split token.
    */
   const stripDocumentCloseSuffixBytes = (
     bytes: Uint8Array,
     byteStart: number,
     html: string,
     htmlStart: number,
+    final: boolean,
   ): Uint8Array => {
     const rest = bytes.subarray(byteStart);
     if (suffixStripped) return rest;
-    const index = html.indexOf(DOCUMENT_CLOSE_SUFFIX, htmlStart);
-    if (index === -1) return rest;
-    suffixStripped = true;
-    // UTF-8 never takes fewer bytes than UTF-16 code units, so the suffix's
-    // byte offset is at least this, and the first byte match from here is it.
-    const byteIndex = indexOfAsciiBytes(
-      bytes,
-      DOCUMENT_CLOSE_SUFFIX_BYTES,
-      byteStart + index - htmlStart,
-    );
-    const before = bytes.subarray(byteStart, byteIndex);
-    const after = bytes.subarray(byteIndex + DOCUMENT_CLOSE_SUFFIX_BYTES.byteLength);
-    // React writes the suffix last, so usually nothing follows it.
-    return after.byteLength === 0 ? before : concatUint8Arrays([before, after]);
+    const text = htmlStart === 0 ? html : html.slice(htmlStart);
+    const scan = documentCloseScanner.scan(text, final);
+    // Only a found or held token needs a byte offset, and the text before it
+    // encodes to exactly that many bytes.
+    const byteOffset = (textIndex: number): number =>
+      byteStart + encoder.encode(text.slice(0, textIndex)).byteLength;
+    if (scan.tokenIndex !== -1) {
+      suffixStripped = true;
+      const tokenStart = byteOffset(scan.tokenIndex);
+      // The token is ASCII, so its text and byte lengths agree.
+      const before = bytes.subarray(byteStart, tokenStart);
+      const after = bytes.subarray(tokenStart + scan.tokenLength);
+      // React writes the suffix last, so usually nothing follows it.
+      return after.byteLength === 0 ? before : concatUint8Arrays([before, after]);
+    }
+    if (scan.consumed === text.length) return rest;
+    pendingDocumentClose = text.slice(scan.consumed);
+    return bytes.subarray(byteStart, byteOffset(scan.consumed));
   };
 
   /**
-   * Strip the first occurrence of `</body></html>` from `chunk` so it can be
-   * re-emitted at the very end of the stream. Returns the rewritten chunk and
-   * a flag indicating whether a suffix was found. If `suffixStripped` is
-   * already true (i.e. an earlier chunk contained the suffix), this is a
-   * no-op — additional matches in later chunks shouldn't happen in practice,
-   * but we leave them alone to avoid corrupting unexpected output.
+   * Strip the real `</body></html>` token from `chunk` so it can be re-emitted
+   * at the very end of the stream. The scanner skips raw-text, comment,
+   * attribute and template lookalikes, and a possible split token at the end
+   * of `chunk` is held for the next batch. Once the real suffix is found,
+   * later chunks pass through unchanged.
    */
-  const stripDocumentCloseSuffix = (chunk: string): string => {
+  const stripDocumentCloseSuffix = (chunk: string, final: boolean): string => {
     if (suffixStripped) return chunk;
-    const index = chunk.indexOf(DOCUMENT_CLOSE_SUFFIX);
-    if (index === -1) return chunk;
-    suffixStripped = true;
-    return chunk.slice(0, index) + chunk.slice(index + DOCUMENT_CLOSE_SUFFIX.length);
+    const scan = documentCloseScanner.scan(chunk, final);
+    if (scan.tokenIndex !== -1) {
+      suffixStripped = true;
+      return chunk.slice(0, scan.tokenIndex) + chunk.slice(scan.tokenIndex + scan.tokenLength);
+    }
+    pendingDocumentClose = chunk.slice(scan.consumed);
+    return chunk.slice(0, scan.consumed);
   };
   const readInsertion = (): string =>
     typeof injectHTML === "function" ? injectHTML() : injectHTML;
@@ -995,11 +1469,17 @@ export function createTickBufferedTransform(
     controller: TransformStreamDefaultController<Uint8Array>,
     final = false,
   ): void => {
-    if (buffered.length === 0 && !pendingHtml) return;
-    const rawHtml = pendingHtml + buffered.join("");
+    const heldClose = pendingHeadClose + pendingDocumentClose;
+    if (buffered.length === 0 && !pendingHtml && !heldClose) return;
+    const bufferedHtml = buffered.join("");
+    const rawHtml = heldClose + pendingHtml + bufferedHtml;
     buffered = [];
     pendingHtml = "";
-    const rawBytes = takeBufferedBytes(rawHtml);
+    pendingHeadClose = "";
+    pendingDocumentClose = "";
+    // A held split token is text the batch's bytes don't include.
+    const takenBytes = takeBufferedBytes(bufferedHtml);
+    const rawBytes = heldClose ? null : takenBytes;
 
     const split =
       final || !hasInlineCssManifest
@@ -1023,15 +1503,26 @@ export function createTickBufferedTransform(
       emitInsertion(controller);
     }
 
+    let complete = split.complete;
+    if (!precedenceAnchorStripped) {
+      const anchorIndex = complete.indexOf(STYLESHEET_PRECEDENCE_ANCHOR_HTML);
+      if (anchorIndex !== -1) {
+        precedenceAnchorStripped = true;
+        complete =
+          complete.slice(0, anchorIndex) +
+          complete.slice(anchorIndex + STYLESHEET_PRECEDENCE_ANCHOR_HTML.length);
+      }
+    }
+
     const inlineCssResult = hasInlineCssManifest
       ? rewriteInlineCssStylesheetLinks(
-          split.complete,
+          complete,
           inlineCssManifest,
           inlineCssPrependCss,
           inlineCssScriptNonce,
           inlineCssPrependFontHrefs,
         )
-      : { html: split.complete, consumedPrependCss: false };
+      : { html: complete, consumedPrependCss: false };
     if (inlineCssResult.consumedPrependCss) {
       inlineCssPrependCss = "";
     }
@@ -1051,39 +1542,60 @@ export function createTickBufferedTransform(
       }
     }
     if (!injected) {
-      const headEnd = working.indexOf("</head>");
+      const scan = headCloseScanner.scan(working, final);
+      const headEnd = scan.tokenIndex;
       if (headEnd !== -1) {
         const before = working.slice(0, headEnd);
         if (unchangedBytes && headEnd >= rawTextStart) {
           // Encode the head with its insertions; forward the bytes from
-          // `</head>` on. A text offset is a lower bound for its byte offset
-          // (see stripDocumentCloseSuffixBytes).
+          // `</head>` on. The bytes of the text before it are a lower bound
+          // for its byte offset (a leading byte order mark the decoder
+          // dropped adds up to three), and `</head>` can't start within
+          // those three bytes, so the first byte match from there is it.
           const rawHeadEnd = headEnd - (working.length - rawHtml.length);
-          const byteHeadEnd = indexOfAsciiBytes(unchangedBytes, HEAD_CLOSE_BYTES, rawHeadEnd);
+          const byteHeadEnd = indexOfAsciiBytes(
+            unchangedBytes,
+            HEAD_CLOSE_BYTES,
+            encoder.encode(rawHtml.slice(0, rawHeadEnd)).byteLength,
+          );
           controller.enqueue(
             encoder.encode(before + readInlineCssPrependFallback() + readInsertion()),
           );
-          controller.enqueue(
-            stripDocumentCloseSuffixBytes(unchangedBytes, byteHeadEnd, rawHtml, rawHeadEnd),
+          // The document-close scan starts at the real `</head>`.
+          const after = stripDocumentCloseSuffixBytes(
+            unchangedBytes,
+            byteHeadEnd,
+            rawHtml,
+            rawHeadEnd,
+            final,
           );
+          if (after.byteLength > 0) controller.enqueue(after);
           injected = true;
           return;
         }
-        const after = stripDocumentCloseSuffix(working.slice(headEnd));
+        const after = stripDocumentCloseSuffix(working.slice(headEnd), final);
         controller.enqueue(
           encoder.encode(before + readInlineCssPrependFallback() + readInsertion() + after),
         );
         injected = true;
         return;
       }
+      // Hold a possible split `</head>` for the next batch.
+      pendingHeadClose = working.slice(scan.consumed);
+      working = working.slice(0, scan.consumed);
+      // A document without a `</head>` still ends with its own suffix.
+      if (final) working = stripDocumentCloseSuffix(working, final);
+      if (working) controller.enqueue(encoder.encode(working));
+      return;
     } else if (unchangedBytes && rawTextStart === 0) {
       // Only after `</head>`: earlier batches stay on the text path, which
       // drops a leading byte order mark the way the decoder does.
-      controller.enqueue(stripDocumentCloseSuffixBytes(unchangedBytes, 0, rawHtml, 0));
+      const rest = stripDocumentCloseSuffixBytes(unchangedBytes, 0, rawHtml, 0, final);
+      if (rest.byteLength > 0) controller.enqueue(rest);
       return;
     }
-    working = stripDocumentCloseSuffix(working);
-    controller.enqueue(encoder.encode(working));
+    working = stripDocumentCloseSuffix(working, final);
+    if (working) controller.enqueue(encoder.encode(working));
   };
 
   return new TransformStream<Uint8Array, Uint8Array>({

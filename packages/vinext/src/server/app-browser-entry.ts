@@ -88,6 +88,8 @@ import {
 } from "../client/navigation-runtime.js";
 import { retryScrollTo, scrollToHashTargetOnNextFrame } from "vinext/shims/hash-scroll";
 import { AppRouterScrollCommitProvider } from "vinext/shims/app-router-scroll";
+import { OfflineProvider } from "vinext/shims/internal/offline-provider";
+import { fetchRetryingWhenOffline, installOfflineListeners } from "vinext/shims/internal/offline";
 import {
   beginAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
@@ -111,7 +113,10 @@ import {
 } from "./app-browser-navigation-controller.js";
 import { AppBrowserMpaNavigationScheduler } from "./app-browser-mpa-navigation.js";
 import { createAppRouteTree } from "./app-route-tree.js";
-import { shouldRecoverSamePathSearchCommitOnResponseCompletion } from "./app-browser-navigation-response.js";
+import {
+  createLiveNavigationFetch,
+  shouldRecoverSamePathSearchCommitOnResponseCompletion,
+} from "./app-browser-navigation-response.js";
 import {
   ROUTE_MISS_DOCUMENT_NAVIGATION,
   resolveManifestNavigationInterceptionContext,
@@ -140,6 +145,10 @@ import {
   takesSupplementalRefreshes,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
+import {
+  createAppBrowserDocumentLoadTracker,
+  type AppBrowserDocumentLoad,
+} from "./app-browser-document-load.js";
 import { createAppBrowserRefreshQueue } from "./app-browser-refresh-queue.js";
 import { createAppBrowserServerActionQueue } from "./app-browser-server-action-queue.js";
 import {
@@ -276,6 +285,7 @@ import {
   type VisitedResponseCacheCandidateFacts,
 } from "./navigation-planner.js";
 import { hasServerActions, loadServerActionClient } from "virtual:vinext-app-capabilities";
+import { loadServerActionClientOrReload } from "./app-browser-action-client-loader.js";
 
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
 
@@ -289,6 +299,7 @@ type MpaNavigationState = {
   href: string;
   historyUpdateMode: HistoryUpdateMode;
   kind: "mpa-navigation";
+  load: AppBrowserDocumentLoad;
 };
 
 // Maps NavigationKind to the AppRouterAction type used by the reducer.
@@ -419,6 +430,32 @@ const historyController = new AppBrowserHistoryController({
 
 // router.refresh() calls waiting behind the App Router navigation in flight.
 const refreshQueue = createAppBrowserRefreshQueue();
+const documentLoads = createAppBrowserDocumentLoadTracker();
+
+// Every document load the router starts gets here: once React renders the MPA
+// state, or straight away before the router mounts. A queued refresh of the
+// page being unloaded would only race the load.
+function startDocumentLoad(load: AppBrowserDocumentLoad): void {
+  refreshQueue.dropQueuedRefresh();
+  documentLoads.start(load);
+}
+
+/** Runs `callback` once the document load the router just entered starts. */
+function onceDocumentLoadStarts(callback: () => void): void {
+  const load = documentLoads.latest();
+  if (load !== null) documentLoads.onSettled(load, callback);
+}
+
+/** Resolves true once `load` starts, or false if a router update replaced it. */
+function didDocumentLoadStart(load: AppBrowserDocumentLoad): Promise<boolean> {
+  return new Promise((resolve) => {
+    documentLoads.onSettled(
+      load,
+      () => resolve(true),
+      () => resolve(false),
+    );
+  });
+}
 
 const browserNavigationController = createAppBrowserNavigationController({
   basePath: __basePath,
@@ -429,7 +466,7 @@ const browserNavigationController = createAppBrowserNavigationController({
       mpaNavigationTree.enter(href, mode === "replace" ? "replace" : "push");
       return;
     }
-    refreshQueue.dropQueuedRefresh();
+    startDocumentLoad(documentLoads.enter());
     navigateDocumentDirectly(href, mode);
   },
   syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
@@ -1502,15 +1539,12 @@ function isMpaNavigationState(
   );
 }
 
-function performMpaNavigation(href: string, historyUpdateMode: HistoryUpdateMode): void {
+function performMpaNavigation(state: MpaNavigationState): void {
   // Match Next's MPA path by suspending forever, but delay the actual location
   // mutation just enough for the old tree to commit the pending transition
   // signal before unload.
-  mpaNavigationScheduler.navigate(window, href, historyUpdateMode);
-  // Every document load the router starts once mounted gets here, after React
-  // renders the MPA state. A queued refresh of the page being unloaded would
-  // only race the load.
-  refreshQueue.dropQueuedRefresh();
+  mpaNavigationScheduler.navigate(window, state.href, state.historyUpdateMode);
+  startDocumentLoad(state.load);
 }
 
 function AppRouterRedirectBridge({ children }: { children?: React.ReactNode }) {
@@ -1602,7 +1636,7 @@ function BrowserRoot({
   // rendered as a transition like Next.js's ACTION_RESTORE (#3678).
   const [shallowUrl, setShallowUrl] = useState<ShallowUrlSnapshot | null>(null);
   if (isMpaNavigationState(treeStateValue)) {
-    performMpaNavigation(treeStateValue.href, treeStateValue.historyUpdateMode);
+    performMpaNavigation(treeStateValue);
     throw unresolvedMpaNavigation;
   }
   const treeState = isRouterStatePromise(treeStateValue) ? use(treeStateValue) : treeStateValue;
@@ -1628,6 +1662,14 @@ function BrowserRoot({
     stateRef.current = treeState;
     committedStateRef.current = treeState;
   }, [treeState]);
+  // Every commit BrowserRoot renders, including one that resolves a pending
+  // state to the same tree. Work for a superseded document load (such as
+  // running the queued refresh) waits for the update that replaced the MPA
+  // state, so it sees its URL; route layout effects, which commit history,
+  // have run by now.
+  useLayoutEffect(() => {
+    documentLoads.commit();
+  });
 
   // Publish the stable ref object and dispatch during layout commit. This keeps
   // the module-level escape hatches aligned with React's committed tree without
@@ -1636,6 +1678,8 @@ function BrowserRoot({
   // the hydration commit, so getBrowserRouterState() never observes a null ref.
   useLayoutEffect(() => {
     const setAppRouterStateValue = (value: AppRouterState | Promise<AppRouterState>) => {
+      // Replaces any MPA state that has not rendered yet.
+      documentLoads.supersede();
       if (isRouterStatePromise(value)) {
         setTreeStateValue(value);
         return;
@@ -1661,17 +1705,23 @@ function BrowserRoot({
       // Next.js reaches the MPA state through the navigation's transition, so
       // only transitions suspend; a default-priority update would freeze every
       // other update in the app until unload.
+      const load = documentLoads.enter();
       startTransition(() => {
         setTreeStateValue({
           href,
           historyUpdateMode,
           kind: "mpa-navigation",
+          load,
         });
       });
     };
     const currentMpaNavigationTree = {
       enter: setMpaNavigationState,
       restore() {
+        documentLoads.supersede();
+        // This puts back the committed tree, so there is no new URL to wait
+        // for, and React may bail out of the update without committing.
+        documentLoads.commit();
         setTreeStateValue((current) =>
           isMpaNavigationState(current) ? committedStateRef.current : current,
         );
@@ -1834,10 +1884,15 @@ function BrowserRoot({
       )
     : innerTree;
 
+  // Next.js's AppRouter wraps its content in OfflineProvider under the flag
+  // (experimental.useOffline), so useOffline() reads the offline state.
+  const offlineAwareTree = process.env.__NEXT_USE_OFFLINE
+    ? createElement(OfflineProvider, null, committedTree)
+    : committedTree;
   const scrollScopedTree = createElement(
     AppRouterScrollCommitProvider,
     { commitId: treeState.renderId },
-    committedTree,
+    offlineAwareTree,
   );
   const rootErrorTree = createElement(GlobalErrorBoundary, {
     fallback: DEFAULT_GLOBAL_ERROR_COMPONENT,
@@ -2140,7 +2195,19 @@ function registerServerActionCallback(): void {
 function runServerAction(id: string, args: unknown[]): Promise<unknown> {
   const releaseCacheInvalidationGuard = historyController.beginCacheInvalidationGuard();
   const actionInitiation = createActionInitiationSnapshot();
-  return loadServerActionClient!()
+  // The action may have started during a refresh and holds its id; a
+  // redirect or document load leaves the refreshed page all the same, once
+  // the redirect commits or the load starts.
+  const markActionLeftPage = () =>
+    browserNavigationController.markNonRefreshNavigation(actionInitiation.navigationId);
+  const performActionHardNavigation = (url: string, historyMode?: "assign" | "replace") => {
+    if (browserNavigationController.performHardNavigation(url, historyMode)) {
+      onceDocumentLoadStarts(markActionLeftPage);
+    }
+  };
+  return loadServerActionClientOrReload(loadServerActionClient!, () =>
+    browserNavigationController.performHardNavigation(actionInitiation.href),
+  )
     .then(({ invokeClientServerAction }) =>
       invokeClientServerAction(id, args, actionInitiation, {
         basePath: __basePath,
@@ -2149,8 +2216,7 @@ function runServerAction(id: string, args: unknown[]): Promise<unknown> {
         clientRscCompatibilityId,
         commitSameUrlNavigatePayload,
         navigationPlanner,
-        performHardNavigation: (url, historyMode) =>
-          browserNavigationController.performHardNavigation(url, historyMode),
+        performHardNavigation: performActionHardNavigation,
         renderRedirectPayload(elements, target, actionInitiation, revalidation) {
           // Action redirects bypass navigateClientSide. Reset the previous
           // link's pending indicator when this action still owns navigation;
@@ -2195,6 +2261,7 @@ function runServerAction(id: string, args: unknown[]): Promise<unknown> {
               .finally(() => sourcePageHandle.finish())
               .then(requireCompleteSupplementalRefresh);
           }
+          const loadEntriesBeforeRender = documentLoads.entries();
           void renderNavigationPayload({
             actionType: target.type === "push" ? "navigate" : "replace",
             historyUpdateMode: target.type === "push" ? "push" : "replace",
@@ -2205,10 +2272,7 @@ function runServerAction(id: string, args: unknown[]): Promise<unknown> {
               target.renderedPathAndSearch,
             ),
             navId: actionInitiation.navigationId,
-            // The action may have started during a refresh and holds its
-            // id; the redirect leaves the refreshed page all the same.
-            onCommittedState: () =>
-              browserNavigationController.markNonRefreshNavigation(actionInitiation.navigationId),
+            onCommittedState: markActionLeftPage,
             operationLane: resolveServerActionOperationLane(revalidation),
             params: {},
             payload,
@@ -2220,13 +2284,24 @@ function runServerAction(id: string, args: unknown[]): Promise<unknown> {
             previousNextUrl: actionInitiation.routerState.previousNextUrl,
             scrollIntent: actionScrollIntent,
             targetHref: target.href,
-          }).catch(() => {
-            // A newer navigation aborts the source page's fetch, and owns
-            // the document now.
-            if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
-              browserNavigationController.performHardNavigation(target.href);
-            }
-          });
+          })
+            .then((outcome) => {
+              // The RouteManifest fallback loads a document but reports no
+              // commit, so a load entered during the render counts too.
+              if (
+                outcome === "hard-navigate" ||
+                documentLoads.entries() !== loadEntriesBeforeRender
+              ) {
+                onceDocumentLoadStarts(markActionLeftPage);
+              }
+            })
+            .catch(() => {
+              // A newer navigation aborts the source page's fetch, and owns
+              // the document now.
+              if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
+                performActionHardNavigation(target.href);
+              }
+            });
         },
         syncCurrentHistoryState: (previousNextUrl, bfcacheIds) =>
           historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
@@ -2249,7 +2324,16 @@ async function main(): Promise<void> {
   // in the entry chunk. Navigations and prefetches wait for it before reading it.
   void loadNavigationRuntimeRouteManifest();
 
-  if (hasServerActions) registerServerActionCallback();
+  if (hasServerActions) {
+    registerServerActionCallback();
+    // The action client is its own chunk, loaded on the first action. An
+    // action started offline could not load it, so it would fail instead of
+    // waiting to be replayed; Next.js's action reducer ships with the router.
+    // With experimental.useOffline, load it now while the page is online.
+    if (process.env.__NEXT_USE_OFFLINE) {
+      void loadServerActionClient!().catch(() => {});
+    }
+  }
   installAppNavigationFailureListeners();
   if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();
 
@@ -2519,10 +2603,12 @@ function bootstrapHydration(
       navigationKind === "traverse"
         ? (traversalIntent ?? historyController.resolveTraversalIntent(window.history.state))
         : null;
-    let startedHardNavigation = false;
+    // The document load this navigation entered. Until it starts, React can
+    // still replace the MPA state and nothing loads.
+    let documentLoad: AppBrowserDocumentLoad | null = null;
     const noteStartedHardNavigation = (): void => {
-      startedHardNavigation = true;
-      markRefreshLeftPage();
+      documentLoad = documentLoads.latest();
+      onceDocumentLoadStarts(markRefreshLeftPage);
     };
     const performHardNavigationForScrollIntent = (
       targetHref: string,
@@ -3013,6 +3099,40 @@ function bootstrapHydration(
           }
         }
 
+        // Start the live request before the shells: a static or optimistic
+        // shell never satisfies the navigation, and learning optimistic
+        // templates decodes settled prefetches and loads their chunks, which
+        // the request doesn't depend on. A navigation superseded meanwhile
+        // aborts it through the abort handle.
+        let sentMountedLayouts = false;
+        const liveNavigationFetch = createLiveNavigationFetch(() => {
+          let liveRequestHeaders = requestHeaders;
+          if (mountedLayoutsHeader !== null && requestInterceptionContext === null) {
+            liveRequestHeaders = new Headers(requestHeaders);
+            liveRequestHeaders.set(VINEXT_MOUNTED_LAYOUTS_HEADER, mountedLayoutsHeader);
+            sentMountedLayouts = true;
+          }
+          const fetchNavigation = () =>
+            fetch(rscUrl, {
+              headers: liveRequestHeaders,
+              credentials: "include",
+              priority: "auto",
+              signal: navigationAbortHandle.signal,
+            });
+          // With experimental.useOffline, a fetch that loses the network waits
+          // for it to return and is sent again (Next.js fetchServerResponse),
+          // instead of falling back to a document navigation. The navigation
+          // stays pending meanwhile; a newer one aborts it, and one during
+          // unload is not retried.
+          return process.env.__NEXT_USE_OFFLINE
+            ? fetchRetryingWhenOffline(
+                fetchNavigation,
+                () => !isPageUnloading && browserNavigationController.isCurrentNavigation(navId),
+              )
+            : fetchNavigation();
+        });
+        if (!navResponse) liveNavigationFetch.start();
+
         // Like Next.js, a navigation to a page whose static shell was
         // prefetched shows it at once, as a detached commit the page's render
         // then replaces.
@@ -3148,7 +3268,7 @@ function bootstrapHydration(
                 visibleCommitMode,
               })
                 .then((outcome) => {
-                  if (outcome === "hard-navigate") markRefreshLeftPage();
+                  if (outcome === "hard-navigate") onceDocumentLoadStarts(markRefreshLeftPage);
                 })
                 .catch((error) => {
                   if (browserNavigationController.isCurrentNavigation(navId)) {
@@ -3159,20 +3279,8 @@ function bootstrapHydration(
           }
         }
 
-        let sentMountedLayouts = false;
         if (!navResponse) {
-          let liveRequestHeaders = requestHeaders;
-          if (mountedLayoutsHeader !== null && requestInterceptionContext === null) {
-            liveRequestHeaders = new Headers(requestHeaders);
-            liveRequestHeaders.set(VINEXT_MOUNTED_LAYOUTS_HEADER, mountedLayoutsHeader);
-            sentMountedLayouts = true;
-          }
-          navResponse = await fetch(rscUrl, {
-            headers: liveRequestHeaders,
-            credentials: "include",
-            priority: "auto",
-            signal: navigationAbortHandle.signal,
-          });
+          navResponse = await liveNavigationFetch.take();
         }
 
         if (!browserNavigationController.isCurrentNavigation(navId)) return;
@@ -3662,13 +3770,21 @@ function bootstrapHydration(
       // settlePendingBrowserRouterState is idempotent via the settled flag.
       browserNavigationController.finalizeNavigation(navId, pendingRouterState);
       discardedServerActionRefreshScheduler.markNavigationSettled();
-      if (startedHardNavigation) {
-        refreshQueueNavigation.drop();
-      } else {
+      if (documentLoad === null) {
         refreshQueueNavigation.settle();
+      } else {
+        // Drop the refresh queued behind this navigation once its document
+        // load starts, or run it if a router update replaced the MPA state first.
+        documentLoads.onSettled(
+          documentLoad,
+          () => refreshQueueNavigation.drop(),
+          () => refreshQueueNavigation.settle(),
+        );
       }
       releaseNavigationInFlight();
-      if (startedHardNavigation) {
+      // A load that never started leaves this document in place, so the
+      // navigation returns as usual.
+      if (documentLoad !== null && (await didDocumentLoadStart(documentLoad))) {
         await waitForMpaNavigationRestore();
       }
     }
@@ -3695,6 +3811,10 @@ function bootstrapHydration(
     // discarded navigation: a refresh queued behind it runs now, on the URL
     // the browser now shows.
     refreshQueue.beginNavigation().settle();
+    // The discard puts back the committed tree, which replaces any MPA state
+    // still pending, and React may bail out of that update without committing.
+    // The URL is already in place, so nothing is left to wait for.
+    documentLoads.commit();
   };
 
   // Exposed through one typed runtime seam so next/navigation, Link, Form, and
@@ -3832,6 +3952,10 @@ function bootstrapHydration(
         event.state,
         snapshotNavigationId,
       );
+      // The restored tree replaces any MPA state still pending. If it is the
+      // tree React already shows, React may bail out without committing; the
+      // entry's URL is already in place.
+      documentLoads.commit();
       browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
       return;
     }
@@ -3963,6 +4087,12 @@ if (typeof document !== "undefined") {
   // initializes, and `app-router-instance.ts` (line 510) which assigns
   // `router: publicAppRouterInstance` at module load.
   installWindowNext({ appDir: true, router: appRouterInstance });
+
+  // Next.js's app-index loads its offline module before hydration so the
+  // browser's offline/online events are heard from the start.
+  if (process.env.__NEXT_USE_OFFLINE) {
+    installOfflineListeners();
+  }
 
   window.addEventListener("pagehide", () => {
     isPageUnloading = true;

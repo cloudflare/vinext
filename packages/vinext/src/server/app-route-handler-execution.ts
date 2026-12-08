@@ -31,7 +31,10 @@ import {
   shouldWriteAppRouteHandlerCache,
   type AppRouteHandlerModule,
 } from "./app-route-handler-policy.js";
-import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import {
+  copyLinkHeaderProvenance,
+  markRouteHandlerCachePolicyHeaders,
+} from "./app-response-header-provenance.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -621,8 +624,17 @@ async function executeAppRouteHandlerImpl(
     // Next.js preserves a Route Handler's explicit Cache-Control even when the
     // handler used request data. During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
+    //
+    // That includes a request whose path differs from its cache path (a
+    // rewrite source, an encoded spelling), which bypasses vinext's shared
+    // cache (#3357): Next.js's app-route template sends a non-ISR response's
+    // headers unchanged, so the handler's own policy reaches the client. The
+    // ISR read and write stay skipped, and the response is marked so the
+    // request lifecycle's final never-cache step keeps the handler's policy.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy)) {
+    if (options.bypassSharedCache === true && preserveHandlerPolicy) {
+      markRouteHandlerCachePolicyHeaders(finalized.headers);
+    } else if (responseMustStayPrivate && !preserveHandlerPolicy) {
       const headers = new Headers(finalized.headers);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       finalized = new Response(finalized.body, {

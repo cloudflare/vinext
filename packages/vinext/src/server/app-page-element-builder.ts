@@ -37,7 +37,6 @@ import {
   createAppPageSourcePage,
   createInterceptLayoutSlotProps,
   createAppPageTreePath,
-  resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
   type AppPageInterceptLayoutSlot,
   type AppPageModule,
@@ -832,18 +831,6 @@ export async function buildPageElements<
   });
 
   const pageProps: Record<string, unknown> = { params: makeThenableParams(effectiveParams) };
-  const pageTreePosition = (sourcePageSegments ?? route.routeSegments ?? []).length;
-  const hasPageLoadingBoundary =
-    resolveAppPageLoadingModuleAtOrAbove(route, pageTreePosition) !== null ||
-    (isSiblingIntercept &&
-      resolveAppPageLoadingModuleAtOrAbove(
-        {
-          loading: null,
-          loadings: opts?.interceptLoadings,
-          loadingTreePositions: opts?.interceptLoadingTreePositions,
-        },
-        pageTreePosition,
-      ) !== null);
   // A client page reads an empty query in SSR and the browser alike when the
   // server renders every page with one. A static export build renders each
   // page once without a query, so a client page read must not make it dynamic,
@@ -958,15 +945,19 @@ export async function buildPageElements<
       } catch (error) {
         if (isAppRenderSuspension(error)) {
           // React requires its internal use() suspension value to be rethrown
-          // immediately. With loading UI, release from a microtask so the
-          // nearest loading boundary (the leaf loading or a sibling intercept's
-          // loading on the page entry, or an ancestor loading on the route
-          // entry's per-segment boundary and the layout entry of its child
-          // segment) can serialize its fallback.
-          // Without loading UI, the page retry releases the dependency after it
-          // can render, preserving the same page-before-layout ordering as an
-          // ordinary async return.
-          if (renderDependency && hasPageLoadingBoundary) {
+          // immediately. The page has run up to its use(), as an async page
+          // has reached its first continuation, so release from a microtask
+          // as that one does: the nearest loading boundary (the leaf loading
+          // or a sibling intercept's loading on the page entry, or an ancestor
+          // loading on the route entry's per-segment boundary and the layout
+          // entry of its child segment) can serialize its fallback, and the
+          // layouts render while the page waits. Like Next.js, which renders a
+          // segment's layout and page in parallel (test/e2e/app-dir/
+          // app-rendering "should run data fetch in parallel"), a page's
+          // pending data never holds its layouts, with or without loading UI.
+          // State the page sets synchronously before its use() still reaches
+          // the layouts, since the page runs first.
+          if (renderDependency) {
             void Promise.resolve().then(() => renderDependency.release());
           }
           throw error;

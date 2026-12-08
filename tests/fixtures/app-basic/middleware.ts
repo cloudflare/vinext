@@ -46,11 +46,23 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   // Middleware cookies must precede the Pages API route's res.appendHeader
-  // cookies. Coverage: tests/app-router-production-server.test.ts
-  if (pathname === "/api/pages-append-header") {
+  // and res.setHeader cookies, and getServerSideProps' res.setHeader cookies.
+  // Coverage: tests/app-router-production-server.test.ts,
+  // tests/app-router-next-config-dev.test.ts
+  if (
+    pathname === "/api/pages-append-header" ||
+    pathname === "/api/pages-set-cookie-header" ||
+    pathname === "/pages-gssp-set-cookie"
+  ) {
     const response = NextResponse.next();
     response.cookies.set("mw", "1");
     return response;
+  }
+
+  // Redirected at request time only; the build prerenders the page itself.
+  // Coverage: tests/prerender.test.ts
+  if (pathname === "/prerender-middleware-redirect") {
+    return NextResponse.redirect(new URL("/about", request.url));
   }
 
   if (pathname === "/internal-header-secret.txt") {
@@ -321,6 +333,20 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       httpOnly: true,
       maxAge: 600,
     });
+    return response;
+  }
+
+  // The Node Pages API handler's own headers must replace these, and the edge
+  // handler's must follow them, as in Next.js.
+  if (
+    pathname === "/api/middleware-header-precedence" ||
+    pathname === "/api/middleware-header-precedence-edge"
+  ) {
+    response.headers.set("WWW-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Proxy-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Cache-Control", "private, max-age=7");
+    response.headers.set("x-header-precedence", "middleware");
+    response.cookies.set("middleware-cookie", "1", { path: "/" });
     return response;
   }
 
@@ -739,6 +765,7 @@ export const config = {
   matcher: [
     "/about",
     "/api/request-signal",
+    "/prerender-middleware-redirect",
     "/exists-but-not-routed",
     "/pages-data-rewrite-source",
     "/middleware-redirect",
@@ -782,6 +809,8 @@ export const config = {
     "/config-cookie-redirect",
     "/config-cookie-response",
     "/external-headers/:path*",
+    "/api/middleware-header-precedence",
+    "/api/middleware-header-precedence-edge",
     "/api/header-override-stray",
     "/header-response-merge",
     "/api/header-response-merge",
@@ -789,9 +818,11 @@ export const config = {
     "/api/pages-header-response-merge",
     "/api/pages-og",
     "/api/pages-append-header",
+    "/api/pages-set-cookie-header",
     "/api/pages-fallback-to-app/:path*",
     "/header-override-after-prior-access",
     "/pages-header-override-delete",
+    "/pages-gssp-set-cookie",
     "/revalidate-test",
     "/script-nonce/:path*",
     "/script-manual-nonce",

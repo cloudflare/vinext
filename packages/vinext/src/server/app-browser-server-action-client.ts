@@ -3,8 +3,10 @@ import {
   createTemporaryReferenceSet,
   encodeReply,
 } from "@vitejs/plugin-rsc/browser";
+import { startAppPrefetchRevalidationCooldown } from "vinext/shims/internal/app-prefetch-fetch-queue";
 import { parseRenderedPathAndSearchHeader } from "vinext/shims/app-router-navigation";
 import { DANGEROUS_URL_BLOCK_MESSAGE, isDangerousScheme } from "vinext/shims/url-safety";
+import { fetchRetryingWhenOffline } from "vinext/shims/internal/offline";
 import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import {
   createServerActionResultFacts,
@@ -189,14 +191,31 @@ export async function invokeClientServerAction(
         : null,
     previousNextUrl: actionInitiation.routerState.previousNextUrl,
   }).headers;
-  const fetchResponse = await fetch(createServerActionRequestUrl(actionInitiation.path), {
-    method: "POST",
-    headers,
-    body,
-  });
+  const fetchAction = () =>
+    fetch(createServerActionRequestUrl(actionInitiation.path), {
+      method: "POST",
+      headers,
+      body,
+    });
+  // With experimental.useOffline, an action whose fetch lost the network is
+  // replayed once the network returns, as in Next.js's server-action-reducer.
+  // That is safe because a rejected fetch never reached the server, so the
+  // action has not run.
+  const fetchResponse = process.env.__NEXT_USE_OFFLINE
+    ? await fetchRetryingWhenOffline(fetchAction)
+    : await fetchAction();
 
   throwOnServerActionNotFound(fetchResponse, id);
 
+  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
+  // Clear the caches as soon as the server reports a revalidation: a navigation
+  // can run while the response decodes, and the loop guard can refuse any hard
+  // navigation below and keep this document. The cooldown starts first so it
+  // holds the re-prefetches the clear triggers.
+  if (revalidation !== "none") startAppPrefetchRevalidationCooldown();
+  // Like Next.js, `refresh()` alone keeps the static prefetches.
+  if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
+  else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
   const hasActionRedirect = fetchResponse.headers.has(ACTION_REDIRECT_HEADER);
   const actionRedirectTarget = resolveActionRedirectTarget(
     fetchResponse,
@@ -221,7 +240,10 @@ export async function invokeClientServerAction(
   const applyHardNavigationDecision = () =>
     applyServerActionResultDecision(
       actionResultDecision,
-      () => deps.clearClientNavigationCaches(),
+      // A revalidation already cleared the caches above.
+      () => {
+        if (revalidation === "none") deps.clearClientNavigationCaches();
+      },
       (url, historyMode) => deps.performHardNavigation(url, historyMode),
     );
   if (actionResultDecision.kind === "hardNavigate") {
@@ -244,10 +266,6 @@ export async function invokeClientServerAction(
     return readServerActionReturnValue(skewedResult, fetchResponse.status);
   }
 
-  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
-  // Like Next.js, `refresh()` alone keeps the static prefetches.
-  if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
-  else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
   const invalidResponseError = await readInvalidServerActionResponseError(
     fetchResponse.clone(),
     actionRedirectTarget !== null,
@@ -270,6 +288,10 @@ export async function invokeClientServerAction(
     Promise.resolve(flightResponse),
     { temporaryReferences },
   );
+  // Next.js starts the cooldown once the action response is decoded
+  // (server-action-reducer.ts), so the window ends 300ms after the action
+  // completes.
+  if (revalidation !== "none") startAppPrefetchRevalidationCooldown();
   if (
     revalidation === "none" &&
     shouldClearClientNavigationCachesForServerActionResult(result, revalidation)

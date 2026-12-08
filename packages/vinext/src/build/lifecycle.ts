@@ -51,6 +51,11 @@ export type BuildLifecycleContext = {
   rscCompatibilityId?: string;
   deferPostBuild?: boolean;
   skipHybridPagesBundle?: boolean;
+  /**
+   * Root server entries (`instrumentation`, `proxy` or `middleware`) that
+   * `outputFileTracing*` route keys also match, as Next.js names them.
+   */
+  traceRootEntries?: string[];
 };
 
 export const VINEXT_BUILD_LIFECYCLE_CONFIG = "__vinextBuildLifecycle";
@@ -377,9 +382,30 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
   // the same artifacts instead of silently dropping them.
   if (context.nextConfig.output === "standalone") {
     const { emitStandaloneOutput } = await import("./standalone.js");
+    const { outputFileTracingIncludes, outputFileTracingExcludes } = context.nextConfig;
+    let outputFileTracing: Parameters<typeof emitStandaloneOutput>[0]["outputFileTracing"];
+    if (
+      Object.keys(outputFileTracingIncludes).length > 0 ||
+      Object.keys(outputFileTracingExcludes).length > 0
+    ) {
+      // Route keys match the names Next.js gives each server entry
+      // (packages/next/src/build/collect-build-traces.ts), as under Nitro.
+      const { collectTraceRouteNames } = await import("./nitro-trace-includes.js");
+      outputFileTracing = {
+        routes: await collectTraceRouteNames({
+          appDir: context.hasAppDir ? context.protectedDirs?.app || null : null,
+          pagesDir: context.hasPagesDir ? context.protectedDirs?.pages || null : null,
+          pageExtensions: context.nextConfig.pageExtensions,
+          rootEntries: context.traceRootEntries,
+        }),
+        includes: outputFileTracingIncludes,
+        excludes: outputFileTracingExcludes,
+      };
+    }
     const standalone = emitStandaloneOutput({
       root: context.root,
       outDir: resolveBuildOutDir(context),
+      outputFileTracing,
     });
     const standaloneDir = path.relative(context.root, standalone.standaloneDir);
     console.log(`  Generated standalone output in ${standaloneDir}/`);

@@ -30,6 +30,15 @@ const nextConfig = {
   },
   async redirects() {
     return [
+      // Used by E2E: external-redirect-host-capture.spec.ts. A request-controlled
+      // capture in an external redirect host must not move the Location to
+      // another host.
+      {
+        source: "/redirect-external-host-capture",
+        has: [{ type: "query", key: "host", value: "(?<redirectHost>.*)" }],
+        destination: "https://:redirectHost.example.com/landing",
+        permanent: false,
+      },
       {
         source: "/old-about",
         destination: "/about",
@@ -341,6 +350,18 @@ const nextConfig = {
       {
         source: "/headers-before-middleware-rewrite",
         headers: [{ key: "X-Rewrite-Source-Header", value: "1" }],
+      },
+      // Used by Vitest: pages-router.test.ts — a handler's res.setHeader
+      // replaces a config Set-Cookie, unlike a middleware cookie.
+      {
+        source: "/gssp-set-cookie",
+        has: [{ type: "query", key: "cfgcookie" }],
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
+      },
+      {
+        source: "/api/set-cookie-header",
+        has: [{ type: "query", key: "cfgcookie" }],
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
       },
     ];
   },

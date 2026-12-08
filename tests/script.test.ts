@@ -58,6 +58,25 @@ afterEach(() => {
 // ─── SSR rendering ──────────────────────────────────────────────────────
 
 describe("Script SSR rendering", () => {
+  // Ported from Next.js: test/e2e/script-loader/script-loader.test.ts
+  // ("priority beforeInteractive"). The in-place fallback (a render outside
+  // the App and Pages collectors) marks the tag like the hoisted ones.
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/script-loader/script-loader.test.ts
+  it("marks an in-place beforeInteractive script with data-nscript, after the author's props", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "in-place",
+        src: "/in-place.js",
+        strategy: "beforeInteractive",
+        "data-nscript": "author",
+      } as ScriptProps),
+    );
+
+    const tag = /<script\b[^>]*\bid="in-place"[^>]*>/.exec(html)?.[0];
+    expect(tag).toContain('data-nscript="beforeInteractive"');
+    expect(html).not.toContain('data-nscript="author"');
+  });
+
   it("renders <script> tag for beforeInteractive strategy", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Script, {

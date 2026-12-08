@@ -56,6 +56,7 @@ import {
   captureResponseStoreDataRegeneration,
   DATA_REVALIDATOR_ID,
   runWithResponseStoreInvocation,
+  SHELL_REPLAY,
   setResponseStore,
   trackResponseStoreRegenerationWork,
   type ResponseStoreInvocationCapture,
@@ -218,7 +219,7 @@ async function invokeResponseStage(
   ctx: WorkerExecutionContext,
   stageOptions: Pick<
     VinextResponseStageDispatchOptions,
-    "cache" | "regeneratesStoredEntry" | "renderWholeDocument"
+    "cache" | "regeneratesDataEntry" | "regeneratesStoredEntry" | "renderWholeDocument"
   >,
   capture?: ResponseStoreInvocationCapture,
   invocation?: SerializedInvocation,
@@ -339,13 +340,18 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
       }
       if (input.id === DATA_REVALIDATOR_ID && typeof input.args[0] === "string") {
         const invocation = parseInvocation(input.args.at(-1));
+        // A shell regenerates as a render that misses it stores it. Any other
+        // entry may be read in the part of the page a stored shell holds,
+        // which only a whole render runs: resuming the shell would never call
+        // the cached function, and the regeneration would rewrite nothing.
+        const isShell = input.args.length > 2 && input.args[1] === SHELL_REPLAY;
         return captureResponseStoreDataRegeneration(input.args[0], async () => {
           const response = await invokeResponseStage(
             restoreRequest(invocation),
             invocation.props,
             env,
             ctx,
-            { cache: "bypass" },
+            isShell ? { cache: "bypass" } : { cache: "bypass", regeneratesDataEntry: true },
           );
           await response.body?.pipeTo(new WritableStream());
           // The App and Pages response stages refuse another build's invocation

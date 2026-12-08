@@ -14,6 +14,10 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
+!tests/fixtures/app-foreign-typescript/node_modules/
+!tests/fixtures/app-turbopack-loaders/node_modules/
+tests/fixtures/app-turbopack-loaders/node_modules/*
+!tests/fixtures/app-turbopack-loaders/node_modules/loader-fixture-package/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
@@ -72,3 +76,5 @@ next-env.d.ts
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
 .vitest/
+!tests/fixtures/sass-embedded-missing-platform/node_modules/
+!tests/fixtures/app-codemod-comment-transpile-packages/node_modules/

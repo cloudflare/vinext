@@ -25,6 +25,7 @@ import {
   getHeadersContext,
   type HeadersContext,
   isDraftModeRequest,
+  isRenderDynamicLatched,
   peekDynamicUsage,
   peekRenderRequestApiUsage,
   runWithConnectionProbe,
@@ -123,12 +124,19 @@ import {
 } from "./app-page-stream.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
+import { NEVER_CACHE_CONTROL } from "./cache-control.js";
+import {
+  isPrerenderBuildFailingError,
+  markPrerenderRenderError,
+} from "./prerender-render-error.js";
+import { validateRouterStateTreeHeader } from "./app-router-state-tree-header.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { resolveAppPageTraceOperation } from "./app-page-tracing.js";
@@ -155,7 +163,10 @@ import { traceResponseStart } from "./response-start-tracing.js";
 import { encodePrerenderRouteParams } from "./prerender-route-params.js";
 import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
 import { normalizePregeneratedPathname } from "./pregenerated-concrete-paths.js";
-import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
+import {
+  copyLinkHeaderProvenance,
+  getFrameworkLinkHeader,
+} from "./app-response-header-provenance.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import {
   collectGeneratedParamNames,
@@ -180,6 +191,20 @@ import {
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
+
+// Memoized lazy loaders (cloudflare/vinext#2663, @jlucaso1). The dynamic
+// imports keep these chunks out of the startup graph, but the module never
+// changes at runtime, so re-running import() on every request only pays
+// resolution again: with ESM loader hooks registered (Sentry, OpenTelemetry
+// via module.register()), each one is a synchronous hooks-thread round trip.
+const loadAppStaticGeneration = memoizeModuleLoader(() => import("./app-static-generation.js"));
+const loadAppPageRequest = memoizeModuleLoader(() => import("./app-page-request.js"));
+const loadAppPageStaticShellPrefetch = memoizeModuleLoader(
+  () => import("./app-page-static-shell-prefetch.js"),
+);
+const loadAppPageCache = memoizeModuleLoader(() => import("./app-page-cache.js"));
+const loadAppPageCacheRender = memoizeModuleLoader(() => import("./app-page-cache-render.js"));
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -300,6 +325,7 @@ type AppPageDispatchSlot = {
 };
 
 export type AppPageDispatchRoute = {
+  childrenSlot?: { omitted?: boolean; ownerTreePath: string; state?: string } | null;
   error?: AppPageModule | null;
   errors?: readonly (AppPageModule | null | undefined)[];
   forbidden?: AppPageModule | null;
@@ -424,6 +450,16 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isDraftMode: boolean,
     isForceDynamic: boolean,
   ): void;
+  /**
+   * Ask generateStaticParams as `tryServe` would, without a shell, when the
+   * request recomputes a data entry the generator may have read.
+   */
+  rerunGeneratedStaticParams(
+    options: DispatchAppPageOptions<TRoute>,
+    currentRevalidateSeconds: number | null,
+    isDraftMode: boolean,
+    isForceDynamic: boolean,
+  ): Promise<void>;
   /** Produce the missing shells of a generated path rendered for the cache. */
   produceMissingShells(
     options: DispatchAppPageOptions<TRoute>,
@@ -591,6 +627,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     route?: TRoute,
     /** The runtime the render ran under: an interception's own, from its segment config. */
     isEdgeRuntime?: boolean,
+    /** The index of the route layout whose own component threw `error`, if one did. */
+    throwingLayoutIndex?: number,
   ) => Promise<Response | null>;
   renderHttpAccessFallbackPage: (
     statusCode: number,
@@ -610,6 +648,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       matchedParams: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead;
+      /** The page whose signal it answers fails its prerender on the fallback's errors. */
+      tracksPrerenderRenderErrors?: boolean;
       /** The route as the render showed it, which a whole intercepting route trims. */
       route?: TRoute;
       /** Render the root not-found as if no route matched, as Next.js routing does. */
@@ -653,6 +693,14 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     pathname: string;
     searchParams: URLSearchParams;
   }) => void;
+  /**
+   * The render recomputes a data cache entry the request stored (a Response
+   * Store data revalidator). A cached function or fetch in the part a stored
+   * shell holds runs only when that part renders, so a page renders whole,
+   * without resuming a shell or producing one, and a static-shell prefetch
+   * renders its shell instead of serving the stored one.
+   */
+  regeneratesDataEntry?: boolean;
   renderMode?: AppRscRenderMode;
   /**
    * Render the document whole before its first byte, with streamed metadata in
@@ -754,7 +802,7 @@ async function runAppPageRevalidationContext<TResult>(
   },
   renderFn: () => Promise<TResult>,
 ): Promise<TResult> {
-  const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+  const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
   const headersContext =
     options.headersContext ??
     createStaticGenerationHeadersContext({
@@ -986,7 +1034,7 @@ async function resolveAppPageParamMatchingAdmission<TRoute extends AppPageDispat
   if (!paramMatching) return null;
 
   const { hasGeneratedStaticParamsFor, resolveAppPageGeneratedStaticParams } =
-    await import("./app-page-request.js");
+    await loadAppPageRequest();
   const params = options.staticParamsValidationParams ?? options.params;
   const generated = await runAppPageStaticGenerationWork(options, () =>
     resolveAppPageGeneratedStaticParams({
@@ -1075,7 +1123,7 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
       prefetchesAtRuntime,
       serveAppPageRuntimePrefetch,
       serveAppPageStaticShellPrefetch,
-    } = await import("./app-page-static-shell-prefetch.js");
+    } = await loadAppPageStaticShellPrefetch();
     const isDraftMode = isDraftModeRequest(options.request, options.draftModeSecret);
     // Like Next.js with Partial Prefetching, a prefetch past the shell stage
     // renders for the request: it holds the page's cached content, private
@@ -1561,6 +1609,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // The build checks this before it prerenders; dev checks each request.
     await assertEnsureStaticNavigationStaticParams(options);
   }
+  // As in `next build`, an error the not-found, forbidden or unauthorized page
+  // reports while it answers the signal of a page Next.js prerenders fails
+  // that page's prerender. Only the build's prerender carries the marker; a
+  // fallback shell rendered for a request doesn't.
+  if (process.env.VINEXT_PRERENDER === "1") {
+    const renderHttpAccessFallbackPage = options.renderHttpAccessFallbackPage;
+    options = {
+      ...options,
+      // Read when the fallback renders, as the page's static eligibility can
+      // still change before then.
+      renderHttpAccessFallbackPage: (statusCode, opts, middlewareContext) =>
+        renderHttpAccessFallbackPage(
+          statusCode,
+          isStaticEligible ? { ...opts, tracksPrerenderRenderErrors: true } : opts,
+          middlewareContext,
+        ),
+    };
+  }
   let traceOperation: "prerender" | "render" = isPrerender ? "prerender" : "render";
   const serveStreamingMetadata = shouldServeStreamingMetadata(
     options.request.headers.get("user-agent") ?? "",
@@ -1626,7 +1692,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   }
 
   if (isForceStatic || isDynamicError) {
-    const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+    const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
     setHeadersContext(
       createStaticGenerationHeadersContext({
         draftModeEnabled: isDraftMode,
@@ -1772,7 +1838,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isKnownPrerenderedRoute: options.renderedConcreteUrlPaths !== undefined,
       isPrerender,
     });
-    const { readAppPageCacheResponse } = await import("./app-page-cache.js");
+    const { readAppPageCacheResponse } = await loadAppPageCache();
     const reportedSsrRevalidationErrors = new Set<unknown>();
     let revalidationRscErrorTracker: ReturnType<typeof createAppPageRscErrorTracker> | null = null;
     // The route, params and intercept a render for this request's cache entry
@@ -1926,7 +1992,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             setNavigationContext: options.setNavigationContext,
           },
           async () => {
-            const { renderAppPageCacheArtifacts } = await import("./app-page-cache-render.js");
+            const { renderAppPageCacheArtifacts } = await loadAppPageCacheRender();
             const revalidatedElement = await options.buildPageElement(
               revalidationTarget.route,
               revalidationTarget.params,
@@ -2079,6 +2145,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               rscRenderObservation: rendered.rscRenderObservation!,
               tags: rendered.tags,
               cacheControl: rendered.cacheControl,
+              reportedError: rendered.reportedError,
               revalidateSeconds: revalidationRouteRevalidateSeconds,
               status: rendered.status,
               usedDynamicApi: rendered.usedDynamicApi,
@@ -2105,11 +2172,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Next.js renders an unlisted param on demand in draft mode.
   // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
   // A parameter matching admission already decided this request's params.
-  if (
-    paramMatchingAdmission === null &&
-    options.skipStaticParamsValidation !== true &&
-    !isDraftMode
-  ) {
+  const validatesStaticParams =
+    paramMatchingAdmission === null && options.skipStaticParamsValidation !== true && !isDraftMode;
+  if (validatesStaticParams) {
     const interceptStaticParams = options.interceptStaticParams;
     const staticParamsCheck = await runStaticParamsCheckDetached(() =>
       checkAppPageRouteDynamicParams(
@@ -2208,10 +2273,33 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     }
   }
 
+  // A request recomputing a data entry renders whole, so a cached function or
+  // fetch the shell holds runs. It still asks generateStaticParams as
+  // `tryServe` would, so a cached fetch the generator reads runs too, unless
+  // the `dynamicParams = false` check above already asked it: the route's own
+  // check, not an interception's, which asks its own generators, nor an edge
+  // route's, which asks none.
+  if (
+    options.pprRuntime &&
+    options.regeneratesDataEntry === true &&
+    !(
+      validatesStaticParams &&
+      options.interceptStaticParams === undefined &&
+      options.dynamicParamsConfig === false &&
+      options.isStaticGenerationEdgeRuntime !== true
+    )
+  ) {
+    await options.pprRuntime.rerunGeneratedStaticParams(
+      options,
+      currentRevalidateSeconds,
+      isDraftMode,
+      isForceDynamic,
+    );
+  }
   // Like Next.js's blocking prerender, a param an `ensureStatic = "navigation"`
   // page didn't generate renders in full and is stored.
   const fallbackShellResult =
-    options.pprRuntime && !isEnsureStaticNavigation
+    options.pprRuntime && !isEnsureStaticNavigation && options.regeneratesDataEntry !== true
       ? await options.pprRuntime.tryServe(
           filterParamMatchingFallbackShells(options, paramMatchingAdmission),
           currentRevalidateSeconds,
@@ -2225,6 +2313,48 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   }
   // The stored shell whose prelude this request sends before its holes.
   const pprShellResume = fallbackShellResult ?? undefined;
+
+  // Next.js parses the router state tree header when an RSC request renders
+  // the page, not when its response cache serves a stored entry, and skips it
+  // for a prefetch with PPR (parseRequestHeaders in app-page-runtime.ts's
+  // doRender). An invalid header fails the render.
+  if (
+    options.isRscRequest &&
+    !(
+      options.pprRuntime !== undefined &&
+      options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1"
+    )
+  ) {
+    const routerStateError = validateRouterStateTreeHeader(
+      options.request.headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+    );
+    if (routerStateError) {
+      options.createRscOnErrorHandler(options.cleanPathname, route.pattern)(
+        routerStateError,
+        undefined,
+        undefined,
+      );
+      options.clearRequestContext();
+      return applyIneligibleRouteCachePolicy(
+        new Response("Internal Server Error", { status: 500 }),
+        {
+          isDraftMode,
+          isDynamicError,
+          isForceDynamic,
+          isForceStatic,
+          isPrerender,
+          isProduction: options.isProduction,
+          isProgressiveActionRender: options.isProgressiveActionRender === true,
+          isRscRequest: options.isRscRequest,
+          isStaticEligible,
+          middlewareContext: options.middlewareContext,
+          peekDynamicUsage,
+          revalidateSeconds: currentRevalidateSeconds,
+          scriptNonce: options.scriptNonce,
+        },
+      );
+    }
+  }
 
   let interceptConfig: AppPageInterceptSegmentConfig | null = null;
   // Whether the intercepted response's render is force-dynamic or
@@ -2264,7 +2394,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       interceptConfig ??= resolveAppPageInterceptSegmentConfig(interceptRoute, interceptOpts!);
       const interceptDynamicConfig = interceptConfig.dynamicConfig;
       if (interceptDynamicConfig === "force-static" || interceptDynamicConfig === "error") {
-        const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+        const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
         setHeadersContext(
           createStaticGenerationHeadersContext({
             draftModeEnabled: isDraftMode,
@@ -2408,6 +2538,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     renderParams === options.params && renderedRoute === route
       ? options
       : { ...options, params: renderParams, route: renderedRoute };
+  // Whether building the page threw an error that fails its render.
+  let pageBuildFailed = false;
   const buildCurrentPageElement = () =>
     buildAppPageElement({
       buildPageElement() {
@@ -2437,14 +2569,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           },
         );
       },
-      renderErrorBoundaryPage(buildError) {
-        return options.renderErrorBoundaryPage(
+      async renderErrorBoundaryPage(buildError) {
+        // As in `next build`, an error building a page Next.js prerenders fails
+        // its prerender, unless the page turned dynamic first. It fails an
+        // on-demand revalidation too, whose page without PPR Next.js fails
+        // anyway once it turned dynamic.
+        const failsBuild = isStaticEligible && isPrerenderBuildFailingError(buildError);
+        const turnedDynamic = peekDynamicUsage() || isRenderDynamicLatched();
+        pageBuildFailed = failsBuild && (options.pprRuntime === undefined || !turnedDynamic);
+        const response = await options.renderErrorBoundaryPage(
           buildError,
           undefined,
           renderParams,
           renderedRoute,
           options.isEdgeRuntime,
         );
+        return response && process.env.VINEXT_PRERENDER === "1" && failsBuild && !turnedDynamic
+          ? markPrerenderRenderError(response)
+          : response;
       },
       renderSpecialError(specialError) {
         return renderPageSpecialError(
@@ -2498,6 +2640,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Next.js's ResponseCache awaits an on-demand revalidation's writes before
   // it answers, so `await res.revalidate()` resolves once the entry is stored.
   const onDemandCacheWrites: Promise<void>[] | null = isOnDemandRevalidate ? [] : null;
+  const renderFailedRef: { value: (() => boolean) | null } = { value: null };
 
   // Like Next.js, which prerenders a path's shell, a page that rendered
   // dynamically gets one for later requests to resume. A response middleware
@@ -2508,7 +2651,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     ? () => {
         console.error(createNonPrerenderableBodyErrorInStaticRoute(route.pattern));
       }
-    : options.pprRuntime && !pprShellResume && (options.middlewareContext.status ?? 200) === 200
+    : options.pprRuntime &&
+        !pprShellResume &&
+        options.regeneratesDataEntry !== true &&
+        (options.middlewareContext.status ?? 200) === 200
       ? () =>
           options.pprRuntime!.produceConcreteShell(
             options,
@@ -2611,13 +2757,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     revalidateSeconds: currentRevalidateSeconds,
     mountedSlotsHeader: options.mountedSlotsHeader,
     renderMode: options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION,
-    renderErrorBoundaryResponse(renderError, errorOrigin) {
+    renderErrorBoundaryResponse(renderError, errorOrigin, throwingLayoutIndex) {
       return options.renderErrorBoundaryPage(
         renderError,
         errorOrigin,
         renderParams,
         renderedRoute,
         options.isEdgeRuntime,
+        throwingLayoutIndex,
       );
     },
     renderPageSpecialError(specialError, renderOptions) {
@@ -2633,6 +2780,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     },
     renderToReadableStream: options.renderToReadableStream,
     prerenderToReadableStream: options.prerenderToReadableStream,
+    renderFailedRef,
     routePattern: route.pattern,
     scriptNonce: options.scriptNonce,
     onDynamicRender: produceConcreteShell,
@@ -2641,23 +2789,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       getRequestExecutionContext()?.waitUntil(cachePromise);
     },
   };
-  const renderResponse = async () => {
-    const response = await renderAppPageLifecycle(lifecycleOptions);
-    // Each write reads its own branch of the render's streams, so it completes
-    // while the response's branch stays unread.
-    if (onDemandCacheWrites) await Promise.all(onDemandCacheWrites);
-    return response;
-  };
-  // Concurrent on-demand revalidations of one stored entry share a single
-  // render, as Next.js batches ResponseCache work by its key and
-  // isOnDemandRevalidate. A mounted-slots RSC variant is never stored.
-  if (
-    isOnDemandRevalidate &&
-    isStoredRender &&
-    isStaticEligible &&
-    !(options.isRscRequest && options.mountedSlotsHeader)
-  ) {
-    const cacheKey = options.isRscRequest
+  // The entry an on-demand revalidation of this request writes.
+  const onDemandCacheKey = () =>
+    options.isRscRequest
       ? options.isrRscKey(
           options.cleanPathname,
           null,
@@ -2666,8 +2800,112 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           interceptionId,
         )
       : options.isrHtmlKey(options.cleanPathname);
+  // The entries a failed on-demand revalidation re-stores: its own, and the
+  // other half of the page's entry when its render may write both. A variant's
+  // RSC payload, such as a prefetch shell or an interception, never writes
+  // the page's document, nor does a PPR route's RSC render.
+  const onDemandRestoreKeys = (): string[] => {
+    if (!options.isRscRequest) {
+      return [
+        onDemandCacheKey(),
+        options.isrRscKey(
+          options.cleanPathname,
+          null,
+          undefined,
+          options.interceptionContext,
+          interceptionId,
+        ),
+      ];
+    }
+    const writesDocument =
+      options.pprRuntime === undefined &&
+      !options.scriptNonce &&
+      !options.interceptionContext &&
+      !interceptionId &&
+      (options.renderMode === undefined || options.renderMode === APP_RSC_RENDER_MODE_NAVIGATION);
+    return writesDocument
+      ? [onDemandCacheKey(), options.isrHtmlKey(options.cleanPathname)]
+      : [onDemandCacheKey()];
+  };
+  // An on-demand revalidation of an entry this request would store. A
+  // mounted-slots RSC variant is never stored.
+  const isStoredOnDemandRevalidate =
+    isOnDemandRevalidate &&
+    isStoredRender &&
+    isStaticEligible &&
+    !(options.isRscRequest && options.mountedSlotsHeader);
+  const renderResponse = async () => {
+    // Next.js reads the previous entry before it revalidates, so a failed
+    // revalidation re-stores that one and leaves a newer write alone
+    // (ResponseCache.handleGet).
+    const previousEntries = isStoredOnDemandRevalidate
+      ? await Promise.all(
+          onDemandRestoreKeys().map(
+            async (key) => [key, await options.isrGet(key).catch(() => null)] as const,
+          ),
+        )
+      : [];
+    // Next.js re-stores the previous entry, which holds both the document and
+    // the RSC payload, with a short revalidate, so a later request regenerates
+    // it (server/response-cache/index.ts).
+    const keepPreviousEntries = async () => {
+      if (previousEntries.length === 0) return;
+      const { keepPreviousAppPageEntry } = await loadAppPageCache();
+      await Promise.all(
+        previousEntries.map(async ([key, previous]) => {
+          if (previous) {
+            await keepPreviousAppPageEntry(options, key, previous, { reviveExpired: true });
+          }
+        }),
+      );
+    };
+    let response: Response;
+    let body: ArrayBuffer | null;
+    try {
+      response = await renderAppPageLifecycle(lifecycleOptions);
+      // A render that skipped its writes can still report an error from its
+      // lazy streams, so it is whole only once its response has been read.
+      // The coalesced response is buffered anyway, as Next.js's ResponseCache
+      // does.
+      body = isStoredOnDemandRevalidate && response.body ? await response.arrayBuffer() : null;
+    } catch (error) {
+      // An error that ends the render, such as one its page throws while its
+      // element is prepared or one its stream fails with, fails the
+      // revalidation too.
+      await keepPreviousEntries();
+      throw error;
+    }
+    // Each write reads its own branch of the render's streams, so it completes
+    // while the response's branch stays unread.
+    if (onDemandCacheWrites) await Promise.all(onDemandCacheWrites);
+    // As in Next.js, an on-demand revalidation whose render reported an error
+    // fails, so `res.revalidate()` throws, whether or not the render got as far
+    // as its writes. So does one whose page threw as it was built.
+    // Ported from Next.js 16.4.6: packages/next/src/server/app-render/app-render.tsx
+    // (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks) and
+    // packages/next/src/server/response-cache/index.ts (handleRevalidate)
+    if (isStoredOnDemandRevalidate && (pageBuildFailed || renderFailedRef.value?.())) {
+      await keepPreviousEntries();
+      return new Response(null, {
+        status: 500,
+        headers: { "Cache-Control": NEVER_CACHE_CONTROL },
+      });
+    }
+    if (body === null) return response;
+    const buffered = new Response(body, {
+      headers: response.headers,
+      status: response.status,
+      statusText: response.statusText,
+    });
+    copyLinkHeaderProvenance(response.headers, buffered.headers);
+    return buffered;
+  };
+  // Concurrent on-demand revalidations of one stored entry share a single
+  // render, as Next.js batches ResponseCache work by its key and
+  // isOnDemandRevalidate.
+  if (isStoredOnDemandRevalidate) {
     return coalesceOnDemandResponse(
-      `${options.request.method}:${cacheKey}`,
+      `${options.request.method}:${onDemandCacheKey()}`,
       options.request.method,
       renderResponse,
     );
@@ -2746,6 +2984,37 @@ async function findAppPageLayoutSubtreeSpecialErrorIndex<TRoute extends AppPageD
       return null;
     }),
   );
+}
+
+/**
+ * Whether `experimental.explicitParallelRouteChildren` left the root layout
+ * without a `children` slot. Next.js only re-renders the root layout around
+ * the root segment's boundaries when it has one
+ * (`isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot`).
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function isAppPageRootChildrenSlotOmitted(route: AppPageDispatchRoute): boolean {
+  const childrenSlot = route.childrenSlot;
+  if (childrenSlot?.omitted !== true) return false;
+  const ownerTreePosition = childrenSlot.ownerTreePath.split("/").filter(Boolean).length;
+  return ownerTreePosition === (route.layoutTreePositions?.[0] ?? 0);
+}
+
+/**
+ * The index of the layout that `experimental.explicitParallelRouteChildren`
+ * left without a `children` slot. Nothing renders that layout's `children`,
+ * so an access signal its route raises without a slot tag (a client
+ * component's, thrown during SSR) came from a named slot beside it, and
+ * escapes the layout's own boundaries like a tagged slot signal.
+ */
+function resolveAppPageOmittedChildrenOwnerLayoutIndex(
+  route: AppPageDispatchRoute,
+): number | undefined {
+  const childrenSlot = route.childrenSlot;
+  if (childrenSlot?.omitted !== true) return undefined;
+  const ownerTreePosition = childrenSlot.ownerTreePath.split("/").filter(Boolean).length;
+  const layoutIndex = (route.layoutTreePositions ?? []).indexOf(ownerTreePosition);
+  return layoutIndex >= 0 ? layoutIndex : undefined;
 }
 
 /**
@@ -2964,11 +3233,13 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
         }
       }
       // A slot's signal is caught above the layout that renders it.
-      if (
-        specialError.kind === "http-access-fallback" &&
-        specialError.slotLayoutIndex !== undefined
-      ) {
-        return renderLayoutBoundaryFallback(options, statusCode, specialError.slotLayoutIndex, {
+      const slotLayoutIndex =
+        specialError.kind === "http-access-fallback"
+          ? (specialError.slotLayoutIndex ??
+            resolveAppPageOmittedChildrenOwnerLayoutIndex(options.route))
+          : undefined;
+      if (slotLayoutIndex !== undefined) {
+        return renderLayoutBoundaryFallback(options, statusCode, slotLayoutIndex, {
           // Every layout on the route still contributes metadata.
           headLayouts: options.route.layouts,
           // Next.js re-renders a root layout that has a named slot around the
@@ -2976,8 +3247,11 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
           // (`isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot`). A server
           // root layout gets that fallback for not-found only, so forbidden and
           // unauthorized bubble above it; a client one gets all three.
+          // A root layout without a `children` slot has no root boundary to
+          // re-render around, so the signal escapes it.
           insideLayout:
-            specialError.slotLayoutIndex === 0 &&
+            slotLayoutIndex === 0 &&
+            !isAppPageRootChildrenSlotOmitted(options.route) &&
             (statusCode === 404 || isAppClientReference(options.route.layouts[0]?.default)),
           intercept,
           isCacheCandidate,

@@ -8,8 +8,10 @@ import {
 } from "../utils/query.js";
 import {
   createPagesApiReqRes,
+  hasUserSetPagesResponseHeader,
   markVinextStreamedApiResponse,
   parsePagesApiBody,
+  sendPagesApiError,
   type PagesRequestQuery,
   type PagesReqResRequest,
   type PagesApiReqResResponse,
@@ -35,10 +37,13 @@ import {
 } from "vinext/shims/unified-request-context";
 import { NextRequest } from "vinext/shims/server";
 import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cacheability-classification";
-import { hasCdnResponsePolicy } from "./cache-control.js";
+import { hasCdnResponsePolicy, isCdnResponsePolicyHeader } from "./cache-control.js";
+import { applyRouteHandlerMiddlewareContext } from "./app-route-handler-middleware-context.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { isFetchForbiddenStandIn } from "./fetch-forbidden-method.js";
+import { shareIsolatePromise } from "./isolate-shared-promise.js";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 
 type PagesApiRouteConfig = {
   runtime?: string;
@@ -95,12 +100,47 @@ function resolveModuleRuntime(module: PagesApiRouteModule): string | undefined {
   return module.runtime ?? module.config?.runtime;
 }
 
+type PagesApiRouteModuleLoader = () => Promise<PagesApiRouteModule>;
+
 export type PagesApiRouteMatch = {
   params: PagesRequestQuery;
   route: Pick<Route, "pattern"> & {
-    module: PagesApiRouteModule;
+    /** Set once the module has loaded. `null` until then for a lazy route. */
+    module: PagesApiRouteModule | null;
+    loadModule?: PagesApiRouteModuleLoader;
+    /** The load, shared by concurrent first requests; kept if it fails. */
+    loading?: Promise<PagesApiRouteModule> | null;
   };
 };
+
+/**
+ * Next.js bundles each API route on its own and loads it on the route's first
+ * request (`requirePage`), so an API module never runs at server startup next
+ * to `_document`, `_app` and the pages. Load the module the same way.
+ *
+ * The import runs outside the request's AsyncLocalStorage scopes: the module
+ * evaluates once per isolate, so module-scope `headers()` or `cookies()` must
+ * not bind to whichever request came first. The load promise is shared through
+ * `shareIsolatePromise` so a cancelled first request on Workers cannot strand
+ * it for every later request. An ES module that throws while evaluating stays
+ * errored for the isolate, so a failed load is kept, not retried: every
+ * request to the route reports the same error.
+ */
+function loadPagesApiRouteModule(
+  route: PagesApiRouteMatch["route"],
+): PagesApiRouteModule | Promise<PagesApiRouteModule> {
+  if (route.module) return route.module;
+  const loadModule = route.loadModule;
+  if (!loadModule) throw new Error(`API route ${route.pattern} has no module`);
+  route.loading ??= shareIsolatePromise(
+    runOutsideRequestScopes(loadModule).then((module) => {
+      route.module = module;
+      route.loading = null;
+      return module;
+    }),
+  );
+  return route.loading;
+}
 
 type HandlePagesApiRouteOptions = {
   /**
@@ -114,6 +154,14 @@ type HandlePagesApiRouteOptions = {
   edgeRuntime?: EdgeApiExecutionRuntime;
   /** Headers installed before user code, matching Next.js custom-route ordering. */
   initialResponseHeaders?: Headers;
+  /**
+   * Middleware response headers. As in Next.js, Node handlers receive them on
+   * `res` before they run, so the handler's own `setHeader()` wins, and an
+   * edge handler's headers are appended after them.
+   */
+  middlewareResponseHeaders?: Headers | null;
+  /** Middleware's Set-Cookie values among `initialResponseHeaders`. */
+  middlewareSetCookies?: readonly string[];
   match: PagesApiRouteMatch | null;
   reportRequestError?: (error: Error, routePattern: string) => void | Promise<void>;
   request: Request;
@@ -130,6 +178,14 @@ type HandlePagesApiRouteOptions = {
 
 function buildPagesApiQuery(url: string, params: PagesRequestQuery): PagesRequestQuery {
   return mergeRouteParamsIntoQuery(parseQueryString(url), params);
+}
+
+// Next.js hands a Node API handler the incoming request URL, never the
+// rewrite target (next-server.ts restores `initURL`). A deployment passes that
+// pathname with the query the rewrites resolved, which is what this answers.
+function resolvePagesApiRequestUrl(request: Request, url: string): string {
+  const queryIndex = url.indexOf("?");
+  return new URL(request.url).pathname + (queryIndex === -1 ? "" : url.slice(queryIndex));
 }
 
 function createEdgeApiRequest(request: Request, url: string, params: PagesRequestQuery): Request {
@@ -178,7 +234,9 @@ function withInitialResponseHeaders(
 export async function handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promise<Response> {
   const run = async () => {
     const response = await _handlePagesApiRoute(options);
-    if (hasCdnResponsePolicy(response.headers)) markRouteCacheabilityExplicitResponsePolicy();
+    if (hasHandlerCdnResponsePolicy(response.headers, options.middlewareResponseHeaders)) {
+      markRouteCacheabilityExplicitResponsePolicy();
+    }
     return response;
   };
   // API routes get the same per-request scope as page renders, so
@@ -193,25 +251,116 @@ export async function handlePagesApiRoute(options: HandlePagesApiRouteOptions): 
   return options.ctx ? runWithExecutionContext(options.ctx, run) : run();
 }
 
+/**
+ * Whether the response carries a CDN policy other than middleware's. Node
+ * handler writes of middleware's own value are recorded on `res` instead.
+ */
+function hasHandlerCdnResponsePolicy(
+  headers: Headers,
+  middlewareHeaders: Headers | null | undefined,
+): boolean {
+  if (!middlewareHeaders) return hasCdnResponsePolicy(headers);
+  for (const [name, value] of headers) {
+    if (isCdnResponsePolicyHeader(name) && middlewareHeaders.get(name) !== value) return true;
+  }
+  return false;
+}
+
+/**
+ * Next.js runEdgeFunction() appends every edge response header onto the Node
+ * response that already holds next.config and middleware headers, so a header
+ * both set keeps each value, the edge handler's last. Its appendHeader() skips
+ * a value the header already carries.
+ */
+function appendEdgeApiResponseHeaders(
+  response: Response,
+  initialHeaders: Headers | undefined,
+  middlewareHeaders: Headers | null | undefined,
+): Response {
+  // Record the handler's own policy before a value middleware shares hides it.
+  if (hasCdnResponsePolicy(response.headers)) markRouteCacheabilityExplicitResponsePolicy();
+  // An edge handler's WebSocket upgrade cannot be rebuilt with headers.
+  if (isWebSocketUpgradeResponse(response)) return response;
+  if (!initialHeaders?.keys().next().value && !middlewareHeaders?.keys().next().value) {
+    return response;
+  }
+  // Installed like a Node handler's `res`: middleware's values replace
+  // next.config's, and its cookies follow them.
+  const values = new Map<string, string[]>();
+  for (const source of [initialHeaders, middlewareHeaders]) {
+    for (const [name, value] of source ?? []) {
+      if (name !== "set-cookie") values.set(name, [value]);
+    }
+  }
+  values.set("set-cookie", [
+    ...(initialHeaders?.getSetCookie() ?? []),
+    ...(middlewareHeaders?.getSetCookie() ?? []),
+  ]);
+  const append = (name: string, value: string) => {
+    const current = values.get(name) ?? [];
+    if (!current.includes(value)) values.set(name, [...current, value]);
+  };
+  for (const [name, value] of response.headers) {
+    if (name !== "set-cookie") append(name, value);
+  }
+  for (const cookie of response.headers.getSetCookie()) append("set-cookie", cookie);
+  const headers = new Headers();
+  for (const [name, list] of values) {
+    for (const value of list) headers.append(name, value);
+  }
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
 async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promise<Response> {
+  // Next.js writes middleware headers onto `res` before apiResolver runs, and
+  // its error responses reuse that `res`, so they keep middleware's headers.
+  const frameworkResponse = (response: Response) =>
+    applyRouteHandlerMiddlewareContext(
+      response,
+      { headers: options.middlewareResponseHeaders ?? null, status: null },
+      { appendResponseChallenges: false },
+    );
+
   if (!options.match) {
-    return new Response("404 - API route not found", { status: 404 });
+    return frameworkResponse(new Response("404 - API route not found", { status: 404 }));
   }
 
   const { route, params } = options.match;
+  // Like apiResolver's single catch, report one error per request: a stream
+  // failure can reject both the response bridge and the handler.
+  let errorReport: Promise<void> | undefined;
+  const reportError = (error: unknown) =>
+    (errorReport ??= Promise.resolve(
+      options.reportRequestError?.(
+        error instanceof Error ? error : new Error(String(error)),
+        route.pattern,
+      ),
+    ));
+  // Settles after the Node handler and any report of its own rejection.
+  let handlerSettled: Promise<unknown> | undefined;
+  let handlerRunning = false;
 
   try {
-    if (isEdgeApiRouteModule(route.module)) {
+    // Load inside the error boundary so a module that throws while it
+    // evaluates is reported and answered like a handler error.
+    const module = await loadPagesApiRouteModule(route);
+    if (isEdgeApiRouteModule(module)) {
       // On Node a TRACE, TRACK or CONNECT request is carried under a stand-in
       // method. An edge handler gets a Fetch Request, which can't carry the
       // real one, so answer 405 as a route handler does.
       if (isFetchForbiddenStandIn(options.request.method)) {
-        return withInitialResponseHeaders(
-          new Response(null, { status: 405 }),
-          options.initialResponseHeaders,
+        return frameworkResponse(
+          withInitialResponseHeaders(
+            new Response(null, { status: 405 }),
+            options.initialResponseHeaders,
+          ),
         );
       }
-      const handler = route.module.default;
+      const handler = module.default;
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
@@ -230,9 +379,10 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       );
       const response = await tracePagesApiHandler(route.pattern, () => handler(nextRequest));
       if (response instanceof Response) {
-        return withInitialResponseHeaders(
+        return appendEdgeApiResponseHeaders(
           finalizeEdgeApiResponse(response, options.edgeRuntime ?? "worker"),
           options.initialResponseHeaders,
+          options.middlewareResponseHeaders,
         );
       }
 
@@ -241,13 +391,15 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
 
     // This is redundant at runtime after the edge branch for function exports, but it
     // keeps the Node handler ABI narrowed without a production type assertion.
-    if (!isNodeApiRouteModule(route.module)) {
-      return withInitialResponseHeaders(
-        new Response("API route does not export a default function", { status: 500 }),
-        options.initialResponseHeaders,
+    if (!isNodeApiRouteModule(module)) {
+      return frameworkResponse(
+        withInitialResponseHeaders(
+          new Response("API route does not export a default function", { status: 500 }),
+          options.initialResponseHeaders,
+        ),
       );
     }
-    const handler = route.module.default;
+    const handler = module.default;
 
     const query = buildPagesApiQuery(options.url, params);
 
@@ -258,7 +410,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // `IncomingMessage` contract. User code can drain them with
     // `for await (const chunk of req)` or stream them with `req.pipe(...)`.
     // See issue #1479.
-    const bodyParserConfig = resolveBodyParserConfig(route.module.config);
+    const bodyParserConfig = resolveBodyParserConfig(module.config);
 
     const body = bodyParserConfig.enabled
       ? await parsePagesApiBody(options.request, bodyParserConfig.sizeLimit)
@@ -268,10 +420,12 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       allowedRevalidateHeaderKeys: options.nextConfig?.allowedRevalidateHeaderKeys,
       body,
       initialResponseHeaders: options.initialResponseHeaders,
+      middlewareResponseHeaders: options.middlewareResponseHeaders,
+      middlewareSetCookies: options.middlewareSetCookies,
       query,
       request: options.request,
       trustedRevalidateOrigin: options.trustedRevalidateOrigin,
-      url: options.url,
+      url: resolvePagesApiRequestUrl(options.request, options.url),
     });
 
     // Track whether `res` has had a pipe destination attached. Next.js skips
@@ -288,7 +442,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // never auto-ends — when this flag is set it only suppresses the dev
     // warning and the response is delivered whenever the external resolver
     // (e.g. proxy middleware that attaches its pipe asynchronously) sends it.
-    const externalResolver = route.module.config?.api?.externalResolver || false;
+    const externalResolver = module.config?.api?.externalResolver || false;
 
     const completeHandler = () => {
       // Auto-end if no stream is in progress. Without this guard a handler
@@ -300,6 +454,11 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       }
     };
     const finalizeResponse = (response: Response) => {
+      // A middleware value installed on `res` is not the handler's policy, but
+      // the handler re-setting that same value is.
+      if (hasUserSetPagesResponseHeader(res, isCdnResponsePolicyHeader)) {
+        markRouteCacheabilityExplicitResponsePolicy();
+      }
       // The response resolves on the first write; if `end()` still has not
       // been called by the time it settles, the body is a live stream (e.g. a
       // piped proxy upstream). Mark it so buffering adapters forward it as a
@@ -310,17 +469,14 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       }
       return response;
     };
-    const settleHandlerError = (error: unknown): { type: "error"; error: Error } => {
-      const normalizedError = error instanceof Error ? error : new Error(String(error));
-      // Before the first write, Next.js answers on the same `res` (sendError),
-      // so headers the handler set before throwing are kept.
-      if (!res.headersSent) return { type: "error", error: normalizedError };
-      // Once a handler has started writing, the Fetch Response may already be
-      // on its way to the client. Error the bridge so a parked write callback
-      // and the response consumer both settle instead of abandoning the
-      // stream while the error is reported below.
-      res.destroy(normalizedError);
-      throw normalizedError;
+    const sendHandlerError = async (error: unknown) => {
+      await reportError(error);
+      // Next.js apiResolver answers a thrown handler with sendError() on the
+      // same `res`, so the 500 keeps the headers the handler already set and
+      // gets no Content-Type. A response that already started is finished
+      // with the message rather than aborted.
+      sendPagesApiError(res, 500, "Internal Server Error");
+      return { type: "handler" as const };
     };
 
     const responseReady = responsePromise.then((response) => ({
@@ -328,15 +484,19 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       response,
     }));
     // Schedule invocation after both sides of the race have rejection
-    // handlers attached. A synchronous throw may destroy the response bridge,
-    // which rejects responsePromise as well as the handler completion.
+    // handlers attached.
+    handlerRunning = true;
     const handlerCompletion = Promise.resolve()
       .then(() =>
         tracePagesApiHandler(route.pattern, () => handler(req, res), {
           recordErrors: options.edgeRuntime !== "node",
         }),
       )
-      .then(() => ({ type: "handler" as const }), settleHandlerError);
+      .finally(() => {
+        handlerRunning = false;
+      })
+      .then(() => ({ type: "handler" as const }), sendHandlerError);
+    handlerSettled = handlerCompletion;
 
     // A real Node ServerResponse is consumed by the socket while the API
     // handler is still running. Mirror that concurrency at the Fetch boundary:
@@ -345,9 +505,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // the handler to finish first.
     const firstSettled = await Promise.race([responseReady, handlerCompletion]);
     if (firstSettled.type === "response") {
-      const handlerLifecycle = handlerCompletion.then(completeHandler, (error) =>
-        options.reportRequestError?.(error, route.pattern),
-      );
+      const handlerLifecycle = handlerCompletion.then(completeHandler);
       // The body may already be complete (for example, res.end() followed by
       // awaited cleanup), so keeping only a floating promise is not enough on
       // Workers. Register the remaining handler lifecycle before returning;
@@ -366,33 +524,38 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       return finalizeResponse(firstSettled.response);
     }
 
-    if (firstSettled.type === "error") {
-      await options.reportRequestError?.(firstSettled.error, route.pattern);
-      res.statusCode = 500;
-      res.end("Internal Server Error");
-      return finalizeResponse(await responsePromise);
-    }
-
     completeHandler();
     return finalizeResponse(await responsePromise);
   } catch (error) {
     if (error instanceof PagesApiBodyParseError) {
-      return withInitialResponseHeaders(
-        new Response(error.message, {
-          status: error.statusCode,
-          statusText: error.message,
-        }),
-        options.initialResponseHeaders,
+      return frameworkResponse(
+        withInitialResponseHeaders(
+          new Response(error.message, {
+            status: error.statusCode,
+            statusText: error.message,
+          }),
+          options.initialResponseHeaders,
+        ),
       );
     }
 
-    await options.reportRequestError?.(
-      error instanceof Error ? error : new Error(String(error)),
-      route.pattern,
-    );
-    return withInitialResponseHeaders(
-      internalServerErrorResponse(),
-      options.initialResponseHeaders,
+    // A stream failure can reject the response before the handler rejects
+    // (an awaited pipeline() destroys `res` first). apiResolver reports the
+    // handler's error, so this one is reported only if the handler completes.
+    // A handler still running must not hold the 500 back.
+    const report = handlerSettled
+      ? handlerSettled.then(() => reportError(error))
+      : reportError(error);
+    if (handlerRunning) {
+      // Same rule as the handler lifecycle above: the Node production server
+      // must not hold a graceful shutdown open for an API handler.
+      const executionContext = getRequestExecutionContext();
+      if (!executionContext?.skipsPagesApiHandlerWaitUntil) executionContext?.waitUntil(report);
+    } else {
+      await report;
+    }
+    return frameworkResponse(
+      withInitialResponseHeaders(internalServerErrorResponse(), options.initialResponseHeaders),
     );
   }
 }

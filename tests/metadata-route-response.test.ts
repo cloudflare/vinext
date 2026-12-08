@@ -131,9 +131,67 @@ describe("handleMetadataRouteRequest", () => {
         routePattern: "/manifest.webmanifest",
         routeSegments: [],
       },
+      // A generated image without `"use cache"` is static by default too
+      // (cloudflare/vinext#2950).
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
     ]);
     // Next.js' generated generateStaticParams calls generateSitemaps() with no arguments.
     expect(generateSitemaps).toHaveBeenCalledWith();
+  });
+
+  // cloudflare/vinext#2950: Next.js prerenders a generated metadata route by
+  // default, `"use cache"` or not, unless its config makes it dynamic; its
+  // generateImageMetadata ids are prerendered below a static prefix.
+  it('enumerates generated metadata routes for prerendering without "use cache"', async () => {
+    const route = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+    ): MetadataFileRoute => ({
+      type,
+      isDynamic: true,
+      filePath: `/tmp/app${servedUrl}.tsx`,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl,
+      contentType: type === "robots" ? "text/plain" : "image/png",
+      module,
+    });
+    const image = async () => new Response("image");
+    const generateImageMetadata = vi.fn(async () => [{ id: "small" }, { id: 2 }, { id: "a/b" }]);
+
+    await expect(
+      getPrerenderableMetadataRoutePaths([
+        route("/opengraph-image", "opengraph-image", { default: image }),
+        route("/icon", "icon", { default: image, generateImageMetadata }),
+        route("/robots.txt", "robots", { default: async () => ({}), dynamic: "force-dynamic" }),
+        route("/twitter-image", "twitter-image", { default: image, revalidate: 0 }),
+        route("/apple-icon", "apple-icon", {}),
+        route("/[lang]/opengraph-image", "opengraph-image", { default: image }),
+      ]),
+    ).resolves.toEqual([
+      { path: "/opengraph-image", routePattern: "/opengraph-image", routeSegments: [] },
+      // An id that isn't a valid path segment is never served, so not prerendered.
+      { path: "/icon/small", routePattern: "/icon", routeSegments: [] },
+      { path: "/icon/2", routePattern: "/icon", routeSegments: [] },
+    ]);
+    // Next.js's generated generateStaticParams passes its plain params.
+    expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
+
+    // Dynamic config skips the paths, but the generator still runs, so its
+    // errors fail the build.
+    const failing = vi.fn(async () => {
+      throw new Error("generateImageMetadata failed");
+    });
+    await expect(
+      getPrerenderableMetadataRoutePaths([
+        route("/icon", "icon", {
+          default: image,
+          dynamic: "force-dynamic",
+          generateImageMetadata: failing,
+        }),
+      ]),
+    ).rejects.toThrow("generateImageMetadata failed");
   });
 
   it("lists the metadata routes a Next.js build prerenders for CDN warming", async () => {
@@ -813,6 +871,7 @@ describe("handleMetadataRouteRequest", () => {
       { routePattern: "/robots.txt", paths: ["/robots.txt"] },
     ]);
     await expect(getPrerenderableMetadataRoutePaths(routes("nodejs", true))).resolves.toEqual([
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
       { path: "/sitemap.xml", routePattern: "/sitemap.xml", routeSegments: [] },
       { path: "/robots.txt", routePattern: "/robots.txt", routeSegments: [] },
     ]);

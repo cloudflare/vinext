@@ -329,6 +329,10 @@ async function seedHtml(
       postponedPath && fs.existsSync(postponedPath)
         ? fs.readFileSync(postponedPath, "utf-8")
         : undefined,
+    // A build prerender that reads the query is skipped as dynamic, so this
+    // entry serves every query, as Next.js serves its static output, without
+    // the render observation a runtime write proves that with.
+    prerendered: true,
     status,
   };
 
@@ -367,6 +371,8 @@ async function seedRsc(
     ),
     headers,
     postponed: undefined,
+    // Serves every query, as the seeded document does.
+    prerendered: true,
     status,
   };
 

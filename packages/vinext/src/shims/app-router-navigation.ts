@@ -82,6 +82,7 @@ import {
   withBasePath,
 } from "./url-utils.js";
 import { navigationPlanner } from "../server/navigation-planner.js";
+import { matchOptimisticRouteManifestRoute } from "../server/app-optimistic-routing.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isExternalUrl } from "../utils/external-url.js";
@@ -124,9 +125,12 @@ import {
 } from "./app-router-scroll-state.js";
 import {
   cancelAppPrefetchFetch,
+  isAppPrefetchFetchHeldByRevalidationCooldown,
+  markGatedAppPrefetchFetch,
   promoteAppPrefetchFetch,
   releaseAppPrefetchFetchSlot,
   scheduleAppPrefetchFetch,
+  waitForAppPrefetchUnlessHeldByRevalidationCooldown,
 } from "./internal/app-prefetch-fetch-queue.js";
 
 const HAS_PAGES_ROUTER = process.env.__VINEXT_HAS_PAGES_ROUTER !== "false";
@@ -663,9 +667,38 @@ function normalizeRscCacheLookupPathname(rscUrl: string): string | null {
   }
 }
 
+/**
+ * The slot IDs of the route that the server rendered for an entry, after
+ * rewrites. The server reads the mounted slots only for the slots of the route
+ * it renders (`mountedSlotIds` in `app-page-route-wiring.tsx`). Null when the
+ * entry or the route manifest does not name the route.
+ */
+function resolvePrefetchCacheEntryRouteSlotIds(entry: PrefetchCacheEntry): Set<string> | null {
+  const renderedPathAndSearch = entry.snapshot?.renderedPathAndSearch;
+  if (!renderedPathAndSearch) return null;
+  const routeManifest = getNavigationRuntime()?.bootstrap.routeManifest ?? null;
+  if (routeManifest === null) return null;
+  const match = matchOptimisticRouteManifestRoute({
+    basePath: __basePath,
+    href: renderedPathAndSearch,
+    routeManifest,
+  });
+  return match === null ? null : new Set(match.route.slotIds);
+}
+
+function filterMountedSlotsHeader(
+  mountedSlotsHeader: string | null,
+  slotIds: ReadonlySet<string>,
+): string | null {
+  if (mountedSlotsHeader === null) return null;
+  const kept = mountedSlotsHeader.split(" ").filter((slotId) => slotIds.has(slotId));
+  return kept.length > 0 ? kept.join(" ") : null;
+}
+
 function isPrefetchCacheEntryCompatibleWithMountedSlots(
   entry: PrefetchCacheEntry,
   mountedSlotsHeader: string | null,
+  interceptionContext: string | null,
 ): boolean {
   // The two clauses are load-bearing, not redundant. `resolvePrefetch...Header`
   // prefers the entry's pinned request-time slot context (falling back to the
@@ -677,7 +710,19 @@ function isPrefetchCacheEntryCompatibleWithMountedSlots(
   if (resolvePrefetchCacheEntryMountedSlotsHeader(entry) === mountedSlotsHeader) {
     return true;
   }
-  return (entry.snapshot?.mountedSlotsHeader ?? null) === mountedSlotsHeader;
+  if ((entry.snapshot?.mountedSlotsHeader ?? null) === mountedSlotsHeader) return true;
+  // A prefetch made on a page with other mounted slots has the same payload
+  // when the two sets agree on the slots of the route the server rendered, as
+  // Next.js keys a prefetch by its URL (and Next-Url), not by the slots the
+  // page has mounted. An intercepted payload renders the slots of another
+  // route's layout, so it keeps the exact match.
+  if (interceptionContext !== null || entry.mountedSlotsHeader === undefined) return false;
+  const routeSlotIds = resolvePrefetchCacheEntryRouteSlotIds(entry);
+  if (routeSlotIds === null) return false;
+  return (
+    filterMountedSlotsHeader(entry.mountedSlotsHeader, routeSlotIds) ===
+    filterMountedSlotsHeader(mountedSlotsHeader, routeSlotIds)
+  );
 }
 
 function findPrefetchCacheEntryForNavigation(
@@ -695,7 +740,11 @@ function findPrefetchCacheEntryForNavigation(
     if (
       exactEntry &&
       exactEntry.cacheForNavigation !== false &&
-      isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader)
+      isPrefetchCacheEntryCompatibleWithMountedSlots(
+        exactEntry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
     ) {
       return { cacheKey: exactCacheKey, entry: exactEntry };
     }
@@ -715,7 +764,14 @@ function findPrefetchCacheEntryForNavigation(
     if (source.interceptionContext !== interceptionContext) continue;
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
     if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
+    )
+      continue;
 
     return { cacheKey, entry };
   }
@@ -889,7 +945,14 @@ function forEachStaticShellEntryForUrl(
     if (source.interceptionContext !== interceptionContext) continue;
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
     if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
+    )
+      continue;
     visit(cacheKey, entry);
   }
 }
@@ -1019,7 +1082,7 @@ export function seedStaticShellPrefetchFromVaryingShell(
     if (sourceRank === null || !doesStaticShellRankCover(sourceRank, wanted)) continue;
     const sourceKey = AppElementsWire.decodeCacheKey(sourceCacheKey);
     if (sourceKey.interceptionContext !== null || sourceCacheKey === cacheKey) continue;
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(source, mountedSlotsHeader)) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(source, mountedSlotsHeader, null)) continue;
     const sourceHref = normalizeRscCacheLookupUrl(sourceKey.rscUrl);
     if (sourceHref === null) continue;
     const snapshot = resolveSnapshot(source.snapshot, sourceHref);
@@ -1078,7 +1141,14 @@ export function hasSearchAgnosticPrefetchShellForRoute(
     // The URL's own prefetch: a repeat one (on hover, say) asks for it again,
     // so it dedupes against it rather than fetching a loading shell.
     if (normalizeRscCacheLookupUrl(source.rscUrl) === normalizedTarget) continue;
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
+    )
+      continue;
 
     if (entry.pending !== undefined) return true;
     if (resolvePrefetchCacheEntryExpiresAt(entry) > Date.now()) return true;
@@ -1311,7 +1381,14 @@ export function discardLearningOnlyPrefetchCacheEntry(
     if (source.interceptionContext !== interceptionContext) continue;
     if (normalizeRscCacheLookupUrl(source.rscUrl) !== normalizedTarget) continue;
     // Another slot context's entry is not the one being replaced.
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
+    )
+      continue;
 
     superseded.push([cacheKey, entry]);
   }
@@ -2113,7 +2190,11 @@ export function consumePrefetchResponse(
   if (
     exactEntry &&
     exactEntry.cacheForNavigation !== false &&
-    !isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader)
+    !isPrefetchCacheEntryCompatibleWithMountedSlots(
+      exactEntry,
+      mountedSlotsHeader,
+      interceptionContext,
+    )
   ) {
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), exactCacheKey, exactEntry, false);
   }
@@ -2143,7 +2224,14 @@ function consumeMatchedPrefetchResponse(
   if (entry.cacheForNavigation === false) return null;
 
   if (entry.snapshot) {
-    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) {
+    const { interceptionContext } = AppElementsWire.decodeCacheKey(cacheKey);
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
+    ) {
       // Slot mismatch means the prefetch used stale slot context and cannot
       // be safely reused.
       return null;
@@ -2220,16 +2308,24 @@ export async function consumePrefetchResponseForNavigation(
   // it. Settled zero-stale entries remain unavailable to later navigations.
   const allowExpiredInFlightHandoff = entry.pending !== undefined;
   if (entry.pending !== undefined) {
+    // Next.js navigations never send or wait on a prefetch the revalidation
+    // cooldown holds; they fetch their own response.
+    if (isAppPrefetchFetchHeldByRevalidationCooldown(entry.fetchPromise)) return null;
     // This navigation is about to wait on the prefetch's request. If that
     // request is still queued behind the low-priority concurrency cap, waiting
     // would block the navigation on unrelated prefetch response bodies, so
     // start it now instead. No-op once the request is already in flight.
     const releaseClaim = promoteAppPrefetchFetch(entry.fetchPromise, options?.shouldConsume);
+    let settled: boolean;
     try {
-      await entry.pending.catch(() => {});
+      settled = await waitForAppPrefetchUnlessHeldByRevalidationCooldown(
+        entry.fetchPromise,
+        entry.pending,
+      );
     } finally {
       releaseClaim();
     }
+    if (!settled) return null;
     if (cache.get(cacheKey) !== entry) return null;
     // Re-checked for a navigation superseded while the request was in flight.
     if (options?.shouldConsume?.() === false) return null;
@@ -2970,6 +3066,22 @@ const _appRouter: AppRouterInstance = {
       // from its own chunk. A call before it arrives resolves the context from
       // the call-time pathname once it does.
       const routeManifestLoad = loadNavigationRuntimeRouteManifest();
+      // Load the policy modules, and the rewrite-aware ownership module when
+      // client rewrites can affect the destination policy, alongside the
+      // manifest rather than after it. Dynamic imports keep the policy module
+      // and its route-trie dependencies off the startup path of every
+      // next/navigation consumer. Without rewrites, the synchronous direct
+      // resolver below already has enough manifest data to distinguish App and
+      // Pages ownership, avoiding a feature-specific chunk on the prefetch path.
+      const policyModulesLoad = Promise.all([
+        import("./internal/app-route-prefetch-policy.js"),
+        import("./internal/app-prefetch-rsc-request.js"),
+        import("./internal/app-static-shell-vary-params.js"),
+      ]);
+      const hybridOwnerLoad = HAS_CLIENT_REWRITES ? preloadHybridClientRouteOwner() : null;
+      // An early return below leaves these unawaited.
+      policyModulesLoad.catch(() => {});
+      hybridOwnerLoad?.catch(() => {});
       if (routeManifestLoad !== null) {
         // Without the manifest the prefetch would miss its interception context.
         if (!(await routeManifestLoad) || setup.cancelled) return;
@@ -2986,12 +3098,9 @@ const _appRouter: AppRouterInstance = {
       // an unusable cache entry. The matching `push`/`replace` call will
       // hard-navigate via `window.location`, so a no-op here is correct —
       // the document prefetch the link shim emits on hover still runs.
-      // Load the rewrite-aware module when client rewrites can affect the
-      // destination policy. Without rewrites, the synchronous direct resolver
-      // below already has enough manifest data to distinguish App and Pages
-      // ownership, avoiding a feature-specific chunk on the prefetch path.
-      if (HAS_CLIENT_REWRITES) {
-        await preloadHybridClientRouteOwner();
+      if (hybridOwnerLoad !== null) {
+        await hybridOwnerLoad;
+        if (setup.cancelled) return;
       }
       const hybridOwner = resolveHybridClientRouteOwner(fullHref);
       if (hybridOwner === "pages" || hybridOwner === "document") {
@@ -3018,8 +3127,6 @@ const _appRouter: AppRouterInstance = {
       const rewrittenPrefetchHref = HAS_CLIENT_REWRITES
         ? resolveLoadedHybridClientRewriteHref(fullHref, __basePath)
         : null;
-      // Dynamic import keeps the policy module and its route-trie
-      // dependencies off the startup path of every next/navigation consumer.
       const [
         {
           hasAppRouteInstantConfig,
@@ -3030,11 +3137,7 @@ const _appRouter: AppRouterInstance = {
         },
         { resolveAppPrefetchRscRequest },
         { createVaryingStaticShellResolver },
-      ] = await Promise.all([
-        import("./internal/app-route-prefetch-policy.js"),
-        import("./internal/app-prefetch-rsc-request.js"),
-        import("./internal/app-static-shell-vary-params.js"),
-      ]);
+      ] = await policyModulesLoad;
       if (setup.cancelled) return;
       // Like Next.js, a page that exports `prefetch = "force-disabled"` is
       // never prefetched, not even by an explicit call.
@@ -3228,24 +3331,26 @@ const _appRouter: AppRouterInstance = {
         );
       const fetchPromise =
         reusable && kind === "auto" && requiresRouteTreePrefetch
-          ? fetchRouteTreeGatedPrefetch({
-              fetchFullRscPayload,
-              fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
-                scheduleAppPrefetchFetch(
-                  (signal) =>
-                    fetch(routeTreeRscUrl, {
-                      headers: routeTreeHeaders,
-                      credentials: "include",
-                      priority: "low" as RequestInit["priority"],
-                      signal,
-                    }),
-                  "low",
-                ),
-              fullHref,
-              headers,
-              interceptionContext,
-              mountedSlotsHeader,
-            })
+          ? markGatedAppPrefetchFetch(
+              fetchRouteTreeGatedPrefetch({
+                fetchFullRscPayload,
+                fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+                  scheduleAppPrefetchFetch(
+                    (signal) =>
+                      fetch(routeTreeRscUrl, {
+                        headers: routeTreeHeaders,
+                        credentials: "include",
+                        priority: "low" as RequestInit["priority"],
+                        signal,
+                      }),
+                    "low",
+                  ),
+                fullHref,
+                headers,
+                interceptionContext,
+                mountedSlotsHeader,
+              }),
+            )
           : fetchFullRscPayload();
       const sharedBehavior = {
         fallbackTtlMs:

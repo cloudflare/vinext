@@ -37,7 +37,10 @@ import {
 } from "../packages/vinext/src/utils/asset-prefix.js";
 import { manifestFileWithAssetPrefix } from "../packages/vinext/src/utils/manifest-paths.js";
 import { createWorkerFileNames } from "../packages/vinext/src/build/client-build-config.js";
-import { resolveAppRouterAssetPath } from "../packages/vinext/src/server/prod-server.js";
+import {
+  resolveAppRouterAssetPath,
+  resolveServiceWorkerAssetPath,
+} from "../packages/vinext/src/server/prod-server.js";
 import { normalizeAssetPrefix } from "../packages/vinext/src/config/next-config.js";
 import { renderVinextBuiltUrl } from "../packages/vinext/src/utils/built-asset-url.js";
 
@@ -121,6 +124,15 @@ describe("renderVinextBuiltUrl", () => {
   it("preserves one native ESM module identity for JavaScript hosts", () => {
     expect(renderVinextBuiltUrl("_next/static/chunk.js", "", "dpl_123", "js")).toBe(
       "/_next/static/chunk.js",
+    );
+  });
+
+  it("versions stylesheets JavaScript hosts name, like the links the server renders", () => {
+    expect(renderVinextBuiltUrl("_next/static/css/page.css", "", "dpl_123", "js")).toBe(
+      "/_next/static/css/page.css?dpl=dpl_123",
+    );
+    expect(renderVinextBuiltUrl("cdn/_next/static/css/page.css", "/cdn", "dpl_123", "js")).toBe(
+      "/cdn/_next/static/css/page.css?dpl=dpl_123",
     );
   });
 
@@ -453,6 +465,29 @@ describe("resolveAppRouterAssetPath", () => {
   });
 });
 
+describe("resolveServiceWorkerAssetPath", () => {
+  it("serves compiled service workers from their basePath location", () => {
+    expect(resolveServiceWorkerAssetPath("/_next/static/service-worker/sw.js", "")).toBe(
+      "/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath("/base/_next/static/service-worker/sw.js", "/base")).toBe(
+      "/base/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath("/_next/static/service-worker/sw.js", "/base")).toBeNull();
+    expect(resolveServiceWorkerAssetPath("/base/_next/static/chunk.js", "/base")).toBeNull();
+  });
+
+  it("keeps basePath where an absolute assetPrefix with the same pathname strips it", () => {
+    // The prod server tries this lookup first: the asset prefix lookup would
+    // strip `/base`, but the worker is written below it.
+    const pathname = "/base/_next/static/service-worker/sw.js";
+    expect(resolveAppRouterAssetPath(pathname, "/base", "https://cdn.example.com/base")).toBe(
+      "/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath(pathname, "/base")).toBe(pathname);
+  });
+});
+
 describe("isNextStaticPath", () => {
   it("matches `/_next/static/*` at the root", () => {
     expect(isNextStaticPath("/_next/static/foo-abc.js", "", "")).toBe(true);
@@ -639,9 +674,12 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
-    for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
-      expect(fs.readFileSync(file, "utf8"), file).not.toContain("?dpl=dpl_123");
-    }
+    const clientJavaScript = builtFiles
+      .filter((file) => /\.[cm]?js$/.test(file))
+      .map((file) => fs.readFileSync(file, "utf8"))
+      .join("\n");
+    // Module URLs stay unversioned. Stylesheets have no module identity.
+    expect(clientJavaScript).not.toMatch(/\.[cm]?js\?dpl=/);
     // public/ files are not versioned build assets.
     expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
 

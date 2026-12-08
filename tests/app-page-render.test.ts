@@ -16,6 +16,7 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
   createAppPageLayoutGate,
   registerAppPageLayoutGate,
@@ -55,6 +56,7 @@ import {
   NEXT_ROUTER_STALE_TIME_HEADER,
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_RSC_COMPLETION_METADATA_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
   VINEXT_STALE_TIME_PENDING_HEADER,
@@ -425,6 +427,288 @@ describe("form state rendering", () => {
 });
 
 describe("app page render lifecycle", () => {
+  it("marks a prerender HTML response whose render reports an error", async () => {
+    const renderHtml = (isPrerender: boolean, revalidateSeconds: number | null = null) =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender,
+        isProduction: true,
+        revalidateSeconds,
+        renderToReadableStream(_element, options) {
+          // A Suspense boundary's error, which the page still renders around.
+          options?.onError?.(new Error("suspended failure"), undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+      });
+
+    for (const revalidateSeconds of [null, 60]) {
+      const response = await renderHtml(true, revalidateSeconds);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await response.text();
+    }
+
+    const runtimeResponse = await renderHtml(false);
+    expect(runtimeResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await runtimeResponse.text();
+
+    // And when the error boundary recovers the shell's error.
+    const recovered = await renderAppPageLifecycle({
+      ...createCommonOptions().options,
+      isPrerender: true,
+      isProduction: true,
+      loadSsrHandler: async () => ({
+        async handleSsr(
+          _rscStream: ReadableStream<Uint8Array>,
+          _navContext: unknown,
+          _fontData: unknown,
+          options?: { onSsrError?: (error: unknown) => unknown },
+        ) {
+          options?.onSsrError?.(new Error("shell failure"));
+          return {
+            htmlStream: createStream(['<html id="__next_error__"></html>']),
+            metadataReady: Promise.resolve(),
+            capturedRscData: null,
+            shellErrorRecovered: true,
+          };
+        },
+      }),
+    });
+    expect(recovered.status).toBe(500);
+    expect(recovered.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await recovered.text();
+  });
+
+  it("leaves unmarked a prerender that turned dynamic or a PPR fallback shell's aborted render", async () => {
+    const reportError = (usesDynamicApi: boolean) => ({
+      renderToReadableStream(
+        _element: unknown,
+        options?: { onError?: (error: unknown, ...rest: unknown[]) => unknown },
+      ) {
+        if (usesDynamicApi) markDynamicUsage();
+        options?.onError?.(new Error("suspended failure"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+    });
+    const inRequest = <T>(render: () => Promise<T>) =>
+      runWithHeadersContext(
+        headersContextFromRequest(new Request("https://example.test/posts/post")),
+        render,
+      );
+
+    for (const revalidateSeconds of [null, 60]) {
+      const dynamic = await inRequest(() =>
+        renderAppPageLifecycle({
+          ...createCommonOptions().options,
+          isPrerender: true,
+          isProduction: true,
+          revalidateSeconds,
+          ...reportError(true),
+        }),
+      );
+      expect(dynamic.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      await dynamic.text();
+    }
+
+    const recovered = await inRequest(() =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: true,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            markDynamicUsage();
+            options?.onSsrError?.(new Error("shell failure"));
+            return {
+              htmlStream: createStream(['<html id="__next_error__"></html>']),
+              metadataReady: Promise.resolve(),
+              capturedRscData: null,
+              shellErrorRecovered: true,
+            };
+          },
+        }),
+      }),
+    );
+    expect(recovered.status).toBe(500);
+    expect(recovered.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await recovered.text();
+
+    // A fallback shell's render is marked until its abort ends it on purpose.
+    for (const [signal, marker] of [
+      [new AbortController().signal, "1"],
+      [AbortSignal.abort(), null],
+    ] as const) {
+      const shell = await renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: true,
+        isProduction: true,
+        pprFallbackShellSignal: signal,
+        ...reportError(false),
+      });
+      expect(shell.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(marker);
+      await shell.text();
+    }
+  });
+
+  it("marks the error page of a speculative prerender whose shell throws", async () => {
+    const renderPage = (usesDynamicApi = false) => {
+      const common = createCommonOptions();
+      common.renderErrorBoundaryResponse.mockImplementation(
+        async () => new Response("error page", { status: 500 }),
+      );
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        isSpeculativePrerender: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            if (usesDynamicApi) markDynamicUsage();
+            const error = new Error("shell failed");
+            options?.onSsrError?.(error);
+            throw error;
+          },
+        }),
+      });
+    };
+
+    const response = await renderPage();
+    expect(response.status).toBe(500);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+
+    // Not once the render turned dynamic.
+    await runWithHeadersContext(
+      headersContextFromRequest(new Request("https://example.test/posts/post")),
+      async () => {
+        const dynamic = await renderPage(true);
+        expect(dynamic.status).toBe(500);
+        expect(dynamic.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      },
+    );
+  });
+
+  it("keeps a prerender's error when a redirect replaces the page's shell", async () => {
+    const common = createCommonOptions();
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isPrerender: true,
+      isProduction: true,
+      renderPageSpecialError: async (specialError) =>
+        new Response(null, { status: specialError.statusCode }),
+      renderToReadableStream(_element, options) {
+        options?.onError?.(new Error("render failed"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+      loadSsrHandler: async () => ({
+        async handleSsr(
+          _rscStream: ReadableStream<Uint8Array>,
+          _navContext: unknown,
+          _fontData: unknown,
+          ssrOptions?: {
+            sideStream?: ReadableStream<Uint8Array>;
+            capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
+          },
+        ) {
+          // Captured as the SSR entry does, so an ISR render prerenders the redirect.
+          if (ssrOptions?.capturedRscDataRef && ssrOptions.sideStream) {
+            ssrOptions.capturedRscDataRef.value = new Response(ssrOptions.sideStream).arrayBuffer();
+          }
+          throw Object.assign(new Error("NEXT_REDIRECT"), {
+            digest: "NEXT_REDIRECT;replace;/login;307;",
+          });
+        },
+      }),
+    });
+    expect(response.status).toBe(307);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+  });
+
+  it("leaves to the RSC render an error SSR relays from it", async () => {
+    // As in Next.js, which recovers the server error behind the digest of the
+    // error the Flight client rebuilds.
+    const renderPage = (rscError: Error) => {
+      const common = createCommonOptions();
+      common.createRscOnErrorHandler.mockImplementation(() => () => "rsc-digest");
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        renderToReadableStream(_element, options) {
+          options?.onError?.(rscError, undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            options?.onSsrError?.(
+              Object.assign(new Error("An error occurred in the Server Components render."), {
+                digest: "rsc-digest",
+              }),
+            );
+            return createStream(["<html>page</html>"]);
+          },
+        }),
+      });
+    };
+
+    const bindingError = new Error("Cloudflare bindings are unavailable");
+    Object.defineProperty(bindingError, Symbol.for(PRERENDER_BINDINGS_UNAVAILABLE_KEY), {
+      value: true,
+    });
+    const binding = await renderPage(bindingError);
+    expect(binding.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await binding.text();
+
+    const failed = await renderPage(new Error("render failed"));
+    expect(failed.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await failed.text();
+  });
+
+  it("marks a prerender RSC response whose render reports an error late", async () => {
+    const renderRsc = (isPrerender: boolean) =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender,
+        isRscRequest: true,
+        renderToReadableStream(_element, options) {
+          let sent = false;
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) {
+                // A Suspense boundary's error, after the response started.
+                options?.onError?.(new Error("late failure"), undefined, undefined);
+                controller.close();
+                return;
+              }
+              controller.enqueue(new TextEncoder().encode("flight-data"));
+              sent = true;
+            },
+          });
+        },
+      });
+
+    const response = await renderRsc(true);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await expect(response.text()).resolves.toContain("flight-data");
+
+    const runtimeResponse = await renderRsc(false);
+    expect(runtimeResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await runtimeResponse.text();
+  });
+
   it("answers an RSC request with the special response of a layout that threw in the render", async () => {
     const common = createCommonOptions();
     const { element, gate } = createGatedElements(["layout:/", "layout:/posts"]);
@@ -3956,6 +4240,343 @@ describe("ISR storage of a page's special error", () => {
         "rsc:/posts/post": { html: "", policy, rsc: "flight-data", status: 200 },
       });
     });
+  });
+});
+
+// Next.js renders an ISR page at runtime as it does in `next build`, so a render
+// that reports an error, even one a Suspense boundary caught, throws: Next
+// answers with a 500 and stores nothing. vinext streams a live miss, so it
+// keeps its 200, but stores nothing either.
+// Ported from Next.js: packages/next/src/server/app-render/app-render.tsx
+// (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+describe("runtime ISR renders that report an error", () => {
+  const encoder = new TextEncoder();
+  type SsrOptions = {
+    capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
+    onSsrError?: (error: unknown) => unknown;
+    sideStream?: ReadableStream<Uint8Array>;
+  };
+
+  // A render whose error, if it reports one, comes from a Suspense boundary
+  // after the shell: only once the test calls `release()`. Its document closes
+  // once it has read the whole Flight stream, as handleSsr's does.
+  const lateRender = (reportsError: "flight" | "document" | false = "flight") => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const renderToReadableStream = (
+      _element: unknown,
+      options?: { onError?: (error: unknown, ...rest: unknown[]) => unknown },
+    ) =>
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode("flight-data"));
+          await released;
+          if (reportsError === "flight") {
+            options?.onError?.(new Error("suspended failure"), undefined, undefined);
+          }
+          controller.close();
+        },
+      });
+    const loadSsrHandler = vi.fn(async () => ({
+      async handleSsr(
+        rscStream: ReadableStream<Uint8Array>,
+        _navContext: unknown,
+        _fontData: unknown,
+        options?: SsrOptions,
+      ) {
+        if (options?.capturedRscDataRef && options.sideStream) {
+          options.capturedRscDataRef.value = new Response(options.sideStream).arrayBuffer();
+        }
+        const flight = new Response(rscStream).arrayBuffer();
+        return new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode("<html>"));
+            await flight;
+            // A client component's server-only error, inside Suspense.
+            if (reportsError === "document") options?.onSsrError?.(new Error("client failure"));
+            controller.enqueue(encoder.encode("page</html>"));
+            controller.close();
+          },
+        });
+      },
+    }));
+    return { loadSsrHandler, release, renderToReadableStream };
+  };
+
+  for (const isRscRequest of [false, true]) {
+    it(`streams a live miss but never stores it (${isRscRequest ? "RSC" : "HTML"})`, async () => {
+      const render = async (reportsError: boolean) => {
+        const common = createCommonOptions();
+        const late = lateRender(reportsError && "flight");
+        const response = await renderAppPageLifecycle({
+          ...common.options,
+          isProduction: true,
+          isRscRequest,
+          loadSsrHandler: late.loadSsrHandler,
+          renderToReadableStream: late.renderToReadableStream,
+          revalidateSeconds: 60,
+        });
+        late.release();
+        await response.arrayBuffer();
+        await Promise.all(common.waitUntilPromises);
+        return { isrSet: common.isrSet, response };
+      };
+
+      const failed = await render(true);
+      expect(failed.response.status).toBe(200);
+      expect(failed.isrSet).not.toHaveBeenCalled();
+      // Only a build's prerender reads the marker.
+      expect(failed.response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      expect((await render(false)).isrSet).toHaveBeenCalled();
+    });
+  }
+
+  it.each([
+    { name: "HTML", isRscRequest: false },
+    { name: "RSC", isRscRequest: true },
+    // The payload's own document renders beside it, and only it fails.
+    { name: "RSC whose document", isRscRequest: true, reportsError: "document" as const },
+    // An edge render without a revalidate export is evaluated, not written,
+    // and never gets a lifetime, so only its refusal's reason is checked.
+    { name: "edge HTML", isEdgeRuntime: true, isRscRequest: false, revalidateSeconds: null },
+  ])(
+    "never admits a live $name miss that reports an error to a CDN cache",
+    async ({
+      isEdgeRuntime,
+      isRscRequest,
+      reportsError = "flight" as const,
+      revalidateSeconds = 60,
+    }) => {
+      const admit = async (reports: boolean, mode: "admit" | "probe" = "admit") => {
+        const common = createCommonOptions();
+        const late = lateRender(reports && reportsError);
+        const state: RouteCacheabilityState = {
+          captureDeadlineAt: Date.now() + 10_000,
+          mode,
+          route: { kind: "app-page", pattern: "/posts/[slug]" },
+        };
+        const executionContext: ExecutionContextLike = { waitUntil() {} };
+        Reflect.set(executionContext, CACHEABILITY_REQUEST_STATE, state);
+        const requestContext = createRequestContext({
+          executionContext,
+          headersContext: headersContextFromRequest(new Request("https://example.test/posts/post")),
+        });
+        const response = await runWithRequestContext(requestContext, () =>
+          renderAppPageLifecycle({
+            ...common.options,
+            isCacheCandidate: reportsError === "document",
+            isEdgeRuntime,
+            isProduction: true,
+            isRscRequest,
+            loadSsrHandler: late.loadSsrHandler,
+            renderToReadableStream: late.renderToReadableStream,
+            revalidateSeconds,
+          }),
+        );
+        late.release();
+        await response.arrayBuffer();
+        return state.completion;
+      };
+
+      await expect(admit(true)).resolves.toMatchObject({
+        cacheable: false,
+        reason: "render reported an error",
+      });
+      if (revalidateSeconds === null) return;
+      await expect(admit(false)).resolves.toMatchObject({ cacheable: true });
+      // The deploy probe classifies the route, not this one render.
+      await expect(admit(true, "probe")).resolves.toMatchObject({ cacheable: true });
+    },
+  );
+
+  it("never stores an RSC miss whose stored document reports an error", async () => {
+    const render = async (reportsError: boolean) => {
+      const common = createCommonOptions();
+      const late = lateRender(reportsError && "document");
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isCacheCandidate: true,
+        isProduction: true,
+        isRscRequest: true,
+        loadSsrHandler: late.loadSsrHandler,
+        renderToReadableStream: late.renderToReadableStream,
+        revalidateSeconds: 60,
+      });
+      late.release();
+      await response.text();
+      await Promise.all(common.waitUntilPromises);
+      // The document rendered to be stored beside the payload.
+      expect(late.loadSsrHandler).toHaveBeenCalledOnce();
+      return common.isrSet.mock.calls.map(([key]) => key);
+    };
+
+    await expect(render(true)).resolves.toEqual([]);
+    await expect(render(false)).resolves.toEqual(["rsc:/posts/post", "html:/posts/post"]);
+  });
+
+  // A render no client waits on is whole before it answers, so the error is
+  // released while it waits.
+  it("answers a render no client waits on with a 500 it never stores", async () => {
+    const common = createCommonOptions();
+    const late = lateRender();
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  it("answers a render no client waits on that reports no error with its 200", async () => {
+    const common = createCommonOptions();
+    const late = lateRender(false);
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).toHaveBeenCalled();
+  });
+
+  // Its special error rejects the shell while a Suspense boundary of its
+  // Flight render reports an error.
+  it.each([
+    { name: "notFound()", digest: "NEXT_NOT_FOUND", status: 404 },
+    { name: "redirect()", digest: "NEXT_REDIRECT;replace;/target;307;", status: 307 },
+  ])(
+    "answers a render no client waits on whose $name escaped beside an error with its 500",
+    async ({ digest, status }) => {
+      const render = async (reportsError: boolean, turnsDynamic = false) => {
+        const common = createCommonOptions();
+        const late = lateRender(reportsError && "flight");
+        setTimeout(late.release, 10);
+        // The boundary reads cookies() only as its document streams.
+        let boundaryUsedDynamicApi = false;
+        const response = await renderAppPageLifecycle({
+          ...common.options,
+          consumeDynamicUsage: vi.fn(() => boundaryUsedDynamicApi),
+          peekDynamicUsage: vi.fn(() => boundaryUsedDynamicApi),
+          isProduction: true,
+          loadSsrHandler: async () => ({
+            async handleSsr(
+              _rscStream: ReadableStream<Uint8Array>,
+              _navContext: unknown,
+              _fontData: unknown,
+              options?: SsrOptions,
+            ): Promise<ReadableStream<Uint8Array>> {
+              if (options?.capturedRscDataRef && options.sideStream) {
+                options.capturedRscDataRef.value = new Response(options.sideStream).arrayBuffer();
+              }
+              throw Object.assign(new Error(digest), { digest });
+            },
+          }),
+          renderPageSpecialError: async (specialError) =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  await new Promise((resolve) => setTimeout(resolve, 0));
+                  if (turnsDynamic) boundaryUsedDynamicApi = true;
+                  controller.enqueue(new TextEncoder().encode("page:special"));
+                  controller.close();
+                },
+              }),
+              {
+                headers: specialError.kind === "redirect" ? { Location: "/target" } : {},
+                status: specialError.statusCode,
+              },
+            ),
+          renderToReadableStream: late.renderToReadableStream,
+          renderWholeDocument: true,
+          revalidateSeconds: 60,
+        });
+        await response.text();
+        await Promise.all(common.waitUntilPromises);
+        return {
+          cacheControl: response.headers.get("cache-control"),
+          location: response.headers.get("location"),
+          status: response.status,
+          stored: common.isrSet.mock.calls.length,
+        };
+      };
+
+      await expect(render(true)).resolves.toEqual({
+        cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+        location: null,
+        status: 500,
+        stored: 0,
+      });
+      await expect(render(false)).resolves.toMatchObject({ status, stored: 2 });
+      // As in `next build`, a render that turned dynamic doesn't fail on its error.
+      await expect(render(true, true)).resolves.toMatchObject({ status, stored: 0 });
+    },
+  );
+
+  // As in `next build`, a render that turned dynamic doesn't fail on its error.
+  it("keeps the 200 of a render no client waits on when it turned dynamic", async () => {
+    const common = createCommonOptions();
+    const late = lateRender();
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      consumeDynamicUsage: vi.fn(() => true),
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  it("stores a render whose only error is a navigation signal", async () => {
+    const common = createCommonOptions();
+    const notFoundError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    });
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      renderToReadableStream(_element, options) {
+        options?.onError?.(notFoundError, undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).toHaveBeenCalled();
   });
 });
 

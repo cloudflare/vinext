@@ -15,13 +15,17 @@ import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
+import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
 import { mergeHeaders } from "./worker-utils.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import { applyRouteHandlerMiddlewareContext as applyMiddlewareHeadersToResponse } from "./app-route-handler-middleware-context.js";
 
 export type PagesEntry = {
   getRuntimePageDataKind?: (
@@ -36,6 +40,7 @@ export type PagesEntry = {
     trustedRevalidateOrigin: string | undefined,
     edgeRuntime: EdgeApiExecutionRuntime,
     initialResponseHeaders?: Headers,
+    middlewareResponseHeaders?: Headers,
   ) => Promise<Response> | Response;
   matchApiRoute?: (url: string, request: Request) => PagesRouteMatch | null;
   matchPageRoute?: (
@@ -56,6 +61,8 @@ export type PagesEntry = {
 
 type PagesFallbackRenderOptions = {
   isDataReq?: boolean;
+  /** Middleware's Set-Cookie values among the render's initial headers. */
+  middlewareSetCookies?: readonly string[];
   /** Patterns of `fallback: false` pages that rejected this path; matching skips them. */
   noFallbackRoutes?: readonly string[];
   /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
@@ -162,6 +169,8 @@ function applyPagesMiddlewareContext(
       // the no-fallback marker; a copy middleware staged must not turn an
       // ordinary 404 into one, as the Pages request pipeline also ensures.
       if (lowerKey === VINEXT_PAGES_NOT_FOUND_HEADER) continue;
+      // Nor may middleware forge the prerender's render error marker.
+      if (lowerKey === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
       if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
         middlewareHeaders[key] = value;
       }
@@ -173,6 +182,30 @@ function applyPagesMiddlewareContext(
   }
 
   return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+}
+
+/**
+ * Compose request-stage middleware headers onto a Pages API response returned
+ * by a response stage. The stage's API route already applied them per runtime
+ * (before a Node handler ran, ahead of an edge handler's) and removed the
+ * inherited cookies, so only headers the response lacks (for example on a
+ * stage protocol error) and middleware's cookies, ahead of the response's
+ * own, are re-added here.
+ */
+export function applyMiddlewareHeadersToStagedPagesApiResponse(
+  response: Response,
+  middlewareHeaders: Headers | null | undefined,
+): Response {
+  if (!middlewareHeaders) return response;
+  const missingHeaders = new Headers();
+  for (const [name, value] of middlewareHeaders) {
+    if (name.toLowerCase() !== "set-cookie" && !response.headers.has(name)) {
+      missingHeaders.set(name, value);
+    }
+  }
+  for (const cookie of middlewareHeaders.getSetCookie())
+    missingHeaders.append("Set-Cookie", cookie);
+  return applyMiddlewareHeadersToResponse(response, { headers: missingHeaders, status: null });
 }
 
 /**
@@ -287,19 +320,23 @@ export async function renderPagesFallback(
       executionContext?.trustedRevalidateOrigin,
       executionContext?.hostRuntime ?? "node",
     ] as const;
-    const pagesApiResponse = await (initialResponseHeaders
-      ? pagesEntry.handleApiRoute(...apiArgs, initialResponseHeaders)
+    // Next.js writes middleware response headers onto the Node response before
+    // a Pages API handler runs, so the handler's own setHeader() replaces them.
+    // The API route installs them itself (and appends an edge handler's after
+    // them); only middleware's status is applied here.
+    let middlewareResponseHeaders: Headers | undefined;
+    if (middlewareContext.headers) {
+      middlewareResponseHeaders = new Headers();
+      mergeMiddlewareResponseHeaders(middlewareResponseHeaders, middlewareContext.headers);
+    }
+    const pagesApiResponse = await (initialResponseHeaders || middlewareResponseHeaders
+      ? pagesEntry.handleApiRoute(...apiArgs, initialResponseHeaders, middlewareResponseHeaders)
       : pagesEntry.handleApiRoute(...apiArgs));
     // An edge API route's WebSocket upgrade cannot be rebuilt with headers.
     if (isWebSocketUpgradeResponse(pagesApiResponse)) return pagesApiResponse;
     const draftCookie = getDraftModeCookieHeader();
     return applyDraftModeCookie(
-      // A Node-runtime Pages API handler in Next.js writes to the response that
-      // already holds middleware's headers, so its challenges replace
-      // middleware's rather than joining them.
-      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
-        appendResponseChallenges: false,
-      }),
+      applyRouteHandlerMiddlewareContext(pagesApiResponse, { ...middlewareContext, headers: null }),
       draftCookie,
     );
   }
@@ -389,11 +426,29 @@ export async function renderPagesFallback(
               : {}),
           }
         : undefined;
-    const pagesRes = await (initialResponseHeaders
-      ? renderPage(...renderArgs, renderOptions, initialResponseHeaders)
-      : renderOptions
-        ? renderPage(...renderArgs, renderOptions)
-        : renderPage(...renderArgs));
+    // Like Next.js, the page's `res` starts with middleware's cookies, so its
+    // setHeader("Set-Cookie") keeps them first and dedupes against them. They
+    // are removed again here, and applyPagesMiddlewareContext() merges them.
+    const middlewareSetCookies = middlewareContext.headers?.getSetCookie() ?? [];
+    let pagesRes: Response;
+    if (middlewareSetCookies.length > 0) {
+      const middlewareCookieHeaders = new Headers();
+      for (const cookie of middlewareSetCookies) {
+        middlewareCookieHeaders.append("Set-Cookie", cookie);
+      }
+      const renderHeaders = new Headers(initialResponseHeaders);
+      for (const cookie of middlewareSetCookies) renderHeaders.append("Set-Cookie", cookie);
+      pagesRes = stripInheritedResponseStageCookies(
+        await renderPage(...renderArgs, { ...renderOptions, middlewareSetCookies }, renderHeaders),
+        middlewareCookieHeaders,
+      );
+    } else {
+      pagesRes = await (initialResponseHeaders
+        ? renderPage(...renderArgs, renderOptions, initialResponseHeaders)
+        : renderOptions
+          ? renderPage(...renderArgs, renderOptions)
+          : renderPage(...renderArgs));
+    }
     if (pagesRes.status === 404 && pageMatch === null) return passOn();
     if (
       reportsNoFallback &&

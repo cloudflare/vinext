@@ -100,6 +100,7 @@ import {
   assetPrefixPathname,
   isAbsoluteAssetPrefix,
 } from "../utils/asset-prefix.js";
+import { SERVICE_WORKER_URL_DIR } from "../utils/service-worker.js";
 import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.js";
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
@@ -149,9 +150,10 @@ import type { NextI18nConfig } from "../config/next-config.js";
 import { seedCompiledConfigSources } from "../config/config-source.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
+import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -277,22 +279,47 @@ export async function importServerEntryModule(entryPath: string): Promise<any> {
   );
 }
 
+// After the response finishes, at most this much of a request body waits
+// unread before it is discarded. Next.js holds as much for its middleware copy
+// (`body-streams.ts` `DEFAULT_BODY_CLONE_SIZE_LIMIT`).
+const MAX_UNREAD_REQUEST_BODY_AFTER_RESPONSE = 10 * 1024 * 1024;
+
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
-export function readNodeStream(req: IncomingMessage): ReadableStream<Uint8Array> {
+export function readNodeStream(
+  req: IncomingMessage,
+  res?: ServerResponse,
+): ReadableStream<Uint8Array> {
   let cancelled = false;
+  let responseFinished = false;
+  // Bytes enqueued since the queue was last empty (pull runs when it empties).
+  let unreadBytes = 0;
   let cleanup = () => {};
 
-  const stream = new ReadableStream<Uint8Array>({
+  const stream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>({
     start(controller) {
       cleanup = () => {
         req.off("data", onData);
         req.off("end", onEnd);
         req.off("error", onError);
+        res?.off("finish", onResponseFinish);
+      };
+      // Drop the rest of the body the way Node does for one nothing consumes:
+      // the request keeps flowing with no listener left to keep its data.
+      const discard = () => {
+        cancelled = true;
+        cleanup();
+        controller.error(new Error("The request body was discarded after the response finished"));
+        req.resume();
       };
       const onData = (chunk: Buffer) => {
         if (cancelled) return;
+        unreadBytes += chunk.byteLength;
+        if (responseFinished && unreadBytes > MAX_UNREAD_REQUEST_BODY_AFTER_RESPONSE) {
+          discard();
+          return;
+        }
         controller.enqueue(new Uint8Array(chunk));
-        if ((controller.desiredSize ?? 0) <= 0) req.pause();
+        if (!responseFinished && (controller.desiredSize ?? 0) <= 0) req.pause();
       };
       const onEnd = () => {
         cleanup();
@@ -302,13 +329,32 @@ export function readNodeStream(req: IncomingMessage): ReadableStream<Uint8Array>
         cleanup();
         if (!cancelled) controller.error(error);
       };
+      // Node discards a body nothing consumes once the response finishes
+      // (`req._dump()`), but these listeners count as a consumer, so a body
+      // still paused for backpressure would hold back the next request on a
+      // keep-alive connection. Discard it when no one holds the stream, as
+      // Node does. Otherwise read the rest in flowing mode, as Next.js feeds
+      // its middleware copy: a reader that keeps up (an early-responding API
+      // route, middleware `waitUntil()` work) still gets all of it, and a
+      // branch no one pulls is discarded once its unread bytes pass the limit.
+      const onResponseFinish = () => {
+        if (cancelled || req.readableEnded) return;
+        if (!stream.locked) {
+          discard();
+          return;
+        }
+        responseFinished = true;
+        req.resume();
+      };
 
       req.on("data", onData);
       req.on("end", onEnd);
       req.on("error", onError);
+      res?.once("finish", onResponseFinish);
       req.pause();
     },
     pull() {
+      unreadBytes = 0;
       if (!cancelled) req.resume();
     },
     cancel() {
@@ -675,6 +721,32 @@ function listen(server: Server, port: number, host: string): Promise<number> {
       resolve(typeof addr === "object" && addr ? addr.port : port);
     });
   });
+}
+
+/**
+ * Install middleware cookies on a Pages handler's `res`, as Next.js does, so
+ * its `setHeader("Set-Cookie")` keeps them first and dedupes against them.
+ */
+function withMiddlewareSetCookies(
+  headers: Headers | undefined,
+  cookies: readonly string[],
+): Headers | undefined {
+  if (cookies.length === 0) return headers;
+  const seeded = new Headers(headers);
+  for (const cookie of cookies) seeded.append("Set-Cookie", cookie);
+  return seeded;
+}
+
+/** Drop the installed middleware cookies; the pipeline merges them again. */
+function stripMiddlewareSetCookies(response: Response, cookies: readonly string[]): Response {
+  if (cookies.length === 0) return response;
+  const inherited = withMiddlewareSetCookies(undefined, cookies)!;
+  const stripped = stripInheritedResponseStageCookies(response, inherited) as Response &
+    ResponseWithVinextStreamingMetadata;
+  if (stripped === response) return response;
+  if (isVinextStreamedHtmlResponse(response)) stripped.__vinextStreamedHtmlResponse = true;
+  if (isVinextStreamedApiResponse(response)) stripped.__vinextStreamedApiResponse = true;
+  return stripped;
 }
 
 function logProdServerStarted(host: string, port: number, purpose: ProdServerOptions["purpose"]) {
@@ -1547,6 +1619,7 @@ function nodeToWebRequest(
   i18nConfig?: NextI18nConfig | null,
   authorizeOnDemandRevalidate?: (headerValue: string | null) => boolean,
   signal?: AbortSignal,
+  res?: ServerResponse,
 ): Request {
   const proto = resolveRequestProtocol(req);
   const rawHeaders = nodeHeadersToWebHeaders(req.headers);
@@ -1594,7 +1667,7 @@ function nodeToWebRequest(
   // Match Next.js: a request that is already aborted carries no body, since
   // its stream may never settle.
   if (hasBody && !signal?.aborted) {
-    init.body = readNodeStream(req);
+    init.body = readNodeStream(req, res);
     init.duplex = "half"; // Required for streaming request bodies
   }
 
@@ -2067,6 +2140,16 @@ export function resolveAppRouterAssetPath(
   return null;
 }
 
+/**
+ * Service workers are served below `basePath` whatever the `assetPrefix`, as a
+ * worker must be same-origin. The client build writes them to the matching
+ * path, so the request pathname is the lookup path. Resolved before the asset
+ * prefix, which can strip `basePath` when its pathname matches it.
+ */
+export function resolveServiceWorkerAssetPath(pathname: string, basePath: string): string | null {
+  return pathname.startsWith(`${basePath}/${SERVICE_WORKER_URL_DIR}/`) ? pathname : null;
+}
+
 type PagesClientEntryLookup = "any-client-entry" | "pages-client-entry";
 
 function isSsrManifest(value: unknown): value is Record<string, string[]> {
@@ -2263,7 +2346,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   // Build the static file metadata cache at startup. Eliminates per-request
   // stat() calls — all lookups are pure in-memory Map.get(). Precompressed
   // .br/.gz/.zst variants (generated at build time) are detected automatically.
-  const staticCache = await StaticFileCache.create(clientDir);
+  const staticCache = await StaticFileCache.create(clientDir, { basePath: appRouterBasePath });
   // Like `next`, which lists `sharp` as an optional dependency, the app owns it.
   const imageOptimizerRoots = [serverDir, process.cwd()];
   // Like Next.js' `.next/cache/images`, beside the build output.
@@ -2552,11 +2635,9 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // must still reach middleware so it can rewrite or respond. The shared
     // router classifies unmatched static paths after resolving rewrites.
     {
-      const assetLookupPath = resolveAppRouterAssetPath(
-        pathname,
-        appAssetPathPrefix,
-        appRouterAssetPrefix,
-      );
+      const assetLookupPath =
+        resolveServiceWorkerAssetPath(pathname, appRouterBasePath) ??
+        resolveAppRouterAssetPath(pathname, appAssetPathPrefix, appRouterAssetPrefix);
       if (assetLookupPath) {
         if (await tryServeStatic(req, res, clientDir, assetLookupPath, compress, staticCache)) {
           return;
@@ -2591,6 +2672,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         appRouterI18nConfig,
         appRouterAuthorizeOnDemandRevalidate,
         signal,
+        res,
       );
       const ctx = createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
         middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
@@ -2598,6 +2680,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       });
       const recorded: { marker?: PrerenderSpecialErrorMarker } = {};
       if (purpose === "prerender") {
+        ctx.isBuildPrerender = true;
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
         };
@@ -2669,6 +2752,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     stripNodeRequestUrlFragment(req);
+    const receivedAt = getRequestReceivedTime();
     try {
       await ensureInstrumentation();
     } catch (error) {
@@ -2685,6 +2769,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     const target = req.url ?? "/";
     const headers = nodeHeadersToWebHeaders(req.headers);
     return traceFrameworkRequest({
+      receivedAt,
       callback: async () => {
         await handleRequestImpl(req, res);
         await waitForNodeResponseCompletion(res);
@@ -2914,7 +2999,7 @@ async function createPagesRouterRequestHandler(
   });
 
   // Build the static file metadata cache at startup (same as App Router).
-  const staticCache = await StaticFileCache.create(clientDir);
+  const staticCache = await StaticFileCache.create(clientDir, { basePath });
   // Like `next`, which lists `sharp` as an optional dependency, the app owns it.
   const imageOptimizerRoots = [serverDir, process.cwd()];
   // Like Next.js' `.next/cache/images`, beside the build output.
@@ -2925,6 +3010,7 @@ async function createPagesRouterRequestHandler(
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     stripNodeRequestUrlFragment(req);
+    const receivedAt = getRequestReceivedTime();
     try {
       await ensureInstrumentation();
     } catch (error) {
@@ -2939,6 +3025,7 @@ async function createPagesRouterRequestHandler(
       return;
     }
     return traceFrameworkRequest({
+      receivedAt,
       callback: async () => {
         await handleRequestImpl(req, res);
         await waitForNodeResponseCompletion(res);
@@ -3039,7 +3126,9 @@ async function createPagesRouterRequestHandler(
     // Existing build assets bypass middleware. Missing asset-shaped requests
     // must still reach middleware so it can rewrite or respond. The shared
     // router classifies unmatched static paths after resolving rewrites.
-    const pagesAssetLookup = resolveAppRouterAssetPath(pathname, pagesAssetPathPrefix, assetPrefix);
+    const pagesAssetLookup =
+      resolveServiceWorkerAssetPath(pathname, basePath) ??
+      resolveAppRouterAssetPath(pathname, pagesAssetPathPrefix, assetPrefix);
     if (pagesAssetLookup) {
       if (await tryServeStatic(req, res, clientDir, pagesAssetLookup, compress, staticCache)) {
         return;
@@ -3106,13 +3195,8 @@ async function createPagesRouterRequestHandler(
         if (!dataMatch) {
           // Wrong buildId (or malformed) — surface a JSON 404 so the client
           // hard-navigates instead of silently rendering an empty page.
-          const notFound = buildNextDataNotFoundResponse();
-          if (!skipProxyUrlNormalize) {
-            await sendWebResponse(notFound, req, res, compress);
-            return;
-          }
           isDataReq = true;
-          dataNotFoundResponse = notFound;
+          dataNotFoundResponse = buildNextDataNotFoundResponse();
         } else {
           isDataReq = true;
           const qs = url.includes("?") ? url.slice(url.indexOf("?")) : "";
@@ -3148,7 +3232,9 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
-      const method = req.method ?? "GET";
+      // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
+      // that Pages code maps back to the real method.
+      const method = toFetchRequestMethod(req.method) ?? "GET";
       const signal = signalFromNodeResponse(res);
       // Match Next.js: an already-aborted request carries no body.
       const hasBody = method !== "GET" && method !== "HEAD" && !signal.aborted;
@@ -3159,7 +3245,7 @@ async function createPagesRouterRequestHandler(
         method,
         headers: reqHeaders,
         signal,
-        body: hasBody ? readNodeStream(req) : undefined,
+        body: hasBody ? readNodeStream(req, res) : undefined,
         // @ts-expect-error — duplex needed for streaming request bodies
         duplex: hasBody ? "half" : undefined,
       });
@@ -3170,8 +3256,11 @@ async function createPagesRouterRequestHandler(
       const middlewareCtx = createNodeExecutionContext(undefined, {
         middlewareOrigin: resolveNodeMiddlewareOrigin(req, webRequest.url, host, port),
       });
+      // The prerender server renders filesystem paths for the build. Like
+      // Next.js static generation, that runs no middleware; middleware decides
+      // at request time which URL serves the prerendered page.
       const runNodeMiddleware: PagesPipelineDeps["runMiddleware"] =
-        typeof runMiddleware === "function"
+        typeof runMiddleware === "function" && purpose !== "prerender"
           ? (request, _ctx, opts) => runMiddleware(request, middlewareCtx, opts)
           : null;
 
@@ -3317,13 +3406,17 @@ async function createPagesRouterRequestHandler(
           : null,
         renderPage:
           typeof renderPage === "function"
-            ? (
+            ? async (
                 request: Request,
                 resolvedUrl: string,
                 options?: PagesRenderOptions,
                 stagedHeaders?: Headers,
-              ) =>
-                renderPage(
+                middlewareSetCookies: readonly string[] = [],
+              ) => {
+                // Like Next.js, every render's `res` starts with middleware's
+                // cookies, also a forced /404 or /_error. Pages ISR entries
+                // never store `res` headers.
+                const response = await renderPage(
                   request,
                   resolvedUrl,
                   ssrManifest,
@@ -3334,17 +3427,30 @@ async function createPagesRouterRequestHandler(
                   {
                     ...options,
                     originalUrl: originalRenderUrl,
+                    middlewareSetCookies,
                   },
-                  stagedHeaders?.has("Cache-Control")
-                    ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
-                    : undefined,
-                )
+                  withMiddlewareSetCookies(
+                    stagedHeaders?.has("Cache-Control")
+                      ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
+                      : undefined,
+                    middlewareSetCookies,
+                  ),
+                );
+                return stripMiddlewareSetCookies(response, middlewareSetCookies);
+              }
             : null,
         handleApi:
           typeof handleApi === "function"
-            ? (request: Request, apiUrl: string, _ctx: unknown, stagedHeaders: Headers) => {
+            ? (
+                request: Request,
+                apiUrl: string,
+                _ctx: unknown,
+                stagedHeaders: Headers,
+                middlewareSetCookies: readonly string[],
+              ) => {
                 // Next.js writes the routing response headers to `res` before the
-                // API route runs, so the handler can read and replace them.
+                // API route runs, so the handler can read and replace them, and
+                // its setHeader("Set-Cookie") keeps middleware's cookies first.
                 // A staged Content-Length describes no API body.
                 stagedHeaders.delete("Content-Length");
                 return handleApi(
@@ -3354,6 +3460,8 @@ async function createPagesRouterRequestHandler(
                   resolveTrustedNodeRevalidateOrigin(req, host, port),
                   "node",
                   stagedHeaders,
+                  undefined,
+                  middlewareSetCookies,
                 );
               }
             : null,

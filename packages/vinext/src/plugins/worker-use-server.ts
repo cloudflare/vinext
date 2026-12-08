@@ -42,7 +42,7 @@ function isPlainFilePath(id: string): boolean {
   return !/[\0?#]/.test(id) && fs.existsSync(id);
 }
 
-function withPositionedError<T>(
+export function withPositionedError<T>(
   ctx: { error(message: string, pos?: number): never },
   run: () => Promise<T> | T,
 ): Promise<T> {
@@ -76,6 +76,11 @@ function withPositionedError<T>(
 export async function createWorkerUseServerPlugins(options: {
   rscPluginModule: Promise<RscPluginModule>;
   rscPluginPath: string;
+  /**
+   * The app's client config, for worker bundles built outside Vite's worker
+   * pipeline (service workers), whose configs carry no `mainConfig`.
+   */
+  mainConfig?: ResolvedConfig;
 }): Promise<Plugin[]> {
   const rscRequire = createRequire(options.rscPluginPath);
   const importRscModule = (specifier: string) =>
@@ -93,7 +98,9 @@ export async function createWorkerUseServerPlugins(options: {
     async configResolved(config) {
       // Worker configs keep the parent config on `mainConfig`; that is where
       // @vitejs/plugin-rsc's plugin API (and its reference manager) lives.
-      const mainConfig = (config as ResolvedConfig & { mainConfig?: ResolvedConfig }).mainConfig;
+      const mainConfig =
+        options.mainConfig ??
+        (config as ResolvedConfig & { mainConfig?: ResolvedConfig }).mainConfig;
       manager = (await options.rscPluginModule).getPluginApi(mainConfig ?? config)?.manager;
       useCacheApi = (
         (mainConfig ?? config).plugins.find((plugin) => plugin.name === USE_CACHE_PLUGIN_NAME) as
@@ -115,7 +122,11 @@ export async function createWorkerUseServerPlugins(options: {
       filter: { code: "use server" },
       async handler(code, id) {
         let ast = await parseProgramAsync(code);
-        if (!transforms.hasDirective(ast.body, "use server")) return null;
+        if (!transforms.hasDirective(ast.body, "use server")) {
+          const api = useCacheApi;
+          if (api) await withPositionedError(this, () => api.checkWorkerModule(ast, id));
+          return null;
+        }
         if (!manager) {
           throw new Error(
             'vinext: cannot compile a "use server" module in a Web Worker without @vitejs/plugin-rsc.',

@@ -43,6 +43,7 @@ import {
 } from "./pages-node-compat.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
+import { patchSetHeaderWithCookieSupport } from "./patch-set-header.js";
 
 /**
  * Extend the Node.js request with Next.js-style helpers.
@@ -449,12 +450,17 @@ export async function handleApiRoute(
     skipTrailingSlashRedirect?: boolean;
     /** Edge API request pathname, with any basePath the dev server stripped restored. */
     requestPathname?: string;
+    /** Set-Cookie values middleware already wrote to `res`. */
+    middlewareSetCookies?: readonly string[];
   },
 ): Promise<boolean> {
   const match = matchRoute(url, apiRoutes);
   if (!match) return false;
 
   const { route, params } = match;
+  // Like Next.js, patch before dispatch so Edge and Node handlers both keep
+  // middleware cookies when they replace Set-Cookie.
+  patchSetHeaderWithCookieSupport(res, nextConfig?.middlewareSetCookies ?? []);
 
   try {
     // Load the API route module through the ModuleRunner
@@ -493,14 +499,20 @@ export async function handleApiRoute(
 
       res.statusCode = response.status;
       res.statusMessage = response.statusText;
+      // Next.js runEdgeFunction() appends every edge response header after the
+      // middleware and next.config headers already on `res`, and its
+      // NodeNextResponse.appendHeader() skips a value the header already has.
+      const appendHeader = (name: string, value: string) => {
+        const current = res.getHeader(name);
+        const values =
+          current === undefined ? [] : (Array.isArray(current) ? current : [current]).map(String);
+        if (!values.includes(value))
+          res.setHeader(name, values.length ? [...values, value] : value);
+      };
       response.headers.forEach((value, name) => {
-        if (name !== "set-cookie") res.setHeader(name, value);
+        if (name !== "set-cookie") appendHeader(name, value);
       });
-      // Append after any cookies middleware already staged on `res`, as
-      // Next.js's send-response does.
-      for (const cookie of response.headers.getSetCookie()) {
-        res.appendHeader("set-cookie", cookie);
-      }
+      for (const cookie of response.headers.getSetCookie()) appendHeader("set-cookie", cookie);
       await writeEdgeApiResponseBody(res, response.body, nextRequest.signal);
       return true;
     }

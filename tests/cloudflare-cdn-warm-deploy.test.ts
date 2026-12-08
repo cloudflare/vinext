@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Buffer } from "node:buffer";
 import fs from "node:fs";
 import os from "node:os";
@@ -321,6 +321,14 @@ function pagesPageProbeResponse() {
 }
 
 describe("Cloudflare CDN warmup deploy flow", () => {
+  // The first test to import deploy.ts pays for transforming its whole module
+  // graph: about 1 s idle, but past the unit project's 5 s default when the
+  // full suite loads the machine. Pay it once in a hook with its own budget so
+  // no single test inherits the cold import.
+  beforeAll(async () => {
+    await import("../packages/cloudflare/src/deploy.js");
+  }, 60_000);
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-cdn-warm-deploy-test-"));
     execFileSyncMock.mockReset();
@@ -3017,7 +3025,9 @@ describe("Cloudflare CDN warmup deploy flow", () => {
 
     expect(events).not.toContain("promote");
     expect(events).not.toContain("fetch:promoted:loading");
-    expect(events.filter((event) => event === "fetch:staged:loading")).toHaveLength(1);
+    // The staged RSC build ID mismatches while the CDN build ID matches, so
+    // the staged probe retries once (warmCdnRetries: 1) before failing.
+    expect(events.filter((event) => event === "fetch:staged:loading")).toHaveLength(2);
   });
 
   it("promotes after failed staged readiness only with the dangerous override", async () => {

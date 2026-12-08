@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { createAppRscOnErrorHandler } from "../packages/vinext/src/server/app-rsc-error-handler.js";
 import { errorDigest } from "../packages/vinext/src/server/app-rsc-errors.js";
 import { getRevalidateSecret } from "../packages/vinext/src/server/revalidation-request.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 
 function makeReq(
   url = "https://example.com/feed",
@@ -88,6 +89,39 @@ describe("createAppRscOnErrorHandler", () => {
       revalidateReason: undefined,
     });
   });
+
+  it.each(["react-server-components", "server-rendering"] as const)(
+    "reports %s errors outside a prerender work unit",
+    async (renderSource) => {
+      // Ported from cloudflare/vinext#4820 (Next.js canary
+      // test/e2e/app-dir/on-request-error-render-scope): the reporter and its
+      // async continuations must not inherit the render's work unit.
+      const observe = vi.fn();
+      const reportRequestError = vi.fn(async () => {
+        const before = workUnitAsyncStorage.getStore();
+        await Promise.resolve();
+        observe({ before, after: workUnitAsyncStorage.getStore() });
+      });
+      const onError = createAppRscOnErrorHandler(reportRequestError, makeReq(), "/feed", "/feed", {
+        renderSource,
+      });
+      const error = new Error("render failed");
+      const workUnit = { type: "prerender", renderSignal: new AbortController().signal } as const;
+
+      workUnitAsyncStorage.run(workUnit, () => {
+        onError(error);
+        expect(workUnitAsyncStorage.getStore()).toBe(workUnit);
+      });
+
+      expect(reportRequestError).toHaveBeenCalledExactlyOnceWith(
+        error,
+        expect.objectContaining({ path: "/feed" }),
+        expect.objectContaining({ routePath: "/feed", renderSource }),
+      );
+      await reportRequestError.mock.results[0].value;
+      expect(observe).toHaveBeenCalledExactlyOnceWith({ before: undefined, after: undefined });
+    },
+  );
 
   it("reports RSC payload and on-demand revalidation context", () => {
     const reportRequestError = vi.fn();

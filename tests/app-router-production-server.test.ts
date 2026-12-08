@@ -32,6 +32,7 @@ import {
   startGzipUpstream,
   testCacheDir,
 } from "./helpers.js";
+import { rewriteDestinationCases } from "./rewrite-destination-parity.js";
 
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
@@ -614,6 +615,67 @@ describe("App Router Production server (startProdServer)", () => {
     expect(rawCookies).toEqual(cookies);
   });
 
+  // Next.js writes middleware response headers onto the Node response before a
+  // Pages API handler runs, so the handler's setHeader() replaces them while
+  // headers it leaves alone, and middleware's cookie, are kept.
+  it("lets a hybrid Node Pages API route's own headers replace middleware's", async () => {
+    const res = await fetch(`${baseUrl}/api/middleware-header-precedence`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
+  it("keeps middleware headers on a hybrid Pages API route's error response", async () => {
+    const res = await fetch(`${baseUrl}/api/middleware-header-precedence?throw=1`);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("www-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("x-header-precedence")).toBe("middleware");
+    expect(res.headers.getSetCookie()).toEqual(["middleware-cookie=1; Path=/"]);
+  });
+
+  // Next.js apiResolver answers a thrown handler with sendError() on the same
+  // response, so the 500 keeps the headers the handler had already set.
+  it("keeps a thrown hybrid Pages API route's own headers on its 500", async () => {
+    const res = await fetch(`${baseUrl}/api/middleware-header-precedence?throw=headers`);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    expect(res.headers.get("content-type")).toBeNull();
+    await expect(res.text()).resolves.toBe("Internal Server Error");
+  });
+
+  // Next.js runEdgeFunction() appends each edge response header onto the Node
+  // response that already holds middleware's, so both values are sent.
+  it("appends a hybrid edge Pages API route's headers after middleware's", async () => {
+    const res = await fetch(`${baseUrl}/api/middleware-header-precedence-edge`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("private, max-age=7, no-store");
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("x-header-precedence")).toBe("middleware, handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
   it("never lets an absolute-form request target choose the request origin", async () => {
     // `/middleware-redirect` answers `NextResponse.redirect(new URL("/about",
     // request.url))`, so routing this request would echo the target's origin.
@@ -1088,6 +1150,91 @@ describe("App Router Production server (startProdServer)", () => {
     });
     expect(fullPrefetch.status).toBe(307);
     await fullPrefetch.body?.cancel();
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/app-validation/validation.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/app-validation/validation.test.ts
+  describe("Next.js RSC request validation", () => {
+    // Next.js's own `_rsc` hashes (packages/next/src/shared/lib/router/utils/
+    // cache-busting-search-param.ts) for a request that sends only a state tree.
+    const nextCacheBustingInput = (stateTree: string) => `0,0,${stateTree},0`;
+    const nextSha256Hash = (stateTree: string) =>
+      createHash("sha256")
+        .update(nextCacheBustingInput(stateTree))
+        .digest()
+        .subarray(0, 12)
+        .toString("base64url");
+    const nextLegacyHash = (stateTree: string) => {
+      let hash = 5381;
+      for (const char of nextCacheBustingInput(stateTree)) {
+        hash = ((hash << 5) + hash + char.charCodeAt(0)) & 0xffffffff;
+      }
+      return (hash >>> 0).toString(36).slice(0, 5);
+    };
+
+    it("fails an RSC render whose router state tree is invalid", async () => {
+      for (const [stateTree, status] of [
+        [JSON.stringify(["", ""]), 500],
+        [JSON.stringify(["", {}]), 200],
+        [encodeURIComponent(JSON.stringify(["", { children: ["__PAGE__", {}] }])), 200],
+        ["not json", 500],
+        [encodeURIComponent(JSON.stringify(["", {}, null, null, null, "", "extra"])), 500],
+      ] as const) {
+        const headers = new Headers({ RSC: "1", "Next-Router-State-Tree": stateTree });
+        const url = await createRscRequestUrl("/dynamic-test", headers);
+        const res = await fetch(`${baseUrl}${url}`, { headers, redirect: "manual" });
+        expect({ stateTree, status: res.status }).toEqual({ stateTree, status });
+        await res.body?.cancel();
+      }
+
+      // vinext's client sends its own prefetch state in the same header.
+      const prefetchHeaders = createRscRequestHeaders({
+        includePrefetchHeader: false,
+        prefetchRouterState: { pathAndSearch: "/", routeId: "route:/" },
+      });
+      const prefetchUrl = await createRscRequestUrl("/dynamic-test", prefetchHeaders);
+      const prefetch = await fetch(`${baseUrl}${prefetchUrl}`, {
+        headers: prefetchHeaders,
+        redirect: "manual",
+      });
+      expect(prefetch.status).toBe(200);
+      await prefetch.body?.cancel();
+    });
+
+    it("accepts the _rsc hashes a Next.js client computes", async () => {
+      const stateTree = "%5B%22%22%2C%7B%7D%5D";
+      for (const hash of [nextLegacyHash(stateTree), nextSha256Hash(stateTree)]) {
+        const res = await fetch(`${baseUrl}/dynamic-test?_rsc=${hash}`, {
+          headers: { RSC: "1", "Next-Router-State-Tree": stateTree },
+          redirect: "manual",
+        });
+        expect(res.status).toBe(200);
+        await res.body?.cancel();
+
+        // Next.js's layout leaves out vinext's own selector headers, so it
+        // doesn't cover a request that sends one.
+        const withSlots = await fetch(`${baseUrl}/dynamic-test?_rsc=${hash}`, {
+          headers: {
+            RSC: "1",
+            "Next-Router-State-Tree": stateTree,
+            "X-Vinext-Mounted-Slots": "slot:modal:/",
+          },
+          redirect: "manual",
+        });
+        expect(withSlots.status).toBe(307);
+        await withSlots.body?.cancel();
+      }
+
+      // A value with a `,` could be read in another position of Next.js's
+      // layout, so its hash names more than one header set.
+      const ambiguousTree = JSON.stringify(["", {}]);
+      const ambiguous = await fetch(
+        `${baseUrl}/dynamic-test?_rsc=${nextSha256Hash(ambiguousTree)}`,
+        { headers: { RSC: "1", "Next-Router-State-Tree": ambiguousTree }, redirect: "manual" },
+      );
+      expect(ambiguous.status).toBe(307);
+      await ambiguous.body?.cancel();
+    });
   });
 
   it("does not reuse cached HTML across requests with different CSP nonces", async () => {
@@ -1813,20 +1960,20 @@ describe("App Router Production server (startProdServer)", () => {
     });
   });
 
-  // Regression test for issue 1487 — App Router page-segment `revalidate = Infinity`
-  // (and `revalidate = false`) should produce a stable cached response. Two
+  // Regression test for issue 1487 — an indefinite App Router page-segment
+  // `revalidate` should produce a stable cached response. Two
   // requests must return identical HTML bytes; the first MISS render writes
   // to the cache and the second is a HIT. This was historically broken
   // because `resolveAppPageCacheControl` rejected non-finite revalidate
   // intervals, so indefinite-cache pages re-rendered on every request.
-  it("export const revalidate = Infinity: second request is a HIT with identical HTML", async () => {
-    const res1 = await fetch(`${baseUrl}/revalidate-infinity-test`);
+  it("export const revalidate = false: second request is a HIT with identical HTML", async () => {
+    const res1 = await fetch(`${baseUrl}/revalidate-false-test`);
     expect(res1.status).toBe(200);
     const html1 = await res1.text();
     const ts1 = html1.match(/data-testid="timestamp">(?:<!--[^>]*-->)*\s*(\d+)\s*</)?.[1];
     expect(ts1).toBeTruthy();
 
-    const res2 = await fetch(`${baseUrl}/revalidate-infinity-test`);
+    const res2 = await fetch(`${baseUrl}/revalidate-false-test`);
     expect(res2.status).toBe(200);
     const html2 = await res2.text();
     const ts2 = html2.match(/data-testid="timestamp">(?:<!--[^>]*-->)*\s*(\d+)\s*</)?.[1];
@@ -1993,6 +2140,16 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.headers.get("x-mw-ran")).toBe("true");
     expect((await res.blob()).size).toBeGreaterThan(0);
   });
+
+  it.each(["/pages-gssp-set-cookie", "/pages-gssp-set-cookie?same=1"])(
+    "keeps middleware cookies once when Pages getServerSideProps sets Set-Cookie in hybrid production (%s)",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+
+      expect(res.status).toBe(200);
+      expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+    },
+  );
 
   it("supports res.appendHeader in Pages API routes after middleware cookies in hybrid production", async () => {
     const res = await fetch(`${baseUrl}/api/pages-append-header`);
@@ -2304,6 +2461,15 @@ describe("App Router Production server (startProdServer)", () => {
     expect(link).not.toContain("</llms.txt>");
     expect(link).not.toContain("</superseded>");
   });
+
+  it.each(rewriteDestinationCases)(
+    "retains the correct filesystem route for a rewrite from $source",
+    async ({ source, marker }) => {
+      const response = await fetch(`${baseUrl}${source}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(marker);
+    },
+  );
 
   it("routes unmatched API paths through fallback rewrites to App route handlers", async () => {
     const res = await fetch(

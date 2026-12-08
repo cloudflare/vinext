@@ -10,6 +10,9 @@
  * - Independent cache entries per URL
  */
 
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { gzipSync } from "node:zlib";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
@@ -35,6 +38,7 @@ const defaultFetchMockImplementation = async (
   return response;
 };
 const fetchMock = vi.fn(defaultFetchMockImplementation);
+const realFetch = globalThis.fetch.bind(globalThis);
 
 // Stub globalThis.fetch BEFORE importing modules that capture it
 vi.stubGlobal("fetch", fetchMock);
@@ -244,6 +248,93 @@ describe("fetch cache shim", () => {
     const cached = await fetch(url, { cache: "force-cache" });
     expect(new Uint8Array(await cached.arrayBuffer())).toEqual(body);
     expect(cached.headers.get("content-encoding")).toBe("gzip");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // Node's fetch decodes the gzip body and leaves the compressed framing
+  // headers behind. The decoded body is what gets cached, so a replay must
+  // not describe that body with the original Content-Length / Content-Encoding
+  // (#4538). Entries stored before the fix still carry the stale headers,
+  // which is why the store is rewritten below: the replay strips them too.
+  it("strips stale gzip framing from a decoded fetch cache replay", async () => {
+    const decoded = "A".repeat(200);
+    const compressed = gzipSync(decoded);
+    expect(compressed.byteLength).not.toBe(Buffer.byteLength(decoded));
+    let upstreamRequests = 0;
+    const upstream = http.createServer((_req, res) => {
+      upstreamRequests++;
+      res.writeHead(200, {
+        "content-encoding": "gzip",
+        "content-length": String(compressed.byteLength),
+        "content-type": "text/plain",
+        "x-upstream": "keep",
+      });
+      res.end(compressed);
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as AddressInfo;
+    const url = `http://127.0.0.1:${address.port}/gzip`;
+
+    fetchMock.mockImplementation((input) => realFetch(input as RequestInfo));
+
+    try {
+      const cold = await fetch(url, { cache: "force-cache" });
+      expect(await cold.text()).toBe(decoded);
+
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<
+        string,
+        { value: { data: { headers: Record<string, string> } } }
+      >;
+      expect(store.size).toBe(1);
+      for (const [, entry] of store) {
+        // The write already dropped the stale framing.
+        expect(entry.value.data.headers["content-encoding"]).toBeUndefined();
+        expect(entry.value.data.headers["content-length"]).toBeUndefined();
+        entry.value.data.headers["content-encoding"] = "gzip";
+        entry.value.data.headers["content-length"] = String(compressed.byteLength);
+        entry.value.data.headers["transfer-encoding"] = "chunked";
+      }
+
+      startNewFetchCacheScope();
+      const cached = await fetch(url, { cache: "force-cache" });
+      expect(cached.headers.get("content-encoding")).toBeNull();
+      expect(cached.headers.get("content-length")).toBeNull();
+      expect(cached.headers.get("transfer-encoding")).toBeNull();
+      expect(cached.headers.get("content-type")).toBe("text/plain");
+      expect(cached.headers.get("x-upstream")).toBe("keep");
+      expect(await cached.text()).toBe(decoded);
+      expect(upstreamRequests).toBe(1);
+    } finally {
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        upstream.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  it("keeps the framing of a body that is still gzip encoded", async () => {
+    const compressed = gzipSync("B".repeat(200));
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(compressed, {
+          status: 200,
+          headers: {
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          },
+        }),
+    );
+
+    await (
+      await fetch("https://api.example.com/still-gzip", { cache: "force-cache" })
+    ).arrayBuffer();
+    startNewFetchCacheScope();
+    const cached = await fetch("https://api.example.com/still-gzip", { cache: "force-cache" });
+    expect(cached.headers.get("content-encoding")).toBe("gzip");
+    expect(cached.headers.get("content-length")).toBe(String(compressed.byteLength));
+    expect(new Uint8Array(await cached.arrayBuffer())).toEqual(new Uint8Array(compressed));
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -2275,6 +2366,63 @@ describe("fetch cache shim", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(fetchMock).toHaveBeenCalledTimes(3);
     }),
+  );
+
+  // A fetch wrapper that throws before returning a promise used to escape the
+  // background refetch's promise chain into the outer catch, which fetched in
+  // the foreground instead of serving the stale entry. Next.js calls
+  // originFetch behind a promise boundary too (vercel/next.js#101461).
+  it.each(["synchronous", "asynchronous"])(
+    "keeps stale data and permits retry after a %s background fetch failure",
+    (failure) =>
+      inDynamicRequest(async () => {
+        const url = `https://api.example.com/background-throw-${failure}`;
+        await fetch(url, { next: { revalidate: 1 } });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        const error = new TypeError("origin fetch failed");
+        fetchMock.mockImplementation(((): Promise<Response> => {
+          if (failure === "synchronous") throw error;
+          return Promise.reject(error);
+        }) as typeof defaultFetchMockImplementation);
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        const setSpy = vi.spyOn(handler, "set");
+        try {
+          for (const [, entry] of store) {
+            entry.revalidateAt = Date.now() - 1000;
+          }
+          startNewFetchCacheScope();
+
+          const stale = await fetch(url, { next: { revalidate: 1 } });
+          expect((await stale.json()).count).toBe(1);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(fetchMock).toHaveBeenCalledTimes(2);
+          expect(log).toHaveBeenCalledWith(
+            expect.stringContaining("fetch cache background revalidation failed"),
+            error,
+          );
+          expect(setSpy).not.toHaveBeenCalled();
+
+          // The failed refetch released its dedup slot, so the next stale hit
+          // refetches again and stores the fresh response.
+          fetchMock.mockImplementation(defaultFetchMockImplementation);
+          for (const [, entry] of store) {
+            entry.revalidateAt = Date.now() - 1000;
+          }
+          startNewFetchCacheScope();
+          const retry = await fetch(url, { next: { revalidate: 1 } });
+          expect((await retry.json()).count).toBe(1);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(fetchMock).toHaveBeenCalledTimes(3);
+          expect(setSpy).toHaveBeenCalledOnce();
+        } finally {
+          setSpy.mockRestore();
+          log.mockRestore();
+        }
+      })(),
   );
 
   it("background revalidation does not cache error responses", async () => {

@@ -34,6 +34,7 @@ import {
 import {
   pagesRouter,
   apiRouter,
+  hasPagesRouterFiles,
   invalidateRouteCache,
   matchRoute,
 } from "./routing/pages-router.js";
@@ -63,6 +64,7 @@ import {
 } from "./routing/file-matcher.js";
 import { createSSRHandler } from "./server/dev-server.js";
 import { handleApiRoute } from "./server/api-handler.js";
+import { patchSetHeaderWithCookieSupport } from "./server/patch-set-header.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
   DEFAULT_DEVICE_SIZES,
@@ -241,11 +243,16 @@ import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-for
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
+import {
+  getRequestReceivedTime,
+  resetFrameworkRequestRoute,
+  traceFrameworkRequest,
+} from "./server/request-tracing.js";
 
 import {
   getMetadataImageRouteKind,
   invalidateMetadataFileCache,
+  METADATA_FILE_MAP,
   scanMetadataFiles,
   type MetadataFileRoute,
 } from "./server/metadata-routes.js";
@@ -325,13 +332,17 @@ import {
   createInstrumentationServerTransformPlugin,
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
+import { createWebpackLoadersPlugin } from "./plugins/webpack-loaders.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createEmotionMdxPlugin, createEmotionPlugin } from "./plugins/emotion.js";
+import { createNextSwcLoader } from "./plugins/next-swc.js";
 import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-css.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
+  isPackageInjectSpecifier,
 } from "./client/instrumentation-client-inject.js";
 import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-only.js";
 import { createAppSegmentConfigValidationPlugin } from "./plugins/app-segment-config-validation.js";
@@ -339,13 +350,31 @@ import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  collectAppDefaultSegmentPaths,
+  isAppSegmentConfigFile,
+  MDX_MODULE_ID_RE,
+  REVALIDATE_EXPORT_CANDIDATE_RE,
+  validateAppSegmentRevalidate,
+} from "./plugins/app-segment-revalidate-validation.js";
+import {
+  APP_CLIENT_ENTRY_EXPORT_CANDIDATE_RE,
+  validateAppClientEntryExports,
+} from "./plugins/app-client-entry-exports.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
-import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
+import {
+  createOptimizeImportsPlugin,
+  getOptimizedPackageNames,
+  SUBPATH_OPTIMIZE_PACKAGES,
+} from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
 import { createServerUrlAssetsPlugin } from "./plugins/server-url-assets.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
-import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
+import {
+  createUseCacheCallablePlugin,
+  findModuleUseCacheDirective,
+} from "./plugins/use-cache-callable.js";
 import { generateRouteTypes } from "./typegen.js";
 import {
   mergeOptimizeDepsExclude,
@@ -395,8 +424,10 @@ import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
   createSassTsconfigPathImporters,
+  createSassTildeCssImportPlugin,
   createSassTildeImporter,
   createSassAwareFileSystemLoader,
+  wrapSassTildeAdditionalData,
   type SassTsconfigPathAlias,
 } from "./plugins/sass.js";
 import {
@@ -443,10 +474,29 @@ import {
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
+  CODEMOD_COMMENT_EXCLUDED_ID_RE,
+  CODEMOD_COMMENT_MODULE_ID_RE,
+  CODEMOD_ERROR_COMMENT_RE,
+  findCodemodCommentError,
+} from "./plugins/codemod-comments.js";
+import { isForeignNodeModule } from "./utils/package-name.js";
+import {
+  SASS_MODULE_EXCLUDED_ID_RE,
+  SASS_MODULE_ID_RE,
+  createSassInstallGate,
+  isSassInstalled,
+  sassNotInstalledMessage,
+} from "./plugins/sass-install-check.js";
+import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
-import { createWorkerImageImportsPlugin } from "./plugins/worker-image-imports.js";
+import { findWorkspaceRoot } from "./utils/find-root.js";
+import {
+  createDevWorkerImageImportsPlugin,
+  createWorkerImageImportsPlugin,
+} from "./plugins/worker-image-imports.js";
+import { createClientGraphServerApisPlugin } from "./plugins/client-graph-server-apis.js";
 import {
   BLUR_QUALITY,
   getStaticImageBlur,
@@ -458,6 +508,7 @@ import {
 } from "./plugins/worker-server-only-imports.js";
 import { createWorkerUseServerPlugins } from "./plugins/worker-use-server.js";
 import { createRequireContextPlugin } from "./plugins/require-context.js";
+import { createForeignTypeScriptPlugin } from "./plugins/foreign-typescript.js";
 import {
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
@@ -470,6 +521,14 @@ import {
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
+import { createServiceWorkerPlugin } from "./plugins/service-worker.js";
+import {
+  appendHeadersRule,
+  SERVICE_WORKER_CACHE_CONTROL,
+  serviceWorkerAllowedHeader,
+  serviceWorkerHeadersRule,
+  serviceWorkerOutputDir,
+} from "./utils/service-worker.js";
 import { createJsonImportAttributesPlugin } from "./plugins/json-import-attributes.js";
 import { createBabelConfigPlugin } from "./plugins/babel-config.js";
 import {
@@ -503,6 +562,7 @@ import { createIgnoreDynamicRequestsPlugin } from "./plugins/ignore-dynamic-requ
 import { createTransformCache } from "./plugins/transform-cache.js";
 import { omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
 import { setStrictRouteMatching } from "./routing/app-route-graph.js";
+import { assertParallelRouteDefaults } from "./routing/missing-parallel-route-default.js";
 import {
   combineStrictRouteMatchingErrors,
   findStrictRouteMatchingErrors,
@@ -528,6 +588,7 @@ import {
   canonicalizeFilePath,
   isPathInside,
   isPathInsideOrEqual,
+  NODE_MODULES_PATH_RE,
   stripJsExtension,
   stripViteModuleQuery,
 } from "./utils/path.js";
@@ -2474,6 +2535,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesDir: string;
   let canonicalPagesDir: string;
   let appDir: string;
+  let canonicalAppDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
   let nextConfig: ResolvedNextConfig;
@@ -2572,6 +2634,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesOptimizeEntries: string[] = [];
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
+    // Next.js sets `turbopack.root` to the configured `outputFileTracingRoot`
+    // or `turbopack.root`, else the workspace root it infers.
+    getWorkspaceRoot: (projectRoot) =>
+      nextConfig?.outputFileTracingRoot ?? findWorkspaceRoot(projectRoot),
     createEmittedModuleFileNameResolver(config) {
       if (!hasCloudflarePlugin || !hasAppDir) return undefined;
       // The Cloudflare Worker module registry mounts every emitted server
@@ -2657,6 +2723,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
+  // The dev environments whose runner loads Pages Router pages directly,
+  // by identity: `server.restart()` creates fresh environments, and the old
+  // server keeps running if the restart fails.
+  const pagesDevEnvironments = new WeakSet<object>();
   const serverRuntimeOutputDirs = new Set<string>();
 
   function recordServerEntryLoad(environmentName: string | undefined, id: string): void {
@@ -2698,14 +2768,118 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
+  // The target paths of the app/ files Next.js reads static info for: the
+  // pages and route handlers it discovers outside private folders, and the
+  // layouts above a page. Rebuilt whenever the route scan is, which skips
+  // symlinked directories, so the walk does too.
+  let appEntryTargets: {
+    routes: Awaited<ReturnType<typeof appRouter>>;
+    targets: Set<string>;
+  } | null = null;
+  const getAppEntryTargets = async (): Promise<Set<string>> => {
+    const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+    if (appEntryTargets?.routes === routes) return appEntryTargets.targets;
+    const targets = new Set<string>();
+    // Returns whether `dir` holds a page.
+    const walk = (dir: string): boolean => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      let hasPage = false;
+      const layouts: string[] = [];
+      for (const entry of entries) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!entry.name.startsWith("_") && walk(file)) hasPage = true;
+        } else if (fileMatcher.isAppRouterRoute(file)) {
+          targets.add(canonicalizePageTransformPath(file));
+        } else if (fileMatcher.isAppRouterPage(file)) {
+          hasPage = true;
+          targets.add(canonicalizePageTransformPath(file));
+        } else if (fileMatcher.isAppLayoutFile(file)) {
+          layouts.push(file);
+        }
+      }
+      if (hasPage) {
+        for (const layout of layouts) targets.add(canonicalizePageTransformPath(layout));
+      }
+      return hasPage;
+    };
+    walk(appDir);
+    appEntryTargets = { routes, targets };
+    return targets;
+  };
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
     modulePath === canonicalPagesDir ||
     modulePath.startsWith(`${canonicalPagesDir}/`);
+  const validateAppSegmentRevalidateModule = async (
+    code: string,
+    id: string,
+    command: "build" | "serve",
+  ): Promise<void> => {
+    if (!hasAppDir) return;
+    const modulePath = stripViteModuleQuery(id);
+    const check = command === "build" ? "build" : "dev";
+    if (isAppSegmentConfigFile(appDir, modulePath, fileMatcher)) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      return;
+    }
+    // A `default` file is a segment only where the route graph renders it as
+    // a fallback, as on Next's `__DEFAULT__` branches.
+    if (fileMatcher.isAppDefaultFile(modulePath)) {
+      const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+      if (
+        collectAppDefaultSegmentPaths(routes, (filePath) =>
+          fileMatcher.isAppDefaultFile(filePath),
+        ).has(modulePath)
+      ) {
+        validateAppSegmentRevalidate(code, appDir, modulePath, check);
+      }
+      return;
+    }
+    // Next re-exports a dynamic metadata route's config (sitemap.ts,
+    // robots.ts, icon.tsx, ...) into an App Route, so it's checked too.
+    // `robots` and `manifest` are metadata routes only directly under `app/`,
+    // as in Next's isMetadataRouteFile(), not inside a route group or slot.
+    const metadataRoute = scanMetadataFiles(appDir, fileMatcher.extensions).find(
+      (route) =>
+        route.isDynamic &&
+        route.filePath === modulePath &&
+        (METADATA_FILE_MAP[route.type]?.nestable !== false || path.dirname(modulePath) === appDir),
+    );
+    if (metadataRoute) {
+      validateAppSegmentRevalidate(code, appDir, modulePath, check, metadataRoute.servedUrl);
+    }
+  };
+
   const isApiPage = (canonicalId: string): boolean => {
     const relativePath = fileMatcher.stripExtension(canonicalId.slice(canonicalPagesDir.length));
     return relativePath === "/api" || relativePath.startsWith("/api/");
+  };
+  /**
+   * Canonical paths of the pages the Pages Router serves (not API routes) and
+   * its root `_app`, `_document` and `_error`: the modules Next.js compiles in
+   * the client layer for `assert_client_graph`. A symlinked page is listed by
+   * its real path, which is its module id.
+   */
+  const getPagesClientRoots = async (): Promise<ReadonlySet<string>> => {
+    if (!hasPagesDir) return new Set();
+    const routes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
+    const roots = new Set<string>();
+    for (const route of routes) {
+      if (route.pattern === "/api" || route.pattern.startsWith("/api/")) continue;
+      roots.add(toSlash(route.filePath));
+    }
+    for (const name of ["_app", "_document", "_error"]) {
+      const filePath = findFileWithExts(pagesDir, name, fileMatcher);
+      if (filePath) roots.add(toSlash(filePath));
+    }
+    return roots;
   };
   // Shim alias map — populated in config(), used by resolveId() for .js variants
   let nextShimMap: Record<string, string> = {};
@@ -2817,6 +2991,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const autoRsc = options.rsc !== false;
   const earlyRoot = earlyViteCliInvocation?.root ?? process.cwd();
   const earlyBaseDir = path.resolve(earlyRoot, options.appDir ?? ".");
+  // One Next.js SWC compiler for styled-jsx and `compiler.emotion`.
+  const nextSwcLoader = createNextSwcLoader(earlyBaseDir, {
+    getTsconfigPath: () => nextConfig?.typescript.tsconfigPath,
+  });
+  const emotionPluginOptions = {
+    loader: nextSwcLoader,
+    getEmotion: () => nextConfig?.emotion,
+    getTranspilePackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+  };
   const earlyAppDirExists =
     !options.disableAppRouter &&
     (fs.existsSync(path.join(earlyBaseDir, "app")) ||
@@ -2836,6 +3019,30 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // consistent resolution.
   let resolvedRscPath: string | null = null;
   let rscPluginModulePromise: Promise<typeof import("@vitejs/plugin-rsc")> | null = null;
+  // vinext's plugins for every browser worker bundle: Vite's web workers and
+  // vinext's service workers. Next.js compiles both with the client module
+  // options. `mainConfig` is the client config, for service worker builds,
+  // which run outside Vite's worker pipeline.
+  const workerBundlePlugins = (mainConfig?: ResolvedConfig): PluginOption[] => [
+    createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
+    createWorkerServerOnlyImportsPlugin(),
+    createClientGraphServerApisPlugin({
+      getAppDir: () => (hasAppDir ? canonicalize(appDir) : null),
+      worker: true,
+    }),
+    ...(rscPluginModulePromise && resolvedRscPath
+      ? [
+          createWorkerUseServerPlugins({
+            rscPluginModule: rscPluginModulePromise,
+            rscPluginPath: resolvedRscPath,
+            mainConfig,
+          }),
+        ]
+      : []),
+  ];
+  // The app's own `worker.plugins`, which service worker builds apply like
+  // Vite's web worker bundles do.
+  let appWorkerPlugins: (() => PluginOption[]) | undefined;
   // Prefer the user's project graph so vinext shares the app's Vite/plugin
   // instances. In source/workspace development, test fixtures may not declare
   // peer deps explicitly, so fall back to vinext's own install location.
@@ -2879,6 +3086,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           cacheRuntime: pathToFileURL(resolveShimModulePath(shimsDir, "cache-callable-runtime"))
             .href,
           getEncryptionKey: () => serverActionsEncryptionKey,
+          hasPagesRouter: () => hasPagesDir,
         });
         const useServerIndex = plugins.findIndex((plugin) => plugin.name === "rsc:use-server");
         if (useServerIndex === -1) {
@@ -2898,6 +3106,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       projectRoot: earlyBaseDir,
       cacheRuntime: pathToFileURL(resolveShimModulePath(shimsDir, "cache-callable-runtime")).href,
       allowMissingRsc: true,
+      hasPagesRouter: () => hasPagesDir,
     });
   }
 
@@ -3051,12 +3260,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return mdxDelegatePromise;
   }
 
+  // `turbopack.rules` and the `webpack()` callback's `module.rules` loaders,
+  // through one loader runner — see src/plugins/webpack-loaders.ts. The
+  // getters guard `nextConfig`, which unit harnesses call hooks without.
+  const webpackLoadersPlugin = createWebpackLoadersPlugin({
+    getRoot: () => root,
+    getTurbopackRules: () => nextConfig?.turbopackRules ?? [],
+    getWebpackRules: () => nextConfig?.webpackLoaderRules ?? { client: [], server: [] },
+    getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+    // A `type: "asset"` module's file is emitted like a static image import's.
+    onAsset: (id, file) => staticImageImportsByModule.set(id, new Set([file])),
+  });
+
   const mdxProxyPlugin: Plugin = {
     name: "vinext:mdx",
     enforce: "pre",
     transform: {
       filter: { id: { include: /\.mdx$/i, exclude: /\?/ } },
       async handler(code, id, options) {
+        // A loader rule already made this module a script.
+        if (webpackLoadersPlugin.api.retypedModule(this.environment, id)) return null;
         const delegate = mdxDelegate ?? (await ensureMdxDelegate("on-demand"));
         if (delegate?.transform) {
           const hook = delegate.transform;
@@ -3277,11 +3500,40 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       rscBuildIdentity,
       rscCompatibilityId,
       skipHybridPagesBundle: hasCloudflarePlugin,
+      // Next.js names root server entries after their file
+      // (outputFileTracing* route keys, standalone output).
+      traceRootEntries: [
+        ...(instrumentationPath ? ["instrumentation"] : []),
+        ...(middlewarePath ? [isProxyFile(middlewarePath) ? "proxy" : "middleware"] : []),
+      ],
     }),
   });
 
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
+    // Like Next's SWC lint_codemod_comments transform (webpack and Turbopack),
+    // an unresolved `@next-codemod-error` comment in app code (including
+    // `transpilePackages`) fails the build and shows as an error in dev.
+    // Listed first among vinext's transforms, with a hook-level `order:
+    // "pre"` (which Vite runs before other pre transforms), so it reads the
+    // original source.
+    {
+      name: "vinext:lint-codemod-comments",
+      enforce: "pre",
+      transform: {
+        order: "pre",
+        filter: {
+          id: { include: CODEMOD_COMMENT_MODULE_ID_RE, exclude: CODEMOD_COMMENT_EXCLUDED_ID_RE },
+          code: CODEMOD_ERROR_COMMENT_RE,
+        },
+        handler(code, id) {
+          if (isForeignNodeModule(id, nextConfig?.turbopackTranspilePackages ?? [])) return null;
+          const error = findCodemodCommentError(code, id);
+          if (error) this.error(error.message, error.start);
+          return null;
+        },
+      },
+    },
     {
       // The main config hook runs early (enforce: "pre") and derives the
       // default output directories from the `build.outDir` it sees then. A
@@ -3507,10 +3759,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       load: () => loadNextTsconfigForRoot?.() ?? null,
       pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
     }),
-    createStyledJsxPlugin(earlyBaseDir),
+    // `compiler.emotion` runs before styled-jsx: a module that uses both goes
+    // through Next.js's SWC transform once, with both transforms.
+    createEmotionPlugin(emotionPluginOptions),
+    createStyledJsxPlugin(earlyBaseDir, { loader: nextSwcLoader }),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,
+    // Post-ordered, so it sees MDX compiled to JavaScript by either vinext's
+    // MDX plugin or the app's own.
+    createEmotionMdxPlugin(emotionPluginOptions),
     // Next.js compiles project files with the project's Babel config when
     // one exists. This runs before vinext:jsx-in-js and vite:oxc, which can't
     // parse syntax such as Flow (cloudflare/vinext#1506).
@@ -3781,6 +4039,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       >),
 
       async config(config, env) {
+        // Vite still accepts the legacy array form and wraps it the same way.
+        const workerPlugins: unknown = config.worker?.plugins;
+        appWorkerPlugins =
+          typeof workerPlugins === "function"
+            ? (workerPlugins as () => PluginOption[])
+            : Array.isArray(workerPlugins)
+              ? () => workerPlugins as PluginOption[]
+              : undefined;
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
         buildEmptyOutDir =
@@ -3915,6 +4181,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesDir = path.join(baseDir, "pages");
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
+        canonicalAppDir = canonicalize(appDir);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -3955,6 +4222,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           nextConfig = await resolveNextConfig(rawConfig, root, {
             dev: env?.command === "serve" && env?.isPreview !== true,
+            configSource: options.nextConfig ? "vinext({ nextConfig })" : undefined,
           });
           // The dev server matches redirects, rewrites and headers in this
           // process. Compile their sources now, like the generated entries
@@ -4187,13 +4455,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_ROUTER_BASEPATH"] = JSON.stringify(nextConfig.basePath);
         // Let shared client shims compile out Pages-only behavior in pure App
         // Router builds while retaining it for Pages and hybrid applications.
-        defines["process.env.__VINEXT_HAS_PAGES_ROUTER"] = JSON.stringify(String(hasPagesDir));
+        // An App Router build whose pages/ has no page-extension files (e.g.
+        // only Markdown content) serves no Pages routes, so it counts as pure
+        // App Router. Dev keeps the directory check because page files can be
+        // added without a restart. Client rewrites also keep it: the hybrid
+        // owner check sends external and server-evaluated rewrites to a
+        // document load instead of an RSC fetch or prefetch.
+        const hasClientRewrites =
+          nextConfig.rewrites.beforeFiles.length > 0 ||
+          nextConfig.rewrites.afterFiles.length > 0 ||
+          nextConfig.rewrites.fallback.length > 0;
+        const hasPagesRouter =
+          hasPagesDir &&
+          (env?.command !== "build" ||
+            !hasAppDir ||
+            hasClientRewrites ||
+            (await hasPagesRouterFiles(pagesDir, fileMatcher)));
+        defines["process.env.__VINEXT_HAS_PAGES_ROUTER"] = JSON.stringify(String(hasPagesRouter));
         defines["process.env.__VINEXT_HAS_CLIENT_REWRITES"] = JSON.stringify(
-          String(
-            nextConfig.rewrites.beforeFiles.length > 0 ||
-              nextConfig.rewrites.afterFiles.length > 0 ||
-              nextConfig.rewrites.fallback.length > 0,
-          ),
+          String(hasClientRewrites),
         );
         defines["process.env.__VINEXT_HAS_CONFIG_HEADERS"] = JSON.stringify(
           String(nextConfig.headers.length > 0),
@@ -4671,7 +4951,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ...(nextConfig?.turbopackTranspilePackages ?? []),
           ...(nextConfig?.optimizePackageImports ?? []),
         ];
-        pagesBundledPackages = new Set(serverTranspilePackages);
+        // Optimized barrels stay bundled even where other dependencies are
+        // external, so their imports can still be rewritten.
+        const optimizedPackageNames = getOptimizedPackageNames(nextConfig?.optimizePackageImports);
+        pagesBundledPackages = new Set([...serverTranspilePackages, ...optimizedPackageNames]);
         const openTelemetryPackages = findOpenTelemetryPackages(root);
         registerNodeOpenTelemetryLoader =
           env.command === "build" &&
@@ -4696,6 +4979,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           openTelemetryPackages,
         );
         resolvedServerExternalPackages = nextServerExternal;
+        // Under `ssr.external: true`, RSC bundles every optimized barrel so a
+        // rewrite can stop at its "use client" leaves, including the subpath
+        // barrels of SUBPATH_OPTIMIZE_PACKAGES. SSR bundles only the packages
+        // the user listed: a default-list package bundled there would still
+        // import its other dependencies as externals, which Node may not load.
+        const bundledServerPackages = (names: readonly string[]): string[] => [
+          ...PATCHED_SERVER_PACKAGES,
+          ...names.filter((name) => !nextServerExternal.includes(name)),
+        ];
+        const rscBundledPackages = bundledServerPackages([
+          ...optimizedPackageNames,
+          ...SUBPATH_OPTIMIZE_PACKAGES,
+        ]);
+        const ssrBundledPackages = bundledServerPackages(
+          getOptimizedPackageNames(nextConfig?.optimizePackageImports, { includeDefaults: false }),
+        );
         const userServerExternalPackages = [...(nextConfig?.serverExternalPackages ?? [])];
         // React is externalized from the SSR build by default, like every
         // other server external, but `transpilePackages` opts a package back
@@ -4955,18 +5254,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // Vite's config merge appends this factory to both current
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
-            plugins: () => [
-              createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
-              createWorkerServerOnlyImportsPlugin(),
-              ...(rscPluginModulePromise && resolvedRscPath
-                ? [
-                    createWorkerUseServerPlugins({
-                      rscPluginModule: rscPluginModulePromise,
-                      rscPluginPath: resolvedRscPath,
-                    }),
-                  ]
-                : []),
-            ],
+            plugins: () => workerBundlePlugins(),
           },
           // Let OPTIONS requests pass through Vite's CORS middleware to our
           // route handlers so they can set the Allow header and run user-defined
@@ -5014,7 +5302,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ...(hasCloudflarePlugin || hasNitroPlugin
             ? {}
             : config.ssr?.external === true
-              ? { ssr: { external: true as const, noExternal: [...PATCHED_SERVER_PACKAGES] } }
+              ? { ssr: { external: true as const, noExternal: ssrBundledPackages } }
               : {
                   ssr: {
                     external: [
@@ -5237,12 +5525,29 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 ] as SassPreprocessorOptions["importers"],
               };
 
+              // Tilde CSS imports that user additionalData injects are
+              // rewritten after it runs (it is prepended inside Sass, past the
+              // vinext:sass-tilde-css-imports transform). Wrapping baseOpts'
+              // additionalData composes with the CSS url() asset wrapper above.
+              // The syntax picks indented parsing for `.sass` string data.
+              const withTildeCssImports = (syntax: "scss" | "sass"): SassPreprocessorOptions =>
+                userAdditionalData && baseOpts.additionalData
+                  ? {
+                      ...baseOpts,
+                      additionalData: wrapSassTildeAdditionalData(
+                        baseOpts.additionalData,
+                        root,
+                        syntax,
+                      ),
+                    }
+                  : baseOpts;
+
               return {
                 // Apply the same options to both `.scss` and `.sass` entry
                 // points. Next.js's sass-loader rule matches /\.s[ca]ss$/,
                 // so a single `sassOptions` block covers both syntaxes there.
-                scss: baseOpts,
-                sass: baseOpts,
+                scss: withTildeCssImports("scss"),
+                sass: withTildeCssImports("sass"),
               };
             })(),
             ...cssModulesOverride,
@@ -5515,9 +5820,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       // ESM loader. Matches Next.js behavior of bundling everything.
                       // Packages in `external` above take precedence per Vite rules.
                       // When user sets `ssr.external: true`, only packages vinext
-                      // must patch stay in the transform pipeline.
-                      noExternal:
-                        userSsrExternal === true ? [...PATCHED_SERVER_PACKAGES] : (true as const),
+                      // must patch and optimized barrels stay in the pipeline.
+                      noExternal: userSsrExternal === true ? rscBundledPackages : (true as const),
                     },
                   }),
               optimizeDeps: {
@@ -5576,9 +5880,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       // so non-JS imports (CSS, images) don't hit Node's native
                       // ESM loader. Matches Next.js behavior of bundling everything.
                       // When user sets `ssr.external: true`, only packages vinext
-                      // must patch stay in the transform pipeline.
-                      noExternal:
-                        userSsrExternal === true ? [...PATCHED_SERVER_PACKAGES] : (true as const),
+                      // must patch and optimized barrels stay in the pipeline.
+                      noExternal: userSsrExternal === true ? ssrBundledPackages : (true as const),
                     },
                   }),
               optimizeDeps: {
@@ -5955,12 +6258,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // longer brings ipaddr.js with it. noDiscovery only opts out of the
             // App Router defaults.
             const optionalIncludes = isClient
-              ? hasAppDir && optimizerActive
-                ? [
-                    ...(optimizer.noDiscovery ? [] : APP_CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE),
-                    ...CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE,
-                  ]
-                : []
+              ? [
+                  ...(hasAppDir && optimizerActive
+                    ? [
+                        ...(optimizer.noDiscovery ? [] : APP_CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE),
+                        ...CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE,
+                      ]
+                    : []),
+                  // Only the generated private-next-instrumentation-client
+                  // module, which the optimizer never crawls, imports a bare
+                  // inject, so the first request would discover it late,
+                  // re-optimize and reload.
+                  ...(optimizer.noDiscovery
+                    ? []
+                    : nextConfig.instrumentationClientInject.filter(
+                        (spec) => isPackageInjectSpecifier(spec) && !isExcludedShim(spec),
+                      )),
+                ]
               : !hasAppDir && hasCloudflarePlugin && hasPagesDir
                 ? PAGES_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE
                 : [];
@@ -6607,6 +6921,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           ) {
             recordServerEntryLoad(this.environment?.name, id);
             const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+            // Next.js 16.4.6 fails a non-leaf slot without a default only under
+            // loose route matching; strict matching prunes those routes instead.
+            if (nextConfig?.strictRouteMatching === false) {
+              assertParallelRouteDefaults(routes, appDir, fileMatcher);
+            }
             const metaRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
             const hasServerActions = await resolveHasServerActions(this.environment.config);
             // Check for global-error.tsx at app root
@@ -6620,6 +6939,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               ? findFileWithExts(appDir, "global-not-found", fileMatcher)
               : null;
             const appNotFoundPath = findFileWithExts(appDir, "not-found", fileMatcher);
+            // A route reveals app/layout, except in an app with no App page,
+            // whose route miss still renders app/not-found in it.
+            const appLayoutPath = findFileWithExts(appDir, "layout", fileMatcher);
             if (id !== RESOLVED_APP_REQUEST_ENTRY) {
               rscActionOwnerRoutes =
                 this.environment.config.command === "build" && hasServerActions ? routes : null;
@@ -6628,12 +6950,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 globalNotFoundPath,
                 // Without app/layout, every 404 without a matched route renders
                 // app/not-found, which no route may list.
-                appDirectoryNotFoundPath(routes, appNotFoundPath),
+                appDirectoryNotFoundPath(routes, appNotFoundPath, appLayoutPath),
                 // With app/layout, a route miss at any URL renders it and its
                 // not-found, as Next.js's /_not-found entry does, so their
                 // actions run there instead of being forwarded to a route.
                 // With global-not-found, route misses render that instead.
-                ...(nextConfig?.globalNotFound ? [] : appLayoutRouteMissFiles(routes)),
+                ...(nextConfig?.globalNotFound
+                  ? []
+                  : appLayoutRouteMissFiles(routes, { appLayoutPath, appNotFoundPath })),
               ].filter((path): path is string => path !== null);
               clientReferenceRoutes = this.environment.config.command === "build" ? routes : null;
               fontOwnerRoutes = routes;
@@ -6648,7 +6972,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 ...rootBoundaryFiles(routes),
               ];
               clientReferenceRoutelessFiles = [
-                ...rootBoundaryRouteFiles(routes, appNotFoundPath),
+                ...rootBoundaryRouteFiles(routes, appNotFoundPath, appLayoutPath),
                 ...(globalNotFoundPath ? [globalNotFoundPath] : []),
               ];
             }
@@ -6686,6 +7010,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize,
                 inlineCss: nextConfig?.inlineCss,
                 globalNotFound: nextConfig?.globalNotFound,
+                explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
                 cacheComponents: nextConfig?.cacheComponents,
                 readMdxEsm:
                   !nextConfig?.cacheComponents &&
@@ -6726,6 +7051,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       ),
                 globalNotFoundPath,
                 appNotFoundPath,
+                appLayoutPath,
                 draftModeSecret,
                 prerenderSecret,
                 // Dev-only, and never emitted into a client-environment copy.
@@ -7571,6 +7897,7 @@ export const loadServerActionClient = ${
         isVirtualEntryFacade(id, VIRTUAL_APP_BROWSER_ENTRY) ||
         isVirtualEntryFacade(id, VIRTUAL_CLIENT_ENTRY),
     ),
+    createSassTildeCssImportPlugin(),
     // Stub node:async_hooks in client builds — see src/plugins/async-hooks-stub.ts
     asyncHooksStubPlugin,
     // Mark ESM required from dev-transformed CJS as `__esModule`, like the
@@ -7605,6 +7932,7 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
+    webpackLoadersPlugin,
     {
       name: "vinext:injected-instrumentation",
       enforce: "pre",
@@ -7866,13 +8194,17 @@ export const loadServerActionClient = ${
           devPageRouteDataKinds.set(filePath, dataKind);
           return dataKind;
         }
+        // Selected up front, before SSR warmup can transform pages there, so
+        // vinext:validate-client-graph-server-apis knows this environment
+        // loads Pages Router pages without an importer.
+        const pagesEnvironment =
+          server.environments["ssr"] ??
+          Object.values(server.environments).find((e) => e !== server.environments["rsc"]) ??
+          Object.values(server.environments)[0];
+        pagesDevEnvironments.add(pagesEnvironment);
         function getPagesRunner() {
           if (!pagesRunner) {
-            const env =
-              server.environments["ssr"] ??
-              Object.values(server.environments).find((e) => e !== server.environments["rsc"]) ??
-              Object.values(server.environments)[0];
-            pagesRunner = createDirectRunner(env);
+            pagesRunner = createDirectRunner(pagesEnvironment);
           }
           return pagesRunner;
         }
@@ -8872,9 +9204,10 @@ export const loadServerActionClient = ${
                   // path, not the raw _next/data URL.
                   req.url = routeUrl;
                 } else {
-                  // Stale buildId or malformed path. Return a JSON 404 here
-                  // (matching the prod-server path) so clients hard-navigate
-                  // instead of trying to parse Vite's HTML 404 as JSON.
+                  // Stale buildId or malformed path. Answer with a JSON 404
+                  // after middleware (matching the prod-server path), which
+                  // Next.js runs for it either way, so clients hard-navigate
+                  // instead of parsing Vite's HTML 404 as JSON.
                   // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
                   // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
                   const deploymentId =
@@ -8883,11 +9216,6 @@ export const loadServerActionClient = ${
                     "Content-Type": "application/json",
                   };
                   if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
-                  if (!nextConfig?.skipProxyUrlNormalize) {
-                    res.writeHead(404, notFoundHeaders);
-                    res.end("{}");
-                    return;
-                  }
                   isDataReq = true;
                   dataNotFoundResponse = new Response("{}", {
                     status: 404,
@@ -8987,6 +9315,7 @@ export const loadServerActionClient = ${
                         opts.isStaleDataRequest,
                         nextConfig?.skipTrailingSlashRedirect,
                         opts.restoreLocaleRootTrailingSlash,
+                        nextConfig?.skipProxyUrlNormalize === true,
                       );
 
                       // Forward middleware context to the RSC entry so it can
@@ -9231,6 +9560,7 @@ export const loadServerActionClient = ${
                 const flushStagedHeaders = () => {
                   forEachStagedHeader((key, value) => res.appendHeader(key, value));
                 };
+                const { middlewareSetCookies } = pipelineResult;
 
                 // Apply post-middleware request headers to req.headers so the
                 // SSR/API handler sees middleware-modified cookies/headers.
@@ -9303,6 +9633,7 @@ export const loadServerActionClient = ${
                       allowedRevalidateHeaderKeys: nextConfig?.allowedRevalidateHeaderKeys,
                       trailingSlash: nextConfig?.trailingSlash,
                       skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect,
+                      middlewareSetCookies,
                       requestPathname: originalUrlHadBasePath
                         ? restoreBasePath(routeUrl.split("?")[0], bp)
                         : routeUrl.split("?")[0],
@@ -9446,7 +9777,11 @@ export const loadServerActionClient = ${
                           url: req.url,
                         }
                       : undefined;
+                  // Like Next.js, keep middleware cookies when getServerSideProps
+                  // replaces Set-Cookie on the shared response. Patch after the
+                  // flush: appendHeader() goes through setHeader().
                   flushStagedHeaders();
+                  patchSetHeaderWithCookieSupport(res, middlewareSetCookies);
                   flushRequestHeaders();
                   if (pipelineResult.middlewareStatus !== undefined) {
                     req.__vinextMiddlewareStatus = pipelineResult.middlewareStatus;
@@ -9530,6 +9865,7 @@ export const loadServerActionClient = ${
             // workerd. Do not create a second Node-side request root here.
             if (hasCloudflarePlugin) return next();
 
+            const receivedAt = getRequestReceivedTime();
             await pagesInstrumentationReady;
             const traceHeaders = new Headers();
             for (const [name, value] of Object.entries(req.headers)) {
@@ -9569,6 +9905,7 @@ export const loadServerActionClient = ${
               });
 
             return traceFrameworkRequest({
+              receivedAt,
               callback: () => handlePagesRequest(req, res, continueRequest),
               getStatus: () => res.statusCode,
               headers: traceHeaders,
@@ -9603,6 +9940,39 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Next.js rejects an invalid segment `revalidate` while collecting page
+    // data in `next build` and while rendering in dev. Static values are
+    // checked here, so both a build and the dev server report them. Scripts
+    // are read before other transforms; MDX pages after an MDX plugin
+    // (vinext's own or the user's) has compiled them.
+    {
+      name: "vinext:validate-app-segment-revalidate",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: [VIRTUAL_MODULE_ID_RE, MDX_MODULE_ID_RE] },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+          return null;
+        },
+      },
+    },
+    {
+      name: "vinext:validate-app-segment-revalidate-mdx",
+      transform: {
+        order: "post",
+        filter: {
+          id: { include: MDX_MODULE_ID_RE, exclude: VIRTUAL_MODULE_ID_RE },
+          code: REVALIDATE_EXPORT_CANDIDATE_RE,
+        },
+        async handler(code, id) {
+          await validateAppSegmentRevalidateModule(code, id, this.environment.config.command);
+          return null;
+        },
+      },
+    },
     // Next.js rejects `export * from "..."` when compiling Pages Router files
     // for the client. API routes have no client compilation, so they are
     // excluded here along with virtual and non-page modules.
@@ -9625,6 +9995,45 @@ export const loadServerActionClient = ${
           if (!fileMatcher.isPageFile(canonicalId)) return null;
           if (isApiPage(canonicalId)) return null;
           validatePageExports(code);
+          return null;
+        },
+      },
+    },
+    // Next.js rejects metadata and generateStaticParams exports from App
+    // Router page, layout and route files marked "use client".
+    // Runs before @vitejs/plugin-rsc replaces such a module with client
+    // references in the rsc environment, which loads every one of them.
+    {
+      name: "vinext:validate-app-client-entry-exports",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: VIRTUAL_MODULE_ID_RE },
+          code: /use client/,
+        },
+        async handler(code, id) {
+          if (this.environment?.name !== "rsc" || !hasAppDir) return null;
+          if (!APP_CLIENT_ENTRY_EXPORT_CANDIDATE_RE.test(code)) return null;
+          const canonicalId = canonicalizePageTransformPath(stripViteModuleQuery(id));
+          const inAppDir = isPathInside(canonicalAppDir, canonicalId);
+          if (!inAppDir && canonicalId.includes("/node_modules/")) return null;
+          // Vite loads a file symlinked into app/ by its target path. Next.js
+          // reads static info by the path in app/, for its route entries, but
+          // checks metadata in any page, layout or route module it compiles,
+          // by the target's file name. A page or route module in app/ compiles
+          // when imported, and a layout only above a page.
+          const staticInfo = (await getAppEntryTargets()).has(canonicalId);
+          const metadata = staticInfo
+            ? fileMatcher.isAppRouterPage(canonicalId) || fileMatcher.isAppLayoutFile(canonicalId)
+            : inAppDir && fileMatcher.isAppRouterPage(canonicalId);
+          if (!metadata && !staticInfo) return null;
+          // Earlier transforms (JSX in `.js` files) may have reformatted the
+          // code.
+          let source = code;
+          try {
+            source = fs.readFileSync(canonicalId, "utf8");
+          } catch {}
+          validateAppClientEntryExports(code, canonicalId, source, { metadata, staticInfo });
           return null;
         },
       },
@@ -9715,13 +10124,25 @@ export const loadServerActionClient = ${
           },
           code: "server-only",
         },
-        handler(code) {
+        handler(code, id) {
           if (this.environment?.name !== "client" || !hasAppDir) return null;
           // @vitejs/plugin-rsc replaces a "use server" module in the client
           // graph with server reference proxies, so its server-only imports
           // never reach the browser. Pages-only builds have no such transform,
           // which is why they are guarded at resolution above instead.
           if (getLeadingReactDirective(code) === "use server") return null;
+          // vinext:use-cache-callable does the same for "use cache" modules
+          // outside node_modules. Next.js skips both directives too
+          // (react_server_components.rs, `directive != UseServer && != UseCache`
+          // before `assert_client_graph`). Classify them exactly as the cache
+          // transform does.
+          if (!NODE_MODULES_PATH_RE.test(id) && code.includes("use cache")) {
+            try {
+              if (findModuleUseCacheDirective(parseProgram(code))) return null;
+            } catch {
+              // Unparsable code or an invalid cache directive is not proxied.
+            }
+          }
           if (!hasServerOnlyMarkerImport(code)) return null;
 
           throw new Error(
@@ -9730,6 +10151,35 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Match Next.js' compile error for request and cache APIs imported by
+    // client-layer modules: those under a "use client" boundary and Pages
+    // Router pages (`assert_client_graph` in react_server_components.rs). Runs
+    // after the Pages data-export transform for the same reason as the
+    // server-only check above.
+    createClientGraphServerApisPlugin({
+      getAppDir: () => (hasAppDir ? canonicalize(appDir) : null),
+      getPagesPages: getPagesClientRoots,
+      pagesEntryIds: [RESOLVED_SERVER_ENTRY, RESOLVED_PAGES_RESPONSE_ENTRY],
+      isPagesDevEnvironment: (environment) => pagesDevEnvironments.has(environment),
+    }),
+    // Like next build and next dev (webpack and Turbopack), a Sass file
+    // compiled when no Sass implementation Vite can load (`sass-embedded` or
+    // `sass`) is installed fails with Next's install message rather than
+    // Vite's preprocessor error.
+    (() => {
+      const sassInstalled = createSassInstallGate(() => isSassInstalled(root));
+      return {
+        name: "vinext:sass-install-check",
+        enforce: "pre",
+        transform: {
+          filter: { id: { include: SASS_MODULE_ID_RE, exclude: SASS_MODULE_EXCLUDED_ID_RE } },
+          async handler(_code, id) {
+            if (await sassInstalled()) return null;
+            this.error(sassNotInstalledMessage(root, stripViteModuleQuery(id)));
+          },
+        },
+      } satisfies Plugin;
+    })(),
     // Strip console.* calls from the client bundle when compiler.removeConsole
     // is enabled in next.config. Inspired by Next.js's SWC remove_console transform.
     // NOTE: Next.js applies this to both client and server (set in
@@ -9955,6 +10405,7 @@ export const loadServerActionClient = ${
         };
       },
     },
+    createDevWorkerImageImportsPlugin(),
     // Local image import transform:
     // When a source file imports a local image (e.g., `import hero from './hero.jpg'`),
     // this plugin transforms the default import to a StaticImageData object with
@@ -10004,7 +10455,22 @@ export const loadServerActionClient = ${
           const imagePath = id.replace("\0vinext-image-url:", "");
           this.addWatchFile(imagePath);
           if (this.environment.config.command === "serve") {
-            return `import url from ${JSON.stringify(imagePath + "?url")}; export default url;`;
+            // Never a data URL: Next serves every static image import and
+            // `type: "asset"` module as a file, in dev as in the build (Vite
+            // would inline a small SVG). Vite adds no HMR timestamp to a
+            // `?no-inline` URL, so the content hash versions it, as Next's
+            // hashed media names do. The deployment suffix is Next's
+            // `NEXT_CLIENT_ASSET_SUFFIX`, as the build adds it.
+            const version = createHash("sha256")
+              .update(fs.readFileSync(imagePath))
+              .digest("hex")
+              .slice(0, 8);
+            const deploymentId = nextConfig?.deploymentId;
+            const suffix = `v=${version}${deploymentId ? `&dpl=${deploymentId}` : ""}`;
+            return (
+              `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
+              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(suffix)};`
+            );
           }
 
           const asset = createStaticImageAsset(imagePath);
@@ -10133,6 +10599,10 @@ export const loadServerActionClient = ${
             const absImagePath = toSlash(resolvedImage.split("?", 1)[0]);
 
             if (!fs.existsSync(absImagePath)) continue;
+            // A loader rule (or a `turbopack.rules` module type) produces this
+            // module instead: Turbopack matches its loader rules before its
+            // static image rules.
+            if (webpackLoadersPlugin.api.ruleApplies(this.environment, absImagePath, id)) continue;
             imageImports.add(absImagePath);
 
             // Replace the single import with two:
@@ -10242,16 +10712,24 @@ export const loadServerActionClient = ${
     // for packages listed in optimizePackageImports or DEFAULT_OPTIMIZE_PACKAGES.
     // This prevents Vite from eagerly evaluating barrel re-exports that call
     // React.createContext() in RSC environments where createContext doesn't exist.
-    createOptimizeImportsPlugin(
-      () => nextConfig,
-      () => root,
-    ),
+    createOptimizeImportsPlugin(() => nextConfig),
     // next/dynamic preload metadata:
     // Mirrors Next.js's react-loadable transform by recording which resolved
     // module IDs belong to each dynamic() boundary. The runtime resolves those
     // IDs through Vite's build manifest so it can emit boundary-scoped preload
     // hints with the request CSP nonce.
     createDynamicPreloadMetadataPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
+    // Fail the build on TypeScript in a dependency outside transpilePackages,
+    // like next build — see src/plugins/foreign-typescript.ts
+    createForeignTypeScriptPlugin({
+      getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+      // webpack's SWC loader also compiles optimizePackageImports packages,
+      // Next's defaults included.
+      getOptimizedPackages: () => getOptimizedPackageNames(nextConfig?.optimizePackageImports),
+      getServerExternalPackages: () => resolvedServerExternalPackages,
+      getTurbopackRuleGlobs: () => nextConfig?.turbopackRuleGlobs ?? [],
+      hasCustomWebpackConfig: () => nextConfig?.customWebpackConfig ?? false,
+    }),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
     // Expand Webpack's build-time `require.context(...)` into a static module
@@ -10496,6 +10974,24 @@ export const loadServerActionClient = ${
             : "node";
           if (!nextConfig) return;
           if (!hasAppDir && !hasPagesDir) return;
+
+          // Nitro's static handler serves compiled service workers in a build.
+          // Give them Next.js's headers through a route rule (as Nitro does for
+          // its own public asset cache headers): revalidated on every use, and
+          // allowed to register at `basePath`, above their own directory. In
+          // dev, vinext's middleware serves them with these headers itself.
+          if (!nitro.options.dev) {
+            const serviceWorkerRoute = `/${serviceWorkerOutputDir(nextConfig.basePath)}**`;
+            const routeRules = (nitro.options.routeRules ??= {});
+            routeRules[serviceWorkerRoute] = {
+              ...routeRules[serviceWorkerRoute],
+              headers: {
+                ...routeRules[serviceWorkerRoute]?.headers,
+                "cache-control": SERVICE_WORKER_CACHE_CONTROL,
+                "service-worker-allowed": serviceWorkerAllowedHeader(nextConfig.basePath),
+              },
+            };
+          }
 
           // Saves each request's raw target before h3 can rewrite req.url. The
           // dev server checks the raw target itself.
@@ -11009,6 +11505,17 @@ export const loadServerActionClient = ${
           // Without this, Cloudflare serves them with max-age=0 which forces
           // unnecessary revalidation on every page load.
           const headersPath = path.join(clientDir, "_headers");
+          // Service workers keep a stable URL across builds, so like Next.js
+          // they are revalidated on every use instead of cached immutably, and
+          // register at `basePath` (above their own directory), which needs
+          // `Service-Worker-Allowed`. The rule follows every other one, so its
+          // `!` detach drops a broader rule's Cache-Control. A user `_headers`
+          // gets it appended, as registration fails without it.
+          const serviceWorkerRule = fs.existsSync(
+            path.join(clientDir, serviceWorkerOutputDir(nextConfig.basePath)),
+          )
+            ? serviceWorkerHeadersRule(nextConfig.basePath)
+            : "";
           if (!fs.existsSync(headersPath)) {
             const assetsDir = envConfig.build?.assetsDir ?? ASSET_PREFIX_URL_DIR;
             const headersContent = [
@@ -11018,7 +11525,11 @@ export const loadServerActionClient = ${
               "",
             ].join("\n");
             fs.mkdirSync(clientDir, { recursive: true });
-            fs.writeFileSync(headersPath, headersContent);
+            fs.writeFileSync(headersPath, headersContent + serviceWorkerRule);
+          } else if (serviceWorkerRule) {
+            const userHeaders = fs.readFileSync(headersPath, "utf8");
+            const merged = appendHeadersRule(userHeaders, serviceWorkerRule);
+            if (merged !== userHeaders) fs.writeFileSync(headersPath, merged);
           }
 
           // Keep Vite build metadata (the `.vite/` manifests) out of the
@@ -11036,6 +11547,15 @@ export const loadServerActionClient = ${
     // Handle `import x from '*.wasm?module'` — see
     // src/plugins/wasm-module-import.ts. Fixes #1351.
     createWasmModuleImportPlugin(),
+    // `navigator.serviceWorker.register(new URL(..., import.meta.url))` —
+    // see src/plugins/service-worker.ts.
+    createServiceWorkerPlugin({
+      getBasePath: () => nextConfig?.basePath ?? "",
+      getWorkerPlugins: (mainConfig) => [
+        ...(appWorkerPlugins?.() ?? []),
+        ...workerBundlePlugins(mainConfig),
+      ],
+    }),
     // `with { type: "json" }` on extensionless targets — see
     // src/plugins/json-import-attributes.ts (cloudflare/vinext#3757).
     createJsonImportAttributesPlugin(),

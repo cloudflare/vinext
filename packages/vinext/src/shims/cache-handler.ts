@@ -58,7 +58,8 @@ export type CachedAppPageValue = {
   headers: Record<string, string | string[]> | undefined;
   postponed: string | undefined;
   /**
-   * Set by a read-only adapter whose entries are build-time prerenders. A
+   * Set on a build-time prerender: by a read-only adapter whose entries are
+   * prerenders, and by the startup seed from the build's prerendered output. A
    * prerender that reads the query is skipped as dynamic, so such an entry
    * serves every query without a render observation, as Next.js serves its
    * static output.
@@ -335,7 +336,13 @@ export class MemoryCacheHandler implements CacheHandler {
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
-    for (const tag of readStringArrayField(ctx, "softTags")) {
+    // Like Next.js's IncrementalCache (`combinedTags = [...ctx.tags,
+    // ...ctx.softTags]` in incremental-cache/index.ts), a fetch read's own
+    // tags count whatever the entry carries: another fetch of the same URL
+    // may have stored it under different tags, and revalidating this fetch's
+    // tag must still miss it.
+    const fetchTags = ctx?.kind === "FETCH" ? readStringArrayField(ctx, "tags") : [];
+    for (const tag of [...readStringArrayField(ctx, "softTags"), ...fetchTags]) {
       if (this.isTagExpired(tag, entry.lastModified, now)) return null;
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }

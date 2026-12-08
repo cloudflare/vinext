@@ -8,6 +8,7 @@ import {
 } from "./app-router-scroll-state.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { decodeHashFragment } from "./hash-scroll.js";
+import { ElementsContext } from "./slot.js";
 
 const AppRouterScrollCommitContext = React.createContext<number | null>(null);
 const reactDomInternalsKey = "__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE";
@@ -125,6 +126,8 @@ function scrollToRouteContent(elements: readonly HTMLElement[]): void {
   }
 }
 
+const NO_ELEMENT = Symbol("vinext.scroll-target.no-element");
+
 // The inner component must stay a class: findDOMNode() needs a mounted
 // class instance to locate the first DOM node rendered by the children
 // without introducing a wrapper element. The outer AppRouterScrollTarget
@@ -133,10 +136,34 @@ function scrollToRouteContent(elements: readonly HTMLElement[]): void {
 export class AppRouterScrollTargetInner extends React.Component<{
   children: React.ReactNode;
   commitId: number | null;
+  /**
+   * The element of the slot this target wraps. A commit that keeps the
+   * previous element (a slot the payload left out) didn't render that
+   * segment, so it can't take the navigation's scroll: Next.js 16.4.6 gives
+   * every segment a ScrollHandler, and only segments the navigation rendered
+   * carry a scrollRef (packages/next/src/client/components/layout-router.tsx).
+   */
+  element?: unknown;
 }> {
   scheduledCommitId: number | null = null;
+  trackedCommitId: number | null = null;
+  trackedElement: unknown = NO_ELEMENT;
+  rendersNewElement = true;
+
+  trackElement() {
+    if (!("element" in this.props)) return;
+    const { commitId, element } = this.props;
+    if (commitId !== this.trackedCommitId) {
+      this.trackedCommitId = commitId;
+      this.rendersNewElement = element !== this.trackedElement;
+    } else if (element !== this.trackedElement) {
+      this.rendersNewElement = true;
+    }
+    this.trackedElement = element;
+  }
 
   schedulePotentialScroll = () => {
+    this.trackElement();
     const commitId = this.props.commitId;
     this.scheduledCommitId = commitId;
     queueMicrotask(() => {
@@ -162,6 +189,10 @@ export class AppRouterScrollTargetInner extends React.Component<{
         return;
       }
     }
+
+    // Leave the scroll to a segment this navigation rendered. A hash target
+    // above is the document's, so a retained segment may still scroll to it.
+    if (!this.rendersNewElement) return;
 
     if (intent.parallelSlotOwned) {
       // An intercepted route changed a parallel slot and left this segment as
@@ -221,7 +252,22 @@ export function AppRouterScrollCommitProvider({
   );
 }
 
-export function AppRouterScrollTarget({ children }: { children: React.ReactNode }) {
+export function AppRouterScrollTarget({
+  children,
+  slotId,
+}: {
+  children: React.ReactNode;
+  /** The slot whose element this target wraps. */
+  slotId?: string;
+}) {
   const commitId = React.useContext(AppRouterScrollCommitContext);
-  return <AppRouterScrollTargetInner commitId={commitId}>{children}</AppRouterScrollTargetInner>;
+  const elements = React.useContext(ElementsContext);
+  if (slotId === undefined) {
+    return <AppRouterScrollTargetInner commitId={commitId}>{children}</AppRouterScrollTargetInner>;
+  }
+  return (
+    <AppRouterScrollTargetInner commitId={commitId} element={elements[slotId]}>
+      {children}
+    </AppRouterScrollTargetInner>
+  );
 }

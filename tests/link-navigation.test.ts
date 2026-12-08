@@ -1723,12 +1723,16 @@ async function renderIsolatedLink(options: {
     const anchor = { href: options.href } as HTMLAnchorElement;
     capturedAnchorProps.ref?.(anchor);
 
-    for (const effect of effects) {
-      effect();
-    }
+    const cleanups = effects.map((effect) => effect());
+    // Runs the first Link's effect cleanups, as unmounting it would.
+    const unmount = (): void => {
+      for (const cleanup of cleanups.reverse()) cleanup?.();
+    };
 
     // Mounts one more Link from the same module instance and runs its effects.
-    const mountAnotherLink = (href: string): void => {
+    const mountAnotherLink = (
+      href: string,
+    ): { anchor: HTMLAnchorElement; anchorProps?: CapturedAnchorProps; unmount(): void } => {
       const firstEffect = effects.length;
       capturedAnchorProps = undefined;
       ReactDOMServer.renderToString(
@@ -1736,10 +1740,16 @@ async function renderIsolatedLink(options: {
       );
       // The render above reassigns capturedAnchorProps through captureAnchor.
       const anotherAnchorProps = capturedAnchorProps as CapturedAnchorProps | undefined;
-      anotherAnchorProps?.ref?.({ href } as HTMLAnchorElement);
-      for (const effect of effects.slice(firstEffect)) {
-        effect();
-      }
+      const anotherAnchor = { href } as HTMLAnchorElement;
+      anotherAnchorProps?.ref?.(anotherAnchor);
+      const anotherCleanups = effects.slice(firstEffect).map((effect) => effect());
+      return {
+        anchor: anotherAnchor,
+        anchorProps: anotherAnchorProps,
+        unmount: () => {
+          for (const cleanup of anotherCleanups.reverse()) cleanup?.();
+        },
+      };
     };
 
     return {
@@ -1750,6 +1760,7 @@ async function renderIsolatedLink(options: {
       navigate,
       pagePrefetchLinks,
       restoreNodeEnv,
+      unmount,
     };
   } catch (error) {
     restoreNodeEnv();
@@ -1991,6 +2002,165 @@ describe("Link prefetch scheduling", () => {
       expect(result.fetch).not.toHaveBeenCalled();
     } finally {
       result.restoreNodeEnv();
+    }
+  });
+
+  it("drops a hover prefetch held by the revalidation cooldown once its Link leaves", async () => {
+    // Next.js cancels the Link's intent task when it leaves or unmounts
+    // (cancelPrefetchTask in client/components/links.ts), so a task the
+    // cooldown holds is never sent.
+    for (const leaves of [true, false]) {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/viewport-prefetch-target",
+        nodeEnv: "production",
+      });
+      // The viewport prefetch fails, so the hover makes its own request.
+      result.fetch.mockRejectedValueOnce(new Error("offline"));
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        await waitForFetchCalls(result.fetch, 1);
+        await flushPrefetchTasks();
+
+        const { startAppPrefetchRevalidationCooldown } =
+          await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+        startAppPrefetchRevalidationCooldown();
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(1);
+
+        if (leaves) observer.dispatchIntersectingEntry(result.anchor, false);
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(leaves ? 1 : 2);
+      } finally {
+        result.restoreNodeEnv();
+      }
+    }
+  });
+
+  it("drops a held hover prefetch when its Link unmounts without an IntersectionObserver", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+    });
+
+    try {
+      const { startAppPrefetchRevalidationCooldown } =
+        await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+      startAppPrefetchRevalidationCooldown();
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+      expect(result.fetch).not.toHaveBeenCalled();
+
+      result.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await flushPrefetchTasks();
+      expect(result.fetch).not.toHaveBeenCalled();
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it.each([
+    { replacement: "enters before the cooldown ends", probes: true },
+    { replacement: "enters after the cooldown ends", probes: true },
+    { replacement: "leaves while its prefetch is set up", probes: false },
+  ] as const)(
+    "shares a held rewrite alias probe with a replacement Link that $replacement",
+    async ({ replacement, probes }) => {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/intent-prefetch-target",
+        nodeEnv: "production",
+        props: { prefetch: true },
+        windowOverrides: {
+          __VINEXT_CLIENT_REWRITES__: {
+            beforeFiles: [
+              { source: "/intent-prefetch-target", destination: "/viewport-prefetch-target" },
+            ],
+            afterFiles: [],
+            fallback: [],
+          },
+        },
+      });
+      const methodOf = (call: unknown[] | undefined) =>
+        (call?.[1] as RequestInit | undefined)?.method ?? "GET";
+
+      try {
+        // The rewrite destination is prefetched (its payload, then its loading
+        // shell), so the source Link only sends a HEAD probe for its own URL.
+        observer.dispatchIntersectingEntry(
+          result.mountAnotherLink("/viewport-prefetch-target").anchor,
+        );
+        await waitForFetchCalls(result.fetch, 2);
+        await flushPrefetchTasks();
+        expect(result.fetch.mock.calls.map(methodOf)).toEqual(["GET", "GET"]);
+
+        const { startAppPrefetchRevalidationCooldown } =
+          await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+        startAppPrefetchRevalidationCooldown();
+        observer.dispatchIntersectingEntry(result.anchor);
+        await flushPrefetchTasks();
+        result.unmount();
+        if (replacement !== "enters after the cooldown ends") {
+          const another = result.mountAnotherLink("/intent-prefetch-target");
+          observer.dispatchIntersectingEntry(another.anchor);
+          if (replacement === "leaves while its prefetch is set up") {
+            // Hovering starts its prefetch now; the viewport one would only
+            // start after it left.
+            another.anchorProps?.onMouseEnter?.({ currentTarget: another.anchor });
+            another.unmount();
+          }
+          await flushPrefetchTasks();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        if (replacement === "enters after the cooldown ends") {
+          // The held probe was dropped with its Link.
+          expect(result.fetch).toHaveBeenCalledTimes(2);
+          observer.dispatchIntersectingEntry(
+            result.mountAnotherLink("/intent-prefetch-target").anchor,
+          );
+        }
+        if (probes) {
+          await waitForFetchCalls(result.fetch, 3);
+          expect(methodOf(result.fetch.mock.calls[2])).toBe("HEAD");
+        }
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(probes ? 3 : 2);
+      } finally {
+        result.restoreNodeEnv();
+      }
+    },
+  );
+
+  it("ignores hover on a Link that isn't visible yet", async () => {
+    // Next.js: rescheduleLinkPrefetch in client/components/links.ts schedules
+    // nothing for an instance that isn't visible, so no request is held by the
+    // revalidation cooldown and sent after the Link has gone.
+    for (const duringCooldown of [false, true]) {
+      stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/viewport-prefetch-target",
+        nodeEnv: "production",
+      });
+
+      try {
+        if (duringCooldown) {
+          const { startAppPrefetchRevalidationCooldown } =
+            await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+          startAppPrefetchRevalidationCooldown();
+        }
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        expect(result.fetch).not.toHaveBeenCalled();
+      } finally {
+        result.restoreNodeEnv();
+      }
     }
   });
 
@@ -3963,7 +4133,7 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
-  it("prefetches root-param routes through a concrete route tree before the page segment", async () => {
+  it("prefetches a root-param route's static shell under its concrete URL", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/segment-cache/vary-params/root-params-segment-prefetch.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/vary-params/root-params-segment-prefetch.test.ts
@@ -3985,46 +4155,83 @@ describe("Link prefetch scheduling", () => {
     });
 
     try {
-      let releaseRouteTree: ((response: Response) => void) | undefined;
-      const routeTreeResponse = new Promise<Response>((resolve) => {
-        releaseRouteTree = resolve;
-      });
-      result.fetch
-        .mockImplementationOnce(() => routeTreeResponse)
-        .mockImplementation(() =>
-          Promise.resolve(createFlightResponse("concrete root-param page")),
-        );
+      result.fetch.mockImplementation(() =>
+        Promise.resolve(createFlightResponse("concrete root-param shell")),
+      );
 
       observer.dispatchIntersectingEntry(result.anchor);
       await waitForFetchCalls(result.fetch, 1);
 
-      const routeTreeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
-      const routeTreeHeaders = routeTreeInit?.headers as Headers | undefined;
-      expect(routeTreeHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(routeTreeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
-
-      releaseRouteTree?.(createFlightResponse(""));
-      await waitForFetchCalls(result.fetch, 2);
-
+      // Like Next.js, which prerenders a shell per root param value, the
+      // prefetch is the page's static shell under its concrete URL, with no
+      // route-tree request first.
       expectCanonicalRscFetchCall(
-        result.fetch.mock.calls[1],
+        result.fetch.mock.calls[0],
         "/root-param/aaa",
         expect.objectContaining({ credentials: "include", priority: "low" }),
       );
-      const pageInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
-      const pageHeaders = pageInit?.headers as Headers | undefined;
-      expect(pageHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(pageHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/__PAGE__");
-      const pageRequestUrl = result.fetch.mock.calls[1]?.[0];
-      expect(typeof pageRequestUrl).toBe("string");
-      expect(pageRequestUrl as string).not.toContain("%5Bvalue%5D");
-
-      const { getPrefetchCache } =
-        await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const navigationEntry = Array.from(getPrefetchCache().values()).find(
-        (entry) => entry.prefetchKind === "navigation",
+      const shellInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const shellHeaders = shellInit?.headers as Headers | undefined;
+      expect(shellHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
       );
-      expect(navigationEntry?.cacheForNavigation).toBe(true);
+      expect(shellHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
+      const shellRequestUrl = result.fetch.mock.calls[0]?.[0];
+      expect(typeof shellRequestUrl).toBe("string");
+      expect(shellRequestUrl as string).not.toContain("%5Bvalue%5D");
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("never makes a navigation wait on a route-tree-gated Link prefetch during the cooldown", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/root-param/aaa",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: true,
+            patternParts: ["root-param", ":value"],
+            isDynamic: true,
+            hasRootParams: true,
+          },
+        ],
+      },
+    });
+
+    try {
+      let releaseRouteTree: ((response: Response) => void) | undefined;
+      result.fetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            releaseRouteTree = resolve;
+          }),
+      );
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      const { consumePrefetchResponseForNavigation, getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const [cacheKey] = Array.from(getPrefetchCache().entries()).find(
+        ([, entry]) => entry.prefetchKind === "navigation",
+      )!;
+      const { startAppPrefetchRevalidationCooldown } =
+        await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+      startAppPrefetchRevalidationCooldown();
+      // The payload stage will be held, so the navigation fetches its own
+      // response instead of waiting out the cooldown.
+      const consumed = await Promise.race([
+        consumePrefetchResponseForNavigation(cacheKey, null, null),
+        new Promise((resolve) => setTimeout(() => resolve("waited"), 100)),
+      ]);
+      expect(consumed).toBeNull();
+
+      releaseRouteTree?.(createFlightResponse(""));
+      await new Promise((resolve) => setTimeout(resolve, 350));
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();

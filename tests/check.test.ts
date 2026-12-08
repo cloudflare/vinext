@@ -52,11 +52,11 @@ describe("scanImports", () => {
   });
 
   it("detects partial imports", () => {
-    writeFile("app/page.tsx", `import { useOffline } from "next/offline";`);
+    writeFile("app/page.tsx", `import getConfig from "next/config";`);
 
     const items = scanImports(tmpDir);
     expect(items).toHaveLength(1);
-    expect(items[0].name).toBe("next/offline");
+    expect(items[0].name).toBe("next/config");
     expect(items[0].status).toBe("partial");
   });
 
@@ -228,7 +228,7 @@ describe("scanImports", () => {
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
       import { useAmp } from "next/amp";
     `,
     );
@@ -929,7 +929,7 @@ describe("analyzeConfig", () => {
         reactCompiler: true,
         modularizeImports: {},
         typedRoutes: true,
-        compiler: { relay: { src: "./" }, styledComponents: true, emotion: true },
+        compiler: { relay: { src: "./" }, styledComponents: true },
         experimental: { dynamicIO: true, reactCompiler: true },
       };`,
     );
@@ -946,7 +946,6 @@ describe("analyzeConfig", () => {
     expect(status("modularizeImports")).toBe("partial");
     expect(status("typedRoutes")).toBe("supported");
     expect(status("compiler.styledComponents")).toBe("partial");
-    expect(status("compiler.emotion")).toBe("partial");
     // A parent object without its own entry is not reported.
     expect(status("compiler")).toBeUndefined();
   });
@@ -967,9 +966,10 @@ describe("analyzeConfig", () => {
         reactMaxHeadersLength: 1000,
         turbopack: { resolveAlias: {} },
         instrumentationClientInject: ["./lib/rum.ts"],
-        compiler: { removeConsole: true, define: {} },
+        compiler: { removeConsole: true, define: {}, emotion: true },
         experimental: {
           cacheLife: {},
+          emotion: true,
           optimizePackageImports: ["my-lib"],
           staleTimes: { dynamic: 30 },
           turbo: { resolveAlias: {} },
@@ -987,6 +987,8 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
+    expect(status("compiler.emotion")).toBe("supported");
+    expect(status("experimental.emotion")).toBe("supported");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");
@@ -2170,12 +2172,12 @@ describe("runCheck", () => {
   });
 
   it("calculates score correctly — partial items count 50%", () => {
-    // 1 supported import (next/link) + 1 partial import (next/offline) + no-config (supported) + 2 conventions (App Router + 1 page)
+    // 1 supported import (next/link) + 1 partial import (next/config) + no-config (supported) + 2 conventions (App Router + 1 page)
     writeFile(
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
     `,
     );
 
@@ -2250,7 +2252,7 @@ describe("formatReport", () => {
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
     `,
     );
     writeFile(
@@ -2293,7 +2295,7 @@ describe("formatReport", () => {
 
   // ViewTransition is fully supported now, so a partial import stands in.
   it("lists affected files under partial items", () => {
-    writeFile("components/Status.tsx", `import { useOffline } from "next/offline";`);
+    writeFile("components/Status.tsx", `import getConfig from "next/config";`);
     writeFile("app/page.tsx", `export default function Home() { return <div/>; }`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
@@ -2301,19 +2303,19 @@ describe("formatReport", () => {
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("next/offline");
+    expect(report).toContain("next/config");
     expect(report).toContain("components/Status.tsx");
   });
 
   it("shows partial support section when there are partial items", () => {
-    writeFile("app/page.tsx", `import { useOffline } from "next/offline";`);
+    writeFile("app/page.tsx", `import getConfig from "next/config";`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
     const result = runCheck(tmpDir);
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("next/offline");
+    expect(report).toContain("next/config");
   });
 
   it("does not show issues section when everything is supported", () => {

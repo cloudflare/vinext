@@ -907,19 +907,21 @@ export function createSSRHandler(
 
     if (!match) {
       if (isDataReq) {
-        // Middleware data misses use Next.js's soft-miss protocol so the
-        // client router can distinguish them from stale-build deployment skew.
-        // Without middleware, preserve the JSON 404 hard-navigation response.
-        // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
+        // A JSON 404 makes the client router hard-navigate. As in Next.js
+        // router-server.ts, a middleware app's miss also names the requested
+        // path. Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
         // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
         const deploymentId = process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
-        const notFoundHeaders: Record<string, string> = { "Content-Type": "application/json" };
+        const notFoundHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        };
         if (hasMiddleware) {
           notFoundHeaders["x-nextjs-matched-path"] =
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
-        res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
+        res.writeHead(404, notFoundHeaders);
         res.end("{}");
         return;
       }
@@ -1022,18 +1024,18 @@ export function createSSRHandler(
           }
         }
 
-        // Match Next.js loadComponents: resolve the page, _app, and _document
-        // beneath one findPageComponents span before data methods run. Next.js
-        // evaluates _document, then _app, then the page
-        // (test/e2e/app-document-import-order).
+        // Match Next.js loadComponents: resolve _document, _app, and the page,
+        // in that order so their module side effects do too
+        // (test/e2e/app-document-import-order), beneath one findPageComponents
+        // span before data methods run.
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-            const docModule = docFilePath
-              ? ((await runner.import(docFilePath)) as Record<string, unknown>)
-              : null;
             const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+            const [docModule, appModule] = await importRootModules(
+              runner,
+              findRouteFileWithExts(pagesDir, "_document", matcher),
+              appFilePath,
+            );
             const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
@@ -1245,6 +1247,8 @@ export function createSSRHandler(
             // fallback shell. The matching data request performs the real GSP
             // render independently.
             isFallbackRender = true;
+            // Next.js still marks the fallback shell as a getStaticProps render.
+            renderProps.__N_SSG = true;
             if (isFallbackRender && typeof routerShim.setSSRContext === "function") {
               routerShim.setSSRContext({
                 pathname: patternToNextFormat(route.pattern),
@@ -1515,6 +1519,8 @@ export function createSSRHandler(
           if (await loadAppInitialProps()) {
             return;
           }
+          // Next.js render.tsx marks every getStaticProps render's props.
+          renderProps = { ...renderProps, __N_SSG: true };
 
           const result = await tracePagesData("getStaticProps", route.pattern, () =>
             pageModule.getStaticProps!(context),
@@ -2040,6 +2046,39 @@ export function createSSRHandler(
 }
 
 /**
+ * Import `_document`, then `_app`. Next.js's loadComponents runs both
+ * `requirePage` calls in one Promise.all, and each synchronously requires its
+ * module, so `_app` has finished evaluating even when `_document` throws, and
+ * the `_document` error is the one reported. The runner's imports are async,
+ * so import them one after the other and rethrow the `_document` error once
+ * `_app` has settled. The caller loads the page only after both succeed.
+ */
+async function importRootModules(
+  runner: Parameters<typeof importModule>[0],
+  docFilePath: string | null,
+  appFilePath: string | null,
+  // oxlint-disable-next-line typescript/no-explicit-any
+): Promise<[Record<string, any> | null, Record<string, any> | null]> {
+  let docFailure: { error: unknown } | null = null;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let docModule: Record<string, any> | null = null;
+  try {
+    docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+  } catch (error) {
+    docFailure = { error };
+  }
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let appModule: Record<string, any> | null;
+  try {
+    appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+  } catch (error) {
+    throw docFailure ? docFailure.error : error;
+  }
+  if (docFailure) throw docFailure.error;
+  return [docModule, appModule];
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -2097,10 +2136,12 @@ async function renderErrorPage(
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
           // _document, then _app, then the page, as Next.js evaluates them.
-          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-          const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
           const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
+          const [docModule, appModule] = await importRootModules(
+            runner,
+            findRouteFileWithExts(pagesDir, "_document", matcher),
+            appAssetPath,
+          );
           const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
@@ -2246,6 +2287,7 @@ async function renderErrorPage(
       } else {
         renderProps = { pageProps: errorProps };
       }
+      if (typeof errorModule.getStaticProps === "function") renderProps.__N_SSG = true;
 
       // Also load any dynamic() a module imported during data fetching.
       if (typeof dynamicShim.flushPreloads === "function") {

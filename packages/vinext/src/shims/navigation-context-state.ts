@@ -200,13 +200,16 @@ export function registerServerInsertedHTMLCallback(callback: () => unknown): voi
   getInsertedHTMLCallbacks().push(callback);
 }
 
-function renderInsertedHTMLCallbacks(clear: boolean): unknown[] {
+function renderInsertedHTMLCallbacks<T>(
+  clear: boolean,
+  mapResult: (result: unknown, callback: () => unknown) => T,
+): T[] {
   const callbacks = getInsertedHTMLCallbacks();
-  const results: unknown[] = [];
+  const results: T[] = [];
   for (const callback of callbacks) {
     try {
       const result = callback();
-      if (result != null) results.push(result);
+      if (result != null) results.push(mapResult(result, callback));
     } catch {
       // One style registry must not suppress output from the others.
     }
@@ -216,11 +219,23 @@ function renderInsertedHTMLCallbacks(clear: boolean): unknown[] {
 }
 
 export function flushServerInsertedHTML(): unknown[] {
-  return renderInsertedHTMLCallbacks(true);
+  return renderInsertedHTMLCallbacks(true, (result) => result);
 }
 
 export function renderServerInsertedHTML(): unknown[] {
-  return renderInsertedHTMLCallbacks(false);
+  return renderInsertedHTMLCallbacks(false, (result) => result);
+}
+
+/**
+ * Like renderServerInsertedHTML, but pairs each result with the callback that
+ * returned it, so a caller can tell one registry's repeated output apart from
+ * new output (see the prerender dedupe in app-ssr-entry.ts).
+ */
+export function renderServerInsertedHTMLEntries(): Array<{
+  element: unknown;
+  callback: () => unknown;
+}> {
+  return renderInsertedHTMLCallbacks(false, (element, callback) => ({ element, callback }));
 }
 
 export function clearServerInsertedHTML(): void {

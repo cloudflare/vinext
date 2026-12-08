@@ -500,6 +500,12 @@ describe("App Router route sorting (additional)", () => {
         path.join(appDir, "dashboard", "page.tsx"),
         "export default function Page() { return null; }",
       );
+      // A slot is a prop of the layout in its own folder (Next.js:
+      // create-component-tree.tsx); without one, the slot never renders.
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
+      );
       await fs.writeFile(
         path.join(appDir, "dashboard", "default.tsx"),
         "export default function Default() { return null; }",
@@ -565,6 +571,12 @@ describe("App Router route sorting (additional)", () => {
       await fs.writeFile(
         path.join(appDir, "dashboard", "page.tsx"),
         "export default function Page() { return null; }",
+      );
+      // A slot is a prop of the layout in its own folder (Next.js:
+      // create-component-tree.tsx); without one, the slot never renders.
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
       );
       await fs.writeFile(
         path.join(appDir, "dashboard", "default.tsx"),
@@ -659,6 +671,16 @@ describe("App Router route sorting (additional)", () => {
         path.join(appDir, "dashboard", "page.tsx"),
         "export default function DashboardPage() { return null; }",
       );
+      // A slot is a prop of the layout in its own folder (Next.js:
+      // create-component-tree.tsx); without one, the slot never renders.
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
+      );
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "settings", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
+      );
       await fs.writeFile(
         path.join(appDir, "dashboard", "default.tsx"),
         "export default function DashboardDefault() { return null; }",
@@ -719,6 +741,16 @@ describe("App Router route sorting (additional)", () => {
       await fs.writeFile(
         path.join(appDir, "dashboard", "page.tsx"),
         "export default function DashboardPage() { return null; }",
+      );
+      // A slot is a prop of the layout in its own folder (Next.js:
+      // create-component-tree.tsx); without one, the slot never renders.
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
+      );
+      await fs.writeFile(
+        path.join(appDir, "dashboard", "settings", "layout.tsx"),
+        "export default function Layout({ children }: { children: React.ReactNode }) { return children; }",
       );
       await fs.writeFile(
         path.join(appDir, "dashboard", "default.tsx"),

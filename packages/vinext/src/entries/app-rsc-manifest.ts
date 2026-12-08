@@ -12,6 +12,7 @@ import {
   interceptLayoutSlotModuleList,
   interceptLayoutSlotModulePaths,
 } from "../routing/app-route-graph.js";
+import { resolveShimRuntimeModule } from "./runtime-entry-module.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
@@ -69,7 +70,37 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
+  /**
+   * Optional `app/layout.tsx` path. A route reveals it otherwise; an app with
+   * no App page has none, but its route miss still renders in that layout.
+   */
+  appLayoutPath?: string | null;
+  /** From experimental.explicitParallelRouteChildren; defaults to `true`, as in Next.js 16.4. */
+  explicitParallelRouteChildren?: boolean;
 };
+
+/**
+ * A slot sub-route whose `children` nothing matches renders Next.js's
+ * built-in parallel route default, which calls notFound(), when that layout
+ * has a `children` slot: always without
+ * `experimental.explicitParallelRouteChildren`, and with it only when ordinary
+ * route content declares `children`. Otherwise the layout has no `children`
+ * slot at all, which the route marks as `omitted`.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function withParallelRouteDefaultChildren(
+  route: AppRoute,
+  explicitParallelRouteChildren: boolean,
+): AppRoute {
+  const childrenSlot = route.childrenSlot;
+  if (route.pagePath || !childrenSlot?.synthetic || childrenSlot.state !== "unmatched") {
+    return route;
+  }
+  if (explicitParallelRouteChildren && !childrenSlot.declared) {
+    return { ...route, childrenSlot: { ...childrenSlot, omitted: true } };
+  }
+  return { ...route, pagePath: resolveShimRuntimeModule("parallel-route-default") };
+}
 
 function findRootBoundaryRoute(routes: readonly AppRoute[]): AppRoute | undefined {
   return (
@@ -84,6 +115,20 @@ function hasAppDirectoryLayout(route: AppRoute): boolean {
 }
 
 /**
+ * `app/layout` when no route reveals it, as in an app with no App page. A
+ * route miss there still renders `app/not-found` in it, as Next.js's
+ * /_not-found page holds the app directory's layout whether or not any page
+ * shares it.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function unrevealedAppLayoutPath(
+  routes: readonly AppRoute[],
+  appLayoutPath: string | null | undefined,
+): string | null {
+  return routes.some(hasAppDirectoryLayout) ? null : (appLayoutPath ?? null);
+}
+
+/**
  * `app/not-found` in an app without `app/layout`. Next.js' /_not-found page
  * renders it in a default layout there, rather than any route group's root
  * layout.
@@ -92,8 +137,10 @@ function hasAppDirectoryLayout(route: AppRoute): boolean {
 export function appDirectoryNotFoundPath(
   routes: readonly AppRoute[],
   appNotFoundPath: string | null | undefined,
+  appLayoutPath?: string | null,
 ): string | null {
-  return routes.some(hasAppDirectoryLayout) ? null : (appNotFoundPath ?? null);
+  if (routes.some(hasAppDirectoryLayout) || appLayoutPath) return null;
+  return appNotFoundPath ?? null;
 }
 
 // With app/layout, Next.js' /_not-found page holds only the app directory's
@@ -144,8 +191,12 @@ export function rootBoundaryFiles(routes: readonly AppRoute[]): string[] {
 export function rootBoundaryRouteFiles(
   routes: readonly AppRoute[],
   appNotFoundPath: string | null | undefined,
+  appLayoutPath?: string | null,
 ): string[] {
-  if (!routes.some(hasAppDirectoryLayout)) return appNotFoundPath ? [appNotFoundPath] : [];
+  if (!routes.some(hasAppDirectoryLayout)) {
+    const layoutPath = unrevealedAppLayoutPath(routes, appLayoutPath);
+    return [...(layoutPath ? [layoutPath] : []), ...(appNotFoundPath ? [appNotFoundPath] : [])];
+  }
   return [...rootRouteLayoutPaths(findRootBoundaryRoute(routes)), ...rootBoundaryFiles(routes)];
 }
 
@@ -157,8 +208,16 @@ export function rootBoundaryRouteFiles(
  * {@link appDirectoryNotFoundPath}.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
  */
-export function appLayoutRouteMissFiles(routes: readonly AppRoute[]): string[] {
-  if (!routes.some(hasAppDirectoryLayout)) return [];
+export function appLayoutRouteMissFiles(
+  routes: readonly AppRoute[],
+  unrevealed?: { appLayoutPath?: string | null; appNotFoundPath?: string | null },
+): string[] {
+  if (!routes.some(hasAppDirectoryLayout)) {
+    const layoutPath = unrevealedAppLayoutPath(routes, unrevealed?.appLayoutPath);
+    if (!layoutPath) return [];
+    const notFoundPath = unrevealed?.appNotFoundPath;
+    return [layoutPath, ...(notFoundPath ? [notFoundPath] : [])];
+  }
   const rootRoute = findRootBoundaryRoute(routes);
   const notFoundPath = rootRouteBoundaryPath(
     rootRoute,
@@ -783,11 +842,15 @@ export function buildAppRscManifestCode(
 ): AppRscManifestCode {
   const imports = createImportAllocator(options.deferEagerImports === true);
   const metadataRoutes = options.metadataRoutes ?? [];
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren !== false;
+  const routes = options.routes.map((route) =>
+    withParallelRouteDefaultChildren(route, explicitParallelRouteChildren),
+  );
 
-  registerRouteModules(options.routes, imports);
-  const routeEntries = buildRouteEntries(options.routes, imports);
+  registerRouteModules(routes, imports);
+  const routeEntries = buildRouteEntries(routes, imports);
 
-  const rootRoute = findRootBoundaryRoute(options.routes);
+  const rootRoute = findRootBoundaryRoute(routes);
   const rootNotFoundPath = rootRouteBoundaryPath(
     rootRoute,
     rootRoute?.notFoundPaths,
@@ -803,16 +866,24 @@ export function buildAppRscManifestCode(
     rootRoute?.unauthorizedPaths,
     rootRoute?.unauthorizedPath,
   );
-  const rootNotFoundVar = rootNotFoundPath ? imports.getImportVar(rootNotFoundPath) : null;
+  // No route reveals app/layout, so app/not-found is its root not-found.
+  const appLayoutPath = unrevealedAppLayoutPath(routes, options.appLayoutPath);
+  const rootNotFoundFile =
+    rootNotFoundPath ?? (appLayoutPath ? (options.appNotFoundPath ?? null) : null);
+  const rootNotFoundVar = rootNotFoundFile ? imports.getImportVar(rootNotFoundFile) : null;
   const rootForbiddenVar = rootForbiddenPath ? imports.getImportVar(rootForbiddenPath) : null;
   const rootUnauthorizedVar = rootUnauthorizedPath
     ? imports.getImportVar(rootUnauthorizedPath)
     : null;
-  const rootLayoutVars = rootRouteLayoutPaths(rootRoute).map((layoutPath) =>
-    imports.getImportVar(layoutPath),
+  const rootLayoutVars = (appLayoutPath ? [appLayoutPath] : rootRouteLayoutPaths(rootRoute)).map(
+    (layoutPath) => imports.getImportVar(layoutPath),
   );
-  const hasAppRootLayout = options.routes.some(hasAppDirectoryLayout);
-  const appNotFoundPath = appDirectoryNotFoundPath(options.routes, options.appNotFoundPath);
+  const hasAppRootLayout = routes.some(hasAppDirectoryLayout) || appLayoutPath !== null;
+  const appNotFoundPath = appDirectoryNotFoundPath(
+    routes,
+    options.appNotFoundPath,
+    options.appLayoutPath,
+  );
   const appNotFoundVar = appNotFoundPath ? imports.getImportVar(appNotFoundPath) : null;
   const globalErrorVar = options.globalErrorPath
     ? imports.getImportVar(options.globalErrorPath)
@@ -829,18 +900,14 @@ export function buildAppRscManifestCode(
     imports.getImportVar(route.filePath);
   }
 
-  const namesByPattern = buildRootParamNamesByPattern(options.routes);
+  const namesByPattern = buildRootParamNamesByPattern(routes);
 
   return {
     imports: imports.imports,
     importInitializers: imports.importInitializers,
     routeEntries,
     metaRouteEntries: createMetadataRouteEntriesSource(metadataRoutes, imports.importMap),
-    generateStaticParamsEntries: buildGenerateStaticParamsEntries(
-      options.routes,
-      imports,
-      namesByPattern,
-    ),
+    generateStaticParamsEntries: buildGenerateStaticParamsEntries(routes, imports, namesByPattern),
     rootParamNameEntries: buildRootParamNameEntries(namesByPattern),
     rootNotFoundVar,
     rootForbiddenVar,

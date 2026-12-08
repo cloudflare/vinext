@@ -21,6 +21,7 @@ export {
   getNavigationContext,
   registerServerInsertedHTMLCallback,
   renderServerInsertedHTML,
+  renderServerInsertedHTMLEntries,
   setNavigationContext,
 } from "./navigation-context-state.js";
 

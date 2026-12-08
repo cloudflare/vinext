@@ -29,6 +29,7 @@ import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
 import { generateRouteTypes } from "./typegen.js";
+import { findWorkersBuildConfig } from "./utils/workers-build-output.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -173,6 +174,33 @@ async function start() {
 
   const port = parsed.port ?? parseInt(process.env.PORT ?? "3000", 10);
   const host = parsed.hostname ?? "0.0.0.0";
+  const outDir = path.resolve(process.cwd(), parsed.outDir ?? "dist");
+
+  // A Cloudflare build is a Worker bundle for workerd, not something the Node
+  // production server can load: its entry is missing from where the server
+  // looks (Pages Router, or a Worker in dist/<worker-name>/), or it is the
+  // Worker's own dist/server/index.js (App Router). Run it the way the
+  // generated `start` script does, with `vite preview`, which
+  // @cloudflare/vite-plugin serves from the built Worker on workerd (#2966).
+  const workerConfig = findWorkersBuildConfig(outDir);
+  if (workerConfig) {
+    console.log(
+      `\n  vinext start  (port ${port}, Cloudflare Workers build ${toSlash(path.relative(process.cwd(), workerConfig))}: running vite preview)\n`,
+    );
+    const cliPath = resolveProjectViteCli(process.cwd());
+    process.argv = [
+      process.execPath,
+      cliPath,
+      "preview",
+      "--port",
+      String(port),
+      "--host",
+      host,
+      ...(parsed.outDir ? ["--outDir", parsed.outDir] : []),
+    ];
+    await import(/* @vite-ignore */ pathToFileURL(cliPath).href);
+    return;
+  }
 
   console.log(`\n  vinext start  (port ${port})\n`);
 
@@ -183,7 +211,7 @@ async function start() {
   await startProdServer({
     port,
     host,
-    outDir: path.resolve(process.cwd(), parsed.outDir ?? "dist"),
+    outDir,
   });
 }
 
@@ -334,6 +362,7 @@ function printHelp(cmd?: string) {
 
   Serves the output from \`vinext build\`. Supports SSR, static files,
   compression, and all middleware.
+  A Cloudflare Workers build is run on workerd with \`vite preview\` instead.
   For output: "standalone", you can also run: node dist/standalone/server.js
   (<build.outDir>/standalone/server.js when Vite's build.outDir is set)
 

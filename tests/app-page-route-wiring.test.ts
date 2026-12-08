@@ -1698,6 +1698,197 @@ describe("app page route wiring helpers", () => {
     ).toBe(true);
   });
 
+  it("wraps a named slot in its owning segment's error boundary", () => {
+    // Next.js passes a segment's error.tsx to the LayoutRouter of each of its
+    // parallel routes, not only `children` (create-component-tree.tsx).
+    function OwnerError() {
+      return createElement("p", null, "owner error");
+    }
+    function AboveOwnerError() {
+      return createElement("p", null, "above owner error");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [{ default: AboveOwnerError }, { default: OwnerError }],
+        errorTreePositions: [0, 1],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "sidebar",
+            ownerTreePosition: 1,
+            page: { default: SlotPage },
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    // Next.js's loader puts a virtual `(__SLOT__)` segment above the slot's
+    // own segments, and the owner's boundary sits in its entry, outside the
+    // slot's entry lists.
+    const spine: string[] = [];
+    findElement(elements[AppElementsWire.encodeSlotId("sidebar", "/")], (element) => {
+      const typeName = getElementTypeName(element.type);
+      if (typeName === "ErrorBoundary") {
+        spine.push(getElementTypeName(element.props.fallback));
+      } else if (typeName === "BfcacheSegmentBoundary") {
+        spine.push("entry");
+      }
+      return false;
+    });
+    expect(spine).toEqual(["OwnerError", "entry"]);
+  });
+
+  it("renders no access fallbacks under a layout without a children slot", () => {
+    // With experimental.explicitParallelRouteChildren, Next.js leaves
+    // `children` out of a named-only layout's loader tree, and a segment's
+    // not-found, forbidden and unauthorized files go to its `children` alone
+    // (create-component-tree.tsx), so none of them renders.
+    function RootNotFound() {
+      return createElement("p", null, "root not found");
+    }
+    function RootForbidden() {
+      return createElement("p", null, "root forbidden");
+    }
+    const buildFallbackIds = (omitted: boolean) =>
+      Object.keys(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { case: "missing" },
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: RootLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["[case]"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["[case]"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/[case]",
+          rootForbiddenModule: { default: RootForbidden },
+          rootNotFoundModule: { default: RootNotFound },
+        }),
+      ).filter((id) => id.startsWith("__vinext_route_fallback:"));
+
+    expect(buildFallbackIds(false)).not.toEqual([]);
+    expect(buildFallbackIds(true)).toEqual([]);
+  });
+
+  it("gives a layout without a children slot no children prop", async () => {
+    // Next.js builds a layout's props from the parallel route keys left in
+    // its loader tree, and explicitParallelRouteChildren leaves `children`
+    // out (create-component-tree.tsx).
+    function ChildrenProbeLayout(props: Record<string, unknown>) {
+      // getSelectedLayoutSegmentPath finds no `children` branch either.
+      const childrenSegments = useSelectedLayoutSegments();
+      return createElement(
+        "div",
+        {
+          "data-children-segments": childrenSegments.join("/"),
+          "data-has-children": String("children" in props),
+        },
+        readNode(props.slot),
+      );
+    }
+    const renderOwner = (omitted: boolean) =>
+      renderRouteDocument(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: {},
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: ChildrenProbeLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["panel"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["panel"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/panel",
+        }),
+        "route:/panel",
+      );
+
+    const withChildren = await renderOwner(false);
+    expect(withChildren).toContain('data-has-children="true"');
+    expect(withChildren).toContain('data-children-segments="panel"');
+    const withoutChildren = await renderOwner(true);
+    expect(withoutChildren).toContain('data-has-children="false"');
+    expect(withoutChildren).toContain('data-children-segments=""');
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
@@ -2340,6 +2531,7 @@ describe("app page route wiring helpers", () => {
     expect(html).not.toContain("Slot page");
   });
 
+  // An intercepting route's slot still renders beside the closest layout.
   it("uses the slot owner position when no layout exists at the loading cutoff", async () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
@@ -2377,11 +2569,126 @@ describe("app page route wiring helpers", () => {
       routePath: "/foo/photo",
       rootNotFoundModule: null,
       renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      slotOverrides: { sidebar: { pageModule: { default: SlotPage } } },
     });
 
     const html = await renderRouteEntry(elements, "route:/foo/photo");
     expect(html.match(/Route loading/g)).toHaveLength(2);
     expect(html).not.toContain("Slot page");
+  });
+
+  // As in Next.js (create-component-tree.tsx), a segment without a layout
+  // renders only its children: app/foo/@sidebar renders nowhere, and the root
+  // layout's own sidebar slot is left to its default.
+  it("drops the slots of a segment without a layout", async () => {
+    const sidebar = (ownerTreePosition: number, label: string) => ({
+      default: null,
+      error: null,
+      layout: null,
+      layoutIndex: 0,
+      loading: null,
+      name: "sidebar",
+      ownerTreePosition,
+      page: {
+        default: (_props: Record<string, unknown>): ReactNode => createElement("p", null, label),
+      },
+      routeSegments: ["photo"],
+    });
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/foo/photo");
+    expect(html).toContain("root sidebar");
+    expect(html).not.toContain("foo sidebar");
+
+    // An override that only gives the slot its own params doesn't fill it.
+    const withParamsOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: { "sidebar@foo/@sidebar": { params: { name: "photo" } } },
+    });
+    const paramsOverrideHtml = await renderRouteEntry(withParamsOverride, "route:/foo/photo");
+    expect(paramsOverrideHtml).toContain("root sidebar");
+    expect(paramsOverrideHtml).not.toContain("foo sidebar");
+
+    // A name-only override is ambiguous when both slots are named sidebar, so
+    // it fills neither and the segment's slot is still dropped.
+    const withNameOnlyOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        sidebar: { pageModule: { default: SlotPage }, props: { label: "ambiguous-override" } },
+      },
+    });
+    const nameOnlyOverrideHtml = await renderRouteEntry(withNameOnlyOverride, "route:/foo/photo");
+    expect(nameOnlyOverrideHtml).toContain("root sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("foo sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("ambiguous-override");
   });
 
   // With PPR, Next.js renders layouts for every production prefetch
@@ -4122,7 +4429,7 @@ describe("app page route wiring helpers", () => {
       }
 
       try {
-        const modalSlotId = AppElementsWire.encodeSlotId("modal", "/");
+        const modalSlotId = AppElementsWire.encodeSlotId("modal", "/[teamID]");
         const buildElements = (teamID: string, catchAll: string) =>
           buildAppPageElements({
             element: createElement(PageProbe),
@@ -4134,7 +4441,7 @@ describe("app page route wiring helpers", () => {
               error: null,
               errors: [null],
               ids: {
-                layouts: ["graph-layout:/"],
+                layouts: ["graph-layout:/", "graph-layout:/[teamID]"],
                 page: "graph-page:/[teamID]/dashboard",
                 rootBoundary: "graph-root:/",
                 route: "graph-route:/[teamID]/dashboard",
@@ -4142,8 +4449,8 @@ describe("app page route wiring helpers", () => {
                 slots: { modal: "graph-slot:modal" },
                 templates: [],
               },
-              layoutTreePositions: [0],
-              layouts: [{ default: RootLayout }],
+              layoutTreePositions: [0, 1],
+              layouts: [{ default: RootLayout }, { default: RootLayout }],
               loading: null,
               notFound: null,
               notFounds: [null],
@@ -4154,7 +4461,7 @@ describe("app page route wiring helpers", () => {
                   error: null,
                   id: modalSlotId,
                   layout: null,
-                  layoutIndex: 0,
+                  layoutIndex: 1,
                   loading: null,
                   name: "modal",
                   ownerTreePosition: 1,
@@ -7360,9 +7667,9 @@ describe("app page route wiring helpers", () => {
       return createElement("div", null, readChildren(props.children));
     }
 
-    // app/loading.tsx, app/foo/template.tsx and a layoutless foo/bar/@sidebar,
-    // which renders as a prop of the root layout: the template wraps only the
-    // children branch, so the slot entry carries the boundary itself. The
+    // app/loading.tsx, app/foo/template.tsx and app/@sidebar/foo/bar/page.tsx,
+    // a prop of the root layout: the template wraps only the children branch,
+    // so the slot entry carries the boundary itself. The
     // template entry doesn't (cloudflare/vinext#3788): the route entry's
     // per-segment boundary around its Slot does, keyed by the child segment.
     const elements = buildAppPageElements({
@@ -7390,9 +7697,9 @@ describe("app page route wiring helpers", () => {
             layoutIndex: 0,
             loading: null,
             name: "sidebar",
-            ownerTreePosition: 2,
+            ownerTreePosition: 0,
             page: { default: SlotPage },
-            routeSegments: [],
+            routeSegments: ["foo", "bar"],
           },
         },
         templateTreePositions: [1],

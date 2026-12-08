@@ -502,7 +502,6 @@ export function resolveAppPageGenerateStaticParamsSources(
 function areStaticParamsAllowed(
   params: AppPageParams,
   staticParams: readonly Record<string, unknown>[],
-  allowMissingValues = false,
   paramKeys: readonly string[] = Object.keys(params),
   optionalCatchAllParamNames: readonly string[] = [],
 ): boolean {
@@ -520,8 +519,12 @@ function areStaticParamsAllowed(
       const value = params[key];
       const staticValue = staticParamSet[key];
 
+      // Next.js builds paths only from combinations that supply every route
+      // param (build/static-paths/app.ts hadAllParamsGenerated), so a
+      // combination missing one never admits a request, even one from a
+      // parallel slot's generator.
       if (!Object.hasOwn(staticParamSet, key)) {
-        return allowMissingValues;
+        return false;
       }
 
       if (value === undefined) {
@@ -673,7 +676,7 @@ function isStaticParamsRowConsistentWithRequest(
   requestParams: AppPageParams,
 ): boolean {
   const sharedKeys = Object.keys(row).filter((key) => requestParams[key] !== undefined);
-  return areStaticParamsAllowed(requestParams, [row], false, sharedKeys);
+  return areStaticParamsAllowed(requestParams, [row], sharedKeys);
 }
 
 function rewritesParentParams(
@@ -922,47 +925,41 @@ export async function checkAppPageDynamicParams(
     independentChains.set(source.independentChain ?? source, chain);
   }
 
-  const isAllowedByParallelRows = (rows: readonly Record<string, unknown>[]) =>
-    areStaticParamsAllowed(
-      options.params,
-      rows,
-      options.requiredParamNames === undefined,
-      options.requiredParamNames,
-      options.optionalCatchAllParamNames,
-    );
-  const independentRowSets: Record<string, unknown>[][] = [];
+  // Next.js walks every parallel branch in the same top-down pass, merging
+  // each generated result into its parent combination, so one branch's rows
+  // are the parent combinations of the next, and only the final combinations
+  // become paths (build/static-paths/app.ts buildAppStaticPaths).
+  let independentRows = chainedStaticParams;
+  let validatedIndependentResults = false;
   for (const sources of independentChains.values()) {
     const result = await generateIndependentStaticParams(
       sources,
-      chainedStaticParams,
+      independentRows,
       options.params,
       rootParams,
     );
     if (!result.validated) continue;
-    independentRowSets.push(result.staticParams);
-    // A miss rejects at once, unless every chain's rows decide whether the
-    // route enforces at all.
-    if (!everyParamNames && !isAllowedByParallelRows(result.staticParams)) {
+    validatedIndependentResults = true;
+    independentRows = result.staticParams;
+  }
+
+  if (validatedIndependentResults) {
+    const rows = independentRows ?? [];
+    // Without every param in every final row, Next.js builds no paths for
+    // the route, and any params render.
+    if (everyParamNames && !rowsHaveEveryParam(rows)) return renderCheck;
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        rows,
+        options.requiredParamNames,
+        options.optionalCatchAllParamNames,
+      )
+    ) {
       return notFoundCheck();
     }
-  }
-  const validatedIndependentResults = independentRowSets.length > 0;
-
-  if (everyParamNames) {
-    // A parallel chain's rows extend the primary chain's. Next.js runs every
-    // slot's generators in one chain, so a param that one chain gives each of
-    // its rows reaches every final row.
-    const rowSets = validatedIndependentResults ? independentRowSets : [chainedStaticParams ?? []];
-    const hasEveryParam =
-      rowSets.some((rows) => rows.length > 0) &&
-      everyParamNames.every((name) =>
-        rowSets.some((rows) => rows.length > 0 && rows.every((row) => Object.hasOwn(row, name))),
-      );
-    if (!hasEveryParam) return renderCheck;
-    // An empty result keeps the rows before it, so only chains with rows
-    // decide the match.
-    const filledRowSets = independentRowSets.filter((rows) => rows.length > 0);
-    if (!filledRowSets.every(isAllowedByParallelRows)) return notFoundCheck();
+  } else if (everyParamNames && !rowsHaveEveryParam(chainedStaticParams ?? [])) {
+    return renderCheck;
   }
 
   if (options.requiredParamNames && !validatedIndependentResults) {
@@ -979,9 +976,10 @@ export async function checkAppPageDynamicParams(
     }
   }
 
-  // vinext checks each parallel route slot's chain on its own, where Next.js
-  // runs every slot's generators in one chain, so it can't show that a route
-  // with a slot generator has every param, and never stores one.
+  // The slot chains above run with the request's params rather than every
+  // parent's, so they can't show that every parent's rows have every param:
+  // a route with a slot generator never reports generatesEveryParam, and is
+  // never stored.
   return renderCheck;
 }
 
@@ -1046,7 +1044,7 @@ export async function resolveAppPageGeneratedStaticParamsFor(
     options.memo,
   );
   return staticParams.filter((staticParamSet) =>
-    areStaticParamsAllowed(options.params, [staticParamSet], false, options.paramNames),
+    areStaticParamsAllowed(options.params, [staticParamSet], options.paramNames),
   );
 }
 
@@ -1062,7 +1060,6 @@ export function isAppPageParamsGenerated(
   return areStaticParamsAllowed(
     params,
     staticParams,
-    false,
     routeParamNames.paramNames,
     routeParamNames.optionalCatchAllParamNames,
   );
@@ -1074,7 +1071,7 @@ export function hasGeneratedStaticParamsFor(
   staticParams: readonly Record<string, unknown>[],
   paramNames: readonly string[],
 ): boolean {
-  return areStaticParamsAllowed(params, staticParams, false, paramNames);
+  return areStaticParamsAllowed(params, staticParams, paramNames);
 }
 
 /**
@@ -1125,30 +1122,35 @@ async function matchGeneratedStaticParams(
     independentChains.set(source.independentChain ?? source, chain);
   }
 
+  // As in checkAppPageDynamicParams, each parallel branch's rows are the
+  // parent combinations of the next, and only the final ones are matched.
   let isGenerated = true;
   let validatedIndependentResults = false;
+  let independentRows = chainedStaticParams;
   for (const sources of independentChains.values()) {
     const result = await generateIndependentStaticParams(
       sources,
-      chainedStaticParams,
+      independentRows,
       options.params,
       toGenerateStaticParamsRootParams(options),
     );
-    collectedStaticParams?.push(...result.staticParams);
     if (result.validated) {
       validatedIndependentResults = true;
-      if (
-        !areStaticParamsAllowed(
-          options.params,
-          result.staticParams,
-          options.requiredParamNames === undefined,
-          options.routeParamNames?.paramNames ?? options.requiredParamNames,
-          options.routeParamNames?.optionalCatchAllParamNames ?? options.optionalCatchAllParamNames,
-        )
-      ) {
-        if (!collectedStaticParams) return false;
-        isGenerated = false;
-      }
+      independentRows = result.staticParams;
+    }
+  }
+  if (validatedIndependentResults) {
+    collectedStaticParams?.push(...(independentRows ?? []));
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        independentRows ?? [],
+        options.routeParamNames?.paramNames ?? options.requiredParamNames,
+        options.routeParamNames?.optionalCatchAllParamNames ?? options.optionalCatchAllParamNames,
+      )
+    ) {
+      if (!collectedStaticParams) return false;
+      isGenerated = false;
     }
   }
 
@@ -1165,7 +1167,6 @@ async function matchGeneratedStaticParams(
       !areStaticParamsAllowed(
         options.params,
         chainedStaticParams,
-        false,
         options.routeParamNames?.paramNames,
         options.routeParamNames?.optionalCatchAllParamNames,
       )

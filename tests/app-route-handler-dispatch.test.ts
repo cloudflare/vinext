@@ -44,6 +44,7 @@ import {
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
 import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
+import { hasRouteHandlerCachePolicyHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
@@ -632,45 +633,69 @@ describe("app route handler dispatch", () => {
     expect(didClearRequestContext).toBe(true);
   });
 
-  it("keeps route-identity-divergent handlers out of origin and CDN caches", async () => {
-    const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
-    const isrSet = vi.fn();
-    const handlerSpy = vi.fn(
-      () =>
-        new Response("encoded catch-all", {
-          headers: { "Cache-Control": "public, s-maxage=3600" },
-        }),
-    );
+  describe("route-identity-divergent handlers", () => {
+    const dispatchDivergent = (handler: () => Response) => {
+      const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
+      const isrSet = vi.fn();
+      const response = dispatchAppRouteHandler({
+        bypassSharedCache: true,
+        cleanPathname: "/api/about",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        isrGet,
+        isrRouteKey: (pathname) => `route:${pathname}`,
+        isrSet,
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: { slug: ["about"] },
+        request: new Request("https://example.com/api/%61bout"),
+        route: {
+          pattern: "/api/:slug+",
+          routeHandler: { GET: handler, revalidate: 3600 },
+          routeSegments: ["api", "[...slug]"],
+        },
+        scheduleBackgroundRegeneration() {},
+        searchParams: new URLSearchParams(),
+      });
+      return { isrGet, isrSet, response };
+    };
 
-    const response = await dispatchAppRouteHandler({
-      bypassSharedCache: true,
-      cleanPathname: "/api/about",
-      clearRequestContext() {},
-      draftModeSecret: "test-draft-secret",
-      i18n: null,
-      isDevelopment: false,
-      isProduction: true,
-      isrGet,
-      isrRouteKey: (pathname) => `route:${pathname}`,
-      isrSet,
-      middlewareContext: { headers: null, status: null },
-      middlewareRequestHeaders: null,
-      params: { slug: ["about"] },
-      request: new Request("https://example.com/api/%61bout"),
-      route: {
-        pattern: "/api/:slug+",
-        routeHandler: { GET: handlerSpy, revalidate: 3600 },
-        routeSegments: ["api", "[...slug]"],
-      },
-      scheduleBackgroundRegeneration() {},
-      searchParams: new URLSearchParams(),
+    it("keeps a handler without its own policy out of origin and CDN caches", async () => {
+      const handlerSpy = vi.fn(() => new Response("encoded catch-all"));
+      const { isrGet, isrSet, response } = dispatchDivergent(handlerSpy);
+      const resolved = await response;
+
+      expect(isrGet).not.toHaveBeenCalled();
+      expect(isrSet).not.toHaveBeenCalled();
+      expect(handlerSpy).toHaveBeenCalledOnce();
+      // Not the route's revalidate policy: shared caches would store it under another identity.
+      expect(resolved.headers.get("Cache-Control")).toContain("no-store");
+      expect(hasRouteHandlerCachePolicyHeaders(resolved.headers)).toBe(false);
+      await expect(resolved.text()).resolves.toBe("encoded catch-all");
     });
 
-    expect(isrGet).not.toHaveBeenCalled();
-    expect(isrSet).not.toHaveBeenCalled();
-    expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
-    await expect(response.text()).resolves.toBe("encoded catch-all");
+    // Like Next.js, whose app-route template (build/templates/app-route.ts)
+    // sends a non-ISR response's headers unchanged: the handler's own policy
+    // reaches the client, and only vinext's ISR cache stays bypassed
+    // (cloudflare/vinext#4745).
+    it.each(["public, max-age=31536000, immutable", "public, s-maxage=3600"])(
+      "sends the handler's own %s unchanged without touching the ISR cache",
+      async (handlerValue) => {
+        const { isrGet, isrSet, response } = dispatchDivergent(
+          () => new Response("encoded catch-all", { headers: { "Cache-Control": handlerValue } }),
+        );
+        const resolved = await response;
+
+        expect(isrGet).not.toHaveBeenCalled();
+        expect(isrSet).not.toHaveBeenCalled();
+        expect(resolved.headers.get("Cache-Control")).toBe(handlerValue);
+        expect(hasRouteHandlerCachePolicyHeaders(resolved.headers)).toBe(true);
+        await expect(resolved.text()).resolves.toBe("encoded catch-all");
+      },
+    );
   });
 
   it("keeps mixed-method handlers out of the normal ISR cache path", async () => {

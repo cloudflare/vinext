@@ -131,6 +131,31 @@ function workerScriptOperand(node: ESTree.Node): ESTree.Node | null | undefined 
 }
 
 /**
+ * The script operand of `navigator.serviceWorker.register(url, ...)`, or
+ * `undefined` for other nodes. The client build compiles that worker
+ * (plugins/service-worker.ts); on the server the call never runs, and
+ * Turbopack only analyzes it when rendering for the client
+ * (turbopack-ecmascript/src/references/mod.rs, `ServiceWorkerRegister`), so
+ * its URL is not an asset to inline into a server bundle.
+ */
+function serviceWorkerScriptOperand(node: ESTree.Node): ESTree.Node | null | undefined {
+  if (node.type !== "CallExpression") return undefined;
+  const callee = unwrapExpression(node.callee);
+  if (callee?.type !== "MemberExpression" || staticMemberName(callee) !== "register") {
+    return undefined;
+  }
+  const container = unwrapExpression(callee.object);
+  if (
+    container?.type !== "MemberExpression" ||
+    staticMemberName(container) !== "serviceWorker" ||
+    !isIdentifierNamed(unwrapExpression(container.object), "navigator")
+  ) {
+    return undefined;
+  }
+  return node.arguments[0];
+}
+
+/**
  * Add every `new URL(...)` built anywhere inside a code-loading operand to
  * `target`. Deliberately structural rather than shape-matched, so `url`,
  * `url.href`, `url["href"]`, `String(url)`, `` `${url}` ``, `a ? url : b` and
@@ -390,8 +415,9 @@ export function createServerUrlAssetsPlugin(
         if (this.environment.name === "rsc" && hasDirective(ast, "use client")) return null;
 
         const references: Array<{ start: number; end: number; specifier: string }> = [];
-        // URLs that load code rather than read bytes: worker scripts and
-        // dynamic imports must keep resolving to a runnable module, as with
+        // URLs that load code rather than read bytes: worker scripts (service
+        // workers included) and dynamic imports must keep resolving to a
+        // runnable module, as with
         // webpack (worker dependencies are not asset URLs) and Vite (whose
         // worker plugin claims the same `new Worker(new URL(...))` shape).
         const codeLoadingUrls = new Set<ESTree.Node>();
@@ -401,6 +427,7 @@ export function createServerUrlAssetsPlugin(
             collectCodeLoadingUrls(node.source, codeLoadingUrls);
           } else {
             collectCodeLoadingUrls(workerScriptOperand(node), codeLoadingUrls);
+            collectCodeLoadingUrls(serviceWorkerScriptOperand(node), codeLoadingUrls);
           }
           if (node.type !== "NewExpression" || !isIdentifierNamed(node.callee, "URL")) return;
           if (codeLoadingUrls.has(node)) return false;

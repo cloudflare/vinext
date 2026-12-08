@@ -18,7 +18,7 @@ import type { ESTree } from "vite";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import ignore, { type Ignore } from "ignore";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 
 // ── Support status definitions ─────────────────────────────────────────────
 
@@ -144,8 +144,9 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   },
   "next/amp": { status: "unsupported", detail: "AMP is not supported" },
   "next/offline": {
-    status: "partial",
-    detail: "useOffline() hook available; offline retry behavior deferred",
+    status: "supported",
+    detail:
+      "useOffline() and offline retry of navigations, Server Actions and prefetches (with experimental.useOffline)",
   },
   "next/document": { status: "supported", detail: "custom _document.tsx" },
   "next/app": { status: "supported", detail: "custom _app.tsx" },
@@ -266,13 +267,14 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "typescript.tsconfigPath": { status: "supported" },
   turbopack: {
     status: "partial",
-    detail: "resolveAlias and resolveExtensions are honoured; rules (loaders) are ignored",
+    detail:
+      "resolveAlias, resolveExtensions and rules (webpack loaders and module types) are honoured; the css, css-module, wasm and node rule types and this.importModule are not supported",
   },
   instrumentationClientInject: { status: "supported" },
   webpack: {
     status: "partial",
     detail:
-      "resolve.alias, resolve.extensions and MDX loader options are carried over; other webpack loaders and plugins are ignored — migrate them to Vite plugins",
+      "resolve.alias, resolve.extensions, MDX loader options and module.rules loaders (only without a turbopack config, as with next build --webpack) are carried over; webpack plugins and asset module types are ignored — migrate them to Vite plugins",
   },
   cacheHandler: {
     status: "unsupported",
@@ -328,6 +330,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.lightningCssFeatures": { status: "supported" },
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
+  "experimental.useOffline": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
   "experimental.rootParams": {
     status: "supported",
@@ -343,9 +346,9 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; styled-components still work at runtime, without displayName or css prop support",
   },
   "compiler.emotion": {
-    status: "partial",
+    status: "supported",
     detail:
-      "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
+      "Next.js's emotion SWC transform and the @emotion/react JSX runtime outside RSC; requires the next package installed, whose SWC compiler vinext runs",
   },
   "compiler.relay": {
     status: "unsupported",
@@ -367,6 +370,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "partial",
     detail:
       "App Shell and partial prefetches for <Link> and router.prefetch() in production builds; per-segment prefetch requests are one request per page",
+  },
+  "experimental.emotion": {
+    status: "supported",
+    detail:
+      "legacy alias of compiler.emotion; requires the next package installed, whose SWC compiler vinext runs",
   },
   "experimental.cacheComponents": {
     status: "partial",
@@ -1423,9 +1431,11 @@ export function checkConventions(root: string): CheckItem[] {
   const sourceFiles = findSourceFiles(root, scanExts);
   // The project scan doesn't follow symlinks, so rescan a route directory
   // reached through one (the directory itself or a symlinked src/).
-  const realRoot = fs.realpathSync(root);
+  // realpathSync returns native separators; pathslash joins with "/", so
+  // compare slash paths or every route directory looks symlinked on Windows.
+  const realRoot = toSlash(fs.realpathSync(root));
   const isThroughSymlink = (dir: string) =>
-    fs.realpathSync(dir) !== path.join(realRoot, path.relative(root, dir));
+    toSlash(fs.realpathSync(dir)) !== path.join(realRoot, path.relative(root, dir));
   const routeFiles = (dir: string) => {
     const files = sourceFiles.filter((file) => file.startsWith(`${dir}/`));
     if (files.length || !isThroughSymlink(dir)) return files;

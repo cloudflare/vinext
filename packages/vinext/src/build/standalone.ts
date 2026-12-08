@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire, isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { toSlash } from "pathslash";
 import { parseSync, type ESTree, type ParserOptions } from "vite";
 import {
   forEachAstChild,
@@ -18,6 +19,7 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { assertOutputDirIsSafe } from "./clean-output.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
+import { selectTraceFiles, type TraceSelection } from "./nitro-trace-includes.js";
 
 type PackageJson = {
   name?: string;
@@ -32,6 +34,17 @@ type PackageJson = {
 type StandaloneBuildOptions = {
   root: string;
   outDir: string;
+  /**
+   * `outputFileTracingIncludes` / `outputFileTracingExcludes` from
+   * next.config, with the server route names their keys match against
+   * (`collectTraceRouteNames` in `nitro-trace-includes.ts`).
+   */
+  outputFileTracing?: {
+    routes: readonly string[];
+    includes: Readonly<Record<string, readonly string[]>>;
+    excludes: Readonly<Record<string, readonly string[]>>;
+    warn?: (message: string) => void;
+  };
   /**
    * Test hook: override vinext package root used for embedding runtime files.
    */
@@ -608,10 +621,34 @@ function traceRuntimePackages(
   return packages;
 }
 
+/**
+ * Whether the excludes drop a file of a package copied to
+ * `node_modules/<packageName>`. Next.js matches excludes against the traced
+ * paths, which apps write as `./node_modules/<name>/...`, so the file is
+ * checked at that path from the project root as well as at its real path
+ * (pnpm's store).
+ */
+type IsCopiedFileExcluded = (packageName: string, packageRoot: string, file: string) => boolean;
+
+function createCopiedFileExcluder(
+  root: string,
+  selection: TraceSelection | null,
+): IsCopiedFileExcluded {
+  if (!selection) return () => false;
+  return (packageName, packageRoot, file) => {
+    const relative = path.relative(packageRoot, file);
+    // The package root itself: cpSync would skip the whole package.
+    if (relative === "") return false;
+    const linked = path.join(root, "node_modules", packageName, relative);
+    return selection.isTracedFileExcluded(toSlash(file), toSlash(linked));
+  };
+}
+
 function copyPackageAndRuntimeDeps(
   targetNodeModulesDir: string,
   queue: QueueEntry[],
   copied: Set<string>,
+  isExcluded: IsCopiedFileExcluded = () => false,
 ): void {
   // Package names already in `copied` are skipped: the standalone
   // node_modules/ is flat, so the first resolution of a name wins.
@@ -642,9 +679,14 @@ function copyPackageAndRuntimeDeps(
       // would be stale duplicates. Use path segment splitting so that a
       // directory merely containing "node_modules" as a substring (e.g.
       // "not_node_modules_v2") is not accidentally filtered out.
+      //
+      // outputFileTracingExcludes drop files (and whole directories, which
+      // the contains-style match also matches every file below) from the
+      // copy, like Next.js removes them from the trace it copies.
       filter: (src) => {
         const rel = path.relative(packageRoot, src);
-        return !rel.split(path.sep).includes("node_modules");
+        if (rel.split(path.sep).includes("node_modules")) return false;
+        return !isExcluded(entry.packageName, packageRoot, src);
       },
     });
 
@@ -712,6 +754,44 @@ function writeStandalonePackageJson(filePath: string): void {
 }
 
 /**
+ * Copy the included files into the standalone directory at their paths from
+ * the project root, where Next.js's standalone copy puts every traced file
+ * (`copyTracedFiles` in packages/next/src/build/utils.ts, relative to
+ * `outputFileTracingRoot`). A package file therefore lands in
+ * `node_modules/<name>/...`, next to the packages copied above. Files already
+ * in the output win: the copied packages, the build output, and the
+ * `server.js` / `package.json` the ESM entry needs.
+ */
+function copyTracedIncludes(
+  root: string,
+  standaloneDir: string,
+  selection: TraceSelection,
+  warn: (message: string) => void,
+): void {
+  let outsideRoot = 0;
+  for (const [file, real] of selection.included) {
+    const relative = path.relative(root, file);
+    if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+      // vinext has no `outputFileTracingRoot` to place these under.
+      outsideRoot++;
+      continue;
+    }
+    const target = path.join(standaloneDir, relative);
+    // A match inside the standalone output itself.
+    if (!path.relative(standaloneDir, path.resolve(file)).startsWith("..")) continue;
+    if (fs.existsSync(target)) continue;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(real, target);
+  }
+  if (outsideRoot > 0) {
+    warn(
+      `[vinext] outputFileTracingIncludes matched ${outsideRoot} file(s) outside the project root. ` +
+        "The standalone output only contains files below the project root, so these files are not copied.",
+    );
+  }
+}
+
+/**
  * Emit standalone production output for self-hosted deployments.
  *
  * Creates:
@@ -747,6 +827,30 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
 
   fs.rmSync(standaloneDir, { recursive: true, force: true });
   fs.mkdirSync(standaloneDistDir, { recursive: true });
+
+  // outputFileTracingIncludes / outputFileTracingExcludes. Next.js resolves
+  // them per route in its trace step (packages/next/src/build/
+  // collect-build-traces.ts) and the standalone copy ships the union of the
+  // route traces. vinext's standalone server serves every route, so the
+  // selection is the same one the Nitro output uses: a file is included when
+  // some route includes it and that route does not exclude it, and a copied
+  // file is dropped only when every route (and the server's own
+  // `next-server` trace) excludes it. The globs are expanded here, after the
+  // previous standalone output was removed, so an include such as
+  // `./dist/**` cannot pick up the output being rebuilt.
+  const tracing = options.outputFileTracing;
+  const traceSelection =
+    tracing &&
+    (Object.keys(tracing.includes).length > 0 || Object.keys(tracing.excludes).length > 0)
+      ? selectTraceFiles({
+          root,
+          routes: tracing.routes,
+          includes: tracing.includes,
+          excludes: tracing.excludes,
+          warn: tracing.warn ?? console.warn,
+        })
+      : null;
+  const isCopiedFileExcluded = createCopiedFileExcluder(root, traceSelection);
 
   fs.cpSync(clientDir, path.join(standaloneDistDir, "client"), {
     recursive: true,
@@ -841,6 +945,7 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
       ...tracedPackages,
     ],
     copiedSet,
+    isCopiedFileExcluded,
   );
 
   // Always embed the exact vinext runtime that produced this build.
@@ -850,17 +955,20 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
   }
   const vinextTargetDir = path.join(standaloneNodeModulesDir, "vinext");
   fs.mkdirSync(vinextTargetDir, { recursive: true });
-  fs.copyFileSync(
-    path.join(vinextPackageRoot, "package.json"),
-    path.join(vinextTargetDir, "package.json"),
-  );
+  // Next.js applies the excludes keyed to `next-server` to its own server's
+  // trace too, so they reach the embedded runtime here.
+  const vinextPackageJson = path.join(vinextPackageRoot, "package.json");
+  if (!isCopiedFileExcluded("vinext", vinextPackageRoot, vinextPackageJson)) {
+    fs.copyFileSync(vinextPackageJson, path.join(vinextTargetDir, "package.json"));
+  }
   fs.cpSync(vinextDistDir, path.join(vinextTargetDir, "dist"), {
     recursive: true,
     dereference: true,
     // Defensive: skip any node_modules/ that may exist inside vinext's dist/.
     filter: (src) => {
       const rel = path.relative(vinextDistDir, src);
-      return !rel.split(path.sep).includes("node_modules");
+      if (rel.split(path.sep).includes("node_modules")) return false;
+      return rel === "" || !isCopiedFileExcluded("vinext", vinextPackageRoot, src);
     },
   });
   copiedSet.add("vinext");
@@ -879,10 +987,14 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
       optional: vinextOptional.has(packageName),
     })),
     copiedSet,
+    isCopiedFileExcluded,
   );
 
   writeStandaloneServerEntry(path.join(standaloneDir, "server.js"));
   writeStandalonePackageJson(path.join(standaloneDir, "package.json"));
+  if (traceSelection) {
+    copyTracedIncludes(root, standaloneDir, traceSelection, tracing?.warn ?? console.warn);
+  }
 
   return {
     standaloneDir,

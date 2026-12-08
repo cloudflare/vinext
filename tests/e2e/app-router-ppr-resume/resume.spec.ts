@@ -272,23 +272,77 @@ test("resumes one shell for every query string, with the query in its holes", as
   expect(consoleErrors).toEqual([]);
 });
 
-test("hands a resumed client page the browser's query", async ({
+test("stores a client page that reads its searchParams as static", async ({
   baseURL,
   page,
   consoleErrors,
 }) => {
-  const url = new URL("/en/client-search", baseURL);
+  // Like Next.js's prerender, the page's searchParams never resolve on the
+  // server. Nothing else on the route is dynamic, so its document is stored
+  // with the page's Suspense boundary rendering in the browser, and every
+  // query string shares it.
+  const url = new URL("/en/client-search?q=cats", baseURL);
   await readStreamedDocument(url, []);
   await expect
-    .poll(async () => (await fetch(url)).headers.get("x-nextjs-postponed"), { timeout: 15_000 })
-    .toBe("1");
+    .poll(async () => (await fetch(url)).headers.get("x-nextjs-cache"), { timeout: 15_000 })
+    .toBe("HIT");
+  const other = await readStreamedDocument(new URL("/en/client-search?q=dogs", baseURL), []);
+  expect(other.headers.get("x-nextjs-cache")).toBe("HIT");
+  expect(other.headers.get("x-nextjs-postponed")).toBeNull();
+  expect(other.html).toContain('id="page-loading"');
+  expect(other.html).not.toContain("client page query");
 
-  // Like Next.js, the page reads the browser's query, so a rewrite's stays
-  // internal.
+  // Its regeneration is a static render too, so it's stored the same way. As
+  // in Next.js, the page's whole boundary, its layout included, renders in the
+  // browser, so the regenerated stamp shows there.
+  const readRouteStamp = async () => {
+    await page.goto("/en/client-search?q=cats");
+    await expect(page.locator("#client-page-query")).toHaveText("client page query cats");
+    return page.locator("#route-stamp:visible").textContent();
+  };
+  const before = await readRouteStamp();
+  expect(before).toMatch(/^\d{4}-/);
+  await fetch(new URL("/api/revalidate", baseURL), { method: "POST" });
+  await expect
+    .poll(
+      async () => {
+        const document = await readStreamedDocument(url, []);
+        expect(document.headers.get("x-nextjs-postponed")).toBeNull();
+        expect(document.html).not.toContain("client page query");
+        return readRouteStamp();
+      },
+      { timeout: 15_000 },
+    )
+    .not.toBe(before);
+
+  // The page reads the browser's query, so a rewrite's stays internal.
   await page.goto("/en/client-search?q=cats");
   await expect(page.locator("#client-page-query")).toHaveText("client page query cats");
   await page.goto("/en/client-find/fish");
   await expect(page.locator("#client-page-query")).toHaveText("client page query none");
+  await expect(page.locator("#shell-probe[data-hydrated]")).toBeVisible();
+  expect(consoleErrors).toEqual([]);
+});
+
+test("never stores a client page's catch of its searchParams", async ({
+  baseURL,
+  page,
+  consoleErrors,
+}) => {
+  // Like Next.js's prerender, the page's searchParams never settle on the
+  // server, so the static HTML holds the page's Suspense fallback, not what it
+  // renders when it catches them.
+  const url = new URL("/en/client-search-catch?q=cats", baseURL);
+  await readStreamedDocument(url, []);
+  await expect
+    .poll(async () => (await fetch(url)).headers.get("x-nextjs-cache"), { timeout: 15_000 })
+    .toBe("HIT");
+  const stored = await readStreamedDocument(url, []);
+  expect(stored.html).toContain('id="page-loading"');
+  expect(stored.html).not.toContain("client catch query");
+
+  await page.goto("/en/client-search-catch?q=cats");
+  await expect(page.locator("#client-catch-query")).toHaveText("client catch query cats");
   await expect(page.locator("#shell-probe[data-hydrated]")).toBeVisible();
   expect(consoleErrors).toEqual([]);
 });
@@ -328,3 +382,60 @@ for (const path of ["/en/about", "/en/blog/known", "/fr/about", "/fr/blog/new"])
     expect(consoleErrors).toEqual([]);
   });
 }
+
+// Like Next.js, which prerenders a shell per root param value, a Link to a
+// page under a root param prefetches the page's static shell, rendered with
+// its root params: the prefetch never renders the page's holes. An unknown
+// root param value gets its own shell too. These run here, after the specs
+// above, as the navigation renders a greeting the counters see.
+for (const locale of ["en", "fr"]) {
+  test(`prefetches the static shell of /${locale}/about under its root param`, async ({ page }) => {
+    const target = `/${locale}/about`;
+    const shellPrefetch = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === target &&
+        response.request().headers()["x-vinext-rsc-render-mode"] === "prefetch-static-shell",
+    );
+    await page.goto("/en/links");
+    const response = await shellPrefetch;
+    expect(response.status()).toBe(200);
+    const body = await response.text();
+    expect(body).toContain(`"lang":"${locale}"`);
+    expect(body).toContain('"greeting-loading"');
+    expect(body).not.toContain("hello ");
+  });
+}
+
+test("shows a root-param page's prefetched static shell while the page renders", async ({
+  page,
+  consoleErrors,
+}) => {
+  const shellPrefetch = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/en/about" &&
+      response.request().headers()["x-vinext-rsc-render-mode"] === "prefetch-static-shell",
+  );
+  await page.goto("/en/links");
+  await shellPrefetch;
+
+  // Hold the navigation's own request, so only the prefetch can show.
+  let releaseNavigation!: () => void;
+  const navigationHeld = new Promise<void>((resolve) => {
+    releaseNavigation = resolve;
+  });
+  await page.route("**/*", async (route) => {
+    const headers = route.request().headers();
+    if (headers.rsc === "1" && headers["next-router-prefetch"] === undefined) {
+      await navigationHeld;
+    }
+    await route.continue();
+  });
+
+  await page.click("#link-en-about");
+  await expect(page).toHaveURL("/en/about");
+  await expect(page.locator("#title")).toHaveText("About", { timeout: 2_000 });
+  await expect(page.locator("#greeting-loading")).toBeVisible();
+  releaseNavigation();
+  await expect(page.locator("#greeting")).toHaveText("hello guest");
+  expect(consoleErrors).toEqual([]);
+});

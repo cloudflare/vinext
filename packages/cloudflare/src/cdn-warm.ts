@@ -1286,13 +1286,17 @@ function shouldRetryValidationFailure(
       : response.headers.get(VINEXT_RSC_BUILD_ID_HEADER) === options.expectedRscBuildId,
   ].filter((matches): matches is boolean => matches !== null);
 
-  // A matching identity proves routing reached the uploaded Worker. From that
-  // point, retry only transient HTTP failures; response-shape and admission
-  // failures are deterministic for that build.
+  // The CDN build ID and the RSC build ID come from independently routed
+  // stages (the Worker version and the cached RSC payload), and a staged
+  // rollout can propagate one before the other. One matching identity does
+  // not prove the response came from the uploaded build, so keep retrying
+  // until every configured identity matches. From that point, retry only
+  // transient HTTP failures; response-shape and admission failures are
+  // deterministic for that build.
+  if (expectedIdentities.some((matches) => !matches)) return true;
   if (expectedIdentities.some((matches) => matches)) {
     return isRetryableStatus(response.status, false);
   }
-  if (expectedIdentities.some((matches) => !matches)) return true;
   return isRetryableStatus(response.status, options.retryNotFound);
 }
 

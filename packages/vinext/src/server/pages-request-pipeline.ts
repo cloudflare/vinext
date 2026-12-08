@@ -36,6 +36,7 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -82,6 +83,7 @@ import {
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
@@ -365,6 +367,8 @@ export type PagesPipelineDeps = {
         resolvedUrl: string,
         options?: PagesRenderOptions,
         stagedHeaders?: Headers,
+        /** Middleware's Set-Cookie values among `stagedHeaders`. */
+        middlewareSetCookies?: readonly string[],
       ) => Promise<Response>)
     | null;
   handleApi?:
@@ -373,6 +377,8 @@ export type PagesPipelineDeps = {
         apiUrl: string,
         ctx: unknown,
         stagedHeaders: Headers,
+        /** Middleware's Set-Cookie values among `stagedHeaders`. */
+        middlewareSetCookies: readonly string[],
       ) => Promise<Response>)
     | null;
   /**
@@ -449,7 +455,16 @@ export type PagesPipelineResult =
   // pre-refactor behavior.
   // `configAnswered`: a next.config redirect or external rewrite answered the
   // request itself, so no page or API route ran.
-  | { type: "response"; response: Response; defaultContentType?: string; configAnswered?: true }
+  // `finalCachePolicy` marks a response whose Cache-Control the pipeline owns
+  // (an unmatched data request's never-cache 404). A caller that restores an
+  // outer policy over a shared artifact must leave it as is.
+  | {
+      type: "response";
+      response: Response;
+      defaultContentType?: string;
+      configAnswered?: true;
+      finalCachePolicy?: true;
+    }
   // `handled`: an adapter-supplied callback (e.g. Node public-file serving) already
   // wrote the response to its own output; the adapter should just return.
   | { type: "handled" }
@@ -458,6 +473,8 @@ export type PagesPipelineResult =
       resolvedUrl: string;
       renderOptions: PagesRenderOptions | undefined;
       stagedHeaders: HeaderRecord;
+      /** Middleware's Set-Cookie values, without next.config header cookies. */
+      middlewareSetCookies: string[];
       /** Post-middleware request headers — dev adapters apply these to req.headers before SSR. */
       requestHeaders: Headers;
       middlewareStatus: number | undefined;
@@ -475,6 +492,8 @@ export type PagesPipelineResult =
       /** True only when next.config rewrites changed API resolution. */
       configRewriteFired: boolean;
       stagedHeaders: HeaderRecord;
+      /** Middleware's Set-Cookie values, without next.config header cookies. */
+      middlewareSetCookies: string[];
       /** Post-middleware request headers — dev adapters apply these to req.headers before API handler. */
       requestHeaders: Headers;
       middlewareStatus: number | undefined;
@@ -647,7 +666,8 @@ export async function runPagesRequest(
   });
   const middlewareHeaders: HeaderRecord = {};
   // Middleware's own cookies, which Next.js keeps ahead of an external
-  // rewrite's upstream cookies.
+  // rewrite's upstream cookies and of a handler's res.setHeader("Set-Cookie").
+  // Config headers are staged into middlewareHeaders later and are excluded.
   let middlewareCookies: string[] = [];
   const mergeConfigHeadersIntoEarlyResponse = (response: Response): Response => {
     if (configHeaders.length === 0) return response;
@@ -778,6 +798,8 @@ export async function runPagesRequest(
     // Collect middleware response headers (Set-Cookie as array, same logic as both prod copies)
     if (result.responseHeaders) {
       for (const [key, value] of result.responseHeaders) {
+        // vinext's own marker, which middleware can't forge.
+        if (key.toLowerCase() === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
         if (key === "set-cookie") {
           const existing = middlewareHeaders[key];
           if (Array.isArray(existing)) {
@@ -1004,6 +1026,7 @@ export async function runPagesRequest(
         apiLookupUrl,
         deps.ctx ?? null,
         headersFromRecord(middlewareHeaders),
+        middlewareCookies,
       );
       const merged = mergeHeaders(
         response,
@@ -1031,6 +1054,7 @@ export async function runPagesRequest(
       apiUrl: apiLookupUrl,
       configRewriteFired,
       stagedHeaders: middlewareHeaders,
+      middlewareSetCookies: middlewareCookies,
       requestHeaders: request.headers,
       middlewareStatus,
     };
@@ -1223,7 +1247,13 @@ export async function runPagesRequest(
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
-    let response = await deps.renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
+    let response = await deps.renderPage(
+      request,
+      resolvedUrl,
+      initialRenderOptions,
+      stagedHeaders,
+      middlewareCookies,
+    );
 
     // Fallback rewrites if 404 + deferred
     let matchedFallbackRewrite = false;
@@ -1260,6 +1290,7 @@ export async function runPagesRequest(
           resolvedUrl,
           reportsNoFallback(renderPageMatch) ? { reportNoFallback: true } : undefined,
           stagedHeaders,
+          middlewareCookies,
         );
         matchedFallbackRewrite = true;
         if (response.status !== 404 || response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)) {
@@ -1314,6 +1345,7 @@ export async function runPagesRequest(
           : // Nothing else answers: the rejecting page renders its own 404.
             { ...rejectingRenderOptions, noFallbackRejected: rejected },
         stagedHeaders,
+        middlewareCookies,
       );
       if (!resumed) break;
     }
@@ -1332,10 +1364,18 @@ export async function runPagesRequest(
 
     // Deferred 404 re-render
     if (response.status === 404 && shouldDeferErrorPageOnMiss && !matchedFallbackRewrite) {
-      response = await deps.renderPage(request, resolvedUrl, undefined, stagedHeaders);
+      response = await deps.renderPage(
+        request,
+        resolvedUrl,
+        undefined,
+        stagedHeaders,
+        middlewareCookies,
+      );
     }
 
     const matchedPathHeaders = { ...middlewareHeaders };
+    // Next.js router-server.ts answers a middleware app's data miss with a
+    // JSON 404 naming the requested path instead of rendering the 404 page.
     if (
       (isDataReq || isDataRequest) &&
       deps.hasMiddleware &&
@@ -1346,11 +1386,19 @@ export async function runPagesRequest(
       const headers = new Headers(response.headers);
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
-      const notFoundResponse = new Response("{}", { status: 200, headers });
+      const notFoundResponse = mergeHeaders(
+        new Response("{}", { status: 404, headers }),
+        matchedPathHeaders,
+        undefined,
+      );
+      // Applied after the merge, so staged config or middleware headers can't
+      // restore a cacheable policy (including adapter-owned edge headers).
+      applyCdnResponseHeaders(notFoundResponse.headers, { cacheControl: NEVER_CACHE_CONTROL });
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        response: notFoundResponse,
         defaultContentType: "application/json",
+        finalCachePolicy: true,
       };
     }
     if (
@@ -1422,6 +1470,7 @@ export async function runPagesRequest(
           : undefined,
     // A resumed intent's headers replace the flushed ones, so keep each set.
     stagedHeaders: { ...middlewareHeaders },
+    middlewareSetCookies: middlewareCookies,
     requestHeaders: request.headers,
     middlewareStatus,
     isDataReq,

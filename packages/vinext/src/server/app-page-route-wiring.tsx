@@ -225,6 +225,12 @@ export type AppPageRouteWiringRoute<
     state: AppElementsSlotBinding["state"];
     /** A slot sub-route whose children its route segments don't describe. */
     synthetic?: boolean;
+    /**
+     * The owner layout has no `children` slot at all: with
+     * `experimental.explicitParallelRouteChildren`, Next.js leaves it out of
+     * the loader tree when no ordinary route content declares it.
+     */
+    omitted?: boolean;
   } | null;
   /**
    * Static sibling segment names at each dynamic URL level for this route. Used
@@ -835,6 +841,7 @@ function createAppPageParallelSlotEntries<
     slotKey: string,
     slotName: string,
   ) => AppPageSlotOverride<TModule> | undefined,
+  isPrefetchLoadingShell: boolean,
 ): Readonly<Record<string, ReactNode>> | undefined {
   const parallelSlots: Record<string, ReactNode> = {};
 
@@ -854,9 +861,17 @@ function createAppPageParallelSlotEntries<
     const slotSegments = routeSegments
       ? resolveAppPageLayoutSegmentProviderSegments(routeSegments, 0, slotParams)
       : [];
+    const slotElement = <Slot id={slotId} />;
     parallelSlots[slotName] = (
       <LayoutSegmentProvider providerId={slotId} segmentMap={{ children: slotSegments }}>
-        <Slot id={slotId} />
+        {isPrefetchLoadingShell ? (
+          slotElement
+        ) : (
+          // As in Next.js, each segment the navigation renders can take its
+          // scroll, so a navigation that only changes a slot scrolls to it
+          // (packages/next/src/client/components/layout-router.tsx).
+          <AppRouterScrollTarget slotId={slotId}>{slotElement}</AppRouterScrollTarget>
+        )}
       </LayoutSegmentProvider>
     );
   }
@@ -1081,10 +1096,77 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
   );
 }
 
+/**
+ * Finds a slot's override by its key. Legacy callers may still give overrides
+ * by slot prop name, which applies only when no other slot has that name.
+ */
+function createSlotOverrideResolver<TOverride>(
+  slots: Readonly<Record<string, { name: string }>> | null | undefined,
+  slotOverrides: Readonly<Record<string, TOverride>> | null | undefined,
+): (slotKey: string, slotName: string) => TOverride | undefined {
+  const slotNameCounts = new Map<string, number>();
+  for (const slot of Object.values(slots ?? {})) {
+    slotNameCounts.set(slot.name, (slotNameCounts.get(slot.name) ?? 0) + 1);
+  }
+  return (slotKey, slotName) => {
+    const overrideByKey = slotOverrides?.[slotKey];
+    if (overrideByKey) return overrideByKey;
+    if (slotKey === slotName || (slotNameCounts.get(slotName) ?? 0) === 1) {
+      return slotOverrides?.[slotName];
+    }
+    return undefined;
+  };
+}
+
+/**
+ * Drops the named slots of a segment without a layout. As in Next.js, such a
+ * segment renders only its children, so its slots render nowhere: the layout
+ * above it renders its own slots, even ones with the same name. The slots'
+ * pages still give the segment its URLs. The kept slots' overrides are passed
+ * on by slot key, so a name that every declared slot made ambiguous stays so.
+ */
+function withoutLayoutlessSegmentSlots<
+  TModule extends AppPageModule,
+  TErrorModule extends AppPageErrorModule,
+>(
+  route: AppPageRouteWiringRoute<TModule, TErrorModule>,
+  slotOverrides: Readonly<Record<string, AppPageSlotOverride<TModule>>> | null | undefined,
+): Pick<BuildAppPageElementsOptions<TModule, TErrorModule>, "route" | "slotOverrides"> | null {
+  if (!route.slots) return null;
+  const layoutTreePositions = route.layoutTreePositions ?? [];
+  const lastLayoutIndex = (route.layouts ?? []).length - 1;
+  const resolveSlotOverride = createSlotOverrideResolver(route.slots, slotOverrides);
+  const slots = Object.entries(route.slots).filter(([slotKey, slot]) => {
+    if (slot.name === "children" || slot.ownerTreePosition == null) return true;
+    // An intercepting route fills its slot with an override of the slot's
+    // tree, which keeps rendering beside the closest layout. An override that
+    // only renames params doesn't.
+    if (getAppPageSlotTreeOverride(resolveSlotOverride(slotKey, slot.name))) return true;
+    const layoutIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : lastLayoutIndex;
+    const layoutTreePosition = layoutTreePositions[layoutIndex];
+    return layoutTreePosition === undefined || layoutTreePosition === slot.ownerTreePosition;
+  });
+  if (slots.length === Object.keys(route.slots).length) return null;
+  const keptOverrides: Record<string, AppPageSlotOverride<TModule>> = {};
+  for (const [slotKey, slot] of slots) {
+    const override = resolveSlotOverride(slotKey, slot.name);
+    if (override) keptOverrides[slotKey] = override;
+  }
+  return {
+    route: { ...route, slots: Object.fromEntries(slots) },
+    slotOverrides: slotOverrides ? keptOverrides : slotOverrides,
+  };
+}
+
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
->(options: BuildAppPageElementsOptions<TModule, TErrorModule>): AppElements {
+>(buildOptions: BuildAppPageElementsOptions<TModule, TErrorModule>): AppElements {
+  const renderedSlots = withoutLayoutlessSegmentSlots(
+    buildOptions.route,
+    buildOptions.slotOverrides,
+  );
+  const options = renderedSlots ? { ...buildOptions, ...renderedSlots } : buildOptions;
   const renderIdentity = options.renderIdentity;
   const interceptionContext =
     renderIdentity?.interceptionContext ?? options.interceptionContext ?? null;
@@ -1190,6 +1272,19 @@ export function buildAppPageElements<
   for (let index = 0; index < layoutEntries.length; index++) {
     layoutIndicesByTreePosition.set(layoutEntries[index].treePosition, index);
   }
+  // With experimental.explicitParallelRouteChildren, a layout that declares
+  // only named slots has no `children` slot. Next.js gives a segment's
+  // not-found, forbidden and unauthorized files to its `children` alone, so
+  // that layout's files and the ones below it render nowhere, and its named
+  // slots' signals pass them by.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+  const omittedChildrenSlot = options.route.childrenSlot?.omitted
+    ? options.route.childrenSlot
+    : null;
+  const omittedChildrenTreePosition = omittedChildrenSlot
+    ? (layoutEntries.find((entry) => entry.treePath === omittedChildrenSlot.ownerTreePath)
+        ?.treePosition ?? omittedChildrenSlot.ownerTreePath.split("/").filter(Boolean).length)
+    : null;
   // Next.js wraps each segment's children in that segment's not-found,
   // forbidden and unauthorized boundaries, inside its layout, whether or not
   // the segment has a layout. The root segment falls back to the built-in
@@ -1257,7 +1352,8 @@ export function buildAppPageElements<
       // page's own segment, the page-level boundary wraps the page instead.
       if (
         (rootTreePosition !== null && treePosition < rootTreePosition) ||
-        (!hasLayout && (treePosition === 0 || treePosition >= routeSegments.length))
+        (!hasLayout && (treePosition === 0 || treePosition >= routeSegments.length)) ||
+        (omittedChildrenTreePosition !== null && treePosition >= omittedChildrenTreePosition)
       ) {
         boundaries.delete(treePosition);
       }
@@ -1301,11 +1397,6 @@ export function buildAppPageElements<
   const templateDependenciesBeforeById = new Map<string, AppRenderDependency[]>();
   const pageDependencies: AppRenderDependency[] = [];
   const rootLayoutTreePath = layoutEntries[0]?.treePath ?? null;
-  const slotNameCounts = new Map<string, number>();
-  for (const slot of Object.values(options.route.slots ?? {})) {
-    const slotName = slot.name;
-    slotNameCounts.set(slotName, (slotNameCounts.get(slotName) ?? 0) + 1);
-  }
   const orderedTreePositions = Array.from(
     new Set<number>([
       ...layoutEntries.map((entry) => entry.treePosition),
@@ -1317,20 +1408,10 @@ export function buildAppPageElements<
       ...unauthorizedBoundaries.keys(),
     ]),
   ).sort((left, right) => left - right);
-  const resolveSlotOverride = (slotKey: string, slotName: string) => {
-    const overrideByKey = options.slotOverrides?.[slotKey];
-    if (overrideByKey) {
-      return overrideByKey;
-    }
-
-    // Legacy callers may still provide overrides by slot prop name.
-    // Only allow that fallback when it is unambiguous.
-    if (slotKey === slotName || (slotNameCounts.get(slotName) ?? 0) === 1) {
-      return options.slotOverrides?.[slotName];
-    }
-
-    return undefined;
-  };
+  const resolveSlotOverride = createSlotOverrideResolver(
+    options.route.slots,
+    options.slotOverrides,
+  );
   const interception = renderIdentity?.interception ?? options.interception ?? null;
   const slotBindings = createAppPageSlotBindings(
     options.route,
@@ -1750,9 +1831,14 @@ export function buildAppPageElements<
     // A client layout renders outside the RSC render, so it holds nothing.
     const holdsResponse = !ancestorLoadingEntry && !isReactOwnedAppComponent(LayoutComponent);
     if (holdsResponse) layoutGate.hold(layoutEntry.id, index);
+    // Next.js builds a layout's props from the parallel route keys left in its
+    // loader tree, so a layout without a `children` slot gets no `children`.
+    if (layoutEntry.treePosition !== omittedChildrenTreePosition) {
+      layoutProps.children = <Children />;
+    }
     let layoutElement = createRouteLayoutElement(
       LayoutComponent,
-      withUseCacheLayoutMarker(LayoutComponent, { ...layoutProps, children: <Children /> }),
+      withUseCacheLayoutMarker(LayoutComponent, layoutProps),
       index,
       layoutDependenciesByIndex.get(index),
       holdsResponse ? (failure) => layoutGate.settle(layoutEntry.id, failure) : undefined,
@@ -2083,6 +2169,7 @@ export function buildAppPageElements<
           (!isOwnedAtRoutePrefetchCutoff && treePosition <= prefetchSlotLoadingEntry.treePosition),
       )
       .sort((left, right) => left - right);
+    let wrapsLeafInScrollTarget = false;
     for (let index = branchTreePositions.length - 1; index >= 0; index--) {
       const treePosition = branchTreePositions[index];
       const loadingComponents = prefetchSlotLoadingEntry
@@ -2164,6 +2251,18 @@ export function buildAppPageElements<
       }
 
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
+      if (
+        !wrapsLeafInScrollTarget &&
+        layoutEntriesAtPosition.length > 0 &&
+        !prefetchSlotLoadingEntry &&
+        !isPrefetchLoadingShell
+      ) {
+        // As in Next.js, the segment a navigation changes takes its scroll, so
+        // a new page below the slot's own layout scrolls to the page, not to
+        // the layout. The target around the whole slot handles the rest.
+        slotElement = <AppRouterScrollTarget slotId={slotId}>{slotElement}</AppRouterScrollTarget>;
+        wrapsLeafInScrollTarget = true;
+      }
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
         // A layout in the slot's branch, an intercepting route's or the
@@ -2265,6 +2364,28 @@ export function buildAppPageElements<
       );
     }
 
+    // Next.js passes a segment's error.tsx to the LayoutRouter of every
+    // parallel route of that segment, not only `children`, so the owning
+    // segment's error boundary catches a named slot's errors inside the
+    // layout rendering it. Only its not-found, forbidden and unauthorized
+    // files are reserved for `children`. Next.js's loader puts a virtual
+    // `(__SLOT__)` segment above the slot's own segments, and the boundary
+    // sits in that segment's entry, so it wraps the slot's entry lists: an
+    // error it catches unmounts their hidden entries too.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+    const ownerErrorComponent = getErrorBoundaryExport(
+      errorEntriesByTreePosition.get(ownerTreePosition)?.errorModule ??
+        layoutEntriesByTreePosition.get(ownerTreePosition)?.errorModule,
+    );
+    if (ownerErrorComponent) {
+      slotElement = (
+        <ErrorBoundary resetKey={slotResetKey} fallback={ownerErrorComponent}>
+          {slotElement}
+        </ErrorBoundary>
+      );
+    }
+
     elements[slotId] = renderAfterAppDependencies(slotElement, [
       ...(pageRenderDependency ? [pageRenderDependency] : []),
       ...(targetIndex >= 0 ? (slotDependenciesByLayoutIndex[targetIndex] ?? []) : []),
@@ -2339,7 +2460,9 @@ export function buildAppPageElements<
     // loading.js is used`) and again when the final content commits — rather than
     // relying on a raw post-navigation scrollTo fallback that only runs after the
     // streamed content resolves.
-    routeChildren = <AppRouterScrollTarget>{routeChildren}</AppRouterScrollTarget>;
+    routeChildren = (
+      <AppRouterScrollTarget slotId={pageElementId}>{routeChildren}</AppRouterScrollTarget>
+    );
   }
 
   const lastLayoutErrorModule =
@@ -2395,11 +2518,15 @@ export function buildAppPageElements<
   // inside the root layout. Layoutless synthetic/test routes keep it around
   // the page instead, where it also catches late client-side signals such as
   // a streaming MetadataOutlet rejection.
-  const notFoundComponent =
-    getDefaultExport(notFoundPageModule) ??
-    (layoutEntries.length === 0 ? DEFAULT_NOT_FOUND_COMPONENT : null);
-  const forbiddenComponent = getDefaultExport(forbiddenPageModule);
-  const unauthorizedComponent = getDefaultExport(unauthorizedPageModule);
+  // Without a `children` slot there is no page for them to wrap.
+  const notFoundComponent = omittedChildrenSlot
+    ? null
+    : (getDefaultExport(notFoundPageModule) ??
+      (layoutEntries.length === 0 ? DEFAULT_NOT_FOUND_COMPONENT : null));
+  const forbiddenComponent = omittedChildrenSlot ? null : getDefaultExport(forbiddenPageModule);
+  const unauthorizedComponent = omittedChildrenSlot
+    ? null
+    : getDefaultExport(unauthorizedPageModule);
   // The boundary that catches the page's own signal, the page-level one or
   // else the deepest segment's, carries an id so that a document whose slot
   // boundaries catch their slots' signals, or whose parallel slots render
@@ -2684,12 +2811,17 @@ export function buildAppPageElements<
       continue;
     }
     const layoutIndex = layoutIndicesByTreePosition.get(treePosition) ?? -1;
+    // Like Next.js's getSelectedLayoutSegmentPath, a layout without a
+    // `children` slot selects no `children` segments.
     const segmentMap: { children: string[] } & Record<string, string[]> = {
-      children: resolveAppPageLayoutSegmentProviderSegments(
-        options.route.childrenRouteSegments ?? routeSegments,
-        layoutEntry.treePosition,
-        options.matchedParams,
-      ),
+      children:
+        layoutEntry.treePosition === omittedChildrenTreePosition
+          ? []
+          : resolveAppPageLayoutSegmentProviderSegments(
+              options.route.childrenRouteSegments ?? routeSegments,
+              layoutEntry.treePosition,
+              options.matchedParams,
+            ),
     };
     for (const [slotKey, slot] of Object.entries(options.route.slots ?? {})) {
       const slotName = slot.name;
@@ -2730,6 +2862,7 @@ export function buildAppPageElements<
               options.route,
               getEffectiveSlotParams,
               resolveSlotOverride,
+              isPrefetchLoadingShell,
             )}
           >
             {keepsSegmentLevelLists ? (

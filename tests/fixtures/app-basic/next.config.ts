@@ -34,7 +34,9 @@ const nextConfig: NextConfig = {
     gestureTransition: true,
     // Used by E2E: optimize-imports-client-barrel.spec.ts — a "use client"
     // barrel whose imports SSR rewrites to the modules that define them.
-    optimizePackageImports: ["fake-client-barrel"],
+    // optimize-imports-resolution.spec.ts — barrels resolved like Vite resolves
+    // them: by export condition order and from each importer's installed copy.
+    optimizePackageImports: ["fake-client-barrel", "fake-copy-barrel", "fake-export-order-barrel"],
   },
 
   // Used by Vitest: app-router-production-server.test.ts — a next/dynamic()
@@ -44,6 +46,18 @@ const nextConfig: NextConfig = {
   // fake-tsconfig-exact-lib stays in the Pages server bundle, so builds into a
   // temporary outDir don't need node_modules next to the output.
   transpilePackages: ["fake-css-module-lib", "fake-tsconfig-exact-lib"],
+
+  // Used by E2E: app-router/instrumentation-client-inject.spec.ts — a
+  // CommonJS module that installs its hook after load, and an ESM module whose
+  // hook can be made to throw. Ported from Next.js'
+  // test/e2e/instrumentation-client-hook/inject fixture.
+  instrumentationClientInject: [
+    "./instrumentation-client-inject-late-hook.cjs",
+    // The same late hook from a CommonJS package, which dev serves through
+    // the deps optimizer.
+    "fake-instrumentation-inject",
+    "./instrumentation-client-inject-throws.js",
+  ],
 
   // Used by E2E: app-router-prod/image-local-patterns.spec.ts — every local
   // path without a query string (the Next.js default), plus one query string
@@ -79,6 +93,15 @@ const nextConfig: NextConfig = {
 
   async redirects() {
     return [
+      // Used by E2E: external-redirect-host-capture.spec.ts. A request-controlled
+      // capture in an external redirect host must not move the Location to
+      // another host.
+      {
+        source: "/redirect-external-host-capture",
+        has: [{ type: "query", key: "host", value: "(?<redirectHost>.*)" }],
+        destination: "https://:redirectHost.example.com/landing",
+        permanent: false,
+      },
       // Used by Vitest: app-router.test.ts
       {
         source: "/old-about",
@@ -352,6 +375,14 @@ const nextConfig: NextConfig = {
         },
       ],
       afterFiles: [
+        {
+          source: "/rewrite-destination-after/app/:slug",
+          destination: "/rewrite-destination-app/:slug",
+        },
+        {
+          source: "/rewrite-destination-after/pages/:slug",
+          destination: "/rewrite-destination-pages/:slug",
+        },
         externalHeadersRewrite("after-files"),
         // Used by E2E: app-router-encoded-basepath-i18n (see beforeFiles).
         {
@@ -435,6 +466,14 @@ const nextConfig: NextConfig = {
         },
       ],
       fallback: [
+        {
+          source: "/rewrite-destination-fallback/app/:slug",
+          destination: "/rewrite-destination-app/:slug",
+        },
+        {
+          source: "/rewrite-destination-fallback/pages/:slug",
+          destination: "/rewrite-destination-pages/:slug",
+        },
         externalHeadersRewrite("fallback"),
         // Used by E2E: app-router-prod/multipart-late-routing.spec.ts
         { source: "/fallback-upload", destination: "/api/methods" },

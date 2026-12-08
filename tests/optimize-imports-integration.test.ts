@@ -33,7 +33,9 @@ function linkWorkspaceDependencies(
 }
 
 function createFixture(dependenciesRoot?: string): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-imports-")));
+  const root = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-imports-")),
+  );
   linkWorkspaceDependencies(root, dependenciesRoot);
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
   fs.mkdirSync(path.join(root, "app"), { recursive: true });

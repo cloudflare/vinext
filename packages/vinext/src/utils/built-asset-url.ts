@@ -2,6 +2,7 @@ import { ASSET_PREFIX_URL_DIR, resolveAssetUrlPrefix, resolveAssetsDir } from ".
 import { appendDeploymentIdQuery } from "./deployment-id.js";
 
 const FONT_FILE_RE = /\.(?:woff2?|ttf|otf|eot)$/i;
+const CSS_FILE_RE = /\.css$/;
 
 export function renderVinextBuiltUrl(
   filename: string,
@@ -26,7 +27,12 @@ export function renderVinextBuiltUrl(
   // splitting React/RSC singleton state across duplicate module graphs.
   const workerPath = `${ASSET_PREFIX_URL_DIR}/workers/`;
   const belongsToWorkerGraph = filename.includes(workerPath) || hostId?.includes(workerPath);
-  if (hostType === "js" && !belongsToWorkerGraph) return url;
+  // Stylesheets have no module identity, and the server renders their links
+  // with the deployment query. The preload helper only skips a stylesheet a
+  // link already has with the same URL, so an unversioned URL would load it
+  // again, after styles the server rendered later in the head
+  // (Next.js test/e2e/css-features/css-and-styled-jsx.test.ts).
+  if (hostType === "js" && !belongsToWorkerGraph && !CSS_FILE_RE.test(filename)) return url;
   // Font files are content-hashed and preloaded by the bare URL the font
   // shims render (`<link rel="preload">` and the `Link` header). An
   // `@font-face` url() must match it byte for byte, or the browser ignores

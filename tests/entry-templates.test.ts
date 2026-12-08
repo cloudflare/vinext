@@ -1968,6 +1968,73 @@ describe("App Router generated manifest construction", () => {
     );
   });
 
+  // #3787: app/layout with no App page. No route reveals the layout, but
+  // Next.js's /_not-found page still holds it, so a route miss renders
+  // app/not-found inside app/layout, not in the default layout.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+  it("renders app/not-found in app/layout when no route reveals the layout", () => {
+    const routes = [
+      {
+        pattern: "/api",
+        patternParts: ["api"],
+        pagePath: null,
+        routePath: "/tmp/test/app/api/route.ts",
+        layouts: [],
+        templates: [],
+        parallelSlots: [],
+        loadingPath: null,
+        errorPath: null,
+        layoutErrorPaths: [],
+        notFoundPath: null,
+        notFoundPaths: [],
+        segmentNotFoundPaths: [],
+        segmentNotFoundTreePositions: [],
+        forbiddenPath: null,
+        forbiddenPaths: [],
+        unauthorizedPath: null,
+        unauthorizedPaths: [],
+        routeSegments: ["api"],
+        templateTreePositions: [],
+        layoutTreePositions: [],
+        isDynamic: false,
+        params: [],
+        siblingIntercepts: [],
+      },
+    ] satisfies AppRoute[];
+    const appLayoutPath = "/tmp/test/app/layout.tsx";
+    const appNotFoundPath = "/tmp/test/app/not-found.tsx";
+
+    for (const testRoutes of [[], routes]) {
+      const manifest = buildAppRscManifestCode({
+        routes: testRoutes,
+        metadataRoutes: [],
+        globalErrorPath: null,
+        appNotFoundPath,
+        appLayoutPath,
+      });
+
+      expect(manifest.hasAppRootLayout).toBe(true);
+      expect(manifest.appNotFoundVar).toBeNull();
+      expect(manifest.rootLayoutVars).toHaveLength(1);
+      const imports = manifest.imports.join("\n");
+      expect(imports).toContain(
+        `import * as ${manifest.rootLayoutVars[0]} from "/tmp/test/app/layout.tsx";`,
+      );
+      expect(imports).toContain(
+        `import * as ${manifest.rootNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
+      );
+      // A route miss renders both, so both own its client references and actions.
+      expect(rootBoundaryRouteFiles(testRoutes, appNotFoundPath, appLayoutPath)).toEqual([
+        appLayoutPath,
+        appNotFoundPath,
+      ]);
+      expect(appLayoutRouteMissFiles(testRoutes, { appLayoutPath, appNotFoundPath })).toEqual([
+        appLayoutPath,
+        appNotFoundPath,
+      ]);
+    }
+  });
+
   it("derives route-miss root boundaries when the app has no root page", () => {
     const routes = [
       {

@@ -1,20 +1,19 @@
 import { createRequire } from "node:module";
-import path, { toSlash } from "pathslash";
-import { pathToFileURL } from "node:url";
+import path from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
 import { parseProgram, SCRIPT_MODULE_ID_RE, walkAst } from "./ast-utils.js";
-
-type NextSwcModule = {
-  loadBindings(): Promise<unknown>;
-  transform(
-    source: string,
-    options: Record<string, unknown>,
-  ): Promise<{ code: string; map?: string }>;
-};
+import {
+  createNextSwcLoader,
+  nextSwcTransformOptions,
+  type NextSwcLoader,
+  type NextSwcModule,
+} from "./next-swc.js";
 
 type StyledJsxPluginOptions = {
   importModule?: (url: string) => Promise<NextSwcModule>;
+  /** Share another plugin's loader, so both use one compiler instance. */
+  loader?: NextSwcLoader;
 };
 
 /**
@@ -70,74 +69,25 @@ function createProjectRequire(projectRoot: string) {
   return createRequire(path.join(projectRoot, "package.json"));
 }
 
-function resolveNextPackageJson(projectRoot: string): string | null {
-  try {
-    return toSlash(createProjectRequire(projectRoot).resolve("next/package.json"));
-  } catch {
-    return null;
-  }
-}
-
-function parserOptions(id: string): Record<string, unknown> {
-  const extension = path.extname(stripViteModuleQuery(id));
-  if (extension === ".ts" || extension === ".tsx") {
-    return { syntax: "typescript", tsx: extension === ".tsx", decorators: true };
-  }
-  return { syntax: "ecmascript", jsx: true };
-}
-
 export function createStyledJsxPlugin(
   initialProjectRoot: string,
   options: StyledJsxPluginOptions = {},
 ): Plugin {
-  let projectRoot = initialProjectRoot;
   let development = false;
-  let nextPackageJson: string | null | undefined;
-  let nextRequire: NodeJS.Require | null | undefined;
-  let compilerPromise: Promise<NextSwcModule> | null = null;
-  const importModule = options.importModule ?? ((url: string) => import(url));
-
-  function getNextPackageJson(): string | null {
-    if (nextPackageJson === undefined) nextPackageJson = resolveNextPackageJson(projectRoot);
-    return nextPackageJson;
-  }
-
-  function getNextRequire(): NodeJS.Require | null {
-    if (nextRequire === undefined) {
-      const packageJson = getNextPackageJson();
-      nextRequire = packageJson ? createRequire(packageJson) : null;
-    }
-    return nextRequire;
-  }
-
-  async function getCompiler(): Promise<NextSwcModule> {
-    if (!compilerPromise) {
-      const requireFromNext = getNextRequire();
-      if (!requireFromNext) {
-        throw new Error(
-          "[vinext] styled-jsx requires an installed next package so vinext can use its matching compiler.",
-        );
-      }
-      const compilerPath = requireFromNext.resolve("next/dist/build/swc");
-      compilerPromise = importModule(pathToFileURL(compilerPath).href).then(async (compiler) => {
-        await compiler.loadBindings();
-        return compiler;
-      });
-    }
-    return compilerPromise;
-  }
+  // The installed Next.js SWC compiler, shared with `compiler.emotion`
+  // (plugins/emotion.ts) when vinext passes its loader in.
+  const loader =
+    options.loader ??
+    createNextSwcLoader(initialProjectRoot, { importModule: options.importModule });
+  const getNextRequire = () => loader.getNextRequire();
+  const getNextPackageJson = () => loader.getNextPackageJson();
 
   return {
     name: "vinext:styled-jsx",
     enforce: "pre",
     configResolved(config) {
       development = config.command === "serve";
-      if (config.root !== projectRoot) {
-        projectRoot = config.root;
-        nextPackageJson = undefined;
-        nextRequire = undefined;
-        compilerPromise = null;
-      }
+      loader.setProjectRoot(config.root);
 
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
       const requireFromNext = development && clientOptimizeDeps ? getNextRequire() : null;
@@ -174,7 +124,7 @@ export function createStyledJsxPlugin(
         } catch {}
 
         try {
-          return createProjectRequire(projectRoot).resolve(source);
+          return createProjectRequire(loader.getProjectRoot()).resolve(source);
         } catch {
           return null;
         }
@@ -212,35 +162,16 @@ export function createStyledJsxPlugin(
         const hasStyledJsxCss = STYLED_JSX_CSS_RE.test(source);
         const hasStyledJsxElement = !hasStyledJsxCss && hasStyledJsxTag(source, id);
         if (!hasStyledJsxCss && !hasStyledJsxElement) return null;
-        if (!getNextRequire()) {
-          throw new Error(
-            "[vinext] styled-jsx requires an installed next package so vinext can use its matching compiler.",
-          );
-        }
-        const compiler = await getCompiler();
-        const result = await compiler.transform(source, {
-          filename: stripViteModuleQuery(id),
-          sourceMaps: true,
-          module: { type: "es6" },
-          // Next's SWC transform runs its `next_ssg` pass unless this is set,
-          // which deletes `getServerSideProps`/`getStaticProps` from the
-          // module: every styled-jsx page then rendered without its props.
-          // Next.js sets it for server compiles; vinext's own
-          // strip-server-exports plugin already owns client-side stripping.
-          disableNextSsg: true,
-          styledJsx: { useLightningcss: false },
-          jsc: {
-            parser: parserOptions(id),
-            transform: {
-              react: {
-                runtime: "automatic",
-                development,
-                useBuiltins: true,
-              },
-              optimizer: { simplify: false },
-            },
-          },
-        });
+        const compiler = await loader.getCompiler("styled-jsx");
+        // The shared options keep `disableNextSsg: true` (see next-swc.ts).
+        const result = await compiler.transform(
+          source,
+          nextSwcTransformOptions({
+            id,
+            development,
+            compilerOptions: loader.getCompilerOptions(),
+          }),
+        );
         return { code: result.code, map: result.map ?? null };
       },
     },

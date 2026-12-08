@@ -10,8 +10,10 @@ import {
   normalizePagesDataRequest,
   shouldAddTrailingSlashToPagesDataPath,
   normalizeNextDataPagePathname,
+  nextUrlDataPagePathname,
   urlParserCreatesPagesDataPath,
 } from "../packages/vinext/src/server/pages-data-route.js";
+import { buildPagesDataPath } from "../packages/vinext/src/shims/internal/pages-data-url.js";
 
 describe("pages-data-route", () => {
   // Ported from cloudflare/vinext#2792: a gSSP null-body status reaches the
@@ -69,6 +71,79 @@ describe("pages-data-route", () => {
     });
   });
 
+  // Ported from Next.js:
+  // packages/next/src/server/lib/match-next-data-pathname.test.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/match-next-data-pathname.test.ts
+  //
+  // Next.js builds this matcher with `getPathMatch('/_next/data/:path*', { sensitive: true })`
+  // (vercel/next.js#99481). `getPathMatch` is case-insensitive by default, so
+  // before that commit a case variant of the internal route was served as a
+  // Pages data request. These cases pin the exact-match contract for the dev
+  // middleware (packages/vinext/src/index.ts), the Node production server
+  // (packages/vinext/src/server/prod-server.ts) and the Worker entry — all
+  // three decide "is this a data request?" through the helpers below.
+  describe("case-sensitive internal route recognition", () => {
+    const BUILD_ID = "build-id";
+    const CASE_VARIANTS = [
+      `/_NEXT/data/${BUILD_ID}/index.json`,
+      `/_next/DATA/${BUILD_ID}/index.json`,
+      `/_NeXt/DaTa/${BUILD_ID}/index.json`,
+      `/_next/data/${BUILD_ID}/index.JSON`,
+    ];
+
+    it("matches the exact internal route", () => {
+      expect(isNextDataPathname(`/_next/data/${BUILD_ID}/index.json`)).toBe(true);
+      expect(parseNextDataPathname(`/_next/data/${BUILD_ID}/index.json`, BUILD_ID)).toEqual({
+        pagePathname: "/",
+      });
+    });
+
+    it.each(CASE_VARIANTS)("isNextDataPathname does not match a case variant: %s", (pathname) => {
+      expect(isNextDataPathname(pathname)).toBe(false);
+    });
+
+    it.each(CASE_VARIANTS)(
+      "parseNextDataPathname returns null for a case variant: %s",
+      (pathname) => {
+        expect(parseNextDataPathname(pathname, BUILD_ID)).toBeNull();
+      },
+    );
+
+    it.each(CASE_VARIANTS)(
+      "normalizePagesDataRequest leaves a case variant as an ordinary request: %s",
+      (pathname) => {
+        const req = new Request(`http://localhost${pathname}?x=1`);
+        const result = normalizePagesDataRequest(req, BUILD_ID);
+
+        expect(result.isDataReq).toBe(false);
+        expect(result.normalizedPathname).toBeNull();
+        expect(result.notFoundResponse).toBeNull();
+        // The URL is left untouched, so route matching sees the raw pathname
+        // and the request falls through to the ordinary 404 path.
+        expect(result.request).toBe(req);
+      },
+    );
+
+    it("keeps a case variant out of the data 404 JSON even when the buildId matches", () => {
+      // A wrong-buildId data URL answers with `{}` JSON so a client
+      // hard-navigates instead of parsing an HTML error page. A case variant
+      // is not a data request at all, so it must not receive that envelope.
+      const req = new Request(`http://localhost/_NEXT/data/wrong-build-id/about.json`);
+      const result = normalizePagesDataRequest(req, BUILD_ID);
+
+      expect(result.notFoundResponse).toBeNull();
+      expect(result.isDataReq).toBe(false);
+    });
+
+    it("does not treat a case variant under basePath as a data request", () => {
+      const req = new Request(`http://localhost/root/_NEXT/data/${BUILD_ID}/about.json`);
+      const result = normalizePagesDataRequest(req, BUILD_ID, "/root");
+
+      expect(result.isDataReq).toBe(false);
+      expect(result.normalizedPathname).toBeNull();
+    });
+  });
+
   describe("urlParserCreatesPagesDataPath", () => {
     it("detects ignored controls that manufacture a data path", () => {
       expect(urlParserCreatesPagesDataPath("/\t_next/data/abc/about.json")).toBe(true);
@@ -114,10 +189,57 @@ describe("pages-data-route", () => {
       });
     });
 
-    it("denormalizes trailing `/index` to a directory", () => {
-      expect(parseNextDataPathname(`/_next/data/${BUILD_ID}/en/index.json`, BUILD_ID)).toEqual({
-        pagePathname: "/en",
+    // Ported from Next.js's `denormalizePagePath`: only the root `index` and
+    // the encoder's leading `index/` segment are rewritten. Next.js 16.2.7
+    // renders `/blog/[slug]` with `slug: "index"` for `blog/index.json`.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/page-path/denormalize-page-path.ts
+    it.each([
+      ["blog/index", "/blog/index"],
+      ["en/index", "/en/index"],
+      ["index/index", "/index"],
+      ["index/index/foo", "/index/foo"],
+      ["index/foo", "/foo"],
+      ["index/[slug]", "/index/[slug]"],
+    ])("resolves the asset path %s to the page %s", (assetPath, pagePathname) => {
+      expect(parseNextDataPathname(`/_next/data/${BUILD_ID}/${assetPath}.json`, BUILD_ID)).toEqual({
+        pagePathname,
       });
+    });
+
+    // Next.js tests an interception marker's intercepted route for a dynamic
+    // segment, and throws (500) on an invalid one. Observed on Next.js 16.2.7.
+    it.each([
+      ["index/(.)[slug]", "/index/(.)[slug]"],
+      ["index/(...)[slug]", "/index/(...)[slug]"],
+      ["index/(..)[slug]", "/index/(..)[slug]"],
+      ["index/(...)x", "/(...)x"],
+      ["index/(group)/(.)[slug]", "/index/(group)/(.)[slug]"],
+    ])(
+      "resolves the interception-marked asset path %s to the page %s",
+      (assetPath, pagePathname) => {
+        expect(
+          parseNextDataPathname(`/_next/data/${BUILD_ID}/${assetPath}.json`, BUILD_ID),
+        ).toEqual({
+          pagePathname,
+        });
+      },
+    );
+
+    it.each(["index/(.)", "index/(..)(..)x"])(
+      "does not resolve the invalid interception route %s",
+      (assetPath) => {
+        expect(
+          parseNextDataPathname(`/_next/data/${BUILD_ID}/${assetPath}.json`, BUILD_ID),
+        ).toBeNull();
+      },
+    );
+
+    it("round-trips encoded page paths that contain index segments", () => {
+      for (const pagePathname of ["/", "/index", "/index/foo", "/blog/index", "/fr/blog/index"]) {
+        expect(parseNextDataPathname(buildPagesDataPath(BUILD_ID, pagePathname), BUILD_ID)).toEqual(
+          { pagePathname },
+        );
+      }
     });
 
     it("returns null for a mismatched buildId", () => {
@@ -310,6 +432,21 @@ describe("pages-data-route", () => {
         if (savedVinext !== undefined) process.env.__VINEXT_DEPLOYMENT_ID = savedVinext;
         if (savedNext !== undefined) process.env.NEXT_DEPLOYMENT_ID = savedNext;
       }
+    });
+  });
+
+  // Ported from Next.js's `getNextPathnameInfo` (`parseData`).
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/router/utils/get-next-pathname-info.ts
+  describe("nextUrlDataPagePathname", () => {
+    it.each([
+      ["/_next/data/any-build/about.json", "/about"],
+      ["/_next/data/any-build/fr/blog/post.json", "/fr/blog/post"],
+      ["/_next/data/any-build/index.json", "/"],
+      ["/_next/data/any-build/index/foo.json", "/"],
+      ["/_next/data/any-build/blog/index.json", "/blog/index"],
+      ["/about", null],
+    ])("presents %s as %s", (pathname, expected) => {
+      expect(nextUrlDataPagePathname(pathname)).toBe(expected);
     });
   });
 

@@ -103,6 +103,7 @@ import {
   markRenderRequestApiUsage,
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
+import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import { addCollectedRequestTags } from "../packages/vinext/src/shims/fetch-cache-state.js";
 import { isPromiseLike } from "../packages/vinext/src/utils/promise.js";
 import { isUnknownRecord } from "../packages/vinext/src/utils/record.js";
@@ -111,6 +112,7 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -128,7 +130,7 @@ import {
   useSearchParams,
   type NavigationContext,
 } from "../packages/vinext/src/shims/navigation.js";
-import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
+import { BailoutToCSRError, notFound } from "../packages/vinext/src/shims/navigation-errors.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "../packages/vinext/src/server/app-rsc-route-matching.js";
 import { cacheLife, io, navigation, prefetch } from "../packages/vinext/src/shims/cache.js";
 import {
@@ -1312,6 +1314,78 @@ describe("app page dispatch", () => {
   );
 
   it.each([
+    { statusCode: 404, kind: "notFound", layout: "server" },
+    { statusCode: 404, kind: "notFound", layout: "client" },
+    { statusCode: 403, kind: "forbidden", layout: "client" },
+  ] as const)(
+    "lets a root layout without a children slot leave its slot's $kind() to the built-in page ($layout layout)",
+    async ({ kind, layout, statusCode }) => {
+      // With experimental.explicitParallelRouteChildren a root layout that
+      // only renders named slots has no `children`, and Next.js re-renders a
+      // root layout around its segment's boundaries only when it has one
+      // (isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot), so the root
+      // segment's file never catches the slot's signal.
+      // Ported from Next.js: test/e2e/app-dir/explicit-parallel-route-children-known-limitations
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${statusCode}`;
+      const boundaries = [{ default: () => null }];
+      const layouts = [
+        {
+          default:
+            layout === "client"
+              ? Object.assign(() => null, { $$typeof: Symbol.for("react.client.reference") })
+              : () => null,
+        },
+      ];
+      const route = {
+        ...createRoute({
+          layouts,
+          layoutTreePositions: [0],
+          routeSegments: ["dashboard"],
+          ...(kind === "forbidden"
+            ? { segmentForbiddens: boundaries, segmentForbiddenTreePositions: [0] }
+            : { segmentNotFounds: boundaries, segmentNotFoundTreePositions: [0] }),
+        }),
+        childrenSlot: { omitted: true, ownerTreePath: "/", state: "unmatched" },
+      };
+      const renderHttpAccessFallbackPage = vi.fn(
+        async () => new Response("<html>fallback</html>", { status: statusCode }),
+      );
+      const { options } = createDispatchOptions({
+        cleanPathname: "/dashboard",
+        renderToReadableStream(_element, { onError }) {
+          onError(
+            tagAppPageSlotError(Object.assign(new Error(digest), { digest }), 0),
+            undefined,
+            undefined,
+          );
+          return createStream(["flight"]);
+        },
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            throw Object.assign(new Error(digest), { digest });
+          },
+        }),
+        params: {},
+        route,
+      });
+      options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
+
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(statusCode);
+      expect(renderHttpAccessFallbackPage).toHaveBeenCalledWith(
+        statusCode,
+        expect.objectContaining({
+          boundaryModule:
+            kind === "forbidden" ? DEFAULT_FORBIDDEN_MODULE : DEFAULT_NOT_FOUND_MODULE,
+          layouts: [],
+        }),
+        null,
+      );
+    },
+  );
+
+  it.each([
     { statusCode: 403, kind: "forbidden", layout: "server" },
     { statusCode: 401, kind: "unauthorized", layout: "server" },
     { statusCode: 403, kind: "forbidden", layout: "client" },
@@ -1396,6 +1470,85 @@ describe("app page dispatch", () => {
     expect(buildPageElement.mock.calls[0]?.[4]).toMatchObject({
       serveStreamingMetadata: false,
     });
+  });
+
+  it("marks the error page of a prerender whose page fails to build", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const renderErrorPage = (
+      isStaticGenerationEdgeRuntime?: boolean,
+      usesDynamicApi = false,
+      buildError: unknown = new Error("build failed"),
+    ) => {
+      const { options } = createDispatchOptions({
+        buildPageElement: async () => {
+          if (usesDynamicApi) markDynamicUsage();
+          throw buildError;
+        },
+        isStaticGenerationEdgeRuntime,
+      });
+      options.renderErrorBoundaryPage = vi.fn(async () => new Response("error", { status: 500 }));
+      return dispatchAppPage(options);
+    };
+
+    const response = await renderErrorPage();
+    expect(response.status).toBe(500);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    // Next.js doesn't prerender an edge runtime page.
+    const edgeResponse = await renderErrorPage(true);
+    expect(edgeResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    // Nor a binding the prerender can't provide.
+    const bindingError = new Error("Cloudflare bindings are unavailable");
+    Object.defineProperty(bindingError, Symbol.for(PRERENDER_BINDINGS_UNAVAILABLE_KEY), {
+      value: true,
+    });
+    const bindingResponse = await renderErrorPage(false, false, bindingError);
+    expect(bindingResponse.status).toBe(500);
+    expect(bindingResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    // Nor a page that turned dynamic before it failed. Last, since the dynamic
+    // usage outlives this render.
+    const dynamicResponse = await renderErrorPage(false, true);
+    expect(dynamicResponse.status).toBe(500);
+    expect(dynamicResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("fails a prerendered page's build on the errors of the fallback answering its signal", async () => {
+    const renderFallback = async (isStaticGenerationEdgeRuntime?: boolean) => {
+      const { options } = createDispatchOptions({
+        buildPageElement: async () => {
+          throw Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+            digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+          });
+        },
+        isStaticGenerationEdgeRuntime,
+      });
+      const renderHttpAccessFallbackPage = vi.fn<DispatchOptions["renderHttpAccessFallbackPage"]>(
+        async () => new Response("<html>not found</html>", { status: 404 }),
+      );
+      options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
+      const response = await dispatchAppPage(options);
+      expect(response.status).toBe(404);
+      expect(renderHttpAccessFallbackPage).toHaveBeenCalledTimes(1);
+      return renderHttpAccessFallbackPage.mock.calls[0]?.[1];
+    };
+
+    // A runtime render tracks nothing.
+    expect(await renderFallback()).not.toHaveProperty("tracksPrerenderRenderErrors");
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    expect(await renderFallback()).toMatchObject({ tracksPrerenderRenderErrors: true });
+    // Next.js doesn't prerender an edge runtime page.
+    expect(await renderFallback(true)).not.toHaveProperty("tracksPrerenderRenderErrors");
+  });
+
+  it("doesn't mark the error page of a runtime render whose page fails to build", async () => {
+    const { options } = createDispatchOptions({
+      buildPageElement: async () => {
+        throw new Error("build failed");
+      },
+    });
+    options.renderErrorBoundaryPage = vi.fn(async () => new Response("error", { status: 500 }));
+    const response = await dispatchAppPage(options);
+    expect(response.status).toBe(500);
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
   });
 
   it("preserves request-time metadata placement for PPR fallback-shell prerenders", async () => {
@@ -1659,6 +1812,29 @@ describe("app page dispatch", () => {
       );
       expect(cached.headers.get("x-vinext-static-shell")).toBe("complete");
       await expect(cached.text()).resolves.toBe("flight");
+    });
+
+    // A Response Store data revalidator replays the request that stored the
+    // entry; a cached function or fetch the shell reads runs only when it renders.
+    it("renders the shell past a stored one, without storing it, when it recomputes a data entry", async () => {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+        React.createElement("main", null, "page"),
+      );
+      const { options, isrSetFallbackShell } = createStaticShellOptions({ buildPageElement });
+      await (
+        await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options))
+      ).text();
+      vi.mocked(options.isrGetFallbackShell!).mockClear();
+
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage({ ...options, regeneratesDataEntry: true }),
+      );
+      await expect(response.text()).resolves.toBe("flight");
+      expect(options.isrGetFallbackShell).not.toHaveBeenCalled();
+      expect(buildPageElement).toHaveBeenCalledTimes(2);
+      // The stored shell refreshes when it goes stale itself, as Next.js
+      // doesn't rewrite a prerender when a data entry it read revalidates.
+      expect(isrSetFallbackShell).toHaveBeenCalledTimes(1);
     });
 
     it("stores the shell's lifetime and tags without replaying their headers", async () => {
@@ -5373,12 +5549,17 @@ describe("app page dispatch", () => {
       return { cacheControl: response.headers.get("cache-control"), isrSet };
     };
 
-    await expect(dispatchWithOwnerDefault({ default: () => null }, false)).resolves.toMatchObject({
-      cacheControl: "s-maxage=31536000, stale-while-revalidate",
+    // Dev answers every App page response with `no-store` (vercel/next.js#97505,
+    // our DEV_DOCUMENT_CACHE_CONTROL), so the classification shows only in
+    // production: a static intercept is never stored but isn't dynamic either.
+    await expect(dispatchWithOwnerDefault({ default: () => null }, true)).resolves.toMatchObject({
+      cacheControl: "no-store, must-revalidate",
     });
     await expect(
-      dispatchWithOwnerDefault({ default: () => null, dynamic: "force-dynamic" }, false),
-    ).resolves.toMatchObject({ cacheControl: "no-store, must-revalidate" });
+      dispatchWithOwnerDefault({ default: () => null, dynamic: "force-dynamic" }, true),
+    ).resolves.toMatchObject({
+      cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+    });
     const production = await dispatchWithOwnerDefault({ default: () => null, revalidate: 0 }, true);
     expect(production.cacheControl).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
     expect(production.isrSet).not.toHaveBeenCalled();
@@ -7444,7 +7625,9 @@ describe("app page dispatch", () => {
         },
       );
 
-      expect(isrGet).not.toHaveBeenCalled();
+      // It reads the entries only to re-store them should the render fail, as
+      // Next.js's handleGet reads the previous entry before it revalidates.
+      expect(isrGet).toHaveBeenCalledTimes(2);
       expect(scheduleBackgroundRegeneration).not.toHaveBeenCalled();
       expect(readPolicy).toEqual([true]);
     },
@@ -7488,6 +7671,236 @@ describe("app page dispatch", () => {
     const bodies = await Promise.all(responses.map((response) => response.text()));
     expect(bodies[0]).not.toBe("");
     expect(bodies[1]).toBe(bodies[0]);
+  });
+
+  // As in Next.js, an on-demand revalidation whose render reports an error, even
+  // one a Suspense boundary caught, fails, so `res.revalidate()` throws, and the
+  // previous entry is re-stored with a short revalidate. Only a PPR render that
+  // turned dynamic is excused, as the build excuses it.
+  it.each([
+    { name: "a Flight error", reports: "flight", failed: true },
+    { name: "an SSR error", reports: "ssr", failed: true },
+    // These fail before the render schedules its writes: an error the error
+    // boundary recovers from the shell, or one the page throws as it builds.
+    { name: "a shell error", reports: "shell", failed: true },
+    { name: "a page build error", reports: "build", failed: true },
+    // Without PPR, Next.js fails a revalidation that turned dynamic anyway.
+    {
+      name: "a page build error after turning dynamic",
+      reports: "build",
+      failed: true,
+      dynamic: true,
+    },
+    {
+      name: "a page build error that no boundary renders",
+      reports: "build",
+      failed: true,
+      throws: true,
+    },
+    // A stream that fails once the render has returned rejects as it is read.
+    {
+      name: "a stream error",
+      reports: "stream",
+      failed: true,
+      isRscRequest: true,
+      throws: true,
+    },
+    // Next.js rethrows the bail-out instead of rendering an error boundary.
+    { name: "a useSearchParams() outside Suspense", reports: "bailout", failed: true },
+    // Next.js re-stores whatever it read, so an expired entry is revived.
+    {
+      name: "a Flight error over an expired entry",
+      reports: "flight",
+      failed: true,
+      expired: true,
+    },
+    { name: "an RSC request's Flight error", reports: "flight", failed: true, isRscRequest: true },
+    // A variant's payload is never the page's document, which it leaves alone.
+    {
+      name: "a prefetch shell's Flight error",
+      reports: "flight",
+      failed: true,
+      isRscRequest: true,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      restored: ["rsc"],
+    },
+    // The entries are read before the render, so a write since is newer.
+    {
+      name: "a Flight error after another render's write",
+      reports: "flight",
+      failed: true,
+      overwritten: true,
+      restored: [],
+    },
+    // Without PPR, Next.js fails a revalidation that turned dynamic anyway.
+    {
+      name: "a Flight error after turning dynamic",
+      reports: "flight",
+      failed: true,
+      dynamic: true,
+    },
+    // One that turns dynamic before its writes skips them, yet still fails.
+    {
+      name: "a Flight error after turning dynamic first",
+      reports: "flight",
+      failed: true,
+      dynamic: "first",
+    },
+    // With PPR, a dynamic hole Next.js postpones is excused.
+    {
+      name: "a PPR route's Flight error after turning dynamic",
+      reports: "flight",
+      failed: false,
+      dynamic: true,
+      ppr: true,
+    },
+    // A PPR route's RSC render never writes the page's document.
+    {
+      name: "a PPR route's RSC Flight error",
+      reports: "flight",
+      failed: true,
+      isRscRequest: true,
+      ppr: true,
+      restored: ["rsc"],
+    },
+    { name: "no error", reports: false, failed: false },
+    // A render that is never stored isn't checked, whenever its error comes.
+    { name: "a never-stored render's error", reports: "early", failed: false, scriptNonce: "n" },
+  ] as const)("answers an on-demand revalidation with $name accordingly", async (testCase) => {
+    const { reports, failed } = testCase;
+    const isRscRequest = "isRscRequest" in testCase && testCase.isRscRequest;
+    const dynamic = "dynamic" in testCase && testCase.dynamic;
+    const scriptNonce = "scriptNonce" in testCase ? testCase.scriptNonce : undefined;
+    const renderMode = "renderMode" in testCase ? testCase.renderMode : undefined;
+    const restored: readonly string[] = ("restored" in testCase && testCase.restored) || [
+      "html",
+      "rsc",
+    ];
+    const previous: ISRCacheEntry = {
+      ...("expired" in testCase ? { isExpired: true } : {}),
+      isStale: "expired" in testCase,
+      value: {
+        cacheControl: { revalidate: 3600 },
+        lastModified: Date.now(),
+        value: buildCachedAppPageValue(
+          "<html>stored</html>",
+          new TextEncoder().encode("stored-flight").buffer,
+          200,
+          buildQueryInvariantRenderObservation(),
+        ),
+      },
+    };
+    const newer: ISRCacheEntry = {
+      ...previous,
+      value: { ...previous.value, lastModified: previous.value.lastModified + 1 },
+    };
+    let rendered = false;
+    const shellError = new Error("layout failure");
+    const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+    const { options } = createDispatchOptions({
+      ...("ppr" in testCase ? { pprRuntime: appPagePprRuntime } : {}),
+      async buildPageElement() {
+        if (reports === "build") {
+          if (dynamic) markDynamicUsage();
+          throw shellError;
+        }
+        return React.createElement("div", null, "fresh");
+      },
+      isProduction: true,
+      isRscRequest,
+      isrGet: vi.fn(async () => ("overwritten" in testCase && rendered ? newer : previous)),
+      isrSet,
+      renderMode,
+      // Its document closes once it has read the whole Flight stream, as
+      // handleSsr's does.
+      loadSsrHandler: async () => ({
+        async handleSsr(rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef && captureOptions.sideStream) {
+            captureOptions.capturedRscDataRef.value = new Response(
+              captureOptions.sideStream,
+            ).arrayBuffer();
+          }
+          const flight = new Response(rscStream).arrayBuffer();
+          if (reports === "shell" || reports === "bailout") {
+            await flight;
+            throw reports === "shell" ? shellError : new BailoutToCSRError("useSearchParams()");
+          }
+          return new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await flight;
+              // A client component's server-only error, inside Suspense.
+              if (reports === "ssr") captureOptions?.onSsrError?.(new Error("client failure"));
+              controller.enqueue(new TextEncoder().encode("<html>page</html>"));
+              controller.close();
+            },
+          });
+        },
+      }),
+      renderToReadableStream(_element, renderOptions) {
+        rendered = true;
+        if (reports === "early") {
+          renderOptions?.onError?.(new Error("shell failure"), undefined, undefined);
+        }
+        if (reports === "shell") renderOptions?.onError?.(shellError, undefined, undefined);
+        if (dynamic === "first") markDynamicUsage();
+        return new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode("flight"));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            if (dynamic === true) markDynamicUsage();
+            if (reports === "stream") {
+              controller.error(shellError);
+              return;
+            }
+            if (reports === "flight") {
+              renderOptions?.onError?.(new Error("suspended failure"), undefined, undefined);
+            }
+            controller.close();
+          },
+        });
+      },
+      revalidateSeconds: 60,
+    });
+    options.scriptNonce = scriptNonce;
+    options.renderErrorBoundaryPage = vi.fn(async () =>
+      "throws" in testCase ? null : new Response("error", { status: 500 }),
+    );
+
+    const dispatched = runWithRequestContext(
+      createRequestContext({ isOnDemandRevalidate: true }),
+      () => dispatchAppPage(options),
+    );
+    if ("throws" in testCase) {
+      await expect(dispatched).rejects.toBe(shellError);
+      expect(
+        [...isrSet.mock.calls]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, , policy]) => [key.split(":")[0], policy.cacheControl]),
+      ).toEqual(restored.map((kind) => [kind, { revalidate: 30 }]));
+      return;
+    }
+    const response = await dispatched;
+    await response.arrayBuffer();
+
+    if (!failed) {
+      expect(response.status).toBe(200);
+      expect(isrSet).toHaveBeenCalledTimes(dynamic || scriptNonce ? 0 : 2);
+      return;
+    }
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    // The previous entry's document and payload both.
+    expect(
+      [...isrSet.mock.calls]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, data, policy]) => [
+          key.split(":")[0],
+          data === previous.value.value,
+          policy.cacheControl,
+        ]),
+    ).toEqual(restored.map((kind) => [kind, true, { revalidate: 30 }]));
   });
 
   it("bypasses shared caches for an unverified interception context", async () => {
@@ -8178,26 +8591,85 @@ describe("app page dispatch", () => {
     expect(afterRan).toBe(true);
   });
 
+  // As in `next build`, a regeneration whose render reported an error throws
+  // it, so the stale entry stays.
+  it("never stores a stale regeneration whose render reported an error", async () => {
+    const route = createRoute({ pattern: "/posts/[slug]", routeSegments: ["posts", "[slug]"] });
+    let scheduledRender: unknown = null;
+    const isrSet = vi.fn(async () => {});
+    const { options } = createDispatchOptions({
+      cleanPathname: "/posts/hello",
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+      ),
+      isrSet,
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      renderToReadableStream(_element, renderOptions) {
+        // A Suspense boundary's error, which the page still renders around.
+        renderOptions?.onError?.(new Error("suspended failure"), undefined, undefined);
+        return createStream(["flight"]);
+      },
+      revalidateSeconds: 60,
+      route,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+
+    const response = await dispatchAppPage(options);
+
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    await expect(response.text()).resolves.toBe("<html>stale</html>");
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected stale HTML response to schedule regeneration");
+    }
+    await expect(scheduledRender()).rejects.toThrow("suspended failure");
+    expect(isrSet).not.toHaveBeenCalled();
+  });
+
   // Under PPR, Next.js renders a non-prefetch RSC request dynamically unless its
   // path was generated at build time, whose RSC request is answered from the
-  // page's entry and regenerates its document too.
-  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
+  // page's entry and regenerates its document too. The dynamic request of a
+  // path not generated at build time is never answered from a stored entry: a
+  // stale one only schedules its regeneration in the background
+  // (`isDynamicRSCRequest` and the `isStale` branch, app-page-runtime.ts in
+  // 16.4.6), so the response is a fresh render.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
   it.each([
     {
+      cacheState: "STALE",
       label: "a path generated at build time",
       renderedConcreteUrlPaths: new Set(["/posts/hello"]),
-      scheduledKey: "html:/posts/hello",
+      foregroundStored: [],
+      scheduledKeys: ["html:/posts/hello"],
       stored: ["rsc:/posts/hello", "html:/posts/hello"],
     },
     {
+      cacheState: "MISS",
       label: "a path not generated at build time",
       renderedConcreteUrlPaths: new Set(["/posts/other"]),
-      scheduledKey: "rsc:/posts/hello",
+      // Its miss renders from the route's fallback shell, which it schedules
+      // too when the route has none yet. Unlike Next.js, whose dynamic RSC
+      // render is never stored, the miss stores its own payload, as a request
+      // with no entry at all does.
+      foregroundStored: ["rsc:/posts/hello"],
+      scheduledKeys: ["rsc:/posts/hello", "shell:/posts/[slug]"],
       stored: ["rsc:/posts/hello"],
     },
   ])(
     "regenerates the document from a stale PPR RSC request only for $label",
-    async ({ renderedConcreteUrlPaths, scheduledKey, stored }) => {
+    async ({ cacheState, foregroundStored, renderedConcreteUrlPaths, scheduledKeys, stored }) => {
       const scheduled: Array<{ key: string; renderFn: () => Promise<void> }> = [];
       const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
       const { options } = createDispatchOptions({
@@ -8235,10 +8707,13 @@ describe("app page dispatch", () => {
       const response = await dispatchAppPage(options);
       await response.arrayBuffer();
 
-      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
-      expect(scheduled.map(({ key }) => key)).toEqual([scheduledKey]);
+      expect(response.headers.get("x-vinext-cache")).toBe(cacheState);
+      expect(scheduled.map(({ key }) => key)).toEqual(scheduledKeys);
+      await vi.waitFor(() =>
+        expect(isrSet.mock.calls.map(([key]) => key)).toEqual(foregroundStored),
+      );
       await scheduled[0].renderFn();
-      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(stored);
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual([...foregroundStored, ...stored]);
     },
   );
 
@@ -10092,6 +10567,78 @@ describe("app page dispatch", () => {
     expect(buildPageElement).not.toHaveBeenCalled();
   });
 
+  it("renders a page whole, past its own shell, when it recomputes a data entry", async () => {
+    const buildPageElement = createParamTextPageElement();
+    const isrGet = vi.fn(async (key: string) =>
+      key === "shell:/en/blog/new-post"
+        ? buildISRCacheEntry(
+            buildCachedAppPageValue("<html><head></head><body>Own shell</body></html>"),
+            false,
+          )
+        : null,
+    );
+    const { options } = createPprBlogDispatchOptions({ buildPageElement, isrGet });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({ ...options, regeneratesDataEntry: true }),
+    );
+    await response.text();
+
+    // A cached function or fetch in the part the shell holds runs only when
+    // that part renders.
+    expect(isrGet.mock.calls.map(([key]) => key)).not.toContain("shell:/en/blog/new-post");
+    expect(buildPageElement).toHaveBeenCalled();
+  });
+
+  it("asks generateStaticParams, without a shell, when it recomputes a data entry", async () => {
+    const scheduledKeys: string[] = [];
+    const generateStaticParams = vi.fn(async () => [{ locale: "en", slug: "hello" }]);
+    const isrGet = vi.fn(async (_key: string) => null);
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      generateStaticParams,
+      isrGet,
+    });
+
+    await (
+      await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage({
+          ...options,
+          regeneratesDataEntry: true,
+          scheduleFallbackShellRegeneration(key) {
+            scheduledKeys.push(key);
+          },
+        }),
+      )
+    ).text();
+
+    // A cached fetch the generator reads regenerates as the request without
+    // stored shells would.
+    expect(generateStaticParams).toHaveBeenCalledOnce();
+    expect(isrGet.mock.calls.map(([key]) => key).filter((key) => key.startsWith("shell:"))).toEqual(
+      [],
+    );
+    expect(scheduledKeys).toEqual([]);
+  });
+
+  it("asks generateStaticParams once, recomputing a data entry, when its dynamicParams check did", async () => {
+    const generateStaticParams = vi.fn(async () => [{ locale: "en", slug: "new-post" }]);
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      generateStaticParams,
+      isrGet: vi.fn(async () => null),
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({ ...options, dynamicParamsConfig: false, regeneratesDataEntry: true }),
+    );
+
+    expect(response.status).toBe(200);
+    await response.text();
+    // A cached fetch the generator reads is recomputed once, by the check.
+    expect(generateStaticParams).toHaveBeenCalledOnce();
+  });
+
   it("serves a path's own shell another request stored while it asked generateStaticParams", async () => {
     let ownShellReads = 0;
     const buildPageElement = createParamTextPageElement();
@@ -10416,48 +10963,58 @@ describe("app page dispatch", () => {
     },
   );
 
-  it("produces a path's own shell after a render that reads dynamic data in a boundary", async () => {
-    const jobs = new Map<string, () => Promise<void>>();
-    const { options } = createPprBlogDispatchOptions({
-      buildPageElement: createParamTextPageElement("fresh"),
-      cleanPathname: "/en/blog/hello",
-      isProduction: true,
-      isrGet: vi.fn(async () => null),
-      loadSsrHandler: async () => ({
-        async handleSsr() {
-          const encoder = new TextEncoder();
-          let sent = false;
-          // The page streams its shell first, and reads cookies in a boundary
-          // that resolves after it.
-          return new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (!sent) {
-                sent = true;
-                controller.enqueue(encoder.encode("<html><head></head><body>shell"));
-                return;
-              }
-              markDynamicUsage();
-              controller.enqueue(encoder.encode("hole</body></html>"));
-              controller.close();
-            },
-          });
-        },
-      }),
-      params: { locale: "en", slug: "hello" },
-      request: new Request("https://example.test/en/blog/hello"),
-    });
+  it.each([{ regeneratesDataEntry: false }, { regeneratesDataEntry: true }])(
+    "produces a path's own shell after a render that reads dynamic data in a boundary (regeneratesDataEntry: $regeneratesDataEntry)",
+    async ({ regeneratesDataEntry }) => {
+      const jobs = new Map<string, () => Promise<void>>();
+      const { options } = createPprBlogDispatchOptions({
+        buildPageElement: createParamTextPageElement("fresh"),
+        cleanPathname: "/en/blog/hello",
+        isProduction: true,
+        isrGet: vi.fn(async () => null),
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            const encoder = new TextEncoder();
+            let sent = false;
+            // The page streams its shell first, and reads cookies in a boundary
+            // that resolves after it.
+            return new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true;
+                  controller.enqueue(encoder.encode("<html><head></head><body>shell"));
+                  return;
+                }
+                markDynamicUsage();
+                controller.enqueue(encoder.encode("hole</body></html>"));
+                controller.close();
+              },
+            });
+          },
+        }),
+        params: { locale: "en", slug: "hello" },
+        request: new Request("https://example.test/en/blog/hello"),
+      });
 
-    const response = await runWithRequestContext(createRequestContext(), () =>
-      dispatchAppPage({
-        ...options,
-        scheduleFallbackShellRegeneration(key, job) {
-          if (!jobs.has(key)) jobs.set(key, job);
-        },
-      }),
-    );
-    await response.text();
-    await vi.waitFor(() => expect([...jobs.keys()]).toContain("shell:/en/blog/hello"));
-  });
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage({
+          ...options,
+          regeneratesDataEntry,
+          scheduleFallbackShellRegeneration(key, job) {
+            if (!jobs.has(key)) jobs.set(key, job);
+          },
+        }),
+      );
+      await response.text();
+      if (regeneratesDataEntry) {
+        // A shell it produced would hold the data entry as stored.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect([...jobs.keys()]).toEqual([]);
+      } else {
+        await vi.waitFor(() => expect([...jobs.keys()]).toContain("shell:/en/blog/hello"));
+      }
+    },
+  );
 
   it("renders an on-demand revalidation blocking instead of resuming its fallback shell", async () => {
     const buildPageElement = createParamTextPageElement();

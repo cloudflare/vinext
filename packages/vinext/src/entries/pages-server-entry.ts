@@ -226,6 +226,7 @@ export function __ensureInstrumentation(ctx) {
     module: middlewareModule,
     request,
     restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
+    skipProxyUrlNormalize: vinextConfig.skipProxyUrlNormalize,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -373,15 +374,6 @@ export async function generateServerEntry(
     (r: Route, i: number) => `page_${i} = await import(${JSON.stringify(r.filePath)});`,
   );
 
-  const apiImports = apiRoutes.map((r: Route, i: number) =>
-    instrumentationPath
-      ? `let api_${i};`
-      : `import * as api_${i} from ${JSON.stringify(r.filePath)};`,
-  );
-  const apiImportInitializers = apiRoutes.map(
-    (r: Route, i: number) => `api_${i} = await import(${JSON.stringify(r.filePath)});`,
-  );
-
   // Build the route table — include filePath for SSR manifest lookup
   const appRunsInitialProps = await namesGetInitialProps(
     findRouteFileWithExts(pagesDir, "_app", fileMatcher),
@@ -396,9 +388,12 @@ export async function generateServerEntry(
     }),
   );
 
+  // Next.js bundles each API route on its own and loads it on its first
+  // request. handlePagesApiRoute loads `loadModule` the same way, so API
+  // modules stay off server startup (server/pages-api-route.ts).
   const apiRouteEntries = apiRoutes.map(
-    (r: Route, i: number) =>
-      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: ${instrumentationPath ? "null" : `api_${i}`} }`,
+    (r: Route) =>
+      `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: null, loadModule: () => import(${JSON.stringify(r.filePath)}) }`,
   );
 
   // Check for _app, _document, and _error.
@@ -525,10 +520,8 @@ async function __initializeApplication() {
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
   ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
-  ${apiImportInitializers.join("\n  ")}
   ${specialModuleInitializers.join("\n  ")}
   ${pageRoutes.map((_, index) => `pageRoutes[${index}].module = page_${index};`).join("\n  ")}
-  ${apiRoutes.map((_, index) => `apiRoutes[${index}].module = api_${index};`).join("\n  ")}
   _errorPageRoute.module = ErrorPageModule;
   _renderPage = __createRenderPage();
 }
@@ -576,6 +569,7 @@ export async function runMiddleware(request, ctx, options) {
     module: middlewareModule,
     request,
     restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
+    skipProxyUrlNormalize: vinextConfig.skipProxyUrlNormalize,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -699,7 +693,6 @@ const _appAssetPath = ${appAssetPathJson};
 ${docImportCode}
 ${appImportCode}
 ${pageImports.join("\n")}
-${apiImports.join("\n")}
 ${errorImportCode}
 
 export const pageRoutes = [
@@ -884,7 +877,7 @@ export async function renderPage(request, url, manifest, ctx, middlewareHeaders,
 
 
 
-export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin, edgeRuntime = "worker", initialResponseHeaders) {
+export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin, edgeRuntime = "worker", initialResponseHeaders, middlewareResponseHeaders, middlewareSetCookies) {
   ${instrumentationPath ? "await __ensureInstrumentation(ctx);" : ""}
   __registerConfiguredCacheAdapters();
   const match = matchRoute(url, apiRoutes);
@@ -892,6 +885,8 @@ export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin,
     ctx,
     edgeRuntime,
     initialResponseHeaders,
+    middlewareResponseHeaders,
+    middlewareSetCookies,
     match,
     nextConfig: vinextConfig,
     request,

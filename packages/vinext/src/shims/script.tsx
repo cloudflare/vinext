@@ -69,6 +69,10 @@ function buildBeforeInteractiveScriptProps(options: {
       ),
     };
   }
+  // Next.js marks every script it renders or loads with its strategy, after the
+  // author's props (pages/_document.tsx getPreNextScripts and
+  // getBeforeInteractiveInlineScripts).
+  scriptProps["data-nscript"] = "beforeInteractive";
   return scriptProps;
 }
 

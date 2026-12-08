@@ -10,9 +10,21 @@ import {
   handlePagesApiRoute,
   type PagesApiRouteMatch,
 } from "../packages/vinext/src/server/pages-api-route.js";
-import { isVinextStreamedApiResponse } from "../packages/vinext/src/server/pages-node-compat.js";
-import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  isVinextStreamedApiResponse,
+  type PagesApiReqResResponse,
+} from "../packages/vinext/src/server/pages-node-compat.js";
+import {
+  getRequestExecutionContext,
+  runWithExecutionContext,
+} from "../packages/vinext/src/shims/request-context.js";
+import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
+import { CACHEABILITY_REQUEST_STATE } from "../packages/vinext/src/shims/cacheability-classification.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
   FrameworkTracingBackendSpan,
@@ -43,7 +55,7 @@ registerFrameworkTracingIntegration({
   },
 });
 
-type PagesApiRouteModule = PagesApiRouteMatch["route"]["module"];
+type PagesApiRouteModule = NonNullable<PagesApiRouteMatch["route"]["module"]>;
 
 function createMatch(
   handler: PagesApiRouteModule["default"],
@@ -63,6 +75,100 @@ function createMatch(
 }
 
 describe("pages api route", () => {
+  describe("lazy API route modules", () => {
+    function createLazyMatch(loadModule: () => Promise<PagesApiRouteModule>): PagesApiRouteMatch {
+      return { params: {}, route: { pattern: "/api/lazy", module: null, loadModule } };
+    }
+
+    it("loads the module once for concurrent first requests, outside the request context", async () => {
+      const contextsAtLoad: unknown[] = [];
+      let releaseLoad!: () => void;
+      const loadStarted = new Promise<void>((resolve) => {
+        releaseLoad = resolve;
+      });
+      const loadModule = vi.fn(async (): Promise<PagesApiRouteModule> => {
+        contextsAtLoad.push(getRequestExecutionContext());
+        await loadStarted;
+        return { default: (_req, res) => res.json({ ok: true }) };
+      });
+      const match = createLazyMatch(loadModule);
+      const waitUntil = vi.fn();
+      const ctx = { waitUntil, passThroughOnException() {} };
+      const request = () =>
+        handlePagesApiRoute({
+          ctx,
+          match,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
+
+      const responses = [request(), request()];
+      await vi.waitFor(() => expect(loadModule).toHaveBeenCalled());
+      // Before any handler runs, the only waitUntil registration is the shared
+      // load, which keeps it alive past a cancelled first request on Workers.
+      expect(waitUntil).toHaveBeenCalledTimes(1);
+      releaseLoad();
+      for (const response of await Promise.all(responses)) {
+        expect(await response.json()).toEqual({ ok: true });
+      }
+      expect(await (await request()).json()).toEqual({ ok: true });
+
+      expect(loadModule).toHaveBeenCalledTimes(1);
+      expect(contextsAtLoad).toEqual([null]);
+      expect(match.route.loading).toBeNull();
+    });
+
+    // Hybrid App/Pages dispatch can reach the loader inside the unified
+    // request context, so module scope must not see that request's cookies.
+    it("evaluates the module outside the unified request context", async () => {
+      const request = new Request("https://example.com/api/lazy", {
+        headers: { cookie: "session=victim-secret" },
+      });
+      const match = createLazyMatch(
+        () => import("./fixtures/module-scope-request-capture.js") as Promise<PagesApiRouteModule>,
+      );
+
+      const liveCookie = await runWithRequestContext(
+        createRequestContext({ headersContext: headersContextFromRequest(request) }),
+        async () => {
+          const live = (await cookies()).get("session")?.value;
+          await handlePagesApiRoute({ match, request, url: "/api/lazy" });
+          return live;
+        },
+      );
+
+      expect(liveCookie).toBe("victim-secret");
+      expect(
+        (match.route.module as { moduleScopeCookieAccess?: string }).moduleScopeCookieAccess,
+      ).toBe("rejected-no-request-context");
+    });
+
+    // An ES module that throws while evaluating stays errored, so the failed
+    // load is kept and every request reports it instead of re-importing.
+    it("reports a module that throws while loading on every request", async () => {
+      const loadError = new Error("module evaluation failed");
+      const loadModule = vi.fn<() => Promise<PagesApiRouteModule>>().mockRejectedValue(loadError);
+      const match = createLazyMatch(loadModule);
+      const reportRequestError = vi.fn();
+      const request = () =>
+        handlePagesApiRoute({
+          initialResponseHeaders: new Headers({ "x-from-middleware": "present" }),
+          match,
+          reportRequestError,
+          request: new Request("https://example.com/api/lazy"),
+          url: "/api/lazy",
+        });
+
+      for (const response of [await request(), await request()]) {
+        expect(response.status).toBe(500);
+        expect(response.headers.get("x-from-middleware")).toBe("present");
+      }
+      expect(reportRequestError).toHaveBeenCalledTimes(2);
+      expect(reportRequestError).toHaveBeenCalledWith(loadError, "/api/lazy");
+      expect(loadModule).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("scopes cacheForRequest to the API request, like a page render", async () => {
     // A database client must not outlive its request on Workers (#537):
     // cacheForRequest gives one per request, shared by every call in it.
@@ -125,6 +231,196 @@ describe("pages api route", () => {
     });
 
     expect(response.headers.getSetCookie()).toEqual(initialResponseHeaders.getSetCookie());
+  });
+
+  // Ported from Next.js: packages/next/src/server/lib/router-server.ts writes
+  // middleware response headers onto `res` before the API handler runs, and
+  // packages/next/src/server/lib/patch-set-header.ts keeps middleware cookies.
+  it("installs middleware headers before a Node handler so its setHeader() wins", async () => {
+    const middlewareResponseHeaders = new Headers({
+      "Cache-Control": "private, max-age=7",
+      "Proxy-Authenticate": 'Basic realm="middleware"',
+      "WWW-Authenticate": 'Basic realm="middleware"',
+    });
+    middlewareResponseHeaders.append("Set-Cookie", "middleware=1; Path=/");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        expect(res.getHeader("Cache-Control")).toBe("private, max-age=7");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("WWW-Authenticate", 'Bearer realm="handler"');
+        res.setHeader("Set-Cookie", ["handler=1; Path=/", "middleware=1; Path=/"]);
+        res.status(401).end("no");
+      }),
+      middlewareResponseHeaders,
+      request: new Request("https://example.com/api/auth"),
+      url: "/api/auth",
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("WWW-Authenticate")).toBe('Bearer realm="handler"');
+    expect(response.headers.get("Proxy-Authenticate")).toBe('Basic realm="middleware"');
+    expect(response.headers.getSetCookie()).toEqual(["middleware=1; Path=/", "handler=1; Path=/"]);
+  });
+
+  it("lets a Node handler pass middleware cookies back without duplicating them", async () => {
+    const middlewareResponseHeaders = new Headers();
+    middlewareResponseHeaders.append("Set-Cookie", "middleware=1; Path=/");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        const existing = res.getHeader("Set-Cookie");
+        res.setHeader("Set-Cookie", Array.isArray(existing) ? existing : []);
+        res.end("ok");
+      }),
+      middlewareResponseHeaders,
+      request: new Request("https://example.com/api/cookies"),
+      url: "/api/cookies",
+    });
+
+    expect(response.headers.getSetCookie()).toEqual(["middleware=1; Path=/"]);
+  });
+
+  it.each([
+    { name: "re-sets middleware's own value", resets: true },
+    { name: "leaves middleware's value alone", resets: false },
+  ])("records an explicit policy only when a Node handler $name", async ({ resets }) => {
+    const state: { explicitResponseCachePolicy?: boolean } = {};
+    const ctx = { waitUntil() {} };
+    Reflect.set(ctx, CACHEABILITY_REQUEST_STATE, state);
+
+    const response = await handlePagesApiRoute({
+      ctx,
+      match: createMatch((_req, res) => {
+        if (resets) res.setHeader("Cache-Control", "public, s-maxage=60");
+        res.end("ok");
+      }),
+      middlewareResponseHeaders: new Headers({ "Cache-Control": "public, s-maxage=60" }),
+      request: new Request("https://example.com/api/policy"),
+      url: "/api/policy",
+    });
+
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=60");
+    expect(state.explicitResponseCachePolicy === true).toBe(resets);
+  });
+
+  it("installs middleware cookies ahead of expired preview cookies", async () => {
+    const middlewareResponseHeaders = new Headers();
+    middlewareResponseHeaders.append("Set-Cookie", "middleware=1; Path=/");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        res.end("ok");
+      }),
+      middlewareResponseHeaders,
+      request: new Request("https://example.com/api/preview", {
+        headers: { cookie: "__prerender_bypass=stale" },
+      }),
+      url: "/api/preview",
+    });
+
+    const cookies = response.headers.getSetCookie();
+    expect(cookies).toHaveLength(3);
+    expect(cookies[0]).toBe("middleware=1; Path=/");
+    expect(cookies[1]).toMatch(/^__prerender_bypass=;/);
+    expect(cookies[2]).toMatch(/^__next_preview_data=;/);
+  });
+
+  // Ported from Next.js: packages/next/src/server/next-server.ts
+  // runEdgeFunction() appends each edge response header onto the Node response
+  // that already holds next.config and middleware headers.
+  it("appends an edge handler's headers after next.config and middleware headers", async () => {
+    const middlewareResponseHeaders = new Headers({
+      "Cache-Control": "private, max-age=7",
+      "Proxy-Authenticate": 'Basic realm="middleware"',
+      "WWW-Authenticate": 'Basic realm="middleware"',
+      "x-custom": "middleware",
+    });
+    middlewareResponseHeaders.append("Set-Cookie", "middleware=1; Path=/");
+    const initialResponseHeaders = new Headers({ "x-config": "config", "x-custom": "config" });
+
+    const response = await handlePagesApiRoute({
+      initialResponseHeaders,
+      match: createMatch(
+        () => {
+          const headers = new Headers({
+            "Cache-Control": "no-store",
+            "WWW-Authenticate": 'Bearer realm="handler"',
+            "x-custom": "handler",
+            "x-edge": "1",
+          });
+          headers.append("Set-Cookie", "handler=1; Path=/");
+          return new Response("edge", { headers, status: 401 });
+        },
+        {},
+        { runtime: "edge" },
+      ),
+      middlewareResponseHeaders,
+      request: new Request("https://example.com/api/edge"),
+      url: "/api/edge",
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("Cache-Control")).toBe("private, max-age=7, no-store");
+    expect(response.headers.get("WWW-Authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(response.headers.get("Proxy-Authenticate")).toBe('Basic realm="middleware"');
+    expect(response.headers.get("x-custom")).toBe("middleware, handler");
+    expect(response.headers.get("x-config")).toBe("config");
+    expect(response.headers.get("x-edge")).toBe("1");
+    expect(response.headers.get("Content-Type")).toBe("text/plain;charset=UTF-8");
+    expect(response.headers.getSetCookie()).toEqual(["middleware=1; Path=/", "handler=1; Path=/"]);
+    await expect(response.text()).resolves.toBe("edge");
+  });
+
+  // Ported from Next.js: packages/next/src/server/base-http/node.ts
+  // NodeNextResponse.appendHeader() only adds a value the header lacks.
+  it("skips edge handler header values that middleware already set", async () => {
+    const middlewareResponseHeaders = new Headers({ "x-custom": "same" });
+    middlewareResponseHeaders.append("Set-Cookie", "middleware=1; Path=/");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch(
+        () => {
+          const headers = new Headers({ "x-custom": "same" });
+          headers.append("Set-Cookie", "middleware=1; Path=/");
+          headers.append("Set-Cookie", "handler=1; Path=/");
+          headers.append("Set-Cookie", "handler=1; Path=/");
+          return new Response("edge", { headers });
+        },
+        {},
+        { runtime: "edge" },
+      ),
+      middlewareResponseHeaders,
+      request: new Request("https://example.com/api/edge"),
+      url: "/api/edge",
+    });
+
+    expect(response.headers.get("x-custom")).toBe("same");
+    expect(response.headers.getSetCookie()).toEqual(["middleware=1; Path=/", "handler=1; Path=/"]);
+  });
+
+  it("records an edge handler's policy even when middleware set the same value", async () => {
+    const state: { explicitResponseCachePolicy?: boolean } = {};
+    const ctx = { waitUntil() {} };
+    Reflect.set(ctx, CACHEABILITY_REQUEST_STATE, state);
+
+    const response = await handlePagesApiRoute({
+      ctx,
+      match: createMatch(
+        () => new Response("edge", { headers: { "Cache-Control": "public, s-maxage=60" } }),
+        {},
+        { runtime: "edge" },
+      ),
+      middlewareResponseHeaders: new Headers({ "Cache-Control": "public, s-maxage=60" }),
+      request: new Request("https://example.com/api/edge-policy"),
+      url: "/api/edge-policy",
+    });
+
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=60");
+    expect(state.explicitResponseCachePolicy).toBe(true);
   });
 
   it("does not expose process environment variables on the request", async () => {
@@ -284,6 +580,97 @@ describe("pages api route", () => {
       }
     },
   );
+
+  // Ported from Next.js: packages/next/src/server/api-utils/node/api-resolver.ts
+  // answers a thrown handler with sendError() on the same `res`.
+  it("keeps the headers a thrown Node handler set on its 500", async () => {
+    const middlewareResponseHeaders = new Headers({ "x-custom": "mw" });
+    middlewareResponseHeaders.append("Set-Cookie", "mw=1; Path=/");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        res.setHeader("x-before", "1");
+        res.setHeader("Set-Cookie", "h=1; Path=/");
+        res.setHeader("Cache-Control", "no-store");
+        throw new Error("boom");
+      }),
+      middlewareResponseHeaders,
+      reportRequestError: vi.fn(),
+      request: new Request("https://example.com/api/throw"),
+      url: "/api/throw",
+    });
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("x-before")).toBe("1");
+    expect(response.headers.get("x-custom")).toBe("mw");
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+    expect(response.headers.has("Content-Type")).toBe(false);
+    await expect(response.text()).resolves.toBe("Internal Server Error");
+  });
+
+  it.each([
+    {
+      name: "an async throw replaces the status but keeps the Content-Type",
+      handler: async (res: PagesApiReqResResponse) => {
+        res.setHeader("Content-Type", "application/json");
+        res.statusCode = 418;
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        throw new Error("boom");
+      },
+      status: 500,
+      contentType: "application/json",
+      body: "Internal Server Error",
+    },
+    {
+      name: "a written head keeps its status",
+      handler: (res: PagesApiReqResResponse) => {
+        res.writeHead(202, { "x-before": "1" });
+        throw new Error("boom");
+      },
+      status: 202,
+      contentType: null,
+      body: "Internal Server Error",
+    },
+    {
+      name: "a started body gets the message appended",
+      handler: async (res: PagesApiReqResResponse) => {
+        res.status(201);
+        res.write("partial;");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        throw new Error("boom");
+      },
+      status: 201,
+      contentType: null,
+      body: "partial;Internal Server Error",
+    },
+    {
+      name: "an ended response is left alone",
+      handler: (res: PagesApiReqResResponse) => {
+        res.status(201).end("ok");
+        throw new Error("boom");
+      },
+      status: 201,
+      contentType: null,
+      body: "ok",
+    },
+  ])("answers a thrown Node handler like sendError(): $name", async (testCase) => {
+    const reportRequestError = vi.fn();
+    const response = await handlePagesApiRoute({
+      ctx: { waitUntil() {} },
+      match: createMatch((_req, res) => testCase.handler(res)),
+      reportRequestError,
+      request: new Request("https://example.com/api/throw"),
+      url: "/api/throw",
+    });
+
+    expect(response.status).toBe(testCase.status);
+    expect(response.headers.get("Content-Type")).toBe(testCase.contentType);
+    await expect(response.text()).resolves.toBe(testCase.body);
+    await vi.waitFor(() =>
+      expect(reportRequestError).toHaveBeenCalledWith(expect.any(Error), "/api/test"),
+    );
+  });
 
   it("returns 413 when the API body exceeds the default size limit", async () => {
     const response = await handlePagesApiRoute({
@@ -615,8 +1002,8 @@ describe("pages api route", () => {
       url: "/api/cookies",
     });
 
+    // As in Next.js, the handler's copy of the staged cookie is not repeated.
     expect(response.headers.getSetCookie()).toEqual([
-      "middleware=one; Path=/",
       "middleware=one; Path=/",
       "handler=one; Path=/",
       "handler=two; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/",
@@ -1085,6 +1472,117 @@ describe("pages api route", () => {
     expect(reportRequestError).toHaveBeenCalledWith(expect.any(Error), "/api/test");
   });
 
+  // Ported from Next.js: packages/next/src/server/api-utils/node/api-resolver.ts
+  // reports a failed handler once, from its catch.
+  it("reports a failed pipeline once when it destroys the response before writing", async () => {
+    const reportRequestError = vi.fn();
+    const failure = new Error("upstream failed");
+    let handlerSettled = false;
+
+    const response = await handlePagesApiRoute({
+      ctx: { waitUntil() {} },
+      match: createMatch(
+        async (_req, res) => {
+          const source = new Readable({
+            read() {
+              this.destroy(failure);
+            },
+          });
+          try {
+            await pipeline(source, res);
+          } finally {
+            handlerSettled = true;
+          }
+        },
+        {},
+        { api: { bodyParser: false } },
+      ),
+      reportRequestError,
+      request: new Request("https://example.com/api/pipe-fail"),
+      url: "/api/pipe-fail",
+    });
+
+    expect(response.status).toBe(500);
+    await vi.waitFor(() => expect(handlerSettled).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reportRequestError).toHaveBeenCalledOnce();
+    expect(reportRequestError).toHaveBeenCalledWith(failure, "/api/test");
+  });
+
+  // Ported from Next.js: packages/next/src/server/api-utils/node/api-resolver.ts
+  // reports the handler's error from its catch, not the stream failure behind it.
+  it("reports the handler's own error when it rethrows a failed pipeline as another error", async () => {
+    const reportRequestError = vi.fn();
+    const streamFailure = new Error("upstream failed");
+    const handlerFailure = new Error("proxy failed");
+    const waitUntilPromises: Promise<unknown>[] = [];
+
+    const response = await handlePagesApiRoute({
+      ctx: {
+        waitUntil(promise) {
+          waitUntilPromises.push(promise);
+        },
+      },
+      match: createMatch(
+        async (_req, res) => {
+          const source = new Readable({
+            read() {
+              this.destroy(streamFailure);
+            },
+          });
+          try {
+            await pipeline(source, res);
+          } catch {
+            throw handlerFailure;
+          }
+        },
+        {},
+        { api: { bodyParser: false } },
+      ),
+      reportRequestError,
+      request: new Request("https://example.com/api/pipe-rethrow"),
+      url: "/api/pipe-rethrow",
+    });
+
+    expect(response.status).toBe(500);
+    await Promise.all(waitUntilPromises);
+    await vi.waitFor(() => expect(reportRequestError).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reportRequestError).toHaveBeenCalledOnce();
+    expect(reportRequestError).toHaveBeenCalledWith(handlerFailure, "/api/test");
+  });
+
+  it("does not hold the 500 back for a handler still running after its response stream failed", async () => {
+    const reportRequestError = vi.fn();
+    let finishHandler!: () => void;
+    const handlerFinished = new Promise<void>((resolve) => {
+      finishHandler = resolve;
+    });
+    const streamFailure = new Error("upstream exploded");
+
+    const response = await handlePagesApiRoute({
+      match: createMatch(
+        async (_req, res) => {
+          res.destroy(streamFailure);
+          await handlerFinished;
+        },
+        {},
+        { api: { bodyParser: false } },
+      ),
+      reportRequestError,
+      request: new Request("https://example.com/api/destroy-then-wait"),
+      url: "/api/destroy-then-wait",
+    });
+
+    expect(response.status).toBe(500);
+    expect(reportRequestError).not.toHaveBeenCalled();
+    finishHandler();
+    await vi.waitFor(() =>
+      expect(reportRequestError).toHaveBeenCalledWith(streamFailure, "/api/test"),
+    );
+    expect(reportRequestError).toHaveBeenCalledOnce();
+  });
+
   it("does not hang when the response stream is destroyed after partial output has started", async () => {
     // Regression: after the first write, the Fetch Response has already been
     // resolved. Destroying the Node-compatible res must error the body
@@ -1262,13 +1760,14 @@ describe("pages api route", () => {
     await vi.waitFor(() => expect(handlerSettled).toBe(true));
   });
 
-  it("unwinds a parked write when an active streaming handler rejects", async () => {
+  it("finishes a streaming response after its handler rejects with a parked write", async () => {
     let finishReporting!: () => void;
     const reportingFinished = new Promise<void>((resolve) => {
       finishReporting = resolve;
     });
     const reportRequestError = vi.fn(() => reportingFinished);
     const failure = new Error("handler failed after writing");
+    let writeSettled = false;
     let writeError: Error | null | undefined;
     const waitUntilPromises: Promise<unknown>[] = [];
 
@@ -1280,6 +1779,7 @@ describe("pages api route", () => {
       },
       match: createMatch(async (_req, res) => {
         res.write(Buffer.alloc(64 * 1024), (error: Error | null | undefined) => {
+          writeSettled = true;
           writeError = error;
         });
         throw failure;
@@ -1290,11 +1790,12 @@ describe("pages api route", () => {
     });
 
     expect(response.status).toBe(200);
-    await expect(response.text()).rejects.toThrow(failure.message);
+    const body = response.text();
     await vi.waitFor(() => {
-      expect(writeError).toBe(failure);
+      expect(writeSettled).toBe(true);
       expect(reportRequestError).toHaveBeenCalledWith(failure, "/api/test");
     });
+    expect(writeError).toBeFalsy();
     expect(waitUntilPromises).toHaveLength(1);
     let lifecycleSettled = false;
     void waitUntilPromises[0].then(() => {
@@ -1302,9 +1803,12 @@ describe("pages api route", () => {
     });
     await Promise.resolve();
     expect(lifecycleSettled).toBe(false);
+    // Like Next.js sendError(), the error message ends the started body once
+    // the error has been reported.
     finishReporting();
     await waitUntilPromises[0];
     expect(lifecycleSettled).toBe(true);
+    await expect(body).resolves.toBe("\0".repeat(64 * 1024) + "Internal Server Error");
   });
 
   it("registers a handler that outlives its response unless the context opts out", async () => {

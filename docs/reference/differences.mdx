@@ -125,8 +125,7 @@ Like Next.js, a client navigation renders only below the layouts the client alre
 With `cacheComponents`, vinext resumes stored shells as Next.js does (see [Partial prerendering](/docs/caching#partial-prerendering)), with these differences:
 
 - Next.js prerenders a route's shells at build. vinext renders a path in full on its first request and, when that render is dynamic, produces the path's own shell after it, and renders a fallback shell on the first request that needs it.
-- A client page that reads its `searchParams` prop is a hole of its shell, which a request fills with the browser's query. Next.js renders that page in the browser instead, and serves the route as a static page when nothing else in it is dynamic.
-- On a Workers Cache deployment, a path the deploy manifest certifies as static is dispatched without its query, unless a `next.config` header sets its cache policy, so a resumed shell's `useSearchParams()` holes render in the browser, as the path's static render does.
+- On a Workers Cache deployment, a path the deploy manifest certifies as static is dispatched without its query, unless a `next.config` header sets its cache policy, so a resumed shell's `useSearchParams()` holes, and a client page's `searchParams`, render in the browser, as the path's static render does.
 - Under Partial Prefetching (see [Partial Prefetching](/docs/caching#partial-prefetching)), Next.js prefetches each segment on its own and uses a static request when the shell holds every cache it needs. vinext prefetches the whole page in one request, and a `prefetch={true}` prefetch always renders for the request.
 
 ## Routing config
@@ -134,6 +133,10 @@ With `cacheComponents`, vinext resumes stored shells as Next.js does (see [Parti
 Like Next.js, vinext doesn't check the regexes in `redirects`, `rewrites`, and `headers` sources, in `has` and `missing` values, or in middleware matchers for catastrophic backtracking. They run as written against request paths, headers, cookies, query values, and hosts, so avoid nested or overlapping repeats such as `(a+)+` in these patterns.
 
 Under `trailingSlash` or `skipTrailingSlashRedirect`, a middleware matcher source that keeps a slash after its last segment, such as `"/admin/"` or `"/admin/(.*)"`, runs middleware for `/admin/`. Next.js tests that request a second time without the slash, and when that test fails it answers with an empty `200` without running middleware or rendering the page. In both, a source that rejects slashed paths, such as `"/admin/((?!.*\\/$).*)"`, doesn't run middleware for a path like `/admin/users/`.
+
+## Rewrites and redirects
+
+A param in the host of an external rewrite or redirect destination, such as `https://:tenant.example.com/`, can only supply hostname characters. vinext percent-encodes it, so a value containing `/`, `?`, `#`, `@`, `\` or `:` makes the destination invalid: a rewrite gets a 500, and a redirect's `Location` has an invalid host the browser won't follow. Next.js inserts the value as is, so a request-controlled `has` capture can send a redirect, or a rewrite's proxy along with the request headers it forwards, to another host. Ordinary host labels behave the same in both. Put path segments in the destination path (`https://:host/:prefix/api`) rather than in a host param.
 
 ## Compatibility
 

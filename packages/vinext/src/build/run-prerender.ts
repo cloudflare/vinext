@@ -36,6 +36,7 @@ import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js"
 import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
 import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-server-pool.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
+import { assertNoStaticExportInterceptionRoutes } from "./interception-static-export.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
 import { VINEXT_CLIENT_ENTRY_MANIFEST } from "../utils/client-entry-manifest.js";
@@ -126,10 +127,11 @@ export type RunPrerenderOptions = {
 
 /**
  * Throw if any route is a `fatal` error (a thrown generateStaticParams /
- * getStaticPaths). These fail the build in ALL modes — default included —
- * matching `next build`, unlike intentionally-skipped dynamic/SSR routes and
- * non-fatal errors (e.g. transport failures), which only fail under
- * `output: 'export'`. Exported for direct unit testing. Refs cloudflare/vinext#1982
+ * getStaticPaths, or a render error). These fail the build in ALL modes —
+ * default included — matching `next build`, unlike intentionally-skipped
+ * dynamic/SSR routes and non-fatal errors (e.g. transport failures), which
+ * only fail under `output: 'export'`. Exported for direct unit testing. Refs
+ * cloudflare/vinext#1982
  */
 export function assertNoFatalPrerenderRoutes(routes: readonly PrerenderRouteResult[]): void {
   const fatalRoutes = routes.filter(
@@ -304,6 +306,12 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // In export mode, SSR routes and any dynamic routes without static params are
   // build errors rather than silently skipped.
   const mode = config.output === "export" ? "export" : "default";
+  // Validate the App Router graph before any server starts or the prerender
+  // phase is entered, so an unsupported static export fails cleanly.
+  const appRoutes = appDir ? await appRouter(appDir, config.pageExtensions) : null;
+  if (mode === "export" && appRoutes) {
+    assertNoStaticExportInterceptionRoutes(appRoutes);
+  }
   const allRoutes: PrerenderRouteResult[] = [];
   const allOutputFiles: string[] = [];
 
@@ -336,6 +344,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // and ensures both phases render against the same built bundle.
   let sharedProdServer: PrerenderProdServer | null = null;
   let sharedPrerenderSecret: string | undefined;
+  // Whether the App Router phase wrote the not-found page to 404.html.
+  let appWroteNotFound = false;
   // Match Next's static-worker phase while user modules execute. This wider
   // scope also covers shared-server startup; the nested router helpers restore
   // back to this value and this cleanup restores the ordinary caller phase.
@@ -357,8 +367,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     }
 
     // ── App Router phase ──────────────────────────────────────────────────────
-    if (appDir) {
-      const routes = await appRouter(appDir, config.pageExtensions);
+    if (appDir && appRoutes) {
+      const routes = appRoutes;
       const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 
       let appCompleted = 0;
@@ -384,6 +394,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
+      appWroteNotFound = result.notFoundWritten;
     }
 
     // ── Pages Router phase ────────────────────────────────────────────────────
@@ -406,7 +417,15 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         // For hybrid builds pass the shared prod server; for single-router builds
         // fall back to the pages bundle path so prerenderPages starts its own.
         ...(sharedProdServer
-          ? { _prodServer: sharedProdServer, _prerenderSecret: sharedPrerenderSecret }
+          ? {
+              _prodServer: sharedProdServer,
+              _prerenderSecret: sharedPrerenderSecret,
+              // Next.js's export writes the App Router's prerendered not-found
+              // page to 404.html (moveExportedAppNotFoundTo404 in
+              // build/index.ts). The Pages Router's 404 page is kept when the
+              // App Router phase wrote none.
+              _appWroteNotFound: appWroteNotFound,
+            }
           : {
               pagesBundlePath,
             }),
@@ -460,15 +479,10 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     progress.finish(rendered, skipped, errors);
   }
 
-  // A thrown generateStaticParams/getStaticPaths is a fatal build error in ANY
-  // mode (default included), matching Next.js — unlike intentionally-skipped
-  // dynamic/SSR routes. These are flagged `fatal` by prerenderApp/prerenderPages.
-  // Refs cloudflare/vinext#1982
-  assertNoFatalPrerenderRoutes(allRoutes);
-
   // In export mode, any error route means the build should fail — the app
-  // contains dynamic functionality that cannot be statically exported.
-  if (mode === "export" && errors > 0) {
+  // contains dynamic functionality that cannot be statically exported. When
+  // every error is fatal, the fatal check below reports them instead.
+  if (mode === "export" && allRoutes.some((r) => r.status === "error" && r.fatal !== true)) {
     const errorRoutes = allRoutes
       .filter((r): r is Extract<typeof r, { status: "error" }> => r.status === "error")
       .map((r) => `  ${r.route}: ${r.error}`)
@@ -489,6 +503,12 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       publicDir: options.publicDir,
     });
   }
+
+  // A thrown generateStaticParams/getStaticPaths, or a render error, fails the
+  // build in the default mode too, matching Next.js — unlike intentionally
+  // skipped dynamic/SSR routes. These are flagged `fatal` by
+  // prerenderApp/prerenderPages. Refs cloudflare/vinext#1982
+  assertNoFatalPrerenderRoutes(allRoutes);
 
   injectPregeneratedConcretePaths(root, rscBundlePath, manifestDir, [configuredRscServerDir]);
   if (fs.existsSync(rscBundlePath)) {

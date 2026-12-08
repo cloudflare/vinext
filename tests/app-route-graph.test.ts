@@ -8,6 +8,8 @@ import { toSlash } from "pathslash";
 import {
   buildAppRouteGraph,
   findOwnerRouteForDir,
+  findSlotPageDirectorySegments,
+  setStrictRouteMatching,
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "../packages/vinext/src/routing/app-route-graph.js";
@@ -641,6 +643,11 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-override/@team/[id]/@children/page.tsx"),
       );
       expect(dynamicTeam?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      // File-based metadata places the slot's sources by the folders on disk.
+      expect(dynamicTeam && findSlotPageDirectorySegments(dynamicTeam)).toEqual([
+        "[id]",
+        "@children",
+      ]);
       expect(dynamicTeam?.configLayoutTreePositions).toEqual([1]);
       expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]"]);
 
@@ -656,6 +663,10 @@ describe("App Router route graph builder", () => {
       // useSelectedLayoutSegments("team") in Next.js 16.4.6 Turbopack shows the
       // @children directory as its virtual (__SLOT__) segment, never as @children.
       expect(realMembersTeam?.routeSegments).toEqual(["members", "(__SLOT__)"]);
+      expect(realMembersTeam && findSlotPageDirectorySegments(realMembersTeam)).toEqual([
+        "members",
+        "@children",
+      ]);
     });
 
     it("gives each slot of a synthetic route its own segments", async () => {
@@ -671,6 +682,8 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-siblings/@beta/[id]/@children/page.tsx"),
       );
       expect(slot("beta")?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      const beta = slot("beta");
+      expect(beta && findSlotPageDirectorySegments(beta)).toEqual(["[id]", "@children"]);
     });
 
     it("keeps a slot's direct page over an @children page inside a route group", async () => {
@@ -709,11 +722,177 @@ describe("App Router route graph builder", () => {
             canonical(appDir, "slot-root-children/@team/@children/page.tsx"),
           );
           expect(team("/slot-root-children")?.routeSegments).toEqual(["(__SLOT__)"]);
+          const rootChildrenTeam = team("/slot-root-children");
+          expect(rootChildrenTeam && findSlotPageDirectorySegments(rootChildrenTeam)).toEqual([
+            "@children",
+          ]);
           expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
         } finally {
           spy.mockRestore();
         }
       }
+    });
+
+    it("gives a URL to a route group's slot page that sorts before a sibling page's folder", async () => {
+      // Next.js 16.4.6 Turbopack reads a folder's subfolders in name order and
+      // the first one with a page for the URL fills children: (new) sorts
+      // before nested-2, (a) before (z). webpack keeps nested-2/page.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const nested = findRoute(graph.routes, "/group-slot-order/nested-2");
+      expect(nested.pagePath).toBeNull();
+      expect(nested.layouts).toContain(canonical(appDir, "group-slot-order/(new)/layout.tsx"));
+      expect(nested.parallelSlots.find((slot) => slot.name === "baz")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(new)/@baz/nested-2/page.tsx"),
+      );
+      expect(
+        graph.routes.filter((route) => route.pattern === "/group-slot-order/nested-2"),
+      ).toHaveLength(1);
+
+      const later = findRoute(graph.routes, "/group-slot-order/later");
+      expect(later.pagePath).toBe(canonical(appDir, "group-slot-order/(a)/later/page.tsx"));
+    });
+
+    it("gives a URL to the first route group's slot page, before a later group's", async () => {
+      // Next.js 16.4.6 Turbopack renders (m)/@m/third/page for /third, not
+      // (y)/@y/third/page or third/page, whichever group vinext reads first.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const third = graph.routes.filter((route) => route.pattern === "/group-slot-order/third");
+      expect(third).toHaveLength(1);
+      expect(third[0].layouts).toContain(canonical(appDir, "group-slot-order/(m)/layout.tsx"));
+      expect(third[0].parallelSlots.find((slot) => slot.name === "m")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(m)/@m/third/page.tsx"),
+      );
+    });
+
+    it("compares route groups through the ordinary folders below them", async () => {
+      // Next.js 16.4.6 Turbopack renders (b)/shared/@s/foo/page for
+      // /shared/foo: (b) sorts before (zz) at the folder both share.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = graph.routes.filter((route) => route.pattern === "/group-slot-order/shared/foo");
+      expect(foo).toHaveLength(1);
+      expect(foo[0].pagePath).toBeNull();
+      expect(foo[0].parallelSlots.find((slot) => slot.name === "s")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(b)/shared/@s/foo/page.tsx"),
+      );
+    });
+
+    it("keeps an explicit @children page before a route group's slot page", async () => {
+      // Next.js 16.4.6 Turbopack: the @children folder always overwrites the
+      // children branch, though (a) sorts before it.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const only = findRoute(graph.routes, "/group-slot-order/kids/only");
+      expect(only.pagePath).toBe(
+        canonical(appDir, "group-slot-order/kids/@children/only/page.tsx"),
+      );
+    });
+
+    it("sorts a route group's slot page before a sibling folder named ..dots", async () => {
+      // Next.js 16.4.6 Turbopack renders (new)/@baz/..dots/page for /..dots.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const dots = findRoute(graph.routes, "/group-slot-order/..dots");
+      expect(dots.pagePath).toBeNull();
+      expect(dots.parallelSlots.find((slot) => slot.name === "baz")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(new)/@baz/..dots/page.tsx"),
+      );
+    });
+
+    it("fills a sibling slot of a synthetic route with its catch-all page", async () => {
+      // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+      // ("keeps a named-only matcher when every declared slot matches"):
+      // /named-catchall/foo renders @specific/foo and @catchall/[...slug].
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = findRoute(graph.routes, "/named-sibling/foo");
+      const slot = (name: string) => foo.parallelSlots.find((entry) => entry.name === name);
+      expect(slot("specific")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@specific/foo/page.tsx"),
+      );
+      expect(slot("catchall")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@catchall/[...slug]/page.tsx"),
+      );
+      expect(slot("catchall")?.routeSegments).toEqual(["[...slug]"]);
+      expect(slot("catchall")?.slotPatternParts).toEqual(["named-sibling", ":slug+"]);
+      expect(slot("catchall")?.slotParamNames).toEqual(["slug"]);
+      // Only a catch-all covers another slot's URL: Next.js reports /foo as
+      // missing a page or default in @dynamic rather than rendering [id].
+      expect(slot("dynamic")?.pagePath).toBeNull();
+      // A slot with a dynamic page and a catch-all gets the catch-all.
+      expect(slot("mixed")?.pagePath).toBe(
+        canonical(appDir, "named-sibling/@mixed/[...slug]/page.tsx"),
+      );
+
+      // Next.js leaves optional catch-alls out (isCatchAllRoute).
+      const optionalFoo = findRoute(graph.routes, "/named-sibling-optional/bar/foo");
+      expect(
+        optionalFoo.parallelSlots.find((entry) => entry.name === "optional")?.pagePath,
+      ).toBeNull();
+    });
+
+    it("fills a sibling slot with its longest catch-all that covers the URL", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders @deep/foo/[...b] for
+      // /named-sibling-deep/foo/x, ahead of @deep/[...a].
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const x = findRoute(graph.routes, "/named-sibling-deep/foo/x");
+      const deep = x.parallelSlots.find((entry) => entry.name === "deep");
+      expect(deep?.pagePath).toBe(
+        canonical(appDir, "named-sibling-deep/@deep/foo/[...b]/page.tsx"),
+      );
+      expect(deep?.slotPatternParts).toEqual(["named-sibling-deep", "foo", ":b+"]);
+      expect(deep?.slotParamNames).toEqual(["b"]);
+    });
+
+    it("fills a slot of an ancestor layout with its catch-all", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders @outer/[...rest] with
+      // rest = ["inner", "foo"] at /named-sibling-ancestor/inner/foo, the URL of
+      // the inner layout's @s/foo.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const foo = findRoute(graph.routes, "/named-sibling-ancestor/inner/foo");
+      const outer = foo.parallelSlots.find((entry) => entry.name === "outer");
+      expect(outer?.pagePath).toBe(
+        canonical(appDir, "named-sibling-ancestor/@outer/[...rest]/page.tsx"),
+      );
+      expect(outer?.slotPatternParts).toEqual(["named-sibling-ancestor", ":rest+"]);
+      expect(outer?.slotParamNames).toEqual(["rest"]);
+      expect(foo.parallelSlots.find((entry) => entry.name === "s")?.pagePath).toBe(
+        canonical(appDir, "named-sibling-ancestor/inner/@s/foo/page.tsx"),
+      );
+    });
+
+    it("keeps a replaced folder's own deeper slot pages", async () => {
+      // Next.js 16.4.6 (webpack and Turbopack) renders ..dots/@inner/deep/page
+      // for /..dots/deep, though (new)/@baz/..dots/page takes /..dots.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const deep = findRoute(graph.routes, "/group-slot-order/..dots/deep");
+      expect(deep.layouts).toContain(canonical(appDir, "group-slot-order/..dots/layout.tsx"));
+      expect(deep.parallelSlots.find((slot) => slot.name === "inner")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/..dots/@inner/deep/page.tsx"),
+      );
+    });
+
+    it("compares route groups nested inside a route group", async () => {
+      // Next.js 16.4.6 Turbopack renders (p)/(q)/@n/nest/page for /nest, since
+      // (q) sorts before (r), and (p)/(r)/nest2/page for /nest2, since (r)
+      // sorts before (w). webpack keeps (p)/(r)/nest/page for /nest.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const nest = graph.routes.filter((route) => route.pattern === "/group-slot-order/nest");
+      expect(nest).toHaveLength(1);
+      expect(nest[0].pagePath).toBeNull();
+      expect(nest[0].parallelSlots.find((slot) => slot.name === "n")?.pagePath).toBe(
+        canonical(appDir, "group-slot-order/(p)/(q)/@n/nest/page.tsx"),
+      );
+
+      const nest2 = graph.routes.filter((route) => route.pattern === "/group-slot-order/nest2");
+      expect(nest2).toHaveLength(1);
+      expect(nest2[0].pagePath).toBe(canonical(appDir, "group-slot-order/(p)/(r)/nest2/page.tsx"));
     });
 
     it("shows a mirrored @children slot page as the (__SLOT__) segment", async () => {
@@ -727,11 +906,26 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-mirror/@team/[id]/@children/page.tsx"),
       );
       expect(team?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      expect(team && findSlotPageDirectorySegments(team)).toEqual(["[id]", "@children"]);
     });
 
     // Ported from Next.js:
     // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a complete specific matcher")
     // https://github.com/vercel/next.js/tree/v16.4.6/test/e2e/app-dir/parallel-routes-pruned-matchers/app/optional-children-catchall
+    // The mirrored slot pages below fill URLs whose own pathname has no @slot
+    // page and no @slot/default. Next.js 16.4.6's strict route matching (the
+    // default) prunes those matchers (normalize-catchall-routes.ts,
+    // pruneUnrenderableRoutes), so the mirror only shows under
+    // `deprecated.looseRouteMatching`.
+    async function buildLooseGraph() {
+      setStrictRouteMatching(false);
+      try {
+        return await buildAppRouteGraph(appDir, createValidFileMatcher());
+      } finally {
+        setStrictRouteMatching(true);
+      }
+    }
+
     it("gives a child route an ancestor slot that only has nested pages", async () => {
       // @slot has no page.tsx or default.tsx of its own, only specific/page.tsx.
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
@@ -748,8 +942,12 @@ describe("App Router route graph builder", () => {
         }),
       ]);
 
+      // @slot can't render /nested-only-slot/other, so strict matching prunes it.
+      expect(graph.routes.some((route) => route.pattern === "/nested-only-slot/other")).toBe(false);
+
       // Nothing in @slot mirrors /nested-only-slot/other.
-      expect(findRoute(graph.routes, "/nested-only-slot/other").parallelSlots).toEqual([]);
+      const loose = await buildLooseGraph();
+      expect(findRoute(loose.routes, "/nested-only-slot/other").parallelSlots).toEqual([]);
     });
 
     it("mirrors a route catch-all only with a slot page that covers every URL it matches", async () => {
@@ -761,15 +959,19 @@ describe("App Router route graph builder", () => {
       expect(catchAll.parallelSlots.find((slot) => slot.name === "slot")?.pagePath).toBe(
         canonical(appDir, "nested-only-catchall/@slot/[...slot]/page.tsx"),
       );
+      expect(graph.routes.some((route) => route.pattern === "/nested-only-optional/a/:slug*")).toBe(
+        false,
+      );
 
       // @slot/[id]/[...slot] needs a segment after /a, so it can't fill the
       // slot for a/[[...slug]], which also matches /nested-only-optional/a.
-      const optional = findRoute(graph.routes, "/nested-only-optional/a/:slug*");
+      const loose = await buildLooseGraph();
+      const optional = findRoute(loose.routes, "/nested-only-optional/a/:slug*");
       expect(optional.parallelSlots).toEqual([]);
     });
 
     it("treats a literal folder ending in + as one static segment when mirroring", async () => {
-      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const graph = await buildLooseGraph();
 
       const literal = findRoute(graph.routes, "/nested-only-literal/specific+");
       expect(literal.parallelSlots.find((slot) => slot.name === "slot")?.pagePath).toBe(
@@ -1894,6 +2096,9 @@ describe("App Router route graph builder", () => {
       // as static and drop it from params).
       await withTempApp(async (appDir) => {
         await writeAppFile(appDir, "layout.tsx", EMPTY_LAYOUT);
+        // A slot renders only through the layout in its own folder (Next.js:
+        // create-component-tree.tsx), so the owner folder needs one.
+        await writeAppFile(appDir, "[locale]/layout.tsx", EMPTY_LAYOUT);
         await writeAppFile(appDir, "[locale]/page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "[locale]/photos/[id]/page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "[locale]/@modal/default.tsx", EMPTY_PAGE);
@@ -1923,6 +2128,9 @@ describe("App Router route graph builder", () => {
         await writeAppFile(appDir, "layout.tsx", EMPTY_LAYOUT);
         await writeAppFile(appDir, "page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "photos/[id]/page.tsx", EMPTY_PAGE);
+        // A slot renders only through the layout in its own folder (Next.js:
+        // create-component-tree.tsx), so the owner folder needs one.
+        await writeAppFile(appDir, "feed/layout.tsx", EMPTY_LAYOUT);
         await writeAppFile(appDir, "feed/page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "feed/@modal/default.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "feed/@modal/(..)photos/[id]/page.tsx", EMPTY_PAGE);
@@ -1978,6 +2186,9 @@ describe("App Router route graph builder", () => {
         await writeAppFile(appDir, "layout.tsx", EMPTY_LAYOUT);
         await writeAppFile(appDir, "page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "hoge/page.tsx", EMPTY_PAGE);
+        // A slot renders only through the layout in its own folder (Next.js:
+        // create-component-tree.tsx), so the owner folder needs one.
+        await writeAppFile(appDir, "foo/bar/layout.tsx", EMPTY_LAYOUT);
         await writeAppFile(appDir, "foo/bar/page.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "foo/bar/@modal/default.tsx", EMPTY_PAGE);
         await writeAppFile(appDir, "foo/bar/@modal/(..)(..)hoge/page.tsx", EMPTY_PAGE);

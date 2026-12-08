@@ -723,7 +723,14 @@ async function loadPagesAppInitialRenderProps(
   let pageProps: Record<string, unknown> = {};
   let renderProps: PagesRenderProps = { pageProps };
 
+  // Next.js marks every getStaticProps render's props, the fallback shell's
+  // included, right after `_app.getInitialProps` (render.tsx
+  // `props[STATIC_PROPS_ID] = true`), so the stored and served envelopes
+  // carry it.
+  const isStaticPropsPage = typeof options.pageModule.getStaticProps === "function";
+
   if (!hasPagesGetInitialProps(options.AppComponent)) {
+    if (isStaticPropsPage) renderProps.__N_SSG = true;
     return { kind: "props", pageProps, renderProps };
   }
 
@@ -757,7 +764,7 @@ async function loadPagesAppInitialRenderProps(
 
   // Next.js keeps resolving a getStaticProps page whose `_app` sent the
   // response, so its entry is still stored.
-  if (isResponseSent(res) && typeof options.pageModule.getStaticProps !== "function") {
+  if (isResponseSent(res) && !isStaticPropsPage) {
     return { kind: "response", response: responsePromise };
   }
 
@@ -770,6 +777,7 @@ async function loadPagesAppInitialRenderProps(
     renderProps = initialProps;
     pageProps = isUnknownRecord(initialProps.pageProps) ? initialProps.pageProps : {};
   }
+  if (isStaticPropsPage) renderProps.__N_SSG = true;
 
   return { kind: "props", pageProps, renderProps };
 }

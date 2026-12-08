@@ -37,6 +37,26 @@ test("staged middleware cookies appear once in production HTML and data", async 
   }
 });
 
+// Next.js router-server.ts answers a middleware app's data miss with a JSON
+// 404 naming the requested path, so the client router hard-navigates.
+test("answers a middleware app's data miss with a JSON 404", async ({ baseURL, request }) => {
+  const base = baseURL ?? BASE;
+  const html = await (await request.get(`${base}/rewrite-with-cookie`)).text();
+  const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
+  expect(buildId).toBeTruthy();
+
+  const response = await request.get(`${base}/_next/data/${buildId}/totally-missing-page.json`, {
+    headers: { "x-nextjs-data": "1" },
+  });
+  expect(response.status()).toBe(404);
+  expect(response.headers()["content-type"]).toContain("application/json");
+  expect(response.headers()["x-nextjs-matched-path"]).toBe("/totally-missing-page");
+  expect(response.headers()["cache-control"]).toBe(
+    "private, no-cache, no-store, max-age=0, must-revalidate",
+  );
+  expect(await response.json()).toEqual({});
+});
+
 test.describe("Pages Router Production Build", () => {
   test("index page renders with correct content", async ({ page }) => {
     const response = await page.goto(`${BASE}/`);
@@ -259,6 +279,25 @@ test.describe("Pages Router Production Build", () => {
     expect(content).toContain("hello-world");
   });
 
+  for (const status of [204, 205, 304]) {
+    test(`prefetch loads the middleware rewrite target after a ${status} response`, async ({
+      page,
+    }) => {
+      await page.route("**/_next/data/**/gssp-dedup-slow.json", (route) =>
+        route.fulfill({ status, headers: { "x-nextjs-rewrite": "/module-evaluation" } }),
+      );
+      await page.goto(`${BASE}/gssp-dedup-test`);
+      await waitForHydration(page);
+      const evaluations = () =>
+        page.evaluate(() => (window as any).__VINEXT_PAGE_EVALUATIONS__ as number | undefined);
+      expect(await evaluations()).toBeUndefined();
+
+      await page.evaluate(() => (window as any).next.router.prefetch("/gssp-dedup-slow"));
+
+      await expect.poll(evaluations).toBe(1);
+    });
+  }
+
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/middleware-rewrites/test/index.test.ts
   test("window.next.router.sdc retains prefetched SSG data", async ({ page }) => {
@@ -316,14 +355,25 @@ test.describe("Pages Router Production Build", () => {
     const match = html.match(/<div id="test-data">([^<]*)<\/div>/);
     expect(match).not.toBeNull();
 
-    const serverData = JSON.parse(decodeHtmlText(match![1])) as { url: string };
+    const serverData = JSON.parse(decodeHtmlText(match![1])) as {
+      url: string;
+      encodedUrl: string;
+    };
     expect(serverData.url).toMatch(/^file:\/\/\//);
     expect(serverData.url).toMatch(/\/pages\/import-meta\.tsx$/);
     expect(serverData.url).not.toContain("/dist/server/entry.js");
+    expect(serverData.encodedUrl).toMatch(/\/lib\/import-meta%20with%20space\.ts$/);
 
+    // Like Turbopack, the browser gets the path from the workspace root (this
+    // repository's, where pnpm-workspace.yaml is), each segment percent-encoded.
+    // Ported from Next.js: test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
+    // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts
     await page.goto(`${BASE}/import-meta`, { waitUntil: "networkidle" });
     await expect(page.locator("#test-data")).toHaveText(
-      JSON.stringify({ url: "file:///ROOT/pages/import-meta.tsx" }),
+      JSON.stringify({
+        url: "file:///ROOT/tests/fixtures/pages-basic/pages/import-meta.tsx",
+        encodedUrl: "file:///ROOT/tests/fixtures/pages-basic/lib/import-meta%20with%20space.ts",
+      }),
     );
   });
 

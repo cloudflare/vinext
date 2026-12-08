@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vite-plus/test";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import {
   pagesRouter,
   matchRoute,
@@ -19,6 +19,8 @@ import {
 } from "../packages/vinext/src/routing/app-router.js";
 import { toSlash } from "pathslash";
 import {
+  createValidFileMatcher,
+  findFileWithExts,
   routeSourceOptimizeEntries,
   scanWithExtensions,
 } from "../packages/vinext/src/routing/file-matcher.js";
@@ -81,6 +83,22 @@ function makeTestAppRoute(
     siblingIntercepts: [],
   };
 }
+
+// A dangling convention symlink is skipped and a valid one followed, as in
+// Next.js's test/production/app-dir/dangling-symlink-project-dir (#4742).
+describe("convention file discovery", () => {
+  it("continues after a dangling symlink and returns a symlink to an existing file", async () => {
+    await withTempDir("vinext-conventions-", async (root) => {
+      await writeFile(path.join(root, "handler.ts"), "");
+      await symlink("missing.ts", path.join(root, "proxy.tsx"), "file");
+      await symlink("handler.ts", path.join(root, "proxy.ts"), "file");
+
+      expect(findFileWithExts(root, "proxy", createValidFileMatcher())).toBe(
+        canonical(root, "proxy.ts"),
+      );
+    });
+  });
+});
 
 describe("pagesRouter - route discovery", () => {
   it("discovers pages from the fixture directory", async () => {
@@ -521,6 +539,124 @@ describe("appRouter - route discovery", () => {
         "Conflicting route and page at /foo: route at /foo/route and page at /foo/page",
       );
     });
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/conflicting-page-segments/conflicting-page-segments.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/conflicting-page-segments/conflicting-page-segments.test.ts
+  it("rejects two route-group pages that resolve to the same path with Next.js's message", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments/app")),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/page and /(group-b)/page.",
+    );
+  });
+
+  it("names conflicting pages that use a compound page extension", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(
+          import.meta.dirname,
+          "./fixtures/app-conflicting-page-segments-page-extensions/app",
+        ),
+        ["page.tsx"],
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/page and /(group-b)/page.",
+    );
+  });
+
+  it("doesn't report an @children page as a duplicate ordinary page", async () => {
+    // Turbopack's page_path_except_parallel skips parallel segments, and
+    // webpack ignores duplicate app paths containing `@`.
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-conflicting-page-segments-children-slot/app",
+      ),
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).toContain("two routes that resolve to the same path");
+  });
+
+  it("treats a static folder ending in + as a page segment, not a catch-all", async () => {
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(
+          import.meta.dirname,
+          "./fixtures/app-conflicting-page-segments-static-plus/app",
+        ),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/foo+/page and /(group-b)/foo+/page.",
+    );
+  });
+
+  it("reads catch-alls from folder names and shows %5F as _ like Turbopack", async () => {
+    // A static `%3Abar%2B` folder isn't a catch-all, and Turbopack's
+    // normalize_underscore shows `%5F` as `_` in the page names.
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments-escaped/app"),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-a)/_foo/%3Abar%2B/page and /(group-b)/_foo/%3Abar%2B/page.",
+    );
+  });
+
+  it("doesn't report a static %3Aid folder and a dynamic [id] folder as duplicate pages", async () => {
+    // Turbopack keys its duplicate check by AppPath, where `%3Aid` is a
+    // static segment and `[id]` a dynamic one, so they aren't the same page.
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-conflicting-page-segments-static-dynamic/app",
+      ),
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).toContain("two routes that resolve to the same path");
+  });
+
+  it.each([
+    // Turbopack never compares a folder's own page with one reached through a
+    // route group below it.
+    ["a page and a route-group page below it", "direct-group", undefined],
+    // `page.tsx` and `page.page.tsx` in one folder are one page, not two.
+    ["overlapping pageExtensions in one folder", "overlapping-extensions", ["tsx", "page.tsx"]],
+    // Turbopack reads `%5F` as `_`, so these folders name the same AppPage.
+    ["%5F and _ spellings of one folder", "escaped-underscore", undefined],
+  ])("doesn't report %s as two parallel pages", async (_name, fixture, pageExtensions) => {
+    invalidateAppRouteCache();
+    const error = await appRouter(
+      path.resolve(import.meta.dirname, `./fixtures/app-conflicting-page-segments-${fixture}/app`),
+      pageExtensions,
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).toContain("two routes that resolve to the same path");
+  });
+
+  it("names the first two of several conflicting pages in code point order", async () => {
+    // Turbopack walks folders in code point order, which puts `～` (U+FF5E)
+    // before `😀` (U+1F600) even though UTF-16 order doesn't.
+    invalidateAppRouteCache();
+    await expect(
+      appRouter(
+        path.resolve(import.meta.dirname, "./fixtures/app-conflicting-page-segments-three/app"),
+      ),
+    ).rejects.toThrow(
+      "You cannot have two parallel pages that resolve to the same path. Please check /(group-b)/page and /(group-～)/page.",
+    );
   });
 
   it("discovers layouts from root to leaf", async () => {
@@ -2447,6 +2583,49 @@ describe("matchAppRoute - URL matching", () => {
 
     // Should have same layouts as the parent route
     expect(membersRoute!.layouts).toEqual(dashboardRoute!.layouts);
+  });
+
+  // The page and the slot-only URL must share the layout's children slot, so
+  // a soft navigation between them can keep the page in that slot.
+  it("binds a layout's own page to the children slot its slot-only URLs leave unmatched", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(APP_FIXTURE_DIR);
+    const pageRoute = routes.find((r) => r.pattern === "/slot-subpage-children");
+    const drawerRoute = routes.find((r) => r.pattern === "/slot-subpage-children/drawer");
+
+    expect(pageRoute?.childrenSlot).toEqual({
+      id: "slot:children:/slot-subpage-children",
+      ownerTreePath: "/slot-subpage-children",
+      state: "active",
+    });
+    expect(drawerRoute?.childrenSlot).toMatchObject({
+      id: "slot:children:/slot-subpage-children",
+      state: "unmatched",
+      synthetic: true,
+    });
+  });
+
+  // A layout-only route whose own slot page matches its URL leaves the
+  // children slot its ordinary pages fill unmatched, as a slot sub-route does.
+  it("binds a layout-only slot route's ordinary pages to the children slot it leaves unmatched", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(APP_FIXTURE_DIR);
+    const layoutRoute = routes.find((r) => r.pattern === "/layout-declared-children");
+    const otherRoute = routes.find((r) => r.pattern === "/layout-declared-children/other");
+
+    expect(layoutRoute?.pagePath).toBeNull();
+    expect(layoutRoute?.childrenSlot).toEqual({
+      id: "slot:children:/layout-declared-children",
+      ownerTreePath: "/layout-declared-children",
+      state: "unmatched",
+      synthetic: true,
+      declared: true,
+    });
+    expect(otherRoute?.childrenSlot).toEqual({
+      id: "slot:children:/layout-declared-children",
+      ownerTreePath: "/layout-declared-children",
+      state: "active",
+    });
   });
 
   it("discovers layout routes whose own content is parallel slot pages", async () => {

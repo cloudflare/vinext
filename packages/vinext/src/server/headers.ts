@@ -135,6 +135,14 @@ export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-An
 /** Prerender-only JSON side channel carrying request cacheLife metadata. */
 export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life";
 
+/**
+ * Prerender-only side channel carrying the `Link` value the App page renderer
+ * emitted. The public `Link` header also holds next.config.js and middleware
+ * values, which are applied again whenever the stored page is served, so the
+ * build stores only this one.
+ */
+export const VINEXT_PRERENDER_LINK_HEADER = "x-vinext-prerender-link";
+
 /** Prerender-only Pages marker: "0" confirms the page render used the requested URL. */
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
@@ -145,8 +153,17 @@ export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
  */
 export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
-/** Marks a local prerender-server 500 that originated from a thrown render error. */
+/**
+ * Marks a prerender response whose render reported an error that fails the
+ * build, as in `next build`: a thrown render, or an error a boundary caught.
+ */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
+
+/**
+ * The render error marker's value for the not-found page's own render, which
+ * fails the build's 404, unlike a page route the 404's request reaches.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
 
 /**
  * Set by the prerender step on its request for the 404 page, which is a route
@@ -344,6 +361,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_LINK_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,

@@ -27,6 +27,8 @@ type StoredCacheEntry = {
 
 type RegenerationScope = {
   captured?: Response;
+  /** The entry it recomputed, which later reads of its target return. */
+  capturedEntry?: CacheHandlerValue;
   /**
    * Writes the regeneration makes, its own entry's included, and the work it hands
    * to waitUntil: callers like cached fetch, "use cache" and unstable_cache return
@@ -65,6 +67,8 @@ const MAX_CACHE_TAG_HEADER_BYTES = 16 * 1024;
 /** How long past its revalidate a current Store's hit can still be marked fresh: write latency. */
 const STALE_FRESH_HIT_GRACE_MS = 5_000;
 const DATA_REVALIDATOR_ID = "vinext:data";
+/** The data revalidator argument that marks its entry as a shell. */
+const SHELL_REPLAY = JSON.stringify({ shell: true });
 const CACHE_FUNCTION_REVALIDATOR_ID = "vinext:cache-function";
 const invocationStorage = new AsyncLocalStorage<ResponseStoreInvocation>();
 const regenerationStorage = new AsyncLocalStorage<RegenerationScope>();
@@ -395,7 +399,10 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
   }
 
   async get(key: string, context?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    if (regenerationStorage.getStore()?.targetKey === key) return null;
+    // A regeneration recomputes its target once: a read in another scope of
+    // its render, e.g. its generateStaticParams', gets what it recomputed.
+    const regenerationScope = regenerationStorage.getStore();
+    if (regenerationScope?.targetKey === key) return regenerationScope.capturedEntry ?? null;
 
     const request = await cacheRequest(key);
     try {
@@ -427,12 +434,12 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
       const softTags = [
         ...new Set(readStringArrayField(context, "softTags").map(encodeCloudflareCacheTag)),
       ].sort();
-      const getTagExpiration = () => {
-        const key = softTags.join(",");
+      const getTagExpiration = (tags: string[]) => {
+        const key = tags.join(",");
         const expirations = this.tagExpirations();
         let expiration = expirations.get(key);
         if (!expiration) {
-          expiration = Promise.resolve().then(() => this.store.getTagExpiration(softTags));
+          expiration = Promise.resolve().then(() => this.store.getTagExpiration(tags));
           expirations.set(key, expiration);
           void expiration.catch(() => {
             if (expirations.get(key) === expiration) expirations.delete(key);
@@ -444,7 +451,7 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
       const body = response.text();
       const eagerExpiration =
         softTags.length && (storeStatus === "BLOB-FRESH" || storeStatus === "BLOB-STALE")
-          ? getTagExpiration().then(
+          ? getTagExpiration(softTags).then(
               (value) => ({ value }) as const,
               (error: unknown) => ({ error }) as const,
             )
@@ -459,10 +466,28 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
       if (softTags.length) {
         const expiration = eagerExpiration
           ? await eagerExpiration
-          : { value: await getTagExpiration() };
+          : { value: await getTagExpiration(softTags) };
         if ("error" in expiration) throw expiration.error;
         if (expiration.value >= entry.lastModified) return null;
         tagExpiration = { tags: softTags, expiration: expiration.value };
+      }
+
+      // Like Next.js's IncrementalCache, a fetch read's own tags count
+      // whatever the entry carries: another fetch of the same URL may have
+      // stored it under different tags. The Store already expires an entry by
+      // the tags it carries, so only the read's other tags need a lookup.
+      if (context?.kind === "FETCH" && entry.value?.kind === "FETCH") {
+        const storedTags = new Set(entry.value.tags ?? []);
+        const untrackedTags = [
+          ...new Set(
+            readStringArrayField(context, "tags")
+              .filter((tag) => !storedTags.has(tag))
+              .map(encodeCloudflareCacheTag),
+          ),
+        ].sort();
+        if (untrackedTags.length && (await getTagExpiration(untrackedTags)) >= entry.lastModified) {
+          return null;
+        }
       }
 
       const age = Date.now() - entry.lastModified;
@@ -590,7 +615,16 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
             args: [key, JSON.stringify(cacheFunctionInvocation as VinextCacheFunctionInvocation)],
           }
         : invocation?.replayable
-          ? { id: DATA_REVALIDATOR_ID, args: [key, invocation.serialized] }
+          ? {
+              id: DATA_REVALIDATOR_ID,
+              // The data cache holds App pages only as shells. A replay of a
+              // shell renders as one; a replay of any other entry renders the
+              // page whole (see the data revalidator).
+              args:
+                value?.kind === "APP_PAGE"
+                  ? [key, SHELL_REPLAY, invocation.serialized]
+                  : [key, invocation.serialized],
+            }
           : undefined;
     // Like Next.js, a "use cache" entry is dated from when its generation started.
     const lastModified = readCacheTimestamp(context, Date.now());
@@ -622,6 +656,11 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
     const regeneration = regenerationStorage.getStore();
     if (regeneration?.targetKey === key) {
       regeneration.captured = response;
+      regeneration.capturedEntry = {
+        lastModified,
+        value,
+        ...(cacheControl ? { cacheControl } : {}),
+      };
       return;
     }
     if (regeneration && !revalidator) return;
@@ -685,4 +724,4 @@ export default function createResponseStoreDataCacheAdapter(): CacheHandler {
   return new WorkersResponseStoreCacheHandler();
 }
 
-export { CACHE_FUNCTION_REVALIDATOR_ID, DATA_REVALIDATOR_ID };
+export { CACHE_FUNCTION_REVALIDATOR_ID, DATA_REVALIDATOR_ID, SHELL_REPLAY };

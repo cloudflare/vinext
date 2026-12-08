@@ -157,6 +157,10 @@ const serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import
 const configSourcePath = resolveEntryPath("../config/config-source.js", import.meta.url);
 const appPagesBridgePath = resolveEntryPath("../server/app-pages-bridge.js", import.meta.url);
 const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.meta.url);
+const memoizeModuleLoaderPath = resolveEntryPath(
+  "../utils/memoize-module-loader.js",
+  import.meta.url,
+);
 
 /**
  * Resolved config options relevant to App Router request handling.
@@ -218,6 +222,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** From experimental.explicitParallelRouteChildren; defaults to `true`, as in Next.js 16.4. */
+  explicitParallelRouteChildren?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -240,6 +246,11 @@ type AppRouterConfig = {
   globalNotFoundPath?: string | null;
   /** Absolute path to `app/not-found.{tsx,ts,js,jsx}` when present. */
   appNotFoundPath?: string | null;
+  /**
+   * Absolute path to `app/layout.{tsx,ts,js,jsx}` when present, for an app
+   * whose routes don't reveal it, such as one with no App page.
+   */
+  appLayoutPath?: string | null;
   /**
    * When true, the project has a `pages/` directory alongside the App Router.
    * The generated RSC entry exposes `/__vinext/prerender/pages-static-paths`
@@ -631,7 +642,7 @@ ${
   hasPagesDir
     ? `import { getDraftModeCookieHeader } from "next/headers";
 import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry";
-import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
+import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
 import { buildRequestHeadersFromMiddlewareResponse as __buildRequestHeadersFromMiddlewareResponse } from ${JSON.stringify(middlewareRequestHeadersPath)};
 import { applyRouteHandlerMiddlewareContext as __applyRouteHandlerMiddlewareContext } from ${JSON.stringify(appRouteHandlerMiddlewareContextPath)};`
     : ""
@@ -810,7 +821,10 @@ const __requestHandler = createAppRscRequestHandler({
           }
           return {
             ...__pagesRequestEntry,
-            handleApiRoute(stageRequest) { return dispatchPagesResponseStage(stageRequest, "api"); },
+            async handleApiRoute(stageRequest, _url, _ctx, _origin, _runtime, _initialHeaders, middlewareResponseHeaders) {
+              const response = await dispatchPagesResponseStage(stageRequest, "api");
+              return __applyMiddlewareHeadersToStagedPagesApiResponse(response, middlewareResponseHeaders);
+            },
             renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
               const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
               const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
@@ -929,6 +943,8 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    appLayoutPath: config?.appLayoutPath ?? null,
+    explicitParallelRouteChildren: config?.explicitParallelRouteChildren !== false,
   });
   const {
     imports,
@@ -1084,23 +1100,37 @@ ${
 } from ${JSON.stringify(appRouteHandlerResponsePath)};`
     : ""
 }
-const __loadAppRouteHandlerDispatch = () => import(${JSON.stringify(appRouteHandlerDispatchPath)});
+import { memoizeModuleLoader as __memoizeModuleLoader } from ${JSON.stringify(memoizeModuleLoaderPath)};
+// Lazy loaders are memoized: the modules never change at runtime, and each
+// import() re-runs module resolution, a synchronous hooks-thread round trip
+// with ESM loader hooks registered (cloudflare/vinext#2663).
+const __loadSsrModuleInProduction = __memoizeModuleLoader(() =>
+  import.meta.viteRsc.loadModule("ssr", "index"),
+);
+function __loadSsrModule() {
+  // The SSR entry bundles user code, so dev keeps the module runner's
+  // re-import for HMR. Gated on Vite's build mode rather than NODE_ENV, which
+  // a project may define as "production" under vite dev.
+  if (!import.meta.env.PROD) return import.meta.viteRsc.loadModule("ssr", "index");
+  return __loadSsrModuleInProduction();
+}
+const __loadAppRouteHandlerDispatch = __memoizeModuleLoader(() => import(${JSON.stringify(appRouteHandlerDispatchPath)}));
 ${
   hasServerActions
-    ? `const __loadAppServerActionExecution = () => import(${JSON.stringify(appServerActionExecutionPath)});
-const __loadAppActionForwarding = () => import(${JSON.stringify(appActionForwardingPath)});
+    ? `const __loadAppServerActionExecution = __memoizeModuleLoader(() => import(${JSON.stringify(appServerActionExecutionPath)}));
+const __loadAppActionForwarding = __memoizeModuleLoader(() => import(${JSON.stringify(appActionForwardingPath)}));
 import { isolateServerReferenceLoads as __isolateServerReferenceLoads } from ${JSON.stringify(serverReferenceLoaderPath)};
 __isolateServerReferenceLoads();`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadMetadataRouteResponse = () => import(${JSON.stringify(metadataRouteResponsePath)});`
+    ? `const __loadMetadataRouteResponse = __memoizeModuleLoader(() => import(${JSON.stringify(metadataRouteResponsePath)}));`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadFileBasedMetadata = () => import(${JSON.stringify(fileBasedMetadataPath)});
+    ? `const __loadFileBasedMetadata = __memoizeModuleLoader(() => import(${JSON.stringify(fileBasedMetadataPath)}));
 async function __applyFileBasedMetadata(...args) {
   const { applyFileBasedMetadata } = await __loadFileBasedMetadata();
   return applyFileBasedMetadata(...args);
@@ -1226,7 +1256,7 @@ function __getRouteFonts(owners) {
 ${
   hasPagesDir
     ? `// Pages Router routes are loaded lazily from the SSR environment for internal prerender requests.
-import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
+import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
     : ""
 }
 
@@ -1490,7 +1520,7 @@ function __createFallbackRenderer() {
   appNotFoundModule: ${appNotFoundVar ?? "null"},
   metadataRoutes,
   ssrLoader() {
-    return import.meta.viteRsc.loadModule("ssr", "index");
+    return __loadSsrModule();
   },
   fontProviders: {
     buildFontLinkHeader: __buildAppPageFontLinkHeader,
@@ -1737,6 +1767,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     route,
     scriptNonce,
     searchParams,
+    regeneratesDataEntry,
     renderMode,
     renderWholeDocument,
     } = __dispatchArgs;
@@ -1835,7 +1866,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       },
       isrSet: __isrSet,
       loadSsrHandler() {
-        return import.meta.viteRsc.loadModule("ssr", "index");
+        return __loadSsrModule();
       },
       middlewareContext,
       mountedSlotsHeader,
@@ -1856,7 +1887,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           route,
         });
       },
-      renderErrorBoundaryPage(renderErr, errorOrigin, renderParams = params, renderRoute = route, renderIsEdgeRuntime) {
+      renderErrorBoundaryPage(renderErr, errorOrigin, renderParams = params, renderRoute = route, renderIsEdgeRuntime, throwingLayoutIndex) {
         const __activeIntercept = findIntercept(
           interceptionPathname,
           interceptionContext,
@@ -1869,7 +1900,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           sourcePageSegments: __activeIntercept?.slotKey === __SIBLING_PAGE_INTERCEPT_SLOT_KEY
             ? __activeIntercept.sourcePageSegments
             : null,
-        }, errorOrigin);
+        }, errorOrigin, throwingLayoutIndex);
       },
       renderHttpAccessFallbackPage(statusCode, opts, currentMiddlewareContext) {
         const __activeIntercept = findIntercept(
@@ -1918,6 +1949,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       scriptNonce,
       searchParams,
       setNavigationContext,
+      regeneratesDataEntry,
       renderMode,
       renderWholeDocument,
       withRequest(requestArgs) {
@@ -2396,8 +2428,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
             ...__pagesEntry,
             ...(typeof __pagesEntry.handleApiRoute === "function"
               ? {
-                  handleApiRoute(stageRequest) {
-                    return dispatchPagesResponseStage(stageRequest, "api");
+                  async handleApiRoute(stageRequest, _url, _ctx, _origin, _runtime, _initialHeaders, middlewareResponseHeaders) {
+                    const response = await dispatchPagesResponseStage(stageRequest, "api");
+                    return __applyMiddlewareHeadersToStagedPagesApiResponse(response, middlewareResponseHeaders);
                   },
                 }
               : {}),

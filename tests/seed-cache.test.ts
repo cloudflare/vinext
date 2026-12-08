@@ -261,6 +261,32 @@ describe("seedMemoryCacheFromPrerender", () => {
     );
   });
 
+  // A build prerender that reads the query is skipped as dynamic, so Next.js
+  // serves a seeded page to every query. The seeded entries say so, as the
+  // Cloudflare Static Assets adapter's do, since they carry no render
+  // observation to prove it (app-page-cache.ts reads either).
+  it("marks seeded App Router entries as prerendered, so they serve every query", async () => {
+    const buildId = "test-build-prerendered";
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [{ route: "/static", status: "rendered", revalidate: false, router: "app" }],
+      },
+      {
+        "static.html": "<html><body>Static</body></html>",
+        "static.rsc": "RSC payload",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+
+    for (const kind of ["html", "rsc"] as const) {
+      const entry = await getCacheHandler().get(appIsrCacheKey("/static", kind, buildId));
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE", prerendered: true });
+    }
+  });
+
   it("replays prerendered App Router Link headers", async () => {
     const buildId = "test-build-link-header";
     setupPrerenderFixture(

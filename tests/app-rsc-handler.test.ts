@@ -24,6 +24,7 @@ import {
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
@@ -94,7 +95,9 @@ import {
   markEdgeRouteHandlerLinkHeaders,
   markFrameworkLinkHeaders,
   serializeResponseStageLinkProvenance,
+  serializeResponseStageRouteHandlerCachePolicy,
 } from "../packages/vinext/src/server/app-response-header-provenance.js";
+import { dispatchAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-dispatch.js";
 import {
   cacheabilityManifestPageState,
   cacheabilityManifestRouteKey,
@@ -880,6 +883,315 @@ describe("createAppRscHandler", () => {
     ]);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts
+  it("traces App route module loading and preparation like Next.js", async () => {
+    const handler = createHandler({ ensureRouteLoaded: vi.fn() });
+    capturedNotFoundSpans.length = 0;
+    captureNotFoundSpans = true;
+    try {
+      const response = await handler(new Request("https://example.test/docs/about"), null, false);
+      expect(response.status).toBe(200);
+      await response.text();
+    } finally {
+      captureNotFoundSpans = false;
+      activeCapturedSpan = undefined;
+    }
+
+    expect(
+      capturedNotFoundSpans
+        .filter(({ descriptor }) =>
+          [
+            "LoadComponents.loadRouteModule",
+            "NextNodeServer.findPageComponents",
+            "RouteModule.prepare",
+          ].includes(descriptor.type),
+        )
+        .map(({ descriptor, parentType }) => [descriptor.name, descriptor.type, parentType]),
+    ).toEqual([
+      ["resolve page components", "NextNodeServer.findPageComponents", "BaseServer.handleRequest"],
+      ["load route module", "LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+      ["prepare route module", "RouteModule.prepare", "BaseServer.handleRequest"],
+    ]);
+  });
+
+  it("traces App route module loading and preparation in the split response stage", async () => {
+    const handler = createHandler({ ensureRouteLoaded: vi.fn() });
+    capturedNotFoundSpans.length = 0;
+    captureNotFoundSpans = true;
+    try {
+      const response = await handler.handleResponseStage(
+        new Request("https://example.test/docs/about"),
+        null,
+        {
+          kind: "app-page",
+          buildId: "build-id",
+          cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/about" },
+          bypassInterceptionContextCache: false,
+          cachePathname: "/about",
+          canUseCanonicalLoadingShell: false,
+          canonicalPathname: "/about",
+          cleanPathname: "/about",
+          draftModeCookie: null,
+          interceptionContext: null,
+          interceptionId: null,
+          isRscRequest: false,
+          matchKind: "resolved",
+          middlewareCookieOverlay: null,
+          mountedSlotsHeader: null,
+          params: {},
+          protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+          requestOrigin: "https://example.test",
+          renderMode: "navigation",
+          resolvedUrl: "/about",
+          routePattern: "/about",
+          routePathname: "/about",
+          scriptNonce: null,
+        },
+      );
+      expect(response.status).toBe(200);
+      await response.text();
+    } finally {
+      captureNotFoundSpans = false;
+      activeCapturedSpan = undefined;
+    }
+
+    // The split stage runs beneath the request span of the stage that
+    // dispatched it, so its spans have no parent here.
+    expect(
+      capturedNotFoundSpans
+        .filter(({ descriptor }) =>
+          [
+            "LoadComponents.loadRouteModule",
+            "NextNodeServer.findPageComponents",
+            "RouteModule.prepare",
+          ].includes(descriptor.type),
+        )
+        .map(({ descriptor, parentType }) => [descriptor.type, parentType]),
+    ).toEqual([
+      ["NextNodeServer.findPageComponents", undefined],
+      ["LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+      ["RouteModule.prepare", undefined],
+    ]);
+  });
+
+  async function captureRouteModuleSpans(run: () => Promise<void>) {
+    capturedNotFoundSpans.length = 0;
+    captureNotFoundSpans = true;
+    try {
+      await run();
+    } finally {
+      captureNotFoundSpans = false;
+      activeCapturedSpan = undefined;
+    }
+    return capturedNotFoundSpans
+      .filter(({ descriptor }) =>
+        [
+          "LoadComponents.loadRouteModule",
+          "NextNodeServer.findPageComponents",
+          "RouteModule.prepare",
+        ].includes(descriptor.type),
+      )
+      .map(({ descriptor, parentType }) => [descriptor.type, parentType]);
+  }
+
+  it("prepares a route tree prefetch's route module once", async () => {
+    const handler = createHandler({ ensureRouteLoaded: vi.fn() });
+    const headers = createRscRequestHeaders();
+    headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+    const rscUrl = await createRscRequestUrl("/docs/about", headers);
+    const spans = await captureRouteModuleSpans(async () => {
+      const response = await handler(
+        new Request(`https://example.test${rscUrl}`, { headers }),
+        null,
+      );
+      expect(response.status).toBe(200);
+      await response.text();
+    });
+
+    expect(spans).toEqual([
+      ["NextNodeServer.findPageComponents", "BaseServer.handleRequest"],
+      ["LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+      ["RouteModule.prepare", "BaseServer.handleRequest"],
+    ]);
+  });
+
+  it("looks up and prepares a Server Action's route without loading its modules first", async () => {
+    const order: string[] = [];
+    const ensureRouteLoaded = vi.fn(() => {
+      order.push("load");
+    });
+    const handler = createHandler({
+      ensureRouteLoaded,
+      handleServerActionRequest: async () => {
+        order.push("action");
+        return new Response("action");
+      },
+    });
+    const spans = await captureRouteModuleSpans(async () => {
+      const response = await handler(
+        new Request("https://example.test/docs/about", {
+          method: "POST",
+          headers: { "next-action": "action-id", "content-type": "text/plain" },
+        }),
+        null,
+        false,
+      );
+      expect(await response.text()).toBe("action");
+    });
+
+    // Like Next.js, the page's modules stay unloaded until a render needs
+    // them, so a forwarded action never runs them.
+    expect(order).toEqual(["action"]);
+    expect(spans).toEqual([
+      ["NextNodeServer.findPageComponents", "BaseServer.handleRequest"],
+      ["LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+      ["RouteModule.prepare", "BaseServer.handleRequest"],
+    ]);
+  });
+
+  it.each([
+    ["answers", async () => new Response("progressive-action"), false],
+    [
+      "returns form state",
+      async () => ({
+        draftCookie: null,
+        formState: null,
+        kind: "form-state" as const,
+        pendingCookies: [],
+        revalidationKind: 0,
+      }),
+      true,
+    ],
+  ])(
+    "looks up and prepares a progressive Server Action's route once when it %s",
+    async (_outcome, handleProgressiveActionRequest, rendersPage) => {
+      const order: string[] = [];
+      const handler = createHandler({
+        ensureRouteLoaded: vi.fn(() => {
+          order.push("load");
+        }),
+        handleProgressiveActionRequest: async () => {
+          order.push("action");
+          return handleProgressiveActionRequest();
+        },
+      });
+      const spans = await captureRouteModuleSpans(async () => {
+        const response = await handler(
+          new Request("https://example.test/docs/about", {
+            method: "POST",
+            headers: { "content-type": "multipart/form-data; boundary=vinext" },
+          }),
+          null,
+          false,
+        );
+        await response.text();
+      });
+
+      // The page's modules load only for the render that follows a
+      // form-state result, never before a (possibly forwarded) action.
+      expect(order).toEqual(rendersPage ? ["action", "load"] : ["action"]);
+      expect(spans).toEqual([
+        ["NextNodeServer.findPageComponents", "BaseServer.handleRequest"],
+        ["LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+        ["RouteModule.prepare", "BaseServer.handleRequest"],
+      ]);
+    },
+  );
+
+  it.each([
+    [
+      "header-based",
+      { "next-action": "action-id", "content-type": "text/plain" },
+      { handleServerActionRequest: undefined },
+    ],
+    [
+      "progressive",
+      { "content-type": "multipart/form-data; boundary=vinext" },
+      { handleProgressiveActionRequest: undefined },
+    ],
+  ])(
+    "looks up and prepares the page of a %s Server Action in a build without Server Actions",
+    async (_kind, headers, noActions) => {
+      const ensureRouteLoaded = vi.fn();
+      const handler = createHandler({ ensureRouteLoaded, ...noActions });
+      const spans = await captureRouteModuleSpans(async () => {
+        const response = await handler(
+          new Request("https://example.test/docs/about", { method: "POST", headers }),
+          null,
+          false,
+        );
+        expect(response.status).toBe(404);
+        await response.text();
+      });
+
+      // An invalid action never imports the page.
+      expect(ensureRouteLoaded).not.toHaveBeenCalled();
+      expect(spans).toEqual([
+        ["NextNodeServer.findPageComponents", "BaseServer.handleRequest"],
+        ["LoadComponents.loadRouteModule", "NextNodeServer.findPageComponents"],
+        ["RouteModule.prepare", "BaseServer.handleRequest"],
+      ]);
+    },
+  );
+
+  // Next.js's edge route handler template (build/templates/edge-app-route.ts)
+  // doesn't prepare its route module; its Node one does.
+  it.each([
+    { name: "Node", runtime: undefined, prepares: true },
+    { name: "edge", runtime: "edge", prepares: false },
+  ])(
+    "prepares a $name route handler's route module like Next.js",
+    async ({ runtime, prepares }) => {
+      const route = createPageRoute({
+        page: null,
+        pattern: "/api/inspect",
+        routeHandler: { GET: () => new Response("route"), runtime },
+        routeSegments: ["api", "inspect"],
+      });
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedRouteHandler: async () => new Response("route"),
+        ensureRouteLoaded: vi.fn(),
+        matchRoute: (pathname: string) =>
+          pathname === "/api/inspect" ? { params: {}, route } : null,
+      });
+      const spans = await captureRouteModuleSpans(async () => {
+        const response = await handler(new Request("https://example.test/docs/api/inspect"), null);
+        expect(await response.text()).toBe("route");
+      });
+
+      expect(spans.some(([type]) => type === "RouteModule.prepare")).toBe(prepares);
+    },
+  );
+
+  it("leaves preparing the route module to the response stage it dispatches", async () => {
+    const responseHandler = createHandler({ ensureRouteLoaded: vi.fn() });
+    // The request stage holds no route modules.
+    const requestHandler = createHandler({ configHeaders: [] });
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>((stageRequest, props) =>
+      responseHandler.handleResponseStage(stageRequest, null, props),
+    );
+    const spans = await captureRouteModuleSpans(async () => {
+      const response = await requestHandler(
+        new Request("https://example.test/docs/about"),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect(response.status).toBe(200);
+      await response.text();
+    });
+
+    expect(dispatchResponseStage).toHaveBeenCalledOnce();
+    expect(spans.map(([type]) => type)).toEqual([
+      "NextNodeServer.findPageComponents",
+      "LoadComponents.loadRouteModule",
+      "RouteModule.prepare",
+    ]);
+  });
+
   it("establishes the Cache Components request work unit in the split response stage", async () => {
     let workUnitType: string | undefined;
     const handler = createHandler({
@@ -1506,6 +1818,41 @@ describe("createAppRscHandler", () => {
       expect(response.status).toBe(404);
       expect(response.headers.has(VINEXT_SPECIAL_ERROR_STATUS_HEADER)).toBe(false);
     });
+
+    it.each(["middleware", "a config header"])(
+      "drops a prerender render error marker that %s sets",
+      async (source) => {
+        const marker = { key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" };
+        const handler =
+          source === "middleware"
+            ? createHandler({
+                matchRequestRoute: matchRoute,
+                matchRoute,
+                middlewareModule: {
+                  default() {
+                    return new Response(null, {
+                      headers: { "x-middleware-next": "1", [marker.key]: marker.value },
+                    });
+                  },
+                },
+              })
+            : createHandler({
+                configHeaders: [{ source: "/about", headers: [marker] }],
+                matchRequestRoute: matchRoute,
+                matchRoute,
+              });
+
+        const response = await handler(
+          await rscRequest(true),
+          null,
+          false,
+          async () => new Response("rsc", { status: 200 }),
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      },
+    );
 
     it("ignores a marker without a special error's status", async () => {
       const handler = createHandler({ matchRequestRoute: matchRoute, matchRoute });
@@ -4619,6 +4966,140 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("Cache-Control")).toContain("no-store");
   });
 
+  // A proxy that rewrites every request into an internal route keeps a Route
+  // Handler's own Cache-Control, as Next.js's app-route template
+  // (build/templates/app-route.ts) sends a non-ISR response's headers
+  // unchanged. vinext's ISR cache stays bypassed, because the handler can read
+  // the rewrite source (cloudflare/vinext#4745, #3357).
+  describe("route handlers behind a middleware rewrite", () => {
+    const createRewrittenRouteHandler = (handlerResponse: () => Response) => {
+      const routeHandler = { GET: handlerResponse, revalidate: 3600 };
+      const routeSegments = ["build-1", "theme.css"];
+      const route = createPageRoute({
+        __loadPage: undefined,
+        __loadRouteHandler() {},
+        page: null,
+        pattern: "/build-1/theme.css",
+        routeHandler,
+        routeSegments,
+      });
+      const matchRoute = (pathname: string) =>
+        pathname === "/build-1/theme.css" ? { params: {}, route } : null;
+      const isrSet = vi.fn(async () => {});
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedRouteHandler: (options) =>
+          dispatchAppRouteHandler({
+            bypassSharedCache: options.bypassInterceptionContextCache,
+            cleanPathname: options.cleanPathname,
+            clearRequestContext() {},
+            draftModeSecret: "test-draft-secret",
+            i18n: null,
+            isDevelopment: false,
+            isProduction: true,
+            isrGet: async () => null,
+            isrRouteKey: (pathname) => `route:${pathname}`,
+            isrSet,
+            middlewareContext: options.middlewareContext,
+            middlewareRequestHeaders: options.middlewareContext.requestHeaders,
+            params: options.params,
+            request: options.request,
+            route: { pattern: route.pattern, routeHandler, routeSegments },
+            scheduleBackgroundRegeneration() {},
+            searchParams: options.searchParams,
+          }),
+        matchRequestRoute: matchRoute,
+        matchRoute,
+        middlewareModule: {
+          default(request: NextRequest) {
+            const target = new URL("/docs/build-1/theme.css", request.url);
+            return new Response(null, {
+              headers: {
+                "x-middleware-rewrite": target.toString(),
+                "x-middleware": "1",
+              },
+            });
+          },
+        },
+      });
+      // The response stage of a split deployment is the same handler.
+      const dispatchResponseStage: DispatchAppWorkerResponseStage = async (request, props) =>
+        serializeResponseStageRouteHandlerCachePolicy(
+          await handler.handleResponseStage(request, null, props),
+        );
+      return { dispatchResponseStage, handler, isrSet };
+    };
+
+    const immutableHandler = () =>
+      new Response("body{}", {
+        headers: {
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Content-Type": "text/css",
+        },
+      });
+
+    it.each(["single", "split"] as const)(
+      "sends the handler's own Cache-Control in a %s-stage deployment",
+      async (stages) => {
+        const { dispatchResponseStage, handler, isrSet } =
+          createRewrittenRouteHandler(immutableHandler);
+
+        const response = await handler(
+          new Request("https://example.test/docs/theme.css"),
+          null,
+          false,
+          stages === "split" ? dispatchResponseStage : undefined,
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+        expect(response.headers.has("x-vinext-app-stage-route-handler-cache-policy")).toBe(false);
+        await expect(response.text()).resolves.toBe("body{}");
+        // The rewritten path is still not an ISR identity.
+        expect(isrSet).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["single", "split"] as const)(
+      "keeps the route's revalidate policy off a %s-stage response",
+      async (stages) => {
+        const { dispatchResponseStage, handler, isrSet } = createRewrittenRouteHandler(
+          () => new Response("body{}", { headers: { "Content-Type": "text/css" } }),
+        );
+
+        const response = await handler(
+          new Request("https://example.test/docs/theme.css"),
+          null,
+          false,
+          stages === "split" ? dispatchResponseStage : undefined,
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Cache-Control")).toContain("no-store");
+        expect(isrSet).not.toHaveBeenCalled();
+      },
+    );
+
+    it("ignores a transport marker that the handler sets", async () => {
+      const { dispatchResponseStage, handler } = createRewrittenRouteHandler(
+        () =>
+          new Response("body{}", {
+            headers: { "x-vinext-app-stage-route-handler-cache-policy": "1" },
+          }),
+      );
+
+      const response = await handler(
+        new Request("https://example.test/docs/theme.css"),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      expect(response.headers.get("Cache-Control")).toContain("no-store");
+      expect(response.headers.has("x-vinext-app-stage-route-handler-cache-policy")).toBe(false);
+    });
+  });
+
   it("keeps equivalent encoded App Page params on the shared cache path", async () => {
     const route = createPageRoute({
       isDynamic: true,
@@ -5123,6 +5604,7 @@ describe("createAppRscHandler", () => {
         kind: "hybrid-pages",
         matchKind: "static",
         middlewareCookieOverlay: null,
+        middlewareResponseHeaders: null,
         preHandlerHeaders: [
           ["x-config-variant", "preview"],
           ["x-from-middleware", "present"],
@@ -6237,6 +6719,36 @@ describe("createAppRscHandler", () => {
       expect(dispatchMatchedPage).not.toHaveBeenCalled();
     });
 
+    it("prepares a rejected route-tree prefetch's route module before admitting its params", async () => {
+      const handler = createHandler({
+        configHeaders,
+        configRewrites: unclaimedFallbackRewrites,
+        ensureRouteLoaded: vi.fn(),
+        isDynamicParamsMiss: async () => true,
+        matchRoute,
+        renderNotFound: async () => new Response("not found", { status: 404 }),
+      });
+      const headers = createRscRequestHeaders();
+      headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+      headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+      const url = await createRscRequestUrl("/docs/products/rejected", headers);
+
+      const spans = await captureRouteModuleSpans(async () => {
+        const response = await handler(
+          new Request(`https://example.test${url}`, { headers }),
+          null,
+        );
+        expect(response.status).toBe(404);
+        await response.text();
+      });
+
+      expect(spans.map(([type]) => type)).toEqual([
+        "NextNodeServer.findPageComponents",
+        "LoadComponents.loadRouteModule",
+        "RouteModule.prepare",
+      ]);
+    });
+
     it("keeps a rejected route-tree prefetch's generator cacheForRequest values out of its 404", async () => {
       const readRequestData = vi.fn(() => ({}));
       const cachedRequestData = cacheForRequest(readRequestData);
@@ -6399,6 +6911,37 @@ describe("createAppRscHandler", () => {
         expect(body).not.toContain('"products"');
         expect(isDynamicParamsMiss).toHaveBeenCalledTimes(2);
         expect(dispatchMatchedPage).not.toHaveBeenCalled();
+      });
+
+      it("prepares the fallback route that claims a rejected route-tree prefetch", async () => {
+        const handler = createHandler({
+          configHeaders: [],
+          configRewrites,
+          ensureRouteLoaded: vi.fn(),
+          isDynamicParamsMiss: async (missRoute: TestRoute) => missRoute === localizedRoute,
+          matchRequestRoute: matchFallbackRoutes,
+          matchRoute: matchFallbackRoutes,
+        });
+        const headers = createRscRequestHeaders();
+        headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+        headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+        const url = await createRscRequestUrl("/docs/fr/products/rejected", headers);
+
+        const spans = await captureRouteModuleSpans(async () => {
+          const tree = await handler(new Request(`https://example.test${url}`, { headers }), null);
+          expect(tree.status).toBe(200);
+          await tree.text();
+        });
+
+        // The rejected route, then the fallback route that answers.
+        expect(spans.map(([type]) => type)).toEqual([
+          "NextNodeServer.findPageComponents",
+          "LoadComponents.loadRouteModule",
+          "RouteModule.prepare",
+          "NextNodeServer.findPageComponents",
+          "LoadComponents.loadRouteModule",
+          "RouteModule.prepare",
+        ]);
       });
 
       it("resumes routing after the dispatch rejects the params", async () => {
@@ -16174,6 +16717,32 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  it("skips middleware for a build prerender render and still runs it for a request", async () => {
+    // Next.js prerenders filesystem paths without running middleware, which
+    // only decides at request time which URL serves the page.
+    const middleware = vi.fn(
+      () => new Response(null, { status: 307, headers: { Location: "/about" } }),
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      middlewareModule: { default: middleware },
+    });
+    const request = () => new Request("https://example.test/docs/about");
+
+    const prerender = await runWithExecutionContext(
+      { isBuildPrerender: true, waitUntil() {} },
+      () => handler(request(), null),
+    );
+    expect(prerender.status).toBe(200);
+    expect(prerender.headers.get("x-from-dispatch")).toBe("page");
+    expect(middleware).not.toHaveBeenCalled();
+
+    const live = await handler(request(), null);
+    expect(live.status).toBe(307);
+    expect(live.headers.get("location")).toBe("/about");
+    expect(middleware).toHaveBeenCalledTimes(1);
+  });
+
   it("uses the soft redirect protocol for URL-recognized Pages data requests", async () => {
     const handler = createHandler({
       configHeaders: [],
@@ -16216,9 +16785,20 @@ describe("createAppRscHandler", () => {
     expect(renderPagesFallback).not.toHaveBeenCalled();
   });
 
-  it("returns middleware-enabled Pages data misses with the requested matched path", async () => {
+  it("returns middleware-enabled hybrid Pages data misses as a 404", async () => {
+    // Next.js router-server.ts sends a hybrid app's miss to the App not-found
+    // route rather than the Pages-only JSON matched-path response, sent with
+    // the never-cache policy even under a matching next.config rule.
     const handler = createHandler({
-      configHeaders: [],
+      configHeaders: [
+        {
+          source: "/:path*",
+          headers: [
+            { key: "Cache-Control", value: "public, max-age=3600" },
+            { key: "x-config", value: "config" },
+          ],
+        },
+      ],
       matchRoute: () => null,
       middlewareModule: {
         default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
@@ -16231,9 +16811,13 @@ describe("createAppRscHandler", () => {
       null,
     );
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404);
     expect(response.headers.get("content-type")).toContain("application/json");
-    expect(response.headers.get("x-nextjs-matched-path")).toBe("/missing");
+    expect(response.headers.get("x-nextjs-matched-path")).toBeNull();
+    expect(response.headers.get("x-config")).toBe("config");
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(await response.text()).toBe("{}");
   });
 

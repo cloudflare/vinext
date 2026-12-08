@@ -336,6 +336,11 @@ describe("vinext:server-url-assets transform", () => {
       `await import(dev ? new URL("./worker.js", import.meta.url) : new URL("../../src/payload.ts", import.meta.url));`,
       // Whatever the extension: the dynamic import decides, not the file.
       `await import(new URL("../../src/text-file.txt", import.meta.url).href);`,
+      // A service worker registration: the client build compiles the worker
+      // (plugins/service-worker.ts), and the call never runs on the server.
+      `navigator.serviceWorker.register(new URL("./worker.js", import.meta.url));`,
+      `navigator.serviceWorker.register(new URL("./worker.js", import.meta.url), { scope: "/" });`,
+      `navigator["serviceWorker"].register(new URL("./worker.js", import.meta.url));`,
     ];
     // A sibling fetch of the same file is still read as bytes, which also
     // proves each module parsed and was transformed.

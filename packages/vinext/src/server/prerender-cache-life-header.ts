@@ -1,5 +1,9 @@
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
-import { NEXT_CACHE_TAGS_HEADER, VINEXT_PRERENDER_CACHE_LIFE_HEADER } from "./headers.js";
+import {
+  NEXT_CACHE_TAGS_HEADER,
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_LINK_HEADER,
+} from "./headers.js";
 
 /** Cache life recovered from a prerendered response; `stale` seeds the ISR entry. */
 export type PrerenderCacheLife = {
@@ -38,6 +42,24 @@ export function applyPrerenderCacheLifeHeader(
     return;
   }
   headers.set(VINEXT_PRERENDER_CACHE_LIFE_HEADER, JSON.stringify(payload));
+}
+
+/**
+ * Build-internal channel for the renderer's own `Link` value. By the time the
+ * build reads the response, the public `Link` header also carries the
+ * next.config.js `headers()` and middleware values, which serving the stored
+ * page applies again, so storing the public value stacks them on every hit
+ * (cloudflare/vinext#4596). build/prerender.ts stores only this value.
+ */
+export function applyPrerenderLinkHeader(
+  headers: Headers,
+  linkHeader: string | null | undefined,
+): void {
+  if (linkHeader) headers.set(VINEXT_PRERENDER_LINK_HEADER, linkHeader);
+}
+
+export function readPrerenderLinkHeader(headers: Headers): string | null {
+  return headers.get(VINEXT_PRERENDER_LINK_HEADER) || null;
 }
 
 export function applyPrerenderCacheTagsHeader(
