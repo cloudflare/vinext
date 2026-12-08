@@ -1,5 +1,6 @@
 import { createInlineScriptTag } from "./html.js";
 import { createNavigationRuntimeRscMetadataScript } from "./app-ssr-stream.js";
+import type { ISRCacheEntry } from "./isr-cache.js";
 
 const PPR_DYNAMIC_FALLBACK_SHELL_MARKER = "<!--vinext-ppr-dynamic-fallback-shell-->";
 const PPR_SHELL_STATE_TRAILER_START = "<!--vinext-ppr-shell-state:";
@@ -33,7 +34,36 @@ export function markAppPprDynamicFallbackShellHtml(html: string): string {
 }
 
 export function isAppPprDynamicFallbackShellHtml(html: string): boolean {
-  return html.includes(PPR_DYNAMIC_FALLBACK_SHELL_MARKER);
+  // A shell's marker ends its document. A path's own shell shares its page's
+  // keys, so a page that renders the same comment inside it is still a page.
+  return html.endsWith(PPR_DYNAMIC_FALLBACK_SHELL_MARKER);
+}
+
+/**
+ * A page stored under the keys a path's own shell shares, which no shell
+ * replaces: the path renders as that page, so it has no shell.
+ */
+export function isAppPprStoredPage(cached: ISRCacheEntry | null | undefined): boolean {
+  const value = cached?.value.value;
+  return (
+    cached?.isExpired !== true &&
+    value?.kind === "APP_PAGE" &&
+    !isAppPprDynamicFallbackShellHtml(value.html)
+  );
+}
+
+/** A path's own shell, or its part beside the page's RSC payload, that isn't expired. */
+export function isAppPprOwnShellEntry(
+  cached: ISRCacheEntry | null | undefined,
+): cached is ISRCacheEntry {
+  const value = cached?.value.value;
+  return (
+    cached !== null &&
+    cached !== undefined &&
+    cached.isExpired !== true &&
+    value?.kind === "APP_PAGE" &&
+    isAppPprDynamicFallbackShellHtml(value.html)
+  );
 }
 
 export function stripAppPprDynamicFallbackShellMarker(html: string): string {

@@ -37,7 +37,22 @@ export type BeforeInteractiveInlineScript = {
   attributes?: Record<string, string | boolean>;
 };
 
-export type RegisterBeforeInteractiveInlineScript = (script: BeforeInteractiveInlineScript) => void;
+/**
+ * What the SSR pipeline did with a registered script:
+ *   - "hoisted": it is emitted right after `<head>` opens, so the Script shim
+ *     renders nothing in place.
+ *   - "app-runtime": the head was already sent (the Script rendered inside a
+ *     Suspense boundary that resolved after the shell), so the Script shim
+ *     renders Next.js's `(self.__next_s=self.__next_s||[]).push(...)` record
+ *     in place and the App Router bootstrap loads it
+ *     (server/app-before-interactive-runtime.ts).
+ * A registrar that returns nothing is treated as "hoisted".
+ */
+export type BeforeInteractiveRegistration = "hoisted" | "app-runtime";
+
+export type RegisterBeforeInteractiveInlineScript = (
+  script: BeforeInteractiveInlineScript,
+) => BeforeInteractiveRegistration | void;
 
 export const BeforeInteractiveContext =
   React.createContext<RegisterBeforeInteractiveInlineScript | null>(null);

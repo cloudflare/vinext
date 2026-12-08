@@ -250,7 +250,11 @@ describe("Script SSR rendering", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (script: BeforeInteractiveInlineScript) => captured.push(script) },
+        {
+          value: (script: BeforeInteractiveInlineScript) => {
+            captured.push(script);
+          },
+        },
         React.createElement(Script, {
           id: "example-script",
           strategy: "beforeInteractive",
@@ -751,7 +755,11 @@ describe("Script beforeInteractive registry (#2016)", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (s: BeforeInteractiveInlineScript) => captured.push(s) },
+        {
+          value: (s: BeforeInteractiveInlineScript) => {
+            captured.push(s);
+          },
+        },
         React.createElement(Script, {
           src: "/analytics.js",
           id: "analytics",
@@ -773,7 +781,11 @@ describe("Script beforeInteractive registry (#2016)", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (s: BeforeInteractiveInlineScript) => captured.push(s) },
+        {
+          value: (s: BeforeInteractiveInlineScript) => {
+            captured.push(s);
+          },
+        },
         React.createElement(Script, {
           src: "/cdn.js",
           strategy: "beforeInteractive",
@@ -809,6 +821,131 @@ describe("Script beforeInteractive registry (#2016)", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Script, {
         src: "/dedupe.js",
+        strategy: "beforeInteractive",
+      } as ScriptProps),
+    );
+
+    expect(html).toBe("");
+  });
+});
+
+// ─── App Router late beforeInteractive records (cloudflare/vinext#2566) ───
+//
+// A beforeInteractive Script that first renders after the shell's head was
+// sent (inside a Suspense boundary that resolves later) can't be hoisted. The
+// SSR registrar answers "app-runtime" and the Script renders Next.js's queue
+// record in place (packages/next/src/client/script.tsx, `appDir` branch); the
+// hydrating client renders the same element, and the App Router bootstrap
+// loads it (tests/app-before-interactive-runtime.test.ts).
+
+function renderLateRecordOnServer(props: ScriptProps, nonce?: string): string {
+  const element = React.createElement(
+    BeforeInteractiveContext.Provider,
+    { value: () => "app-runtime" as const },
+    React.createElement(Script, props),
+  );
+  return ReactDOMServer.renderToString(
+    nonce ? React.createElement(ScriptNonceProvider, { nonce }, element) : element,
+  );
+}
+
+const LATE_RECORD_RE =
+  /<script\b[^>]*data-vinext-before-interactive-runtime="([^"]*)"[^>]*>\(self\.__next_s=self\.__next_s\|\|\[\]\)\.push\(([^<]*)\)<\/script>/;
+
+function readLateRecord(html: string): {
+  tag: string;
+  key: string;
+  record: [string | 0, Record<string, unknown>];
+} {
+  const match = LATE_RECORD_RE.exec(html);
+  if (!match) throw new Error(`no late beforeInteractive record in: ${html}`);
+  return { tag: match[0], key: match[1] ?? "", record: JSON.parse(match[2] ?? "") };
+}
+
+function installAppRouterClient(hasRecord: (scriptKey: string) => boolean): void {
+  setGlobalValue("window", {
+    [NAVIGATION_RUNTIME_KEY]: {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {},
+    },
+    __VINEXT_APP_SCRIPT__: (scriptKey: string) => hasRecord(scriptKey),
+  });
+  setGlobalValue("document", { querySelector: () => null });
+}
+
+describe("Script late App Router beforeInteractive records (#2566)", () => {
+  it("renders a src script registered after the head was sent as a queue record", () => {
+    const html = renderLateRecordOnServer(
+      {
+        id: "late",
+        src: "/late.js",
+        strategy: "beforeInteractive",
+        async: false,
+        "data-version": 2,
+      } as ScriptProps,
+      "request-nonce",
+    );
+
+    const { key, record } = readLateRecord(html);
+    expect(key).toBe("id:late");
+    expect(record).toEqual([
+      "/late.js",
+      {
+        id: "late",
+        async: false,
+        "data-version": 2,
+        nonce: "request-nonce",
+        "data-nscript": "beforeInteractive",
+      },
+    ]);
+    expect(html).toMatch(/<script\b[^>]*\bnonce="request-nonce"[^>]*data-vinext-before-interactive/);
+    // Only the record renders: no parser-run `<script src>` tag in the body.
+    expect(html).not.toMatch(/<script\b[^>]*\bsrc=/);
+  });
+
+  it("carries an inline body in the record, HTML-escaped, keyed by its content", () => {
+    const body = 'window.late = "</script><img src=x>";';
+    const html = renderLateRecordOnServer({
+      strategy: "beforeInteractive",
+      dangerouslySetInnerHTML: { __html: body },
+    } as ScriptProps);
+
+    expect(html).not.toContain("</script><img");
+    const { key, record } = readLateRecord(html);
+    expect(key).toMatch(/^inline:[0-9a-f]{16}$/);
+    expect(record[0]).toBe(0);
+    expect(record[1].children).toBe(body);
+  });
+
+  it("hydrates a server-rendered record as the same element", () => {
+    const props = {
+      id: "late-hydrated",
+      src: "/late-hydrated.js",
+      strategy: "beforeInteractive",
+    } as ScriptProps;
+    const serverHtml = renderLateRecordOnServer(props);
+
+    const asked: string[] = [];
+    installAppRouterClient((scriptKey) => {
+      asked.push(scriptKey);
+      return scriptKey === "id:late-hydrated";
+    });
+    const clientHtml = ReactDOMServer.renderToString(React.createElement(Script, props));
+
+    expect(asked).toEqual(["id:late-hydrated"]);
+    // The server also hints a preload, which React hoists out of the tree; the
+    // hydrated element itself must be identical.
+    expect(readLateRecord(clientHtml).tag).toBe(readLateRecord(serverHtml).tag);
+    expect(clientHtml).not.toContain("<link");
+  });
+
+  it("renders nothing on the client for a script the server hoisted into <head>", () => {
+    installAppRouterClient(() => false);
+
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "hoisted",
+        src: "/hoisted.js",
         strategy: "beforeInteractive",
       } as ScriptProps),
     );
@@ -879,7 +1016,11 @@ describe("renderBeforeInteractiveInlineScripts (#2016)", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (script: BeforeInteractiveInlineScript) => captured.push(script) },
+        {
+          value: (script: BeforeInteractiveInlineScript) => {
+            captured.push(script);
+          },
+        },
         React.createElement(Script, {
           strategy: "beforeInteractive",
           onload: "globalThis.__onloadExecuted = true",

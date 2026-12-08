@@ -14,12 +14,10 @@ import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
-import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
 import { mergeHeaders } from "./worker-utils.js";
 import { stripBasePath } from "../utils/base-path.js";
@@ -72,6 +70,9 @@ type PagesFallbackRenderOptions = {
    * its place (see VINEXT_PAGES_NOT_FOUND_HEADER).
    */
   markNotFound?: boolean;
+  /** Render the 404 page without matching the URL, for the prerender's not-found endpoint. */
+  notFoundPage?: boolean;
+  originalUrl?: string;
 };
 
 type PagesRouteMatch = {
@@ -262,17 +263,9 @@ export async function renderPagesFallback(
 
   const pagesEntry = await loadPagesEntry();
 
-  let pagesRequestHeaders = middlewareContext.requestHeaders
+  const pagesRequestHeaders = middlewareContext.requestHeaders
     ? buildRequestHeaders(request.headers, middlewareContext.requestHeaders)
     : null;
-  // The App handler never hands the prerender step's 404 request to Pages,
-  // not even after a rewrite that keeps its path, so a 404 marker here was
-  // forwarded by a subrequest or set by middleware. Drop it, or the Pages
-  // handler would treat a rewrite to the 404 path as a miss.
-  if (hasPrerenderNotFoundMarker(pagesRequestHeaders ?? request.headers)) {
-    pagesRequestHeaders = new Headers(pagesRequestHeaders ?? request.headers);
-    pagesRequestHeaders.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
-  }
 
   // Matching only reads headers. Moving the body into a header-overriding
   // clone before a Pages route claims the request would leave it unusable for
@@ -486,6 +479,28 @@ export async function renderPagesFallback(
     );
     return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;
   }
+}
+
+/**
+ * Render a hybrid build's Pages Router 404 page (`pages/404`, else `_error`)
+ * for `pagesUrl` without matching it, for the prerender's not-found endpoint.
+ */
+export async function renderPagesNotFound(
+  pagesEntry: PagesEntry,
+  request: Request,
+  pagesUrl: string,
+): Promise<Response> {
+  if (typeof pagesEntry.renderPage !== "function") {
+    return new Response("This page could not be found", { status: 404 });
+  }
+  return pagesEntry.renderPage(
+    request,
+    pagesUrl,
+    {},
+    getRequestExecutionContext() ?? undefined,
+    null,
+    { notFoundPage: true, originalUrl: pagesUrl },
+  );
 }
 
 /**

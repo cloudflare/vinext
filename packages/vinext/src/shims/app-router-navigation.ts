@@ -31,7 +31,10 @@ import {
   loadNavigationRuntimeRouteManifest,
   type NavigationRuntimeVisibleCommitMode,
 } from "../client/navigation-runtime.js";
-import { notifyAppRouterTransitionStart } from "../client/instrumentation-client-state.js";
+import {
+  notifyAppRouterTransitionStart,
+  type RouterTransitionPrefetchIntent,
+} from "../client/instrumentation-client-state.js";
 import {
   clearAppNavigationFailureTarget,
   stageAppNavigationFailureTarget,
@@ -100,6 +103,7 @@ import {
   getStaticShellPrefetchRenderMode,
   isStaticShellPrefetchRenderMode,
   parseAppRscRenderMode,
+  VINEXT_NEEDS_RUNTIME_REQUEST_HEADER,
   VINEXT_STATIC_SHELL_HEADER,
   VINEXT_VARY_PARAMS_HEADER,
   type AppRscRenderMode,
@@ -126,6 +130,7 @@ import {
 import {
   cancelAppPrefetchFetch,
   isAppPrefetchFetchHeldByRevalidationCooldown,
+  isAppPrefetchFetchQueued,
   markGatedAppPrefetchFetch,
   promoteAppPrefetchFetch,
   releaseAppPrefetchFetchSlot,
@@ -280,6 +285,12 @@ export type PrefetchCacheEntry = {
    * renders dynamically. A hover upgrade turns it into a full prefetch.
    */
   dynamicStaleTime?: "learning-only" | "full-prefetch";
+  /**
+   * The response's dynamic stale time bounds the entry verbatim, as for an
+   * automatic prefetch, rather than as a full or search-agnostic prefetch.
+   * Cleared when a full prefetch joins the entry.
+   */
+  verbatimDynamicStaleTime?: boolean;
   expiresAt?: number;
   fallbackTtlMs?: number;
   invalidationTimer?: ReturnType<typeof setTimeout>;
@@ -296,6 +307,8 @@ export type PrefetchCacheEntry = {
   prefetchKind?: PrefetchCacheKind;
   reuseAfterHistoryRestore?: boolean;
   searchAgnosticShell?: boolean;
+  /** A visited seed of a consumed prefetch Next.js keeps outside its BFCache. */
+  heldOutsideBfcache?: boolean;
   size?: number;
   /**
    * For a static-shell prefetch, the stage it asked for: the App Shell, or a
@@ -442,6 +455,38 @@ export function applyPrefetchRequestKindHeaders(
   if (value === null) return;
   headers.set(NEXT_ROUTER_PREFETCH_HEADER, value);
   headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
+}
+
+/**
+ * Like Next.js's static App Shell attempt (segment-cache/scheduler.ts,
+ * `pingSegmentInCacheComponentsTree`): an App Shell prefetch of a route
+ * without a runtime hint sends a static request first, and only when its
+ * response reports a hole for request data (`needsRuntimeRequest`) does it
+ * send the runtime shell request, serially, never raced. `fetchRuntime`
+ * sends that request; `onNeedsRuntime` records the hint, so later App Shell
+ * prefetches of the route go straight to it, as Next.js's
+ * `ShouldAttemptStaticShell` hint steers them.
+ *
+ * A navigation can't promote the runtime request through this promise, so
+ * it's marked gated (see markGatedAppPrefetchFetch).
+ */
+export function fetchAppShellWithRuntimeFallback(
+  staticFetch: Promise<Response>,
+  fetchRuntime: () => Promise<Response>,
+  onNeedsRuntime: () => void,
+): Promise<Response> {
+  return markGatedAppPrefetchFetch(
+    staticFetch.then((response) => {
+      if (!response.ok || response.headers.get(VINEXT_NEEDS_RUNTIME_REQUEST_HEADER) !== "1") {
+        return response;
+      }
+      onNeedsRuntime();
+      // The static attempt is dropped: the runtime shell is a superset of it.
+      releaseAppPrefetchFetchSlot(response);
+      void response.body?.cancel().catch(() => {});
+      return fetchRuntime();
+    }),
+  );
 }
 
 /** Get or create the shared in-memory RSC prefetch cache on window. */
@@ -1122,6 +1167,69 @@ export function seedStaticShellPrefetchFromVaryingShell(
   return false;
 }
 
+/**
+ * A pending static-shell prefetch of the URL with another query string, for a
+ * static-shell prefetch to `stage`. Like Next.js's segment cache, which keys a
+ * pending static prefetch without its search string
+ * (`getSegmentVaryPathForRequest`), a static shell never varies on search
+ * params, so once it settles it serves this URL too, and this prefetch needs
+ * no request of its own. A partial prefetch renders for the request, its
+ * search params included, so it never stands in for another query string.
+ */
+export function findPendingStaticShellPrefetchForSearch(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  stage?: StaticShellPrefetchStage,
+): PrefetchCacheEntry | null {
+  if (interceptionContext !== null || (stage !== undefined && stage !== "shell")) return null;
+  const targetPathname = normalizeRscCacheLookupPathname(rscUrl);
+  if (targetPathname === null) return null;
+  const target = normalizeRscCacheLookupUrl(rscUrl);
+  for (const [cacheKey, entry] of getPrefetchCache()) {
+    if (
+      entry.prefetchKind !== "static-shell" ||
+      entry.pending === undefined ||
+      entry.stage !== stage
+    ) {
+      continue;
+    }
+    const source = AppElementsWire.decodeCacheKey(cacheKey);
+    if (source.interceptionContext !== null) continue;
+    if (normalizeRscCacheLookupPathname(source.rscUrl) !== targetPathname) continue;
+    if (normalizeRscCacheLookupUrl(source.rscUrl) === target) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader, null)) continue;
+    return entry;
+  }
+  return null;
+}
+
+/**
+ * Wait for a pending shell from `findPendingStaticShellPrefetchForSearch`.
+ * False when an invalidation dropped the shell meanwhile, which notifies
+ * `onInvalidate` as it would the URL's own pending prefetch. The caller's
+ * prefetch setup stays registered while it waits, so a navigation to its URL
+ * or an invalidation cancels it too.
+ */
+export async function waitForPendingStaticShellPrefetch(
+  source: PrefetchCacheEntry,
+  onInvalidate?: () => void,
+): Promise<boolean> {
+  let isSourceInvalidated = false;
+  const onSourceInvalidate = () => {
+    isSourceInvalidated = true;
+    onInvalidate?.();
+  };
+  addPrefetchInvalidationCallback(source, onSourceInvalidate);
+  try {
+    await source.pending?.catch(() => {});
+    return !isSourceInvalidated;
+  } finally {
+    // The shell keeps only its own subscribers once this prefetch moves on.
+    source.onInvalidateCallbacks?.delete(onSourceInvalidate);
+  }
+}
+
 export function hasSearchAgnosticPrefetchShellForRoute(
   rscUrl: string,
   interceptionContext: string | null = null,
@@ -1416,8 +1524,27 @@ export function promotePrefetchCacheEntryForNavigation(
   cacheKey: string,
   entry: PrefetchCacheEntry,
 ): void {
+  const wasVerbatim = entry.verbatimDynamicStaleTime === true;
+  entry.verbatimDynamicStaleTime = false;
   if (entry.dynamicStaleTime !== "learning-only") {
     entry.cacheForNavigation = true;
+    // Next.js keeps a full prefetch outside its BFCache, so a dynamic-only
+    // revalidation keeps the entry too. A pending automatic prefetch that
+    // would take its dynamic stale time verbatim stands in for the full
+    // prefetch's own request, so it settles with the full-prefetch lifetime.
+    // A settled one keeps its bound, as Next.js's full prefetch would fetch
+    // the page again.
+    if (!wasVerbatim || entry.pending === undefined) return;
+    entry.dynamicStaleTime = "full-prefetch";
+    // The response may have settled while its snapshot is still being prepared.
+    if (entry.snapshot === undefined) return;
+    entry.expiresAt = resolvePrefetchedRscResponseExpiresAt(
+      entry.timestamp,
+      entry.snapshot,
+      entry.fallbackTtlMs ?? PREFETCH_CACHE_TTL,
+      "full-prefetch",
+    );
+    schedulePrefetchInvalidation(cacheKey, entry);
     return;
   }
   if (entry.cacheForNavigation === false) return;
@@ -1520,30 +1647,75 @@ export function invalidatePrefetchCache(options: InvalidatePrefetchCacheOptions 
 }
 
 /**
- * Evict the prefetch entries that may hold dynamic data, for a Server Action
- * that called `refresh()`. Like Next.js's dynamic-only revalidation, which
- * evicts its BFCache but keeps its prefetch cache, this keeps route trees,
- * static prefetches and full prefetches. It drops navigation responses, and
- * automatic prefetches whose page rendered dynamically or hasn't finished
- * rendering, including those only kept to learn a route: Next.js's automatic
- * prefetches never hold dynamic data.
+ * Whether an entry holds data Next.js keeps only in its BFCache: a navigation
+ * response, or an automatic prefetch that rendered dynamically. Next.js's
+ * automatic prefetch stops at the route tree, the nearest loading boundary or
+ * the static shell, so it caches no dynamic page data. A navigation response
+ * is dropped even for a static page, as nothing on it proves the page static,
+ * unless it came from a prefetch Next.js would keep.
  */
-export function invalidateDynamicPrefetchCache(): void {
+function holdsBfcacheOnlyData(entry: PrefetchCacheEntry): boolean {
+  if (entry.prefetchKind === undefined) return entry.heldOutsideBfcache !== true;
+  if (entry.prefetchKind !== "navigation") return false;
+  // A full prefetch is kept outside the BFCache; an automatic one kept only to
+  // learn the route holds a dynamic render like any other.
+  if (entry.verbatimDynamicStaleTime !== true && entry.dynamicStaleTime !== "learning-only") {
+    return false;
+  }
+  // A request still queued is sent after the revalidation. One already in
+  // flight may render dynamically from before it, so it is dropped even if it
+  // turns out static; the Link prefetches it again on intent or viewport entry.
+  // A gated prefetch has no queue entry of its own and is dropped the same way.
+  if (entry.pending !== undefined) return !isAppPrefetchFetchQueued(entry.fetchPromise);
+  return (
+    isStaleTimeSeconds(entry.snapshot?.dynamicStaleTimeSeconds) ||
+    entry.snapshot?.completedDynamicStaleTimeSeconds !== undefined
+  );
+}
+
+/**
+ * Drop the entries a dynamic-only revalidation (`refresh()` from `next/cache`
+ * in a Server Action) invalidates. Next.js only evicts its BFCache for it and
+ * keeps every prefetch, `prefetch={true}` payloads and static shells included,
+ * without re-prefetching (server-action-reducer.ts calls invalidateBfCache()
+ * for any revalidation and invalidateEntirePrefetchCache() only for
+ * ActionDidRevalidateStaticAndDynamic). `committedHrefs` are the pages the
+ * action rendered.
+ */
+export function invalidateDynamicPrefetchCache(committedHrefs: readonly string[] = []): void {
   const cache = getPrefetchCache();
   const prefetched = getPrefetchedUrls();
-  // Collect before deleting: notifying runs subscriber callbacks synchronously.
-  const evicted: [string, PrefetchCacheEntry][] = [];
+  // Next.js writes the action's own render to its BFCache, which a regular
+  // navigation reads before any prefetch until staleTimes.dynamic elapses. With
+  // a nonzero dynamic stale time, an entry for a page the action rendered would
+  // show data from before it there, so it is dropped and refetched instead.
+  const committedPages = new Set(
+    DYNAMIC_NAVIGATION_CACHE_TTL > 0
+      ? committedHrefs
+          .map((href) => normalizeRscCacheLookupUrl(href))
+          .filter((page): page is string => page !== null)
+      : [],
+  );
+  // Collect before deleting: an entry can sit under several keys.
+  const evicted = new Map<PrefetchCacheEntry, string>();
   for (const [cacheKey, entry] of cache) {
-    const keep =
-      entry.prefetchKind === "route-tree" ||
-      (entry.prefetchKind !== undefined &&
-        (entry.dynamicStaleTime === "full-prefetch" ||
-          (entry.snapshot !== undefined &&
-            !isStaleTimeSeconds(entry.snapshot.dynamicStaleTimeSeconds))));
-    if (!keep) evicted.push([cacheKey, entry]);
+    if (evicted.has(entry)) continue;
+    if (
+      holdsBfcacheOnlyData(entry) ||
+      (committedPages.size > 0 &&
+        committedPages.has(
+          normalizeRscCacheLookupUrl(AppElementsWire.decodeCacheKey(cacheKey).rscUrl) ?? "",
+        ))
+    ) {
+      evicted.set(entry, cacheKey);
+    }
   }
-  for (const [cacheKey, entry] of evicted) {
-    deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, true);
+  for (const [entry, cacheKey] of evicted) {
+    if (entry.pending !== undefined) cancelAppPrefetchFetch(entry.fetchPromise);
+    // Next.js doesn't call onInvalidate for a BFCache eviction, so the
+    // callbacks wait for the next cache invalidation or the entry's expiry.
+    retainPrefetchInvalidationAfterConsume(entry);
+    deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, false);
   }
 }
 
@@ -2007,6 +2179,13 @@ export function prefetchRscResponse(
     ...(behavior.stage === undefined ? {} : { stage: behavior.stage }),
     timestamp: now,
   };
+  if (
+    behavior.searchAgnosticShell !== true &&
+    (behavior.dynamicStaleTime ??
+      (behavior.optimisticRouteShell === true ? "ignore" : "verbatim")) === "verbatim"
+  ) {
+    entry.verbatimDynamicStaleTime = true;
+  }
   if (behavior.dynamicStaleTime === "learning-only" && behavior.searchAgnosticShell !== true) {
     entry.dynamicStaleTime = "learning-only";
     entry.fallbackTtlMs = behavior.fallbackTtlMs ?? PREFETCH_CACHE_TTL;
@@ -2254,19 +2433,33 @@ function consumeMatchedPrefetchResponse(
     // its snapshot) already carried one. Entries that never had an explicit
     // expiry must round-trip unchanged so callers/tests can assert the raw
     // snapshot — don't collapse this into an unconditional spread.
-    if (entry.expiresAt !== undefined || entry.snapshot.expiresAt !== undefined) {
-      return {
-        ...snapshot,
-        expiresAt: resolvePrefetchCacheEntryDataExpiresAt(entry),
-        ...(entry.preparedElements ? { preparedElements: entry.preparedElements } : {}),
-      };
-    }
-    return entry.preparedElements
-      ? { ...snapshot, preparedElements: entry.preparedElements }
-      : snapshot;
+    const consumed =
+      entry.expiresAt !== undefined || entry.snapshot.expiresAt !== undefined
+        ? {
+            ...snapshot,
+            expiresAt: resolvePrefetchCacheEntryDataExpiresAt(entry),
+            ...(entry.preparedElements ? { preparedElements: entry.preparedElements } : {}),
+          }
+        : entry.preparedElements
+          ? { ...snapshot, preparedElements: entry.preparedElements }
+          : snapshot;
+    if (!holdsBfcacheOnlyData(entry)) consumedPrefetchesHeldOutsideBfcache.add(consumed);
+    return consumed;
   }
 
   return null;
+}
+
+/**
+ * Consumed prefetch payloads that Next.js would still hold in its segment
+ * cache after the navigation, outside its BFCache: a full prefetch, a static
+ * shell, or an automatic prefetch of a static page. Their visited seed keeps
+ * that status (`heldOutsideBfcache`).
+ */
+const consumedPrefetchesHeldOutsideBfcache = new WeakSet<CachedRscResponse>();
+
+export function isConsumedPrefetchHeldOutsideBfcache(snapshot: CachedRscResponse): boolean {
+  return consumedPrefetchesHeldOutsideBfcache.has(snapshot);
 }
 
 /**
@@ -2676,6 +2869,7 @@ export async function navigateClientSide(
   programmaticTransition = false,
   visibleCommitMode: NavigationRuntimeVisibleCommitMode = "transition",
   callerTransitionTypes?: readonly string[],
+  prefetchIntent: RouterTransitionPrefetchIntent | null = null,
 ): Promise<void> {
   // Like Next.js, read the caller's array once, at call time: the commit
   // transitions that re-tag this navigation run after the fetch.
@@ -2687,7 +2881,7 @@ export async function navigateClientSide(
   if (isExternalUrl(href)) {
     const localPath = toSameOriginAppPath(href, __basePath);
     if (localPath == null) {
-      notifyAppRouterTransitionStart(href, mode);
+      notifyAppRouterTransitionStart(href, mode, prefetchIntent);
 
       const externalNavigate = getNavigationRuntime()?.functions.navigateExternal;
       if (externalNavigate) {
@@ -2719,7 +2913,7 @@ export async function navigateClientSide(
       __basePath,
       __trailingSlash,
     );
-    notifyAppRouterTransitionStart(fullHref, mode);
+    notifyAppRouterTransitionStart(fullHref, mode, prefetchIntent);
     if (mode === "push") {
       saveScrollPosition();
     }
@@ -2744,7 +2938,7 @@ export async function navigateClientSide(
   stageAppNavigationFailureTarget(fullHref);
   // Match Next.js: App Router reports navigation start before dispatching,
   // including hash-only navigations that short-circuit after URL update.
-  notifyAppRouterTransitionStart(fullHref, mode);
+  notifyAppRouterTransitionStart(fullHref, mode, prefetchIntent);
 
   // Save scroll position before navigating (for back/forward restoration)
   if (mode === "push") {
@@ -3131,6 +3325,7 @@ const _appRouter: AppRouterInstance = {
         {
           hasAppRouteInstantConfig,
           isAppRoutePrefetchDisabled,
+          markAppRouteShellNeedsRuntime,
           resolveAutoAppRoutePrefetch,
           resolveFullAppRoutePrefetch,
           resolvePartialAppRoutePrefetch,
@@ -3301,11 +3496,12 @@ const _appRouter: AppRouterInstance = {
       }
       // Another URL's shell serves this one when they agree on the params it
       // read. A client rewrite's target isn't the URL the shell keys on.
-      if (
+      const canReuseOtherShell =
         !reusable &&
         kind === "auto" &&
         policy.staticShell === true &&
-        rewrittenPrefetchHref === null &&
+        rewrittenPrefetchHref === null;
+      const seedFromOtherShell = () =>
         seedStaticShellPrefetchFromVaryingShell(
           rscUrl,
           interceptionContext,
@@ -3313,9 +3509,31 @@ const _appRouter: AppRouterInstance = {
           createVaryingStaticShellResolver(fullHref),
           options?.onInvalidate,
           policy.prefetchStage,
-        )
-      ) {
-        return;
+        );
+      if (canReuseOtherShell && seedFromOtherShell()) return;
+      // Another query string's shell still in flight serves this URL once it
+      // settles. A runtime prefetch renders the request's search params, so
+      // it never waits on one.
+      const pendingSearchShell =
+        canReuseOtherShell && policy.prefetchesAtRuntime !== true
+          ? findPendingStaticShellPrefetchForSearch(
+              rscUrl,
+              interceptionContext,
+              mountedSlotsHeader,
+              policy.prefetchStage,
+            )
+          : null;
+      if (pendingSearchShell !== null) {
+        const isShellKept = await waitForPendingStaticShellPrefetch(
+          pendingSearchShell,
+          options?.onInvalidate,
+        );
+        if (!isShellKept || setup.cancelled || seedFromOtherShell()) return;
+        // Another prefetch of the URL started while this one waited.
+        if (getPrefetchCache().has(cacheKey)) {
+          attachPrefetchInvalidationCallback(cacheKey, options?.onInvalidate);
+          return;
+        }
       }
       prefetched.add(cacheKey);
       const fetchFullRscPayload = () =>
@@ -3351,7 +3569,33 @@ const _appRouter: AppRouterInstance = {
                 mountedSlotsHeader,
               }),
             )
-          : fetchFullRscPayload();
+          : policy.staticShell === true &&
+              policy.prefetchStage === "shell" &&
+              policy.prefetchesAtRuntime !== true
+            ? fetchAppShellWithRuntimeFallback(
+                fetchFullRscPayload(),
+                async () => {
+                  const runtimeHeaders = new Headers(headers);
+                  applyPrefetchRequestKindHeaders(runtimeHeaders, true);
+                  const runtimeRequest = await resolveAppPrefetchRscRequest({
+                    fullHref,
+                    headers: runtimeHeaders,
+                    rewrittenPrefetchHref,
+                  });
+                  return scheduleAppPrefetchFetch(
+                    (signal) =>
+                      fetch(runtimeRequest.rscUrl, {
+                        headers: runtimeHeaders,
+                        credentials: "include",
+                        priority: "low" as RequestInit["priority"],
+                        signal,
+                      }),
+                    "low",
+                  );
+                },
+                () => markAppRouteShellNeedsRuntime(rewrittenPrefetchHref ?? fullHref),
+              )
+            : fetchFullRscPayload();
       const sharedBehavior = {
         fallbackTtlMs:
           policy.fallbackTtl === "dynamic" ? DYNAMIC_NAVIGATION_CACHE_TTL : PREFETCH_CACHE_TTL,

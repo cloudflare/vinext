@@ -1,3 +1,5 @@
+import type { FontPreload } from "vinext/shims/font-utils";
+
 /**
  * HTML-safe JSON serialization for embedding data in <script> tags.
  *
@@ -67,6 +69,19 @@ export function escapeHtmlAttr(value: string): string {
     .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+/**
+ * A Pages Router font preload link. Like Next.js's _document
+ * (pages/_document.tsx), it carries `data-next-font="size-adjust"` when the
+ * file's declaration uses a metric-adjusted fallback and `""` otherwise.
+ */
+export function createPagesFontPreloadTag(preload: FontPreload, nonceAttr: string): string {
+  const fontMetadata =
+    preload.sizeAdjusted === undefined
+      ? ""
+      : ` data-next-font="${preload.sizeAdjusted ? "size-adjust" : ""}"`;
+  return `<link rel="preload"${nonceAttr} href="${escapeHtmlAttr(preload.href)}" as="font" type="${escapeHtmlAttr(preload.type)}" crossorigin="anonymous"${fontMetadata} />\n  `;
 }
 
 const HTML_SPACE_RE = /[\t\n\f\r ]+/;

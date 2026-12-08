@@ -28,14 +28,14 @@ import { hasRemoteMatch, isPrivateIp, type RemotePattern } from "./image-config.
  * Image config injected at build time via Vite define.
  * Serialized as JSON — parsed once at module level.
  */
-const __imageRemotePatterns: RemotePattern[] = (() => {
+export const __imageRemotePatterns: RemotePattern[] = (() => {
   try {
     return JSON.parse(process.env.__VINEXT_IMAGE_REMOTE_PATTERNS ?? "[]");
   } catch {
     return [];
   }
 })();
-const __imageDomains: string[] = (() => {
+export const __imageDomains: string[] = (() => {
   try {
     return JSON.parse(process.env.__VINEXT_IMAGE_DOMAINS ?? "[]");
   } catch {
@@ -62,7 +62,7 @@ const __imageSizes: number[] = (() => {
 })();
 // `images.qualities`, or null when unset. Sorted ascending like Next.js's
 // image config, so a tie in findClosestQuality resolves to the lower quality.
-const __imageQualities: number[] | null = (() => {
+export const __imageQualities: number[] | null = (() => {
   try {
     const qualities: number[] | null = JSON.parse(process.env.__VINEXT_IMAGE_QUALITIES ?? "null");
     return Array.isArray(qualities) ? qualities.sort((a, b) => a - b) : null;
@@ -70,6 +70,8 @@ const __imageQualities: number[] | null = (() => {
     return null;
   }
 })();
+// Whether a local source may have a query string (see imageOptimizationUrl).
+const __allowLocalQuery = process.env.__VINEXT_IMAGE_ALLOW_LOCAL_QUERY === "true";
 /**
  * Whether dangerouslyAllowSVG is enabled in next.config.js.
  * When false (default), .svg sources auto-skip the optimization endpoint
@@ -389,7 +391,7 @@ export function getBlurPlaceholderStyle({
  * Configurable via `images.deviceSizes` in next.config.js.
  */
 export const RESPONSIVE_WIDTHS = [...__imageDeviceSizes].sort((left, right) => left - right);
-const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
+export const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
   (left, right) => left - right,
 );
 
@@ -481,12 +483,52 @@ function findClosestQuality(quality: number): number {
  * the Images binding to resize/transcode on the fly. In dev, the Vite dev
  * server handles it as a passthrough (serves the original file).
  */
-export function imageOptimizationUrl(src: string, width: number, quality: number = 75): string {
+export function imageOptimizationUrl(
+  src: string,
+  width: number,
+  quality: number = 75,
+  staticImport = false,
+): string {
   const q = findClosestQuality(quality);
   const source = extractLocalDeploymentId(src);
+  // Next.js's default loader (shared/lib/image-loader.ts) throws for a local
+  // source with a query string when images.localPatterns is unset, which
+  // Next.js resolves to `[{ pathname: "**", search: "" }]`. The loader sees
+  // localPatterns only where its config carries them (prepareImageConfig in
+  // shared/lib/image-config.ts): in dev, and in production while the Image
+  // component renders on the server. Production browser bundles and
+  // getImageProps read the inlined options (getImageConfig in
+  // build/define-env.ts), which omit them. The check runs after the
+  // deployment ID is removed, as in Next.js. A static import is exempt: its
+  // dev URL carries vinext's own `v=<content hash>` version (index.ts), where
+  // Next.js serves a hashed /_next/static/media name with no query.
+  if (
+    !staticImport &&
+    !__allowLocalQuery &&
+    (__isDev || (typeof window === "undefined" && !__buildingGetImageProps)) &&
+    source.src.startsWith("/") &&
+    source.src.includes("?")
+  ) {
+    throw new Error(
+      `Image with src "${source.src}" is using a query string which is not configured in images.localPatterns.` +
+        "\nRead more: https://nextjs.org/docs/messages/next-image-unconfigured-localpatterns",
+    );
+  }
   const deploymentQuery =
     source.src.startsWith("/") && source.deploymentId ? `&dpl=${source.deploymentId}` : "";
   return `${__imageEndpoint}?url=${encodeURIComponent(source.src)}&w=${width}&q=${q}${deploymentQuery}`;
+}
+
+/**
+ * The default loader for a source: a static import skips the query string
+ * check in imageOptimizationUrl.
+ */
+export function defaultImageLoaderFor(
+  srcProp: string | StaticImport,
+): (src: string, width: number, quality?: number) => string {
+  return typeof srcProp === "string"
+    ? imageOptimizationUrl
+    : (src, width, quality) => imageOptimizationUrl(src, width, quality, true);
 }
 
 /**
@@ -513,13 +555,8 @@ export function generateImageAttributes(
   width: number | undefined,
   quality: number | undefined,
   sizes?: string,
-  legacyLayout?: string,
 ): { src: string; srcSet: string; sizes?: string } {
-  // next/legacy/image (client/legacy/image.tsx getWidths): "responsive" and
-  // "fill" layouts always get `w` candidates, while "fixed" and "intrinsic"
-  // keep 1x/2x candidates and ignore `sizes` when choosing widths.
-  const legacyFluid = legacyLayout === "responsive" || legacyLayout === "fill";
-  if (sizes && (!legacyLayout || legacyFluid)) {
+  if (sizes) {
     const viewportWidthPattern = /(^|\s)(1?\d?\d)vw/g;
     const viewportPercentages = Array.from(sizes.matchAll(viewportWidthPattern), (match) =>
       Number.parseInt(match[2], 10),
@@ -540,7 +577,7 @@ export function generateImageAttributes(
 
   // No intrinsic width (e.g. `fill`): Next.js's getWidths() offers every
   // device size and defaults `sizes` to 100vw.
-  if (width === undefined || legacyFluid) {
+  if (width === undefined) {
     return {
       src: resolveUrl(src, RESPONSIVE_WIDTHS[RESPONSIVE_WIDTHS.length - 1], quality),
       srcSet: RESPONSIVE_WIDTHS.map(
@@ -574,7 +611,6 @@ export function generateLoaderAttributes(
   width: number | undefined,
   quality: number | undefined,
   sizes?: string,
-  legacyLayout?: string,
 ): { src: string; srcSet: string; sizes?: string } {
   return generateImageAttributes(
     (loaderSrc, loaderWidth, loaderQuality) =>
@@ -583,15 +619,8 @@ export function generateLoaderAttributes(
     width,
     quality,
     sizes,
-    legacyLayout,
   );
 }
-
-/**
- * Internal prop set only by shims/legacy-image.tsx so custom-loader srcSet
- * candidates follow next/legacy/image's layout rules instead of next/image's.
- */
-export type LegacyLayoutProp = { __vinextLegacyLayout?: string };
 
 /** Internal: also thrown by shims/image-external.tsx for next/image. */
 export function missingLoaderError(src: string): Error {
@@ -634,11 +663,25 @@ export function isAlwaysUnoptimizedSrc(src: string): boolean {
   return !src || isDataOrBlobUrl(src);
 }
 
+// Whether getImageProps is building URLs (synchronously; see
+// imageOptimizationUrl).
+let __buildingGetImageProps = false;
+
 /**
  * getImageProps — for advanced use cases (picture elements, background images).
  * Returns the props that would be passed to the underlying <img> element.
  */
 export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } {
+  const previous = __buildingGetImageProps;
+  __buildingGetImageProps = true;
+  try {
+    return buildImageProps(imagePropsInput);
+  } finally {
+    __buildingGetImageProps = previous;
+  }
+}
+
+function buildImageProps(imagePropsInput: ImageProps): { props: ImgProps } {
   const props = withConfiguredLoader(imagePropsInput);
   const {
     src: srcProp,
@@ -752,6 +795,7 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
     // endpoint entirely (Next.js compat). SVG sources auto-skip unless
     // dangerouslyAllowSVG is enabled.
     const resolvedQuality = imgQuality ?? 75;
+    const defaultLoader = defaultImageLoaderFor(srcProp);
     const isSvg = isSvgUrl(src);
     const skipOpt =
       (isSvg && !__dangerouslyAllowSVG) || (isRemoteUrl(src) && !isServerOptimizedRemoteUrl(src));
@@ -760,7 +804,7 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
     const optimizedAttributes =
       (fill || imgWidth) && !skipOpt
         ? generateImageAttributes(
-            imageOptimizationUrl,
+            defaultLoader,
             src,
             fill ? undefined : imgWidth,
             resolvedQuality,
@@ -771,7 +815,7 @@ export function getImageProps(imagePropsInput: ImageProps): { props: ImgProps } 
       ? src
       : optimizedAttributes
         ? optimizedAttributes.src
-        : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], resolvedQuality);
+        : defaultLoader(src, RESPONSIVE_WIDTHS[0], resolvedQuality);
     // Build srcSet for local images — each width points to /_next/image
     srcSet = optimizedAttributes?.srcSet;
   }

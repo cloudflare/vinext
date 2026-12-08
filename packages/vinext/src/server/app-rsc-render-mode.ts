@@ -133,6 +133,14 @@ export function isStaticShellPrefetchRenderMode(mode: AppRscRenderMode | undefin
  */
 export const VINEXT_STATIC_SHELL_HEADER = "X-Vinext-Static-Shell";
 /**
+ * Marks a stored App Shell whose render left a hole for request data
+ * (`cookies()`, `headers()`, a private cache), as Next.js's per-response
+ * `needsRuntimeRequest` signal does: a runtime App Shell request returns more,
+ * so the client follows the static attempt with one. A `connection()` hole
+ * doesn't set it: only the navigation fills that.
+ */
+export const VINEXT_NEEDS_RUNTIME_REQUEST_HEADER = "X-Vinext-Needs-Runtime-Request";
+/**
  * The route params a static shell or runtime prefetch read, `?` for search
  * params, as a JSON array. A client reuses the payload for another URL of the
  * route with the same values for them, as Next.js's `varyParams` does.

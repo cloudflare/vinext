@@ -63,6 +63,7 @@ export type AppPageCacheOutcomeMetric = Readonly<{
     | "expired"
     | "no-entry"
     | "non-app-page-entry"
+    | "own-shell-entry"
     | "query-variant-unproven"
     | "read-error"
     | "served"
@@ -128,6 +129,12 @@ type ReadAppPageCacheResponseOptions = {
   middlewareHeaders?: Headers | null;
   middlewareStatus?: number | null;
   mountedSlotsHeader?: string | null;
+  /**
+   * Receives what the read of the page's document, or of its RSC payload,
+   * found under its key, where a path's own shell is stored too. Not called
+   * for an RSC variant's read, nor when the read fails.
+   */
+  onPageEntryRead?: (cached: ISRCacheEntry | null) => void;
   /**
    * Resolves the current request's route params for a cached RSC response.
    * Called only once an entry can answer the request, since resolving them
@@ -587,6 +594,9 @@ export async function readAppPageCacheResponse(
   try {
     const cached = await options.isrGet(isrKey);
     const cachedValue = getCachedAppPageValue(cached);
+    if (!options.isRscRequest || isrKey === options.isrRscKey(options.cleanPathname, null)) {
+      options.onPageEntryRead?.(cached);
+    }
 
     if (cached?.isExpired) {
       recordAppPageCacheOutcome(options.recordCacheOutcome, {
@@ -607,6 +617,22 @@ export async function readAppPageCacheResponse(
         reason: "non-app-page-entry",
       });
       options.isrDebug?.("MISS (non app-page cache entry)", options.cleanPathname);
+      return null;
+    }
+
+    // Like Next.js, which stores a path's prerender, its shell included, under
+    // the path (an APP_PAGE entry with `postponed`), a path's own shell is
+    // stored under its page's keys, and its requests resume it, or read the
+    // values it was built with, instead of serving it. Its regeneration is the
+    // shell's, so it never regenerates as a page.
+    if (cachedValue && isAppPprDynamicFallbackShellHtml(cachedValue.html)) {
+      recordAppPageCacheOutcome(options.recordCacheOutcome, {
+        artifact,
+        cacheKey: isrKey,
+        outcome: "miss",
+        reason: "own-shell-entry",
+      });
+      options.isrDebug?.("MISS (own shell)", options.cleanPathname);
       return null;
     }
 

@@ -775,7 +775,10 @@ export function createOptimizeImportsPlugin(
         id: {
           // Dev serves dependencies that are not pre-bundled (e.g. heroui, which
           // plugin-rsc excludes for server environments) with a `?v=` query.
-          include: /\.(tsx?|jsx?|mjs)(?:\?v=\w+)?$/,
+          // An Edge route's own module copy carries vinext's runtime qualifier
+          // (cloudflare/vinext#2935, plugins/app-route-runtime.ts).
+          include:
+            /\.(tsx?|jsx?|mjs)(?:\?v=\w+|\?(?:[^#]+&)?__vinext_app_runtime=(?:edge|nodejs)(?:&[^#]*)?)?$/,
           exclude: VIRTUAL_MODULE_ID_RE,
         },
         code: /\bimport\b[\s\S]*\bfrom\b/,

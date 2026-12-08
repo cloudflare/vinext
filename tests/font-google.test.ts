@@ -254,6 +254,43 @@ describe("next/font/google shim", () => {
     expect(result.style.fontFamily).toContain("Helvetica");
   });
 
+  // From cloudflare/vinext#4822 (cloudflare/vinext#4743).
+  it("marks a shared Google font preload once when any declaration uses metrics", async () => {
+    const { createFontLoader, getSSRFontPreloads } =
+      await import("../packages/vinext/src/shims/font-google.js");
+    const font = createFontLoader("Shared Test");
+    const href = "/fonts/shared-test.woff2";
+    const internal = {
+      font: {
+        selfHostedCSS: `@font-face { font-family: 'Shared Test'; src: url(${href}); }`,
+        adjustedFallbackCSS:
+          "@font-face { font-family: 'Shared Test Fallback'; size-adjust: 90%; }",
+        preloadUrls: [href],
+      },
+    };
+    const matchingPreloads = () => getSSRFontPreloads().filter((preload) => preload.href === href);
+
+    font({ adjustFontFallback: false, _vinext: internal });
+    expect(matchingPreloads()).toEqual([{ href, type: "font/woff2", sizeAdjusted: false }]);
+
+    font({ _vinext: internal });
+    font({ adjustFontFallback: false, _vinext: internal });
+    expect(matchingPreloads()).toEqual([{ href, type: "font/woff2", sizeAdjusted: true }]);
+  });
+
+  it("renders Pages font preloads with Next.js's data-next-font marker", async () => {
+    const { createPagesFontPreloadTag } = await import("../packages/vinext/src/server/html.js");
+    const base = { href: '/f/a"b.woff2', type: "font/woff2" };
+    expect(createPagesFontPreloadTag({ ...base, sizeAdjusted: true }, "")).toContain(
+      'href="/f/a&quot;b.woff2" as="font" type="font/woff2" crossorigin="anonymous" data-next-font="size-adjust" />',
+    );
+    expect(createPagesFontPreloadTag({ ...base, sizeAdjusted: false }, "")).toContain(
+      'data-next-font="" />',
+    );
+    // Preloads from collectors that don't track fallbacks keep the old markup.
+    expect(createPagesFontPreloadTag(base, ' nonce="n"')).not.toContain("data-next-font");
+  });
+
   it("generates unique classNames for each call", async () => {
     const { createFontLoader } = await import("../packages/vinext/src/shims/font-google.js");
     const Inter = createFontLoader("Inter");
@@ -604,6 +641,24 @@ describe("vinext:google-fonts plugin", () => {
     const plugin = getGoogleFontsPlugin();
     expect(plugin.name).toBe("vinext:google-fonts");
     expect(plugin.enforce).toBe("pre");
+  });
+
+  it("rewrites imports in runtime-qualified modules with loader queries", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transformHook = plugin.transform as {
+      filter: { id: { include: RegExp } };
+      handler: Function;
+    };
+    const id = "/app/layout.tsx?loader=active&__vinext_app_runtime=edge";
+    expect(transformHook.filter.id.include.test(id)).toBe(true);
+
+    const result = await transformHook.handler.call(
+      plugin,
+      `import { Inter } from 'next/font/google';`,
+      id,
+    );
+    expect(result?.code).toContain("virtual:vinext-google-fonts?");
   });
 
   it("rewrites named font imports in dev mode", async () => {

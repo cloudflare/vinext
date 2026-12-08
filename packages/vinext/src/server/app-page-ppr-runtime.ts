@@ -18,6 +18,7 @@ import {
   runAppPageStaticGenerationWork,
   shouldReadAppPageCache,
   type AppPageDispatchRoute,
+  type AppPagePprOwnShellRead,
   type AppPagePprRuntime,
   type DispatchAppPageOptions,
 } from "./app-page-dispatch.js";
@@ -25,11 +26,14 @@ import { normalizePregeneratedPathname } from "./pregenerated-concrete-paths.js"
 import { encodePrerenderRouteParams } from "./prerender-route-params.js";
 import {
   createAppPprRequestConcreteShell,
+  isAppPprDynamicFallbackShellHtml,
+  isAppPprOwnShellEntry,
+  isAppPprStoredPage,
   type AppPagePprFallbackCacheShell,
 } from "./app-ppr-fallback-shell.js";
 import type { AppPageRouteParamNames, GeneratedStaticParamsMemo } from "./app-page-request.js";
 import type { AppPagePprShellResume } from "./app-page-stream.js";
-import type { ISRCacheEntry } from "./isr-cache.js";
+import type { AppPageShellPart, ISRCacheEntry } from "./isr-cache.js";
 
 type PprFallbackShellEligibility =
   | {
@@ -155,6 +159,8 @@ async function produceMissingFallbackShells<TRoute extends AppPageDispatchRoute>
   currentRevalidateSeconds: number | null,
   memo?: GeneratedStaticParamsMemo,
   regeneratesStale = false,
+  /** The shells the request already read, which aren't read again. */
+  reads?: ReadonlyMap<AppPagePprFallbackCacheShell, ShellRead>,
 ): Promise<void> {
   // The build prerenders every shell itself.
   if (process.env.VINEXT_PRERENDER === "1") return;
@@ -166,8 +172,31 @@ async function produceMissingFallbackShells<TRoute extends AppPageDispatchRoute>
       false,
       regeneratesStale,
       memo,
+      reads?.get(fallbackShell),
     );
   }
+}
+
+/** Whether a stored shell needs no production: stored, unexpired, and fresh unless regenerating. */
+function isShellKept(cached: ISRCacheEntry | null, isStaleRegeneration: boolean): boolean {
+  return cached !== null && cached.isExpired !== true && !(isStaleRegeneration && cached.isStale);
+}
+
+/**
+ * Where a shell is stored. Like Next.js, which stores a path's prerender, its
+ * shell included, under the path (`ssgCacheKey = resolvedPathname`, an
+ * APP_PAGE entry with `postponed`), a path's own shell shares its page's key.
+ * A fallback shell keeps its own namespace, so a request for the literal path
+ * `/en/%5Bslug%5D` can't be stored where every unknown `[slug]` reads it.
+ */
+function shellKeyOf<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  shell: AppPagePprFallbackCacheShell,
+  isConcrete: boolean,
+): string {
+  return isConcrete
+    ? options.isrHtmlKey(options.cleanPathname)
+    : options.isrFallbackShellHtmlKey(normalizePregeneratedPathname(shell.pathname));
 }
 
 /** Produce a shell in the background unless it's stored, or regenerate a stale one. */
@@ -179,18 +208,27 @@ function scheduleShellProduction<TRoute extends AppPageDispatchRoute>(
   isStaleRegeneration = false,
   // generateStaticParams results the request already has.
   memo?: GeneratedStaticParamsMemo,
+  // The request's read of the shell. A successful read isn't repeated: like a
+  // served shell's regeneration, and like Next.js rendering a missing entry
+  // after its single read (app-page-runtime.ts), the production trusts it.
+  // Another isolate storing the shell meanwhile costs, at worst, a second
+  // production; within an isolate the pending key and
+  // coalesceFallbackShellProduction already join them. A failed read is retried.
+  read?: ShellRead,
 ): void {
+  const known = read?.ok ? read : undefined;
+  if (known && isShellKept(known.cached, isStaleRegeneration)) return;
   const pathname = normalizePregeneratedPathname(shell.pathname);
-  const key = options.isrFallbackShellHtmlKey(pathname);
+  const key = shellKeyOf(options, shell, isConcrete);
   (options.scheduleFallbackShellRegeneration ?? options.scheduleBackgroundRegeneration)(
     key,
     async () => {
-      const cached = await (options.isrGetFallbackShell ?? options.isrGet)(key);
-      if (
-        cached !== null &&
-        cached.isExpired !== true &&
-        !(isStaleRegeneration && cached.isStale)
-      ) {
+      const cached = known
+        ? known.cached
+        : await readShellKey(options, key, isConcrete ? "document" : undefined);
+      // A page stored under the key a path's own shell shares, stale or not,
+      // means the path has no shell: it regenerates as that page.
+      if (isShellKept(cached, isStaleRegeneration) || (isConcrete && isAppPprStoredPage(cached))) {
         return;
       }
       const { produceAppPprFallbackShell } = await import("./app-ppr-fallback-shell-production.js");
@@ -215,16 +253,48 @@ function scheduleShellProduction<TRoute extends AppPageDispatchRoute>(
 async function seedRscRequestFromOwnShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   currentRevalidateSeconds: number | null,
+  ownShellRead?: AppPagePprOwnShellRead,
 ): Promise<void> {
   const concreteShell = createAppPprRequestConcreteShell(options.route, options.params);
   if (!concreteShell) return;
-  const read = await readShell(options, concreteShell);
+  // vinext stores a page's document and RSC payload apart, where Next.js keeps
+  // them in one entry with the shell's state, so a path's own shell stores a
+  // part beside the page's RSC payload too. The page read finds it when it
+  // reads the data cache; an edge's page read hands it to the read here.
+  // Without that part (a shell stored before it existed, or a failed read),
+  // the request reads the shell's document.
+  let read: ShellRead | undefined;
+  if (isAppPprOwnShellEntry(ownShellRead?.cached)) {
+    read = { ok: true, cached: ownShellRead.cached };
+  } else if (options.isrPageReadsFindOwnShells === true && !options.isrGetReadsFallbackShells) {
+    const part = await readRscShellPart(options);
+    if (part.ok && isAppPprOwnShellEntry(part.cached)) {
+      read = part;
+      if (ownShellRead) ownShellRead.cached = part.cached;
+    }
+  }
+  const isRscPart = read !== undefined;
+  if (!read) {
+    read = await readShell(options, concreteShell, true);
+    if (ownShellRead) ownShellRead.cached = read.ok ? read.cached : undefined;
+  }
   if (!read.ok || read.cached === null || read.cached.isExpired === true) return;
   const value = read.cached.value.value;
-  if (value?.kind !== "APP_PAGE") return;
+  // A page stored under the shell's key has no values to seed.
+  if (value?.kind !== "APP_PAGE" || !isAppPprDynamicFallbackShellHtml(value.html)) return;
   // A shell that read no cached data has none to seed, but still regenerates.
   if (read.cached.isStale) {
-    scheduleShellProduction(options, concreteShell, currentRevalidateSeconds, true, true);
+    scheduleShellProduction(
+      options,
+      concreteShell,
+      currentRevalidateSeconds,
+      true,
+      true,
+      undefined,
+      // The RSC part isn't the document the production checks, so the
+      // production reads that itself.
+      isRscPart ? undefined : read,
+    );
   }
   const { parseAppPprShellState } = await import("./app-ppr-fallback-shell.js");
   const resumeDataCache = parseResumeDataCache(
@@ -241,13 +311,16 @@ type ShellRead = { ok: true; cached: ISRCacheEntry | null } | { ok: false };
 async function readShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   shell: AppPagePprFallbackCacheShell,
+  isConcrete = false,
 ): Promise<ShellRead> {
   const pathname = normalizePregeneratedPathname(shell.pathname);
   try {
     return {
       ok: true,
-      cached: await (options.isrGetFallbackShell ?? options.isrGet)(
-        options.isrFallbackShellHtmlKey(pathname),
+      cached: await readShellKey(
+        options,
+        shellKeyOf(options, shell, isConcrete),
+        isConcrete ? "document" : undefined,
       ),
     };
   } catch (isrReadError) {
@@ -255,6 +328,34 @@ async function readShell<TRoute extends AppPageDispatchRoute>(
     console.error("[vinext] ISR fallback shell cache read error:", isrReadError);
     return { ok: false };
   }
+}
+
+/** Read the part of a path's own shell stored beside the page's RSC payload. */
+async function readRscShellPart<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<ShellRead> {
+  try {
+    return {
+      ok: true,
+      cached: await readShellKey(options, options.isrRscKey(options.cleanPathname, null), "rsc"),
+    };
+  } catch (isrReadError) {
+    options.isrDebug?.("MISS (fallback shell read error)", options.cleanPathname);
+    console.error("[vinext] ISR fallback shell cache read error:", isrReadError);
+    return { ok: false };
+  }
+}
+
+/**
+ * Read a shell, naming the page part a path's own shell is stored under, so a
+ * data cache that keeps it with the edge's copy of the page reads it there.
+ */
+function readShellKey<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  key: string,
+  part?: AppPageShellPart,
+): Promise<ISRCacheEntry | null> {
+  return options.isrGetFallbackShell ? options.isrGetFallbackShell(key, part) : options.isrGet(key);
 }
 
 async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
@@ -277,7 +378,7 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
   const { coalesceFallbackShellProduction } = await import("./isr-cache.js");
   // The build keys a shell by its decoded pathname, like a concrete page.
   const fallbackPathname = normalizePregeneratedPathname(fallbackShell.pathname);
-  const key = options.isrFallbackShellHtmlKey(fallbackPathname);
+  const key = shellKeyOf(options, fallbackShell, isConcrete);
   const produce = () =>
     produceAppPprFallbackShell(
       options,
@@ -303,12 +404,14 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
       searchParams: options.searchParams,
     });
 
-  const shellRead = read ?? (await readShell(options, fallbackShell));
+  const shellRead = read ?? (await readShell(options, fallbackShell, isConcrete));
   if (!shellRead.ok) return null;
   let cached = shellRead.cached;
   // A request without its path's shell renders the page, and the shell is
-  // produced after it.
-  if (isConcrete && (cached === null || cached.isExpired === true)) return SHELL_MISSING;
+  // produced after it. A page stored under the shell's key isn't a shell.
+  if (isConcrete && (cached === null || cached.isExpired === true || isAppPprStoredPage(cached))) {
+    return SHELL_MISSING;
+  }
   // Like Next.js, a request without a servable shell renders it first, blocking.
   if (cached === null || cached.isExpired === true) {
     options.isrDebug?.(
@@ -444,9 +547,25 @@ async function serveStoredFallbackShell<TRoute extends AppPageDispatchRoute>(
     if (isAppPageParamsGenerated(params, generated, routeParamNamesOf(options.route))) {
       // The request doesn't serve the shell, so a stale one regenerates here.
       if (read.cached!.isStale) {
-        scheduleShellProduction(options, fallbackShell, currentRevalidateSeconds, false, true);
+        scheduleShellProduction(
+          options,
+          fallbackShell,
+          currentRevalidateSeconds,
+          false,
+          true,
+          undefined,
+          read,
+        );
       }
-      await produceMissingFallbackShells(options, fallbackShells, currentRevalidateSeconds);
+      // The shells this loop already read aren't read again.
+      await produceMissingFallbackShells(
+        options,
+        fallbackShells,
+        currentRevalidateSeconds,
+        undefined,
+        false,
+        reads,
+      );
       return null;
     }
     const isEligible = (shell: AppPagePprFallbackCacheShell) => {
@@ -470,6 +589,8 @@ async function serveStoredFallbackShell<TRoute extends AppPageDispatchRoute>(
           moreSpecificShell,
           currentRevalidateSeconds,
           isForceStatic,
+          false,
+          reads.get(moreSpecificShell),
         )
       : await serveFallbackShell(
           options,
@@ -529,7 +650,14 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
     preparePprFallbackShellFinalRender(state);
     return runWithPprFallbackShellState(state, fn);
   },
-  async tryServe(options, currentRevalidateSeconds, isDraftMode, isForceStatic, isForceDynamic) {
+  async tryServe(
+    options,
+    currentRevalidateSeconds,
+    isDraftMode,
+    isForceStatic,
+    isForceDynamic,
+    ownShellRead,
+  ) {
     const decision = classifyPprFallbackShellEligibility(
       options,
       currentRevalidateSeconds,
@@ -537,7 +665,7 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
       isForceDynamic,
     );
     if (decision.kind === "seed-rsc-request") {
-      await seedRscRequestFromOwnShell(options, currentRevalidateSeconds);
+      await seedRscRequestFromOwnShell(options, currentRevalidateSeconds, ownShellRead);
       return null;
     }
     if (decision.kind !== "probe-shells") return null;
@@ -546,12 +674,21 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
     // path rendered once before. Its shell keeps every param.
     const concreteShell = createAppPprRequestConcreteShell(options.route, options.params);
     if (concreteShell) {
+      // The page read already read the shell when it reads where shells are.
+      let read: ShellRead;
+      if (ownShellRead?.cached !== undefined) {
+        read = { ok: true, cached: ownShellRead.cached };
+      } else {
+        read = await readShell(options, concreteShell, true);
+        if (read.ok && ownShellRead) ownShellRead.cached = read.cached;
+      }
       const served = await serveFallbackShell(
         options,
         concreteShell,
         currentRevalidateSeconds,
         isForceStatic,
         true,
+        read,
       );
       if (served !== SHELL_MISSING) return served;
     }
@@ -586,20 +723,13 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
         currentRevalidateSeconds,
         memo,
         true,
+        reads,
       );
       return null;
     }
-    // Another request may have stored the path's own shell meanwhile.
-    if (concreteShell) {
-      const served = await serveFallbackShell(
-        options,
-        concreteShell,
-        currentRevalidateSeconds,
-        isForceStatic,
-        true,
-      );
-      if (served !== SHELL_MISSING) return served;
-    }
+    // Like Next.js, which reads a path's entry and its fallback shell once
+    // (app-page-runtime.ts), neither the own shell nor the fallback shell is
+    // read again after generateStaticParams: a missing one renders blocking.
     const fallbackShell = await resolveEligibleFallbackShell(
       options,
       decision.fallbackShells,
@@ -614,21 +744,24 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
       );
       return null;
     }
-    // A shell that wasn't servable is read again, as another request may have
-    // stored it while this one asked generateStaticParams.
-    const read = reads.get(fallbackShell);
     const served = await serveFallbackShell(
       options,
       fallbackShell,
       currentRevalidateSeconds,
       isForceStatic,
       false,
-      read?.ok && read.cached !== null && read.cached.isExpired !== true ? read : undefined,
+      reads.get(fallbackShell),
       memo,
     );
     return served === SHELL_MISSING ? null : served;
   },
-  produceConcreteShell(options, currentRevalidateSeconds, isDraftMode, isForceDynamic) {
+  produceConcreteShell(
+    options,
+    currentRevalidateSeconds,
+    isDraftMode,
+    isForceDynamic,
+    ownShellRead,
+  ) {
     // A shell's own render, the build, which prerenders the path, and a
     // request that resumed a shell don't.
     if (
@@ -647,7 +780,18 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
     if (decision.kind !== "probe-shells") return;
     const concreteShell = createAppPprRequestConcreteShell(options.route, options.params);
     if (concreteShell) {
-      scheduleShellProduction(options, concreteShell, currentRevalidateSeconds, true);
+      // The shell the request read decides, without reading it again: a stored
+      // one is left alone, a missing or expired one is produced.
+      const { cached } = ownShellRead ?? {};
+      scheduleShellProduction(
+        options,
+        concreteShell,
+        currentRevalidateSeconds,
+        true,
+        false,
+        undefined,
+        cached === undefined ? undefined : { ok: true, cached },
+      );
     }
   },
   async rerunGeneratedStaticParams(options, currentRevalidateSeconds, isDraftMode, isForceDynamic) {

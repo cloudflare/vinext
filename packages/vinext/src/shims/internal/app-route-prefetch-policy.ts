@@ -79,7 +79,9 @@ export type AppRoutePrefetchPolicy = {
    * With `staticShell`, a segment's `unstable_instant` asks for a runtime
    * prefetch, so the server renders the shell for the request instead of
    * serving the stored one (`prefetchesAtRuntime` in
-   * server/app-page-static-shell-prefetch.ts).
+   * server/app-page-static-shell-prefetch.ts). A Partial Prefetching route's
+   * App Shell also asks for one once its static attempt reported a hole for
+   * request data (`markAppRouteShellNeedsRuntime`).
    */
   prefetchesAtRuntime?: true;
 };
@@ -125,6 +127,22 @@ const UNMATCHED_APP_ROUTE_PREFETCH: AppRoutePrefetchPolicy = {
   prefetchShellFirst: false,
   shouldPrefetch: true,
 };
+
+/**
+ * Partial Prefetching routes whose static App Shell attempt reported a hole
+ * for request data (`fetchAppShellWithRuntimeFallback`). Next.js reads that
+ * from the build's `ShouldAttemptStaticShell` prefetch hint; vinext renders a
+ * route's App Shell on its first prefetch, so the client learns it from that
+ * response, and later App Shell prefetches of the route skip the static
+ * attempt. Keyed by the manifest's route, so it holds for every param value.
+ */
+const appShellRuntimeHintRoutes = new WeakSet<VinextLinkPrefetchRoute>();
+
+/** Record that the href's route needs a runtime App Shell request. */
+export function markAppRouteShellNeedsRuntime(href: string): void {
+  const match = matchAppPrefetchRoute(href);
+  if (match !== null) appShellRuntimeHintRoutes.add(match.route);
+}
 
 export function canAutoPrefetchFullAppRoute(href: string): boolean {
   return resolveAutoAppRoutePrefetch(href).cacheForNavigation;
@@ -245,10 +263,12 @@ export function resolveAutoAppRoutePrefetch(
     interceptionContext === null ? null : decodePercentEncodedUnreserved(interceptionContext),
     routeUrl.pathname,
   );
-  const canPrefetchPage =
-    !hasSearchParams &&
+  // The page's static shell never renders search params, so an href with a
+  // query string can prefetch the shell too, but not the page itself.
+  const canPrefetchPageShell =
     !hasCacheComponentsLearningOnlyDynamicPath &&
     (requiresRouteTreePrefetch || !rendersDynamically);
+  const canPrefetchPage = !hasSearchParams && canPrefetchPageShell;
   // A dynamic route's active parallel branches come from the click-time target
   // tree, so a navigation can't reuse a full render of its page. A page under
   // a loading boundary prefetches its loading shell instead, so a navigation
@@ -272,8 +292,15 @@ export function resolveAutoAppRoutePrefetch(
   // hrefs get one too (`PrefetchHint.HasRuntimePrefetch`). So does a Partial
   // Prefetching route's App Shell, which keeps the root params concrete and
   // leaves the others to holes (vercel/next.js@643e34a).
+  //
+  // An href with a query string gets the page's shell too. Like Next.js's
+  // static prefetch, the shell never renders search params: its prerender
+  // leaves them to a hanging promise (`makeHangingSearchParams`,
+  // server/request/search-params.ts), and the segment cache drops the search
+  // string from a static prefetch's vary path (segment-cache/vary-path.ts). So
+  // every query string of a page shares the one shell.
   const staticShell =
-    (canPrefetchPage ||
+    (canPrefetchPageShell ||
       (route.instant === "runtime" && !hasCacheComponentsLearningOnlyDynamicPath)) &&
     interceptionContext === null &&
     process.env.NODE_ENV === "production" &&
@@ -307,7 +334,13 @@ export function resolveAutoAppRoutePrefetch(
     ...(staticShell && route.partialPrefetching === true
       ? { prefetchStage: "shell" as const }
       : {}),
-    ...(staticShell && route.instant === "runtime" ? { prefetchesAtRuntime: true } : {}),
+    // So does a Partial Prefetching route whose static App Shell attempt
+    // reported a hole for request data.
+    ...(staticShell &&
+    (route.instant === "runtime" ||
+      (route.partialPrefetching === true && appShellRuntimeHintRoutes.has(route)))
+      ? { prefetchesAtRuntime: true }
+      : {}),
   };
 }
 

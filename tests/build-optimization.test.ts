@@ -3506,6 +3506,33 @@ describe("next/dynamic preload metadata transform", () => {
           ? path.join(root, "app/ignored.tsx")
           : null;
 
+  // Ported from cloudflare/vinext#2935: an Edge route's own module copy keys
+  // its preloads by the source module, not the runtime-qualified id.
+  it("transforms runtime-qualified modules using their canonical source id", async () => {
+    const plugin = createDynamicPreloadMetadataPlugin(() => []);
+    const transform = plugin.transform as {
+      filter: { id: RegExp };
+      handler: Function;
+    };
+    const qualifiedImporter = `${importer}?__vinext_app_runtime=edge`;
+    expect(transform.filter.id.test(qualifiedImporter)).toBe(true);
+    expect(transform.filter.id.test(`${importer}?raw`)).toBe(false);
+    (plugin.configResolved as Function)({ root });
+
+    const result = await transform.handler.call(
+      {
+        resolve: async (specifier: string) => {
+          const resolved = await resolveDynamicImport(specifier);
+          return resolved ? { id: resolved } : null;
+        },
+      },
+      `import dynamic from "next/dynamic"; const Widget = dynamic(() => import("./dynamic-widget"));`,
+      qualifiedImporter,
+    );
+    expect(result?.code).toContain(`modules: ["app/dynamic-widget.tsx"]`);
+    expect(result?.code).not.toContain("__vinext_app_runtime");
+  });
+
   it("adds loadableGenerated modules to dynamic loader calls", async () => {
     const result = await _transformNextDynamicPreloadMetadata(
       [

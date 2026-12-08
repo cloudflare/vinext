@@ -23,6 +23,7 @@ import {
 import type { ImageConfig } from "./image-optimization.js";
 import {
   attachRequestCfMetadata,
+  basePathRootRedirect,
   cloneRequestWithUrl,
   filterInternalHeaders,
   guardProtocolRelativeUrl,
@@ -87,6 +88,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
   isWorkerPrerenderDiscoveryPath,
+  isWorkerPrerenderNotFoundRequest,
 } from "./worker-prerender-discovery.js";
 import {
   consumePagesResponseStagePolicyOwner,
@@ -374,6 +376,11 @@ async function handleRequestImpl(
   try {
     ctx = createWorkerPrerenderDiscoveryContext(ctx, request, pagesEntry.prerenderSecret);
     const readinessResponse = createWorkerPrerenderReadinessResponse(ctx, request);
+    // Read before the secret is stripped from the request below.
+    const isPrerenderNotFound = isWorkerPrerenderNotFoundRequest(
+      request,
+      pagesEntry.prerenderSecret,
+    );
     let didValidateCdnRequest = false;
     if (readinessResponse) {
       const validationResponse = await validateCdnRequest(request);
@@ -469,6 +476,41 @@ async function handleRequestImpl(
       );
     }
 
+    if (isPrerenderNotFound) {
+      // Like `next build` prerendering `/404` from `pages/404` or `_error`,
+      // render the 404 page on its own, never through redirects, middleware,
+      // rewrites or a route that would answer a nonexistent path.
+      const { renderPagesPrerenderNotFound } = await import("./pages-prerender-not-found.js");
+      return renderPagesPrerenderNotFound(
+        request,
+        i18nConfig,
+        async (renderRequest, renderPath) =>
+          consumePagesResponseStagePolicyOwner(
+            await trackedDispatchResponseStage(
+              renderRequest,
+              {
+                buildId: pagesEntry.buildId,
+                cacheability: {
+                  policyHeaders: null,
+                  probeMode: null,
+                  resolvedRoutePathname: renderPath,
+                },
+                kind: "pages-page",
+                protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+                requestHost: url.host,
+                renderOptions: { notFoundPage: true, originalUrl: renderPath },
+                resolvedUrl: renderPath,
+                sharedAcrossHosts: false,
+                stagedHeaders: null,
+              },
+              { cache: "bypass" },
+              env,
+              ctx,
+            ),
+          ).response,
+      );
+    }
+
     // Redirect repeated slashes / backslashes like Next.js (//evil.com →
     // /evil.com) and block encoded protocol-relative shapes (/%5Cevil.com,
     // /%2F/evil.com) before any downstream redirect can echo them.
@@ -493,6 +535,19 @@ async function handleRequestImpl(
     // is invoked. Missing asset-shaped requests still need to reach middleware
     // so it can rewrite/respond before the pipeline classifies the miss.
     const missingBuildAsset = isNextStaticPath(pathname, basePath, assetPathPrefix);
+
+    const basePathRootResponse = basePathRootRedirect(
+      pathname,
+      basePath,
+      trailingSlash,
+      url.search,
+      {
+        i18n: i18nConfig,
+        hostname: url.hostname,
+        skipProxyUrlNormalize: localeRootTrailingSlashConfig.skipProxyUrlNormalize,
+      },
+    );
+    if (basePathRootResponse) return basePathRootResponse;
 
     // Track basePath presence on the original request so matcher gating can
     // distinguish requests inside basePath from requests outside it.

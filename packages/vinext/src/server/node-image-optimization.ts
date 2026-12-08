@@ -2,9 +2,9 @@
  * Image optimization for files the Node.js production server serves.
  *
  * Workers optimize through the configured backend (Cloudflare Images). On
- * Node.js, Next.js transforms with `sharp`; vinext does the same when the
- * application installed it, and otherwise keeps the configured backend, if
- * any, or serves the file as-is.
+ * Node.js, vinext uses the configured backend too when there is one;
+ * otherwise it transforms with `sharp`, as Next.js does, when the application
+ * installed it, or serves the file as-is.
  */
 
 import { createHash } from "node:crypto";
@@ -13,7 +13,6 @@ import path from "pathslash";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import {
   handleImageOptimization,
-  getImageOptimizer,
   markImageBuildAsset,
   supportedImageFormat,
   type ImageConfig,
@@ -21,14 +20,26 @@ import {
 } from "./image-optimization.js";
 import { loadSharpImageOptimizer } from "./image-sharp.js";
 
+/** Where a Node.js server finds its image optimizer. */
+export type NodeImageOptimizerSource = {
+  /**
+   * The server's own backend: the build's `images.optimizer`, or one
+   * registered with `setImageOptimizer` (see createServerImageOptimizerGetter
+   * in prod-server.ts).
+   */
+  configured: () => ImageOptimizer | null;
+  /** Where the application's `sharp` is resolved from. */
+  roots: readonly string[];
+};
+
 /**
- * The optimizer a Node.js server uses: one the application registered, else
- * `sharp` resolved from `roots`, else none.
+ * The optimizer a Node.js server uses: its own configured or registered
+ * backend, else `sharp` resolved from the application, else none.
  */
 export async function resolveNodeImageOptimizer(
-  roots: readonly string[],
+  source: NodeImageOptimizerSource,
 ): Promise<ImageOptimizer | null> {
-  return getImageOptimizer() ?? (await loadSharpImageOptimizer(roots));
+  return source.configured() ?? (await loadSharpImageOptimizer(source.roots));
 }
 
 export type NodeImageSource = {

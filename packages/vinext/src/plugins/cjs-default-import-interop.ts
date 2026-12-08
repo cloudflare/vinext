@@ -39,6 +39,7 @@ import path from "pathslash";
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
 import { parseProgram, stringLiteralValue, walkAst } from "./ast-utils.js";
+import { APP_ROUTE_SCRIPT_MODULE_ID_RE } from "./app-route-runtime.js";
 
 const IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/;
@@ -337,7 +338,11 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
   return {
     name: "vinext:cjs-default-import-interop",
     transform: {
-      filter: { id: { include: SOURCE_FILE_RE, exclude: NODE_MODULES_RE } },
+      // An Edge route's own module copy (`?__vinext_app_runtime=edge`,
+      // cloudflare/vinext#2935) reads CommonJS defaults the same way.
+      filter: {
+        id: { include: [SOURCE_FILE_RE, APP_ROUTE_SCRIPT_MODULE_ID_RE], exclude: NODE_MODULES_RE },
+      },
       async handler(code, id) {
         if (id.startsWith("\0") || !path.isAbsolute(id.split("?")[0]!)) return;
         if (!code.includes("import") && !code.includes("export")) return;

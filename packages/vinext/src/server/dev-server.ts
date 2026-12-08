@@ -31,7 +31,13 @@ import {
   type PagesScriptLoaderCollector,
 } from "vinext/shims/pages-script-loader";
 import type { ScriptProps } from "vinext/shims/script-loader";
-import { createInlineScriptTag, createNonceAttribute, safeJsonStringify } from "./html.js";
+import {
+  createInlineScriptTag,
+  createNonceAttribute,
+  createPagesFontPreloadTag,
+  safeJsonStringify,
+} from "./html.js";
+import type { FontPreload } from "vinext/shims/font-utils";
 import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,
@@ -1760,7 +1766,7 @@ export function createSSRHandler(
           nonceAttr,
         );
         const allFontStyles: string[] = [];
-        const allFontPreloads: Array<{ href: string; type: string }> = [];
+        const allFontPreloads: FontPreload[] = [];
         // The page's own and _app's fonts, whatever the server served before.
         const fontOwners = getFontOwners
           ? await getFontOwners([appFilePath, route.filePath])
@@ -1797,12 +1803,9 @@ export function createSSRHandler(
           // next/font/local not used — skip
         }
         // Emit <link rel="preload"> for all collected font files (Google + local)
-        for (const { href, type } of allFontPreloads) {
-          // Escape href/type to prevent HTML attribute injection (defense-in-depth;
-          // Vite-resolved asset paths should never contain special chars).
-          const safeHref = href.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-          const safeType = type.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-          fontHeadHTML += `<link rel="preload"${nonceAttr} href="${safeHref}" as="font" type="${safeType}" crossorigin="anonymous" />\n  `;
+        // The same markup as production, data-next-font included.
+        for (const preload of allFontPreloads) {
+          fontHeadHTML += createPagesFontPreloadTag(preload, nonceAttr);
         }
         if (allFontStyles.length > 0) {
           fontHeadHTML += `<style data-vinext-fonts${nonceAttr}>${allFontStyles.join("\n")}</style>\n  `;

@@ -22,7 +22,11 @@ import { flushSync } from "react-dom";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import "../client/instrumentation-client.js";
 import { AppRouterAnnouncer } from "../client/app-router-announcer.js";
-import { notifyAppRouterTransitionStart } from "../client/instrumentation-client-state.js";
+import {
+  notifyAppRouterTransitionStart,
+  setRouterTransitionFromRoutesResolver,
+} from "../client/instrumentation-client-state.js";
+import { resolveRouterTransitionFromRoutes } from "./app-browser-transition-routes.js";
 import {
   __basePath,
   activateNavigationSnapshot,
@@ -96,6 +100,7 @@ import {
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
 import { installWindowNext, setWindowNextInternalSourcePage } from "../client/window-next.js";
+import { loadBeforeInteractiveRuntimeRecords } from "./app-before-interactive-runtime.js";
 import {
   chunksToReadableStream,
   createProgressiveRscStream,
@@ -476,6 +481,16 @@ const browserNavigationController = createAppBrowserNavigationController({
 const serverActionQueue = createAppBrowserServerActionQueue({
   waitForUserNavigationDispatch: () => browserNavigationController.waitForUserNavigationDispatch(),
 });
+
+// experimental.instrumentationClientRouterTransitionEvents: report the source
+// routes of the committed tree. The flag check drops the resolver otherwise.
+if (process.env.__NEXT_INSTRUMENTATION_CLIENT_ROUTER_TRANSITION_EVENTS) {
+  setRouterTransitionFromRoutesResolver(() =>
+    hasBrowserRouterState()
+      ? resolveRouterTransitionFromRoutes(getBrowserRouterState(), getBrowserRouteManifest())
+      : [],
+  );
+}
 const discardedServerActionRefreshScheduler = hasServerActions
   ? createDiscardedServerActionRefreshScheduler({
       runRefresh() {
@@ -2323,6 +2338,9 @@ async function main(): Promise<void> {
   // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
   // in the entry chunk. Navigations and prefetches wait for it before reading it.
   void loadNavigationRuntimeRouteManifest();
+  // `<Script strategy="beforeInteractive">` records queued on `self.__next_s`
+  // load in order before hydration, like Next.js's `appBootstrap`.
+  await loadBeforeInteractiveRuntimeRecords();
 
   if (hasServerActions) {
     registerServerActionCallback();

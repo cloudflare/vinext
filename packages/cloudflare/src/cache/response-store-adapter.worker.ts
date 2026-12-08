@@ -20,7 +20,11 @@ import {
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
   VINEXT_STALE_TIME_PENDING_HEADER,
 } from "vinext/internal/server/headers";
-import { isPageNotModified } from "vinext/internal/server/http-conditional";
+import {
+  generateETag,
+  generatesETags,
+  isPageNotModified,
+} from "vinext/internal/server/http-conditional";
 import { loadVinextRequestStage } from "vinext/server/request-stage";
 import { loadVinextResponseStage } from "vinext/server/response-stage";
 import {
@@ -92,6 +96,7 @@ const ROUTE_REVALIDATOR_ID = "vinext:response";
 const PAGE_PARTS_REVALIDATOR_ARG = "vinext:page-parts";
 const RESPONSE_STORE_KEY_PARAM = "__workers_response_store";
 const AGE_BASIS_HEADER = "X-Workers-Response-Store-Age-Basis";
+const STORED_WITHOUT_ETAG_HEADER = "X-Vinext-Response-Store-Without-ETag";
 const WARMUP_USER_AGENT = "vinext-cloudflare-cdn-warm";
 const REPLAY_REQUEST_HEADERS = VINEXT_RSC_VARY_HEADER.split(",").map((name) =>
   name.trim().toLowerCase(),
@@ -304,7 +309,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
             }),
           );
         }
-        return stored;
+        return forStorage(stored, invocation.props);
       }
       if (
         input.id === CACHE_FUNCTION_REVALIDATOR_ID &&
@@ -549,13 +554,17 @@ async function putOtherPagePart(
   } else {
     return;
   }
-  const result = await responseStore.put(await cacheRequest(part.invocation), response, {
-    coalesce: true,
-    // Replacing a stored part doesn't purge its edge copy: one more purge for
-    // every regeneration would spend the account's shared purge budget. The
-    // edge keeps an earlier render's part until its own policy ends.
-    revalidator: routeRevalidator(JSON.stringify(part.invocation), true),
-  });
+  const result = await responseStore.put(
+    await cacheRequest(part.invocation),
+    await forStorage(response, part.invocation.props),
+    {
+      coalesce: true,
+      // Replacing a stored part doesn't purge its edge copy: one more purge for
+      // every regeneration would spend the account's shared purge budget. The
+      // edge keeps an earlier render's part until its own policy ends.
+      revalidator: routeRevalidator(JSON.stringify(part.invocation), true),
+    },
+  );
   // An unpublished write leaves the pair to the next miss.
   if (!result.backingStoreUpdated) {
     throw new Error(`Vinext response-store did not publish the App page ${part.kind} part`);
@@ -605,16 +614,19 @@ function notModifiedResponse(response: Response): Response {
 }
 
 /**
- * Whether Next.js sends this stored response through `sendRenderResult`, which
- * answers a conditional request by the page's ETag. It sends every App page
- * that way. A Pages redirect, and a Pages data request's notFound, are sent
- * without an ETag, as is a route handler's response. A Pages API response is
- * never stored.
+ * Whether Next.js sends this stored response with an ETag, which answers a
+ * conditional request. `sendRenderResult` gives a page's HTML one, but not its
+ * RSC payload or a Pages data request's JSON: it sends those from a Buffer,
+ * which it treats as dynamic. It gives a Pages page one whatever its status,
+ * but a Pages redirect is sent without an ETag, as is a route handler's
+ * response. A Pages API response is never stored.
  */
 function answersConditionalRequest(responseStageProps: unknown, status: number): boolean {
   if (responseStageProps === null || typeof responseStageProps !== "object") return false;
   const kind = Reflect.get(responseStageProps, "kind");
-  if (kind === "app-page" || kind === "app-not-found") return true;
+  if (kind === "app-page" || kind === "app-not-found") {
+    return Reflect.get(responseStageProps, "isRscRequest") !== true;
+  }
   let isDataRequest: boolean;
   if (kind === "hybrid-pages") {
     if (Reflect.get(responseStageProps, "resourceKind") !== "page") return false;
@@ -628,17 +640,65 @@ function answersConditionalRequest(responseStageProps: unknown, status: number):
   } else {
     return false;
   }
-  return (status >= 200 && status < 300) || (status === 404 && !isDataRequest);
+  return !isDataRequest && (status < 300 || isStoredErrorStatus(status));
 }
 
-/** Answer a stored page's conditional request as Next.js does for a cached page. */
+/**
+ * The entry to store for a response. A page is stored with Next.js's ETag, a
+ * hash of its payload, so a regeneration that renders the same page keeps the
+ * validator its clients hold. Reading the body never delays a client:
+ * admission reads its own branch of the body, no client waits on a
+ * regeneration, and a fill's client waits for the store's write.
+ *
+ * The store gives an entry without an ETag a per-revision one, which Next.js
+ * never sends, so such an entry is marked to drop it from its HITs.
+ */
+async function forStorage(response: Response, responseStageProps: unknown): Promise<Response> {
+  const headers = new Headers(response.headers);
+  let body: ArrayBuffer | ReadableStream<Uint8Array> | null = response.body;
+  if (
+    response.body !== null &&
+    generatesETags() &&
+    answersConditionalRequest(responseStageProps, response.status)
+  ) {
+    body = await response.arrayBuffer();
+    // Next.js hashes the string it decodes from the rendered page.
+    headers.set("ETag", generateETag(new TextDecoder().decode(body)));
+  } else if (headers.has("ETag")) {
+    return response;
+  } else {
+    headers.set(STORED_WITHOUT_ETAG_HEADER, "1");
+  }
+  return new Response(body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+/**
+ * Send a stored response as Next.js sends a cached one, answering a page's
+ * conditional request. With `generateEtags: false`, Next.js keeps an ETag the
+ * page set but never answers a conditional request with it.
+ */
 function storedForRequest(
   stored: Response,
   request: Request,
   responseStageProps: unknown,
 ): Response {
+  if (stored.headers.has(STORED_WITHOUT_ETAG_HEADER)) {
+    const headers = new Headers(stored.headers);
+    headers.delete("ETag");
+    headers.delete(STORED_WITHOUT_ETAG_HEADER);
+    return new Response(stored.body, {
+      headers,
+      status: stored.status,
+      statusText: stored.statusText,
+    });
+  }
   const etag = stored.headers.get("ETag");
   return etag &&
+    generatesETags() &&
     answersConditionalRequest(responseStageProps, stored.status) &&
     isPageNotModified(
       {
@@ -865,7 +925,7 @@ const handler = {
                 await stored.body?.cancel().catch(() => {});
                 throw error;
               }
-              await responseStore.put(key, stored, {
+              await responseStore.put(key, await forStorage(stored, props), {
                 coalesce: true,
                 revalidator: routeRevalidator(revalidatorInvocation, otherPart !== undefined),
               });
@@ -908,7 +968,7 @@ const handler = {
       try {
         // A manifest-backed admission completes the response before it returns.
         await putOtherPagePart(otherPart, capture, cacheResponse);
-        await responseStore.put(key, cacheResponse, {
+        await responseStore.put(key, await forStorage(cacheResponse, props), {
           coalesce: true,
           revalidator: routeRevalidator(revalidatorInvocation, otherPart !== undefined),
         });

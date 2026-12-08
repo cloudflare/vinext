@@ -71,6 +71,7 @@ import {
   hasAppRouteInstantConfig,
   hasAppRouteInstantFalse,
   isAppRoutePrefetchDisabled,
+  markAppRouteShellNeedsRuntime,
   resolveAutoAppRoutePrefetch,
   resolveFullAppRoutePrefetch,
   createLinkPrefetchPartialError,
@@ -523,6 +524,9 @@ function prefetchUrl(
           seedFullPrefetchFromVisitedResponse,
           hasCoveringStaticShellPrefetch,
           seedStaticShellPrefetchFromVaryingShell,
+          findPendingStaticShellPrefetchForSearch,
+          waitForPendingStaticShellPrefetch,
+          fetchAppShellWithRuntimeFallback,
           hasNavigationFreshVisitedResponse,
           DYNAMIC_NAVIGATION_CACHE_TTL,
           PREFETCH_CACHE_TTL,
@@ -842,9 +846,9 @@ function prefetchUrl(
         }
         // Another URL's shell serves this one when they agree on the params it
         // read. A client rewrite's target isn't the URL the shell keys on.
-        if (
-          autoPrefetch.staticShell === true &&
-          rewrittenPrefetchHref === null &&
+        const canReuseOtherShell =
+          autoPrefetch.staticShell === true && rewrittenPrefetchHref === null;
+        const seedFromOtherShell = () =>
           seedStaticShellPrefetchFromVaryingShell(
             rscUrl,
             interceptionContext,
@@ -852,9 +856,32 @@ function prefetchUrl(
             createVaryingStaticShellResolver(fullHref),
             undefined,
             autoPrefetch.prefetchStage,
-          )
-        ) {
-          return;
+          );
+        if (canReuseOtherShell && seedFromOtherShell()) return;
+        // Another query string's shell still in flight serves this URL once
+        // it settles, so links to several query strings shown together share
+        // one request, as Next.js's segment cache keys a pending static
+        // prefetch without its search string. A runtime prefetch renders the
+        // request's search params, so it never waits on one.
+        const pendingSearchShell =
+          canReuseOtherShell && autoPrefetch.prefetchesAtRuntime !== true
+            ? findPendingStaticShellPrefetchForSearch(
+                rscUrl,
+                interceptionContext,
+                mountedSlotsHeader,
+                autoPrefetch.prefetchStage,
+              )
+            : null;
+        if (pendingSearchShell !== null) {
+          const ownerLeaveCount = owner?.leaveCount;
+          if (!(await waitForPendingStaticShellPrefetch(pendingSearchShell))) return;
+          // A navigation or an invalidation cancelled this prefetch, or the
+          // Link left the viewport or unmounted, while it waited.
+          if (setup?.cancelled) return;
+          if (owner && owner.leaveCount !== ownerLeaveCount) return;
+          if (seedFromOtherShell()) return;
+          // Another prefetch of the URL started while this one waited.
+          if (getPrefetchCache().has(cacheKey)) return;
         }
         prefetched.add(cacheKey);
         // Next's `prefetchInlining` Segment Cache path fetches a route tree
@@ -902,7 +929,33 @@ function prefetchUrl(
                   });
                 })(),
               )
-            : fetchFullRscPayload();
+            : autoPrefetch.staticShell === true &&
+                autoPrefetch.prefetchStage === "shell" &&
+                autoPrefetch.prefetchesAtRuntime !== true
+              ? fetchAppShellWithRuntimeFallback(
+                  fetchFullRscPayload(),
+                  async () => {
+                    const runtimeHeaders = new Headers(headers);
+                    applyPrefetchRequestKindHeaders(runtimeHeaders, true);
+                    const runtimeRequest = await resolveAppPrefetchRscRequest({
+                      fullHref,
+                      headers: runtimeHeaders,
+                      rewrittenPrefetchHref,
+                    });
+                    return scheduleOwnedLinkPrefetch(
+                      owned,
+                      (signal) =>
+                        fetchAppPrefetch(runtimeRequest.rscUrl, {
+                          headers: runtimeHeaders,
+                          priority,
+                          signal,
+                        }),
+                      priority,
+                    );
+                  },
+                  () => markAppRouteShellNeedsRuntime(prefetchPolicyHref),
+                )
+              : fetchFullRscPayload();
         trackOwnedLinkPrefetch(owned, fetchPromise);
         if (
           !__prefetchInlining &&
@@ -1918,6 +1971,9 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
           false,
           undefined,
           clickTransitionTypes,
+          // Next.js reports the Link's prefetch prop as the transition's
+          // prefetch intent (client/app-dir/link.tsx).
+          prefetchProp === false ? "none" : prefetchProp === true ? "full" : "auto",
         ).finally(() => {
           setPending(false);
           if (setter) clearLinkForCurrentNavigation(setter);

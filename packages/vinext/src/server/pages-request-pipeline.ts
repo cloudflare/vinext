@@ -30,11 +30,7 @@ import {
   proxyExternalRequest,
 } from "../config/config-matchers.js";
 import { buildMiddlewarePrefetchSkipResponse } from "./pages-data-route.js";
-import {
-  cloneRequestWithHeaders,
-  cloneRequestWithUrl,
-  normalizeTrailingSlash,
-} from "./request-pipeline.js";
+import { cloneRequestWithUrl, normalizeTrailingSlash } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
 import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
@@ -52,7 +48,6 @@ import {
 } from "../utils/asset-prefix.js";
 import {
   detectPathnameLocale,
-  extractLocaleFromUrl,
   normalizeDefaultLocalePathname,
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
@@ -67,7 +62,6 @@ import {
 } from "./revalidation-request.js";
 import {
   methodNotAllowedResponse,
-  notFoundStaticAssetResponse,
   sanitizeMethodNotAllowedHeaders,
 } from "./http-error-responses.js";
 import {
@@ -82,12 +76,10 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
-import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -117,6 +109,8 @@ export type PagesRenderOptions = {
   isDataReq?: boolean;
   renderErrorPageOnMiss?: boolean;
   originalUrl?: string;
+  /** Render the 404 page without matching the URL, as the prerender's not-found endpoint does. */
+  notFoundPage?: boolean;
   /**
    * Patterns of `fallback: false` routes that rejected this path. Route
    * matching skips them, as Next.js's resolve-routes.ts skips `invokedOutputs`.
@@ -642,17 +636,6 @@ export async function runPagesRequest(
   }
 
   // Step 5: Middleware
-  // Read before middleware runs: its request-header override can drop the
-  // prerender step's 404 marker, which is Vinext's, not the app's.
-  const isPrerenderNotFound = isPrerenderNotFoundRequest(request);
-  // The path binds the marker to that request, as in the page handler: a
-  // same-origin subrequest that forwards the incoming headers still matches
-  // its own route.
-  const isPrerenderNotFoundPath =
-    isPrerenderNotFound &&
-    isPrerenderNotFoundPathname(
-      i18nConfig ? extractLocaleFromUrl(pathname, i18nConfig).url : pathname,
-    );
   const originalResolvedUrl = pathname + search;
   let resolvedUrl = originalResolvedUrl;
   let resolvedPathnameIsRequestPathname = true;
@@ -841,16 +824,6 @@ export async function runPagesRequest(
     request,
   );
   request = postMwReq;
-  if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
-    // The page handler reads the marker from this request, against the
-    // rewritten path. Keep it only on the 404 request itself, whatever a
-    // middleware request-header override did, so a subrequest that forwards
-    // the marker renders its rewrite destination.
-    const headers = new Headers(request.headers);
-    if (isPrerenderNotFoundPath) headers.set(VINEXT_PRERENDER_NOT_FOUND_HEADER, "1");
-    else headers.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
-    request = cloneRequestWithHeaders(request, headers);
-  }
   const pathnameForResolvedUrl = (value: string): string => value.split("#", 1)[0].split("?", 1)[0];
   const rewriteRequestContext = (): RequestContext => ({
     ...postMwReqCtx,
@@ -860,10 +833,27 @@ export async function runPagesRequest(
 
   const matchResolvedPathname = (p: string): string =>
     i18nConfig ? normalizeDefaultLocalePathname(p, i18nConfig, { hostname: requestHostname }) : p;
+  // Next.js inserts the default locale into the request pathname (and
+  // NextURL's forceLocale into middleware rewrite targets), but later rules
+  // match a config rewrite's destination as-is (resolve-routes.ts). Without
+  // this, `/a` -> `/b` followed by `/en/b` -> `/c` chained on a default-locale
+  // request where Next.js stops at `/b`.
+  let configRewriteFired = false;
   const configSourcePathname = (): string =>
     resolvedPathnameIsRequestPathname
       ? requestConfigMatchPathname
-      : matchResolvedPathname(resolvedPathname);
+      : configRewriteFired
+        ? resolvedPathname
+        : matchResolvedPathname(resolvedPathname);
+  const matchConfigRewrite = (rewrite: NextRewrite): string | null =>
+    matchRewrite(
+      configSourcePathname(),
+      [rewrite],
+      rewriteRequestContext(),
+      currentBasePathState(),
+      configSourcePathname(),
+      conditionalRewriteCacheability,
+    );
   const matchedPathnameForRoute = (routePattern: string | undefined): string => {
     const matchedPathname = routePattern ? patternToNextFormat(routePattern) : resolvedPathname;
     if (!i18nConfig) return matchedPathname;
@@ -949,16 +939,8 @@ export async function runPagesRequest(
   // Step 9: beforeFiles rewrites
   // Next.js server-utils.ts applies every beforeFiles rule in sequence and
   // continues afterFiles/fallback rules until a destination resolves.
-  let configRewriteFired = false;
   for (const rewrite of configRewrites.beforeFiles ?? []) {
-    const rewritten = matchRewrite(
-      configSourcePathname(),
-      [rewrite],
-      rewriteRequestContext(),
-      currentBasePathState(),
-      configSourcePathname(),
-      conditionalRewriteCacheability,
-    );
+    const rewritten = matchConfigRewrite(rewrite);
     if (rewritten) {
       if (isExternalUrl(rewritten)) return proxyConfigRewrite(rewritten);
       resolvedUrl = mergeRewriteQuery(resolvedUrl, rewritten);
@@ -987,18 +969,21 @@ export async function runPagesRequest(
   // route, or page. A rewrite's destination decides this, not the request.
   const isOutsideBasePathUnclaimed = () => basePath && !resolvedPathnameHasBasePath;
   // Like Next.js, keep the routing response headers (config headers and
-  // middleware next() headers) on the outside-basePath 404.
+  // middleware next() headers) and the middleware status on the
+  // outside-basePath 404, as on any other response.
   const outOfBasePathNotFound = (): PagesPipelineResult => ({
     type: "response",
-    response: isMissingBuildAsset()
-      ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : mergeHeaders(
-          new Response("This page could not be found", {
-            status: 404,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          }),
-          middlewareHeaders,
-        ),
+    response: finalizeMissingStaticAssetResponse(
+      mergeHeaders(
+        new Response("This page could not be found", {
+          status: 404,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+        middlewareHeaders,
+        middlewareStatus,
+      ),
+      isMissingBuildAsset(),
+    ),
   });
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
@@ -1112,14 +1097,7 @@ export async function runPagesRequest(
     let outcome: { match: PageRouteMatch | null } | undefined;
     while (cursor.next < cursor.rules.length) {
       const rewrite = cursor.rules[cursor.next++];
-      const rewritten = matchRewrite(
-        configSourcePathname(),
-        [rewrite],
-        rewriteRequestContext(),
-        currentBasePathState(),
-        configSourcePathname(),
-        conditionalRewriteCacheability,
-      );
+      const rewritten = matchConfigRewrite(rewrite);
       if (!rewritten) continue;
       if (isExternalUrl(rewritten)) {
         return { result: await proxyConfigRewrite(rewritten) };
@@ -1141,13 +1119,8 @@ export async function runPagesRequest(
   };
 
   // Step 12: afterFiles rewrites
-  // The prerender step's request for the 404 page is a route miss, as in
-  // Next.js, even where a top-level dynamic route would match it. The page
-  // handler agrees, so the miss defers to fallback rewrites like any other.
   let pageMatch =
-    !isOutsideBasePathUnclaimed() &&
-    deps.matchPageRoute &&
-    !(resolvedPathnameIsRequestPathname && isPrerenderNotFoundPath)
+    !isOutsideBasePathUnclaimed() && deps.matchPageRoute
       ? deps.matchPageRoute(resolvedPathname, request)
       : null;
   // matchPageRoute is a route-table scan; only re-run it below if afterFiles
@@ -1260,14 +1233,7 @@ export async function runPagesRequest(
     if (response.status === 404 && shouldDeferErrorPageOnMiss && fallbackCursor.rules.length) {
       while (fallbackCursor.next < fallbackCursor.rules.length) {
         const rewrite = fallbackCursor.rules[fallbackCursor.next++];
-        const fallbackRewrite = matchRewrite(
-          configSourcePathname(),
-          [rewrite],
-          rewriteRequestContext(),
-          currentBasePathState(),
-          configSourcePathname(),
-          conditionalRewriteCacheability,
-        );
+        const fallbackRewrite = matchConfigRewrite(rewrite);
         if (!fallbackRewrite) continue;
         if (isExternalUrl(fallbackRewrite)) return proxyConfigRewrite(fallbackRewrite);
         resolvedUrl = mergeRewriteQuery(resolvedUrl, fallbackRewrite);

@@ -59,6 +59,7 @@ import { findFontFilesInCss } from "../build/google-fonts/find-font-files-in-css
 import { CONTENT_TYPES } from "../server/static-file-cache.js";
 import { ASSET_PREFIX_URL_DIR } from "../utils/asset-prefix.js";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { APP_ROUTE_SCRIPT_MODULE_ID_RE } from "./app-route-runtime.js";
 import { fnv1a64 } from "../utils/hash.js";
 import { generateLocalFontFaceCSS, type LocalFontSrc } from "vinext/shims/font-utils";
 import { fontOwnerKey } from "../build/font-owner-manifest.js";
@@ -650,18 +651,21 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
       // Hook filter: only invoke JS when code contains 'next/font/google'.
       // This still eliminates nearly all Rust-to-JS calls since very few files
       // import from next/font/google.
+      // An Edge route's own module copy carries vinext's runtime qualifier
+      // (cloudflare/vinext#2935) and needs the same rewrite.
       filter: {
         id: {
-          include: /\.(tsx?|jsx?|mjs)$/,
+          include: APP_ROUTE_SCRIPT_MODULE_ID_RE,
         },
         code: "next/font/google",
       },
       async handler(code, id) {
         // Defensive guard — duplicates filter logic
         if (id.startsWith("\0")) return null;
-        if (!id.match(/\.(tsx?|jsx?|mjs)$/)) return null;
+        const sourceId = stripViteModuleQuery(id);
+        if (!sourceId.match(/\.(tsx?|jsx?|mjs)$/)) return null;
         if (!code.includes("next/font/google")) return null;
-        if (id.startsWith(shimsDir)) return null;
+        if (sourceId.startsWith(shimsDir)) return null;
 
         // Read the resolved `build.assetsDir` from the current Vite
         // environment so it can be closed over by the inner
@@ -790,7 +794,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
             // with the file path attached so Vite reports the offending
             // call site instead of a generic plugin error.
             const message = err instanceof Error ? err.message : String(err);
-            throw new Error(`[vinext:google-fonts] ${id}: ${message}`);
+            throw new Error(`[vinext:google-fonts] ${sourceId}: ${message}`);
           }
           const axes = getFontAxes(
             family,
@@ -815,7 +819,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                 // through to a CDN URL that ships the same bad request
                 // to the browser.
                 throw new Error(
-                  `[vinext:google-fonts] ${id}: Google Fonts returned HTTP ${err.status} for ${err.url}.\n${formatGoogleFontsErrorBody(err.responseBody)}`,
+                  `[vinext:google-fonts] ${sourceId}: Google Fonts returned HTTP ${err.status} for ${err.url}.\n${formatGoogleFontsErrorBody(err.responseBody)}`,
                 );
               }
               // Network errors (offline, DNS, AbortError) and failed font
@@ -1287,14 +1291,15 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
       // default-import check below keep this from touching unrelated modules.
       filter: {
         id: {
-          include: /\.(tsx?|jsx?|mjs)$/,
+          include: APP_ROUTE_SCRIPT_MODULE_ID_RE,
         },
         code: "next/font/local",
       },
       handler(code, id) {
         // Defensive guards — duplicate filter logic
         if (id.startsWith("\0")) return null;
-        if (!id.match(/\.(tsx?|jsx?|mjs)$/)) return null;
+        const sourceId = stripViteModuleQuery(id);
+        if (!sourceId.match(/\.(tsx?|jsx?|mjs)$/)) return null;
         if (!code.includes("next/font/local")) return null;
         // Skip vinext's own shim files — the font-local shim contains example
         // paths in comments that would be incorrectly rewritten. A precise
@@ -1302,7 +1307,7 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
         // substring) is required now that node_modules is no longer excluded,
         // so legitimate third-party packages whose path happens to contain
         // `font-local` are still transformed. Mirrors `createGoogleFontsPlugin`.
-        if (id.startsWith(shimsDir)) return null;
+        if (sourceId.startsWith(shimsDir)) return null;
 
         // Find the default import from next/font/local and remember its local
         // binding so family payloads only attach to real localFont calls.

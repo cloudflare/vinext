@@ -785,9 +785,9 @@ export function usePathname(): string {
 export function useSearchParams(): ReadonlyURLSearchParams {
   if (isServer) {
     const shellState = getPprFallbackShellState();
-    if (shellState !== null && shellState.varyParams === null && !shellState.isRuntimePrefetch) {
-      // Like Next.js's prerender, a document shell leaves the query to a hole,
-      // so every query string shares it.
+    if (shellState !== null && !shellState.isRuntimePrefetch) {
+      // Like Next.js's prerender, a document shell or a static shell prefetch
+      // leaves the query to a hole, so every query string shares it.
       React.use(createPprFallbackShellSuspensePromiseForState(shellState, "useSearchParams()"));
     }
     const ctx = getNavigationContext();
@@ -982,9 +982,13 @@ export function useSelectedLayoutSegment(parallelRoutesKey?: string): string | n
   const segments = useSelectedLayoutSegments(parallelRoutesKey);
   if (segments.length === 0) return null;
 
-  return parallelRoutesKey === undefined || parallelRoutesKey === "children"
-    ? segments[0]
-    : segments[segments.length - 1];
+  const segment =
+    parallelRoutesKey === undefined || parallelRoutesKey === "children"
+      ? segments[0]
+      : segments[segments.length - 1];
+  // As in Next.js (`computeSelectedLayoutSegment`, shared/lib/segment.ts), a
+  // default.tsx in the slot isn't a selected segment.
+  return segment === "__DEFAULT__" ? null : segment;
 }
 
 /**

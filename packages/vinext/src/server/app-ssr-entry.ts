@@ -58,6 +58,7 @@ import {
 import {
   BeforeInteractiveContext,
   type BeforeInteractiveInlineScript,
+  type BeforeInteractiveRegistration,
 } from "vinext/shims/before-interactive-context";
 import {
   createInlineScriptTag,
@@ -822,10 +823,16 @@ export async function handleSsr(
         // hoisted stylesheets/modulepreloads). See
         // packages/vinext/src/shims/script.tsx for the capture side.
         const beforeInteractiveInlineScripts: BeforeInteractiveInlineScript[] = [];
+        // Set once the shell's head snapshot is taken (see
+        // getBeforeInteractiveHeadHTML). A Script registering after that can't
+        // be hoisted, so the shim renders its queue record in place instead.
+        let beforeInteractiveHeadSent = false;
         const registerBeforeInteractiveInlineScript = (
           script: BeforeInteractiveInlineScript,
-        ): void => {
+        ): BeforeInteractiveRegistration => {
+          if (beforeInteractiveHeadSent) return "app-runtime";
           beforeInteractiveInlineScripts.push(script);
+          return "hoisted";
         };
         const treeWithBeforeInteractive = createReactElement(
           BeforeInteractiveContext.Provider,
@@ -1363,19 +1370,22 @@ export async function handleSsr(
         // populated. We deliberately return a snapshot — `flushBuffered` will
         // not re-invoke us. A beforeInteractive Script that renders after this
         // snapshot (for example inside a Suspense boundary that resolves
-        // later) still registers and returns null, so it is never emitted. A render that
-        // waits for `allReady` first registers every such Script before this
-        // runs. Next.js renders a late Script's queue push in place, but its
-        // bootstrap has usually drained the queue by then, so it doesn't run
-        // there either; Next.js documents these scripts for the root layout. A
+        // later) is told so by the registrar and renders Next.js's
+        // `(self.__next_s=...).push(...)` record in place, which the App
+        // Router bootstrap loads in order, before hydrating when the record
+        // arrived first (server/app-before-interactive-runtime.ts, like
+        // Next.js's client/app-bootstrap.ts). A render that waits for
+        // `allReady` first registers every such Script before this runs. A
         // resume, whose prelude already sent the head, calls this before each
-        // batch for the scripts its holes registered since.
-        const getBeforeInteractiveHeadHTML = (): string =>
-          renderBeforeInteractiveInlineScripts(
-            pprShellResume
-              ? beforeInteractiveInlineScripts.splice(0)
-              : beforeInteractiveInlineScripts,
-          );
+        // batch for the scripts its holes registered since, so it keeps
+        // hoisting them.
+        const getBeforeInteractiveHeadHTML = (): string => {
+          if (pprShellResume) {
+            return renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts.splice(0));
+          }
+          beforeInteractiveHeadSent = true;
+          return renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts);
+        };
 
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();

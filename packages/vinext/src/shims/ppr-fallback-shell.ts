@@ -22,6 +22,14 @@ export type PprFallbackShellState = {
    * disagree with the document.
    */
   hasPlaceholderParamCache: boolean;
+  /**
+   * Whether the render left a hole for request data (`cookies()`,
+   * `headers()`, a private cache), which a runtime prefetch would render, as
+   * Next.js's `trackSessionDataAccessed`. Unlike `connection()`, which only a
+   * navigation fills, such a hole means a runtime request returns more than
+   * this render did.
+   */
+  hasRuntimeDataAccess: boolean;
   isFinalRenderStarted: boolean;
   isAbortScheduled: boolean;
   /**
@@ -206,6 +214,7 @@ export function createPprFallbackShellState(
     fallbackParamNames: new Set(options.fallbackParamNames),
     hasDynamicBoundary: false,
     hasPlaceholderParamCache: false,
+    hasRuntimeDataAccess: false,
     isFinalRenderStarted: false,
     isAbortScheduled: false,
     isRuntimePrefetch: options.isRuntimePrefetch === true,
@@ -441,6 +450,7 @@ export function createPprFallbackShellRequestDataSuspensePromise<T>(
 ): Promise<T> | null {
   const state = getPprFallbackShellState();
   if (state === null || state.isRuntimePrefetch) return null;
+  state.hasRuntimeDataAccess = true;
   return createPprFallbackShellSuspensePromiseForState<T>(state, expression);
 }
 
@@ -469,6 +479,7 @@ export function preparePprFallbackShellFinalRender(state: PprFallbackShellState)
   state.cacheReadyResolvers.length = 0;
   state.hasDynamicBoundary = false;
   state.hasPlaceholderParamCache = false;
+  state.hasRuntimeDataAccess = false;
   state.isFinalRenderStarted = false;
   state.isAbortScheduled = false;
   state.pendingCacheTasks = 0;

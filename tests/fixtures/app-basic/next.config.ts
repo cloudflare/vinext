@@ -32,6 +32,10 @@ const nextConfig: NextConfig = {
   // don't assert the method's absence against this fixture.
   experimental: {
     gestureTransition: true,
+    // Used by E2E: app-router/instrumentation-client-transition-events.spec.ts —
+    // onRouterTransitionStart receives a start event instead of null, so the
+    // fixture does NOT represent the default (null event) config.
+    instrumentationClientRouterTransitionEvents: true,
     // Used by E2E: optimize-imports-client-barrel.spec.ts — a "use client"
     // barrel whose imports SSR rewrites to the modules that define them.
     // optimize-imports-resolution.spec.ts — barrels resolved like Vite resolves
@@ -70,6 +74,9 @@ const nextConfig: NextConfig = {
       { pathname: "/heart.png", search: "?v=listed" },
       { pathname: "/logo/logo.svg", search: "?.png" },
     ],
+    // Small enough for a checked-in source to pass it; logo/too-large-svg.png
+    // does. Coverage: tests/e2e/app-router-prod/image-middleware.spec.ts
+    maximumResponseBody: 2_000_000,
   },
 
   // Used by E2E: app-router/use-cache.spec.ts, app-router-prod/use-cache.spec.ts —
@@ -259,11 +266,15 @@ const nextConfig: NextConfig = {
           destination: "/route-handler-cache-identity/:slug*",
         },
         // Encoded App Page params must have the same canonical representation
-        // on direct requests and config rewrites.
+        // on direct requests and config rewrites. In i18n mode the `/en/...`
+        // sources are `locale: false`: like Next.js, a localized source is
+        // prefixed again (`/:nextInternalLocale(en|fr)/en/...`) and never
+        // matches the default-locale request `/en/...`.
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity/rewrite/:path*"
             : "/encoded-parity/rewrite/:path*",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/encoded-parity/page/:path*",
         },
         // Used by E2E: app-router-encoded-basepath-i18n — every rewrite phase
@@ -273,18 +284,21 @@ const nextConfig: NextConfig = {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/before"
             : "/encoded-parity-pages/before",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/encoded-parity-café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/before-dynamic"
             : "/encoded-parity-pages/before-dynamic",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/pages-to-app/café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/before-capture"
             : "/encoded-parity-pages/before-capture",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           has: [{ type: "query", key: "n", value: "(?<n>.*)" }],
           destination: "/pages-to-app/:n",
         },
@@ -293,6 +307,7 @@ const nextConfig: NextConfig = {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/rewrite-about"
             : "/rewrite-about",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/about",
         },
         // Used by E2E: external-rewrite-host-capture.spec.ts. A request-controlled
@@ -389,18 +404,21 @@ const nextConfig: NextConfig = {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/after"
             : "/encoded-parity-pages/after",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/encoded-parity-café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/after-dynamic"
             : "/encoded-parity-pages/after-dynamic",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/pages-to-app/café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/after-capture"
             : "/encoded-parity-pages/after-capture",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           has: [{ type: "query", key: "n", value: "(?<n>.*)" }],
           destination: "/pages-to-app/:n",
         },
@@ -494,18 +512,21 @@ const nextConfig: NextConfig = {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/fallback"
             : "/encoded-parity-pages/fallback",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/encoded-parity-café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/fallback-dynamic"
             : "/encoded-parity-pages/fallback-dynamic",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           destination: "/pages-to-app/café",
         },
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
             ? "/en/encoded-parity-pages/fallback-capture"
             : "/encoded-parity-pages/fallback-capture",
+          ...(process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N ? { locale: false as const } : {}),
           has: [{ type: "query", key: "n", value: "(?<n>.*)" }],
           destination: "/pages-to-app/:n",
         },

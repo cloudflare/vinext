@@ -4,7 +4,6 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { buildAppPageCacheTags, resolveStaticStaleTimeSeconds } from "./app-page-cache.js";
 import {
-  hasSearchParams,
   renderAppPageStaticShell,
   type AppPageDispatchRoute,
   type DispatchAppPageOptions,
@@ -15,6 +14,7 @@ import {
   NEXT_CACHE_TAGS_HEADER,
   NEXT_ROUTER_STALE_TIME_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { isUnknownRecord } from "../utils/record.js";
@@ -47,6 +47,9 @@ const UNREPLAYED_HEADERS = new Set([
   "transfer-encoding",
   NEXT_CACHE_TAGS_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  // The URL the producing request resolved to. Every query string of the page
+  // shares the shell, so each request sends its own.
+  VINEXT_RENDERED_PATH_AND_SEARCH_HEADER.toLowerCase(),
 ]);
 
 function hasRuntimePrefetchConfig(module: unknown): boolean {
@@ -87,8 +90,10 @@ export function markRuntimePrefetchResponse(response: Response): Response {
 
 /**
  * Whether a prefetch can get a Cache Components page's static shell. Like
- * Next.js, only a production page's own payload has one: draft mode, an
- * interception or a search string make it the page's.
+ * Next.js, only a production page's own payload has one: draft mode or an
+ * interception make it the page's. A search string doesn't: like Next.js's
+ * static prefetch, the shell never renders search params, so every query
+ * string of the page shares it.
  */
 function canServeStaticShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
@@ -101,7 +106,6 @@ function canServeStaticShell<TRoute extends AppPageDispatchRoute>(
     options.request.method === "GET" &&
     !isDraftMode &&
     options.interceptionContext === null &&
-    !hasSearchParams(options.searchParams) &&
     options.dynamicConfig !== "force-dynamic"
   );
 }
@@ -131,8 +135,12 @@ function canServeRuntimePrefetch<TRoute extends AppPageDispatchRoute>(
  */
 function buildStaticShellResponse(
   value: CachedAppPageValue,
-  middlewareContext: DispatchAppPageOptions<AppPageDispatchRoute>["middlewareContext"],
+  options: Pick<
+    DispatchAppPageOptions<AppPageDispatchRoute>,
+    "middlewareContext" | "renderedPathAndSearch"
+  >,
 ): Response {
+  const { middlewareContext } = options;
   const headers = new Headers();
   for (const [name, headerValue] of Object.entries(value.headers ?? {})) {
     for (const item of Array.isArray(headerValue) ? headerValue : [headerValue]) {
@@ -142,6 +150,14 @@ function buildStaticShellResponse(
   // Each client keeps the shell for its own stale time, read from its headers.
   headers.set("Cache-Control", NO_STORE_CACHE_CONTROL);
   mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+  // Like Next.js's search-agnostic static prefetch, the shell is the requested
+  // URL's, whichever query string produced it.
+  if (options.renderedPathAndSearch) {
+    headers.set(
+      VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+      encodeURIComponent(options.renderedPathAndSearch),
+    );
+  }
   return new Response(value.rscData ?? null, {
     headers,
     status: middlewareContext.status ?? value.status ?? 200,
@@ -254,7 +270,7 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
       console.error("[vinext] ISR static shell render error:", renderError);
       return null;
     }
-    return value ? buildStaticShellResponse(value, options.middlewareContext) : null;
+    return value ? buildStaticShellResponse(value, options) : null;
   }
   const pathname = options.cachePathname ?? options.cleanPathname;
   const key =
@@ -282,7 +298,7 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
       );
     }
     options.isrDebug?.(cached.isStale ? "STALE (static shell)" : "HIT (static shell)", key);
-    return buildStaticShellResponse(cachedValue, options.middlewareContext);
+    return buildStaticShellResponse(cachedValue, options);
   }
 
   options.isrDebug?.("RENDER (static shell)", options.cleanPathname);
@@ -294,7 +310,7 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
     console.error("[vinext] ISR static shell render error:", renderError);
     return null;
   }
-  return value ? buildStaticShellResponse(value, options.middlewareContext) : null;
+  return value ? buildStaticShellResponse(value, options) : null;
 }
 
 /**
@@ -321,5 +337,5 @@ export async function serveAppPageRuntimePrefetch<TRoute extends AppPageDispatch
     console.error("[vinext] Runtime prefetch render error:", renderError);
     return null;
   }
-  return value ? buildStaticShellResponse(value, options.middlewareContext) : null;
+  return value ? buildStaticShellResponse(value, options) : null;
 }

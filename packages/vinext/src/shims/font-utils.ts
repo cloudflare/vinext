@@ -6,6 +6,19 @@ export type FontStyle = {
   fontStyle?: string;
 };
 
+/** A font file the server renders a `<link rel="preload" as="font">` for. */
+export type FontPreload = {
+  href: string;
+  type: string;
+  /**
+   * Whether a declaration loading this file uses a metric-adjusted fallback.
+   * The Pages Router renders it as `data-next-font="size-adjust"` (or `""`),
+   * like Next.js's _document, which reads the `-s` marker its font loaders
+   * put in the file names of size-adjusted fonts (pages/_document.tsx).
+   */
+  sizeAdjusted?: boolean;
+};
+
 export type FontFaceStyleInput = {
   fontFamily: string;
   weight?: string | string[];
@@ -337,6 +350,23 @@ export function addOwnedFontEntry<T>(
 }
 
 /** The values a render owned by `owners` carries, in registration order. */
+/**
+ * Collect a font file for preloading under the calling module. A file can be
+ * shared by declarations with and without an adjusted fallback; like Next.js,
+ * which names the file once, it is marked adjusted if any of them uses one.
+ */
+export function addOwnedFontPreload(
+  collection: OwnedFontCollection<FontPreload>,
+  href: string,
+  sizeAdjusted: boolean,
+): void {
+  addOwnedFontEntry(collection, href, { href, type: getFontMimeType(href), sizeAdjusted });
+  const entry = collection.get(href);
+  if (sizeAdjusted && entry && !entry.value.sizeAdjusted) {
+    entry.value = { ...entry.value, sizeAdjusted: true };
+  }
+}
+
 export function listOwnedFontEntries<T>(
   collection: OwnedFontCollection<T>,
   owners?: FontOwners,

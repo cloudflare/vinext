@@ -43,14 +43,17 @@ describe("Pages Router Production server self-hosted next/font/google", () => {
     globalThis.fetch = async (input: unknown, init?: RequestInit) => {
       const url = resolveFetchUrl(input);
       if (url.includes("fonts.googleapis.com")) {
+        // One file per family, so each family's preload is its own.
+        const family = new URL(url).searchParams.get("family")?.split(":")[0] ?? "Geist";
+        const file = family.toLowerCase().replaceAll(" ", "-");
         const css = [
           "/* latin */",
           "@font-face {",
-          "  font-family: 'Geist';",
+          `  font-family: '${family}';`,
           "  font-style: normal;",
           "  font-weight: 400;",
           "  font-display: swap;",
-          "  src: url(https://fonts.gstatic.com/s/geist/v1/geist-latin.woff2) format('woff2');",
+          `  src: url(https://fonts.gstatic.com/s/${file}/v1/${file}-latin.woff2) format('woff2');`,
           "  unicode-range: U+0000-00FF;",
           "}",
         ].join("\n");
@@ -166,6 +169,20 @@ describe("Pages Router Production server self-hosted next/font/google", () => {
         expect(fontRes.headers.get("cache-control")).toContain("immutable");
       }
     }
+  });
+
+  // Next.js's _document marks each font preload with whether its declaration
+  // uses a metric-adjusted fallback (pages/_document.tsx, the `-s` file marker):
+  // Geist has one, Open Sans sets `adjustFontFallback: false`.
+  // cloudflare/vinext#4743, ported from cloudflare/vinext#4822.
+  it("marks Google font preloads with data-next-font like Next.js", async () => {
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    const googlePreloads = [...html.matchAll(/<link rel="preload"[^>]*as="font"[^>]*>/g)]
+      .map((m) => m[0])
+      .filter((tag) => tag.includes("/_vinext_fonts/"));
+    expect(googlePreloads).toHaveLength(2);
+    const markers = googlePreloads.map((tag) => /data-next-font="([^"]*)"/.exec(tag)?.[1]);
+    expect([...markers].sort()).toEqual(["", "size-adjust"]);
   });
 
   it("keeps Google and local HTTP Link preload URLs query-free and byte-identical", async () => {

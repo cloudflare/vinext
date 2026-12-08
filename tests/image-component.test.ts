@@ -60,6 +60,52 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
+  // Next.js inlines images.localPatterns into browser bundles only in dev, so a
+  // production browser render builds the URL (getImageConfig in
+  // build/define-env.ts, prepareImageConfig in shared/lib/image-config.ts).
+  it("builds a local URL with a query string in a production browser", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubGlobal("window", {});
+    vi.resetModules();
+    try {
+      const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image-props.js");
+      expect(imageOptimizationUrl("/test.png?v=1", 828)).toBe(optUrl("/test.png?v=1", 828));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  // Next.js's default loader removes `dpl` before it rejects a query string
+  // that images.localPatterns (unset here) does not allow.
+  it("rejects the query left once the deployment ID is removed", async () => {
+    const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image.js");
+    expect(() => imageOptimizationUrl("/test.png?dpl=deploy-1&v=1", 828)).toThrow(
+      'Image with src "/test.png?v=1" is using a query string which is not configured in images.localPatterns.',
+    );
+  });
+
+  // A dev static import's URL carries vinext's content-hash version, where
+  // Next.js serves a hashed /_next/static/media name with no query, so the
+  // query string check skips it.
+  it("builds a static import's URL despite its dev version query", () => {
+    const staticImage: StaticImageData = {
+      src: "/photo.png?no-inline&v=abcd1234",
+      width: 400,
+      height: 300,
+    };
+    expect(() =>
+      ReactDOMServer.renderToString(React.createElement(Image, { src: staticImage, alt: "" })),
+    ).not.toThrow();
+    expect(getImageProps({ src: staticImage, alt: "" }).props.src).toBe(
+      optUrl("/photo.png?no-inline&v=abcd1234", 828),
+    );
+    expect(() =>
+      getImageProps({ src: "/photo.png?v=1", alt: "", width: 400, height: 300 }),
+    ).toThrow("is using a query string which is not configured in images.localPatterns.");
+  });
+
   async function importWithRouterEnv(basePath: string, trailingSlash: boolean, imagePath = "") {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
     vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));

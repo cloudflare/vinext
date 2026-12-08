@@ -3,6 +3,7 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
@@ -12,6 +13,7 @@ import {
   staticPathsToJson,
 } from "./prerender-static-params-json.js";
 import type { RootParams } from "vinext/shims/root-params";
+import type { TreePrefetch } from "./app-route-tree-prefetch.js";
 import {
   runInWorkStoreScope,
   runOutsideWorkStoreScope,
@@ -40,6 +42,16 @@ export type AppPrerenderMetadataRoutePathsRequest = {
 };
 
 type HandleAppPrerenderEndpointOptions = {
+  /**
+   * Measures a route's segment prefetch hints from its prerendered Flight
+   * payload, like Next.js's collectPrefetchHints (export/index.ts) does at
+   * build time.
+   */
+  collectPrefetchHints?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array;
+  }) => Promise<TreePrefetch | null>;
   isPrerenderEnabled?: () => boolean;
   getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
@@ -74,11 +86,44 @@ export async function handleAppPrerenderEndpoint(
     return handlePagesStaticPathsEndpoint(request, options);
   }
 
+  if (options.pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH) {
+    if (!options.collectPrefetchHints) return null;
+    return handlePrefetchHintsEndpoint(request, options);
+  }
+
   if (options.pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH) {
     return handleMetadataRoutesEndpoint(request, options);
   }
 
   return null;
+}
+
+async function handlePrefetchHintsEndpoint(
+  request: Request,
+  options: HandleAppPrerenderEndpointOptions,
+): Promise<Response> {
+  if (!isEnabled(options)) {
+    return notFoundResponse({ headers: NO_STORE_HEADERS });
+  }
+
+  const url = new URL(request.url);
+  const pathname = url.searchParams.get("pathname");
+  const pattern = url.searchParams.get("pattern");
+  if (!pathname || !pattern) {
+    return new Response("missing pathname or pattern", { headers: NO_STORE_HEADERS, status: 400 });
+  }
+
+  try {
+    const rscData = new Uint8Array(await request.arrayBuffer());
+    const tree = await options.collectPrefetchHints!({
+      pathname,
+      pattern,
+      rscData,
+    });
+    return tree ? jsonResponse(tree) : notFoundResponse({ headers: NO_STORE_HEADERS });
+  } catch (error) {
+    return jsonResponse({ error: String(error) }, 500);
+  }
 }
 
 async function handleMetadataRoutesEndpoint(

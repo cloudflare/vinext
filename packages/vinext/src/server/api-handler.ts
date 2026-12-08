@@ -26,6 +26,7 @@ import {
   isJsonMediaType,
 } from "./pages-media-type.js";
 import { finalizeEdgeApiResponse, isEdgeApiRuntime } from "./edge-api-runtime.js";
+import { MIDDLEWARE_SET_COOKIE_HEADER } from "./headers.js";
 import {
   DEFAULT_PAGES_API_BODY_SIZE_LIMIT,
   resolveBodyParserConfig,
@@ -499,6 +500,9 @@ export async function handleApiRoute(
 
       res.statusCode = response.status;
       res.statusMessage = response.statusText;
+      // Drop a copy middleware staged on `res` before the edge handler ran;
+      // `finalizeEdgeApiResponse` already dropped the handler's own copy.
+      res.removeHeader(MIDDLEWARE_SET_COOKIE_HEADER);
       // Next.js runEdgeFunction() appends every edge response header after the
       // middleware and next.config headers already on `res`, and its
       // NodeNextResponse.appendHeader() skips a value the header already has.

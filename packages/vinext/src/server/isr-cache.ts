@@ -21,7 +21,7 @@ import {
   type CachedPagesValue,
   type CachedAppPageValue,
 } from "vinext/shims/cache-handler";
-import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
+import { cdnCacheAdapterReadsDataCache, getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -101,12 +101,53 @@ export async function isrGet(key: string): Promise<ISRCacheEntry | null> {
  * cache on every backend. An adapter that packages the build's shells, such
  * as Static Assets, is read when the data cache has none.
  */
-export async function isrGetFallbackShell(key: string): Promise<ISRCacheEntry | null> {
+export async function isrGetFallbackShell(
+  key: string,
+  part?: AppPageShellPart,
+): Promise<ISRCacheEntry | null> {
   const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
-  const stored = await getDataCacheHandler().get(key);
-  if (stored) return toIsrCacheEntry(stored);
+  const stored = await getDataCacheHandler().get(
+    key,
+    part === undefined ? undefined : { appPageShellPart: part },
+  );
+  // An adapter whose page reads are the data cache's has no packaged shell to
+  // add: it would only read the data cache again.
+  if (stored || isrGetReadsFallbackShells()) return toIsrCacheEntry(stored);
   const packaged = await getExplicitCdnCacheAdapter()?.get(key);
   return toIsrCacheEntry(packaged ? withPackagedCacheState(packaged) : null);
+}
+
+/**
+ * Which of its page's parts a path's own shell is stored under: the document,
+ * or the RSC payload, beside which it holds the values the shell was built
+ * with. Data cache handlers receive it as the `appPageShellPart` context
+ * field; `@vinext/cloudflare`'s Response Store handler keeps its own copy of
+ * this union in sync.
+ */
+export type AppPageShellPart = "document" | "rsc";
+
+/**
+ * Whether {@link isrGet} reads the data cache, where {@link isrGetFallbackShell}
+ * reads first. Like Next.js, which stores a path's prerender, its shell
+ * included, under the path (`ssgCacheKey`, an APP_PAGE entry with
+ * `postponed`), a path's own shell is stored under its page's keys, so then
+ * the page read finds it too and the request reads the cache once.
+ */
+export function isrGetReadsFallbackShells(): boolean {
+  // A data adapter that provides build identity registers the default
+  // adapter explicitly.
+  const adapter = getExplicitCdnCacheAdapter();
+  return adapter === null || cdnCacheAdapterReadsDataCache(adapter);
+}
+
+/**
+ * Whether a page read finds the path's own shell under its page's keys: that
+ * of {@link isrGet} when it reads the data cache, or an edge's that hands the
+ * render the shell it found (`CdnCacheAdapter.pageReadsOwnShells`). The shell
+ * then stores its RSC part too, which an RSC navigation's page read finds.
+ */
+export function isrPageReadsFindOwnShells(): boolean {
+  return isrGetReadsFallbackShells() || getExplicitCdnCacheAdapter()?.pageReadsOwnShells === true;
 }
 
 /**
@@ -127,9 +168,11 @@ export async function isrSetFallbackShell(
   key: string,
   data: CachedAppPageValue,
   policy: IsrWritePolicy,
+  part?: AppPageShellPart,
 ): Promise<void> {
   const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
   await getDataCacheHandler().set(key, data, {
+    ...(part === undefined ? {} : { appPageShellPart: part }),
     cacheControl: policy.cacheControl,
     revalidate: policy.cacheControl.revalidate,
     tags: policy.tags ?? [],
@@ -214,6 +257,20 @@ export type AppPageCacheSetter = (
   key: string,
   data: CachedAppPageValue,
   policy: IsrWritePolicy,
+) => Promise<void>;
+
+/** Read a shell, naming the page part a path's own shell is stored under. */
+export type AppPageShellGetter = (
+  key: string,
+  part?: AppPageShellPart,
+) => Promise<ISRCacheEntry | null>;
+
+/** Store a shell, naming the page part a path's own shell is stored under. */
+export type AppPageShellSetter = (
+  key: string,
+  data: CachedAppPageValue,
+  policy: IsrWritePolicy,
+  part?: AppPageShellPart,
 ) => Promise<void>;
 
 export type PrerenderedAppPageMetadata = {

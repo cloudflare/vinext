@@ -33,9 +33,9 @@ import {
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
 import {
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
-  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -577,7 +577,7 @@ describe("prerenderApp — RSC extraction", () => {
         return;
       }
 
-      if (req.url === "/__vinext_nonexistent_for_404__") {
+      if (req.url === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;
@@ -643,7 +643,7 @@ describe("prerenderApp — RSC extraction", () => {
     const server = createServer((req, res) => {
       const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
 
-      if (req.url === "/__vinext_nonexistent_for_404__") {
+      if (req.url === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;
@@ -713,7 +713,7 @@ describe("prerenderApp — RSC extraction", () => {
     const server = createServer((req, res) => {
       const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
 
-      if (req.url === "/__vinext_nonexistent_for_404__") {
+      if (req.url === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;
@@ -776,7 +776,7 @@ describe("prerenderApp — RSC extraction", () => {
     const server = createServer((req, res) => {
       const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
 
-      if (req.url === "/__vinext_nonexistent_for_404__") {
+      if (req.url === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;
@@ -887,7 +887,7 @@ describe("prerenderApp — special errors that escape the shell", () => {
       "export const revalidate = 60;\nexport default function Page() { return null; }\n",
     );
     const server = createServer((req, res) => {
-      if (req.url === "/__vinext_nonexistent_for_404__") {
+      if (req.url === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;
@@ -1016,10 +1016,12 @@ describe("prerenderApp — special errors that escape the shell", () => {
 // ─── Pages Router ─────────────────────────────────────────────────────────────
 
 // As in `next build`, a 404 page whose render reported an error fails the build.
+// The 404 page renders on its own at the prerender's not-found endpoint, never
+// through routing, so any marker on that response is the 404 page's own.
 describe("prerender — a 404 page whose render reports an error", () => {
   function createMarkedNotFoundServer(
-    marker: string,
-    rewritten = "0",
+    marker: string | null,
+    status = 404,
   ): {
     server: Server;
     requestedPaths: string[];
@@ -1027,18 +1029,17 @@ describe("prerender — a 404 page whose render reports an error", () => {
     const requestedPaths: string[] = [];
     const server = createServer((req, res) => {
       requestedPaths.push(req.url ?? "");
-      res.statusCode = 404;
+      res.statusCode = status;
       res.setHeader("content-type", "text/html");
-      res.setHeader(VINEXT_PRERENDER_REWRITTEN_HEADER, rewritten);
-      res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, marker);
+      if (marker !== null) res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, marker);
       res.end("<html><body>not found</body></html>");
     });
     return { server, requestedPaths };
   }
 
-  async function prerenderAppNotFound(marker: string) {
+  async function prerenderAppNotFound(marker: string | null, status = 404) {
     const outDir = tmpDir("vinext-prerender-app-404-error-");
-    const { server, requestedPaths } = createMarkedNotFoundServer(marker);
+    const { server, requestedPaths } = createMarkedNotFoundServer(marker, status);
     const port = await listen(server);
     try {
       const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
@@ -1048,10 +1049,12 @@ describe("prerender — a 404 page whose render reports an error", () => {
         rscBundlePath: path.join(outDir, "dist", "server", "index.js"),
         routes: [],
         outDir,
-        config: await resolveNextConfig({}),
+        config: await resolveNextConfig({ basePath: "/docs", trailingSlash: true }),
         _prodServer: { port },
       });
-      expect(requestedPaths).toContain("/__vinext_nonexistent_for_404__");
+      // Requested without the basePath or a trailing slash, the form the
+      // prerender server's secret gate checks.
+      expect(requestedPaths).toEqual([VINEXT_PRERENDER_NOT_FOUND_PATH]);
       return {
         route: findRoute(result.routes, "/404"),
         has404: fs.existsSync(path.join(outDir, "404.html")),
@@ -1062,9 +1065,13 @@ describe("prerender — a 404 page whose render reports an error", () => {
     }
   }
 
-  async function prerenderPagesNotFound(fixture: string, marker: string, rewritten?: string) {
+  async function prerenderPagesNotFound(
+    fixture: string,
+    marker: string | null,
+    options: { status?: number; i18n?: { locales: string[]; defaultLocale: string } } = {},
+  ) {
     const outDir = tmpDir("vinext-prerender-pages-404-error-");
-    const { server, requestedPaths } = createMarkedNotFoundServer(marker, rewritten);
+    const { server, requestedPaths } = createMarkedNotFoundServer(marker, options.status);
     const port = await listen(server);
     try {
       const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
@@ -1075,11 +1082,12 @@ describe("prerender — a 404 page whose render reports an error", () => {
         apiRoutes: [],
         pagesDir: path.join(fixture, "pages"),
         outDir,
-        config: await resolveNextConfig({}),
+        config: await resolveNextConfig(options.i18n ? { i18n: options.i18n } : {}),
         _prodServer: { port },
       });
       return {
         requestedPaths,
+        routes: result.routes.filter((route) => route.route === "/404"),
         route: findRoute(result.routes, "/404"),
         has404: fs.existsSync(path.join(outDir, "404.html")),
       };
@@ -1089,29 +1097,46 @@ describe("prerender — a 404 page whose render reports an error", () => {
     }
   }
 
-  it("fails the App Router's /404", async () => {
-    const failed = await prerenderAppNotFound(VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR);
-    expect(failed.route).toMatchObject({ status: "error", fatal: true });
-    expect(failed.has404).toBe(false);
-
-    // Not for a dynamic page the nonexistent path reached.
-    const page = await prerenderAppNotFound("1");
-    expect(page.route).toMatchObject({ status: "rendered" });
+  it("fails the App Router's /404 on either marker", async () => {
+    for (const marker of [VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR, "1"]) {
+      const failed = await prerenderAppNotFound(marker);
+      expect(failed.route).toMatchObject({
+        status: "error",
+        error: "Error occurred prerendering page",
+        fatal: true,
+      });
+      expect(failed.has404).toBe(false);
+    }
   });
 
-  it("fails the Pages Router's /404", async () => {
-    const failed = await prerenderPagesNotFound(PAGES_FIXTURE, "1");
-    expect(failed.requestedPaths).toContain("/404");
-    expect(failed.route).toMatchObject({ status: "error", fatal: true });
-    expect(failed.has404).toBe(false);
+  it("fails the build when the prerender server refuses the 404 page for its secret", async () => {
+    const refused = await prerenderAppNotFound("1", 403);
+    expect(refused.route).toMatchObject({ status: "error", fatal: true });
+    if (refused.route?.status !== "error") throw new Error("expected /404 to fail");
+    expect(refused.route.error).toContain("prerender secret is missing or stale");
+  });
 
-    // Not for the page a conditional rewrite of `/404` reaches.
-    const rewritten = await prerenderPagesNotFound(PAGES_FIXTURE, "1", "1");
-    expect(rewritten.requestedPaths).toContain("/404");
-    expect(rewritten.route).toBeUndefined();
+  it("keeps a status the App Router's 404 page answers unmarked", async () => {
+    // Unmarked, a 403 or 500 is the page's own answer, not a render error.
+    for (const status of [403, 500]) {
+      const answered = await prerenderAppNotFound(null, status);
+      expect(answered.route).toBeUndefined();
+      expect(answered.has404).toBe(false);
+    }
+    const rendered = await prerenderAppNotFound(null);
+    expect(rendered.route).toMatchObject({ status: "rendered" });
+    expect(rendered.has404).toBe(true);
+  });
 
-    // Without `pages/404`, `_error` renders the nonexistent path, unless it
-    // reached a dynamic page.
+  it("fails the Pages Router's /404 on either marker", async () => {
+    for (const marker of ["1", VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR]) {
+      const failed = await prerenderPagesNotFound(PAGES_FIXTURE, marker);
+      expect(failed.requestedPaths).toEqual([`${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages`]);
+      expect(failed.route).toMatchObject({ status: "error", fatal: true });
+      expect(failed.has404).toBe(false);
+    }
+
+    // Without `pages/404`, `_error` is the 404 page, asked for the same way.
     const errorPageFixture = path.resolve(
       import.meta.dirname,
       "./fixtures/pages-i18n-public-rewrite",
@@ -1120,11 +1145,223 @@ describe("prerender — a 404 page whose render reports an error", () => {
       errorPageFixture,
       VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
     );
-    expect(errorPage.requestedPaths).toContain("/__vinext_nonexistent_for_404__");
+    expect(errorPage.requestedPaths).toEqual([`${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages`]);
     expect(errorPage.route).toMatchObject({ status: "error", fatal: true });
-    const page = await prerenderPagesNotFound(errorPageFixture, "1");
-    expect(page.route).toMatchObject({ status: "rendered" });
+
+    const rendered = await prerenderPagesNotFound(PAGES_FIXTURE, null);
+    expect(rendered.route).toMatchObject({ status: "rendered", router: "pages" });
+    expect(rendered.has404).toBe(true);
   });
+
+  it("asks the Pages Router's 404 endpoint once per locale", async () => {
+    const result = await prerenderPagesNotFound(PAGES_FIXTURE, null, {
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+    });
+    expect(result.requestedPaths).toEqual([
+      `${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages&locale=en`,
+      `${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages&locale=fr`,
+    ]);
+    expect(result.routes).toEqual([
+      expect.objectContaining({ status: "rendered", locale: "en" }),
+      expect.objectContaining({ status: "rendered", locale: "fr", path: "/fr/404" }),
+    ]);
+  });
+});
+
+// Like `next build`, which prerenders `/_not-found` and `/404` on their own,
+// a route that would answer any nonexistent path doesn't become the 404 page.
+describe("prerender — the 404 page is rendered without routing", () => {
+  it("renders the App Router's not-found page beside root dynamic routes", async () => {
+    // Root `app/[id]` and `app/[...path]`, without an `app/not-found`.
+    const fixture = path.resolve(import.meta.dirname, "./fixtures/use-params-app-pages");
+    const rscBundlePath = await buildAppFixture(fixture);
+    const outDir = tmpDir("vinext-prerender-app-direct-404-");
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath,
+        routes: await appRouter(path.join(fixture, "app")),
+        outDir,
+        config: await resolveNextConfig({}),
+      });
+
+      expect(findRoute(result.routes, "/404")).toMatchObject({ status: "rendered" });
+      const html = fs.readFileSync(path.join(outDir, "404.html"), "utf-8");
+      expect(html).toContain("This page could not be found.");
+      expect(html).not.toContain('id="param-id"');
+      expect(html).not.toContain('id="params"');
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it.each([
+    { i18n: undefined, pages: { "404.html": "none" } },
+    {
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      pages: { "404.html": "en", "fr/404.html": "fr" },
+    },
+  ])(
+    "renders the Pages Router's _error beside a root catch-all page (%#)",
+    async ({ i18n, pages }) => {
+      const fixture = path.resolve(import.meta.dirname, "./fixtures/pages-root-dynamic-404");
+      const pagesBundlePath = await buildPagesFixture(fixture, i18n ? { i18n } : undefined);
+      const outDir = tmpDir("vinext-prerender-pages-direct-404-");
+      try {
+        const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+        const { pagesRouter, apiRouter } =
+          await import("../packages/vinext/src/routing/pages-router.js");
+        const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+        const pagesDir = path.join(fixture, "pages");
+        const result = await prerenderPages({
+          mode: "default",
+          pagesBundlePath,
+          routes: await pagesRouter(pagesDir),
+          apiRoutes: await apiRouter(pagesDir),
+          pagesDir,
+          outDir,
+          config: await resolveNextConfig(i18n ? { i18n } : {}),
+        });
+
+        expect(findRoute(result.routes, "/404")).toMatchObject({ status: "rendered" });
+        for (const [file, locale] of Object.entries(pages)) {
+          const html = fs.readFileSync(path.join(outDir, file), "utf-8");
+          expect(html).toContain("custom error page");
+          expect(html).toContain(`<p id="locale">${locale}</p>`);
+          expect(html).not.toContain("dynamic page");
+        }
+      } finally {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  it("doesn't pass the build's prerender secret to the 404 page", async () => {
+    const fixture = path.resolve(import.meta.dirname, "./fixtures/pages-404-request-headers");
+    const pagesBundlePath = await buildPagesFixture(fixture);
+    const outDir = tmpDir("vinext-prerender-pages-direct-404-secret-");
+    try {
+      const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+      const { pagesRouter, apiRouter } =
+        await import("../packages/vinext/src/routing/pages-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const pagesDir = path.join(fixture, "pages");
+      const result = await prerenderPages({
+        mode: "default",
+        pagesBundlePath,
+        routes: await pagesRouter(pagesDir),
+        apiRoutes: await apiRouter(pagesDir),
+        pagesDir,
+        outDir,
+        config: await resolveNextConfig({}),
+      });
+
+      expect(findRoute(result.routes, "/404")).toMatchObject({ status: "rendered" });
+      const html = fs.readFileSync(path.join(outDir, "404.html"), "utf-8");
+      expect(html).toContain('<p id="secret">none</p>');
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("fails the build on a 404 page the prerender server refuses to render", async () => {
+    const fixture = path.resolve(import.meta.dirname, "./fixtures/pages-root-dynamic-404");
+    const pagesBundlePath = await buildPagesFixture(fixture);
+    // A build without its prerender secret, which the endpoint answers with 403.
+    fs.rmSync(path.join(path.dirname(pagesBundlePath), "vinext-server.json"));
+    const outDir = tmpDir("vinext-prerender-pages-direct-404-refused-");
+    try {
+      const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+      const { pagesRouter, apiRouter } =
+        await import("../packages/vinext/src/routing/pages-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const pagesDir = path.join(fixture, "pages");
+      const result = await prerenderPages({
+        mode: "default",
+        pagesBundlePath,
+        routes: await pagesRouter(pagesDir),
+        apiRoutes: await apiRouter(pagesDir),
+        pagesDir,
+        outDir,
+        config: await resolveNextConfig({}),
+      });
+
+      expect(findRoute(result.routes, "/404")).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("prerender secret is missing or stale"),
+        fatal: true,
+      });
+      expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it.each([
+    ["a pages/404 that throws, rendered without routing", "pages-throwing-404"],
+    ["a 404 page the server fails before rendering", "pages-failing-server-init"],
+  ])(
+    "fails the build on %s",
+    async (_name, fixtureName) => {
+      const fixture = path.resolve(import.meta.dirname, "./fixtures", fixtureName);
+      const pagesBundlePath = await buildPagesFixture(fixture);
+      const outDir = tmpDir("vinext-prerender-pages-direct-404-error-");
+      try {
+        const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+        const { pagesRouter, apiRouter } =
+          await import("../packages/vinext/src/routing/pages-router.js");
+        const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+        const pagesDir = path.join(fixture, "pages");
+        const result = await prerenderPages({
+          mode: "default",
+          pagesBundlePath,
+          routes: await pagesRouter(pagesDir),
+          apiRoutes: await apiRouter(pagesDir),
+          pagesDir,
+          outDir,
+          config: await resolveNextConfig({}),
+        });
+
+        expect(findRoute(result.routes, "/404")).toMatchObject({ status: "error", fatal: true });
+        expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+      } finally {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  it("doesn't fail the build on a throwing 404 page an _app with getInitialProps makes dynamic", async () => {
+    const fixture = path.resolve(import.meta.dirname, "./fixtures/pages-dynamic-throwing-404");
+    const pagesBundlePath = await buildPagesFixture(fixture);
+    const outDir = tmpDir("vinext-prerender-pages-dynamic-404-");
+    try {
+      const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+      const { pagesRouter, apiRouter } =
+        await import("../packages/vinext/src/routing/pages-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const pagesDir = path.join(fixture, "pages");
+      const result = await prerenderPages({
+        mode: "default",
+        pagesBundlePath,
+        routes: await pagesRouter(pagesDir),
+        apiRoutes: await apiRouter(pagesDir),
+        pagesDir,
+        outDir,
+        config: await resolveNextConfig({}),
+      });
+
+      expect(findRoute(result.routes, "/404")).toBeUndefined();
+      expect(result.routes.filter((route) => route.status === "error")).toEqual([]);
+      expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("prerenderPages — basePath export", () => {
@@ -3617,7 +3854,7 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
         res.end(JSON.stringify(staticParamsFor(url.searchParams.get("pattern"))));
         return;
       }
-      if (url.pathname === "/__vinext_nonexistent_for_404__") {
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
         res.statusCode = 404;
         res.end("<html><body>not found</body></html>");
         return;

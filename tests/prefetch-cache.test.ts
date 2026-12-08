@@ -4125,7 +4125,12 @@ describe("static-shell prefetch", () => {
       dynamicStaleTime: "ignore",
       staticShell: true,
     });
-    expect(resolveAutoAppRoutePrefetch("/loading?q=1").staticShell).toBeUndefined();
+    // Like Next.js's static prefetch, the shell never renders search params,
+    // so an href with a query string gets it too.
+    expect(resolveAutoAppRoutePrefetch("/loading?q=1")).toMatchObject({
+      cacheForNavigation: false,
+      staticShell: true,
+    });
     vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
     expect(resolveAutoAppRoutePrefetch("/loading")).toMatchObject({ cacheForNavigation: false });
     expect(resolveAutoAppRoutePrefetch("/loading").staticShell).toBeUndefined();
@@ -4162,7 +4167,11 @@ describe("static-shell prefetch", () => {
       cacheForNavigation: false,
       staticShell: true,
     });
-    expect(resolveAutoAppRoutePrefetch("/test?q=1").staticShell).toBeUndefined();
+    expect(resolveAutoAppRoutePrefetch("/test?q=1")).toMatchObject({
+      cacheForNavigation: false,
+      staticShell: true,
+    });
+    expect(resolveAutoAppRoutePrefetch("/test?q=1").prefetchesAtRuntime).toBeUndefined();
     expect(resolveAutoAppRoutePrefetch("/runtime?q=1", "/feed").staticShell).toBeUndefined();
   });
 
@@ -4587,14 +4596,14 @@ describe("static-shell prefetch", () => {
   });
 
   describe("vary params", () => {
-    function setUpShopRoute(): void {
+    function setUpShopRoute({ isRuntime = true }: { isRuntime?: boolean } = {}): void {
       vi.stubEnv("NODE_ENV", "production");
       vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
       (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
         {
           canPrefetchLoadingShell: false,
           // A runtime prefetch reads search params, so it's asked for with them.
-          instant: "runtime",
+          ...(isRuntime ? { instant: "runtime" } : {}),
           isDynamic: true,
           patternParts: ["shop", ":category", ":item"],
         },
@@ -4733,6 +4742,119 @@ describe("static-shell prefetch", () => {
       // Its tree keeps the segment values of its own path.
       await prefetch("/shop/electronics/tablet", fetch, 2);
       expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    function holdShellFetch(fetch: ReturnType<typeof mockShellFetch>): () => void {
+      const respond = fetch.getMockImplementation()!;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      fetch.mockImplementation(async (input, init) => {
+        await held;
+        return respond(input, init);
+      });
+      return release;
+    }
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
+    // Its segment cache keys a pending static prefetch without its search
+    // string, so links to two query strings shown together share one request.
+    it("waits on another query string's pending shell instead of fetching its own", async () => {
+      setUpShopRoute({ isRuntime: false });
+      const fetch = mockShellFetch();
+      const release = holdShellFetch(fetch);
+
+      appRouterInstance.prefetch("/shop/electronics/phone?q=a");
+      appRouterInstance.prefetch("/shop/electronics/phone?q=b");
+      await waitForPrefetchSetup(() => fetch.mock.calls.length > 0);
+      await settlePrefetchSetup();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      release();
+      await waitForPrefetchSetup(
+        () => findEntry("/shop/electronics/phone?q=b")?.outcome === "cache-seeded",
+      );
+      expect(findEntry("/shop/electronics/phone?q=a")?.outcome).toBe("cache-seeded");
+      expect(findEntry("/shop/electronics/phone?q=b")?.snapshot?.renderedPathAndSearch).toBe(
+        "/shop/electronics/phone?q=b",
+      );
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops a wait on another query string's pending shell that a refresh cancelled", async () => {
+      setUpShopRoute({ isRuntime: false });
+      const fetch = mockShellFetch();
+      const release = holdShellFetch(fetch);
+
+      const onInvalidate = vi.fn();
+      appRouterInstance.prefetch("/shop/electronics/phone?q=a");
+      appRouterInstance.prefetch("/shop/electronics/phone?q=b", { onInvalidate });
+      await waitForPrefetchSetup(() => fetch.mock.calls.length > 0);
+      await settlePrefetchSetup();
+      // router.refresh() invalidates the cache while the shell is held, which
+      // notifies the waiting prefetch as it would its own.
+      invalidatePrefetchCache({ pingVisibleLinks: false });
+      expect(onInvalidate).toHaveBeenCalledTimes(1);
+      release();
+      await settlePrefetchSetup();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(findEntry("/shop/electronics/phone?q=b")).toBeUndefined();
+      expect(onInvalidate).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't wait on another query string's pending runtime prefetch", async () => {
+      setUpShopRoute();
+      const fetch = mockShellFetch();
+      const release = holdShellFetch(fetch);
+
+      // A runtime prefetch renders the request's search params.
+      appRouterInstance.prefetch("/shop/electronics/phone?q=a");
+      appRouterInstance.prefetch("/shop/electronics/phone?q=b");
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      release();
+    });
+
+    // Ported from Next.js: test/e2e/app-dir/segment-cache/prefetch-static-shell
+    // An App Shell prefetch attempts a static request first, and sends the
+    // runtime shell request only when the static response reports a hole for
+    // request data. Later prefetches of the route go straight to it.
+    it("follows a static App Shell that needs a runtime request with a runtime one", async () => {
+      setUpShopRoute({ isRuntime: false });
+      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
+      const fetch = mockShellFetch();
+      const respond = fetch.getMockImplementation()!;
+      const kinds: (string | null)[] = [];
+      fetch.mockImplementation(async (input, init) => {
+        const kind = new Headers(init?.headers).get("Next-Router-Prefetch");
+        kinds.push(kind);
+        const response = await respond(input, init);
+        if (kind === "1") response.headers.set("X-Vinext-Needs-Runtime-Request", "1");
+        return response;
+      });
+
+      await prefetch("/shop/electronics/phone", fetch, 2);
+      expect(kinds).toEqual(["1", "3"]);
+      const entry = findEntry("/shop/electronics/phone");
+      expect(entry?.prefetchKind).toBe("static-shell");
+      expect(entry?.stage).toBe("shell");
+
+      // The route's hint is learned: no static attempt for another URL.
+      await prefetch("/shop/clothing/shirt", fetch, 3);
+      expect(kinds).toEqual(["1", "3", "3"]);
+    });
+
+    it("keeps a static App Shell that needs no runtime request", async () => {
+      setUpShopRoute({ isRuntime: false });
+      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
+      const fetch = mockShellFetch();
+
+      await prefetch("/shop/electronics/phone", fetch, 1);
+      await prefetch("/shop/clothing/shirt", fetch, 2);
+      expect(
+        fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get("Next-Router-Prefetch")),
+      ).toEqual(["1", "1"]);
     });
 
     it("hands a superseded pending prefetch's invalidation subscribers to the reused shell", async () => {

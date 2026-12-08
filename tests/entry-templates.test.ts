@@ -181,6 +181,9 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
   ): Map<string, Picked> => new Map(Array.from(map, ([key, value]) => [key, pick(value)]));
   const pickInterception = (interception: RouteManifestInterception) => ({
     id: interception.id,
+    ...(interception.sourcePagePath === undefined
+      ? {}
+      : { sourcePagePath: interception.sourcePagePath }),
     sourcePatternParts: interception.sourcePatternParts,
     targetPatternParts: interception.targetPatternParts,
     slotId: interception.slotId,
@@ -231,6 +234,74 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
 // ── App Router manifest construction ─────────────────────────────────
 
 describe("App Router generated manifest construction", () => {
+  // Ported from cloudflare/vinext#2935 (@james-elicx).
+  it("isolates edge route modules with an edge runtime module graph", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-route-runtime-"));
+    const rootLayout = path.join(root, "app/layout.tsx");
+    const rootNotFound = path.join(root, "app/not-found.tsx");
+    const edgeLayout = path.join(root, "app/edge/layout.tsx");
+    const sharedPage = path.join(root, "app/shared/page.tsx");
+    fs.mkdirSync(path.dirname(edgeLayout), { recursive: true });
+    fs.mkdirSync(path.dirname(sharedPage), { recursive: true });
+    fs.writeFileSync(
+      rootLayout,
+      `export default function Layout({ children }) { return children }`,
+    );
+    fs.writeFileSync(rootNotFound, `export default function NotFound() { return null }`);
+    fs.writeFileSync(
+      edgeLayout,
+      `export const runtime = "edge"; export { default } from "../layout"`,
+    );
+    fs.writeFileSync(
+      sharedPage,
+      `export default function Page() { return process.env.NEXT_RUNTIME }`,
+    );
+
+    const base = minimalAppRoutes[0]!;
+    try {
+      const manifest = buildAppRscManifestCode({
+        routes: [
+          {
+            ...base,
+            pattern: "/node",
+            pagePath: sharedPage,
+            layouts: [rootLayout],
+            notFoundPath: rootNotFound,
+            notFoundPaths: [rootNotFound],
+          },
+          {
+            ...base,
+            pattern: "/edge",
+            pagePath: sharedPage,
+            layouts: [rootLayout, edgeLayout],
+            layoutErrorPaths: [null, null],
+            notFoundPath: rootNotFound,
+            notFoundPaths: [rootNotFound, null],
+            forbiddenPaths: [null, null],
+            unauthorizedPaths: [null, null],
+            layoutTreePositions: [0, 1],
+          },
+        ],
+      });
+      const imports = manifest.imports.join("\n");
+      expect(imports).toContain(`import(${JSON.stringify(sharedPage)})`);
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${sharedPage}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${edgeLayout}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${rootLayout}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${rootNotFound}?__vinext_app_runtime=edge`)})`,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("registers the host React instance before the App Router browser runtime", () => {
     const code = generateBrowserEntry();
     const reactBootstrapIndex = code.indexOf("react-instance-bootstrap");
@@ -297,9 +368,16 @@ describe("App Router generated manifest construction", () => {
   });
 
   it("embeds i18n locales used by hybrid App and Pages route ownership", () => {
-    const code = generateBrowserEntry([], [], undefined, ["en", "fr"]);
+    const code = generateBrowserEntry([], [], undefined, {
+      locales: ["en", "fr"],
+      defaultLocale: "en",
+      domains: [{ domain: "example.fr", defaultLocale: "fr", locales: ["fr"], http: true }],
+    });
 
     expect(code).toContain('window.__VINEXT_LOCALES__ = ["en","fr"]');
+    expect(code).toContain(
+      'window.__VINEXT_CONFIG_DEFAULT_LOCALE__ = {"defaultLocale":"en","domains":[{"domain":"example.fr","defaultLocale":"fr","http":true}]}',
+    );
   });
 
   it("embeds the Link auto-prefetch route manifest in the browser entry", () => {
@@ -1140,6 +1218,9 @@ describe("App Router generated manifest construction", () => {
         "layout:/(protected)/admin",
       ]);
       expect(decoded.segmentGraph.interceptionsBySlotId.size).toBe(1);
+      expect([...decoded.segmentGraph.interceptions.values()][0]?.sourcePagePath).toBe(
+        "/feed/@modal/(..)photos/[photoId]",
+      );
       expect(generateBrowserRouteManifestModule(null)).toBe("export default null;");
 
       // A route id that is not `route:` plus its pattern travels explicitly.
@@ -3045,6 +3126,13 @@ describe("App Router entry templates", () => {
     }
   });
 
+  it("generateRscEntry passes the ISR cache's shell reads to App page dispatch", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+
+    expect(code).toContain("isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),");
+    expect(code).toContain("isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),");
+  });
+
   it("generateRscEntry delegates App Router request handling to the typed helper", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
@@ -3258,8 +3346,15 @@ describe("App Router entry templates", () => {
     expect(routeCode.indexOf("app-route-request-built-ins.js")).toBeLessThan(
       routeCode.indexOf("/tmp/test/app/api/route.ts"),
     );
-    expect(code).toContain('const __loadAppRouteHandlerDispatch = () => import("');
-    expect(code).toContain('const __loadAppServerActionExecution = () => import("');
+    // Loaders are memoized so a hot route does not re-run module resolution on
+    // every request (cloudflare/vinext#2663).
+    expect(code).toContain(
+      'const __loadAppRouteHandlerDispatch = __memoizeModuleLoader(() => import("',
+    );
+    expect(code).toContain(
+      'const __loadAppServerActionExecution = __memoizeModuleLoader(() => import("',
+    );
+    expect(code).toContain("/utils/memoize-module-loader.js");
     expect(code).toContain("/server/app-server-action-execution.js");
     expect(code).toContain("/server/app-action-forwarding.js");
     expect(code).not.toContain('import("vinext/internal/server/');
@@ -3271,10 +3366,27 @@ describe("App Router entry templates", () => {
     );
   });
 
+  it("generateRscEntry memoizes the SSR entry load in production builds only", () => {
+    // Ported from cloudflare/vinext#2663. The SSR entry bundles user code, so
+    // dev must keep the module runner's re-import for HMR; production memoizes it.
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+
+    expect(code).toContain(
+      'const __loadSsrModuleInProduction = __memoizeModuleLoader(() =>\n  import.meta.viteRsc.loadModule("ssr", "index"),\n);',
+    );
+    expect(code).toContain(
+      'if (!import.meta.env.PROD) return import.meta.viteRsc.loadModule("ssr", "index");',
+    );
+    expect(code).toContain("return __loadSsrModule();");
+    expect(code).not.toMatch(/return import\.meta\.viteRsc\.loadModule\("ssr", "index"\);\n\s+\},/);
+  });
+
   it("generateRscEntry delegates action forwarding to the typed runtime", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain("const __loadAppActionForwarding = () => import(");
+    expect(code).toContain(
+      "const __loadAppActionForwarding = __memoizeModuleLoader(() => import(",
+    );
     expect(code).toContain("forwardServerActionIfNeeded: __forwardServerActionIfNeeded");
     expect(code).toContain("await __forwardServerActionIfNeeded({");
     expect(code).toContain(
@@ -3293,6 +3405,21 @@ describe("App Router entry templates", () => {
 
     expect(code).toContain("function __VINEXT_ACTION_OWNERS() { return null; }");
     expect(code).not.toContain("virtual:vinext-action-owner-manifest");
+  });
+
+  // Ported from cloudflare/vinext#2935 (@james-elicx).
+  it("maps canonical client action ids to the matched edge route runtime", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      serverActionRuntimeMap: { "canonical-reference": "edge-reference" },
+    });
+
+    expect(code).toContain(
+      'const __serverActionRuntimeMap = {"canonical-reference":"edge-reference"}',
+    );
+    expect(code).toContain(
+      "__resolveServerActionRuntimeId(\n            actionReferenceId,\n            __actionIsEdgeRuntime,",
+    );
+    expect(code).toContain("__serverActionRuntimeMap,\n            import.meta.env.DEV,");
   });
 
   it("generateRscEntry omits server action imports when no server references were found", () => {

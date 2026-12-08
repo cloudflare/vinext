@@ -30,7 +30,8 @@ import { isrCacheControl, type IsrWritePolicy } from "./isr-cache.js";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
-import { createNonceAttribute, escapeHtmlAttr } from "./html.js";
+import { createNonceAttribute, createPagesFontPreloadTag, escapeHtmlAttr } from "./html.js";
+import type { FontPreload } from "vinext/shims/font-utils";
 import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
 import { reportRequestError } from "./instrumentation.js";
 import {
@@ -38,7 +39,6 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
-import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
@@ -64,7 +64,7 @@ import {
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
-import { isPageNotModified } from "./http-conditional.js";
+import { generateETag, generatesETags, isPageNotModified } from "./http-conditional.js";
 import { logRequestError } from "./request-error-log.js";
 import { DEFERRED_PAGES_DYNAMIC_IDS, fillPagesDynamicIds } from "./pages-dynamic-ids.js";
 import {
@@ -88,15 +88,6 @@ export function isPagesStreamingBot(userAgent: string): boolean {
   return isBotUserAgent(userAgent);
 }
 
-// ---------------------------------------------------------------------------
-// ETag generation — FNV-1a 52-bit, matching Next.js's generateETag() in
-// packages/next/src/server/lib/etag.ts. Both produce a strong ETag (no W/
-// prefix) when weak=false, which is the default Next.js uses at runtime.
-// ---------------------------------------------------------------------------
-
-export function generatePagesETag(payload: string): string {
-  return '"' + fnv1a52(payload).toString(36) + payload.length.toString(36) + '"';
-}
 
 /**
  * Whether a render answers a matching If-None-Match with a 304. Next.js stores
@@ -131,10 +122,7 @@ export function applyPagesPrerenderRevalidateHeader(
   }
 }
 
-type PagesFontPreload = {
-  href: string;
-  type: string;
-};
+type PagesFontPreload = FontPreload;
 
 /**
  * The `__NEXT_DATA__` fields beyond the always-present core that the Pages
@@ -308,7 +296,7 @@ function buildPagesFontHeadHtml(
   for (const preload of fontPreloads) {
     // Font files are content-hashed immutable assets. Keep the preload URL
     // byte-identical to the @font-face source so the browser consumes it.
-    html += `<link rel="preload"${nonceAttr} href="${escapeHtmlAttr(preload.href)}" as="font" type="${escapeHtmlAttr(preload.type)}" crossorigin="anonymous" />\n  `;
+    html += createPagesFontPreloadTag(preload, nonceAttr);
   }
 
   if (fontStyles.length > 0) {
@@ -972,9 +960,12 @@ export async function renderPagesPageResponse(
   // setup above so bot responses still carry the correct cache semantics.
   if (options.userAgent && isPagesStreamingBot(options.userAgent)) {
     const fullHtml = await readStreamAsText(compositeStream);
-    const etag = generatePagesETag(fullHtml);
-    responseHeaders.set("ETag", etag);
+    // With `generateEtags: false`, Next.js sends the page without an ETag and
+    // never answers it with a 304 (server/send-payload.ts).
+    const etag = generatesETags() ? generateETag(fullHtml) : null;
+    if (etag) responseHeaders.set("ETag", etag);
     if (
+      etag &&
       isPageNotModified(
         {
           cacheControl: options.requestCacheControl,
@@ -990,7 +981,9 @@ export async function renderPagesPageResponse(
         headers: responseHeaders,
       });
     }
-    return new Response(fullHtml, {
+    // A null-body status can't carry the HTML.
+    const hasBody = finalStatus !== 204 && finalStatus !== 205 && finalStatus !== 304;
+    return new Response(hasBody ? fullHtml : null, {
       status: finalStatus,
       headers: responseHeaders,
     });

@@ -5,6 +5,7 @@ import { hasTrailingComma } from "../utils/has-trailing-comma.js";
 import { relativeToRoot, relativeWithinRoot, tryRealpathSync } from "../build/ssr-manifest.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { withoutAppRouteRuntime } from "./app-route-runtime.js";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -622,8 +623,11 @@ export async function transformNextDynamicPreloadMetadata(
 
 // JS, TS and compiled MDX modules. Allows Vite's dev `?v=` version query,
 // which the browser environment adds to node_modules files it serves without
-// pre-bundling, but no other query (`?raw`, `?url`, `?worker`).
-const TRANSFORMED_MODULE_ID = /\.(?:[cm]?[jt]sx?|mdx)(?:\?v=[\w-]+)?$/;
+// pre-bundling, and vinext's runtime qualifier on an Edge route's own module
+// copy (cloudflare/vinext#2935, plugins/app-route-runtime.ts), but no other
+// query (`?raw`, `?url`, `?worker`).
+const TRANSFORMED_MODULE_ID =
+  /\.(?:[cm]?[jt]sx?|mdx)(?:\?v=[\w-]+|\?(?:[^#]+&)?__vinext_app_runtime=(?:edge|nodejs)(?:&[^#]*)?)?$/;
 
 export function createDynamicPreloadMetadataPlugin(
   getTranspiledPackages: () => readonly string[],
@@ -660,7 +664,8 @@ export function createDynamicPreloadMetadataPlugin(
 
         const result = await transformNextDynamicPreloadMetadata(
           code,
-          id,
+          // The preload keys name the source module, whichever copy loads it.
+          withoutAppRouteRuntime(id),
           root,
           async (specifier, importer) => {
             // Honor the `importer` from ResolveDynamicImport rather than closing

@@ -6,6 +6,7 @@ import {
   type MiddlewareResult,
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
+import type { NextRewrite } from "../packages/vinext/src/config/next-config.js";
 import {
   MIDDLEWARE_SKIP_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
@@ -1643,6 +1644,112 @@ describe("beforeFiles rewrites", () => {
     expect(matchPageRoute).toHaveBeenCalledWith("/to", expect.any(Request));
     expect(matchPageRoute).not.toHaveBeenCalledWith("/to#section", expect.any(Request));
   });
+
+  // Next.js inserts the default locale into the request pathname only; later
+  // rules match a config rewrite's destination as-is (resolve-routes.ts).
+  describe("i18n rewrite chains", () => {
+    const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+    const localized = (rewrites: NextRewrite[]) =>
+      applyLocaleToRoutes<NextRewrite>(rewrites, i18nConfig, "rewrite");
+
+    async function renderedUrlFor(
+      pathname: string,
+      configRewrites: PagesPipelineDeps["configRewrites"],
+      overrides?: Partial<PagesPipelineDeps>,
+    ) {
+      const renderPage = makeRenderPage(200);
+      await runPagesRequest(
+        makeRequest(pathname),
+        baseDeps({ i18nConfig, configRewrites, renderPage, ...overrides }),
+      );
+      return renderPage.mock.calls[0]?.[1];
+    }
+
+    it.each([
+      ["beforeFiles", "beforeFiles"],
+      ["beforeFiles", "afterFiles"],
+      ["afterFiles", "afterFiles"],
+    ] as const)(
+      "does not continue a %s locale:false destination through a later %s ordinary rule",
+      async (firstPhase, secondPhase) => {
+        const configRewrites: PagesPipelineDeps["configRewrites"] = {
+          beforeFiles: [],
+          afterFiles: [],
+          fallback: [],
+        };
+        configRewrites[firstPhase].push({
+          source: "/en/start",
+          destination: "/middle",
+          locale: false,
+        });
+        configRewrites[secondPhase].push(
+          ...localized([{ source: "/middle", destination: "/final" }]),
+        );
+
+        expect(await renderedUrlFor("/start", configRewrites)).toBe("/middle");
+      },
+    );
+
+    it("does not continue a fallback locale:false destination through a later ordinary rule", async () => {
+      expect(
+        await renderedUrlFor(
+          "/start",
+          {
+            beforeFiles: [],
+            afterFiles: [],
+            fallback: [
+              { source: "/en/start", destination: "/middle", locale: false },
+              ...localized([{ source: "/middle", destination: "/final" }]),
+            ],
+          },
+          { isDataReq: true, isDataRequest: true },
+        ),
+      ).toBe("/middle");
+    });
+
+    it("continues a locale:false chain through the unprefixed destination", async () => {
+      expect(
+        await renderedUrlFor("/start", {
+          beforeFiles: [
+            { source: "/en/start", destination: "/middle", locale: false },
+            { source: "/middle", destination: "/final", locale: false },
+          ],
+          afterFiles: [],
+          fallback: [],
+        }),
+      ).toBe("/final");
+    });
+
+    it("continues a chain through locale-prefixed destinations", async () => {
+      expect(
+        await renderedUrlFor("/start", {
+          beforeFiles: localized([
+            { source: "/start", destination: "/middle" },
+            { source: "/middle", destination: "/final" },
+          ]),
+          afterFiles: [],
+          fallback: [],
+        }),
+      ).toBe("/en/final");
+    });
+
+    it("still inserts the default locale into a middleware rewrite target", async () => {
+      expect(
+        await renderedUrlFor(
+          "/start",
+          {
+            beforeFiles: localized([{ source: "/middle", destination: "/final" }]),
+            afterFiles: [],
+            fallback: [],
+          },
+          {
+            hasMiddleware: true,
+            runMiddleware: makeMiddleware({ continue: true, rewriteUrl: "/middle" }),
+          },
+        ),
+      ).toBe("/en/final");
+    });
+  });
 });
 
 // 10. Out-of-basePath reject when basePath: "/base" and hadBasePath: false and no configRewrite fired
@@ -1659,6 +1766,100 @@ describe("out-of-basePath rejection", () => {
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
     expect(result.response.status).toBe(404);
+  });
+
+  // Next.js test/e2e/basepath/basepath.test.ts: "should add header without
+  // basePath when set to false" (the path is a 404 outside basePath).
+  it("keeps middleware and basePath: false config headers on the 404", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/add-header-no-basepath"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ responseHeaders: new Headers({ "x-mw": "ran" }) }),
+        configHeaders: [
+          {
+            source: "/add-header-no-basepath",
+            basePath: false,
+            headers: [{ key: "x-hello", value: "world" }],
+          },
+          { source: "/add-header-no-basepath", headers: [{ key: "x-inside", value: "yes" }] },
+        ],
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(result.response.headers.get("x-mw")).toBe("ran");
+    expect(result.response.headers.get("x-hello")).toBe("world");
+    expect(result.response.headers.get("x-inside")).toBeNull();
+  });
+
+  it("applies the middleware status to the 404 outside basePath", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ status: 403 }),
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(403);
+  });
+
+  it("applies the middleware status to a missing build asset outside basePath", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/_next/static/missing.js"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ status: 403 }),
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(403);
+  });
+
+  it("allows requests outside basePath when middleware rewrites them", async () => {
+    const renderPage = makeRenderPage(200);
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ rewriteUrl: "/inside" }),
+        renderPage,
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(200);
+    expect(renderPage).toHaveBeenCalledWith(
+      expect.any(Request),
+      "/inside",
+      undefined,
+      expect.any(Headers),
+      [],
+    );
+  });
+
+  it("redirects trailing slashes outside basePath without adding it", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/outside/"),
+      baseDeps({ basePath: "/base", hadBasePath: false }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(308);
+    expect(result.response.headers.get("location")).toBe("/outside");
   });
 
   // Next.js rejects this config when it loads it. At runtime, the destination
@@ -1911,6 +2112,50 @@ describe("API routes", () => {
     expect(result.type).toBe("response");
     expect(handleApi).toHaveBeenCalledOnce();
     expect(proxyExternal).not.toHaveBeenCalled();
+  });
+
+  it("sends middleware Set-Cookie without the internal x-middleware-set-cookie copy", async () => {
+    const renderPage = vi.fn(
+      async (
+        _req: Request,
+        _url: string,
+        _opts: PagesRenderOptions | undefined,
+        staged?: Headers,
+      ) => {
+        // The staged record keeps the internal copy: the response stage reads
+        // it to skip a shared cache entry (pages-response-stage.ts). Only the
+        // client response drops it.
+        expect(staged?.get("x-middleware-set-cookie")).toBe("session=1; Path=/");
+        expect(staged?.get("set-cookie")).toBe("session=1; Path=/");
+        return new Response("page", {
+          headers: [
+            ["content-type", "text/html"],
+            ["set-cookie", "page=1; Path=/"],
+            ["x-middleware-set-cookie", "page=1; Path=/"],
+          ],
+        });
+      },
+    );
+    const result = await runPagesRequest(
+      makeRequest("/page"),
+      baseDeps({
+        renderPage,
+        runMiddleware: makeMiddleware({
+          responseHeaders: [
+            ["set-cookie", "session=1; Path=/"],
+            ["x-middleware-set-cookie", "session=1; Path=/"],
+            ["x-from-middleware", "1"],
+          ],
+        }),
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.headers.get("x-middleware-set-cookie")).toBeNull();
+    expect(result.response.headers.getSetCookie()).toEqual(["session=1; Path=/", "page=1; Path=/"]);
+    expect(result.response.headers.get("x-from-middleware")).toBe("1");
+    expect(await result.response.text()).toBe("page");
   });
 
   it("tags page renders with a text/html content-type default", async () => {
@@ -3620,5 +3865,107 @@ describe("wrapMiddlewareWithBasePath", () => {
     const wrapped = wrapMiddlewareWithBasePath(runMiddleware, "/root", true);
     await wrapped(makeRequest("/"), null, { isDataRequest: false });
     expect(runMiddleware.mock.calls[0][0].url).toBe("http://localhost/root");
+  });
+});
+
+// Next.js's processRoutes (load-custom-routes.ts) keeps only the localized
+// variants of an i18n redirect/rewrite (`/${defaultLocale}` redirects plus
+// `/:nextInternalLocale(...)`), never the unprefixed source, and resolve-routes
+// matches them against the default-locale-prefixed pathname.
+describe("i18n config rule locale variants", () => {
+  const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+  const pageDeps = (overrides: Partial<PagesPipelineDeps>) =>
+    baseDeps({
+      i18nConfig,
+      matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern: "/page" } }),
+      renderPage: makeRenderPage(200, "page"),
+      ...overrides,
+    });
+
+  it.each([
+    ["/:path((?!api).*)", "/moved/:path", "/api/x", null],
+    ["/:path((?!api).*)", "/moved/:path", "/fr/api/x", null],
+    ["/:path((?!api).*)", "/moved/:path", "/about", "/moved/about"],
+    ["/:path((?!api).*)", "/moved/:path", "/fr/about", "/fr/moved/about"],
+    ["/((?!api).*)", "/moved", "/api/x", null],
+    ["/((?!api).*)", "/moved", "/fr/api/x", null],
+    ["/((?!api).*)", "/moved", "/about", "/moved"],
+    ["/((?!api).*)", "/moved", "/fr/about", "/fr/moved"],
+    ["/", "/home", "/", "/home"],
+    ["/", "/home", "/fr", "/fr/home"],
+  ])("redirect %s -> %s handles %s once", async (source, destination, pathname, location) => {
+    const configRedirects = applyLocaleToRoutes(
+      [{ source, destination, permanent: false }],
+      i18nConfig,
+      "redirect",
+    );
+    const result = await runPagesRequest(makeRequest(pathname), pageDeps({ configRedirects }));
+
+    // Unredirected `/api` paths continue to API routing.
+    const response = result.type === "response" ? result.response : null;
+    expect(response?.headers.get("location") ?? null).toBe(location);
+    if (location) expect(response?.status).toBe(307);
+    else expect(result.type).toBe(pathname.includes("/api/") ? "api" : "response");
+  });
+
+  it.each([
+    ["/api/x", "/api/x"],
+    // The API lookup URL drops the locale prefix.
+    ["/fr/api/x", "/api/x"],
+    ["/about", "/en/rewritten/about"],
+    ["/fr/about", "/fr/rewritten/about"],
+  ])("lookahead rewrite resolves %s to %s", async (pathname, resolvedUrl) => {
+    const beforeFiles = applyLocaleToRoutes(
+      [{ source: "/:path((?!api).*)", destination: "/rewritten/:path" }],
+      i18nConfig,
+      "rewrite",
+    );
+    const result = await runPagesRequest(
+      makeRequest(pathname),
+      baseDeps({
+        i18nConfig,
+        configRewrites: { beforeFiles, afterFiles: [], fallback: [] },
+      }),
+    );
+
+    if (result.type === "api") expect(result.apiUrl).toBe(resolvedUrl);
+    else if (result.type === "render") expect(result.resolvedUrl).toBe(resolvedUrl);
+    else throw new Error(`unexpected ${result.type} result`);
+  });
+
+  it("keeps /_next paths away from a localized catch-all rewrite", async () => {
+    const afterFiles = applyLocaleToRoutes(
+      [{ source: "/:path*", destination: "/catch/:path*" }],
+      i18nConfig,
+      "rewrite",
+    );
+    const result = await runPagesRequest(
+      makeRequest("/_next/static/x.js"),
+      pageDeps({
+        matchPageRoute: () => null,
+        renderPage: makeRenderPage(404, "custom page"),
+        configRewrites: { beforeFiles: [], afterFiles, fallback: [] },
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(await result.response.text()).toBe("Not Found");
+  });
+
+  it.each([
+    ["/legacy", "/new"],
+    ["/en/legacy", "/new"],
+    ["/fr/legacy", null],
+  ])("matches a locale:false /en source for %s", async (pathname, location) => {
+    const configRedirects = applyLocaleToRoutes(
+      [{ source: "/en/legacy", destination: "/new", permanent: false, locale: false }],
+      i18nConfig,
+      "redirect",
+    );
+    const result = await runPagesRequest(makeRequest(pathname), pageDeps({ configRedirects }));
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.headers.get("location")).toBe(location);
   });
 });

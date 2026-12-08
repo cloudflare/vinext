@@ -18,6 +18,7 @@
 
 import path from "pathslash";
 import fs from "node:fs";
+import { escapePathDelimiters } from "../utils/escape-path-delimiters.js";
 import os from "node:os";
 import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
@@ -65,8 +66,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -113,7 +113,6 @@ import {
   validateParamMatchingParams,
   type ParamMatching,
 } from "../server/app-param-matching.js";
-import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
 import {
   readPrerenderCacheLifeHeader,
@@ -174,6 +173,25 @@ const PRERENDER_RENDER_ERROR_MESSAGE = "Error occurred prerendering page";
 
 function prerenderRenderErrorResult(route: string): PrerenderRouteResult {
   return { route, status: "error", error: PRERENDER_RENDER_ERROR_MESSAGE, fatal: true };
+}
+
+// The 404 page rendered without routing failed, or the prerender server's
+// secret gate refused to render it with a 403 marked `1`; the page's own
+// errors are marked `not-found`.
+function notFoundRenderErrorResult(response: Response): PrerenderRouteResult {
+  if (
+    response.status !== 403 ||
+    response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== "1"
+  ) {
+    return prerenderRenderErrorResult("/404");
+  }
+  return {
+    route: "/404",
+    status: "error",
+    error:
+      "The prerender server refused to render the 404 page. Its prerender secret is missing or stale; run `vite build` to regenerate it.",
+    fatal: true,
+  };
 }
 
 // The prerender static-params / static-paths endpoints return the real error
@@ -605,6 +623,23 @@ function emitStaticMetadataFiles(
   return outputFiles;
 }
 
+/**
+ * Resolve a prerender artifact's relative output path under `outDir`, and
+ * refuse one that would land outside it. Output paths come from encoded URLs,
+ * whose dot segments already fail the build, so this guards the file system
+ * itself, as Next.js's incremental cache does before every read and write.
+ * Ported from Next.js 16.4.6:
+ * packages/next/src/server/lib/incremental-cache/file-system-cache.ts (getFilePath)
+ */
+export function resolvePrerenderOutputFile(outDir: string, relativePath: string): string {
+  const rootDir = path.resolve(outDir);
+  const filePath = path.resolve(rootDir, relativePath);
+  if (!(filePath.startsWith(rootDir + path.sep) || filePath === rootDir)) {
+    throw new Error(`Invalid file path: ${filePath}`);
+  }
+  return filePath;
+}
+
 function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean): string[] {
   const outputFiles = ["404.html"];
   if (trailingSlash) outputFiles.push("404/index.html");
@@ -988,7 +1023,8 @@ export async function prerenderPages({
     if (!prerenderSecret) {
       console.warn(
         "[vinext] Warning: prerender secret not found. " +
-          "/__vinext/prerender/* endpoints will return 403 and dynamic routes will produce no paths. " +
+          "/__vinext/prerender/* endpoints will return 403, so dynamic routes will produce no paths " +
+          "and the 404 page will fail the build. " +
           "Run `vite build` to regenerate the secret.",
       );
     }
@@ -1045,7 +1081,7 @@ export async function prerenderPages({
     // `baseUrl` (the single prerender server).
     let renderPorts: number[] = [prodServer.port];
     let renderRoundRobin = 0;
-    const renderPage = (urlPath: string, headers: Record<string, string> = {}) => {
+    const renderPage = (urlPath: string) => {
       const port = renderPorts[renderRoundRobin++ % renderPorts.length];
       // The manual redirect mode below is needed to export redirects returned
       // by getStaticProps. Avoid confusing the framework's own canonical 308
@@ -1058,7 +1094,7 @@ export async function prerenderPages({
           ? config.basePath
           : `${config.basePath ?? ""}${routeRequestPath}`;
       return fetch(`http://127.0.0.1:${port}${requestPath}`, {
-        headers: { ...secretHeaders, ...headers },
+        headers: secretHeaders,
         redirect: "manual",
       });
     };
@@ -1224,14 +1260,16 @@ export async function prerenderPages({
           try {
             // A string path is already encoded, so `%2E%2E` is a `..` segment
             // too. Next.js fails the build on one even when it matches no route.
-            // Like its escapePathDelimiters, a decoded `/` stays in its segment.
+            // Like its escapePathDelimiters, a decoded `/`, `\`, `#` or `?`
+            // stays in its segment: a decoded `\` is a separator on Windows.
+            // Ported from Next.js 16.4.6: packages/next/src/build/static-paths/pages.ts
             if (typeof pathEntry === "string") {
               assertNormalizedPagePath(
                 normalizeStaticPathname(pathEntry)
                   .split("/")
                   .map((segment) => {
                     try {
-                      return decodeURIComponent(segment).replaceAll("/", "%2F");
+                      return escapePathDelimiters(decodeURIComponent(segment), true);
                     } catch {
                       return segment;
                     }
@@ -1380,7 +1418,7 @@ export async function prerenderPages({
             config.trailingSlash,
             mode === "export" ? config.basePath : "",
           );
-          const htmlFullPath = path.join(outDir, htmlOutputPath);
+          const htmlFullPath = resolvePrerenderOutputFile(outDir, htmlOutputPath);
 
           if (response.status >= 300 && response.status < 400) {
             // getStaticProps returned a redirect — emit a meta-refresh HTML page
@@ -1462,31 +1500,31 @@ export async function prerenderPages({
     // ── Render 404 page ───────────────────────────────────────────────────
     const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
     const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
+    // Like `next build`, which prerenders `/404` from `pages/404` or `_error`
+    // on its own, the prerender endpoint renders it without routing, so no
+    // route, redirect, middleware or rewrite can answer for it (a root
+    // `[slug]` page that would accept the path, or a rewrite of every path).
+    // `router=pages` selects it over the App Router's not-found page in a
+    // hybrid build. Every server shape answers it: the Node Pages server, a
+    // Worker's request stage and a hybrid build's App handler.
+    // Ported from Next.js 16.4.6: packages/next/src/build/index.ts and
+    // packages/next/src/export/index.ts
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
       try {
-        const notFoundRes = await renderPage(
-          localizePagesPath(hasCustom404 ? "/404" : PRERENDER_NOT_FOUND_PATH, locale, config.i18n),
-          hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
+        const search = new URLSearchParams({ router: "pages" });
+        if (locale) search.set("locale", locale);
+        const port = renderPorts[renderRoundRobin++ % renderPorts.length];
+        const notFoundRes = await fetch(
+          `http://127.0.0.1:${port}${VINEXT_PRERENDER_NOT_FOUND_PATH}?${search}`,
+          { headers: secretHeaders, redirect: "manual" },
         );
-        // Same rule as the page loop: a conditional rewrite of the 404 path to
-        // another file, API, or page must not become the deployment-wide 404.
-        if (
-          mode === "default" &&
-          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0"
-        ) {
+        // Rendered without routing, any error is the 404 page's own, including
+        // the marked 403 of a build missing its prerender secret. Unmarked, any
+        // other status is one the page answered itself.
+        if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null) {
           void notFoundRes.body?.cancel().catch(() => {});
-          continue;
-        }
-        // Like `next build`, which prerenders `/404` from `pages/404` or
-        // `_error`, only an error of theirs fails it, not one of a dynamic page
-        // the nonexistent path reached.
-        if (
-          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-          (hasCustom404 ? "1" : VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR)
-        ) {
-          void notFoundRes.body?.cancel().catch(() => {});
-          results.push(prerenderRenderErrorResult("/404"));
+          results.push(notFoundRenderErrorResult(notFoundRes));
           continue;
         }
         // In a hybrid build `next build` still prerenders the Pages Router's
@@ -1508,7 +1546,7 @@ export async function prerenderPages({
             outputFiles = emitStatic404Files(outDir, html404, config.trailingSlash);
           } else {
             const outputPath = getOutputPath(pathname, config.trailingSlash);
-            const fullPath = path.join(outDir, outputPath);
+            const fullPath = resolvePrerenderOutputFile(outDir, outputPath);
             fs.mkdirSync(path.dirname(fullPath), { recursive: true });
             fs.writeFileSync(fullPath, html404, "utf8");
             outputFiles = [outputPath];
@@ -1633,7 +1671,8 @@ export async function prerenderApp({
     if (!prerenderSecret) {
       console.warn(
         "[vinext] Warning: prerender secret not found. " +
-          "/__vinext/prerender/* endpoints will return 403 and generateStaticParams will not be called. " +
+          "/__vinext/prerender/* endpoints will return 403, so generateStaticParams will not be called " +
+          "and the 404 page will fail the build. " +
           "Run `vite build` to regenerate the secret.",
       );
     }
@@ -2307,7 +2346,7 @@ export async function prerenderApp({
           const cacheValue = await buildAppRouteCacheValue(response, cacheControl);
           cacheValue.headers[VINEXT_METADATA_ROUTE_CACHE_HEADER] = "1";
           const outputPath = getAppRouteOutputPath(urlPath);
-          const fullPath = path.join(outDir, outputPath);
+          const fullPath = resolvePrerenderOutputFile(outDir, outputPath);
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, new Uint8Array(cacheValue.body));
 
@@ -2536,7 +2575,7 @@ export async function prerenderApp({
           config.trailingSlash,
           mode === "export" ? config.basePath : "",
         );
-        const htmlFullPath = path.join(outDir, htmlOutputPath);
+        const htmlFullPath = resolvePrerenderOutputFile(outDir, htmlOutputPath);
         fs.mkdirSync(path.dirname(htmlFullPath), { recursive: true });
         fs.writeFileSync(htmlFullPath, html, "utf-8");
         outputFiles.push(htmlOutputPath);
@@ -2549,7 +2588,7 @@ export async function prerenderApp({
           trailingSlash: config.trailingSlash,
           basePath: mode === "export" ? config.basePath : "",
         });
-        const rscFullPath = path.join(outDir, rscOutputPath);
+        const rscFullPath = resolvePrerenderOutputFile(outDir, rscOutputPath);
         if (rscData !== null) {
           fs.mkdirSync(path.dirname(rscFullPath), { recursive: true });
           fs.writeFileSync(rscFullPath, rscData);
@@ -2560,7 +2599,10 @@ export async function prerenderApp({
         // the shell entry's `postponed` value. An empty shell renders blocking,
         // and keeps only its generated params. An earlier build's sidecar is
         // removed first.
-        const postponedFullPath = path.join(outDir, getPostponedOutputPath(urlPath));
+        const postponedFullPath = resolvePrerenderOutputFile(
+          outDir,
+          getPostponedOutputPath(urlPath),
+        );
         fs.rmSync(postponedFullPath, { force: true });
         if (fallbackShell) {
           const hasPrelude = hasAppPprFallbackShellPrelude(fallbackShell.html);
@@ -2670,33 +2712,27 @@ export async function prerenderApp({
         : [];
 
     // ── Render 404 page ───────────────────────────────────────────────────────
-    // Fetch the not-found path, which no route matches while prerendering, to
-    // get the App Router's not-found response. The RSC handler returns 404
-    // with full HTML for the not-found.tsx page (or the default Next.js 404).
-    // Write it to 404.html for static deployment.
+    // Like `next build`, which prerenders `/_not-found` on its own, the
+    // prerender endpoint renders the root not-found page (or the default
+    // Next.js 404) without routing, so no route, redirect, middleware or
+    // rewrite can answer for it. Write it to 404.html for static deployment.
+    // The endpoint is requested without the basePath, like the other
+    // prerender endpoints, and only that form passes the server's secret gate.
+    // Ported from Next.js 16.4.6: packages/next/src/build/route-discovery.ts
+    // (the `/_not-found` entry)
     let notFoundWritten = false;
     try {
-      const notFoundPath =
-        config.trailingSlash && !PRERENDER_NOT_FOUND_PATH.endsWith("/")
-          ? `${PRERENDER_NOT_FOUND_PATH}/`
-          : PRERENDER_NOT_FOUND_PATH;
-      const notFoundRequest = new Request(
-        `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
-      );
+      const notFoundRequest = new Request(`http://localhost${VINEXT_PRERENDER_NOT_FOUND_PATH}`);
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      // Like `next build`, which prerenders `/_not-found` on its own, only an
-      // error of the not-found page fails it, not one of a dynamic page the
-      // nonexistent path reached.
-      if (
-        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
-      ) {
+      // Rendered without routing, any error is the not-found page's own,
+      // including the marked 403 of a build missing its prerender secret.
+      // Unmarked, any other status is one the page answered itself.
+      if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null) {
         await notFoundRes.body?.cancel();
-        results.push(prerenderRenderErrorResult("/404"));
+        results.push(notFoundRenderErrorResult(notFoundRes));
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({

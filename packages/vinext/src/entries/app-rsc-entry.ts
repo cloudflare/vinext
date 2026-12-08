@@ -24,6 +24,7 @@ import type {
 } from "../config/next-config.js";
 import type { ImageConfig } from "../server/image-optimization.js";
 import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
+import type { AppRouteRuntime } from "../build/app-route-runtime.js";
 import { routePatternParts } from "../routing/route-pattern.js";
 import { generateDevOriginCheckCode } from "../server/dev-origin-check.js";
 import { safeJsonStringify } from "../server/html.js";
@@ -61,6 +62,10 @@ const appRouteHandlerMiddlewareContextPath = resolveEntryPath(
 );
 const appServerActionExecutionPath = resolveEntryPath(
   "../server/app-server-action-execution.js",
+  import.meta.url,
+);
+const appServerActionRuntimePath = resolveEntryPath(
+  "../server/app-server-action-runtime.js",
   import.meta.url,
 );
 const serverReferenceLoaderPath = resolveEntryPath(
@@ -232,6 +237,13 @@ type AppRouterConfig = {
   prefetchInlining?: PrefetchInliningConfig;
   /** Whether the RSC build discovered any server references. Defaults to true. */
   hasServerActions?: boolean;
+  /**
+   * Canonical server-reference ids mapped to their Edge-qualified counterparts
+   * (cloudflare/vinext#2935). Production only; dev derives the Edge id.
+   */
+  serverActionRuntimeMap?: Record<string, string>;
+  /** Precomputed effective runtimes aligned with `routes`. */
+  routeRuntimes?: readonly AppRouteRuntime[];
   /** Internationalization routing config for middleware matcher locale handling. */
   i18n?: NextI18nConfig | null;
   imageConfig?: ImageConfig;
@@ -579,7 +591,7 @@ __seedCompiledConfigSources(${precompiledConfigSourcesCode(sources)});
 }
 
 export function generateAppRequestRscEntry(
-  appDir: string,
+  _appDir: string,
   routes: AppRoute[],
   middlewarePath?: string | null,
   metadataRoutes?: MetadataFileRoute[],
@@ -589,7 +601,6 @@ export function generateAppRequestRscEntry(
   config?: AppRouterConfig,
   instrumentationPath?: string | null,
 ): string {
-  void appDir;
   const bp = basePath ?? "";
   const ts = trailingSlash ?? false;
   const hasPagesDir = config?.hasPagesDir ?? false;
@@ -908,6 +919,7 @@ export function generateRscEntry(
   const cacheComponents = config?.cacheComponents === true;
   const prefetchInlining = config?.prefetchInlining ?? false;
   const hasServerActions = config?.hasServerActions !== false;
+  const serverActionRuntimeMap = config?.serverActionRuntimeMap ?? {};
   const actionOwners = config?.actionOwners;
   const devFontOwners = config?.devFontOwners === true;
   const hasAppRouteHandlers = routes.some((route) => route.routePath !== null);
@@ -938,6 +950,7 @@ export function generateRscEntry(
   const manifestCode = buildAppRscManifestCode({
     deferEagerImports: Boolean(instrumentationPath),
     routes,
+    routeRuntimes: config?.routeRuntimes,
     metadataRoutes,
     globalErrorPath,
     globalNotFoundPath:
@@ -1011,31 +1024,19 @@ ${generateConfigSourceSeedCode(config)}import __cacheabilityManifest from "virtu
 export { __cacheabilityManifest };
 ${
   hasServerActions
-    ? `import { loadServerAction, createTemporaryReferenceSet } from "@vitejs/plugin-rsc/rsc";\n`
+    ? `import {
+  createTemporaryReferenceSet,
+  decodeAction,
+  decodeFormState,
+  decodeReply,
+  loadServerAction,
+} from "@vitejs/plugin-rsc/rsc";\n`
     : ""
-}import {
-  createClientManifest as _createClientManifest,${
-    hasServerActions
-      ? `
-  createServerManifest as _createServerManifest,`
-      : ""
-  }
-} from "@vitejs/plugin-rsc/core/rsc";
+}import { createClientManifest as _createClientManifest } from "@vitejs/plugin-rsc/core/rsc";
 import { renderToReadableStream as _renderToReadableStream } from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
 import { prerender as _prerender } from "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge";
 import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
-${
-  hasServerActions
-    ? `// plugin-rsc's decoders fix an unscoped server manifest; React's own take the
-// manifest, so actions can scope the server references they decode per route.
-import {
-  decodeAction as _decodeAction,
-  decodeFormState as _decodeFormState,
-  decodeReply as _decodeReply,
-} from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
-`
-    : ""
-}import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
+import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
 
 // Each render takes a fresh client manifest: in development, its references
 // carry a new cache tag.
@@ -1055,6 +1056,12 @@ import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(is
 import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "next/headers";
 import { mergeMetadata, resolveModuleMetadata, mergeViewport, resolveModuleViewport } from "vinext/metadata";
 ${
+  hasServerActions
+    ? `import { resolveAppServerActionRuntimeId as __resolveServerActionRuntimeId } from ${JSON.stringify(appServerActionRuntimePath)};
+const __serverActionRuntimeMap = ${JSON.stringify(serverActionRuntimeMap)};
+`
+    : ""
+}${
   config?.nodeOpenTelemetryLoader
     ? `import { register as __registerOpenTelemetryLoader } from "node:module";
 const __openTelemetryLoaderKey = Symbol.for("vinext.openTelemetryLoader");
@@ -1085,6 +1092,7 @@ ${
     : `import { createAppRscHandler } from "vinext/server/app-rsc-combined-handler";`
 }
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
+export { createConfiguredImageOptimizer as __createConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import __pagesClientAssets from "virtual:vinext-pages-client-assets";
 ${
   actionOwners === undefined
@@ -1195,6 +1203,8 @@ import {
   appIsrRouteKey as __isrRouteKey,
   isrGet as __isrGet,
   isrGetFallbackShell as __isrGetFallbackShell,
+  isrGetReadsFallbackShells as __isrGetReadsFallbackShells,
+  isrPageReadsFindOwnShells as __isrPageReadsFindOwnShells,
   isrSet as __isrSet,
   isrSetFallbackShell as __isrSetFallbackShell,
   isrSetPrerenderedAppPage as __isrSetPrerenderedAppPage,
@@ -1256,7 +1266,7 @@ function __getRouteFonts(owners) {
 ${
   hasPagesDir
     ? `// Pages Router routes are loaded lazily from the SSR environment for internal prerender requests.
-import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
+import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback, renderPagesNotFound as __renderPagesNotFound } from ${JSON.stringify(appPagesBridgePath)};`
     : ""
 }
 
@@ -1850,6 +1860,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       isrDebug: __isrDebug,
       isrGet: __isrGet,
       isrGetFallbackShell: __isrGetFallbackShell,
+      isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),
+      isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),
       isrSetFallbackShell: __isrSetFallbackShell,
       isrFallbackShellHtmlKey: __isrFallbackShellHtmlKey,
       isrHtmlKey(pathname) {
@@ -2058,9 +2070,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         __clearRequestContext();
       },
       contentType,
-      createServerManifest: _createServerManifest,
-      decodeAction: _decodeAction,
-      decodeFormState: _decodeFormState,
+      decodeAction,
+      decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
       forwardAction(__progressiveActionId) {
@@ -2204,9 +2215,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       createRscOnErrorHandler(actionRequest, actionPathname, routePattern, overrides) {
         return createRscOnErrorHandler(actionRequest, actionPathname, routePattern, overrides);
       },
-      createServerManifest: _createServerManifest,
       createTemporaryReferenceSet,
-      decodeReply: _decodeReply,
+      decodeReply,
       dispatchRedirectRequest(redirectRequest) {
         return __appRscHandler(redirectRequest, undefined);
       },
@@ -2223,7 +2233,18 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         return routes[sourceRouteIndex];
       },
       isRscRequest,
-      loadServerAction,
+      loadServerAction(actionReferenceId) {
+        // An action an Edge route's page dispatches runs in that route's
+        // Edge module copy (cloudflare/vinext#2935).
+        return loadServerAction(
+          __resolveServerActionRuntimeId(
+            actionReferenceId,
+            __actionIsEdgeRuntime,
+            __serverActionRuntimeMap,
+            import.meta.env.DEV,
+          ),
+        );
+      },
       validateActionReferences(__argumentActionIds) {
         return __areServerActionsOwnedByRoute(
           __VINEXT_ACTION_OWNERS(),
@@ -2450,6 +2471,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         getDraftModeCookieHeader,
       }
     );
+  },
+  async renderPagesNotFound(request, pagesUrl) {
+    return __renderPagesNotFound(await __ensureHybridPagesApplication(), request, pagesUrl);
   },`
       : ""
   }

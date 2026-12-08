@@ -32,6 +32,12 @@
  *   (the `edge-light.js` an `exports` map picked) resolves its own imports the
  *   same way.
  *
+ * - A module the RSC entry loaded for an Edge App Router route carries the
+ *   `?__vinext_app_runtime=edge` qualifier (plugins/app-route-runtime.ts):
+ *   it is that route's own copy, as Next.js bundles a shared file once per
+ *   runtime, so it resolves with the Edge conditions even when Node routes
+ *   import the same file. The resolved id keeps the qualifier.
+ *
  * It does nothing in environments that already resolve for an Edge runtime
  * (`workerd`, `worker` or `edge-light` conditions, as under the Cloudflare
  * plugin), or in the client environment.
@@ -56,6 +62,11 @@ import {
   unwrapExpression,
 } from "./ast-utils.js";
 import { optimizedDependencySource, type DepsOptimizerLike } from "./cjs-default-import-interop.js";
+import {
+  runtimeFromId,
+  withAppRouteRuntime,
+  withoutAppRouteRuntime,
+} from "./app-route-runtime.js";
 
 export type EdgeRuntimeProject = {
   root: string;
@@ -429,7 +440,9 @@ export function createEdgeRuntimeConditionsPlugin(
       async handler(id, importer, options) {
         if (!importer || !isBareSpecifier(id) || !appliesTo(this.environment)) return null;
         const importerFile = cleanId(importer);
-        let middlewareLayer = edgePackageFiles.get(importerFile);
+        // An Edge route's own module copy (cloudflare/vinext#2935).
+        const routeRuntimeCopy = runtimeFromId(importer) === "edge";
+        let middlewareLayer = routeRuntimeCopy ? false : edgePackageFiles.get(importerFile);
         if (middlewareLayer === undefined) {
           middlewareLayer = (await edgeOnlyFiles(this.environment)).get(importerFile);
           if (middlewareLayer === undefined) return null;
@@ -446,8 +459,15 @@ export function createEdgeRuntimeConditionsPlugin(
           });
           edgeResolvers.set(reactServer, edgeResolver);
         }
-        const edgeId = await edgeResolver(this.environment, id, importer);
+        const edgeId = await edgeResolver(
+          this.environment,
+          id,
+          routeRuntimeCopy ? withoutAppRouteRuntime(importer) : importer,
+        );
         if (!edgeId || !path.isAbsolute(cleanId(edgeId))) return resolved;
+        // vinext:app-route-runtime left this import canonical on purpose: a
+        // framework package or a "use client" boundary keeps one identity.
+        if (routeRuntimeCopy && runtimeFromId(resolved.id) !== "edge") return resolved;
 
         let resolvedFile = cleanId(resolved.id);
         const depsOptimizer = (this.environment as { depsOptimizer?: DepsOptimizerLike })
@@ -456,6 +476,7 @@ export function createEdgeRuntimeConditionsPlugin(
           resolvedFile = optimizedDependencySource(depsOptimizer, resolvedFile) ?? resolvedFile;
         if (path.resolve(resolvedFile) === path.resolve(cleanId(edgeId))) return resolved;
 
+        if (routeRuntimeCopy) return { id: withAppRouteRuntime(edgeId, "edge") };
         edgePackageFiles.set(cleanId(edgeId), middlewareLayer);
         return { id: edgeId };
       },

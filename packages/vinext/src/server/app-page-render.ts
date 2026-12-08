@@ -208,6 +208,11 @@ type RenderAppPageLifecycleOptionsBase = {
   isCacheCandidate?: boolean;
   isProgressiveActionRender?: boolean;
   isPrerender?: boolean;
+  /**
+   * A production request's RSC render that Next.js renders dynamically under
+   * PPR (`isDynamicRSCRequest`): it's never stored, and it's sent uncacheable.
+   */
+  isDynamicRscRequest?: boolean;
   /** PPR routes send every RSC response as a 200. */
   isRoutePPREnabled?: boolean;
   isSpeculativePrerender?: boolean;
@@ -891,11 +896,18 @@ async function renderAppPageLifecycleImpl(
     !options.isForceDynamic &&
     !shouldBypassRscCache;
   // Only cache candidates capture the RSC payload. A dynamic route's payload is
-  // never stored, even when a cacheLife resolves during its render.
+  // never stored, even when a cacheLife resolves during its render. Neither is
+  // a dynamic RSC request's: Next.js gives it no response cache key
+  // (`ssgCacheKey` stays null while `isDynamicRSCRequest`), so ResponseCache.get
+  // just runs the render, with no entry, stale or missing, written from it. A
+  // stale entry is regenerated in the background instead (app-page-cache.ts).
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/response-cache/index.ts
   const shouldCaptureRscForCacheMetadata =
     (options.isProduction || options.isPrerender === true) &&
     mayResolveCacheLifeAfterHeaders &&
-    options.isStaticEligible;
+    options.isStaticEligible &&
+    options.isDynamicRscRequest !== true;
   const createBufferedRscStream = (close: boolean): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -1061,7 +1073,7 @@ async function renderAppPageLifecycleImpl(
     // absence also keeps finalizeAppPageRscCacheResponse from overwriting
     // no-store. A partial payload only comes from a render that's never
     // stored, so it keeps that render's uncacheable header.
-    const rscResponsePolicy = isPartialPayload
+    const pageRscResponsePolicy = isPartialPayload
       ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
       : shouldBypassRscCache
         ? { cacheControl: NO_STORE_CACHE_CONTROL }
@@ -1078,7 +1090,15 @@ async function renderAppPageLifecycleImpl(
             revalidateSeconds,
           });
     // The page's own policy, as middleware may replace the response's header.
-    if (rscResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
+    if (pageRscResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
+    // Next.js sends a dynamic RSC request's response with `revalidate: 0` and
+    // no `x-nextjs-cache`, whatever the page's own policy: it's this request's
+    // render, which no shared cache may keep since none is stored.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+    const rscResponsePolicy =
+      options.isDynamicRscRequest === true
+        ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
+        : pageRscResponsePolicy;
     if (shouldBypassRscCache) {
       options.isrDebug?.(
         isPartialPayload

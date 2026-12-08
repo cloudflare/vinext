@@ -203,11 +203,6 @@ export type NextRedirect = {
    * basePath without turning a bare `/` into the bare basePath.
    */
   defaultLocaleVariant?: true;
-  /**
-   * Internal: set by `applyLocaleToRoutes` on the unprefixed copy it keeps for
-   * matchers that see default-locale paths without the locale prefix.
-   */
-  localeFallback?: true;
 };
 
 export type NextRewrite = {
@@ -219,8 +214,6 @@ export type NextRewrite = {
   locale?: false;
   /** See {@link NextRedirect.basePath}. */
   basePath?: false;
-  /** See {@link NextRedirect.localeFallback}. */
-  localeFallback?: true;
 };
 
 export type NextHeader = {
@@ -336,6 +329,12 @@ export type NextConfig = {
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compress
    */
   compress?: boolean;
+  /**
+   * Give pages, and the Node production server's static files, an ETag.
+   * Defaults to true.
+   * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/generateEtags
+   */
+  generateEtags?: boolean;
   /** Keep the original request URL visible to middleware/proxy. */
   skipProxyUrlNormalize?: boolean;
   /** @deprecated Use `skipProxyUrlNormalize` instead. */
@@ -565,6 +564,12 @@ export type NextConfig = {
      */
     gestureTransition?: boolean;
     /**
+     * Passes a start event (`id`, `timestamp`, `fromRoutes`, `prefetchIntent`)
+     * as the third argument of the instrumentation-client
+     * `onRouterTransitionStart` hook. Without it the hook receives `null`.
+     */
+    instrumentationClientRouterTransitionEvents?: boolean;
+    /**
      * Enables `useOffline()` from `next/offline` and the App Router's offline
      * retry: a navigation, Server Action or prefetch that loses the network
      * waits for it to return and runs again.
@@ -657,6 +662,8 @@ export type ResolvedNextConfig = {
   skipTrailingSlashRedirect: boolean;
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
+  /** Whether pages and static files get an ETag (`generateEtags`, default true). */
+  generateEtags: boolean;
   skipProxyUrlNormalize: boolean;
   typescript: { tsconfigPath?: string };
   output: "" | "export" | "standalone";
@@ -707,6 +714,8 @@ export type ResolvedNextConfig = {
    */
   cachedNavigations: boolean;
   appNavFailHandling: boolean;
+  /** `experimental.instrumentationClientRouterTransitionEvents`. */
+  instrumentationClientRouterTransitionEvents: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
    * `useRouter().experimental_gesturePush()`.
@@ -1028,7 +1037,7 @@ function warnConfigLoadFailure(filename: string, err: Error): void {
  * config that mutates it cannot leak into later loads.
  */
 function createFunctionConfigDefaults(): NextConfig {
-  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true };
+  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true, generateEtags: true };
 }
 
 /**
@@ -2359,6 +2368,7 @@ export async function resolveNextConfig(
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
       compress: true,
+      generateEtags: true,
       skipProxyUrlNormalize: false,
       typescript: {},
       output: "",
@@ -2374,6 +2384,7 @@ export async function resolveNextConfig(
       partialPrefetching: false,
       cachedNavigations: false,
       appNavFailHandling: false,
+      instrumentationClientRouterTransitionEvents: false,
       gestureTransition: false,
       useOffline: false,
       prefetchInlining: false,
@@ -2864,6 +2875,9 @@ export async function resolveNextConfig(
       (experimental?.skipTrailingSlashRedirect ?? config.skipTrailingSlashRedirect) === true,
     // Next.js disables compression only for an explicit `compress: false`.
     compress: config.compress !== false,
+    // Like Next.js (config-shared.ts defaults it to true), only an explicit
+    // `generateEtags: false` turns ETags off.
+    generateEtags: config.generateEtags !== false,
     skipProxyUrlNormalize:
       config.skipProxyUrlNormalize ?? config.skipMiddlewareUrlNormalize ?? false,
     typescript:
@@ -2893,6 +2907,8 @@ export async function resolveNextConfig(
     partialPrefetching: cacheComponents && config.partialPrefetching === true,
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
     appNavFailHandling: experimental?.appNavFailHandling === true,
+    instrumentationClientRouterTransitionEvents:
+      experimental?.instrumentationClientRouterTransitionEvents === true,
     gestureTransition: experimental?.gestureTransition === true,
     useOffline: experimental?.useOffline === true,
     prefetchInlining,

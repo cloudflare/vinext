@@ -77,7 +77,6 @@ import { hasBasePath, stripBasePath, removeTrailingSlash } from "../utils/base-p
 import { parseCookieHeader } from "../utils/parse-cookie.js";
 import {
   addLocalePrefix,
-  detectDomainLocale,
   getDomainLocaleUrl,
   getLocalePathPrefix,
   type DomainLocale,
@@ -107,7 +106,7 @@ import {
 import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
 import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
 import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-warning.js";
-import { getCurrentBrowserLocale } from "./client-locale.js";
+import { addClientConfigDefaultLocale, getCurrentBrowserLocale } from "./client-locale.js";
 import { getDeploymentId, NEXT_DEPLOYMENT_ID_HEADER } from "../utils/deployment-id.js";
 import type { RequestContext } from "../config/config-matchers.js";
 import { substituteDestinationParams } from "../config/destination-params.js";
@@ -2003,6 +2002,9 @@ type ClientConfigRouteContext = {
 function getClientConfigRouteContext(
   href: string,
   isNavigationHref = false,
+  // Only the navigation URL gets the default locale; like Next.js, later rules
+  // in a rewrite chain match the previous destination as-is.
+  prefixDefaultLocale = true,
 ): ClientConfigRouteContext | null {
   let parsed: URL;
   try {
@@ -2023,41 +2025,20 @@ function getClientConfigRouteContext(
       host: parsed.hostname,
       query: parsed.searchParams,
     },
-    pathname: normalizeClientConfigLocalePathname(
-      pathname,
-      parsed.hostname,
-      isNavigationHref && shouldRestoreClientLocaleRootTrailingSlash(parsed.pathname),
-    ),
+    // Match config rules against the locale-prefixed pathname, as the server
+    // does (`normalizeDefaultLocalePathname`) and as Next.js's client router
+    // does before resolving rewrites (`addLocale(asPath, locale)`). Without
+    // this, a default-locale URL such as `/about` misses `locale: false` rules
+    // written against `/:locale/about` and the localized rule variants.
+    pathname: prefixDefaultLocale
+      ? addClientConfigDefaultLocale(
+          pathname,
+          parsed.hostname,
+          isNavigationHref && shouldRestoreClientLocaleRootTrailingSlash(parsed.pathname),
+        )
+      : pathname,
     search: parsed.search,
   };
-}
-
-/**
- * Match config rules against the locale-prefixed pathname, as the server does
- * (`normalizeDefaultLocalePathname`) and as Next.js's client router does before
- * resolving rewrites (`addLocale(asPath, locale)`). Without this, a
- * default-locale URL such as `/about` misses `locale: false` rules written
- * against `/:locale/about` and matches unprefixed `locale: false` rules the
- * server never applies to it. Adapted from cloudflare/vinext#3834.
- */
-function normalizeClientConfigLocalePathname(
-  pathname: string,
-  hostname: string,
-  restoreRootTrailingSlash: boolean,
-): string {
-  const locales = window.__VINEXT_LOCALES__;
-  if (!locales?.length) return pathname;
-  if (pathname.startsWith("/_next/") || pathname.startsWith("/__vinext/")) return pathname;
-  if (getLocalePathPrefix(pathname, locales)) return pathname;
-
-  const defaultLocale =
-    detectDomainLocale(getDomainLocales(), hostname)?.defaultLocale ??
-    window.__VINEXT_DEFAULT_LOCALE__;
-  if (!defaultLocale) return pathname;
-  if (pathname === "/") {
-    return restoreRootTrailingSlash ? `/${defaultLocale}/` : `/${defaultLocale}`;
-  }
-  return `/${defaultLocale}${pathname}`;
 }
 
 /**
@@ -2073,7 +2054,11 @@ function shouldRestoreClientLocaleRootTrailingSlash(rawPathname: string): boolea
 /**
  * With i18n, rules match the locale-prefixed pathname, which reaches source
  * shapes the simple matcher does not handle exactly as matchConfigPattern
- * does. Leave those navigations to the full matcher.
+ * does. Leave those navigations to the full matcher. This is an accepted
+ * cost: without a sync rewrite result, `reusesMountedConfigRewritePage` never
+ * applies in i18n apps, so query-only `beforeFiles` rewrite navigations emit
+ * `beforeHistoryChange` when the navigation commits rather than in the click
+ * turn.
  */
 function usesFullClientConfigMatcher(): boolean {
   return Boolean(window.__VINEXT_LOCALES__?.length);
@@ -2129,9 +2114,9 @@ function applyClientConfigRewrite(
   matchClientRewrite: typeof import("../client/client-rewrite-matcher.js").matchClientRewrite,
   isNavigationHref: boolean,
 ): { href: string; kind: "rewrite" } | { kind: "document" } | null {
-  // Each destination in a rewrite chain is re-normalized, as the server does
-  // through `configSourcePathname()`.
-  const routeContext = getClientConfigRouteContext(href, isNavigationHref);
+  // A destination later in the chain is matched as-is, as the server does
+  // through `configSourcePathname()` once a config rewrite has fired.
+  const routeContext = getClientConfigRouteContext(href, isNavigationHref, isNavigationHref);
   if (!routeContext) return null;
 
   const result = matchClientRewrite(
@@ -2286,9 +2271,6 @@ async function resolveClientConfigRewrite(
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    // Next.js has no unprefixed fallback copy; the normalized pathname never
-    // needs it.
-    if (rewrite.localeFallback) continue;
     const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite, !matched);
     if (result?.kind === "document") return result;
     if (result?.kind !== "rewrite") continue;

@@ -26,7 +26,6 @@ import type {
   StaticRequire,
 } from "@vinext/types/next/upstream/dist/shared/lib/get-img-props";
 import {
-  __customImageLoader,
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
   __isDev,
@@ -34,7 +33,7 @@ import {
   generateImageAttributes,
   generateLoaderAttributes,
   getImageStyle,
-  imageOptimizationUrl,
+  defaultImageLoaderFor,
   isAlwaysUnoptimizedSrc,
   isDataOrBlobUrl,
   isRemoteUrl,
@@ -43,12 +42,11 @@ import {
   parseImageQuality,
   resolveImageSource,
   getBlurPlaceholderStyle,
-  missingLoaderError,
-  type LegacyLayoutProp,
   withConfiguredLoader,
   validateRemoteUrl,
 } from "./image-props.js";
 import { warnLoadedImageSize } from "./image-load-warnings.js";
+import { registerImageLcp } from "./image-lcp.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
 export type { ImageLoader, StaticImageData, StaticRequire };
@@ -152,8 +150,6 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // Next.js drops a caller-provided srcSet (`delete rest.srcSet` in getImgProps)
   // so it can't override the generated candidates.
   delete (rest as { srcSet?: unknown }).srcSet;
-  const legacyLayout = (rest as LegacyLayoutProp).__vinextLegacyLayout;
-  delete (rest as LegacyLayoutProp).__vinextLegacyLayout;
   // Dedup refs: ensure onLoad and onError fire at most once per src per mount.
   // Matches Next.js behavior — prevents double-firing from React re-renders,
   // strict-mode double-invocation, or state updates inside the handler itself.
@@ -204,13 +200,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     blurWidth,
     blurHeight,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
-  // next/legacy/image's built-in "custom" loader only throws when it has to
-  // build a URL. next/image rejects a missing loader earlier, regardless of
-  // `unoptimized` (shims/image-external.tsx).
+  // A missing loader under `images.loader: "custom"` was rejected already,
+  // whatever `unoptimized` says (withConfiguredLoader, as Next.js's getImgProps).
   const unoptimizedProp = _unoptimized === true || __globallyUnoptimized;
-  if (!loader && __customImageLoader && !unoptimizedProp && !isAlwaysUnoptimizedSrc(src)) {
-    throw missingLoaderError(src);
-  }
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
@@ -220,6 +212,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     : shouldPreload || isInlineSrc
       ? loading
       : (loading ?? "lazy");
+
+  // Dev-only lazy-LCP warning (Next.js's get-img-props.ts), keyed by the
+  // painted element rather than its URL (shims/image-lcp.ts).
+  useEffect(() => {
+    if (__isDev && imgElementRef.current) {
+      registerImageLcp(imgElementRef.current, src, placeholder);
+    }
+  }, [src, placeholder]);
 
   // Next.js treats these sources as unoptimized and skips the fill sizes check.
   const isUnoptimized =
@@ -335,7 +335,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     onError?.(e);
   };
 
-  // Next.js (getImgProps and next/legacy/image) treats empty, data: and blob:
+  // Next.js (getImgProps) treats empty, data: and blob:
   // sources as unoptimized, so neither a custom loader nor /_next/image sees them.
   const unoptimized = unoptimizedProp || isAlwaysUnoptimizedSrc(src);
   if (unoptimized || loader) {
@@ -354,7 +354,6 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
             fill ? undefined : imgWidth,
             typeof quality === "string" ? Number(quality) : quality,
             sizes,
-            legacyLayout,
           )
         : undefined;
     const resolvedSrc = overrideSrc || (loaderAttributes ? loaderAttributes.src : src);
@@ -487,13 +486,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
+  const defaultLoader = defaultImageLoaderFor(srcProp);
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
   const optimizedAttributes =
     (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(
-          imageOptimizationUrl,
+          defaultLoader,
           src,
           fill ? undefined : imgWidth,
           imgQuality,
@@ -514,7 +514,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     ? src
     : optimizedAttributes
       ? optimizedAttributes.src
-      : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
+      : defaultLoader(src, RESPONSIVE_WIDTHS[0], imgQuality);
 
   // Blur placeholder: show a low-quality background while the image loads.
   // Sanitize blurDataURL to prevent CSS injection via crafted data URLs.
@@ -556,12 +556,10 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
 // Annotated so declaration emit references ImageProps by name and keeps its
 // @deprecated tags (https://github.com/vercel/next.js/pull/98597).
 //
-// next/image applies `images.loaderFile`; next/legacy/image (which sets the
-// internal layout prop) does not, as in Next.js.
+// next/image applies `images.loaderFile`, as in Next.js.
 const Image: React.ForwardRefExoticComponent<ImageProps & React.RefAttributes<HTMLImageElement>> =
   forwardRef<HTMLImageElement, ImageProps>(function Image(props, ref) {
-    const isLegacy = (props as LegacyLayoutProp).__vinextLegacyLayout !== undefined;
-    return <ImageImpl {...(isLegacy ? props : withConfiguredLoader(props))} ref={ref} />;
+    return <ImageImpl {...withConfiguredLoader(props)} ref={ref} />;
   });
 
 export default Image;

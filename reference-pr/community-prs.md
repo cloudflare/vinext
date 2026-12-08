@@ -862,10 +862,12 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `not-taken`.
 - Why: the body says "Parked, not part of the ISR query-cache stack": about +7.1k lines (2k source, 5k tests), too large to review, removed from stack #3482, kept open only as a record. It is a draft stacked on #3465, so `gh pr diff` returned no usable patch here. The author says it should be split into small PRs if picked up. Revisit if intercepted-route cache config parity (segment config of the intercepting tree) is wanted. Our branch passes `interceptionContext`/`interceptionId` into the cache key (`server/app-page-cache.ts:529-530`) but I did not verify the segment-config classification.
 
-### #3516: -HOLD fix(build): resolve optimized cross-package imports from their barrels (@james-elicx)
+### #3516, fixes #3483: -HOLD fix(build): resolve optimized cross-package imports from their barrels (@james-elicx)
 
-- Decision: `superseded`.
-- Why: already ported on our branch (working tree, not committed yet). The uncommitted diff of `packages/vinext/src/plugins/optimize-imports.ts` adds `OPTIMIZED_IMPORT_PREFIX = "\0vinext:optimized-import:"` and a narrow `resolveId`, citing cloudflare/vinext#3483 (lines 26-36), which is the PR's design. Last commit on that file is 0bd51cf3e, and `tests/optimize-imports*.test.ts` are modified in the working tree. Check that the PR's real-Radix Playwright e2e (`tests/e2e/cloudflare-encoded-paths/radix.spec.ts`, fixture `cf-app-basic/app/radix`) and the `pnpm-lock.yaml`/`playwright.config.ts` hunks are carried over. If they are not, mark it `tests-only`.
+- Decision: `adapted`.
+- Commit: c0f645ee4 (the PR's optimize-imports change with its tests).
+- What it does: optimizePackageImports follows extensionless and cross-package pnpm re-exports through `\0vinext:optimized-import:` ids and a narrow `resolveId`, so a radix-ui barrel no longer re-resolves in a loop (#3483).
+- Left out: the real-Radix Playwright e2e (`cloudflare-encoded-paths/radix.spec.ts`) and its lockfile/playwright.config hunks.
 
 ### #2870: fix(app-router): support cached navigation stages (@james-elicx)
 
@@ -1118,6 +1120,7 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 
 - Decision: `superseded`.
 - Why: `vinext:inline-css-manifest` in packages/vinext/src/index.ts:10557-10590 already reads the client dir from the client env's `build.outDir` and the RSC dir from `this.environment.getTopLevelConfig().environments.rsc?.build.outDir` with a comment about Nitro writing the RSC service elsewhere. That is exactly the PR's change. tests/inline-css-build.test.ts has no Nitro case (`grep -i nitro` empty), so the PR's Nitro test (build fixture with nitro(), run `.output/server/index.mjs`, expect inline `<style>`, no `<link rel=stylesheet>`) would add coverage.
+- Since eb38c7c7c the Nitro case is tested: `tests/app-router-nitro-build.test.ts` "inlines App Router stylesheets" (#3762).
 
 ### #3768: feat(app-router): adopt the Next.js 16.3 scroll and focus handler (@AhmedElBanna80)
 
@@ -1159,10 +1162,11 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `superseded`.
 - Why: the code the PR edits no longer exists. `app-page-route-wiring.tsx` at HEAD wraps a layout in the ancestor `loading.tsx` Suspense only when `isOutermostEntryBelowLoading(...)` (lines ~1760-1776; 11771c491 / #4220 "render an ancestor loading boundary once below nested layouts"), keyed by the loading segment's stable reset key. The remount scenario (#1523) is recorded as `fixed-upstream` in `reference-pr/issues.md:146` (c296ad34d, #2940), and `tests/e2e/cloudflare-workers/layout-identity.spec.ts` is already on the branch. The patch conflicts in `app-page-route-wiring.tsx` and its test. Not verified in a browser whether an `isPrefetchLoadingShell`-only wrap would change the remount case; the PR notes its own e2e and manual checks were unchecked.
 
-### #4222: Cap bot User-Agent matching at 1 KiB (@app/ask-bonk)
+### #4222, fixes #4219: Cap bot User-Agent matching at 1 KiB (@app/ask-bonk)
 
-- Decision: `not-taken`.
-- Why: Next.js 16.4.6 (`shared/lib/router/utils/html-bots.ts`, `server/lib/streaming-metadata.ts`) has no User-Agent length cap; the PR cites a later Next.js commit (7499b034). HEAD already removed the quadratic regex risk with the `(?:^|[^\w-])[\w-]+-Google` token boundary and a 64 KB non-matching UA test in `tests/pages-page-response.test.ts`; the PR would also rewrite that regex to a different form. Applies cleanly, so it can be revisited if the target moves past 16.4.6.
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: a User-Agent over 1024 characters skips bot detection (`MAX_USER_AGENT_LENGTH`, `utils/html-limited-bots.ts:34`), and the Google bot pattern is Next.js's. Earlier triage left it out as post-16.4.6 (Next 7499b034); the decision was reversed to close #4219.
 
 ### #4255: feat(app-router): resume Cache Components fallback shells from their build-time cache values (@james-elicx)
 
@@ -1254,10 +1258,11 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `not-taken`.
 - Why: perf/chunking-only (fewer client JS files), not a Next.js behavior bug. 100 files, +25k lines, GitHub reports `mergeable: CONFLICTING`; touches `index.ts`, `client-build-config.ts`, `pages-client-entry.ts`, `shims/router.ts` (all heavily changed on our ~800-commit branch), requires Rolldown 1.2.18+ `experimentalInlineCommonChunks`, and changes client stylesheet navigation. Nothing on our branch (`pages-app` chunk / `pages-client-chunks`) overlaps. Risk >> value for parity goal; revisit only after upstream merges and stabilizes.
 
-### #4729: fix(app-router): keep a pending navigation when a same-URL server action revalidates (@alcora-dev, DRAFT)
+### #4729, fixes #4728: fix(app-router): keep a pending navigation when a same-URL server action revalidates (@alcora-dev, DRAFT)
 
 - Decision: `not-taken`.
-- Why: still a draft, 14 files, large new queueing machinery (`waitForUserNavigationDispatch`, `getUncommittedUserNavigationState`, `retireSupersededActionRedirectRenders` do not exist on our branch). `app-browser-navigation-controller.ts` has been modified by many of our commits (e.g. 088c62ef3, 1490b2690, c7ea837c3, 96185c4c8), so it would not apply cleanly. The race (action tree landing after navigation tree dispatched but before commit) is a real Next.js divergence but a narrow edge case. Revisit if it leaves draft; the e2e/fixture (`action-discarding`) already exists on our branch.
+- Fixed instead by: fc7322418, which took the PR's ideas.
+- Why: still a draft with large queueing machinery (`waitForUserNavigationDispatch`, `getUncommittedUserNavigationState`, `retireSupersededActionRedirectRenders`) on a navigation controller our commits reworked. fc7322418 applies a same-URL action tree that arrives after its navigation dispatched but before it committed only after that commit, and queues actions behind navigations (#2897).
 
 ### #4747: fix(cache): keep App pages with an encoded percent sign on the shared cache path (@ash1day)
 
@@ -1343,3 +1348,984 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 
 - Decision: `superseded`.
 - Why: our commit `182a3b2ff` "fix(dev): send Cache-Control no-store on dev documents, RSC and data" (cites the same vercel/next.js#97505; touches app-page-response.ts, cache-control.ts, dev-server.ts, the same e2e specs and tests/pages-router.test.ts, features.test.ts) plus `5a90b67b8` (keep route cache policy for build-time prerenders). Not worth porting tests: ours cover the same four representations. Optional: confirm our no-store survives `next.config` headers on the App Router, the one point the PR's wording emphasizes.
+
+### #807: fix: stable client reference id (@hyoban, draft)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Its code commit was reverted upstream; the stable-client-reference Playwright test and fixture came over.
+
+### #1870, fixes #1506: fix(build): support Babel flowtype page compilation (#1506) (@james-elicx)
+
+- Decision: `not-taken`.
+- Fixed instead by: c0f645ee4.
+- Why: Its Flow-only Babel path is covered by the general project Babel config support from #2360.
+
+### #1943: fix(middleware): authenticate hybrid context bridge (@james-elicx, draft)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: The security bug is fixed by bcb6cdab7 (sealed forwarded middleware context); the PR's tests came over.
+
+### #2083, fixes #1985: fix(router): treat hash removal as a hash-only navigation (@Xplod13)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: Pages half: removing only the hash is a hash-only change. The App Router half was already in.
+
+### #2085, fixes #1986: fix(app-router): settle in-flight navigation when the dev recovery boundary catches (@Xplod13)
+
+- Decision: `adapted`.
+- Commit: b84229de1.
+- What it does: Navigation commits unmounted by the dev recovery boundary are settled.
+
+### #2220: fix(pages): support styled-jsx in streaming SSR (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: Runtime half: the Pages render wraps the tree in a styled-jsx StyleRegistry (fixes #1556).
+
+### #2344: fix(scss): resolve tilde CSS imports (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: Sass `@import '~pkg/x.css'` targets are rewritten so PostCSS resolves them (Next test `scss/npm-import-tilde`), composed with the branch's `additionalData` wrapper.
+
+### #2348: fix(build): apply configured webpack loaders (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: configured webpack loaders are applied, not only run for `process.env` side effects (Next test `webpack-loader-set-environment-variable`).
+- Left out: Parts covered by #5065's `turbopack.rules` path were not duplicated.
+
+### #2360: fix(build): honor project Babel configs (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c0f645ee4, 269a831ea.
+- What it does: A project Babel config compiles project files, transpilePackages and external sources before vinext's JSX/oxc transforms (fixes #1506, Flow). Its rel=preload as=script dynamic preload half landed with #3805 in 269a831ea.
+
+### #2365: fix(app-router): reject interception routes in static export (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Interception routes are rejected under `output: "export"`, as Next's export/index.ts throws.
+
+### #2369: fix(app-router): allow force-static fallback params (@james-elicx)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: force-static fallback params already behave (2f1305f56, #4881). The PR's `fallback-prefetch/[id]` fixture and Playwright case came over.
+
+### #2558, fixes #2557: fix: keep rewrapped route handler requests cache-safe on Workers (@exKAZUu)
+
+- Decision: `not-taken`.
+- Fixed instead by: c2e10bc0e.
+- Why: It drops the request proxy that Next.js keeps for `auto` handlers.
+
+### #2560: fix(pages): preserve document import order (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: _document, _app and the page load in that order.
+
+### #2562: fix(pages): pass AppTree to page initial props (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: `ctx.AppTree` is set on the nested ctx in every path.
+
+### #2566: fix(pages): match Next.js script loader placement (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 269a831ea.
+- What it does: Pages half: `<Script>` registers with a loader context; beforeInteractive scripts land in _document's Head with the nonce, other strategies are collected for NextScript.
+- Left out: The App Router half was not taken.
+
+### #2571: fix(pages): align React runtime behavior (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 269a831ea.
+- What it does: Partial: dynamicIds and render-once on the client. The route announcer part was already in (fe78038cd).
+
+### #2590: fix(app-router): preserve streamed document context (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A closing-token scanner places head/body injections, tracking raw-text elements across chunk boundaries (app-ssr-stream.ts).
+
+### #2663, fixes #2661, #2662: fix: client-safe next/constants shim and memoized hot-path dynamic imports (@jlucaso1)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The memoization half: per-request dynamic `import()` calls on the prod server go through memoized module loaders (closes #2662). The client-safe constants half was already in (182f1d910).
+
+### #2789, fixes #2783: fix(isr/prerender): skip app page cache writes and prevent publishing error boundary artifact if there are render errors (@NriotHrreion)
+
+- Decision: `superseded`.
+- Why: Covered by #4542 and #4549 in the same commit, which close #2783 the way Next does.
+
+### #2792, fixes #2779: fix(pages): preserve gSSP data response status and cookies (@iamhaseebn)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: Narrow remainder: gSSP status kept on `_next/data` responses, 204/205/304 sent bodyless.
+
+### #2807: fix(config): reject invalid action body limits (@Boyeep)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An invalid Server Actions `bodySizeLimit` fails config load with Next's message instead of a warning (config/next-config.ts).
+
+### #2835, fixes #1541: fix(app-router): keep usePathname in sync across back/forward around shallow routing (@sensei-woo)
+
+- Decision: `tests-only`.
+- Commit: b84229de1.
+- Why: Its back/forward e2e came over; defect 2 was already fixed, defect 1 is covered by the shallow-routing change of the same commit.
+
+### #2894: fix(pages): preserve styled-jsx CSS ordering in SSR (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: styled-jsx CSS order in SSR: shell styles at the end of head, later Suspense rules after #__next.
+
+### #2912, fixes #2908: fix(headers): expose live view of headers to api (@NriotHrreion)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: `headers()` is a live view that hides internal headers, so middleware writes show through; cookies() keeps its snapshot.
+
+### #2916, fixes #2819: fix(cache): compare tag revalidation timestamps (@JamesbbBriz)
+
+- Decision: `adapted`.
+- Commit: b4176c843.
+- What it does: Revalidated tags keep their timestamp and entries their production time, so only entries filled before the revalidation are stale (idea from the PR).
+
+### #2936, fixes #2820: fix(cache): pending and completed cache invocation maps for use-cache (@NriotHrreion)
+
+- Decision: `adapted`.
+- Commit: b4176c843.
+- What it does: Pending and completed 'use cache' invocations are tracked per request (design and tests from the PR).
+
+### #2978: fix(build): consolidate import-meta URL handling (@james-elicx, draft)
+
+- Decision: `superseded`.
+- Why: Superseded by #3420 (c0f645ee4) for `fetch(new URL(asset, import.meta.url))` assets. Only its og-asset-ownership exports fix came over in 5b7edd741.
+
+### #3004, fixes #2950: fix(prerender): static metadata route should be optimized by default (@NriotHrreion)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Generated metadata routes (opengraph-image.tsx etc.) are prerendered by default unless dynamic, without requiring "use cache" (metadata-route-response.ts).
+
+### #3097: fix(cache): classify explicit io probes (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4176c843.
+- What it does: Partial: io() is a no-op inside cache scopes and legacy prerenders; the Cache Components cacheability setter exists but has no caller yet.
+
+### #3099: fix(cache): reject unsafe unstable cache fills (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4176c843.
+- What it does: unstable_cache() rejects a fill that used dynamic APIs; its key moves to v5.
+
+### #3189: fix(cloudflare): tolerate staged cache propagation (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The Cloudflare CDN warm loop retries until every identity matches, tolerating staged propagation (packages/cloudflare/src/cdn-warm.ts).
+
+### #3420: fix(server): serve fetch(new URL(file, import.meta.url)) assets in server code (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: c0f645ee4.
+- What it does: `fetch(new URL("./file", import.meta.url))` and `readFile` of such URLs in server code load the asset on Node and Workers, as Next's edge sandbox serves them (Next test `edge-compiler-can-import-blob-assets`).
+
+### #3422: fix(pages-router): render styled-jsx styles during SSR (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: styled-jsx styles render during Pages SSR (merged with #2220 and #2894).
+
+### #3436: fix(nitro): honour outputFileTracingIncludes and outputFileTracingExcludes (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: eb38c7c7c.
+- What it does: Nitro honours outputFileTracingIncludes/Excludes per route, copying included files after Nitro's trace (build/nitro-trace-includes.ts, trace-glob.ts).
+
+### #3464: feat(app-router): seed prerendered pages with their render observations (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Seeded entries are treated as prerendered (`prerendered: true`), so a query-bearing request can use them without a query-invariant render proof.
+- Left out: The PR's render-observation seeding format was not taken; only the prerendered flag on seeding.
+
+### #3652: perf(app-router): start the navigation RSC fetch before learning optimistic route templates (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The navigation RSC fetch starts before the optimistic-route-template work (`createLiveNavigationFetch`, server/app-browser-navigation-response.ts), as Next's segment cache spawns the dynamic request in the same turn.
+
+### #3657: perf(build): skip Pages Router client paths when pages/ has no page files (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages Router client paths are skipped when pages/ has no page files (`hasPagesRouterFiles`), and `documentOnly` routes skip auto prefetch.
+
+### #3668: fix(navigation): render history restores against their own params (@james-elicx, draft)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: The branch already renders history restores against their own params (`activateNavigationSnapshot()` in the restore `beforeCommit`, app-browser-entry.ts). The PR's e2e `use-params-history.spec.ts` and fixture came over; its `notify:false` commit did not.
+
+### #3669, fixes #3638: test(pages): pin case-sensitive /_next/data route recognition (@Yi-111-a)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Case variants of `/_next/data/` were already rejected (exact-case `startsWith`). The PR's case-variant tests came over.
+
+### #3741, fixes #3740: fix(image): serve /_next/image on Nitro production builds and honor images.minimumCacheTTL (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: eb38c7c7c.
+- What it does: Idea adapted: /_next/image answers the image on Nitro instead of a 302.
+
+### #3747, fixes #3746: fix(nitro): trace React so bundled CommonJS dependencies share one copy (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: eb38c7c7c.
+- What it does: Idea adapted: React is named in Nitro traceDeps so a bundled CommonJS require shares the server's copy (`resolveNitroTraceDeps`, index.ts).
+
+### #3760, fixes #3757: fix(build): honour JSON import attributes on files without a .json extension (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: c0f645ee4.
+- What it does: `with { type: "json" }` works on files without a .json extension.
+
+### #3766, fixes #3765: fix(nitro): serve bundles under an absolute assetPrefix's path (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: eb38c7c7c.
+- What it does: Idea adapted: Nitro serves build assets under an absolute assetPrefix's path.
+
+### #3771, fixes #3428: fix(pages-router): render app/not-found for a hybrid Pages notFound (@AhmedElBanna80)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: Its diff was applied as is: a hybrid Pages notFound renders app/not-found with the source Cache-Control.
+
+### #3787, fixes #3680: fix(app-router): build the route-miss 404 from app/ alone (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: Partial: with app/layout, the actions of app/layout and app/not-found are owned by every path, so an action on a route-miss page runs.
+
+### #3788, fixes #3725: fix(app-router): keep an ancestor loading.tsx outside a shared layout on navigation (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: fc7322418.
+- What it does: An ancestor loading.tsx outside a shared layout keeps its boundary on navigation (`resolveLoadingResetKey`), on top of #4220.
+
+### #3794: fix(metadata): return status and redirect responses when metadata routes call notFound() or redirect() (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: notFound(), forbidden(), unauthorized() and redirect() in a metadata route return their status or redirect.
+
+### #3799: fix(app-router): keep a mounted loading boundary when committing a prefetched loading shell (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 4f985e7a2.
+- What it does: A mounted loading boundary under the same key is not shown again when a prefetched loading shell commits (route tree segments in the manifest, loading-shell tree position, shown-segment-fallbacks registry). Ports the e2e ancestor-loading-prefetch.
+
+### #3800: fix(metadata): let metadata routes set cookies and send them on the response (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: Cookies a metadata route sets reach the response.
+
+### #3805: fix(dynamic): port Next.js react-loadable for Pages Router next/dynamic (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 269a831ea.
+- What it does: Pages Router next/dynamic is a port of Next's react-loadable (loadableGenerated keys, dynamicIds in `__NEXT_DATA__`, LoadableContext).
+
+### #3834: fix(pages): match client config rules against the locale-prefixed pathname (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 269a831ea.
+- What it does: Pages config rules match the locale-prefixed pathname, as Next's processRoutes does; relative destinations carry the basePath.
+
+### #3837: fix(pages): redirect each i18n domain's default locale to that domain (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 269a831ea.
+- What it does: Each i18n domain's default locale redirects to that domain before the global default rule.
+
+### #3849: fix(build): reject request APIs imported under a "use client" boundary (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Request and cache APIs (`next/headers`, `next/root-params`, `after`, `revalidatePath`, `cacheLife`, `cacheTag`) imported under a "use client" boundary fail the build, as Next's `assert_client_graph` (react_server_components.rs) does (plugins/client-graph-server-apis.ts).
+
+### #3864: fix(build): allow server-only in "use cache" modules a Client Component imports (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `server-only` in a "use cache" module a Client Component imports no longer fails the client build; Next skips both `use server` and `use cache` modules.
+
+### #3865: fix(build): check Pages Router modules for request and cache APIs (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The #3849 check also covers Pages Router modules (Pages roots, SSR-environment roots), as Next applies it to the Pages compile.
+
+### #3908: fix(pages): keep trailing index segments in data URLs (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `/_next/data/<id>/blog/index.json` keeps the trailing index segment: pages-data-route.ts denormalizes like Next's `denormalizePagePath` (only a leading `/index/`).
+
+### #3909: fix(pages): run middleware before the stale data 404 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Middleware runs before the stale-buildId data 404 in dev and prod, as Next's router-server does, not only with `skipProxyUrlNormalize`.
+
+### #3912: fix(pages): answer middleware data misses with a 404 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A middleware app's `_next/data` miss answers 404 instead of 200 `{}` (pages-request-pipeline.ts, dev-server.ts), as Next's router-server does.
+
+### #3916: fix(redirects): stop host captures from moving an external redirect to another host (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Host captures are percent-encoded in external redirect authorities, as rewrites already were. This differs from Next (verbatim substitution) and is recorded in docs/reference/differences.mdx.
+
+### #4000: fix(pages-router): keep interpolated dynamic routes that resolve to // paths on the app origin (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An interpolated dynamic href that resolves to a `//` path stays on the app origin instead of being treated as protocol-relative (shims/router.ts, url-utils.ts).
+
+### #4003: fix(pages-router): navigate interpolated // catch-all paths behind a basePath or locale prefix like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Same as #4000 behind a basePath or locale prefix (popstate, route-regex query, history `as`, link.tsx), as Next does.
+
+### #4056: fix(pages): let API route headers override middleware headers (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages API route headers win over middleware's in the hybrid bridge (app-pages-bridge.ts), as Next sets middleware headers on `res` before the handler.
+
+### #4077: fix(pages): port patchSetHeaderWithCookieSupport to Pages responses (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Ports Next's `patchSetHeaderWithCookieSupport` (server/lib/patch-set-header.ts) to Pages responses: middleware cookies are merged, `setHeader` after send is a no-op.
+
+### #4078: fix(pages): keep a thrown API route's headers on its 500 response (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Reduced scope: the headline case (headers before the first write kept on the 500) was already on the branch; the remaining thrown-after-headers cases came over.
+
+### #4079: fix(pages): append edge API route headers after middleware's (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Edge API route headers are appended after middleware's (`res.appendHeader` semantics of next-server.ts) instead of replacing them.
+
+### #4149: fix(app-router): hold prefetches for a revalidation cooldown after revalidating Server Actions (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Prefetches wait a revalidation cooldown after a revalidating Server Action (Next `segment-cache/scheduler.ts` REVALIDATION_COOLDOWN_MS); the branch's static/dynamic prefetch cache split is kept.
+
+### #4217, fixes #3604: fix(app-router): reload when the Server Action client chunk fails to load (@Gourav224)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: When the lazy Server Action client chunk fails to load (after a deploy), the page reloads instead of failing every action (closes #3604).
+
+### #4277: fix(cache): check a fetch read's own tags, not only the ones its entry carries (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A fetch read checks its own tags plus soft tags, like Next's incremental-cache `combinedTags` (MemoryCacheHandler, KV and Response Store adapters).
+
+### #4330, fixes #4302: fix(build): resolve the next-js export condition with Cache Components (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c0f645ee4.
+- What it does: With Cache Components the `next-js` export condition is resolved in server and browser bundles, like webpack-config.ts.
+
+### #4368: fix(pages-api): send res.json() through res.send() like Next.js's sendJson() (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: `res.json()` goes through `res.send()` like Next's sendJson().
+
+### #4371: fix(pages-router): drain a rejected API request body before answering (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b4933f094.
+- What it does: A rejected Pages API request body is drained before answering.
+
+### #4395: fix(app-router): render an action redirect from a refresh that committed while the action ran (@ash1day)
+
+- Decision: `adapted`.
+- Commit: b84229de1.
+- What it does: A Server Action redirect renders after another action's refresh committed while it ran.
+
+### #4396: fix(prerender): skip middleware when rendering filesystem paths for the build (@ash1day)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Middleware does not run when the build prerenders filesystem paths (App and Pages), as Next's static generation runs none.
+
+### #4403, fixes #4397: fix(app-router): intercept from a source middleware redirects to its public URL (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: When middleware redirects an interception source, vinext follows that one same-origin redirect so the modal renders; anything else answers 404.
+
+### #4410, fixes #4394: fix(app-router): answer 500 and render the right boundary for errors before the shell (@Gourav224)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Part 2 only: an error before the shell renders the boundary above a throwing layout (closes #4394). Part 1 was already on the branch (768fd9d87).
+
+### #4475: fix(build): fail the build on render errors during prerendering (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A render error caught during prerendering fails the build like next build (server/prerender-render-error.ts).
+
+### #4494: perf: overlap independent awaits on navigation, prefetch, and Pages dev render (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: only the router.prefetch overlap of the prefetch-policy import and the route-owner preload.
+- Left out: The navigation-fetch half is #3652's; the Pages dev-render half was not taken.
+
+### #4542: fix(app-router): never store a runtime ISR render that reported an error (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A runtime ISR render that reported an error is never stored; the previous entry is kept (app-page-cache-finalizer.ts).
+
+### #4549: fix(app-router): fail an on-demand revalidation whose render reported an error (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An on-demand revalidation whose render reported an error answers 500 and keeps the previous entry (`keepPreviousAppPageEntry`).
+
+### #4552: fix(build): resolve optimized barrel entries through Vite (@Tiscs)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: optimizePackageImports resolves barrel entries through Vite (`this.resolve`, dev prebundle ids) with per-importer origins instead of an environment-wide map, and guards optimized packages left external on the server.
+
+### #4574, fixes #4573: fix(app-router): queue router.refresh() behind an in-flight navigation (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: b84229de1.
+- What it does: router.refresh() queues behind an in-flight navigation and refreshes where it landed (app-browser-refresh-queue.ts).
+
+### #4575: fix(app-router): settle a queued refresh when the document load starts (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A queued refresh settles when the router's document load actually starts (app-browser-document-load.ts), on top of the #4574 refresh queue (b84229de1). Part of #4573.
+
+### #4623: fix(app-router): only admit generated params that supply every route param (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A parallel slot's generateStaticParams row must supply every route param; a row that omits a parent param no longer admits any value (`areStaticParamsAllowed`, app-page-request.ts).
+
+### #4646: fix(app-router): reject inline "use server" functions in client modules like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Inline "use server" functions in client modules are rejected like Next's server_actions.rs.
+
+### #4647: fix(app-router): reject server-only exports from "use client" pages, layouts and routes like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `metadata`, `generateMetadata` and `generateStaticParams` exported from "use client" pages, layouts and routes are rejected (plugins/app-client-entry-exports.ts).
+
+### #4654, fixes #4538: fix: drop stale framing from decoded fetch cache responses (@vincent-lxc)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Decoded fetch-cache responses drop content-encoding, content-length and transfer-encoding framing (shims/fetch-cache.ts).
+
+### #4655, fixes #4596: fix(app-router): store only the renderer's Link header on prerendered pages (@vincent-lxc)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Build prerenders store only the renderer's Link header, not config/middleware Link values that are applied again at serve time.
+
+### #4663: fix: store a Cache Components client page that reads searchParams as static (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A Cache Components client page that reads searchParams is stored as static; the gap documented in docs/reference/differences.mdx is removed.
+
+### #4665: feat(app-router): prefetch static shells of pages under loading.tsx (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages under loading.tsx get a static-shell prefetch, not only the loading shell; applied on top of the branch's `canPrefetchPage`/`isReusablePage` split in shims/internal/app-route-prefetch-policy.ts.
+
+### #4670: fix(cache-components): leave soon-stale caches out of shells (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: only the missing half, soon-stale entries left out of the resume data cache (shims/resume-data-cache.ts). The cache-runtime half was already in (2e0139a89).
+
+### #4671: fix(cache-components): prefetch static shells of pages under root params (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages under root params get static-shell prefetches (prefetch policy no longer gates on `requiresRouteTreePrefetch`).
+
+### #4672: fix(cache-components): prefetch static shells of dynamic routes with parallel slots (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Dynamic routes with parallel slots get static-shell prefetches.
+
+### #4673: fix(cache-components): hang a static render's client page searchParams (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A static render's client page searchParams hang (`createClientPageSearchParamsHang`) instead of rejecting with a bailout, like Next's makeHangingSearchParams.
+
+### #4700: fix(fetch-cache): preserve stale responses after synchronous refetch failures (@itsrayeedscodespace)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A synchronous throw from a background refetch keeps the stale response instead of a second foreground fetch (shims/fetch-cache.ts).
+
+### #4744: fix(app-router): reuse prefetches whose route owns none of the mounted slots that changed (@rikbrown)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A prefetch is reused when the slots the target route owns agree with the mounted ones; slots the route does not own no longer force a miss (`isPrefetchCacheEntryCompatibleWithMountedSlots`, shims/app-router-navigation.ts). Next keys prefetches by URL, not by mounted slots.
+
+### #4745: fix(app-router): keep a Route Handler's browser Cache-Control when its request path differs from its cache path (@rikbrown)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A Route Handler keeps its own browser Cache-Control when its request path differs from its cache path (after a rewrite).
+
+### #4746: fix(prerender): don't render dynamically configured routes for their generateStaticParams paths (@ash1day)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A force-dynamic or revalidate=0 route is not rendered for its generateStaticParams paths at build (build/prerender.ts), as Next's create-component-tree.tsx skips it.
+
+### #4751: fix(config): drop the slash before a redirect's repeat param that matched nothing (@ash1day)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A redirect drops the slash before a repeat param that matched nothing (`/old` -> `/new`, not `/new/`), via `execConfigSource` (config-matchers.ts).
+
+### #4753: fix(metadata): render the Open Graph tags of each type like Next.js (@ash1day)
+
+- Decision: `adapted`.
+- Commit: 3031c8a99.
+- What it does: Open Graph tags of each og:type render in Next 16.4.6's order; an unknown type throws.
+
+### #4755: fix(metadata): build robots directives like Next.js (@ash1day)
+
+- Decision: `adapted`.
+- Commit: 3031c8a99.
+- What it does: Robots directives are built like Next's `resolveRobotsValue`, googleBot included.
+
+### #4772, fixes #4742: fix(routing): handle missing convention symlink targets (@NeilPant)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Convention lookups already use `fs.existsSync`, which skips dangling symlinks; the PR's tests came over (closes #4742).
+
+### #4777, fixes #4769: fix(image): honor custom advertised optimizer paths (@Duo-ee)
+
+- Decision: `adapted`.
+- Commit: 67ed4227b.
+- What it does: `images.path` is the prefix next/image's default loader emits, under basePath like Next.
+
+### #4793: fix(app-router): report errors caught by the default global-error boundary (@rikbrown)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Errors caught by the default global-error boundary are reported as the implicit root boundary.
+
+### #4817, fixes #4416: fix(pages): preserve bodyless middleware prefetch responses (@Tibefox)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages part: bodyless (204/205/304) middleware prefetch responses no longer throw in `fetchUncachedPagesData` (pages-data-fetch-dedup.ts).
+
+### #4819, fixes #4741: Deduplicate server-inserted HTML in prerendered pages (@zitihc)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Server-inserted HTML is emitted once per shell in prerendered pages (per-callback dedupe in app-ssr-entry.ts / navigation-context-state.ts).
+
+### #4820, fixes #4710: fix(app-router): report render errors outside the work unit (@zitihc)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Render errors are reported outside the render work unit (`workUnitAsyncStorage.exit`), as Next's instrumentation hooks do.
+
+### #4821, fixes #4144: fix(app-router): replay HMR updates received before bootstrap (@zitihc)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Fixes #4144, already fixed by 6da8cfa3f (HMR update before hydration), which had no test. The PR's Playwright case came over.
+
+### #4823, fixes #4464: test(app-router): cover prerendering after a caught cache error (@zitihc)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Prerendering after a caught `use cache` error already works; the PR's `caught/[id]` fixture and test (tests/use-cache-caught-error-prerender.test.ts) came over.
+
+### #4824, fixes #4768: test(routing): cover static route precedence after rewrites (@zitihc)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Its eight static-precedence-after-rewrite cases came over; #4768 was already handled.
+
+### #4834: fix(cloudflare): regenerate a data entry read in a static shell (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The Cloudflare Response Store regenerates a data entry read in a static shell instead of throwing "did not rewrite data key".
+
+### #4901: fix(build): compile service workers registered with new URL() like Next.js 16.4 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Service workers registered with `new URL(..., import.meta.url)` are compiled like Next.js 16.4, with Turbopack's xxh3 names instead of the PR's truncated SHA-256.
+
+### #4909: fix(instrumentation): read instrumentationClientInject hooks per transition and isolate their errors (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: instrumentationClientInject hooks are read per transition and their errors isolated.
+
+### #4912: fix(tracing): trace route module loading and preparation like Next.js 16.4 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: App side: "load route module" and "prepare route module" spans like Next's load-components.ts and route-module.ts.
+- Left out: The Pages side was not taken.
+
+### #4922: feat(app-router): support experimental.useOffline and next/offline (@luigiplr)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `experimental.useOffline` and `next/offline` are implemented like Next's client/components/offline.ts.
+
+### #4985: fix(tracing): insert a Next.request root span around middleware like Next.js 16.4 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A `Next.request` root span wraps middleware and the trace context is forwarded to the render, as server/web/adapter.ts does.
+
+### #4996: fix(app-router): let a route group's slot page take a URL before a later sibling folder's page (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A route group's slot page takes a URL before a later sibling folder's page (`discoverSlotSubRoutes`, routing/app-route-graph.ts), following Turbopack's app_structure.rs.
+
+### #4997: fix(app-router): fill a synthetic route's sibling slot with its pattern-compatible page (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A synthetic route's sibling slot is filled with its pattern-compatible catch-all page (`findSlotCatchAllPage`), as Next's normalize-catchall-routes does.
+
+### #4999: fix(app-router): scroll only to a parallel route the navigation rendered, and drop a layout-less segment's slots (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Scroll goes only to a parallel route the navigation rendered, and a layout-less segment's slots are dropped; redesigned onto the branch's per-slot scroll targets instead of the PR's wiring.
+
+### #5032: fix(metadata): run file image generators in loader-tree order and place slot not-founds by their folders (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 3031c8a99.
+- What it does: File image generators run in loader-tree order; a failing hidden image file fails the head before user code.
+
+### #5033: fix(metadata): resolve the branch's image files before any generateMetadata runs (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 3031c8a99.
+- What it does: A branch's image files resolve before any generateMetadata runs.
+
+### #5035: fix(metadata): pass slot, intercept and not-found file images to generateMetadata's parent (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 3031c8a99.
+- What it does: Slot, intercept and not-found file images reach generateMetadata's parent, located by the page's directory segments instead of the PR's new folderSegments field.
+
+### #5052, fixes #5051: fix(app-router): link the root layout's CSS ahead of client component CSS (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The root layout's CSS is linked ahead of client component CSS (closes #5051).
+
+### #5058: fix(pages-router): sign preview data as an HS256 JWT like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: c2e10bc0e.
+- What it does: Pages preview data is an HS256 JWT with iat/exp checks, like Next's fast-jwt api-resolver.ts.
+
+### #5059: fix(pages-router): render NextScript without a wrapper element like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: NextScript renders its scripts without the placeholder `<span>` wrapper, so they are siblings of `__NEXT_DATA__` like Next.
+
+### #5060: fix(app-router): reject an invalid segment revalidate value like next build (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An invalid segment `revalidate` value fails the build and throws in dev like Next (app-segment-config.ts, patch-fetch.ts).
+
+### #5061: fix(script): mark Pages Router scripts with data-nscript like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Pages Router scripts carry `data-nscript` like Next's client/script.tsx and pages/_document.tsx (shims/script.tsx).
+
+### #5062: fix(pages-router): import _document and _app before the page like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `_document` and `_app` are imported before the page (and instrumentation initializers in that order) in the Pages server entry and dev server.
+
+### #5065: fix(turbopack): run turbopack.rules webpack loaders (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `turbopack.rules` webpack loaders run (plugins/turbopack-loaders.ts, `extractTurbopackRules` in next-config.ts); `vinext check` no longer reports them ignored.
+
+### #5067: fix(turbopack): support turbopack.rules module types (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `turbopack.rules` module types (`raw`, `text`, `bytes`, `json`, `ecmascript`, `typescript`, `asset`) on top of #5065.
+
+### #5069: fix(build): fail on an unresolved @next/codemod comment like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An unresolved `@next-codemod-error` comment fails the build like Next's `lint_codemod_comments.rs`.
+
+### #5071: fix(css): report Next's install-sass message when sass is missing (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A missing `sass` package reports Next's install-sass message.
+
+### #5072: fix(deploy): link each stylesheet once with a deployment ID (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Stylesheets referenced from JS keep the `?dpl=` deployment ID, so the preload helper no longer adds a second, unversioned link (utils/built-asset-url.ts).
+
+### #5075: fix(build): honour compiler.emotion (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `compiler.emotion` is honoured through Next's SWC options (`@emotion/react` import source); `vinext check` lists it supported.
+
+### #5076: test(e2e): build monorepo deploy fixtures from their Next.js project directory (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Deploy-suite harness: monorepo fixtures build from their Next.js project directory.
+
+### #5077: fix(build): name client import.meta.url from the workspace root and percent-encode it like Turbopack (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Client `import.meta.url` is named from the workspace root (port of Next's lib/find-root.ts) and percent-encoded like Turbopack.
+
+### #5082: fix(check): compare slash paths when detecting symlinked route directories (@shulaoda)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `vinext check` compares slash paths when detecting symlinked route directories (Windows).
+
+### #5086: test: resolve temp roots with fs.realpathSync.native (@shulaoda)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: temp roots resolved with `fs.realpathSync.native` in the tests that need it.
+
+### #5087: fix(app-router): answer a re-forwarded Server Action with action-not-found (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A re-forwarded Server Action answers action-not-found instead of `{}` 200 (app-action-forwarding.ts), as action-handler.ts does.
+
+### #5089: fix(dev): give dynamic image imports in web workers the StaticImageData shape (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: In dev, dynamic image imports inside web workers get the `StaticImageData` shape, as the worker build already did.
+
+### #5100: fix(app-router): catch a named slot's error in its owning segment's error boundary (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A named slot's error is caught by its owning segment's error boundary (app-page-route-wiring.tsx), as create-component-tree.tsx passes `error` to every slot.
+
+### #5101: fix(app-router): keep a layout's own page on a soft navigation to a slot-only URL (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A layout's own page stays bound to its children slot on a soft navigation to a slot-only URL.
+
+### #5102: feat(app-router): support experimental.explicitParallelRouteChildren (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `experimental.explicitParallelRouteChildren` is supported in routing and the RSC manifest, not only to derive strict route matching.
+
+### #5103: fix(app-router): render no access boundaries for a layout without a children slot (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A layout without a children slot renders no not-found/forbidden/unauthorized boundaries, as create-component-tree.tsx attaches them only to the children router.
+
+### #5106: fix(pages-router): mark getStaticProps props with __N_SSG like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: getStaticProps props carry `__N_SSG` (`STATIC_PROPS_ID`) like Next, in pages-page-data.ts and dev-server.ts.
+
+### #5107: fix(pages-router): keep the request pathname in a rewritten Pages API route's req.url (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A rewritten Pages API route's `req.url` keeps the request pathname, not the rewrite target (pages-api-route.ts).
+
+### #5108: fix(prod-server): discard an unread request body once the response finishes (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The prod server discards an unread request body once the response finishes, so keep-alive does not stall after a 413.
+
+### #5109: fix(e2e): wait for the deploy-suite server without rendering a request (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Deploy-suite harness: wait for the server without rendering `/`.
+
+### #5110: fix(app-router): report two pages resolving to the same path in Next.js's wording (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Two pages resolving to the same path are reported in Next's wording (`validateDuplicatePages`).
+
+### #5111: fix(middleware): fail the build on a runtime segment config in proxy.ts like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A `runtime` segment config in proxy.ts fails the build with Next's message (get-page-static-info.ts).
+
+### #5112: fix(app-router): render a layout while its sync use() page suspends without loading UI (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A layout renders while its sync `use()` page suspends without loading UI (app-page-element-builder.ts).
+
+### #5113: fix(pages-router): fetch a fallback page's data in the visible locale on hydration (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A fallback page's data is fetched in the visible locale on hydration (shims/router.ts).
+
+### #5114: fix(build): fail on TypeScript in a dependency outside transpilePackages like Next.js (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Partial: TypeScript in a dependency outside `transpilePackages` fails the build like Next ("Unknown module type"); the PR's rejection is narrower than Next's, never wider.
+
+### #5115: fix(app-router): fail the build for a non-leaf parallel slot without a default under loose route matching (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Under loose route matching, a non-leaf parallel slot without default.tsx fails the build (routing/missing-parallel-route-default.ts).
+
+### #5116: fix(config): fail on the removed experimental.turbopackPersistentCaching options like Next.js (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The removed `experimental.turbopackPersistentCaching` options fail config load like Next.
+
+### #5117: fix(app-router): fail an RSC render on an invalid router state tree and accept Next.js _rsc hashes (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: An invalid `Next-Router-State-Tree` fails the RSC render and Next's `_rsc` hashes are accepted (app-router-state-tree-header.ts, app-rsc-cache-busting.ts).
+
+### #5118: fix(app-router): omit the client-only hooks from the react-server next/navigation like Next.js (@james-elicx, draft)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The react-server `next/navigation` no longer exports the client-only hooks, as Next's react-server entry does.
+
+### #5122: fix(pages-router): serve TRACE requests on the Pages production server (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: The Pages production handler maps TRACE through `toFetchRequestMethod`, so TRACE no longer 500s (prod-server.ts).
+
+### #5124: test(routing): exercise nested root-param getters on Windows (@MadhurBagdare)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Its nested root-param getter test came over; the Windows CI job change did not.
+
+### #5126, fixes #5043: test(app-router): cover dynamic interception across dev route rebuilds (@MadhurBagdare)
+
+- Decision: `tests-only`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- Why: Its dev route-rebuild interception spec came over; #5043 was already not applicable on the branch.
+
+### #5129, fixes #5128: fix(optimize-imports): analyze TypeScript barrels in optimizePackageImports (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: TypeScript barrels are parsed as TypeScript in optimizePackageImports, so their export map is no longer empty.
+
+### #5134, fixes #5131: fix(build): ship outputFileTracingIncludes and drop outputFileTracingExcludes in Nitro and standalone output (@alcora-dev)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: `outputFileTracingIncludes` are shipped and `outputFileTracingExcludes` dropped in standalone output (build/output-file-tracing.ts); the Nitro side is eb38c7c7c.
+
+### #5137: fix(cache): preserve HEAD responses when body cleanup fails (@naman-sharma12345)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: A HEAD response survives a failing body cleanup in the ISR coalescer (isr-cache.ts).
+
+### #5139: fix(config): capture value-less has conditions and group-less host regexes in redirects and rewrites (@cleissonom)
+
+- Decision: `adapted`.
+- Commit: 5b7edd741 (round commit; the PR's author is a co-author).
+- What it does: Value-less `has` conditions and group-less host regexes capture params like Next's prepare-destination.ts matchHas.

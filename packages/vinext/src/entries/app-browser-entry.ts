@@ -9,7 +9,7 @@ import type { AppRoute } from "../routing/app-router.js";
 import { patternsStructurallyEquivalent, type RouteManifest } from "../routing/app-route-graph.js";
 import { toBrowserRouteManifestWire } from "../routing/browser-route-manifest.js";
 import { hashRoutePatternParts } from "../routing/hashed-route-patterns.js";
-import type { NextRewrite } from "../config/next-config.js";
+import type { NextI18nConfig, NextRewrite } from "../config/next-config.js";
 
 /**
  * Generate the virtual browser entry module.
@@ -26,7 +26,7 @@ export function generateBrowserEntry(
     beforeFiles: [],
     fallback: [],
   },
-  locales: readonly string[] = [],
+  i18n: Pick<NextI18nConfig, "defaultLocale" | "domains" | "locales"> | null | undefined = null,
   classifier?: AppRouteDynamicRenderClassifier,
   instantConfigReader?: AppRouteInstantConfigReader,
   hasPartialPrefetching?: (route: AppRoute) => boolean,
@@ -47,6 +47,18 @@ export function generateBrowserEntry(
   // document navigation), like Next.js, so it gets none (issue #3624).
   const routeHandlers = pagesPrefetchRoutes.length > 0 ? toHashedRouteHandlerRoutes(routes) : [];
   const clientRewrites = toClientRewrites(rewrites);
+  // Hybrid route ownership matches config rewrites against the
+  // default-locale-prefixed pathname, as the server does.
+  const configDefaultLocale = i18n
+    ? {
+        defaultLocale: i18n.defaultLocale,
+        domains: i18n.domains?.map(({ domain, defaultLocale, http }) => ({
+          domain,
+          defaultLocale,
+          ...(http ? { http } : {}),
+        })),
+      }
+    : undefined;
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
 import ${JSON.stringify(canonicalLocationPath)};
@@ -59,7 +71,8 @@ window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(routeHandlers)};
 // the same — whichever entry runs first emits both globals).
 window.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(pagesPrefetchRoutes)};
 window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
-window.__VINEXT_LOCALES__ = ${JSON.stringify(locales)};
+window.__VINEXT_LOCALES__ = ${JSON.stringify(i18n?.locales ?? [])};
+window.__VINEXT_CONFIG_DEFAULT_LOCALE__ = ${JSON.stringify(configDefaultLocale)};
 import ${JSON.stringify(entryPath)};`;
 }
 

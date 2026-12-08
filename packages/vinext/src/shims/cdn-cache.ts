@@ -208,6 +208,14 @@ export type CdnCacheAdapter = {
   captureAppPageDocument?(): ((document: CdnAppPageDocument | null) => void) | undefined;
 
   /**
+   * Whether the edge's page read also finds a path's own PPR shell and hands
+   * it to the render's read of the shell instead of serving it. The data cache
+   * stores the shell under the page's document and RSC keys when its reads
+   * and writes name that part (`appPageShellPart`).
+   */
+  readonly pageReadsOwnShells?: boolean;
+
+  /**
    * Whether this adapter sends the 304 for a Pages render whose If-None-Match
    * matches. When it does, the render returns the page, so an adapter that
    * stores completed responses stores the page rather than the 304.
@@ -289,6 +297,16 @@ export type CdnCacheAdapter = {
 // streamed MISS response. Keep it identical so default behavior is unchanged.
 const PENDING_DYNAMIC_CACHE_CONTROL = "no-store, must-revalidate";
 
+// A brand rather than an `instanceof` check, since duplicated stage modules
+// each have their own class. A subclass may store pages elsewhere, so only the
+// default itself carries it.
+const READS_DATA_CACHE = Symbol.for("vinext.cdnCacheAdapter.readsDataCache");
+
+/** Whether an adapter's page reads are the data cache's, as the default's are. */
+export function cdnCacheAdapterReadsDataCache(adapter: CdnCacheAdapter): boolean {
+  return (adapter as { [READS_DATA_CACHE]?: unknown })[READS_DATA_CACHE] === true;
+}
+
 /**
  * Default origin-managed ISR strategy: store page artifacts in the data cache,
  * serve HIT/STALE from it, run in-process background regeneration, and emit the
@@ -298,8 +316,11 @@ const PENDING_DYNAMIC_CACHE_CONTROL = "no-store, must-revalidate";
  */
 export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
   readonly ownsBackgroundRevalidation = true;
+  readonly [READS_DATA_CACHE]: boolean;
 
-  constructor(private readonly buildIdentity?: string) {}
+  constructor(private readonly buildIdentity?: string) {
+    this[READS_DATA_CACHE] = new.target === DefaultCdnCacheAdapter;
+  }
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const { getDataCacheHandler } = await import("./cache-handler.js");

@@ -99,7 +99,9 @@ export function middleware() {
 }
 `,
   "lib/middleware-conditions.ts": READ_CONDITIONS,
-  // Imported by an Edge route and a Node.js route: it keeps Node's conditions.
+  // Imported by an Edge route and a Node.js route: each route runtime gets its
+  // own copy with its own conditions, as Next.js bundles it once per runtime
+  // (cloudflare/vinext#2935).
   "lib/shared-conditions.ts": READ_CONDITIONS,
   "app/layout.tsx": `export default function Root({ children }: { children: React.ReactNode }) {
   return <html><body>{children}</body></html>;
@@ -148,7 +150,7 @@ async function expectConditions(baseUrl: string): Promise<void> {
   const edgeRoute = await fetch(`${baseUrl}/edge-route`);
   expect(edgeRoute.status).toBe(200);
   expect(JSON.parse(edgeRoute.headers.get("x-conditions") ?? "null")).toEqual(EDGE_SERVER);
-  expect(await edgeRoute.json()).toEqual({ conditions: EDGE_SERVER, shared: NODE_SERVER });
+  expect(await edgeRoute.json()).toEqual({ conditions: EDGE_SERVER, shared: EDGE_SERVER });
 
   const nodeRoute = await fetch(`${baseUrl}/node-route`);
   expect(await nodeRoute.json()).toEqual({ conditions: NODE_SERVER, shared: NODE_SERVER });
@@ -239,8 +241,9 @@ describe("package exports resolved for the Edge runtime", () => {
     try {
       await expectConditions(baseUrl);
 
-      // A Node.js route starts importing the Edge route's module: it is shared
-      // now, so it goes back to Node's conditions without a restart.
+      // A Node.js route starts importing the Edge route's module without a
+      // restart: the Node.js route reads its own copy with Node's conditions,
+      // and the Edge route keeps the Edge copy (cloudflare/vinext#2935).
       fs.writeFileSync(
         path.join(root, "app/node-route/route.ts"),
         `import { conditions } from "../edge-route/conditions";
@@ -248,10 +251,13 @@ export function GET() { return Response.json({ conditions }); }
 `,
       );
       await expect
-        .poll(async () => (await (await fetch(`${baseUrl}/edge-route`)).json()).conditions, {
+        .poll(async () => (await (await fetch(`${baseUrl}/node-route`)).json()).conditions, {
           timeout: 15_000,
         })
         .toEqual(NODE_SERVER);
+      expect((await (await fetch(`${baseUrl}/edge-route`)).json()).conditions).toEqual(
+        EDGE_SERVER,
+      );
     } finally {
       await server.close();
     }

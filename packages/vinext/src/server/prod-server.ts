@@ -40,8 +40,11 @@ import {
   NodeImageCache,
   optimizeNodeImage,
   resolveNodeImageOptimizer,
+  type NodeImageOptimizerSource,
 } from "./node-image-optimization.js";
 import {
+  getImageOptimizer,
+  getImageOptimizerRevision,
   handleImageOptimization,
   imageSourceErrorResponse,
   internalImageUpstreamResponse,
@@ -57,6 +60,7 @@ import {
   isSafeImageContentType,
   detectImageContentType,
   IMAGE_DETECTION_LENGTH,
+  imageSourceLimit,
   sourceImageCacheControl,
   readImageOptimizationSignal,
   readInternalImageSource,
@@ -64,11 +68,13 @@ import {
   DEFAULT_IMAGE_SIZES,
   type ImageConfig,
   type ImageOptimizationSignal,
+  type ImageOptimizer,
 } from "./image-optimization.js";
 import { normalizePath } from "./normalize-path.js";
 import { closeServerOnTerminationSignals, trackBackgroundWork } from "./prod-server-shutdown.js";
 import { registerPrerenderCloudflareLoader } from "../build/prerender-cloudflare-loader.js";
 import {
+  basePathRootRedirect,
   canonicalizeRequestPathname,
   filterInternalHeaders,
   getRepeatedSlashRedirect,
@@ -110,8 +116,14 @@ import type {
   PrerenderSpecialErrorMarker,
 } from "vinext/shims/request-context";
 import { collectInlineCssManifest } from "../build/inline-css.js";
-import { readPrerenderSecret, readServerCompress } from "../build/server-manifest.js";
 import {
+  readPrerenderSecret,
+  readServerCompress,
+  readServerGenerateEtags,
+} from "../build/server-manifest.js";
+import {
+  isMiddlewareSetCookieHeader,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -433,12 +445,17 @@ function mergeResponseHeaders(
   middlewareHeaders: Record<string, string | string[]>,
   response: Response,
 ): Record<string, string | string[]> {
-  const merged: Record<string, string | string[]> = { ...middlewareHeaders };
+  const merged: Record<string, string | string[]> = {};
+  // `x-middleware-set-cookie` is middleware's internal cookie copy for this
+  // render; the client only receives Set-Cookie (Next.js send-response).
+  for (const [k, v] of Object.entries(middlewareHeaders)) {
+    if (!isMiddlewareSetCookieHeader(k)) merged[k] = v;
+  }
 
   // Copy all non-Set-Cookie headers from the response (response wins on conflict)
   // Headers.forEach() always yields lowercase keys
   response.headers.forEach((v, k) => {
-    if (k === "set-cookie") return;
+    if (k === "set-cookie" || isMiddlewareSetCookieHeader(k)) return;
     merged[k] = v;
   });
 
@@ -500,17 +517,22 @@ const IMAGE_REPRESENTATION_HEADERS = buildCacheStateHeaders(IMAGE_RESPONSE_CACHE
 // Constant header-name sets for `omitHeadersCaseInsensitive`. Hoisted to module
 // scope so the Set allocation happens once at module load instead of per response.
 // All entries must be lowercase.
-const OMIT_BODY_HEADERS: ReadonlySet<string> = new Set(["content-length", "content-type"]);
+const OMIT_BODY_HEADERS: ReadonlySet<string> = new Set([
+  "content-length",
+  "content-type",
+  "x-middleware-set-cookie",
+]);
 const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-encoding",
   "content-length",
   "content-range",
   "content-type",
+  "x-middleware-set-cookie",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
 ]);
 
-// Signal headers an App Router image endpoint 400 keeps but its image replaces.
+// Signal headers an image endpoint error keeps but its image replaces.
 const IMAGE_ERROR_SIGNAL_HEADERS = ["content-type", "content-encoding"] as const;
 
 function omitHeadersCaseInsensitive(
@@ -592,6 +614,8 @@ function mergeVaryHeader(
   }
   return merged;
 }
+
+const ETAG_HEADER: ReadonlySet<string> = new Set(["etag"]);
 
 const OMIT_METHOD_NOT_ALLOWED_HEADERS: ReadonlySet<string> = new Set([
   "allow",
@@ -891,21 +915,35 @@ function withImageSourceCacheControl(
 }
 
 /**
- * The type of the file the static cache serves for an image source, from its
- * first bytes as the image endpoint types every source rather than by its
- * name, or undefined when the cache has no such file.
+ * The most bytes the image endpoint reads of a source requested with `method`.
+ * Next.js requests a source with the endpoint's own method, so one other than
+ * GET or HEAD gets the static file's 405 rather than a 413.
  */
-async function detectStaticImageContentType(
+function imageSourceReadLimit(method: string | undefined, config?: ImageConfig): number {
+  return method === "GET" || method === "HEAD" ? imageSourceLimit(config) : Infinity;
+}
+
+/**
+ * The file the static cache serves for an image source: past `limit`, or its
+ * type from its first bytes, as the image endpoint types every source rather
+ * than by its name. Undefined when the cache has no such file.
+ */
+async function staticImageSource(
   cache: StaticFileCache,
   pathname: string,
-): Promise<string | null | undefined> {
+  limit: number,
+): Promise<{ tooLarge: true } | { tooLarge: false; contentType: string | null } | undefined> {
   const lookupPath = staticCacheLookupPath(pathname);
   const entry = lookupPath === null ? undefined : cache.lookup(lookupPath);
   if (!entry) return undefined;
   const { buffer, headers, path, size } = entry.original;
+  // Next.js answers 413 for a source past the limit before typing it
+  // (fetchInternalImage in packages/next/src/server/image-optimizer.ts).
+  if (size > limit) return { tooLarge: true };
   const label = headers["Content-Type"] ?? null;
   if (buffer) {
-    return detectImageContentType(buffer.subarray(0, IMAGE_DETECTION_LENGTH), label, size);
+    const bytes = buffer.subarray(0, IMAGE_DETECTION_LENGTH);
+    return { tooLarge: false, contentType: detectImageContentType(bytes, label, size) };
   }
   const file = await fsp.open(path, "r");
   try {
@@ -917,15 +955,36 @@ async function detectStaticImageContentType(
       if (read.bytesRead === 0) break;
       bytesRead += read.bytesRead;
     }
-    return detectImageContentType(bytes.subarray(0, bytesRead), label, size);
+    const contentType = detectImageContentType(bytes.subarray(0, bytesRead), label, size);
+    return { tooLarge: false, contentType };
   } finally {
     await file.close();
   }
 }
 
 /**
+ * The image backend a Node server keeps: the one its build's `images.optimizer`
+ * creates, inside the entry's require scope so a CommonJS adapter resolves
+ * beside the built entry, else the process-wide registration it started with.
+ * A `setImageOptimizer` call after startup overrides it, `null` included, so
+ * another build started in the same process never reuses or replaces this
+ * server's backend. Workers register theirs on the first request instead.
+ */
+function createServerImageOptimizerGetter(
+  entry: { __createConfiguredImageOptimizer?: () => ImageOptimizer | null },
+  entryRequire: ServerEntryRequire,
+): () => ImageOptimizer | null {
+  const configuredOptimizer = runWithServerEntryRequire(entryRequire, () =>
+    entry.__createConfiguredImageOptimizer?.(),
+  );
+  const revision = getImageOptimizerRevision();
+  const initialOptimizer = configuredOptimizer ?? getImageOptimizer();
+  return () => (getImageOptimizerRevision() === revision ? initialOptimizer : getImageOptimizer());
+}
+
+/**
  * Answer an image request for a file in the static cache through the Node
- * optimizer (the registered backend, else the application's `sharp`), as
+ * optimizer (the configured backend, else the application's `sharp`), as
  * Next.js does. False when there is no optimizer, so the file is served as-is.
  * A public file passes the Cache-Control a direct request gets, or null; a
  * build asset passes undefined.
@@ -940,13 +999,16 @@ async function serveNodeOptimizedImage(
   publicFileCacheControl: string | null | undefined,
   allowedWidths: number[],
   imageConfig: ImageConfig | undefined,
-  optimizerRoots: readonly string[],
+  optimizerSource: NodeImageOptimizerSource,
   imageCache: NodeImageCache,
 ): Promise<boolean> {
+  // Next.js requests the source with the endpoint's own method, so a method
+  // other than GET or HEAD gets the static file's 405, never an image.
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
   const lookupPath = staticCacheLookupPath(sourcePath);
   const file = lookupPath === null ? undefined : cache.lookup(lookupPath)?.original;
   if (!file) return false;
-  const optimizer = await resolveNodeImageOptimizer(optimizerRoots);
+  const optimizer = await resolveNodeImageOptimizer(optimizerSource);
   if (!optimizer) return false;
   const response = await imageCache.handle(imageRequest, imageConfig, () =>
     optimizeNodeImage(
@@ -987,10 +1049,10 @@ async function serveNodeRemoteImage(
   sourceHref: string,
   allowedWidths: number[],
   imageConfig: ImageConfig | undefined,
-  optimizerRoots: readonly string[],
+  optimizerSource: NodeImageOptimizerSource,
   imageCache: NodeImageCache,
 ): Promise<void> {
-  const optimizer = await resolveNodeImageOptimizer(optimizerRoots);
+  const optimizer = await resolveNodeImageOptimizer(optimizerSource);
   const response = await imageCache.handle(imageRequest, imageConfig, () =>
     handleImageOptimization(
       imageRequest,
@@ -1050,7 +1112,7 @@ async function serveNodeInternalImage(
   sourceResponse: Response,
   allowedWidths: number[],
   imageConfig: ImageConfig | undefined,
-  optimizerRoots: readonly string[],
+  optimizerSource: NodeImageOptimizerSource,
   imageCache: NodeImageCache,
   sendError: (status: number, body: string) => void,
 ): Promise<void> {
@@ -1065,7 +1127,7 @@ async function serveNodeInternalImage(
     sendError(upstream.status, await upstream.text());
     return;
   }
-  const optimizer = await resolveNodeImageOptimizer(optimizerRoots);
+  const optimizer = await resolveNodeImageOptimizer(optimizerSource);
   const response = await imageCache.handle(imageRequest, imageConfig, () =>
     handleImageOptimization(
       imageRequest,
@@ -1105,6 +1167,9 @@ async function serveNodeInternalImage(
  * `stagedHeaders` go on every response for the file. `representationHeaders` go
  * only on responses that carry the file's bytes (200 and 206), never on a 304,
  * 412, 416 or 405.
+ *
+ * Without `generateEtags`, the file has no ETag, as next.config
+ * `generateEtags: false` gives `next start`'s static files none.
  */
 async function tryServeStatic(
   req: IncomingMessage,
@@ -1112,6 +1177,7 @@ async function tryServeStatic(
   clientDir: string,
   pathname: string,
   compress: boolean,
+  generateEtags: boolean,
   cache?: StaticFileCache,
   stagedHeaders?: Record<string, string | string[]>,
   statusCode?: number,
@@ -1184,18 +1250,26 @@ async function tryServeStatic(
     // The cache adds `Vary: Accept-Encoding` to the identity and 304 headers
     // whenever a precompressed sidecar exists. With compression disabled no
     // representation varies by Accept-Encoding, so drop that token.
-    const notModifiedBaseHeaders = encodingAllowed
-      ? entry.notModifiedHeaders
-      : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding");
-    const originalHeaders = encodingAllowed
-      ? entry.original.headers
-      : omitVaryToken(entry.original.headers, "Accept-Encoding");
-    const variantHeaders = variant === entry.original ? originalHeaders : variant.headers;
+    const fileHeaders = (headers: Record<string, string | string[]>) =>
+      generateEtags ? headers : omitHeadersCaseInsensitive(headers, ETAG_HEADER);
+    const notModifiedBaseHeaders = fileHeaders(
+      encodingAllowed
+        ? entry.notModifiedHeaders
+        : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding"),
+    );
+    const originalHeaders = fileHeaders(
+      encodingAllowed
+        ? entry.original.headers
+        : omitVaryToken(entry.original.headers, "Accept-Encoding"),
+    );
+    const variantHeaders =
+      variant === entry.original ? originalHeaders : fileHeaders(variant.headers);
 
+    const entryEtag = generateEtags ? entry.etag : undefined;
     const validators = extraHeaders
-      ? resolveStaticValidators(entry.etag, entry.mtimeMs, extraHeaders)
+      ? resolveStaticValidators(entryEtag, entry.mtimeMs, extraHeaders)
       : undefined;
-    const effectiveEtag = validators ? validators.etag : entry.etag;
+    const effectiveEtag = validators ? validators.etag : entryEtag;
     const effectiveMtimeMs = validators ? validators.mtimeMs : entry.mtimeMs;
 
     const preconditionResult =
@@ -1228,7 +1302,7 @@ async function tryServeStatic(
       requestRange,
       ifRange,
       entry.original.size,
-      effectiveEtag ?? "",
+      effectiveEtag,
       effectiveMtimeMs,
       responseStatus,
     );
@@ -1339,13 +1413,14 @@ async function tryServeStatic(
   // behaviour and survives deploys). Use resolved.path (not the encoded
   // pathname) so that ext and the hash extraction both come from the file.
   // Fall back to mtime for non-hashed files.
-  const etag =
-    (isHashed && etagFromFilenameHash(resolved.path, ext)) ||
-    `W/"${resolved.size}-${Math.floor(resolved.mtimeMs / 1000)}"`;
+  const etag = generateEtags
+    ? (isHashed && etagFromFilenameHash(resolved.path, ext)) ||
+      `W/"${resolved.size}-${Math.floor(resolved.mtimeMs / 1000)}"`
+    : undefined;
   const baseHeaders: Record<string, string | string[]> = {
     "Content-Type": ct,
     "Cache-Control": cacheControl,
-    ETag: etag,
+    ...(etag ? { ETag: etag } : {}),
     "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
     "Accept-Ranges": "bytes",
     ...extraHeaders,
@@ -1381,7 +1456,7 @@ async function tryServeStatic(
   if (preconditionResult === "not-modified") {
     const notModifiedBaseHeaders: Record<string, string | string[]> = {
       "Cache-Control": cacheControl,
-      ETag: etag,
+      ...(etag ? { ETag: etag } : {}),
       "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
       ...extraHeaders,
     };
@@ -1398,7 +1473,7 @@ async function tryServeStatic(
     requestRange,
     ifRange,
     resolved.size,
-    effectiveEtag ?? "",
+    effectiveEtag,
     effectiveMtimeMs,
     responseStatus,
   );
@@ -1497,7 +1572,7 @@ function sendStaticMethodNotAllowed(
 }
 
 function resolveStaticValidators(
-  etag: string,
+  etag: string | undefined,
   mtimeMs: number,
   extraHeaders: Record<string, string | string[]>,
 ): { etag: string | undefined; mtimeMs: number } {
@@ -1547,7 +1622,7 @@ function resolveRequestedRange(
   rangeHeader: string | undefined,
   ifRangeHeader: string | undefined,
   size: number,
-  etag: string,
+  etag: string | undefined,
   mtimeMs: number,
   responseStatus: number,
 ): ByteRange {
@@ -1698,6 +1773,7 @@ async function sendWebResponse(
   // Collect headers, handling multi-value headers (e.g. Set-Cookie)
   const nodeHeaders: Record<string, string | string[]> = {};
   webResponse.headers.forEach((value, key) => {
+    if (isMiddlewareSetCookieHeader(key)) return;
     const existing = nodeHeaders[key];
     if (existing !== undefined) {
       nodeHeaders[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
@@ -1744,7 +1820,7 @@ async function sendWebResponse(
 
   // Convert Web ReadableStream to Node.js Readable and pipe to response.
   // Readable.fromWeb() is available since Node.js 17.
-  const nodeStream = Readable.fromWeb(webResponse.body as import("stream/web").ReadableStream);
+  const nodeStream = Readable.fromWeb(webResponse.body as import("node:stream/web").ReadableStream);
 
   if (shouldCompress) {
     // Use streaming flush modes so progressive HTML remains decodable before the
@@ -2248,6 +2324,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   const prerenderSecret = readPrerenderSecret(serverDir);
   // next.config `compress: false` turns compression off, as in `next start`.
   const compress = compressOption && readServerCompress(serverDir);
+  // next.config `generateEtags: false` gives static files no ETag.
+  const generateEtags = readServerGenerateEtags(serverDir);
 
   // Import the RSC handler. importServerEntryModule uses the bare file://
   // URL so lazy chunks that import the entry back resolve to the same module
@@ -2255,6 +2333,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   // rebuild to the same path (e.g. across test describe blocks).
   const rscModule = await importServerEntryModule(rscEntryPath);
   const rscEntryRequire = createServerEntryRequire(rscEntryPath);
+  const getServerImageOptimizer = createServerImageOptimizerGetter(rscModule, rscEntryRequire);
   const rscHandler = resolveAppRouterHandler(rscModule.default);
   const workerEntry =
     rscModule.default && typeof rscModule.default === "object"
@@ -2348,7 +2427,10 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   // .br/.gz/.zst variants (generated at build time) are detected automatically.
   const staticCache = await StaticFileCache.create(clientDir, { basePath: appRouterBasePath });
   // Like `next`, which lists `sharp` as an optional dependency, the app owns it.
-  const imageOptimizerRoots = [serverDir, process.cwd()];
+  const imageOptimizerSource: NodeImageOptimizerSource = {
+    configured: getServerImageOptimizer,
+    roots: [serverDir, process.cwd()],
+  };
   // Like Next.js' `.next/cache/images`, beside the build output.
   const imageCache = new NodeImageCache(
     path.join(path.dirname(clientDir), "cache", "images"),
@@ -2409,7 +2491,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         params.imageUrl,
         appImageAllowedWidths,
         imageConfig,
-        imageOptimizerRoots,
+        imageOptimizerSource,
         imageCache,
       );
       return;
@@ -2442,8 +2524,17 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       sourcePath: string,
       publicFileCacheControl?: string | null,
     ): Promise<boolean> => {
-      const contentType = await detectStaticImageContentType(staticCache, sourcePath);
-      if (contentType === undefined) return false;
+      const staticSource = await staticImageSource(
+        staticCache,
+        sourcePath,
+        imageSourceReadLimit(req.method, imageConfig),
+      );
+      if (staticSource === undefined) return false;
+      if (staticSource.tooLarge) {
+        sendImageError(413, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
+        return true;
+      }
+      const { contentType } = staticSource;
       if (contentType === null) {
         sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
         return true;
@@ -2463,7 +2554,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           publicFileCacheControl,
           appImageAllowedWidths,
           imageConfig,
-          imageOptimizerRoots,
+          imageOptimizerSource,
           imageCache,
         )
       ) {
@@ -2475,6 +2566,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         clientDir,
         sourcePath,
         false,
+        // Next.js's image optimizer always sends an ETag.
+        true,
         staticCache,
         withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
         undefined,
@@ -2539,7 +2632,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           sourceResponse,
           appImageAllowedWidths,
           imageConfig,
-          imageOptimizerRoots,
+          imageOptimizerSource,
           imageCache,
           sendImageError,
         );
@@ -2606,10 +2699,17 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       pathname === "/__vinext/prerender/static-params" ||
       pathname === "/__vinext/prerender/param-matching" ||
       pathname === "/__vinext/prerender/pages-static-paths" ||
-      pathname === "/__vinext/prerender/metadata-routes"
+      pathname === "/__vinext/prerender/metadata-routes" ||
+      // Only the prerender serves it; at runtime it is an ordinary request.
+      (pathname === VINEXT_PRERENDER_NOT_FOUND_PATH && process.env.VINEXT_PRERENDER === "1")
     ) {
       const secret = req.headers[VINEXT_PRERENDER_SECRET_HEADER];
       if (!prerenderSecret || secret !== prerenderSecret) {
+        // Marked so the build fails on a 404 page it couldn't render, unlike
+        // a 403 the page answers itself.
+        if (pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
+          res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+        }
         res.writeHead(403);
         res.end("Forbidden");
         return;
@@ -2639,7 +2739,17 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         resolveServiceWorkerAssetPath(pathname, appRouterBasePath) ??
         resolveAppRouterAssetPath(pathname, appAssetPathPrefix, appRouterAssetPrefix);
       if (assetLookupPath) {
-        if (await tryServeStatic(req, res, clientDir, assetLookupPath, compress, staticCache)) {
+        if (
+          await tryServeStatic(
+            req,
+            res,
+            clientDir,
+            assetLookupPath,
+            compress,
+            generateEtags,
+            staticCache,
+          )
+        ) {
           return;
         }
       }
@@ -2653,7 +2763,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       );
       if (
         clientBuildFile &&
-        (await tryServeStatic(req, res, clientDir, clientBuildFile, compress, staticCache))
+        (await tryServeStatic(
+          req,
+          res,
+          clientDir,
+          clientBuildFile,
+          compress,
+          generateEtags,
+          staticCache,
+        ))
       ) {
         return;
       }
@@ -2712,6 +2830,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           // The signal is the file's URL pathname, which tryServeStatic decodes.
           staticFileSignal,
           compress,
+          generateEtags,
           staticCache,
           staticResponseHeaders,
           response.status,
@@ -2892,6 +3011,8 @@ async function createPagesRouterRequestHandler(
   // a rebuild to the same output path.
   const serverEntry = await importServerEntryModule(serverEntryPath);
   const serverEntryRequire = createServerEntryRequire(serverEntryPath);
+  // The image endpoint needs the backend before any page renders.
+  const getServerImageOptimizer = createServerImageOptimizerGetter(serverEntry, serverEntryRequire);
   const {
     renderPage,
     handleApiRoute: handleApi,
@@ -2943,6 +3064,8 @@ async function createPagesRouterRequestHandler(
 
   // next.config `compress: false` turns compression off, as in `next start`.
   const compress = compressOption && readServerCompress(serverDir);
+  // next.config `generateEtags: false` gives static files no ETag.
+  const generateEtags = readServerGenerateEtags(serverDir);
 
   // Extract config values (embedded at build time in the server entry)
   const basePath: string = vinextConfig?.basePath ?? "";
@@ -3001,7 +3124,10 @@ async function createPagesRouterRequestHandler(
   // Build the static file metadata cache at startup (same as App Router).
   const staticCache = await StaticFileCache.create(clientDir, { basePath });
   // Like `next`, which lists `sharp` as an optional dependency, the app owns it.
-  const imageOptimizerRoots = [serverDir, process.cwd()];
+  const imageOptimizerSource: NodeImageOptimizerSource = {
+    configured: getServerImageOptimizer,
+    roots: [serverDir, process.cwd()],
+  };
   // Like Next.js' `.next/cache/images`, beside the build output.
   const imageCache = new NodeImageCache(
     path.join(path.dirname(clientDir), "cache", "images"),
@@ -3105,6 +3231,41 @@ async function createPagesRouterRequestHandler(
       return;
     }
 
+    // Like `next build` prerendering `/404` from `pages/404` or `_error`,
+    // render the build's 404 page on its own, never through redirects,
+    // middleware, rewrites or a route that would answer a nonexistent path.
+    // Only the prerender serves it; at runtime it is an ordinary request.
+    if (pathname === VINEXT_PRERENDER_NOT_FOUND_PATH && process.env.VINEXT_PRERENDER === "1") {
+      const secret = req.headers[VINEXT_PRERENDER_SECRET_HEADER];
+      if (!prerenderSecret || secret !== prerenderSecret) {
+        // Marked so the build fails on a 404 page it couldn't render, unlike
+        // a 403 the page answers itself.
+        res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      if (typeof renderPage !== "function") {
+        res.writeHead(404);
+        res.end("This page could not be found");
+        return;
+      }
+      const { renderPagesPrerenderNotFound } = await import("./pages-prerender-not-found.js");
+      const response = await renderPagesPrerenderNotFound(
+        new Request(new URL(rawUrl, `http://${resolveHost(req, `${host}:${port}`)}`), {
+          headers: filterInternalHeaders(nodeHeadersToWebHeaders(req.headers)),
+        }),
+        i18nConfig,
+        (renderRequest, renderPath) =>
+          renderPage(renderRequest, renderPath, ssrManifest, undefined, undefined, {
+            notFoundPage: true,
+            originalUrl: renderPath,
+          }),
+      );
+      await sendWebResponse(response, req, res, compress);
+      return;
+    }
+
     // ── 1. Hashed build assets ─────────────────────────────────────
     // Serve Vite build output (hashed JS/CSS bundles in /_next/static/)
     // before middleware. These are always public and don't need protection.
@@ -3130,7 +3291,17 @@ async function createPagesRouterRequestHandler(
       resolveServiceWorkerAssetPath(pathname, basePath) ??
       resolveAppRouterAssetPath(pathname, pagesAssetPathPrefix, assetPrefix);
     if (pagesAssetLookup) {
-      if (await tryServeStatic(req, res, clientDir, pagesAssetLookup, compress, staticCache)) {
+      if (
+        await tryServeStatic(
+          req,
+          res,
+          clientDir,
+          pagesAssetLookup,
+          compress,
+          generateEtags,
+          staticCache,
+        )
+      ) {
         return;
       }
     }
@@ -3138,7 +3309,15 @@ async function createPagesRouterRequestHandler(
       const clientBuildFile = resolveClientBuildFile(rawPagesPathname, basePath, clientBuildFiles);
       if (
         clientBuildFile &&
-        (await tryServeStatic(req, res, clientDir, clientBuildFile, compress, staticCache))
+        (await tryServeStatic(
+          req,
+          res,
+          clientDir,
+          clientBuildFile,
+          compress,
+          generateEtags,
+          staticCache,
+        ))
       ) {
         return;
       }
@@ -3150,6 +3329,8 @@ async function createPagesRouterRequestHandler(
       // the basePath gating of rewrites/redirects/headers below — Next.js
       // only applies default rules to requests inside basePath, and only
       // applies `basePath: false` rules to requests outside it.
+      // Checked once the Web Request's host is known (below).
+      const basePathRootPathname = requestPathname;
       const hadBasePath = !basePath || hasBasePath(requestPathname, basePath);
       const restoreLocaleRootTrailingSlash = shouldRestoreLocaleRootTrailingSlash(requestPathname, {
         trailingSlash,
@@ -3249,6 +3430,21 @@ async function createPagesRouterRequestHandler(
         // @ts-expect-error — duplex needed for streaming request bodies
         duplex: hasBody ? "half" : undefined,
       });
+      const basePathRootResponse = basePathRootRedirect(
+        basePathRootPathname,
+        basePath,
+        trailingSlash,
+        rawQs,
+        {
+          i18n: i18nConfig,
+          hostname: new URL(webRequest.url).hostname,
+          skipProxyUrlNormalize,
+        },
+      );
+      if (basePathRootResponse) {
+        await sendWebResponse(basePathRootResponse, req, res, compress);
+        return;
+      }
       const middlewareRequest =
         isDataReq && skipProxyUrlNormalize
           ? new Request(new URL(originalRenderUrl, webRequest.url), webRequest)
@@ -3485,9 +3681,24 @@ async function createPagesRouterRequestHandler(
           // dispatching the built-in image endpoint, which it serves only
           // under the basePath, including when a rewrite targets it there.
           if (resolvedPathnameHasBasePath && isImageOptimizationPath(requestPathname)) {
-            for (const [name, value] of Object.entries(stagedHeaders)) {
+            // The image determines its own representation headers, so a staged
+            // Content-Length or Content-Encoding never frames its bytes. As in
+            // the App Router endpoint, only an image replaces a staged
+            // Content-Type and Content-Encoding, and an error keeps them.
+            for (const [name, value] of Object.entries(
+              omitHeadersCaseInsensitive(stagedHeaders, OMIT_STATIC_RESPONSE_HEADERS),
+            )) {
               res.setHeader(name, value);
             }
+            const sendImageError = (status: number, body: string) => {
+              for (const [name, value] of Object.entries(stagedHeaders)) {
+                if (IMAGE_ERROR_SIGNAL_HEADERS.some((signal) => signal === name.toLowerCase())) {
+                  res.setHeader(name, value);
+                }
+              }
+              res.writeHead(status);
+              res.end(body);
+            };
             const parsedUrl = new URL(resolvedUrl, "http://localhost");
             const params = parseImageParams(
               parsedUrl,
@@ -3502,8 +3713,7 @@ async function createPagesRouterRequestHandler(
               },
             );
             if (!params) {
-              res.writeHead(400);
-              res.end("Bad Request");
+              sendImageError(400, "Bad Request");
               return true;
             }
             if (isRemoteImageSource(params.imageUrl)) {
@@ -3517,7 +3727,7 @@ async function createPagesRouterRequestHandler(
                 params.imageUrl,
                 allowedImageWidths,
                 pagesImageConfig,
-                imageOptimizerRoots,
+                imageOptimizerSource,
                 imageCache,
               );
               return true;
@@ -3525,8 +3735,7 @@ async function createPagesRouterRequestHandler(
             // Check the extension of the file actually served, not the `url`
             // text, whose query or hash could carry an image extension.
             const sendUnsafeContentType = () => {
-              res.writeHead(400);
-              res.end(IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
+              sendImageError(400, IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
             };
             const isSafeSourcePath = (sourcePath: string) =>
               isSafeImageContentType(
@@ -3548,11 +3757,19 @@ async function createPagesRouterRequestHandler(
               sourcePath: string,
               publicFileCacheControl?: string | null,
             ): Promise<boolean> => {
-              const contentType = await detectStaticImageContentType(staticCache, sourcePath);
-              if (contentType === undefined) return false;
+              const staticSource = await staticImageSource(
+                staticCache,
+                sourcePath,
+                imageSourceReadLimit(req.method, pagesImageConfig),
+              );
+              if (staticSource === undefined) return false;
+              if (staticSource.tooLarge) {
+                sendImageError(413, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
+                return true;
+              }
+              const { contentType } = staticSource;
               if (contentType === null) {
-                res.writeHead(400);
-                res.end(INVALID_IMAGE_SOURCE_MESSAGE);
+                sendImageError(400, INVALID_IMAGE_SOURCE_MESSAGE);
                 return true;
               }
               if (!isSafeImageContentType(contentType, pagesImageConfig?.dangerouslyAllowSVG)) {
@@ -3573,7 +3790,7 @@ async function createPagesRouterRequestHandler(
                   publicFileCacheControl,
                   allowedImageWidths,
                   pagesImageConfig,
-                  imageOptimizerRoots,
+                  imageOptimizerSource,
                   imageCache,
                 )
               ) {
@@ -3585,6 +3802,8 @@ async function createPagesRouterRequestHandler(
                 clientDir,
                 sourcePath,
                 false,
+                // Next.js's image optimizer always sends an ETag.
+                true,
                 staticCache,
                 withImageSourceCacheControl(
                   imageSecurityHeaders,
@@ -3657,12 +3876,9 @@ async function createPagesRouterRequestHandler(
                 source.response,
                 allowedImageWidths,
                 pagesImageConfig,
-                imageOptimizerRoots,
+                imageOptimizerSource,
                 imageCache,
-                (status, body) => {
-                  res.writeHead(status);
-                  res.end(body);
-                },
+                sendImageError,
               );
               return true;
             }
@@ -3676,10 +3892,7 @@ async function createPagesRouterRequestHandler(
             }
             sendImageSourceError(
               source !== null && "status" in source ? source.status : null,
-              (status, body) => {
-                res.writeHead(status);
-                res.end(body);
-              },
+              sendImageError,
             );
             return true;
           }
@@ -3702,6 +3915,7 @@ async function createPagesRouterRequestHandler(
             clientDir,
             requestPathname,
             compress,
+            generateEtags,
             staticCache,
             stagedHeaders,
           );
@@ -3751,7 +3965,7 @@ async function createPagesRouterRequestHandler(
           (responseBody.length > 0 ? result.defaultContentType : undefined);
         const responseHeaders: Record<string, string | string[]> = {};
         response.headers.forEach((v, k) => {
-          if (k === "set-cookie") return;
+          if (k === "set-cookie" || isMiddlewareSetCookieHeader(k)) return;
           responseHeaders[k] = v;
         });
         const setCookies = response.headers.getSetCookie?.() ?? [];

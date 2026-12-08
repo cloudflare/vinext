@@ -40,6 +40,7 @@ import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cachea
 import { hasCdnResponsePolicy, isCdnResponsePolicyHeader } from "./cache-control.js";
 import { applyRouteHandlerMiddlewareContext } from "./app-route-handler-middleware-context.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
+import { MIDDLEWARE_SET_COOKIE_HEADER } from "./headers.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { isFetchForbiddenStandIn } from "./fetch-forbidden-method.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
@@ -220,8 +221,11 @@ function withInitialResponseHeaders(
   // An edge handler's WebSocket upgrade cannot be rebuilt with headers.
   if (isWebSocketUpgradeResponse(response)) return response;
   const headers = new Headers(initialResponseHeaders);
+  // Staged middleware headers include the internal cookie copy so this request
+  // can read it. The client only receives Set-Cookie.
+  headers.delete(MIDDLEWARE_SET_COOKIE_HEADER);
   for (const [name, value] of response.headers) {
-    if (name !== "set-cookie") headers.set(name, value);
+    if (name !== "set-cookie" && name !== MIDDLEWARE_SET_COOKIE_HEADER) headers.set(name, value);
   }
   for (const cookie of response.headers.getSetCookie()) headers.append("Set-Cookie", cookie);
   return new Response(response.body, {

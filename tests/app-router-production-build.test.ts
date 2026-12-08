@@ -1150,7 +1150,7 @@ export default function Page() {
 
       expect(
         JSON.parse(fs.readFileSync(path.join(outDir, "server", "vinext-server.json"), "utf-8")),
-      ).toEqual({ prerenderSecret: sharedSecret, compress: true });
+      ).toEqual({ prerenderSecret: sharedSecret, compress: true, generateEtags: true });
       expect(fs.readFileSync(path.join(outDir, "server", "index.js"), "utf-8")).toContain(
         sharedSecret,
       );
@@ -1853,7 +1853,7 @@ export default async function OpenGraphImage() {
       expect(rscModule.__hasPagesDir).toBe(true);
 
       // Verify the RSC handler can serve the App route under basePath
-      const appResponse = await rscModule.default(new Request("http://localhost/app/"));
+      const appResponse = await rscModule.default(new Request("http://localhost/app"));
       expect(appResponse.status).toBe(200);
       const appHtml = await appResponse.text();
       expect(appHtml).toContain("App Router");

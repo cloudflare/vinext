@@ -113,6 +113,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   APP_RSC_RENDER_MODE_NAVIGATION,
   getStaticShellPrefetchStage,
+  VINEXT_NEEDS_RUNTIME_REQUEST_HEADER,
   VINEXT_VARY_PARAMS_HEADER,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -143,6 +144,8 @@ import { resolveAppPageTraceOperation } from "./app-page-tracing.js";
 import {
   coalesceOnDemandResponse,
   type AppPageCacheSetter,
+  type AppPageShellGetter,
+  type AppPageShellSetter,
   type ISRCacheEntry,
 } from "./isr-cache.js";
 import {
@@ -439,6 +442,8 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isDraftMode: boolean,
     isForceStatic: boolean,
     isForceDynamic: boolean,
+    /** Records the request's read of its path's own shell. */
+    ownShellRead?: AppPagePprOwnShellRead,
   ): Promise<Response | AppPagePprShellResume | null>;
   /**
    * After a page rendered dynamically, produce in the background the shell of
@@ -449,6 +454,8 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     currentRevalidateSeconds: number | null,
     isDraftMode: boolean,
     isForceDynamic: boolean,
+    /** The request's read of the shell, which producing it reuses. */
+    ownShellRead?: AppPagePprOwnShellRead,
   ): void;
   /**
    * Ask generateStaticParams as `tryServe` would, without a shell, when the
@@ -467,6 +474,13 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
   ): Promise<void>;
   warm(options: WarmPprFallbackShellCachesOptions): Promise<void>;
 };
+
+/**
+ * The request's read of its path's own shell (`cached` is set once the read
+ * succeeded), which producing the shell after the render reuses instead of
+ * reading the shell again.
+ */
+export type AppPagePprOwnShellRead = { cached?: ISRCacheEntry | null };
 
 export type AppPagePprState = PprFallbackShellState;
 
@@ -569,10 +583,23 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   isrDebug?: AppPageDebugLogger;
   isrGet: AppPageCacheGetter;
   isrFallbackShellHtmlKey: (pathname: string) => string;
-  /** Read a fallback shell from the data cache. Defaults to `isrGet`. */
-  isrGetFallbackShell?: AppPageCacheGetter;
+  /**
+   * Read a fallback shell from the data cache, naming the page part a path's
+   * own shell is stored under. Defaults to `isrGet`.
+   */
+  isrGetFallbackShell?: AppPageShellGetter;
+  /**
+   * Whether `isrGet` reads where `isrGetFallbackShell` does, so a page read is
+   * its read of the path's own shell, stored under the page's keys.
+   */
+  isrGetReadsFallbackShells?: boolean;
+  /**
+   * Whether a page read finds the path's own shell under the page's keys,
+   * that of `isrGet` or an edge's, so the shell is stored under both.
+   */
+  isrPageReadsFindOwnShells?: boolean;
   /** Store a fallback shell a request rendered. Without it, shells are only read. */
-  isrSetFallbackShell?: AppPageCacheSetter;
+  isrSetFallbackShell?: AppPageShellSetter;
   isrHtmlKey: (pathname: string) => string;
   isrRscKey: (
     pathname: string,
@@ -1128,10 +1155,16 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
     // Like Next.js with Partial Prefetching, a prefetch past the shell stage
     // renders for the request: it holds the page's cached content, private
     // caches included, and leaves its dynamic data out.
+    // So does an App Shell the client asks for at runtime (a RuntimeShell
+    // request, `Next-Router-Prefetch: 3`): its static attempt reported a hole
+    // for request data, as Next.js's static App Shell attempt falls back to
+    // a runtime shell request (segment-cache/scheduler.ts).
     if (
       prefetchStage === "prefetch" ||
       prefetchStage === "navigation" ||
-      prefetchesAtRuntime(options.route)
+      prefetchesAtRuntime(options.route) ||
+      (prefetchStage === "shell" &&
+        options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "3")
     ) {
       const runtimePrefetchResponse = await serveAppPageRuntimePrefetch(
         options,
@@ -1464,7 +1497,28 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
             const body = response.body ? await response.arrayBuffer() : null;
             isPartial = pprRuntime.getState()?.hasDynamicBoundary === true;
             const headers = new Headers(response.headers);
-            headers.set(VINEXT_VARY_PARAMS_HEADER, JSON.stringify([...varyParams].sort()));
+            // Like Next.js's `needsRuntimeRequest`, an App Shell that left a
+            // hole for request data tells the client a runtime shell request
+            // returns more. Other stages of a Partial Prefetching route
+            // already render for the request.
+            if (
+              prefetchStage === "shell" &&
+              !isRuntimePrefetch &&
+              pprRuntime.getState()?.hasRuntimeDataAccess === true
+            ) {
+              headers.set(VINEXT_NEEDS_RUNTIME_REQUEST_HEADER, "1");
+            }
+            headers.set(
+              VINEXT_VARY_PARAMS_HEADER,
+              JSON.stringify(
+                [...varyParams]
+                  // Like Next.js's, a static shell never varies on search
+                  // params: it leaves them to holes. A runtime prefetch
+                  // renders them.
+                  .filter((name) => isRuntimePrefetch || name !== "?")
+                  .sort(),
+              ),
+            );
             return new Response(body, {
               headers,
               status: response.status,
@@ -1609,6 +1663,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // The build checks this before it prerenders; dev checks each request.
     await assertEnsureStaticNavigationStaticParams(options);
   }
+  // Next.js's `isDynamicRSCRequest`: under PPR, an RSC request that isn't a
+  // prefetch, for a path not generated at build time (no `prefetchDataRoute`)
+  // and not `ensureStatic = "navigation"`. A path generated at build time
+  // answers its RSC requests from the cache, and its regeneration renders the
+  // document.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+  const isDynamicRscRequest =
+    options.pprRuntime !== undefined &&
+    !isEnsureStaticNavigation &&
+    options.isRscRequest &&
+    options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) !== "1" &&
+    options.renderedConcreteUrlPaths?.has(options.cleanPathname) !== true;
   // As in `next build`, an error the not-found, forbidden or unauthorized page
   // reports while it answers the signal of a page Next.js prerenders fails
   // that page's prerender. Only the build's prerender carries the marker; a
@@ -1830,6 +1896,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   };
   let { isCacheCandidate, isUncacheableRender, mountedLayouts } =
     resolveRenderCacheability(isStaticEligible);
+  // The request's read of its own shell, which serving the shell and producing
+  // it after a dynamic render reuse instead of reading it again. The page read
+  // fills it when it reads where the shell is stored.
+  const pprOwnShellRead: AppPagePprOwnShellRead = {};
   if (shouldReadCache && (isStaticEligible || isEveryParamCacheCandidate)) {
     traceOperation = resolveAppPageTraceOperation({
       hasRequestSearchParams,
@@ -1896,6 +1966,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       middlewareHeaders: options.middlewareContext.headers,
       middlewareStatus: options.middlewareContext.status,
       mountedSlotsHeader: options.mountedSlotsHeader,
+      // A path's own shell is stored under its page's keys, as Next.js stores
+      // a path's prerender, so the page read finds it too when it reads the
+      // data cache.
+      onPageEntryRead:
+        options.pprRuntime !== undefined && options.isrGetReadsFallbackShells === true
+          ? (cached) => {
+              pprOwnShellRead.cached = cached;
+            }
+          : undefined,
       async resolveParams() {
         return (await resolveCacheRenderTarget()).navigationParams;
       },
@@ -1907,14 +1986,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         isForceStatic,
         revalidateSeconds: currentRevalidateSeconds,
       }),
-      // As in Next.js, a path generated at build time answers its RSC requests
-      // from the cache, and its regeneration renders the document.
-      isDynamicRscRequest:
-        options.pprRuntime !== undefined &&
-        !isEnsureStaticNavigation &&
-        options.isRscRequest &&
-        options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) !== "1" &&
-        options.renderedConcreteUrlPaths?.has(options.cleanPathname) !== true,
+      isDynamicRscRequest,
       renderFreshPageForCache: async ({ renderDocument }) => {
         const revalidationTarget = await resolveCacheRenderTarget();
         // An interception regenerates as its own route, under its own config.
@@ -2306,6 +2378,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           isDraftMode,
           isForceStatic,
           isForceDynamic,
+          pprOwnShellRead,
         )
       : null;
   if (fallbackShellResult instanceof Response) {
@@ -2661,6 +2734,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             currentRevalidateSeconds,
             isDraftMode,
             isForceDynamic,
+            pprOwnShellRead,
           )
       : undefined;
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
@@ -2716,6 +2790,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isStaticEligible,
     isCacheCandidate,
     isPrerender,
+    // A prerender, such as the build's or a fallback shell's, still captures
+    // its payload, as does a prefetch variant (a static or loading shell),
+    // which Next.js answers from its own prerendered segments. Only a
+    // production navigation's dynamic render is never stored.
+    isDynamicRscRequest:
+      isDynamicRscRequest &&
+      options.isProduction &&
+      !isPrerender &&
+      (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.

@@ -44,6 +44,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
+  createPprFallbackShellRequestDataSuspensePromise,
   createPprFallbackShellSuspensePromise,
   getPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
@@ -57,7 +58,10 @@ import {
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPagePprShellResume } from "../packages/vinext/src/server/app-page-stream.js";
-import type { ISRCacheEntry } from "../packages/vinext/src/server/isr-cache.js";
+import {
+  appIsrStaticShellRscKey,
+  type ISRCacheEntry,
+} from "../packages/vinext/src/server/isr-cache.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import {
   formatAppPprShellState,
@@ -564,6 +568,9 @@ function createDispatchOptions(overrides: CreateDispatchOptionsOverrides = {}) {
     isProduction: overrides.isProduction ?? false,
     isRscRequest: overrides.isRscRequest ?? false,
     isrGet,
+    // Like the default CDN adapter, `isrGet` reads where shells are stored.
+    isrGetReadsFallbackShells: true,
+    isrPageReadsFindOwnShells: true,
     isrFallbackShellHtmlKey(pathname: string) {
       return `shell:${pathname}`;
     },
@@ -667,6 +674,33 @@ function createPprBlogDispatchOptions(overrides: CreateDispatchOptionsOverrides 
     revalidateSeconds: 60,
     route: createPprBlogRoute(),
     ...overrides,
+  });
+}
+
+/** A path's own shell, whose prelude its requests send before their holes. */
+function buildOwnShellEntry(body: string, isStale: boolean): ISRCacheEntry {
+  return buildISRCacheEntry(
+    {
+      ...buildCachedAppPageValue(
+        markAppPprDynamicFallbackShellHtml(`<!DOCTYPE html><html><head></head><body>${body}`),
+      ),
+      postponed: formatAppPprShellState({
+        prelude: true,
+        postponed: { resumableState: {} },
+        resumeDataCache: null,
+        generated: null,
+      }),
+    },
+    isStale,
+  );
+}
+
+function createResumeRecordingSsrHandler(resumes: unknown[]): DispatchOptions["loadSsrHandler"] {
+  return async () => ({
+    async handleSsr(_rsc, _navigation, _fonts, ssrOptions) {
+      resumes.push(ssrOptions?.pprShellResume);
+      return createStream(["</body></html>"]);
+    },
   });
 }
 
@@ -2090,8 +2124,54 @@ describe("app page dispatch", () => {
       });
     });
 
+    // Like Next.js's static prefetch, the shell never renders search params
+    // (`makeHangingSearchParams`), so every query string of the page shares it.
+    it("serves an href with a query string the page's shared shell", async () => {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () => {
+        const searchParams = makeThenableParams({}, undefined, { isSearchParams: true });
+        // Like Next.js's prerender, the shell leaves the read to a hole.
+        try {
+          Reflect.get(searchParams, "q");
+        } catch {}
+        return React.createElement("main", null, "page");
+      });
+      const { options, stored } = createStaticShellOptions({
+        buildPageElement,
+        request: new Request("https://example.test/posts?q=1"),
+        searchParams: new URLSearchParams("q=1"),
+      });
+      options.renderedPathAndSearch = "/posts?q=1";
+
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage(options),
+      );
+      expect(response.headers.get("x-vinext-static-shell")).toBe("partial");
+      // Each request gets its own URL, and the shell its reads of params alone.
+      expect(response.headers.get("x-vinext-rendered-path-and-search")).toBe(
+        encodeURIComponent("/posts?q=1"),
+      );
+      expect(response.headers.get("x-vinext-vary-params")).toBe("[]");
+      expect([...stored.keys()]).toEqual([appIsrStaticShellRscKey("/posts")]);
+      expect(Object.keys(stored.values().next().value?.headers ?? {})).not.toContain(
+        "x-vinext-rendered-path-and-search",
+      );
+
+      const bare = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage({
+          ...options,
+          renderedPathAndSearch: "/posts",
+          request: new Request("https://example.test/posts"),
+          searchParams: new URLSearchParams(),
+        }),
+      );
+      expect(bare.headers.get("x-vinext-static-shell")).toBe("partial");
+      expect(bare.headers.get("x-vinext-rendered-path-and-search")).toBe(
+        encodeURIComponent("/posts"),
+      );
+      expect(buildPageElement).toHaveBeenCalledTimes(1);
+    });
+
     it.each([
-      ["a search string", { searchParams: new URLSearchParams("q=1") }],
       ["an interception", { interceptionContext: "/feed" }],
       ["a development server", { isProduction: false }],
     ] satisfies [string, CreateDispatchOptionsOverrides][])(
@@ -2208,6 +2288,70 @@ describe("app page dispatch", () => {
 
         await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options));
         expect(fallbackParamNames).toEqual([[]]);
+      });
+
+      // Like Next.js's `needsRuntimeRequest`: a hole for request data means a
+      // runtime App Shell request returns more, and a `connection()` hole
+      // doesn't, since only the navigation fills it.
+      // Ref: test/e2e/app-dir/segment-cache/prefetch-static-shell
+      it.each([
+        ["request data", "`cookies()`", "1"],
+        ["connection()", "`connection()`", null],
+      ] as const)(
+        "reports whether an App Shell's %s hole needs a runtime request",
+        async (_name, expression, expected) => {
+          const { options, stored } = createStaticShellOptions({
+            async buildPageElement() {
+              void (expression === "`cookies()`"
+                ? createPprFallbackShellRequestDataSuspensePromise(expression)
+                : createPprFallbackShellSuspensePromise(expression));
+              return React.createElement("main", null, "page");
+            },
+            renderMode: APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL,
+          });
+
+          const response = await runWithRequestContext(createRequestContext(), () =>
+            dispatchAppPage(options),
+          );
+          expect(response.headers.get("x-vinext-static-shell")).toBe("partial");
+          expect(response.headers.get("x-vinext-needs-runtime-request")).toBe(expected);
+          // The stored shell replays it.
+          const replayed = await runWithRequestContext(createRequestContext(), () =>
+            dispatchAppPage(options),
+          );
+          expect(replayed.headers.get("x-vinext-needs-runtime-request")).toBe(expected);
+          expect(stored.size).toBe(1);
+        },
+      );
+
+      // Next.js's static App Shell attempt falls back to a runtime shell
+      // request (`Next-Router-Prefetch: 3`), which renders the request's data.
+      it("renders an App Shell asked for at runtime for the request", async () => {
+        const seen: string[] = [];
+        const request = new Request("https://example.test/posts", {
+          headers: { cookie: "theme=dark", "next-router-prefetch": "3" },
+        });
+        const { options, isrSetFallbackShell } = createStaticShellOptions({
+          async buildPageElement() {
+            seen.push(`theme ${(await cookies()).get("theme")?.value}`);
+            return stagedPage(seen)();
+          },
+          renderMode: APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL,
+          request,
+        });
+        const requestContext = createRequestContext({
+          headersContext: headersContextFromRequest(request),
+        });
+
+        const response = await runWithRequestContext(requestContext, () =>
+          dispatchAppPage(options),
+        );
+        expect(response.headers.get("x-vinext-static-shell")).toBe("partial");
+        expect(response.headers.get("x-vinext-needs-runtime-request")).toBeNull();
+        // Its App Shell stops before prefetch() and navigation().
+        expect(seen).toEqual(["theme dark"]);
+        // It holds the request's data, so it's never stored.
+        expect(isrSetFallbackShell).not.toHaveBeenCalled();
       });
 
       it("keeps both in the static shell", async () => {
@@ -8644,7 +8788,9 @@ describe("app page dispatch", () => {
   // path not generated at build time is never answered from a stored entry: a
   // stale one only schedules its regeneration in the background
   // (`isDynamicRSCRequest` and the `isStale` branch, app-page-runtime.ts in
-  // 16.4.6), so the response is a fresh render.
+  // 16.4.6), so the response is a fresh render, sent uncacheable and never
+  // stored (its `ssgCacheKey` is null). The page renders once in the
+  // foreground and once in the regeneration, which alone writes the entry.
   // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
   it.each([
     {
@@ -8656,14 +8802,12 @@ describe("app page dispatch", () => {
       stored: ["rsc:/posts/hello", "html:/posts/hello"],
     },
     {
-      cacheState: "MISS",
+      cacheState: null,
       label: "a path not generated at build time",
       renderedConcreteUrlPaths: new Set(["/posts/other"]),
-      // Its miss renders from the route's fallback shell, which it schedules
-      // too when the route has none yet. Unlike Next.js, whose dynamic RSC
-      // render is never stored, the miss stores its own payload, as a request
-      // with no entry at all does.
-      foregroundStored: ["rsc:/posts/hello"],
+      // Its render reads the route's fallback shell, which it schedules too
+      // when the route has none yet.
+      foregroundStored: [],
       scheduledKeys: ["rsc:/posts/hello", "shell:/posts/[slug]"],
       stored: ["rsc:/posts/hello"],
     },
@@ -8708,12 +8852,67 @@ describe("app page dispatch", () => {
       await response.arrayBuffer();
 
       expect(response.headers.get("x-vinext-cache")).toBe(cacheState);
+      if (cacheState === null) {
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+      }
       expect(scheduled.map(({ key }) => key)).toEqual(scheduledKeys);
-      await vi.waitFor(() =>
-        expect(isrSet.mock.calls.map(([key]) => key)).toEqual(foregroundStored),
-      );
+      // Let any write the response scheduled land before reading the calls.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(foregroundStored);
       await scheduled[0].renderFn();
       expect(isrSet.mock.calls.map(([key]) => key)).toEqual([...foregroundStored, ...stored]);
+    },
+  );
+
+  // Next.js gives a dynamic RSC request no response cache key, so with no
+  // entry at all it renders without writing one, and sends the render
+  // uncacheable. A path generated at build time answers its RSC requests from
+  // its entry, so its render is stored.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+  it.each([
+    {
+      label: "a dynamic RSC request",
+      headers: { RSC: "1" },
+      renderedConcreteUrlPaths: new Set(["/posts/other"]),
+      stored: [],
+    },
+    {
+      label: "a path generated at build time",
+      headers: { RSC: "1" },
+      renderedConcreteUrlPaths: new Set(["/posts/hello"]),
+      stored: ["rsc:/posts/hello"],
+    },
+  ])(
+    "stores the PPR RSC render of a page with no entry only for $label",
+    async ({ headers, renderedConcreteUrlPaths, stored }) => {
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options } = createDispatchOptions({
+        cleanPathname: "/posts/hello",
+        isProduction: true,
+        isRscRequest: true,
+        isrGet: vi.fn(async () => null),
+        isrSet,
+        pprRuntime: appPagePprRuntime,
+        renderedConcreteUrlPaths,
+        request: new Request("https://example.test/posts/hello", { headers }),
+        revalidateSeconds: 60,
+        route: createRoute({ pattern: "/posts/[slug]", routeSegments: ["posts", "[slug]"] }),
+        scheduleBackgroundRegeneration() {},
+      });
+
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage(options),
+      );
+      await response.arrayBuffer();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(isrSet.mock.calls.map(([key]) => key).filter((key) => key.startsWith("rsc:"))).toEqual(
+        stored,
+      );
+      if (stored.length === 0) {
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("x-vinext-cache")).toBeNull();
+      }
     },
   );
 
@@ -10046,13 +10245,12 @@ describe("app page dispatch", () => {
 
     const response = await dispatchAppPage(options);
 
-    // The path's own shell is read first, and again once generateStaticParams
-    // decides the shell without a record, as another request may store it.
+    // Like Next.js, which reads a path's entries once (app-page-runtime.ts),
+    // each shell is read once, even after generateStaticParams decides. The
+    // page read is the read of the path's own shell, stored under its key.
     expect(isrGet.mock.calls.map(([key]) => key)).toEqual([
       "html:/en/blog/new-post",
-      "shell:/en/blog/new-post",
       "shell:/en/blog/[slug]",
-      "shell:/en/blog/new-post",
     ]);
     expect(response.headers.get("x-vinext-cache")).toBe("HIT");
     await expect(response.text()).resolves.toContain("Locale: en");
@@ -10103,7 +10301,7 @@ describe("app page dispatch", () => {
     expect(generateStaticParams).not.toHaveBeenCalled();
   });
 
-  it("renders a path a stored fallback shell records as generated, and produces its missing shells", async () => {
+  it("renders a path a stored fallback shell records as generated, and leaves the fresh shell alone", async () => {
     const generateStaticParams = vi.fn(async () => [{ locale: "en", slug: "hello" }]);
     const scheduledKeys: string[] = [];
     const isrGet = vi.fn(async (key: string) =>
@@ -10134,7 +10332,9 @@ describe("app page dispatch", () => {
 
     await expect(response.text()).resolves.toContain("generated page");
     expect(response.headers.get("x-nextjs-postponed")).toBeNull();
-    expect(scheduledKeys).toContain("shell:/en/blog/[slug]");
+    // The shell the request read is fresh, so nothing reads or produces it again.
+    expect(scheduledKeys).not.toContain("shell:/en/blog/[slug]");
+    expect(isrGet.mock.calls.filter(([key]) => key === "shell:/en/blog/[slug]")).toHaveLength(1);
     expect(generateStaticParams).not.toHaveBeenCalled();
   });
 
@@ -10546,38 +10746,133 @@ describe("app page dispatch", () => {
   });
 
   it("serves a path's own shell before its fallback shell", async () => {
-    const buildPageElement = createParamTextPageElement();
+    const resumes: unknown[] = [];
     const isrGet = vi.fn(async (key: string) =>
-      key === "shell:/en/blog/new-post"
-        ? buildISRCacheEntry(
-            buildCachedAppPageValue("<html><head></head><body>Own shell</body></html>"),
-            false,
-          )
-        : null,
+      key === "html:/en/blog/new-post" ? buildOwnShellEntry("Own shell", false) : null,
     );
-    const { options } = createPprBlogDispatchOptions({ buildPageElement, isrGet });
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      isrGet,
+      loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+    });
 
-    const response = await dispatchAppPage(options);
+    await (
+      await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options))
+    ).text();
 
-    expect(isrGet.mock.calls.map(([key]) => key)).toEqual([
+    // The page read is the read of the shell, stored under the page's key,
+    // and the request resumes it instead of serving it as its page.
+    expect(isrGet.mock.calls.map(([key]) => key)).toEqual(["html:/en/blog/new-post"]);
+    expect((resumes[0] as AppPagePprShellResume).prelude).toContain("Own shell");
+  });
+
+  it("reads a path's own shell apart from its page when the page read doesn't read shells", async () => {
+    const resumes: unknown[] = [];
+    const isrGet = vi.fn(async (_key: string) => null);
+    const isrGetFallbackShell = vi.fn(async (key: string) =>
+      key === "html:/en/blog/new-post" ? buildOwnShellEntry("Own shell", false) : null,
+    );
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      isrGet,
+      loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+    });
+
+    await (
+      await runWithRequestContext(createRequestContext(), () =>
+        dispatchAppPage({ ...options, isrGetFallbackShell, isrGetReadsFallbackShells: false }),
+      )
+    ).text();
+
+    // An edge's page read, as Workers Cache's, can't find the data cache's shell.
+    expect(isrGet.mock.calls.map(([key]) => key)).toEqual(["html:/en/blog/new-post"]);
+    expect(isrGetFallbackShell.mock.calls.map(([key]) => key)).toEqual(["html:/en/blog/new-post"]);
+    expect((resumes[0] as AppPagePprShellResume).prelude).toContain("Own shell");
+  });
+
+  it("regenerates a stale own shell as a shell, not as its page", async () => {
+    const pageRegenerations: string[] = [];
+    const shellRegenerations: string[] = [];
+    const resumes: unknown[] = [];
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      isrGet: vi.fn(async (key: string) =>
+        key === "html:/en/blog/new-post" ? buildOwnShellEntry("Stale shell", true) : null,
+      ),
+      loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+      scheduleBackgroundRegeneration(key) {
+        pageRegenerations.push(key);
+      },
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({
+        ...options,
+        scheduleFallbackShellRegeneration(key) {
+          shellRegenerations.push(key);
+        },
+      }),
+    );
+    await response.text();
+
+    expect(response.headers.get("x-vinext-cache")).not.toBe("STALE");
+    expect((resumes[0] as AppPagePprShellResume).prelude).toContain("Stale shell");
+    expect(pageRegenerations).toEqual([]);
+    expect(shellRegenerations).toEqual(["html:/en/blog/new-post"]);
+  });
+
+  it("leaves a page stored under its path's shell key to the page", async () => {
+    const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
+      async () => {},
+    );
+    const scheduledKeys: string[] = [];
+    // A page stored without proof that it left the query unread, so a
+    // request with one renders.
+    const page = buildISRCacheEntry(
+      buildCachedAppPageValue("<html><head></head><body>Stored page</body></html>"),
+      false,
+    );
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      isrGet: vi.fn(async (key: string) => (key === "html:/en/blog/new-post" ? page : null)),
+      loadSsrHandler: async () => ({
+        async handleSsr() {
+          markDynamicUsage();
+          return createStream(["<html><head></head><body>fresh</body></html>"]);
+        },
+      }),
+      request: new Request("https://example.test/en/blog/new-post?q=1"),
+      searchParams: new URLSearchParams("q=1"),
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({
+        ...options,
+        isrSetFallbackShell,
+        scheduleFallbackShellRegeneration(key) {
+          scheduledKeys.push(key);
+        },
+      }),
+    );
+
+    await expect(response.text()).resolves.toContain("fresh");
+    expect(scheduledKeys).not.toContain("html:/en/blog/new-post");
+    expect(isrSetFallbackShell.mock.calls.map(([key]) => key)).not.toContain(
       "html:/en/blog/new-post",
-      "shell:/en/blog/new-post",
-    ]);
-    await expect(response.text()).resolves.toContain("Own shell");
-    expect(buildPageElement).not.toHaveBeenCalled();
+    );
   });
 
   it("renders a page whole, past its own shell, when it recomputes a data entry", async () => {
     const buildPageElement = createParamTextPageElement();
+    const resumes: unknown[] = [];
     const isrGet = vi.fn(async (key: string) =>
-      key === "shell:/en/blog/new-post"
-        ? buildISRCacheEntry(
-            buildCachedAppPageValue("<html><head></head><body>Own shell</body></html>"),
-            false,
-          )
-        : null,
+      key === "html:/en/blog/new-post" ? buildOwnShellEntry("Own shell", false) : null,
     );
-    const { options } = createPprBlogDispatchOptions({ buildPageElement, isrGet });
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement,
+      isrGet,
+      loadSsrHandler: createResumeRecordingSsrHandler(resumes),
+    });
 
     const response = await runWithRequestContext(createRequestContext(), () =>
       dispatchAppPage({ ...options, regeneratesDataEntry: true }),
@@ -10585,8 +10880,10 @@ describe("app page dispatch", () => {
     await response.text();
 
     // A cached function or fetch in the part the shell holds runs only when
-    // that part renders.
-    expect(isrGet.mock.calls.map(([key]) => key)).not.toContain("shell:/en/blog/new-post");
+    // that part renders. The page read finds the shell, which isn't resumed.
+    expect(isrGet.mock.calls.filter(([key]) => key === "html:/en/blog/new-post")).toHaveLength(1);
+    expect(resumes.length).toBeGreaterThan(0);
+    expect(resumes.every((resume) => resume === undefined)).toBe(true);
     expect(buildPageElement).toHaveBeenCalled();
   });
 
@@ -10639,27 +10936,87 @@ describe("app page dispatch", () => {
     expect(generateStaticParams).toHaveBeenCalledOnce();
   });
 
-  it("serves a path's own shell another request stored while it asked generateStaticParams", async () => {
-    let ownShellReads = 0;
+  // Like Next.js, which reads a path's entry once and renders a missing one
+  // (app-page-runtime.ts), the shell a request read isn't read again: neither
+  // after generateStaticParams nor to produce it after the render.
+  it("reads each shell once when it asks generateStaticParams, and produces the missing own shell from that read", async () => {
+    const jobs: Array<{ key: string; job: () => Promise<void> }> = [];
     const buildPageElement = createParamTextPageElement();
-    const isrGet = vi.fn(async (key: string) =>
-      key === "shell:/en/blog/new-post" && ownShellReads++ > 0
-        ? buildISRCacheEntry(
-            buildCachedAppPageValue("<html><head></head><body>Own shell</body></html>"),
-          )
-        : null,
-    );
+    const isrGet = vi.fn(async () => null);
     const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
       async () => {},
     );
-    const { options } = createPprBlogDispatchOptions({ buildPageElement, isrGet });
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement,
+      generateStaticParams: vi.fn(async () => [{ locale: "en", slug: "hello" }]),
+      isrGet,
+      loadSsrHandler: async () => ({
+        async handleSsr() {
+          markDynamicUsage();
+          return createStream(["<!DOCTYPE html><html><head></head><body>fresh</body></html>"]);
+        },
+      }),
+    });
 
     const response = await runWithRequestContext(createRequestContext(), () =>
-      dispatchAppPage({ ...options, isrSetFallbackShell }),
+      dispatchAppPage({
+        ...options,
+        isrSetFallbackShell,
+        scheduleFallbackShellRegeneration(key, job) {
+          jobs.push({ key, job });
+        },
+      }),
     );
+    await response.text();
+    const readsBeforeJobs = isrGet.mock.calls.map(([key]) => String(key));
+    for (const { job } of jobs) await job().catch(() => {});
 
-    await expect(response.text()).resolves.toContain("Own shell");
-    expect(isrSetFallbackShell).not.toHaveBeenCalled();
+    // The page read is the read of the own shell, stored under the page's key.
+    expect(readsBeforeJobs.filter((key) => key === "html:/en/blog/new-post")).toHaveLength(1);
+    // Producing the missing own shell trusts the request's read, and reads
+    // the page's keys once more only to keep a page another request stored
+    // there meanwhile.
+    expect(isrGet.mock.calls.filter(([key]) => key === "html:/en/blog/new-post")).toHaveLength(2);
+    expect(isrSetFallbackShell.mock.calls.map(([key]) => key)).toEqual(
+      expect.arrayContaining(["html:/en/blog/new-post", "rsc:/en/blog/new-post"]),
+    );
+  });
+
+  it("leaves a stored own shell alone after a render that didn't resume it", async () => {
+    const scheduledKeys: string[] = [];
+    // An empty shell, which no request resumes, stored under the page's key.
+    const isrGet = vi.fn(async (key: string) =>
+      key === "html:/en/blog/hello"
+        ? buildISRCacheEntry(buildCachedAppPageValue(markAppPprDynamicFallbackShellHtml("")))
+        : null,
+    );
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement: createParamTextPageElement(),
+      cleanPathname: "/en/blog/hello",
+      isrGet,
+      loadSsrHandler: async () => ({
+        async handleSsr() {
+          markDynamicUsage();
+          return createStream(["<!DOCTYPE html><html><head></head><body>fresh</body></html>"]);
+        },
+      }),
+      params: { locale: "en", slug: "hello" },
+      request: new Request("https://example.test/en/blog/hello"),
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      dispatchAppPage({
+        ...options,
+        scheduleFallbackShellRegeneration(key) {
+          scheduledKeys.push(key);
+        },
+      }),
+    );
+    await response.text();
+
+    expect(scheduledKeys).not.toContain("html:/en/blog/hello");
+    // The page read was the request's only read of the shell.
+    expect(isrGet.mock.calls.filter(([key]) => key === "html:/en/blog/hello")).toHaveLength(1);
   });
 
   it("regenerates a stale shell from a fresh render instead of resuming it", async () => {
@@ -10672,7 +11029,7 @@ describe("app page dispatch", () => {
       buildPageElement: createParamTextPageElement(),
       cleanPathname: "/en/blog/hello",
       isrGet: vi.fn(async (key: string) =>
-        key === "shell:/en/blog/hello"
+        key === "html:/en/blog/hello"
           ? buildISRCacheEntry(
               {
                 ...buildCachedAppPageValue(
@@ -11641,7 +11998,7 @@ describe("app page dispatch", () => {
         const { response } = await dispatchAndDrain(options);
 
         expect(response.status).toBe(200);
-        expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
         expect(response.headers.get("x-vinext-cache")).toBeNull();
         expect(isrGet).not.toHaveBeenCalled();
         expect(isrSet).not.toHaveBeenCalled();
@@ -11726,7 +12083,7 @@ describe("app page dispatch", () => {
 
         const { response } = await dispatchAndDrain(options);
 
-        expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
         expect(isrGet).not.toHaveBeenCalled();
         expect(isrSet).not.toHaveBeenCalled();
       });
@@ -11753,7 +12110,7 @@ describe("app page dispatch", () => {
 
         expect(response.status).toBe(200);
         if (isProduction) {
-          expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+          expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
         }
       }
       expect(isrSet).not.toHaveBeenCalled();
@@ -11790,13 +12147,13 @@ describe("app page dispatch", () => {
       ]) {
         const response = await dispatch(overrides);
         expect(response.status).toBe(404);
-        expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
       }
       const withMiddlewarePolicy = await dispatch(
         {},
         new Headers({ "cache-control": "public, max-age=5" }),
       );
-      expect(withMiddlewarePolicy.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+      expect(withMiddlewarePolicy.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
     });
 
     it("never caches the missing default export response of a non-static page", async () => {
@@ -11813,14 +12170,14 @@ describe("app page dispatch", () => {
         await dispatch({ route: createDynamicSegmentRoute() }),
       ]) {
         expect(response.status).toBe(500);
-        expect(response.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
       }
 
       // A static page's response isn't known dynamic, but it is never stored,
       // so it is never cached either.
       const staticResponse = await dispatch({});
       expect(staticResponse.status).toBe(500);
-      expect(staticResponse.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+      expect(staticResponse.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
 
       // The build's prerender reads no-store as a dynamic render, so it gets
       // no pending policy.

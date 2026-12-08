@@ -1,4 +1,21 @@
+import { fnv1a52 } from "../utils/hash.js";
 import { parseHttpDate } from "./http-date.js";
+
+/**
+ * A page's ETag, as Next.js's `generateETag` (server/lib/etag.ts) gives it: a
+ * strong validator of the payload's FNV-1a 52-bit hash and its length.
+ */
+export function generateETag(payload: string): string {
+  return '"' + fnv1a52(payload).toString(36) + payload.length.toString(36) + '"';
+}
+
+/**
+ * Whether pages get an ETag. next.config `generateEtags: false` turns it off,
+ * as Next.js passes `generateEtags` to `sendRenderResult` (server/send-payload.ts).
+ */
+export function generatesETags(): boolean {
+  return process.env.__VINEXT_GENERATE_ETAGS !== "false";
+}
 
 /**
  * Test an If-None-Match field value against a current entity tag.
@@ -60,14 +77,15 @@ export function isPageNotModified(
 
 /** Test an If-Match field using Next.js's weak/strong-equivalent comparison. */
 export function matchesIfMatch(ifMatch: string | undefined, etag: string | undefined): boolean {
-  if (!ifMatch) return false;
+  // As in Next.js's `send` (isPreconditionFailure), a representation without
+  // an ETag matches nothing, not even `*`.
+  if (!ifMatch || !etag) return false;
 
   let index = skipOptionalWhitespace(ifMatch, 0);
   if (ifMatch[index] === "*") {
     return skipOptionalWhitespace(ifMatch, index + 1) === ifMatch.length;
   }
 
-  if (!etag) return false;
   const current = parseEntityTag(etag, 0);
   if (!current || current.end !== etag.length) return false;
   const currentOpaqueTag = etag.slice(current.opaqueStart, current.opaqueEnd);

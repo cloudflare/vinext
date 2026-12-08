@@ -1,15 +1,16 @@
 import { buildGoogleFontsUrl as buildUrlFromAxes } from "../build/google-fonts/build-url.js";
 import {
   addOwnedFontEntry,
+  addOwnedFontPreload,
   escapeCSSString,
   formatFontClassRule,
-  getFontMimeType,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
   sanitizeCSSVarName,
   sanitizeFallback,
   type FontOwners,
+  type FontPreload,
   type FontStyle,
   type OwnedFontCollection,
 } from "./font-utils.js";
@@ -59,7 +60,7 @@ type _FontGlobal = typeof globalThis & {
   [_INJECTED_SELF_HOSTED_KEY]?: Set<string>;
   [_SSR_FONT_STYLES_KEY]?: OwnedFontCollection<string>;
   [_SSR_FONT_URLS_KEY]?: OwnedFontCollection<string>;
-  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<{ href: string; type: string }>;
+  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<FontPreload>;
 };
 const _g = globalThis as _FontGlobal;
 
@@ -391,7 +392,7 @@ const ssrFontPreloads = (_g[_SSR_FONT_PRELOADS_KEY] ??= new Map());
  * Returns an array of { href, type } objects for emitting
  * <link rel="preload" as="font" ...> tags.
  */
-export function getSSRFontPreloads(owners?: FontOwners): Array<{ href: string; type: string }> {
+export function getSSRFontPreloads(owners?: FontOwners): FontPreload[] {
   return listOwnedFontEntries(ssrFontPreloads, owners);
 }
 
@@ -399,13 +400,11 @@ export function getSSRFontPreloads(owners?: FontOwners): Array<{ href: string; t
  * Collect build-selected font file URLs for preload link generation.
  * Only collects on the server (SSR). Deduplicates by href.
  */
-function collectFontPreloads(urls: string[]): void {
+function collectFontPreloads(urls: string[], sizeAdjusted: boolean): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const href of urls) {
-    if (href.startsWith("/")) {
-      addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
-    }
+    if (href.startsWith("/")) addOwnedFontPreload(ssrFontPreloads, href, sizeAdjusted);
   }
 }
 
@@ -416,8 +415,7 @@ const injectedSelfHosted = (_g[_INJECTED_SELF_HOSTED_KEY] ??= new Set<string>())
  * Inject self-hosted @font-face CSS (from the build plugin).
  * This replaces the CDN <link> tag with inline CSS.
  */
-function injectSelfHostedCSS(css: string, preloadUrls: string[] = []): void {
-  collectFontPreloads(preloadUrls);
+function injectSelfHostedCSS(css: string): void {
 
   if (typeof document === "undefined") {
     // SSR: add to collected styles
@@ -483,10 +481,9 @@ export function createFontLoader(family: string): FontLoader {
     // The adjusted fallback family name must match the font-family emitted by
     // buildFallbackFontFace() in build/google-fonts/fallback-metrics.ts ('{family} Fallback').
     // Keep these two sites in sync to prevent silent fallback mismatches.
-    const adjustedFallback =
-      options.adjustFontFallback === false || !internal?.adjustedFallbackCSS
-        ? []
-        : [`'${escapeCSSString(family)} Fallback'`];
+    const adjustedFallbackCSS =
+      options.adjustFontFallback === false ? undefined : internal?.adjustedFallbackCSS;
+    const adjustedFallback = adjustedFallbackCSS ? [`'${escapeCSSString(family)} Fallback'`] : [];
     // Sanitize each fallback name to prevent CSS injection via crafted values
     const fontFamily = [
       `'${escapeCSSString(family)}'`,
@@ -521,10 +518,11 @@ export function createFontLoader(family: string): FontLoader {
       // loader call sharing the same stylesheet (same family/axes) but
       // requesting different subsets still contributes its preloads.
       injectSelfHostedStylesheet(internal.selfHostedCSSUrl);
-      collectFontPreloads(internal.preloadUrls ?? []);
+      collectFontPreloads(internal.preloadUrls ?? [], Boolean(adjustedFallbackCSS));
     } else if (internal?.selfHostedCSS) {
       // Inline fallback when the build could not write the stylesheet
-      injectSelfHostedCSS(internal.selfHostedCSS, internal.preloadUrls);
+      collectFontPreloads(internal.preloadUrls ?? [], Boolean(adjustedFallbackCSS));
+      injectSelfHostedCSS(internal.selfHostedCSS);
     } else {
       // CDN mode: inject <link> to Google Fonts
       const url = buildGoogleFontsUrl(family, options);
@@ -536,8 +534,8 @@ export function createFontLoader(family: string): FontLoader {
       }
     }
 
-    if (options.adjustFontFallback !== false && internal?.adjustedFallbackCSS) {
-      injectSelfHostedCSS(internal.adjustedFallbackCSS);
+    if (adjustedFallbackCSS) {
+      injectSelfHostedCSS(adjustedFallbackCSS);
     }
 
     // Inject a CSS rule that maps className to font-family.

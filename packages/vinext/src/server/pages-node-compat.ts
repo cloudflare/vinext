@@ -11,6 +11,7 @@ import {
 } from "./pages-media-type.js";
 import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
+import { MIDDLEWARE_SET_COOKIE_HEADER } from "./headers.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   clearPagesPreviewData,
@@ -447,7 +448,10 @@ class PagesResponseStream extends Writable {
     this.seeding = true;
     try {
       for (const [name, value] of headers) {
-        if (name.toLowerCase() !== "set-cookie")
+        const lowerName = name.toLowerCase();
+        // The staged internal cookie copy is for this render's cookie reads;
+        // the client only receives Set-Cookie.
+        if (lowerName !== "set-cookie" && lowerName !== MIDDLEWARE_SET_COOKIE_HEADER)
           this.setHeaderValue(name, value, { append: false });
       }
       const cookies = options.cookies ? headers.getSetCookie() : [];
@@ -710,6 +714,7 @@ class PagesResponseStream extends Writable {
 
     const headers = new Headers();
     for (const [key, value] of Object.entries(this.resHeaders)) {
+      if (key.toLowerCase() === MIDDLEWARE_SET_COOKIE_HEADER) continue;
       if (Array.isArray(value)) {
         for (const item of value) headers.append(key, String(item));
       } else {

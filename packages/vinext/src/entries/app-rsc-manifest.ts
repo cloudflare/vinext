@@ -15,6 +15,11 @@ import {
 import { resolveShimRuntimeModule } from "./runtime-entry-module.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
+import { resolveAppRouteBuildRuntime, type AppRouteRuntime } from "../build/app-route-runtime.js";
+import {
+  isAppRouteRuntimeSharedModule,
+  withAppRouteRuntime,
+} from "../plugins/app-route-runtime.js";
 
 type AppRscManifestCode = {
   imports: string[];
@@ -58,6 +63,8 @@ type AppRscManifestCode = {
 type BuildAppRscManifestCodeOptions = {
   deferEagerImports?: boolean;
   routes: AppRoute[];
+  /** Precomputed effective runtimes aligned with `routes`. */
+  routeRuntimes?: readonly AppRouteRuntime[];
   metadataRoutes?: MetadataFileRoute[];
   globalErrorPath?: string | null;
   /**
@@ -234,8 +241,11 @@ type ImportAllocator = {
    * that should be code-split out of the RSC entry's top-level evaluation
    * (page modules of static routes, and all route-handler modules). Returns the
    * loader variable name. Deduplicated independently of eager imports.
+   *
+   * With `runtime: "edge"`, the loader imports the Edge route's own copy of
+   * the module (see plugins/app-route-runtime.ts).
    */
-  getLazyLoaderVar(filePath: string): string;
+  getLazyLoaderVar(filePath: string, runtime?: AppRouteRuntime): string;
   importMap: ReadonlyMap<string, string>;
   imports: string[];
   importInitializers: string[];
@@ -268,12 +278,19 @@ function createImportAllocator(deferEagerImports: boolean): ImportAllocator {
       importMap.set(filePath, varName);
       return varName;
     },
-    getLazyLoaderVar(filePath) {
-      const existing = lazyMap.get(filePath);
+    getLazyLoaderVar(filePath, runtime) {
+      // Framework modules (such as the parallel-route-default shim) keep one
+      // identity in every runtime, as the runtime plugin keeps them canonical.
+      const qualifiedRuntime =
+        runtime === "edge" && !isAppRouteRuntimeSharedModule(filePath) ? runtime : undefined;
+      const key = qualifiedRuntime ? `${qualifiedRuntime}:${filePath}` : filePath;
+      const existing = lazyMap.get(key);
       if (existing) return existing;
 
       const varName = `load_${lazyIdx++}`;
-      const absPath = toSlash(filePath);
+      const absPath = qualifiedRuntime
+        ? withAppRouteRuntime(toSlash(filePath), qualifiedRuntime)
+        : toSlash(filePath);
       // `filePath` is a trusted filesystem-scan result (route.pagePath /
       // route.routePath), the same input and trust model as the eager
       // `import * as ${var} from ${JSON.stringify(absPath)}` in getImportVar
@@ -281,7 +298,7 @@ function createImportAllocator(deferEagerImports: boolean): ImportAllocator {
       // but this is a build-time codegen template with a JSON-encoded absolute
       // path, not runtime-attacker-controlled input — a false positive.
       imports.push(`const ${varName} = () => import(${JSON.stringify(absPath)});`);
-      lazyMap.set(filePath, varName);
+      lazyMap.set(key, varName);
       return varName;
     },
   };
@@ -487,8 +504,24 @@ function layoutSlotFields(
   ].join(", ");
 }
 
-function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string[] {
-  return routes.map((route) => {
+function buildRouteEntries(
+  routes: AppRoute[],
+  allImports: ImportAllocator,
+  routeRuntimes: readonly AppRouteRuntime[],
+): string[] {
+  return routes.map((route, routeIdx) => {
+    // An Edge route loads its own runtime-qualified module graph, so its
+    // layouts, page and boundaries (and everything they import) observe
+    // `process.env.NEXT_RUNTIME === "edge"`, as in Next.js's separate Edge
+    // bundle (cloudflare/vinext#2935). Node.js routes keep the canonical graph.
+    const routeRuntime = routeRuntimes[routeIdx] ?? resolveAppRouteBuildRuntime(route);
+    const imports: ImportAllocator =
+      routeRuntime === "edge"
+        ? {
+            ...allImports,
+            getLazyLoaderVar: (filePath) => allImports.getLazyLoaderVar(filePath, "edge"),
+          }
+        : allImports;
     // Pre-compute static-sibling segment names for the matched route's
     // dynamic URL levels. The client router uses this to decide if a cached
     // dynamic-route prefetch can be reused when navigating to a static
@@ -497,8 +530,9 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
     const staticSiblings = route.isDynamic ? computeAppRouteStaticSiblings(routes, route) : [];
     // Root layouts also have eager namespace imports for route-miss boundary
     // rendering. Keep them in this positional loader array too so matched-route
-    // hydration has one uniform path; their dynamic import resolves from the
-    // module cache after the eager import rather than evaluating them twice.
+    // hydration has one uniform path; for a Node.js route their dynamic import
+    // resolves from the module cache after the eager import rather than
+    // evaluating them twice. An Edge route evaluates its own copy.
     const layoutLoaders = lazyLoaderArray(route.layouts, imports);
     const templateLoaders = lazyLoaderArray(route.templates, imports);
     const loadingPaths = route.loadingPaths ?? [];
@@ -848,7 +882,11 @@ export function buildAppRscManifestCode(
   );
 
   registerRouteModules(routes, imports);
-  const routeEntries = buildRouteEntries(routes, imports);
+  const routeEntries = buildRouteEntries(
+    routes,
+    imports,
+    options.routeRuntimes ?? routes.map(resolveAppRouteBuildRuntime),
+  );
 
   const rootRoute = findRootBoundaryRoute(routes);
   const rootNotFoundPath = rootRouteBoundaryPath(

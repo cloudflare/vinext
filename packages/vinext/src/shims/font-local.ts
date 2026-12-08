@@ -19,15 +19,16 @@ import { fnv1a64 } from "../utils/hash.js";
 import {
   addFontStylesheet,
   addOwnedFontEntry,
+  addOwnedFontPreload,
   formatFontClassRule,
   generateLocalFontFaceCSS,
-  getFontMimeType,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
   sanitizeCSSVarName,
   sanitizeFallback,
   type FontOwners,
+  type FontPreload,
   type FontStyle,
   type LocalFontSrc,
   type OwnedFontCollection,
@@ -60,7 +61,7 @@ type _FontLocalGlobal = typeof globalThis & {
   [_INJECTED_VARIABLE_RULES_KEY]?: Set<string>;
   [_INJECTED_ROOT_VARIABLES_KEY]?: Set<string>;
   [_SSR_FONT_STYLES_KEY]?: OwnedFontCollection<string>;
-  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<{ href: string; type: string }>;
+  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<FontPreload>;
 };
 const _g = globalThis as _FontLocalGlobal;
 
@@ -122,7 +123,7 @@ export function getSSRFontStyles(owners?: FontOwners): string[] {
  * Returns an array of { href, type } objects for emitting
  * <link rel="preload" as="font" ...> tags.
  */
-export function getSSRFontPreloads(owners?: FontOwners): Array<{ href: string; type: string }> {
+export function getSSRFontPreloads(owners?: FontOwners): FontPreload[] {
   return listOwnedFontEntries(ssrFontPreloads, owners);
 }
 
@@ -272,7 +273,7 @@ function createLocalFontIdentity(
  * Collect font source URLs for preload link generation.
  * Only collects on the server (SSR). Deduplicates by href.
  */
-function collectFontPreloads(sources: LocalFontSrc[]): void {
+function collectFontPreloads(sources: LocalFontSrc[], sizeAdjusted: boolean): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const src of sources) {
@@ -281,7 +282,7 @@ function collectFontPreloads(sources: LocalFontSrc[]): void {
     // would resolve incorrectly from different page URLs. The vinext:local-fonts
     // Vite transform should have already resolved them to absolute URLs.
     if (href && href.startsWith("/")) {
-      addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
+      addOwnedFontPreload(ssrFontPreloads, href, sizeAdjusted);
     }
   }
 }
@@ -334,7 +335,7 @@ function loadLocalFont(options: LocalFontOptions): FontResult {
   // local font loader, `preload` defaults to true and a falsy value leaves
   // the files out of the preloads.
   const { preload = true } = options;
-  if (preload) collectFontPreloads(sources);
+  if (preload) collectFontPreloads(sources, Boolean(adjustedFallbackCSS));
 
   // The vinext:local-fonts transform extracts the @font-face rules and the
   // adjusted fallback face into a stylesheet at build time, as Next.js does;

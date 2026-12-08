@@ -28,6 +28,7 @@ import { resolveInitOptions } from "./init-platform.js";
 import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
+import { warnNonStandardNodeEnv } from "./utils/non-standard-node-env.js";
 import { generateRouteTypes } from "./typegen.js";
 import { findWorkersBuildConfig } from "./utils/workers-build-output.js";
 import {
@@ -163,6 +164,9 @@ async function start() {
   const parsed = parseArgs(rawArgs);
   if (parsed.help) return printHelp("start");
 
+  // Like `next start` (bin/next.ts), warn about a NODE_ENV the user set before
+  // the default below fills it in.
+  warnNonStandardNodeEnv("start");
   // Like `next start`, default to production so React and other packages
   // load their production builds, which omit dev-only error details.
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
@@ -298,6 +302,9 @@ async function typegen() {
   const parsed = parseArgs(rawArgs);
   if (parsed.help) return printHelp("typegen");
 
+  // Like `next typegen` (bin/next.ts), warn about a NODE_ENV the user set
+  // before the default below fills it in.
+  warnNonStandardNodeEnv("typegen");
   // Like `next typegen`, default to production so next.config and its
   // callbacks take their production paths.
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");

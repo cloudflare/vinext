@@ -53,8 +53,11 @@ export type ScriptProps = React.ScriptHTMLAttributes<HTMLScriptElement> & {
 // every remote script inserted so far. Like Next.js's ScriptCache, a load is
 // kept after it settles, so a same-src script under another id (mounted while
 // the first loads, or later) subscribes to it instead of inserting a copy.
+// The App Router bootstrap records its beforeInteractive loads here too
+// (server/app-before-interactive-runtime.ts), so an afterInteractive Script
+// for the same src waits for that load instead of inserting a second copy.
 export const loadedScripts = new Set<string>();
-const scriptCache = new Map<string, Promise<Event>>();
+export const scriptCache = new Map<string, Promise<Event>>();
 
 function getClientAutoNonce(): string | undefined {
   if (typeof document === "undefined") return undefined;
@@ -165,15 +168,18 @@ function setBooleanScriptAttribute(el: HTMLScriptElement, attr: string, value: u
   return true;
 }
 
-function setScriptAttributes(el: HTMLScriptElement, rest: Record<string, unknown>): void {
+export function setScriptAttributes(el: HTMLScriptElement, rest: Record<string, unknown>): void {
   for (const [attr, value] of Object.entries(rest)) {
-    if (attr === "dangerouslySetInnerHTML") continue;
+    // The body is set by the caller (`text`/`innerHTML`), never as an
+    // attribute: App Router runtime records carry inline bodies in
+    // `children`, like Next.js's `(self.__next_s=...).push([0, props])`.
+    if (attr === "dangerouslySetInnerHTML" || attr === "children") continue;
     if (value === undefined) continue;
     if (setBooleanScriptAttribute(el, attr, value)) continue;
     if (attr === "className" && typeof value === "string") {
       el.setAttribute("class", value);
-    } else if (typeof value === "string") {
-      el.setAttribute(attr, value);
+    } else if (typeof value === "string" || typeof value === "number") {
+      el.setAttribute(attr, String(value));
     } else if (typeof value === "boolean" && value) {
       el.setAttribute(attr, "");
     }

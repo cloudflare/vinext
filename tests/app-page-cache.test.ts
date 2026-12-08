@@ -798,6 +798,139 @@ describe("app page cache helpers", () => {
     ]);
   });
 
+  it.each([
+    { isRscRequest: false, isStale: false },
+    { isRscRequest: false, isStale: true },
+    { isRscRequest: true, isStale: false },
+    { isRscRequest: true, isStale: true },
+  ])(
+    "misses a path's own shell stored under its page key without regenerating it (RSC: $isRscRequest, stale: $isStale)",
+    async ({ isRscRequest, isStale }) => {
+      const cacheOutcomes: AppPageCacheOutcomeMetric[] = [];
+      const reads: (ISRCacheEntry | null)[] = [];
+      // Beside the page's RSC payload, the shell has no document of its own.
+      const shell = buildISRCacheEntry(
+        buildCachedAppPageValue(
+          markAppPprDynamicFallbackShellHtml(isRscRequest ? "" : "<!DOCTYPE html><h1>shell"),
+        ),
+        isStale,
+      );
+
+      const response = await readAppPageCacheResponse({
+        cleanPathname: "/cached",
+        clearRequestContext() {
+          throw new Error("an own shell is not a page hit");
+        },
+        isRscRequest,
+        async isrGet() {
+          return shell;
+        },
+        isrHtmlKey(pathname) {
+          return "html:" + pathname;
+        },
+        isrRscKey(pathname) {
+          return "rsc:" + pathname;
+        },
+        async isrSet() {},
+        onPageEntryRead(cached) {
+          reads.push(cached);
+        },
+        recordCacheOutcome(metric) {
+          cacheOutcomes.push(metric);
+        },
+        revalidateSeconds: 60,
+        async renderFreshPageForCache() {
+          throw new Error("an own shell does not regenerate as a page");
+        },
+        scheduleBackgroundRegeneration() {
+          throw new Error("an own shell does not regenerate as a page");
+        },
+      });
+
+      expect(response).toBeNull();
+      // The request resumes the shell it read.
+      expect(reads).toEqual([shell]);
+      expect(cacheOutcomes).toEqual([
+        isRscRequest
+          ? { artifact: "rsc", cacheKey: "rsc:/cached", outcome: "miss", reason: "own-shell-entry" }
+          : {
+              artifact: "html",
+              cacheKey: "html:/cached",
+              outcome: "miss",
+              reason: "own-shell-entry",
+            },
+      ]);
+    },
+  );
+
+  it("doesn't take an RSC variant's read for the read of its page's own shell", async () => {
+    const reads: (ISRCacheEntry | null)[] = [];
+    const isrGet = vi.fn(async (_key: string) => null);
+
+    await readAppPageCacheResponse({
+      cleanPathname: "/cached",
+      clearRequestContext() {},
+      isRscRequest: true,
+      isrGet,
+      isrHtmlKey(pathname) {
+        return "html:" + pathname;
+      },
+      isrRscKey(pathname, _mountedSlotsHeader, renderMode) {
+        return renderMode && renderMode !== "navigation"
+          ? `rsc:${pathname}:${renderMode}`
+          : `rsc:${pathname}`;
+      },
+      async isrSet() {},
+      onPageEntryRead(cached) {
+        reads.push(cached);
+      },
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      revalidateSeconds: 60,
+      async renderFreshPageForCache() {
+        throw new Error("a miss does not regenerate");
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("a miss does not regenerate");
+      },
+    });
+
+    expect(isrGet.mock.calls.map(([key]) => key)).toEqual([
+      `rsc:/cached:${APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL}`,
+    ]);
+    expect(reads).toEqual([]);
+  });
+
+  it("serves a page whose document renders a shell's marker inside it", async () => {
+    const response = await readAppPageCacheResponse({
+      cleanPathname: "/cached",
+      clearRequestContext() {},
+      isRscRequest: false,
+      async isrGet() {
+        return buildISRCacheEntry(
+          buildCachedAppPageValue(
+            `<html><body>${markAppPprDynamicFallbackShellHtml("<p>page</p>")}</body></html>`,
+          ),
+        );
+      },
+      isrHtmlKey(pathname) {
+        return "html:" + pathname;
+      },
+      isrRscKey(pathname) {
+        return "rsc:" + pathname;
+      },
+      async isrSet() {},
+      revalidateSeconds: 60,
+      async renderFreshPageForCache() {
+        throw new Error("a fresh page does not regenerate");
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("a fresh page does not regenerate");
+      },
+    });
+
+    expect(response?.headers.get("x-vinext-cache")).toBe("HIT");
+  });
+
   it("serves cached HIT responses for query-bearing requests with negative searchParams proof", async () => {
     let didClearRequestContext = false;
 

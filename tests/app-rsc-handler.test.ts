@@ -24,7 +24,10 @@ import {
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
@@ -290,6 +293,7 @@ function createHandler(overrides: Partial<TestHandlerOptions> = {}) {
     registerCacheAdapters: () => {},
     renderNotFound: overrides.renderNotFound ?? (async () => null),
     renderPagesFallback: overrides.renderPagesFallback,
+    renderPagesNotFound: overrides.renderPagesNotFound,
     renderResponseStageLocally: overrides.renderResponseStageLocally,
     rootParamNamesByPattern: overrides.rootParamNamesByPattern,
     setNavigationContext: overrides.setNavigationContext ?? (() => {}),
@@ -332,6 +336,105 @@ function useSplitPolicyAdapter(): void {
 afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
 
 describe("createAppRscHandler", () => {
+  // Next.js inserts the default locale into the request pathname only; later
+  // rules match a config rewrite's destination as-is (resolve-routes.ts).
+  describe("i18n rewrite chains", () => {
+    const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+    const routes = new Map(
+      ["/middle", "/final"].map((pattern) => [
+        pattern,
+        createPageRoute({ pattern, routeSegments: [pattern.slice(1)] }),
+      ]),
+    );
+
+    async function renderedPatternFor(
+      configRewrites: HandlerOptions["configRewrites"],
+      init?: RequestInit,
+      url = "https://example.test/docs/start",
+    ) {
+      const handler = createHandler({
+        configHeaders: [],
+        configRewrites,
+        dispatchMatchedPage: async (options) => new Response(options.route.pattern),
+        i18nConfig,
+        matchRoute: (pathname: string) => {
+          const route = routes.get(pathname);
+          return route ? { params: {}, route } : null;
+        },
+      });
+      const response = await handler(new Request(url, init), null);
+      return response.status === 200 ? await response.text() : response.status;
+    }
+
+    const localized = (rewrites: NextRewrite[]) =>
+      applyLocaleToRoutes<NextRewrite>(rewrites, i18nConfig, "rewrite");
+
+    it("does not continue a locale:false destination through a later ordinary rule", async () => {
+      expect(
+        await renderedPatternFor({
+          afterFiles: [],
+          beforeFiles: [
+            { source: "/en/start", destination: "/middle", locale: false },
+            ...localized([{ source: "/middle", destination: "/final" }]),
+          ],
+          fallback: [],
+        }),
+      ).toBe("/middle");
+    });
+
+    it.each(["afterFiles", "fallback"] as const)(
+      "continues a %s locale:false chain through the unprefixed destination",
+      async (phase) => {
+        const configRewrites: HandlerOptions["configRewrites"] = {
+          afterFiles: [],
+          beforeFiles: [],
+          fallback: [],
+        };
+        configRewrites[phase].push(
+          { source: "/en/start", destination: "/missing", locale: false },
+          { source: "/missing", destination: "/final", locale: false },
+        );
+        expect(await renderedPatternFor(configRewrites)).toBe("/final");
+      },
+    );
+
+    it.each(["afterFiles", "fallback"] as const)(
+      "continues a %s locale:false chain for a server action outside basePath",
+      async (phase) => {
+        // Actions outside basePath resolve late rewrites before routing.
+        const configRewrites: HandlerOptions["configRewrites"] = {
+          afterFiles: [],
+          beforeFiles: [],
+          fallback: [],
+        };
+        configRewrites[phase].push(
+          { source: "/en/start", destination: "/missing", locale: false, basePath: false },
+          { source: "/missing", destination: "/final", locale: false, basePath: false },
+        );
+        expect(
+          await renderedPatternFor(
+            configRewrites,
+            { method: "POST", headers: { "next-action": "action-id" } },
+            "https://example.test/start",
+          ),
+        ).toBe("/final");
+      },
+    );
+
+    it("continues a locale:false chain through the unprefixed destination", async () => {
+      expect(
+        await renderedPatternFor({
+          afterFiles: [],
+          beforeFiles: [
+            { source: "/en/start", destination: "/middle", locale: false },
+            { source: "/middle", destination: "/final", locale: false },
+          ],
+          fallback: [],
+        }),
+      ).toBe("/final");
+    });
+  });
+
   it.each([
     ["/docs/", false, "/docs/other/"],
     ["/docs/", true, null],
@@ -444,6 +547,72 @@ describe("createAppRscHandler", () => {
       });
     },
   );
+
+  it.each([
+    [true, "/docs?q=1", "/docs/?q=1"],
+    [true, "/DOCS", "/docs/"],
+    [false, "/docs/?q=1", "/docs?q=1"],
+    [false, "/DOCS/", "/docs"],
+  ])(
+    "redirects the basePath root before config redirects (trailingSlash: %s, %s)",
+    async (trailingSlash, requestPath, location) => {
+      // Next.js's priority basePath root redirect (load-custom-routes.ts) runs
+      // before custom redirects and matches case-insensitively.
+      const handler = createHandler({
+        configRedirects: [{ source: "/", destination: "/other", permanent: false }],
+        trailingSlash,
+      });
+
+      const response = await handler(new Request(`https://example.test${requestPath}`), null);
+
+      expect(response.status).toBe(308);
+      expect(response.headers.get("location")).toBe(location);
+    },
+  );
+
+  it.each([
+    [true, "/docs/en", "/docs/", false],
+    [true, "/docs/en/", null, false],
+    [true, "/docs/en/", "/docs/", true],
+    [false, "/docs/", null, false],
+  ])(
+    "matches the basePath root redirect like Next.js with i18n (trailingSlash: %s, %s → %s, skipProxyUrlNormalize: %s)",
+    async (trailingSlash, requestPath, location, skipProxyUrlNormalize) => {
+      // Observed against real Next.js 16.2.7: internal routes see the root
+      // after the default locale is inserted and stripped again.
+      const handler = createHandler({
+        i18nConfig: { locales: ["en", "fr"], defaultLocale: "en" },
+        renderNotFound: async () => new Response("root", { status: 404 }),
+        skipProxyUrlNormalize,
+        trailingSlash,
+      });
+
+      const response = await handler(new Request(`https://example.test${requestPath}`), null);
+
+      expect(response.headers.get("location")).toBe(location);
+      if (location) expect(response.status).toBe(308);
+    },
+  );
+
+  it("does not redirect a hybrid Pages root data request to the basePath root", async () => {
+    // The data URL is rebuilt as the bare basePath before App routing.
+    const renderPagesFallback = vi.fn(async () => new Response("data"));
+    const handler = createHandler({
+      matchRequestRoute: () => null,
+      matchRoute: () => null,
+      renderPagesFallback,
+      trailingSlash: true,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/index.json"),
+      null,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("data");
+    expect(renderPagesFallback).toHaveBeenCalledOnce();
+  });
 
   it("keeps the request query on a domain default-locale redirect", async () => {
     const i18nConfig = {
@@ -807,6 +976,147 @@ describe("createAppRscHandler", () => {
         parentType: "BaseServer.handleRequest",
       },
     ]);
+  });
+
+  // Like `next build` prerendering `/_not-found`, the build's 404 renders
+  // without routing, so no middleware or catch-all route answers for it.
+  it("renders the prerender not-found endpoint without routing", async () => {
+    const catchAll = createPageRoute({ isDynamic: true, pattern: "/:path+" });
+    const matchRoute = vi.fn((pathname: string) => ({
+      params: { path: pathname.slice(1).split("/") },
+      route: catchAll,
+    }));
+    const runMiddleware = vi.fn(async ({ cleanPathname }: { cleanPathname: string }) => ({
+      kind: "continue" as const,
+      cleanPathname,
+      rewritten: false,
+      search: null,
+    }));
+    const renderNotFound = vi.fn(
+      async (_options: Parameters<HandlerOptions["renderNotFound"]>[0]) =>
+        new Response("not found page", { status: 404 }),
+    );
+    const setNavigationContext = vi.fn();
+    const handler = createHandler({
+      matchRoute,
+      runMiddleware,
+      renderNotFound,
+      setNavigationContext,
+    });
+    const request = () => new Request(`https://example.test${VINEXT_PRERENDER_NOT_FOUND_PATH}`);
+    const prefixedUrl = `https://example.test/docs${VINEXT_PRERENDER_NOT_FOUND_PATH}`;
+
+    const expectRouted = async (url: string) => {
+      runMiddleware.mockClear();
+      matchRoute.mockClear();
+      const response = await handler(new Request(url), null);
+      expect(await response.text()).toBe("page");
+      expect(runMiddleware).toHaveBeenCalled();
+      expect(matchRoute).toHaveBeenCalled();
+      expect(renderNotFound).not.toHaveBeenCalled();
+    };
+
+    try {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      // The build requests it without the basePath, as its other endpoints.
+      const response = await handler(request(), null);
+      expect(response.status).toBe(404);
+      expect(await response.text()).toBe("not found page");
+      expect(renderNotFound).toHaveBeenCalledOnce();
+      expect(renderNotFound.mock.calls[0][0]).toMatchObject({ isRscRequest: false, route: null });
+      expect(new URL(renderNotFound.mock.calls[0][0].request.url).pathname).toBe("/docs/404");
+      expect(setNavigationContext).toHaveBeenCalledWith(
+        expect.objectContaining({ pathname: "/404", params: {} }),
+      );
+      expect(runMiddleware).not.toHaveBeenCalled();
+      expect(matchRoute).not.toHaveBeenCalled();
+      renderNotFound.mockClear();
+
+      // The prerender server's secret gate only checks the unprefixed form.
+      await expectRouted(prefixedUrl);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    // Outside the prerender, the path is an ordinary request.
+    await expectRouted(prefixedUrl);
+    const outsideBasePath = await handler(request(), null);
+    expect(outsideBasePath.status).toBe(404);
+    expect(renderNotFound).not.toHaveBeenCalled();
+  });
+
+  // Like `next build`, which in a hybrid build still prerenders the Pages
+  // Router's `/404` on its own, `router=pages` renders it without routing,
+  // and its throw is the 404 page's own render error.
+  it("renders a hybrid build's Pages 404 page at the prerender endpoint without routing", async () => {
+    const matchRoute = vi.fn(() => null);
+    const runMiddleware = vi.fn(async ({ cleanPathname }: { cleanPathname: string }) => ({
+      kind: "continue" as const,
+      cleanPathname,
+      rewritten: false,
+      search: null,
+    }));
+    const renderNotFound = vi.fn(async () => new Response("app not found", { status: 404 }));
+    const renderPagesNotFound = vi.fn(
+      async (_request: Request, _pagesUrl: string) => new Response("pages 404", { status: 404 }),
+    );
+    const handler = createHandler({
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute,
+      runMiddleware,
+      renderNotFound,
+      renderPagesNotFound,
+    });
+    const endpoint = (search: string) =>
+      new Request(`https://example.test${VINEXT_PRERENDER_NOT_FOUND_PATH}${search}`, {
+        headers: { [VINEXT_PRERENDER_SECRET_HEADER]: "secret" },
+      });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      for (const [search, pagesUrl] of [
+        ["?router=pages&locale=fr", "/fr/404"],
+        ["?router=pages&locale=en", "/404"],
+        ["?router=pages", "/404"],
+      ]) {
+        renderPagesNotFound.mockClear();
+        const response = await handler(endpoint(search), null);
+        expect(response.status).toBe(404);
+        expect(await response.text()).toBe("pages 404");
+        expect(renderPagesNotFound).toHaveBeenCalledOnce();
+        const [pagesRequest, renderedUrl] = renderPagesNotFound.mock.calls[0];
+        expect(renderedUrl).toBe(pagesUrl);
+        expect(new URL(pagesRequest.url).pathname).toBe(pagesUrl);
+        expect(pagesRequest.headers.get(VINEXT_PRERENDER_SECRET_HEADER)).toBeNull();
+      }
+      expect(runMiddleware).not.toHaveBeenCalled();
+      expect(matchRoute).not.toHaveBeenCalled();
+      expect(renderNotFound).not.toHaveBeenCalled();
+
+      expect((await handler(endpoint("?router=pages&locale=de"), null)).status).toBe(400);
+
+      renderPagesNotFound.mockRejectedValueOnce(new Error("pages 404 failed"));
+      const failed = await handler(endpoint("?router=pages"), null);
+      expect(failed.status).toBe(500);
+      expect(failed.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(
+        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+      );
+
+      // Without `router=pages` it stays the App Router's not-found page.
+      renderPagesNotFound.mockClear();
+      expect(await (await handler(endpoint(""), null)).text()).toBe("app not found");
+      expect(renderPagesNotFound).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+
+    // Outside the prerender, the path is an ordinary request.
+    const response = await handler(endpoint("?router=pages"), null);
+    expect(response.status).toBe(404);
+    expect(runMiddleware).toHaveBeenCalled();
+    expect(renderPagesNotFound).not.toHaveBeenCalled();
   });
 
   // Ported from Next.js: test/e2e/opentelemetry/instrumentation/opentelemetry.test.ts
@@ -4870,6 +5180,8 @@ describe("createAppRscHandler", () => {
         pathname === "/" || pathname === "" ? { params: {}, route: rootRoute } : null,
       matchRoute: (pathname) =>
         pathname === "/" || pathname === "" ? { params: {}, route: rootRoute } : null,
+      // `/docs/` is the canonical root only with trailingSlash.
+      trailingSlash: true,
     });
 
     const response = await handler(
@@ -5404,6 +5716,7 @@ describe("createAppRscHandler", () => {
     expect(renderResponseStageLocally).not.toHaveBeenCalled();
     expect(dispatchMatchedPage).toHaveBeenCalledOnce();
     expect(await response.text()).toBe("cookie-render");
+    expect(response.headers.get("x-middleware-set-cookie")).toBeNull();
   });
 
   it("carries a middleware CSP nonce into a bypassed response-stage render", async () => {

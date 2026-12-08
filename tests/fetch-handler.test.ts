@@ -6,6 +6,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveRuntimeEntryModule } from "../packages/vinext/src/entries/runtime-entry-module.js";
 import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
 
+async function loadVirtualModuleCode(server: ViteDevServer, id: string): Promise<string> {
+  const resolvedId = `\0${id}`;
+  expect((await server.pluginContainer.resolveId(id))?.id).toBe(resolvedId);
+  const loaded = await server.pluginContainer.load(resolvedId);
+  return typeof loaded === "string" ? loaded : (loaded?.code ?? "");
+}
+
 async function loadVirtualModule(
   root: string,
   id: string,
@@ -27,11 +34,7 @@ async function loadVirtualModule(
       logLevel: "silent",
     });
 
-    const resolved = await server.pluginContainer.resolveId(id);
-    expect(resolved?.id).toBe(`\0${id}`);
-
-    const loaded = await server.pluginContainer.load(resolved!.id);
-    return typeof loaded === "string" ? loaded : ((loaded as { code?: string })?.code ?? "");
+    return await loadVirtualModuleCode(server, id);
   } finally {
     await server?.close();
   }
@@ -168,9 +171,7 @@ describe("unified Worker fetch handler", () => {
       await expect(server.transformRequest(hostEntry)).resolves.toMatchObject({
         code: expect.stringContaining("export { CacheMetadata }"),
       });
-      const workerEntry = await server.pluginContainer.resolveId("virtual:vinext-worker-entry");
-      expect(workerEntry?.id).toBe("\0virtual:vinext-worker-entry");
-      await expect(server.pluginContainer.load(workerEntry!.id)).resolves.toBe(
+      await expect(loadVirtualModuleCode(server, "virtual:vinext-worker-entry")).resolves.toBe(
         'export { default } from "vinext/server/app-router-entry";',
       );
     } finally {

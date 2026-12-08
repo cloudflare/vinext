@@ -332,6 +332,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.gestureTransition": { status: "supported" },
   "experimental.useOffline": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
+  "experimental.instrumentationClientRouterTransitionEvents": { status: "supported" },
   "experimental.rootParams": {
     status: "supported",
     detail: "no longer needed; root params are always available",
@@ -484,6 +485,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   poweredByHeader: {
     status: "supported",
     detail: "vinext never sends an X-Powered-By header",
+  },
+  generateEtags: {
+    status: "partial",
+    detail:
+      "false gives pages and the Node production server's static files no ETag; Cloudflare Workers static assets and the Vite dev server's files keep theirs",
   },
 };
 

@@ -1,10 +1,10 @@
 type Props = { slug: string };
 
+// A root dynamic page with blocking fallback accepts any top-level path, so a
+// 404 page requested through routing would render here instead of `_error`.
 export function getStaticPaths() {
-  // The second path is the one vinext requests for the 404 page: a route
-  // generating it still renders it as a page.
   return {
-    paths: [{ params: { slug: "hello" } }, { params: { slug: "__vinext_nonexistent_for_404__" } }],
+    paths: [{ params: { slug: "hello" } }],
     fallback: "blocking",
   };
 }

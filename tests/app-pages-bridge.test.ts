@@ -8,6 +8,7 @@ import {
   matchPagesFallbackRoute,
   applyMiddlewareHeadersToStagedPagesApiResponse,
   renderPagesFallback,
+  renderPagesNotFound,
   type PagesEntry,
 } from "../packages/vinext/src/server/app-pages-bridge.js";
 import type { AppMiddlewareContext } from "../packages/vinext/src/server/app-middleware.js";
@@ -1481,5 +1482,30 @@ describe("applyMiddlewareHeadersToStagedPagesApiResponse", () => {
     expect(merged.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
     expect(merged.headers.get("x-middleware")).toBe("1");
     expect(merged.headers.getSetCookie()).toEqual(["middleware=1; Path=/", "handler=1; Path=/"]);
+  });
+});
+
+describe("renderPagesNotFound", () => {
+  it("renders the Pages 404 page for the URL without matching it", async () => {
+    const renderPage = vi.fn(async () => new Response("pages 404", { status: 404 }));
+    const request = new Request("http://localhost/fr/404");
+
+    const res = await renderPagesNotFound({ renderPage } as PagesEntry, request, "/fr/404");
+
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe("pages 404");
+    expect(renderPage).toHaveBeenCalledWith(request, "/fr/404", {}, undefined, null, {
+      notFoundPage: true,
+      originalUrl: "/fr/404",
+    });
+  });
+
+  it("answers a plain 404 without a Pages renderer", async () => {
+    const res = await renderPagesNotFound(
+      {} as PagesEntry,
+      new Request("http://localhost/404"),
+      "/404",
+    );
+    expect(res.status).toBe(404);
   });
 });

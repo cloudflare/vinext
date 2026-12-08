@@ -59,6 +59,13 @@ type CapturedPrefetchLinkElement = {
 
 const linkPrefetchRoutes = [
   { canPrefetchLoadingShell: false, patternParts: ["viewport-prefetch-target"], isDynamic: false },
+  // An encoded path delimiter keeps a Cache Components href learning-only, so
+  // it has no static shell.
+  {
+    canPrefetchLoadingShell: false,
+    patternParts: ["encoded-prefetch-target", ":id"],
+    isDynamic: true,
+  },
   { canPrefetchLoadingShell: false, patternParts: ["intent-prefetch-target"], isDynamic: false },
   { canPrefetchLoadingShell: false, patternParts: ["touch-prefetch-target"], isDynamic: false },
   {
@@ -2956,7 +2963,7 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
-  it("prefetches visible links with search params as non-consumable shells", async () => {
+  it("prefetches visible links with search params as static shells", async () => {
     vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
     const observer = stubIntersectionObserver();
 
@@ -2975,6 +2982,54 @@ describe("Link prefetch scheduling", () => {
       expectCanonicalRscFetchCall(
         result.fetch.mock.calls[0],
         "/viewport-prefetch-target",
+        expect.objectContaining({
+          credentials: "include",
+          priority: "low",
+        }),
+      );
+      const fetchedInput = result.fetch.mock.calls[0]?.[0];
+      expect(typeof fetchedInput).toBe("string");
+      const fetchedUrl = new URL(fetchedInput as string, "https://example.com");
+      expect(fetchedUrl.searchParams.get("searchParam")).toBe("a_PPR");
+      const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      // Like Next.js's static prefetch, the shell never renders search params,
+      // so every query string of the page shares it.
+      expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      expect((fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe(
+        "1",
+      );
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const entry = Array.from(getPrefetchCache().values())[0];
+      expect(entry?.cacheForNavigation).toBe(false);
+      expect(entry?.prefetchKind).toBe("static-shell");
+      expect(entry?.searchAgnosticShell).not.toBe(true);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a query href of a route without a static shell as a non-consumable shell", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/encoded-prefetch-target/a%2Fb?searchParam=a_PPR",
+      nodeEnv: "production",
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      // Ported from Next.js:
+      // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
+      expectCanonicalRscFetchCall(
+        result.fetch.mock.calls[0],
+        "/encoded-prefetch-target/a%2Fb",
         expect.objectContaining({
           credentials: "include",
           priority: "low",
@@ -3184,7 +3239,7 @@ describe("Link prefetch scheduling", () => {
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
-      href: "/viewport-prefetch-target?searchParam=c_PPR",
+      href: "/encoded-prefetch-target/a%2Fb?searchParam=c_PPR",
       nodeEnv: "production",
     });
 
@@ -3192,7 +3247,7 @@ describe("Link prefetch scheduling", () => {
       const { getPrefetchCache, prefetchRscResponse } =
         await import("../packages/vinext/src/shims/app-router-navigation.js");
       prefetchRscResponse(
-        "/viewport-prefetch-target?searchParam=a_PPR&_rsc=first",
+        "/encoded-prefetch-target/a%2Fb?searchParam=a_PPR&_rsc=first",
         Promise.resolve(createFlightResponse("target-page-with-search-param")),
         null,
         null,
@@ -3213,7 +3268,7 @@ describe("Link prefetch scheduling", () => {
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
       expectCanonicalRscFetchCall(
         result.fetch.mock.calls[0],
-        "/viewport-prefetch-target",
+        "/encoded-prefetch-target/a%2Fb",
         expect.objectContaining({
           credentials: "include",
           priority: "low",

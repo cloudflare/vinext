@@ -726,7 +726,9 @@ describe("App Router route graph builder", () => {
           expect(rootChildrenTeam && findSlotPageDirectorySegments(rootChildrenTeam)).toEqual([
             "@children",
           ]);
-          expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
+          // Next.js 16.4.6 (webpack and Turbopack) keeps the group: the slot
+          // gives ["(__SLOT__)","(a)"] / "(a)".
+          expect(team("/slot-root-groups")?.routeSegments).toEqual(["(a)"]);
         } finally {
           spy.mockRestore();
         }
@@ -1135,8 +1137,9 @@ describe("App Router route graph builder", () => {
         name: "slot",
         pagePath: canonical(appDir, "[...catchAll]/@slot/(group)/page.tsx"),
         hasPage: true,
-        // The route group is transparent in the URL, so routeSegments is empty.
-        routeSegments: [],
+        // The route group isn't in the URL, but Next.js keeps it as the slot
+        // page's segment.
+        routeSegments: ["(group)"],
       });
     });
   });
@@ -2228,6 +2231,7 @@ describe("App Router route graph builder", () => {
         expect(interceptions).toEqual([
           {
             id: "interception:slot:modal:/[locale]/feed:/:locale/feed->/:locale/photos/:id",
+            sourcePagePath: "/[locale]/feed/@modal/(..)photos/[id]",
             sourcePattern: "/:locale/feed",
             sourcePatternParts: [":locale", "feed"],
             targetPattern: "/:locale/photos/:id",

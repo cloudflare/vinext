@@ -1,27 +1,50 @@
 // Issue #3680: the prerendered 404 page must not render through a top-level
 // dynamic route. Next.js builds it from its own entry (`/_not-found` in the App
-// Router, `/_error` in the Pages Router), so a route like `app/[lang]` or
-// `pages/[slug]` never receives the request vinext makes for it. A route that
-// generates that request's path itself still renders it as a page.
+// Router, `/404` from `pages/404` or `_error` in the Pages Router), so no route,
+// redirect, middleware or rewrite takes part. vinext renders it the same way,
+// at the prerender's not-found endpoint, which only the build can reach.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { VINEXT_PRERENDER_NOT_FOUND_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import { readPrerenderSecret } from "../packages/vinext/src/build/server-manifest.js";
 import { buildAppFixture, buildPagesFixture } from "./helpers.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-root-params-export");
-const APP_GENERATED_PATH_FIXTURE_DIR = path.resolve(
+const APP_DYNAMIC_ROOT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/app-dynamic-root-404-path",
 );
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-dynamic-root-404");
-const PAGES_MIDDLEWARE_FIXTURE_DIR = path.resolve(
-  import.meta.dirname,
-  "./fixtures/pages-dynamic-root-404-middleware",
-);
 const HYBRID_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/hybrid-dynamic-root-404");
-const NOT_FOUND_PATH_SLUG = "__vinext_nonexistent_for_404__";
+
+// Rewrites that would claim any path a 404 request could use, so only a 404
+// page rendered without routing escapes them.
+const CATCH_ALL_REWRITES = async () => ({
+  beforeFiles: [{ source: "/404", destination: "/hello" }],
+  afterFiles: [],
+  fallback: [{ source: "/:path*", destination: "/hello" }],
+});
+
+type TestServer = { port: number; close: () => Promise<void> };
+
+async function startServer(options: {
+  rscEntryPath?: string;
+  serverDir: string;
+  serverEntryPath?: string;
+}): Promise<{ server: TestServer; restore: () => void }> {
+  const { enterPrerenderPhase } = await import("../packages/vinext/src/build/prerender-phase.js");
+  const { startPrerenderProdServer } =
+    await import("../packages/vinext/src/build/prerender-server-pool.js");
+  const restore = enterPrerenderPhase();
+  const server = await startPrerenderProdServer(path.dirname(options.serverDir), options);
+  return { server, restore };
+}
 
 describe("static export 404 with a dynamic root layout", () => {
   let rscBundlePath: string;
@@ -64,12 +87,15 @@ describe("static export 404 with a dynamic root layout", () => {
   }, 60_000);
 });
 
-describe("static export 404 with a dynamic root route that generates the 404 path", () => {
+describe("static export 404 with a root dynamic route", () => {
   let rscBundlePath: string;
   let outDir: string;
 
   beforeAll(async () => {
-    rscBundlePath = await buildAppFixture(APP_GENERATED_PATH_FIXTURE_DIR, { output: "export" });
+    rscBundlePath = await buildAppFixture(APP_DYNAMIC_ROOT_FIXTURE_DIR, {
+      output: "export",
+      rewrites: CATCH_ALL_REWRITES,
+    });
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dynamic-root-404-app-path-"));
   }, 120_000);
 
@@ -77,12 +103,12 @@ describe("static export 404 with a dynamic root route that generates the 404 pat
     fs.rmSync(outDir, { recursive: true, force: true });
   });
 
-  it("exports the generated path as a page and 404.html as the not-found page", async () => {
+  it("writes 404.html from the not-found page, not the [slug] page or a rewrite", async () => {
     const { staticExportApp } = await import("../packages/vinext/src/build/static-export.js");
     const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
 
-    const appDir = path.join(APP_GENERATED_PATH_FIXTURE_DIR, "app");
+    const appDir = path.join(APP_DYNAMIC_ROOT_FIXTURE_DIR, "app");
     const result = await staticExportApp({
       routes: await appRouter(appDir),
       appDir,
@@ -93,11 +119,6 @@ describe("static export 404 with a dynamic root route that generates the 404 pat
 
     expect(result.errors).toEqual([]);
     expect(result.files).toContain("hello.html");
-    expect(result.files).toContain(`${NOT_FOUND_PATH_SLUG}.html`);
-    expect(fs.readFileSync(path.join(outDir, `${NOT_FOUND_PATH_SLUG}.html`), "utf-8")).toContain(
-      `slug page: <!-- -->${NOT_FOUND_PATH_SLUG}`,
-    );
-
     expect(result.files).toContain("404.html");
     const html404 = fs.readFileSync(path.join(outDir, "404.html"), "utf-8");
     expect(html404).toContain("This page could not be found.");
@@ -105,35 +126,49 @@ describe("static export 404 with a dynamic root route that generates the 404 pat
   }, 60_000);
 });
 
-describe("prerender server with the 404 marker on another path", () => {
-  let server: { port: number; close: () => Promise<void> } | undefined;
-  let restorePrerenderPhase: (() => void) | undefined;
+describe("App Router prerender server's not-found endpoint", () => {
+  let server: TestServer | undefined;
+  let restore: (() => void) | undefined;
+  let secret: string | undefined;
 
   beforeAll(async () => {
-    const rscBundlePath = await buildAppFixture(APP_GENERATED_PATH_FIXTURE_DIR);
-    const { enterPrerenderPhase } = await import("../packages/vinext/src/build/prerender-phase.js");
-    const { startPrerenderProdServer } =
-      await import("../packages/vinext/src/build/prerender-server-pool.js");
-    restorePrerenderPhase = enterPrerenderPhase();
-    const serverDir = path.dirname(rscBundlePath);
-    server = await startPrerenderProdServer(path.dirname(serverDir), {
-      rscEntryPath: rscBundlePath,
-      serverDir,
+    const rscBundlePath = await buildAppFixture(APP_DYNAMIC_ROOT_FIXTURE_DIR, {
+      rewrites: CATCH_ALL_REWRITES,
     });
+    const serverDir = path.dirname(rscBundlePath);
+    secret = readPrerenderSecret(serverDir);
+    ({ server, restore } = await startServer({ rscEntryPath: rscBundlePath, serverDir }));
   }, 120_000);
 
   afterAll(async () => {
     await server?.close();
-    restorePrerenderPhase?.();
+    restore?.();
   });
 
-  it("matches the route of a subrequest that forwards the marker", async () => {
-    // As a middleware subrequest that forwards the 404 request's headers does.
-    const res = await fetch(`http://127.0.0.1:${server!.port}/hello`, {
-      headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
+  it("renders the root not-found page without routing", async () => {
+    expect(secret).toBeTruthy();
+    const res = await fetch(`http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}`, {
+      headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! },
     });
-    expect(res.status).toBe(200);
-    expect(await res.text()).toContain("slug page: <!-- -->hello");
+    expect(res.status).toBe(404);
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBeNull();
+    const html = await res.text();
+    expect(html).toContain("This page could not be found.");
+    expect(html).not.toContain("slug page");
+  }, 60_000);
+
+  // The secret gate marks its own refusal, so a build missing its secret
+  // fails on /404 instead of leaving 404.html out.
+  it("refuses a request without the build's secret with a marked 403", async () => {
+    for (const headers of [{}, { [VINEXT_PRERENDER_SECRET_HEADER]: "stale" }]) {
+      const res = await fetch(
+        `http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}`,
+        { headers },
+      );
+      expect(res.status).toBe(403);
+      expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await res.body?.cancel();
+    }
   }, 60_000);
 });
 
@@ -167,16 +202,9 @@ describe("Pages Router 404 with a dynamic root page", () => {
       config: await resolveNextConfig({}),
     });
 
-    // pages/[slug] generates the 404 request's path, which still renders it.
     expect(
-      routes.find(
-        (r) =>
-          r.route === "/:slug" && r.status === "rendered" && r.path === `/${NOT_FOUND_PATH_SLUG}`,
-      ),
+      routes.find((r) => r.route === "/:slug" && r.status === "rendered" && r.path === "/hello"),
     ).toBeDefined();
-    expect(fs.readFileSync(path.join(outDir, `${NOT_FOUND_PATH_SLUG}.html`), "utf-8")).toContain(
-      NOT_FOUND_PATH_SLUG,
-    );
 
     expect(routes.find((r) => r.route === "/404")).toMatchObject({
       route: "/404",
@@ -189,19 +217,13 @@ describe("Pages Router 404 with a dynamic root page", () => {
   }, 60_000);
 });
 
-describe("Pages Router 404 with a dynamic root page and a fallback rewrite", () => {
+describe("Pages Router 404 with a dynamic root page and catch-all rewrites", () => {
   let pagesBundlePath: string;
   let outDir: string;
 
   beforeAll(async () => {
     pagesBundlePath = await buildPagesFixture(PAGES_FIXTURE_DIR, {
-      async rewrites() {
-        return {
-          beforeFiles: [],
-          afterFiles: [],
-          fallback: [{ source: `/${NOT_FOUND_PATH_SLUG}`, destination: "/" }],
-        };
-      },
+      rewrites: CATCH_ALL_REWRITES,
     });
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dynamic-root-404-pages-rewrite-"));
   }, 120_000);
@@ -210,7 +232,9 @@ describe("Pages Router 404 with a dynamic root page and a fallback rewrite", () 
     fs.rmSync(outDir, { recursive: true, force: true });
   });
 
-  it("lets the fallback rewrite claim the 404 request, as for any route miss", async () => {
+  // Next.js prerenders `/404` without routing, so neither a rewrite of `/404`
+  // nor a fallback rewrite of every miss reaches it.
+  it("still writes the 404 page from pages/_error", async () => {
     const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
     const { pagesRouter, apiRouter } =
       await import("../packages/vinext/src/routing/pages-router.js");
@@ -227,65 +251,6 @@ describe("Pages Router 404 with a dynamic root page and a fallback rewrite", () 
       config: await resolveNextConfig({}),
     });
 
-    // The route that generates the path matches before fallback rewrites run.
-    expect(
-      routes.find(
-        (r) =>
-          r.route === "/:slug" && r.status === "rendered" && r.path === `/${NOT_FOUND_PATH_SLUG}`,
-      ),
-    ).toBeDefined();
-    // The 404 request is a miss, so the fallback rewrite takes it, and a
-    // rewritten render never becomes the deployment's 404 page.
-    expect(routes.find((r) => r.route === "/404")).toBeUndefined();
-  }, 60_000);
-});
-
-describe("Pages Router 404 with a dynamic root page and request-header middleware", () => {
-  let pagesBundlePath: string;
-  let outDir: string;
-
-  beforeAll(async () => {
-    pagesBundlePath = await buildPagesFixture(PAGES_MIDDLEWARE_FIXTURE_DIR);
-    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dynamic-root-404-pages-mw-"));
-  }, 120_000);
-
-  afterAll(() => {
-    fs.rmSync(outDir, { recursive: true, force: true });
-  });
-
-  it("ignores a middleware request-header override for the 404 marker", async () => {
-    const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
-    const { pagesRouter, apiRouter } =
-      await import("../packages/vinext/src/routing/pages-router.js");
-    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-
-    const pagesDir = path.join(PAGES_MIDDLEWARE_FIXTURE_DIR, "pages");
-    const { routes } = await prerenderPages({
-      mode: "default",
-      pagesBundlePath,
-      routes: await pagesRouter(pagesDir),
-      apiRoutes: await apiRouter(pagesDir),
-      pagesDir,
-      outDir,
-      config: await resolveNextConfig({}),
-    });
-
-    // Middleware adds the marker to the generated page's request: it still
-    // renders as the [slug] page.
-    expect(
-      routes.find(
-        (r) =>
-          r.route === "/:slug" && r.status === "rendered" && r.path === `/${NOT_FOUND_PATH_SLUG}`,
-      ),
-    ).toBeDefined();
-    const generatedHtml = fs.readFileSync(
-      path.join(outDir, `${NOT_FOUND_PATH_SLUG}.html`),
-      "utf-8",
-    );
-    expect(generatedHtml).toContain("slug page");
-    expect(generatedHtml).not.toContain("Custom Pages error");
-
-    // Middleware drops the marker from the 404 request: it is still a miss.
     expect(routes.find((r) => r.route === "/404")).toMatchObject({
       route: "/404",
       status: "rendered",
@@ -297,111 +262,91 @@ describe("Pages Router 404 with a dynamic root page and request-header middlewar
   }, 60_000);
 });
 
-describe("Pages prerender server with the 404 marker on another path", () => {
-  let server: { port: number; close: () => Promise<void> } | undefined;
-  let restorePrerenderPhase: (() => void) | undefined;
+describe("Pages Router prerender server's not-found endpoint", () => {
+  let server: TestServer | undefined;
+  let restore: (() => void) | undefined;
+  let secret: string | undefined;
 
   beforeAll(async () => {
     const pagesBundlePath = await buildPagesFixture(PAGES_FIXTURE_DIR, {
-      async rewrites() {
-        return {
-          beforeFiles: [{ source: "/alias", destination: `/${NOT_FOUND_PATH_SLUG}` }],
-          // Skipped for the request to `/`, which matches the static index page.
-          afterFiles: [{ source: "/", destination: "/hello" }],
-          fallback: [],
-        };
-      },
+      rewrites: CATCH_ALL_REWRITES,
     });
-    const { enterPrerenderPhase } = await import("../packages/vinext/src/build/prerender-phase.js");
-    const { startPrerenderProdServer } =
-      await import("../packages/vinext/src/build/prerender-server-pool.js");
-    restorePrerenderPhase = enterPrerenderPhase();
-    server = await startPrerenderProdServer(path.dirname(path.dirname(pagesBundlePath)), {
-      serverDir: path.dirname(pagesBundlePath),
-      serverEntryPath: pagesBundlePath,
-    });
+    const serverDir = path.dirname(pagesBundlePath);
+    secret = readPrerenderSecret(serverDir);
+    ({ server, restore } = await startServer({ serverDir, serverEntryPath: pagesBundlePath }));
   }, 120_000);
 
   afterAll(async () => {
     await server?.close();
-    restorePrerenderPhase?.();
+    restore?.();
   });
 
-  it("matches the route of a subrequest that forwards the marker", async () => {
-    // As a middleware subrequest that forwards the 404 request's headers does.
-    const res = await fetch(`http://127.0.0.1:${server!.port}/`, {
-      headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
-    });
-    expect(res.status).toBe(200);
+  const endpoint = (search = "") =>
+    `http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}${search}`;
+
+  it("renders pages/_error without routing", async () => {
+    expect(secret).toBeTruthy();
+    const res = await fetch(endpoint(), { headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! } });
+    expect(res.status).toBe(404);
     const html = await res.text();
-    expect(html).toContain("<p>home</p>");
+    expect(html).toContain("Custom Pages error");
     expect(html).not.toContain("slug page");
   }, 60_000);
 
-  it("renders the destination of a forwarded-marker subrequest rewritten to the 404 path", async () => {
-    const res = await fetch(`http://127.0.0.1:${server!.port}/alias`, {
-      headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
+  it("refuses a request without the build's secret with a marked 403", async () => {
+    const res = await fetch(endpoint());
+    expect(res.status).toBe(403);
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await res.body?.cancel();
+  }, 60_000);
+
+  it("answers 400 for a locale the app doesn't have", async () => {
+    const res = await fetch(endpoint("?locale=fr"), {
+      headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! },
     });
-    expect(res.status).toBe(200);
-    const html = await res.text();
-    expect(html).toContain(`slug page: <!-- -->${NOT_FOUND_PATH_SLUG}`);
-    expect(html).not.toContain("Custom Pages error");
+    expect(res.status).toBe(400);
+    await res.body?.cancel();
   }, 60_000);
 });
 
-describe("hybrid prerender server with the 404 marker on another path", () => {
-  let server: { port: number; close: () => Promise<void> } | undefined;
-  let restorePrerenderPhase: (() => void) | undefined;
+describe("hybrid prerender server's not-found endpoint", () => {
+  let server: TestServer | undefined;
+  let restore: (() => void) | undefined;
+  let secret: string | undefined;
 
   beforeAll(async () => {
     const rscBundlePath = await buildAppFixture(HYBRID_FIXTURE_DIR, {
-      async rewrites() {
-        return {
-          beforeFiles: [
-            { source: "/alias", destination: `/${NOT_FOUND_PATH_SLUG}` },
-            // A query-only rewrite keeps the 404 request's path.
-            {
-              source: `/${NOT_FOUND_PATH_SLUG}`,
-              destination: `/${NOT_FOUND_PATH_SLUG}?via=rewrite`,
-            },
-          ],
-          afterFiles: [],
-          fallback: [],
-        };
-      },
+      rewrites: CATCH_ALL_REWRITES,
     });
-    const { enterPrerenderPhase } = await import("../packages/vinext/src/build/prerender-phase.js");
-    const { startPrerenderProdServer } =
-      await import("../packages/vinext/src/build/prerender-server-pool.js");
-    restorePrerenderPhase = enterPrerenderPhase();
     const serverDir = path.dirname(rscBundlePath);
-    server = await startPrerenderProdServer(path.dirname(serverDir), {
-      rscEntryPath: rscBundlePath,
-      serverDir,
-    });
+    secret = readPrerenderSecret(serverDir);
+    ({ server, restore } = await startServer({ rscEntryPath: rscBundlePath, serverDir }));
   }, 120_000);
 
   afterAll(async () => {
     await server?.close();
-    restorePrerenderPhase?.();
+    restore?.();
   });
 
-  it("renders the Pages destination of a forwarded-marker subrequest rewritten to the 404 path", async () => {
-    // As a middleware subrequest that forwards the 404 request's headers does.
-    const res = await fetch(`http://127.0.0.1:${server!.port}/alias`, {
-      headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
-    });
-    expect(res.status).toBe(200);
-    expect(await res.text()).toContain(`slug page: <!-- -->${NOT_FOUND_PATH_SLUG}`);
-  }, 60_000);
-
-  it("keeps the 404 request a route miss after a rewrite that keeps its path", async () => {
-    const res = await fetch(`http://127.0.0.1:${server!.port}/${NOT_FOUND_PATH_SLUG}`, {
-      headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
+  it("renders the App Router's not-found page, not the Pages [slug] page", async () => {
+    const res = await fetch(`http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}`, {
+      headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! },
     });
     expect(res.status).toBe(404);
     const html = await res.text();
     expect(html).toContain("This page could not be found.");
     expect(html).not.toContain("slug page");
+  }, 60_000);
+
+  // `next build` still prerenders a hybrid build's Pages Router `/404` on its
+  // own, so its errors fail the build.
+  it("renders the Pages Router's 404 page with router=pages, not the [slug] page", async () => {
+    const res = await fetch(
+      `http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages`,
+      { headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! } },
+    );
+    expect(res.status).toBe(404);
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBeNull();
+    expect(await res.text()).not.toContain("slug page");
   }, 60_000);
 });

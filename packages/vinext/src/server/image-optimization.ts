@@ -25,6 +25,7 @@ import {
   HELD_SOURCE_LIMIT,
   ImageSourceReader,
   ImageSourceTooLargeError,
+  LimitedImageSource,
 } from "./image-source-reader.js";
 import { hasLocalMatch, type LocalPattern } from "./image-local-patterns.js";
 import { hasRemoteMatch, type RemotePattern } from "vinext/shims/image-config";
@@ -398,10 +399,7 @@ export async function readInternalImageSource(
   source: Response,
   maximumResponseBody: number,
 ): Promise<InternalImageUpstream | Response> {
-  if (declaresMoreThan(source, maximumResponseBody)) {
-    source.body?.cancel().catch(() => {});
-    return imageSourceErrorResponse(413, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
-  }
+  // Like Next.js, the limit holds the bytes read, never the declared length.
   const chunks: Uint8Array[] = [];
   let length = 0;
   if (source.body) {
@@ -685,6 +683,11 @@ const DEFAULT_MINIMUM_CACHE_TTL = 14400;
  */
 const DEFAULT_MAXIMUM_RESPONSE_BODY = 50_000_000;
 
+/** The most of a source the image endpoint reads before answering 413. */
+export function imageSourceLimit(imageConfig: ImageConfig | undefined): number {
+  return imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
+}
+
 /**
  * Content-Security-Policy for image optimization responses.
  * Blocks script execution and framing to prevent XSS via SVG or other
@@ -911,13 +914,14 @@ function concatBytes(chunks: Uint8Array[], length: number): Uint8Array {
 
 /**
  * Type a source by its first bytes, replacing its Content-Type, as Next.js
- * types every source. Workers static assets have no type for some formats
+ * types every source. Null, with the source cancelled, once the bytes read
+ * pass `maxLength`. Workers static assets have no type for some formats
  * Next.js serves, such as ICNS, and label any file by its name.
  */
 async function withDetectedImageContentType(
   source: Response,
   maxLength: number,
-): Promise<Response> {
+): Promise<Response | null> {
   if (!source.ok || !source.body) return source;
   const reader = source.body.getReader();
   // Replay the chunks read, copying only the bytes detection reads.
@@ -933,10 +937,14 @@ async function withDetectedImageContentType(
       target = imageDetectionLength(concatBytes(head, IMAGE_SIGNATURE_LENGTH), maxLength);
     }
   }
+  if (length > maxLength) {
+    reader.cancel().catch(() => {});
+    return null;
+  }
   // Detect from no more than detection asked for, however the source is
-  // chunked: a box past it, or past `maxLength`, is never whole. Copy only what
-  // the SVG scan reads, since a whole `ftyp` box needs only its length.
-  const known = Math.min(length, target, maxLength);
+  // chunked: a box past it is never whole. Copy only what the SVG scan reads,
+  // since a whole `ftyp` box needs only its length.
+  const known = Math.min(length, target);
   const detected = concatBytes(head, Math.min(known, IMAGE_DETECTION_LENGTH));
   const body = new ReadableStream<Uint8Array>(
     {
@@ -1155,16 +1163,90 @@ function validateImageRedirectLocation(
   }
 }
 
-/** Whether a source's Content-Length is more than `limit` bytes. */
-function declaresMoreThan(source: Response, limit: number): boolean {
-  return Number(source.headers.get("Content-Length") ?? Number.NaN) > limit;
-}
-
 /** Next.js's 413 for a source larger than `images.maximumResponseBody`. */
 function sourceTooLargeResponse(): Response {
-  return new Response('"url" parameter is valid but internal response is invalid', {
-    status: 413,
-  });
+  return new Response(INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE, { status: 413 });
+}
+
+/** A source admitted to the image endpoint, typed by its bytes. */
+type AdmittedImageSource = {
+  source: Response;
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+};
+
+/**
+ * Admit a fetched source as Next.js does, which reads it whole before typing
+ * it (fetchInternalImage in packages/next/src/server/image-optimizer.ts): a
+ * 413 past `images.maximumResponseBody`, then a 400 for one that is no image
+ * or of a type not allowed. A rejected source is read on to the limit to tell
+ * the two apart, counting its bytes without holding them. The limit holds the
+ * bytes read, whatever length the source declares.
+ */
+async function admitImageSource(
+  fetched: Response,
+  limit: number,
+  imageConfig: ImageConfig | undefined,
+): Promise<AdmittedImageSource | Response> {
+  const source = await withDetectedImageContentType(fetched, limit);
+  if (source === null) return sourceTooLargeResponse();
+  if (!source.ok || !source.body) return failedImageSourceResponse(source);
+  const body = source.body;
+  // Block unsafe Content-Types (e.g., SVG which can contain embedded
+  // scripts). SVG is only allowed when dangerouslyAllowSVG is enabled. Like
+  // Next.js, a source of no detected type isn't an image at all.
+  const contentType = source.headers.get("Content-Type");
+  if (
+    contentType !== null &&
+    isSafeImageContentType(contentType, imageConfig?.dangerouslyAllowSVG)
+  ) {
+    return { source, body, contentType };
+  }
+  const counted = new LimitedImageSource(body, limit);
+  const reader = counted.body.getReader();
+  try {
+    while (!(await reader.read()).done);
+  } catch {
+    // Past the limit, or a source that failed to read.
+  }
+  if (counted.tooLarge) return sourceTooLargeResponse();
+  return contentType === null ? invalidImageSourceResponse() : imageTypeNotAllowedResponse();
+}
+
+/**
+ * Serve an admitted source as-is within the limit. One a read proved
+ * `withinLimit` is streamed, erroring should it run past the limit; any other
+ * is read to its end first, as Next.js reads every source whole, so it gets a
+ * 413 rather than a response cut short, whatever length it declares. Only its
+ * first bytes are held to replay, so a longer one is fetched again.
+ */
+async function servePassthroughWithinLimit(
+  { source, body }: AdmittedImageSource,
+  cacheControl: string,
+  imageConfig: ImageConfig | undefined,
+  limit: number,
+  refetch: () => Promise<Response>,
+  withinLimit = false,
+): Promise<Response> {
+  if (withinLimit) {
+    const limited = new LimitedImageSource(body, limit).body;
+    return createPassthroughImageResponse(source, limited, cacheControl, imageConfig);
+  }
+  const reader = new ImageSourceReader(body, limit);
+  try {
+    await reader.byte(limit);
+  } catch (e) {
+    if (reader.tooLarge) return sourceTooLargeResponse();
+    throw e;
+  }
+  const held = reader.body();
+  if (held) {
+    const length = reader.completeLength;
+    return createPassthroughImageResponse(source, held, cacheControl, imageConfig, length);
+  }
+  const refetched = await admitImageSource(await refetch(), limit, imageConfig);
+  if (refetched instanceof Response) return refetched;
+  return servePassthroughWithinLimit(refetched, cacheControl, imageConfig, limit, refetch, true);
 }
 
 /**
@@ -1214,10 +1296,11 @@ export async function handleImageOptimization(
 
   const { imageUrl, width, quality } = params;
 
-  const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
+  const limit = imageSourceLimit(imageConfig);
   const fetchAsset = bufferingInternalImageSources(handlers.fetchAsset, limit);
 
-  // Fetch source image
+  // Fetch the source image and admit it as Next.js does: the limit holds for
+  // every type, ahead of the type check.
   const fetchedSource = await fetchImageSourceFollowingRedirects(
     { allowRemote: handlers.allowRemote, fetchAsset },
     imageUrl,
@@ -1225,25 +1308,10 @@ export async function handleImageOptimization(
     imageConfig?.maximumRedirects ?? DEFAULT_IMAGE_MAXIMUM_REDIRECTS,
   );
   const isBuildAsset = isImageBuildAsset(fetchedSource);
-  const source = await withDetectedImageContentType(fetchedSource, limit);
-  if (!source.ok || !source.body) {
-    return failedImageSourceResponse(source);
-  }
-
-  // Block unsafe Content-Types (e.g., SVG which can contain embedded scripts).
-  // Check the source Content-Type before any processing. SVG is only allowed
-  // when dangerouslyAllowSVG is explicitly enabled in next.config.js. Like
-  // Next.js, a source of no detected type isn't an image at all.
-  const sourceContentType = source.headers.get("Content-Type");
-  if (
-    sourceContentType === null ||
-    !isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)
-  ) {
-    source.body.cancel().catch(() => {});
-    return sourceContentType === null
-      ? invalidImageSourceResponse()
-      : imageTypeNotAllowedResponse();
-  }
+  const admitted = await admitImageSource(fetchedSource, limit, imageConfig);
+  if (admitted instanceof Response) return admitted;
+  const { source, contentType: sourceContentType } = admitted;
+  const refetch = () => fetchAsset(imageUrl, request);
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
   // once dangerouslyAllowSVG admitted it above.
@@ -1254,15 +1322,20 @@ export async function handleImageOptimization(
     imageConfig,
   );
   if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
-    const response = createPassthroughImageResponse(
-      source,
-      source.body,
+    const response = await servePassthroughWithinLimit(
+      admitted,
       sourceCacheControl,
       imageConfig,
+      limit,
+      refetch,
     );
     // Next.js labels an ICO by its detected type, `image/x-icon`, where
     // Workers static assets use the registered `image/vnd.microsoft.icon`.
-    if (sourceMediaType === "image/vnd.microsoft.icon") {
+    // The response served may be a source fetched again, so its own type decides.
+    if (
+      response.ok &&
+      imageMediaType(response.headers.get("Content-Type")) === "image/vnd.microsoft.icon"
+    ) {
       response.headers.set("Content-Type", "image/x-icon");
     }
     return response;
@@ -1277,44 +1350,72 @@ export async function handleImageOptimization(
 
   // Transform if handler provided, otherwise serve original
   let reader: ImageSourceReader | null = null;
+  // The optimizer reads a still source through this, within the limit too.
+  let limitedSource: LimitedImageSource | null = null;
   if (handlers.transformImage) {
     try {
-      let body: ReadableStream<Uint8Array> = source.body;
+      let body: ReadableStream<Uint8Array>;
       // Next.js serves an animated image as-is rather than flattening it to
       // one frame, and answers 413 past the most it reads of a source.
       if (ANIMATABLE_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
-        if (declaresMoreThan(source, limit)) {
-          source.body.cancel().catch(() => {});
-          return sourceTooLargeResponse();
-        }
         // Detect animation as the source streams in, then replay the bytes
         // read, or fetch the source again when too many were read to hold.
-        reader = new ImageSourceReader(source.body, limit);
+        reader = new ImageSourceReader(admitted.body, limit);
         const animated = await isAnimatedImage(reader);
+        // Next.js reads the whole source before serving it as-is, so an
+        // animated one gets a 413 rather than a response cut short.
+        if (animated) {
+          try {
+            await reader.byte(limit);
+          } catch (e) {
+            if (reader.tooLarge) return sourceTooLargeResponse();
+            throw e;
+          }
+          const held = reader.body();
+          if (held) {
+            const length = reader.completeLength;
+            return createPassthroughImageResponse(
+              source,
+              held,
+              sourceCacheControl,
+              imageConfig,
+              length,
+            );
+          }
+          reader.cancel();
+          const refetched = await admitImageSource(await refetch(), limit, imageConfig);
+          if (refetched instanceof Response) return refetched;
+          return servePassthroughWithinLimit(
+            refetched,
+            sourceCacheControl,
+            imageConfig,
+            limit,
+            refetch,
+            reader.readWhole,
+          );
+        }
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await fetchAsset(imageUrl, request);
+          const refetched = await refetch();
           if (!refetched.ok || !refetched.body) return failedImageSourceResponse(refetched);
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
         }
-        if (animated) {
-          return createPassthroughImageResponse(
-            source,
-            sourceBody,
-            sourceCacheControl,
-            imageConfig,
-            reader.completeLength,
-          );
-        }
         body = sourceBody;
+      } else {
+        limitedSource = new LimitedImageSource(admitted.body, limit);
+        body = limitedSource.body;
       }
       const transformed = await handlers.transformImage(body, {
         width,
         format,
         quality,
       });
+      if (limitedSource?.tooLarge || reader?.tooLarge) {
+        transformed.body?.cancel().catch(() => {});
+        return sourceTooLargeResponse();
+      }
       const headers = new Headers(transformed.headers);
       setImageResponseHeaders(headers, sourceCacheControl, imageConfig);
 
@@ -1326,7 +1427,7 @@ export async function handleImageOptimization(
 
       return new Response(transformed.body, { status: 200, headers });
     } catch (e) {
-      if (e instanceof ImageSourceTooLargeError || reader?.tooLarge) {
+      if (e instanceof ImageSourceTooLargeError || limitedSource?.tooLarge || reader?.tooLarge) {
         return sourceTooLargeResponse();
       }
       console.error("[vinext] Image optimization error:", e);
@@ -1339,50 +1440,41 @@ export async function handleImageOptimization(
   const fallbackCacheControl = handlers.transformImage
     ? sourceImageCacheControl(isBuildAsset, null, imageConfig)
     : sourceCacheControl;
-  // A source read whole replays; any other has been read, so a locked body
-  // throws and the source is fetched again.
+  // A source the optimizer never read is served as it is.
+  if (!handlers.transformImage || (limitedSource && !limitedSource.disturbed)) {
+    return servePassthroughWithinLimit(admitted, fallbackCacheControl, imageConfig, limit, refetch);
+  }
+  // One it read whole replays.
   const readLength = reader?.completeLength ?? null;
-  try {
+  const replayed = readLength !== null ? reader?.body() : null;
+  if (replayed) {
     return createPassthroughImageResponse(
       source,
-      (readLength !== null && reader?.body()) || source.body,
+      replayed,
       fallbackCacheControl,
       imageConfig,
       readLength,
     );
-  } catch (e) {
-    console.error("[vinext] Image fallback error, refetching source image:", e);
-    reader?.cancel();
-    const refetchedSource = await withDetectedImageContentType(
-      await fetchAsset(imageUrl, request),
-      limit,
-    );
-    if (!refetchedSource.ok || !refetchedSource.body) {
-      return failedImageSourceResponse(refetchedSource);
-    }
-
-    const refetchedContentType = refetchedSource.headers.get("Content-Type");
-    if (
-      refetchedContentType === null ||
-      !isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)
-    ) {
-      refetchedSource.body.cancel().catch(() => {});
-      return refetchedContentType === null
-        ? invalidImageSourceResponse()
-        : imageTypeNotAllowedResponse();
-    }
-
-    // A source that was bound for the optimizer stays within the limit.
-    let body: ReadableStream<Uint8Array> = refetchedSource.body;
-    if (reader) {
-      if (declaresMoreThan(refetchedSource, limit)) {
-        body.cancel().catch(() => {});
-        return sourceTooLargeResponse();
-      }
-      body = new ImageSourceReader(body, limit).body()!;
-    }
-    return createPassthroughImageResponse(refetchedSource, body, fallbackCacheControl, imageConfig);
   }
+  // Any other is fetched again, and streamed once a read proved it fits. That
+  // proof is of the first fetch, so a source that grows past the limit between
+  // the two fetches errors its body rather than getting a 413.
+  reader?.cancel();
+  // One the optimizer let go of is cancelled too, before it is fetched again.
+  if (limitedSource && !limitedSource.body.locked) {
+    limitedSource.body.cancel().catch(() => {});
+  }
+  const refetched = await admitImageSource(await refetch(), limit, imageConfig);
+  if (refetched instanceof Response) return refetched;
+  const withinLimit = limitedSource?.readWhole ?? reader?.readWhole ?? false;
+  return servePassthroughWithinLimit(
+    refetched,
+    fallbackCacheControl,
+    imageConfig,
+    limit,
+    refetch,
+    withinLimit,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,17 +1483,17 @@ export async function handleImageOptimization(
 // The image optimizer is the pluggable transform backend (e.g. Cloudflare
 // Images via `env.IMAGES`). It is configured declaratively through the
 // `images` option on the `vinext()` plugin — see `image/image-adapters-virtual.ts`
-// — and registered on the first request by the generated
-// `virtual:vinext-image-adapters` module, which imports `setImageOptimizer`
-// from here.
+// — and created by the generated `virtual:vinext-image-adapters` module.
+// Workers register it on the first request; a Node server creates its own at
+// startup and keeps it (prod-server.ts).
 //
-// The active optimizer is stored on `globalThis` via `Symbol.for` so a single
-// registration is visible across the separate RSC and SSR Vite environments
-// (they load distinct module instances), mirroring the data-cache handler
-// resolution in `shims/cache.ts`. When no optimizer is registered (no adapter
-// configured, or the adapter factory threw on a runtime without the required
-// binding — e.g. Node.js / dev), image requests fall back to serving the
-// original asset unoptimized.
+// The registered optimizer is stored on `globalThis` via `Symbol.for` so a
+// single registration is visible across the separate RSC and SSR Vite
+// environments (they load distinct module instances), mirroring the data-cache
+// handler resolution in `shims/cache.ts`. A Node server's own backend does not
+// overwrite it. Without a backend (no adapter configured, or the adapter
+// factory threw on a runtime without the required binding), image requests
+// fall back to serving the original asset unoptimized, or to `sharp` on Node.
 // ---------------------------------------------------------------------------
 
 /**
@@ -1411,7 +1503,13 @@ export async function handleImageOptimization(
  * {@link setImageOptimizer}.
  */
 export type ImageOptimizer = {
-  /** Transform the source image (resize, format, quality). */
+  /**
+   * Transform the source image (resize, format, quality). `body` errors past
+   * `images.maximumResponseBody`. Read it whole before resolving, as Cloudflare
+   * Images does, for a source past the limit to get a 413: the endpoint cannot
+   * tell a body left unread from one streamed later into the response, which
+   * can only error that response's body.
+   */
   transformImage: (
     body: ReadableStream,
     options: { width: number; format: string; quality: number },
@@ -1419,7 +1517,9 @@ export type ImageOptimizer = {
 };
 
 const _IMAGE_OPTIMIZER_KEY = Symbol.for("vinext.imageOptimizer");
+const _IMAGE_OPTIMIZER_REVISION_KEY = Symbol.for("vinext.imageOptimizerRevision");
 const _gImageOptimizer = globalThis as unknown as Record<PropertyKey, ImageOptimizer | undefined>;
+const _gImageOptimizerRevision = globalThis as unknown as Record<PropertyKey, number | undefined>;
 
 /**
  * Register the active image optimizer (transform backend). An explicit
@@ -1439,17 +1539,31 @@ const _gImageOptimizer = globalThis as unknown as Record<PropertyKey, ImageOptim
  * });
  * ```
  *
- * The plugin registers the optimizer across every runtime/router entry, so you
- * don't have to wire `env.IMAGES` into a custom worker entry. This setter
- * remains the internal registration target.
+ * Workers register the configured optimizer through this setter, so you don't
+ * have to wire `env.IMAGES` into a custom worker entry. A Node server keeps
+ * its build's backend separately; a later call to this setter overrides it,
+ * `null` included.
  */
 export function setImageOptimizer(optimizer: ImageOptimizer | null): void {
   _gImageOptimizer[_IMAGE_OPTIMIZER_KEY] = optimizer ?? undefined;
+  _gImageOptimizerRevision[_IMAGE_OPTIMIZER_REVISION_KEY] = getImageOptimizerRevision() + 1;
 }
 
-/** Get the active image optimizer, or `null` when none is configured. */
+/**
+ * Get the process-wide registered optimizer, or `null` when none is
+ * registered. A Node server's own configured backend is not registered here.
+ */
 export function getImageOptimizer(): ImageOptimizer | null {
   return _gImageOptimizer[_IMAGE_OPTIMIZER_KEY] ?? null;
+}
+
+/**
+ * @internal Counts every {@link setImageOptimizer} call, repeated values and
+ * null included, so a Node server can tell a registration made after it
+ * started from the one it started with.
+ */
+export function getImageOptimizerRevision(): number {
+  return _gImageOptimizerRevision[_IMAGE_OPTIMIZER_REVISION_KEY] ?? 0;
 }
 
 /**

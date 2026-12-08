@@ -76,8 +76,21 @@ export const VINEXT_PRERENDER_PARAM_MATCHING_PATH = "/__vinext/prerender/param-m
 /** Internal endpoint used to evaluate Pages Router getStaticPaths exports. */
 export const VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH = "/__vinext/prerender/pages-static-paths";
 
+/** Internal endpoint used to measure build-time segment-cache prefetch hints. */
+export const VINEXT_PRERENDER_PREFETCH_HINTS_PATH = "/__vinext/prerender/prefetch-hints";
+
 /** Internal endpoint used to enumerate cached dynamic metadata route paths. */
 export const VINEXT_PRERENDER_METADATA_ROUTES_PATH = "/__vinext/prerender/metadata-routes";
+
+/**
+ * Internal endpoint that renders the build's 404 page on its own, like
+ * `next build` prerendering `/_not-found` (App Router) or `/404` (Pages
+ * Router, from `pages/404` or `_error`), so no redirect, middleware, rewrite
+ * or route that would accept a nonexistent path takes part. Served only while
+ * prerendering; `?router=pages` selects the Pages Router's page in a hybrid
+ * build, and `?locale=` its locale.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_PATH = "/__vinext/prerender/not-found";
 
 /** Internal endpoint used to verify staged Worker version routing without rendering a route. */
 export const VINEXT_PRERENDER_READINESS_PATH = "/__vinext/prerender/readiness";
@@ -164,13 +177,6 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
  * fails the build's 404, unlike a page route the 404's request reaches.
  */
 export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
-
-/**
- * Set by the prerender step on its request for the 404 page, which is a route
- * miss even where a top-level dynamic route would match its path. Honored only
- * while prerendering.
- */
-export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
 
 /**
  * Prerender-only marker: the response's 401, 403, 404 or redirect is its page's
@@ -270,9 +276,11 @@ export const ACTION_REDIRECT_STATUS_HEADER = "x-action-redirect-status";
 // ---------------------------------------------------------------------------
 
 export {
+  isMiddlewareSetCookieHeader,
   MIDDLEWARE_HEADER_PREFIX,
   MIDDLEWARE_SET_COOKIE_HEADER,
   MIDDLEWARE_SKIP_HEADER,
+  responseWithoutMiddlewareSetCookie,
 } from "../utils/protocol-headers.js";
 
 /** Signal from `NextResponse.next()` — value "1" means "continue to next handler". */

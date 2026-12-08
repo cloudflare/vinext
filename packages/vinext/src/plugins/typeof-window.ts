@@ -363,11 +363,16 @@ export function replaceTypeofWindow(code: string, replacement: WindowType, id = 
   return replaceConsumerEnvironmentConditions(code, { typeofWindow: replacement }, id);
 }
 
-export function replaceConsumerEnvironmentConditions(
+/**
+ * Pre-parse gate for `replaceConsumerEnvironmentConditions`: `false` means it
+ * returns `null` without parsing. Callers that may offload the transform to a
+ * worker run this on the main thread first, so a module it rejects never
+ * starts a worker or pays for a message round trip.
+ */
+export function mayReplaceConsumerEnvironmentConditions(
   code: string,
   replacements: ConsumerEnvironmentReplacements,
-  id = "file.js",
-) {
+): boolean {
   const mayContainTypeofWindow =
     replacements.typeofWindow !== undefined && /typeof\s+window/.test(code);
   const mayContainProcessBrowser =
@@ -375,7 +380,15 @@ export function replaceConsumerEnvironmentConditions(
     ((/\bprocess\b/.test(code) && /\bbrowser\b/.test(code)) || sourceEscapePattern.test(code));
   const mayContainNextRuntime =
     replacements.nextRuntime !== undefined && /\bNEXT_RUNTIME\b/.test(code);
-  if (!mayContainTypeofWindow && !mayContainProcessBrowser && !mayContainNextRuntime) return null;
+  return mayContainTypeofWindow || mayContainProcessBrowser || mayContainNextRuntime;
+}
+
+export function replaceConsumerEnvironmentConditions(
+  code: string,
+  replacements: ConsumerEnvironmentReplacements,
+  id = "file.js",
+) {
+  if (!mayReplaceConsumerEnvironmentConditions(code, replacements)) return null;
 
   const extension = path.extname(stripViteModuleQuery(id));
   const lang =

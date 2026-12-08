@@ -1065,7 +1065,7 @@ Or add it to your `package.json` as a file dependency:
 }
 ```
 
-The required peer dependencies are `react ^19.3.1`, `react-dom ^19.3.1`, `vite ^8.0.0`, and `@vitejs/plugin-react ^5.1.4 || ^6.0.0`. For App Router projects, also install `@vitejs/plugin-rsc ^0.5.37` and `react-server-dom-webpack ^19.3.1`; these are optional for Pages Router-only projects. If you use MDX, install `@mdx-js/rollup ^3.0.0`. See the [package manifest](packages/vinext/package.json) for current peer version ranges. Then replace `next` with `vinext` in your scripts and run as normal.
+The required peer dependencies are `react ^19.3.1`, `react-dom ^19.3.1`, `vite ^8.0.0`, and `@vitejs/plugin-react ^5.1.4 || ^6.0.0`. For App Router projects, also install `@vitejs/plugin-rsc ^0.5.39` and `react-server-dom-webpack ^19.3.1`; these are optional for Pages Router-only projects. If you use MDX, install `@mdx-js/rollup ^3.0.0`. See the [package manifest](packages/vinext/package.json) for current peer version ranges. Then replace `next` with `vinext` in your scripts and run as normal.
 
 ## Contributing
 

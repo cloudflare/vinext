@@ -64,7 +64,6 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
-import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   isrGet,
   isrSet,
@@ -116,7 +115,7 @@ import {
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
-import type { FontOwners } from "vinext/shims/font-utils";
+import type { FontOwners, FontPreload } from "vinext/shims/font-utils";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -399,7 +398,7 @@ export type CreatePagesPageHandlerOptions = {
   /** Combined styles from `next/font/google` + `next/font/local`, scoped to `owners`. */
   getFontStyles: (owners?: FontOwners) => string[];
   /** Combined font preloads, scoped to `owners`. */
-  getFontPreloads: (owners?: FontOwners) => Array<{ href: string; type: string }>;
+  getFontPreloads: (owners?: FontOwners) => FontPreload[];
   /** `renderToReadableStream` from `react-dom/server`. */
   renderToReadableStream: (element: ReactNode) => Promise<ReadableStream<Uint8Array>>;
   /** `safeJsonStringify` from `vinext/html`. */
@@ -443,6 +442,11 @@ type RenderPageOptions = {
   asPath?: string;
   originalUrl?: string;
   renderErrorPageOnMiss?: boolean;
+  /**
+   * Render the 404 page (`pages/404`, else `_error`) as a route miss, without
+   * matching the URL, like `next build` prerendering `/404`.
+   */
+  notFoundPage?: boolean;
   /** Middleware's Set-Cookie values among the initial response headers. */
   middlewareSetCookies?: readonly string[];
   __isInternalErrorRender?: boolean;
@@ -706,9 +710,9 @@ export function createPagesPageHandler(
     let match =
       options && options.__forcedRoute
         ? { route: options.__forcedRoute, params: {} as Record<string, string | string[]> }
-        : // The prerender step's request for the 404 page is a route miss, as
-          // in Next.js, even where a top-level dynamic route would match it.
-          isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(routeUrl.split("?")[0])
+        : // The prerender's not-found endpoint renders the 404 page as a route
+          // miss, like `next build` prerendering `/404` on its own.
+          options?.notFoundPage
           ? null
           : matchPageRoute(routeUrl);
     let isRouteMissErrorRender = false;
@@ -1087,7 +1091,7 @@ export function createPagesPageHandler(
         const fontOwners = getFontOwners ? await getFontOwners(route.pattern) : null;
         // Build font Link header early — available for ISR cached responses too.
         let fontLinkHeader = "";
-        let allFontPreloads: Array<{ href: string; type: string }> = [];
+        let allFontPreloads: FontPreload[] = [];
         try {
           allFontPreloads = getFontPreloads(fontOwners);
           if (allFontPreloads.length > 0) {
