@@ -191,6 +191,62 @@ function decodeRouteSegmentStrict(segment: string): string {
   return encodePathDelimiters(decodeURIComponent(segment));
 }
 
+// Percent-encoded RFC 3986 unreserved characters: ALPHA, DIGIT, "-", ".", "_", "~".
+const PERCENT_ENCODED_UNRESERVED_RE =
+  /%(?:3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]|2[de]|5f|7e)/gi;
+// The characters before an escape that leave it part of a malformed one.
+const INCOMPLETE_ESCAPE_TAIL_RE = /%[0-9a-f]?$/i;
+
+/**
+ * Decode percent-encoded unreserved characters (RFC 3986 §6.2.2.2), so
+ * `/%61dmin` becomes `/admin`. Such an escape names the same resource as the
+ * character itself, and dynamic params and public files already decode it, so
+ * middleware, config headers/redirects/rewrites, and static route matching
+ * decode it too and every stage of a request sees one pathname. Reserved
+ * escapes (`%2F`, `%3A`), `%25`, and non-ASCII escapes keep their raw spelling.
+ *
+ * This differs from Next.js, which matches static route segments against the
+ * raw spelling, so there `/%61bout` does not match `app/about`.
+ */
+export function decodePercentEncodedUnreserved(pathname: string): string {
+  if (!pathname.includes("%")) return pathname;
+  return pathname.replace(PERCENT_ENCODED_UNRESERVED_RE, (escape, offset: number) => {
+    // An escape right after `%` or `%<hex>` stays encoded: decoding a hex digit
+    // there would form a new escape (`%%361` -> `%61`) that a later decode
+    // reads again, so this pass is idempotent. Checked here rather than with a
+    // RegExp lookbehind, which client build targets may not support.
+    if (INCOMPLETE_ESCAPE_TAIL_RE.test(pathname.slice(Math.max(0, offset - 2), offset))) {
+      return escape;
+    }
+    return String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+  });
+}
+
+/**
+ * Canonicalize a local rewrite destination (`/path?query#hash`) the way a
+ * request pathname is canonicalized, so a rewrite to `/%61bout` routes like a
+ * request to `/about`. Only the pathname changes, and a segment that would
+ * decode to `.` or `..` keeps its escapes: a substituted `%2E%2E` is a value,
+ * not a dot segment. External and protocol-relative destinations are returned
+ * unchanged.
+ */
+export function canonicalizeLocalDestination(destination: string): string {
+  if (!destination.startsWith("/") || destination.startsWith("//")) return destination;
+  if (!destination.includes("%")) return destination;
+  const end = destination.search(/[?#]/);
+  const pathname = end === -1 ? destination : destination.slice(0, end);
+  const canonical = pathname
+    .split("/")
+    .map((segment) => {
+      const decoded = decodePercentEncodedUnreserved(segment);
+      return decoded === "." || decoded === ".." ? segment : decoded;
+    })
+    .join("/");
+  return canonical === pathname
+    ? destination
+    : canonical + (end === -1 ? "" : destination.slice(end));
+}
+
 /**
  * Normalize a pathname for route matching by decoding each segment independently.
  * This prevents encoded slashes from turning into real path separators.

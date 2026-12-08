@@ -4,6 +4,8 @@ import {
   toPathAbsolutePathname,
 } from "./app-rsc-cache-busting.js";
 import { isDangerousScheme, reportBlockedDangerousNavigation } from "vinext/shims/url-safety";
+import { canonicalizeHrefPathname } from "vinext/shims/url-utils";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 const MAX_RSC_REDIRECT_DEPTH = 10;
 
@@ -40,14 +42,17 @@ type RscRedirectLifecycleDecision =
 
 // The hrefs the router follows are path-absolute, so a "//" pathname keeps
 // its "/." prefix and is not read as a protocol-relative URL naming another host.
+// A same-origin target is committed with its canonical pathname, as a
+// navigation to it is, so `redirect("/%61bout")` commits `/about`.
 function toVisibleAppHref(href: string, origin: string): string {
   const url = new URL(href, origin);
   stripRscCacheBustingSearchParam(url);
-  return `${toPathAbsolutePathname(url.pathname)}${url.search}${url.hash}`;
+  return toStreamedRedirectVisibleAppHref(url);
 }
 
 function toStreamedRedirectVisibleAppHref(url: URL): string {
-  return `${toPathAbsolutePathname(url.pathname)}${url.search}${url.hash}`;
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  return `${toPathAbsolutePathname(pathname)}${url.search}${url.hash}`;
 }
 
 function resolveRedirectLifecycleHopFromTarget(options: {
@@ -105,10 +110,12 @@ export function resolveRscRedirectLifecycleHop(options: {
   const responseUrl = new URL(options.responseUrl, options.origin);
   return resolveRedirectLifecycleHopFromTarget({
     ...options,
-    redirectedHref: resolveHardNavigationTargetFromRscResponse(
-      responseUrl.href,
-      options.currentHref,
-      options.origin,
+    redirectedHref: canonicalizeHrefPathname(
+      resolveHardNavigationTargetFromRscResponse(
+        responseUrl.href,
+        options.currentHref,
+        options.origin,
+      ),
     ),
     targetUrl: responseUrl,
   });

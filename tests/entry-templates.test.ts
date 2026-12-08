@@ -234,6 +234,15 @@ describe("App Router generated manifest construction", () => {
     expect(reactBootstrapIndex).toBeLessThan(browserRuntimeIndex);
   });
 
+  it("canonicalizes the address bar before the App Router browser runtime reads it", () => {
+    const code = generateBrowserEntry();
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    const browserRuntimeIndex = code.indexOf("app-browser-entry");
+
+    expect(canonicalLocationIndex).toBeGreaterThan(code.indexOf("react-instance-bootstrap"));
+    expect(canonicalLocationIndex).toBeLessThan(browserRuntimeIndex);
+  });
+
   it("embeds only client-safe rewrite data in the App browser entry", () => {
     const code = generateBrowserEntry([], [], {
       afterFiles: [
@@ -3718,6 +3727,10 @@ describe("Pages Router entry template", () => {
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
       expect(reactBootstrapIndex).toBeLessThan(userImportIndex);
       expect(userImportIndex).toBeLessThan(hydrateRootIndex);
+      // The address bar is canonical before user instrumentation reads it.
+      const canonicalLocationIndex = code.indexOf("canonical-location");
+      expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+      expect(canonicalLocationIndex).toBeLessThan(userImportIndex);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3741,6 +3754,9 @@ describe("Pages Router entry template", () => {
     expect(reactBootstrapIndex).toBeLessThan(instrumentationIndex);
     expect(reactBootstrapIndex).toBeLessThan(pageImportIndex);
     expect(reactBootstrapIndex).toBeLessThan(hydrateRootIndex);
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+    expect(canonicalLocationIndex).toBeLessThan(instrumentationIndex);
   });
 
   it("omits the user instrumentation-client import when no file is present", async () => {

@@ -221,6 +221,7 @@ import {
 } from "./build/next-client-runtime-manifests.js";
 import { collectInlineCssManifest, injectInlineCssManifestGlobal } from "./build/inline-css.js";
 import { validateDevRequest } from "./server/dev-origin-check.js";
+import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-forbidden-method.js";
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
@@ -262,8 +263,14 @@ import {
 } from "./utils/asset-prefix.js";
 import {
   assertNoPublicDirAssetConflict,
+  assertNoPublicPageConflicts,
   assertNoPublicNextRequestConflict,
 } from "./build/public-dir-conflict.js";
+import {
+  getTypeScriptVersionWarning,
+  isTypeScriptIntentFile,
+  type TypeScriptVersionCheck,
+} from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
@@ -284,6 +291,8 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
+import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -292,6 +301,7 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
@@ -366,7 +376,12 @@ import {
   getBuildBundlerOptions,
   withBuildBundlerOptions,
 } from "./build/client-build-config.js";
-import { assertOutputDirIsSafe, resolveEnvironmentOutputDirs } from "./build/clean-output.js";
+import {
+  assertOutputDirIsSafe,
+  resolveEnvironmentOutputDirs,
+  type ProtectedSourceDirs,
+} from "./build/clean-output.js";
+import { copyFsDeny, getBuildOutputFsDeny } from "./build/fs-deny.js";
 import {
   collectClientReferenceChunks,
   collectClientReferenceSources,
@@ -1344,12 +1359,26 @@ function resolveSwcHelpersAlias(root: string): string | undefined {
 function loadTsconfigPathAliases(
   configPath: string,
   projectRoot: string,
-  seen = new Set<string>(),
+  activeConfigs = new Set<string>(),
 ): MaterializedTsconfigPathAliases {
   const normalizedPath = tryRealpathSync(configPath) ?? configPath;
-  if (seen.has(normalizedPath)) return emptyTsconfigPathAliases();
-  seen.add(normalizedPath);
+  // `activeConfigs` holds only the configs on the current `extends` chain, so
+  // it breaks cycles while a config shared by several parents (`[B, C]` both
+  // extending `D`) is still applied through each of them.
+  if (activeConfigs.has(normalizedPath)) return emptyTsconfigPathAliases();
+  activeConfigs.add(normalizedPath);
+  try {
+    return readTsconfigPathAliases(normalizedPath, projectRoot, activeConfigs);
+  } finally {
+    activeConfigs.delete(normalizedPath);
+  }
+}
 
+function readTsconfigPathAliases(
+  normalizedPath: string,
+  projectRoot: string,
+  activeConfigs: Set<string>,
+): MaterializedTsconfigPathAliases {
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = parseStaticObjectLiteral(fs.readFileSync(normalizedPath, "utf-8"));
@@ -1364,7 +1393,7 @@ function loadTsconfigPathAliases(
   for (const extendsSpecifier of normalizeTsconfigExtends(parsed.extends)) {
     const extendedPath = resolveTsconfigExtends(normalizedPath, extendsSpecifier);
     if (extendedPath) {
-      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, seen);
+      const parent = loadTsconfigPathAliases(extendedPath, projectRoot, activeConfigs);
       aliases = mergeTsconfigPathAliases(aliases, parent);
     }
   }
@@ -1508,10 +1537,12 @@ function sortTsconfigAliasesBySpecificity(aliases: Record<string, string>): Reco
 function resolveTsconfigAliases(
   projectRoot: string,
   configuredPath?: string,
+  // Re-read the config files instead of using (and then replace) the cache.
+  fresh = false,
 ): ResolvedTsconfigPathAliases {
   const configPath = configuredPath ? path.resolve(projectRoot, configuredPath) : undefined;
   const cacheKey = configPath ?? projectRoot;
-  if (_tsconfigAliasCache.has(cacheKey)) {
+  if (!fresh && _tsconfigAliasCache.has(cacheKey)) {
     return _tsconfigAliasCache.get(cacheKey)!;
   }
 
@@ -2198,8 +2229,10 @@ function createServerEnvironmentFileNameResolver(
 
 export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const internalOptions = options as InternalVinextOptions;
-  const { supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding } =
-    assertSupportedViteVersion();
+  const {
+    supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
+    supportsTopLevelTsconfig: canPassTsconfigToVite,
+  } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
   const reservedDevCliInvocation = reserveViteCliDevInvocation();
@@ -2220,7 +2253,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nextConfig: ResolvedNextConfig;
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
+  // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
+  // sets in its config hook and extends in its configEnvironment hook.
+  let devFsDeny: string[] | undefined;
+  let devFsDenyProtectedDirs: ProtectedSourceDirs = {};
+  function addDevFsDeny(outputDirs: string[]): void {
+    if (!devFsDeny) return;
+    const globs = getBuildOutputFsDeny({ root, outputDirs, protectedDirs: devFsDenyProtectedDirs });
+    for (const glob of globs) if (!devFsDeny.includes(glob)) devFsDeny.push(glob);
+  }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
+  // Set while the TypeScript version warning may still apply: Next's dev
+  // server checks again when the first TypeScript file or tsconfig appears.
+  let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
   let middlewarePath: string | null = null;
   let canonicalMiddlewarePath: string | null = null;
   let instrumentationPath: string | null = null;
@@ -2273,6 +2318,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let registerNodeOpenTelemetryLoader = false;
   let pagesTsconfigAliases: Record<string, string> = {};
   let pagesTsconfigExactAliases: Record<string, string> = {};
+  // The config Next.js reads compiler options from (build/load-jsconfig.ts).
+  let nextTsconfig: NextTsconfig | null = null;
+  let loadNextTsconfigForRoot: (() => NextTsconfig) | null = null;
+  let tsconfigPathAliasesChanged: (() => boolean) | null = null;
   let pagesBundledPackages = new Set<string>();
   let isServeCommand = false;
   let buildEmptyOutDir: boolean | undefined;
@@ -3070,6 +3119,67 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     {
+      // Vite's dev server serves the files under the project root, so it
+      // would serve a previous build's output, such as /dist/server/index.js.
+      // Next's dev server serves nothing from a build: only /_next/static/*
+      // comes from its distDir, which is .next/dev in dev. Deny the output
+      // directories. Vite runs every configEnvironment hook after the config
+      // hooks and before it resolves the server options, so the post-ordered
+      // configEnvironment hook sees each environment's final output
+      // directories (with build.outDir inherited) and adds them to the list
+      // the config hook set. A later post-ordered config hook that sets its
+      // own server.fs.deny replaces that list with a copy, so only the
+      // directories known in the config hook reach it.
+      name: "vinext:dev-deny-build-output",
+      apply: (_config, env) => env.command === "serve" && env.isPreview !== true,
+      enforce: "post",
+      config: {
+        order: "post",
+        handler(config) {
+          devFsDenyProtectedDirs = {
+            app: appDir,
+            pages: pagesDir,
+            public: config.publicDir ?? "public",
+          };
+          const outputDirs = [
+            config.build?.outDir ?? "dist",
+            options.clientOutDir,
+            options.rscOutDir,
+            options.ssrOutDir,
+            // Nitro writes its build to its preset's output directory,
+            // `.output` by default, which its dev preset replaces.
+            nitroOptions ? path.join(root, ".output") : undefined,
+          ].filter((dir): dir is string => dir !== undefined);
+          // The environments' outDirs known now. A later config hook that sets
+          // its own server.fs.deny copies this list, so these stay in it.
+          for (const environment of Object.values(config.environments ?? {})) {
+            outputDirs.push(
+              ...resolveEnvironmentOutputDirs(root, {
+                outDir: environment?.build?.outDir ?? config.build?.outDir ?? "dist",
+                rolldownOptions:
+                  environment?.build?.rolldownOptions ?? config.build?.rolldownOptions,
+              }),
+            );
+          }
+          config.server ??= {};
+          config.server.fs ??= {};
+          devFsDeny = config.server.fs.deny = copyFsDeny(config.server.fs.deny);
+          addDevFsDeny(outputDirs);
+        },
+      },
+      configEnvironment: {
+        order: "post",
+        handler(_name, environment) {
+          addDevFsDeny(
+            resolveEnvironmentOutputDirs(root, {
+              outDir: environment.build?.outDir ?? "dist",
+              rolldownOptions: environment.build?.rolldownOptions,
+            }),
+          );
+        },
+      },
+    },
+    {
       // ── Dev request origin check ─────────────────────────────────────
       // Vite registers pre plugins' middlewares first, so listing this pre
       // plugin first validates every request (including /@*, /__vite*,
@@ -3101,10 +3211,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         });
       },
     },
+    {
+      // Fetch forbids TRACE, TRACK and CONNECT, so the dev handlers would
+      // throw building their Request. Carry them under a stand-in method that
+      // route handler dispatch answers with 405. workerd receives TRACE itself.
+      name: "vinext:dev-fetch-forbidden-method",
+      apply: "serve",
+      enforce: "pre",
+      configureServer(server) {
+        if (!hasAppDir || hasCloudflarePlugin) return;
+        server.middlewares.use((req, _res, next) => {
+          req.method = toFetchRequestMethod(req.method);
+          next();
+        });
+      },
+    },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
-    // Vite 8+ supports this natively via resolve.tsconfigPaths.
+    // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
+    // it reads the config vinext passes as Vite's `tsconfig`. This restarts
+    // dev when that config changes in a way vinext or Vite only reads at
+    // startup.
+    createNextTsconfigWatchPlugin({
+      current: () => nextTsconfig,
+      load: () => loadNextTsconfigForRoot?.() ?? null,
+      pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
+    }),
     createStyledJsxPlugin(earlyBaseDir),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
@@ -3528,6 +3661,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           if (sharedBuildId && sharedBuildId.length > 0) {
             nextConfig = { ...nextConfig, buildId: sharedBuildId };
           }
+          if (env?.isPreview !== true && !internalOptions.__skipBuildLifecycle) {
+            // Like next build and next dev (not next start, so `vite preview`
+            // skips it). The nested hybrid Pages build skips it too, since the
+            // main build already printed it.
+            const pageFileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+            typeScriptVersionCheck = {
+              root,
+              tsconfigPath: nextConfig.typescript.tsconfigPath,
+              intentDirs: [hasPagesDir ? pagesDir : null, hasAppDir ? appDir : null].filter(
+                (dir): dir is string => dir !== null,
+              ),
+              isPageFile: (filePath) => pageFileMatcher.isPageFile(filePath),
+            };
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
+          }
         }
         if (rscPluginPromise) {
           // Like Next.js, closure arguments of Server Actions and "use cache"
@@ -3553,7 +3705,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ? nextConfig.typescript.tsconfigPath
             : undefined
           : undefined;
-        const resolvedTsconfigAliases = resolveTsconfigAliases(root, configuredTsconfigPath);
+        // Next.js reads compiler options from one config: typescript.tsconfigPath
+        // (else tsconfig.json) when it exists, else jsconfig.json
+        // (build/load-jsconfig.ts). `paths` come from that config too.
+        loadNextTsconfigForRoot = () => loadNextTsconfig(root, configuredTsconfigPath);
+        nextTsconfig = loadNextTsconfigForRoot();
+        const aliasesFor = (selected: NextTsconfig, fresh?: boolean) =>
+          resolveTsconfigAliases(root, selected.configPath ?? configuredTsconfigPath, fresh);
+        const resolvedTsconfigAliases = aliasesFor(nextTsconfig);
         tsconfigPathAliases = resolvedTsconfigAliases.vite;
         tsconfigExactPathAliases = resolvedTsconfigAliases.viteExact;
         tsconfigPathFallbacks = resolvedTsconfigAliases.viteFallbacks;
@@ -3563,11 +3722,39 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesTsconfigAliases = tsconfigPathAliases;
         pagesTsconfigExactAliases = tsconfigExactPathAliases;
         sassTsconfigPathAliases = resolvedTsconfigAliases.sass;
-        // Vite's native option discovers tsconfig.json and cannot receive Next's
-        // typescript.tsconfigPath. Only auto-enable it for the default config;
-        // an explicit user resolve.tsconfigPaths value remains untouched.
+        // Vite discovers only tsconfig.json, so any other selected config is
+        // passed as Vite's top-level `tsconfig`, which its native
+        // resolve.tsconfigPaths (paths and baseUrl) and transforms read. An
+        // explicit user `tsconfig` or resolve.tsconfigPaths value remains
+        // untouched. Vite before 8.3 has no `tsconfig` option, so there only
+        // the materialized `paths` aliases apply.
+        const nextTsconfigForVite =
+          canPassTsconfigToVite &&
+          config.tsconfig === undefined &&
+          nextTsconfig.configPath !== null &&
+          nextTsconfig.configPath !== path.join(root, "tsconfig.json")
+            ? nextTsconfig.configPath
+            : undefined;
+        // With a configured tsconfigPath and no file to read, Next.js reads no
+        // config, while Vite would discover tsconfig.json. Before Vite 8.3,
+        // native discovery would read tsconfig.json in place of any
+        // configured path.
         const shouldAutoEnableNativeTsconfigPaths =
-          userResolve?.tsconfigPaths === undefined && configuredTsconfigPath === undefined;
+          userResolve?.tsconfigPaths === undefined &&
+          (configuredTsconfigPath === undefined ||
+            (canPassTsconfigToVite && nextTsconfig.configPath !== null));
+        // Refreshes the alias cache for the config selected now, so a dev
+        // restart reads the edited paths, and compares with the latest state
+        // so every transition is seen.
+        let tsconfigAliasesSnapshot = JSON.stringify(resolvedTsconfigAliases);
+        tsconfigPathAliasesChanged = () => {
+          const next = JSON.stringify(
+            aliasesFor(loadNextTsconfig(root, configuredTsconfigPath), true),
+          );
+          const changed = next !== tsconfigAliasesSnapshot;
+          tsconfigAliasesSnapshot = next;
+          return changed;
+        };
 
         // tsconfig-derived alias entries carry a customResolver, which Vite 8
         // reports as deprecated during config resolution. Filter that warning
@@ -3605,6 +3792,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : randomBytes(16).toString("hex");
         }
         fileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+        // Next checks from next build and next dev, not next start, so
+        // `vite preview` of a built app skips it.
+        if (nextConfig.nextScriptWorkers && env?.isPreview !== true) {
+          assertPartytownInstalled(root);
+        }
         globalNotFoundCssIsolationPath =
           env?.command === "build" && nextConfig.globalNotFound
             ? findFileWithExts(appDir, "global-not-found", fileMatcher)
@@ -4217,6 +4409,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
 
         const viteConfig: UserConfig = {
+          ...(nextTsconfigForVite ? { tsconfig: nextTsconfigForVite } : {}),
           // Vite resolves `root` after every config hook. Hand it the root
           // resolved above, so a later plugin enabling resolve.preserveSymlinks
           // cannot leave Vite on the symlinked path while vinext uses the real one.
@@ -5442,6 +5635,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               resolveAssetsDir(nextConfig.assetPrefix ?? ""),
           };
           assertNoPublicDirAssetConflict(publicDirConflictOptions);
+
+          if (hasPagesDir) {
+            const [pageRoutes, apiRoutes] = await Promise.all([
+              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+            ]);
+            assertNoPublicPageConflicts({
+              publicDir: config.publicDir === "" ? null : config.publicDir,
+              pagesDir,
+              pageFiles: [
+                ...[...pageRoutes, ...apiRoutes].map((route) => route.filePath),
+                ...["_app", "_document", "_error"].flatMap(
+                  (name) => findRouteFileWithExts(pagesDir, name, fileMatcher) ?? [],
+                ),
+              ],
+              stripExtension: (file) => fileMatcher.stripExtension(file),
+            });
+          }
         }
 
         // When the user sets `ssr.external: true`, strip React entries from
@@ -7248,6 +7459,13 @@ export const loadServerActionClient = ${
         }
 
         server.watcher.on("add", (filePath: string) => {
+          if (typeScriptVersionCheck && isTypeScriptIntentFile(filePath, typeScriptVersionCheck)) {
+            const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
+            if (typeScriptWarning) {
+              console.warn(`[vinext] ${typeScriptWarning}`);
+              typeScriptVersionCheck = null;
+            }
+          }
           invalidatePagesModuleDependencies(filePath, "create");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, true);
@@ -7653,7 +7871,8 @@ export const loadServerActionClient = ${
                       : undefined;
 
                 logRequest({
-                  method: req.method ?? "GET",
+                  // Log TRACE, not the stand-in a Fetch Request carries it as.
+                  method: fromFetchRequestMethod(req.method ?? "GET"),
                   url,
                   status: res.statusCode,
                   totalMs,
@@ -7953,7 +8172,7 @@ export const loadServerActionClient = ${
               // SSR read req directly). The pipeline only needs the body when
               // proxying external rewrites; that case is handled via
               // proxyNodeReqExternal in pipelineDeps below.
-              const method = req.method ?? "GET";
+              const method = toFetchRequestMethod(req.method) ?? "GET";
               const webRequest = new Request(new URL(routeUrl, requestOrigin), {
                 method,
                 headers: nodeRequestHeaders,
@@ -8003,7 +8222,7 @@ export const loadServerActionClient = ${
                         );
                       }
                       const middlewareRequest = new Request(middlewareRequestUrl, {
-                        method: req.method,
+                        method: toFetchRequestMethod(req.method),
                         headers: nodeRequestHeaders,
                         signal: webRequest.signal,
                       });
@@ -8148,7 +8367,9 @@ export const loadServerActionClient = ${
                 // body-less; this override builds a proper request using the
                 // pipeline's current headers (post-middleware) + Node req body.
                 proxyExternal: async (currentRequest: Request, externalUrl: string) => {
-                  const externalMethod = req.method ?? "GET";
+                  // fetch() can't send TRACE; proxyExternalRequest answers
+                  // its stand-in with 405.
+                  const externalMethod = toFetchRequestMethod(req.method) ?? "GET";
                   const hasBody = externalMethod !== "GET" && externalMethod !== "HEAD";
                   const externalInit: RequestInit & { duplex?: string } = {
                     method: externalMethod,
@@ -8560,6 +8781,11 @@ export const loadServerActionClient = ${
               traceHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
             }
 
+            // The Pages handler reads the Node request itself: give it the real
+            // method back, and the Fetch stand-in if the request falls through.
+            const fetchMethod = req.method;
+            if (fetchMethod) req.method = fromFetchRequestMethod(fetchMethod);
+
             const continueRequest = (error?: unknown): Promise<void> =>
               new Promise((resolve, reject) => {
                 const finish = () => {
@@ -8578,6 +8804,7 @@ export const loadServerActionClient = ${
                 res.once("close", finish);
                 res.once("error", fail);
                 try {
+                  req.method = fetchMethod;
                   next(error);
                   if (res.writableFinished || res.destroyed) finish();
                 } catch (nextError) {
@@ -8614,6 +8841,7 @@ export const loadServerActionClient = ${
             modulePath,
             middlewarePath,
             isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
           );
           return null;
         },
