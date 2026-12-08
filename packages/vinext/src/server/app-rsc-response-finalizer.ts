@@ -20,6 +20,7 @@ import {
   hasPostConfigLinkHeaders,
 } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
+import { NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { captureRouteCacheabilityResponsePolicy } from "vinext/shims/cacheability-classification";
 
@@ -235,7 +236,11 @@ export async function finalizeAppRscResponse(
     normalizeExplicitNonCacheablePolicy(response.headers);
     return response;
   }
+  const redirectTargetOmitsDeploymentId =
+    isStreamedActionRedirectResponse(response) &&
+    !response.headers.has(NEXTJS_DEPLOYMENT_ID_HEADER);
   await applyAppRscConfigHeaders(response.headers, request, { ...options, routeHandlerRuntime });
+  if (redirectTargetOmitsDeploymentId) response.headers.delete(NEXTJS_DEPLOYMENT_ID_HEADER);
   normalizeExplicitNonCacheablePolicy(response.headers);
 
   // Static-file 405 responses are synthesized before config headers run.

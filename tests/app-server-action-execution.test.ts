@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   handleServerActionRscRequest,
   handleProgressiveServerActionRequest,
@@ -407,6 +407,126 @@ function createRscOptions(
     registerTestServerReference(await loadServerAction(actionId), actionId);
   return options;
 }
+
+describe("fetch action deployment ID", () => {
+  beforeEach(() => {
+    vi.stubEnv("__VINEXT_DEPLOYMENT_ID", "action-dpl");
+    vi.stubEnv("NEXT_DEPLOYMENT_ID", undefined);
+    vi.stubEnv("__VINEXT_RSC_COMPATIBILITY_ID", "compat-action");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    {
+      scenario: "a successful action without a rerender",
+      status: 200,
+      root: undefined,
+      options: {
+        middlewareHeaders: new Headers({ "x-nextjs-deployment-id": "source-dpl" }),
+      },
+    },
+    {
+      scenario: "a successful action with a rerender",
+      status: 200,
+      root: "dashboard:{}:none",
+      options: {
+        loadServerAction: async () => () => {
+          refresh();
+          return "refreshed";
+        },
+      },
+    },
+    {
+      scenario: "an action that throws",
+      status: 500,
+      root: undefined,
+      options: {
+        loadServerAction: async () => () => {
+          throw new Error("action failed");
+        },
+      },
+    },
+    {
+      scenario: "an oversized action request",
+      status: 500,
+      root: undefined,
+      options: { maxActionBodySize: 10 },
+      requestHeaders: { "content-length": "11" },
+    },
+  ])(
+    "sets the configured deployment ID for $scenario",
+    async ({ options, requestHeaders, status, root }) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const response = await handleServerActionRscRequest(
+        createRscOptions({ ...options, request: createFetchActionRequest(requestHeaders) }),
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("content-type")).toBe("text/x-component");
+      expect(response?.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("compat-action");
+      const model = (await response?.json()) as CapturedActionModel;
+      expect(model.returnValue.ok).toBe(status === 200);
+      expect(model.root).toBe(root);
+      expect(response?.headers.get("x-nextjs-deployment-id")).toBe("action-dpl");
+    },
+  );
+
+  it("omits the deployment ID when unconfigured, even if middleware supplies one", async () => {
+    vi.stubEnv("__VINEXT_DEPLOYMENT_ID", undefined);
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        middlewareHeaders: new Headers({ "x-nextjs-deployment-id": "middleware-dpl" }),
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("compat-action");
+    expect(response?.headers.get("x-nextjs-deployment-id")).toBeNull();
+    await response?.body?.cancel();
+  });
+
+  it.each([
+    { source: "middlewareHeaders", targetDeploymentId: "target-dpl" },
+    { source: "middlewareHeaders", targetDeploymentId: null },
+    { source: "sourceConfigHeaders", targetDeploymentId: "target-dpl" },
+    { source: "sourceConfigHeaders", targetDeploymentId: null },
+  ])(
+    "preserves the redirect target's deployment ID ($targetDeploymentId) with $source",
+    async ({ source, targetDeploymentId }) => {
+      const headers = new Headers({ "content-type": "text/x-component" });
+      if (targetDeploymentId !== null) {
+        headers.set("x-nextjs-deployment-id", targetDeploymentId);
+        headers.set(VINEXT_RSC_COMPATIBILITY_ID_HEADER, "compat-target");
+      }
+      const dispatchRedirectTargetRequest = vi.fn(
+        async () => new Response("target-flight", { headers }),
+      );
+      const response = await handleServerActionRscRequest(
+        createRscOptions({
+          [source]: new Headers({
+            "x-nextjs-deployment-id": "source-dpl",
+            "x-source-only": "kept",
+          }),
+          dispatchRedirectTargetRequest,
+          loadServerAction: async () => () => redirect("/redirect-target"),
+        }),
+      );
+
+      expect(dispatchRedirectTargetRequest).toHaveBeenCalledOnce();
+      expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
+      expect(response?.headers.get("x-source-only")).toBe("kept");
+      expect(response?.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe(
+        targetDeploymentId === null ? "compat-action" : "compat-target",
+      );
+      expect(await response?.text()).toBe("target-flight");
+      expect(response?.headers.get("x-nextjs-deployment-id")).toBe(targetDeploymentId);
+    },
+  );
+});
 
 describe("app server action execution helpers", () => {
   // Ported from Next.js: test/e2e/app-dir/app-root-params-getters/simple.test.ts

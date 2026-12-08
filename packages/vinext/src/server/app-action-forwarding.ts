@@ -12,6 +12,7 @@ import {
   ACTION_FORWARDED_HEADER,
   ACTION_REDIRECT_HEADER,
   NEXTJS_ACTION_NOT_FOUND_HEADER,
+  NEXTJS_DEPLOYMENT_ID_HEADER,
 } from "./headers.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { VINEXT_RSC_CONTENT_TYPE } from "./app-rsc-cache-busting.js";
@@ -111,12 +112,15 @@ function filterActionForwardResponse(
   sourceMiddlewareHeaders: Headers | null,
   sourceMiddlewareStatus: number | null,
 ): Response {
+  const isRedirect = response.headers.has(ACTION_REDIRECT_HEADER);
   const headers = new Headers();
   if (sourceMiddlewareHeaders) {
     const processedSourceHeaders = new Headers(sourceMiddlewareHeaders);
     processMiddlewareHeaders(processedSourceHeaders);
     mergeMiddlewareResponseHeaders(headers, processedSourceHeaders);
   }
+  // A redirect's deployment ID comes from the owner response.
+  if (isRedirect) headers.delete(NEXTJS_DEPLOYMENT_ID_HEADER);
   for (const [key, value] of response.headers) {
     if (!ACTION_FORWARD_FORBIDDEN_HEADERS.has(key.toLowerCase())) {
       headers.set(key, value);
@@ -126,8 +130,7 @@ function filterActionForwardResponse(
     headers.append("set-cookie", setCookie);
   }
   const preserveResponseStatus =
-    response.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1" ||
-    response.headers.has(ACTION_REDIRECT_HEADER);
+    response.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1" || isRedirect;
   const forwardedResponse = new Response(response.body, {
     headers,
     status: preserveResponseStatus ? response.status : (sourceMiddlewareStatus ?? response.status),
