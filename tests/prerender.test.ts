@@ -40,6 +40,7 @@ import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/s
 import {
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -1067,6 +1068,13 @@ describe("prerender — a 404 page whose render reports an error", () => {
   } {
     const requestedPaths: string[] = [];
     const server = createServer((req, res) => {
+      // The build reads the built `_app` and `_error` once to decide whether
+      // the 404 page is static; refused here, it reads their source.
+      if (req.url === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
       requestedPaths.push(req.url ?? "");
       res.statusCode = status;
       res.setHeader("content-type", "text/html");

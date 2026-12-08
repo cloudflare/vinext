@@ -100,13 +100,6 @@ export type AppPprShellState = {
    * stored with a shell.
    */
   suspenseAboveBody?: boolean;
-  /**
-   * The render's own, like `suspenseAboveBody`: the owner or component stack
-   * of each hole outside every Suspense, which dev's shell validation
-   * reports (server/app-page-dev-shell-validation.ts). Never stored with a
-   * shell.
-   */
-  blockingHoleStacks?: string[];
 };
 
 // `<` and `>` occur only inside JSON strings, where `\u003c` and `\u003e` are
@@ -132,9 +125,6 @@ export function formatAppPprShellState(state: AppPprShellState): string {
         ),
       ),
       ...(state.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
-      ...(state.blockingHoleStacks && state.blockingHoleStacks.length > 0
-        ? { blockingHoleStacks: state.blockingHoleStacks }
-        : {}),
     }),
   );
   return (
@@ -152,16 +142,12 @@ export function parseAppPprShellState(value: string | undefined): AppPprShellSta
     postponed?: unknown;
     generated?: unknown;
     suspenseAboveBody?: unknown;
-    blockingHoleStacks?: unknown;
   };
   try {
     header = JSON.parse(value.slice(match[0].length, headerEnd)) as typeof header;
   } catch {
     return null;
   }
-  const blockingHoleStacks = Array.isArray(header.blockingHoleStacks)
-    ? header.blockingHoleStacks.filter((stack): stack is string => typeof stack === "string")
-    : [];
   return {
     prelude: header.prelude === true,
     postponed: header.postponed ?? null,
@@ -170,7 +156,6 @@ export function parseAppPprShellState(value: string | undefined): AppPprShellSta
       ? (header.generated as Record<string, unknown>[])
       : null,
     ...(header.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
-    ...(blockingHoleStacks.length > 0 ? { blockingHoleStacks } : {}),
   };
 }
 

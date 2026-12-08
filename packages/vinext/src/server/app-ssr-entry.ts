@@ -86,7 +86,11 @@ import {
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
-import type { AppPagePprShellResume, AppSsrRenderResult } from "./app-page-stream.js";
+import type {
+  AppPagePprShellResume,
+  AppPprShellPrelude,
+  AppSsrRenderResult,
+} from "./app-page-stream.js";
 import { trackQueuedFlightRuns } from "./queued-flight-runs.js";
 import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 import { createSsrErrorMetaRenderer } from "./app-ssr-error-meta.js";
@@ -116,7 +120,7 @@ import {
 import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
-import { isSuspenseAboveBodyHole, isSuspenseBoundedHole } from "./app-suspense-above-body.js";
+import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
@@ -1105,9 +1109,11 @@ export async function handleSsr(
         // Whether a hole the shell's prerender left sits below a Suspense
         // above the body, Next.js's `hasSuspenseAboveBody`.
         let pprSuspenseAboveBody = false;
-        // The stacks of the holes outside every Suspense, which leave the
-        // shell empty unless a Suspense above the body allows it.
-        let pprBlockingHoleStacks: string[] = [];
+        // Each hole the shell's abort left, which dev's shell validation reads
+        // (server/app-page-dev-shell-validation.ts), and the error of a
+        // Client Component's sync IO that aborted it.
+        let pprHoles: NonNullable<AppPprShellPrelude["holes"]> = [];
+        let pprSyncIOError: Error | undefined;
         const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
@@ -1171,9 +1177,13 @@ export async function handleSsr(
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
             pprSuspenseAboveBody = false;
-            pprBlockingHoleStacks = [];
+            pprHoles = [];
+            pprSyncIOError = undefined;
             // Like Next.js's client prerender, sync IO in a Client Component
             // aborts the shell, leaving its boundary to the browser.
+            const recordSyncIO = (error: Error) => {
+              pprSyncIOError ??= error;
+            };
             const pendingHtml = runWithClientSyncIOTracking(htmlAbortController, undefined, () =>
               runWithStreamedClientReferences(streamedReferences, () =>
               prerender(root, {
@@ -1191,20 +1201,20 @@ export async function handleSsr(
                   ) {
                     if (isSuspenseAboveBodyHole(errorInfo.componentStack)) {
                       pprSuspenseAboveBody = true;
-                    } else if (!isSuspenseBoundedHole(errorInfo.componentStack)) {
-                      // A hole outside every Suspense, which dev's shell
-                      // validation reports with its owner stack in dev, else
-                      // its component stack, as Next.js's addErrorContext
-                      // (dynamic-rendering-validation.ts:790-809).
-                      pprBlockingHoleStacks.push(
-                        captureReactOwnerStack() || errorInfo.componentStack,
-                      );
                     }
+                    // Dev's shell validation reads each hole, and reports it
+                    // with its owner stack where React has one, as Next.js's
+                    // addErrorContext (dynamic-rendering-validation.ts:790-809).
+                    pprHoles.push({
+                      componentStack: errorInfo.componentStack,
+                      ownerStack: captureReactOwnerStack(),
+                    });
                   }
                   return handleRenderError(renderError);
                 },
               }),
               ),
+              recordSyncIO,
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
             // are still loading. A next/dynamic() without `loading` whose import
@@ -1564,9 +1574,8 @@ export async function handleSsr(
                 pprShellPrelude: {
                   postponed: pprPostponed,
                   ...(pprSuspenseAboveBody ? { suspenseAboveBody: true } : {}),
-                  ...(pprBlockingHoleStacks.length > 0
-                    ? { blockingHoleStacks: pprBlockingHoleStacks }
-                    : {}),
+                  ...(pprHoles.length > 0 ? { holes: pprHoles } : {}),
+                  ...(pprSyncIOError ? { syncIOError: pprSyncIOError } : {}),
                 },
               }
             : {}),

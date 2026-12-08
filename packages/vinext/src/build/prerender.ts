@@ -34,7 +34,9 @@ import { BLOCKED_PAGES } from "vinext/shims/constants";
 import {
   classifyAppRoute,
   classifyPagesRouteFromBuild,
+  definesOwnGetInitialProps,
   getAppRouteRenderEntryPath,
+  readPagesBuildInfoFromSource,
 } from "./report.js";
 import {
   isAppPageRouteAllowedToBlock,
@@ -1214,16 +1216,25 @@ export async function prerenderPages({
     // Next.js classifies pages by the exports of the loaded page, `_app` and
     // `_error` modules, not their source (build/utils.ts isPageStatic), so one
     // re-exported through a path alias, a package or a wrapper counts. The
-    // Pages server loaded the built modules, so ask it, once for every page,
-    // when the first page needs classifying. An app whose only pages are the
-    // special ones asks nothing, and its report reads `_app` and `_error`
-    // from their source.
-    const pagesBuildInfoRequest: { answer: Promise<PagesBuildInfo | undefined> | null } = {
-      answer: null,
-    };
-    const builtPageExports = async (pattern: string) => {
-      pagesBuildInfoRequest.answer ??= fetchPagesBuildInfo(baseUrl, secretHeaders);
-      return (await pagesBuildInfoRequest.answer)?.pages[pattern];
+    // Pages server loaded the built modules, so ask it, once, when the first
+    // page needs classifying; when it can't answer, the source is read. An
+    // app with nothing to classify asks nothing, and its report reads `_app`
+    // and `_error` from their source.
+    const customAppFile = findRouteFileWithExts(pagesDir, "_app", fileMatcher);
+    const customErrorFile = findRouteFileWithExts(pagesDir, "_error", fileMatcher);
+    const pagesBuildInfoRequest: {
+      answer: Promise<PagesBuildInfo | undefined> | null;
+      classification: Promise<PagesBuildInfo> | null;
+    } = { answer: null, classification: null };
+    const pagesClassificationInfo = (): Promise<PagesBuildInfo> => {
+      pagesBuildInfoRequest.classification ??= (async () => {
+        pagesBuildInfoRequest.answer ??= fetchPagesBuildInfo(baseUrl, secretHeaders);
+        return (
+          (await pagesBuildInfoRequest.answer) ??
+          readPagesBuildInfoFromSource(customAppFile, customErrorFile)
+        );
+      })();
+      return pagesBuildInfoRequest.classification;
     };
 
     // Next.js allows `paths` to be either a list of strings or a list of
@@ -1335,11 +1346,13 @@ export async function prerenderPages({
       // that non-2xx response as a prerender failure.
       if (route.pattern === "/404") continue;
 
+      const classificationInfo = await pagesClassificationInfo();
+      const builtExports = classificationInfo.pages[route.pattern];
       const {
         type,
         revalidate: classifiedRevalidate,
         hasStaticProps = false,
-      } = classifyPagesRouteFromBuild(route.filePath, await builtPageExports(route.pattern));
+      } = classifyPagesRouteFromBuild(route.filePath, builtExports);
       const effectiveType = type;
 
       if (effectiveType === "ssr") {
@@ -1352,6 +1365,24 @@ export async function prerenderPages({
         } else {
           results.push({ route: route.pattern, status: "skipped", reason: "ssr" });
         }
+        continue;
+      }
+
+      // `next build` prerenders only the pages isPageStatic finds static, and
+      // the pages with getStaticProps: one whose component has getInitialProps
+      // isn't static (build/utils.ts:1092-1095), and an `_app` with its own
+      // getInitialProps keeps every page without getStaticProps out of
+      // staticPages (build/index.ts:2838-2844). They render on demand. Its
+      // static export renders every page instead, getInitialProps included,
+      // without a warning (build/index.ts writeFullyStaticExport and
+      // export/routes/pages.ts), so `output: 'export'` keeps them.
+      if (
+        mode === "default" &&
+        !hasStaticProps &&
+        (classificationInfo.customAppGetInitialProps ||
+          (builtExports ? builtExports.getInitialProps : definesOwnGetInitialProps(route.filePath)))
+      ) {
+        results.push({ route: route.pattern, status: "skipped", reason: "ssr" });
         continue;
       }
 
@@ -1679,8 +1710,23 @@ export async function prerenderPages({
     // Worker's request stage and a hybrid build's App handler.
     // Ported from Next.js 16.4.6: packages/next/src/build/index.ts and
     // packages/next/src/export/index.ts
+    //
+    // `next build` exports that static 404 only while no `_app` getInitialProps
+    // can wrap it and no `_error` that isn't static renders it in place of a
+    // `pages/404` (build/index.ts:3079-3082 `useStaticPages404`); otherwise
+    // it renders on demand. Its static export always writes 404.html
+    // (export/index.ts:568-583).
+    const useStaticPages404 =
+      mode === "export" ||
+      (!hasCustom404 && !hasErrorPage) ||
+      (customAppFile === null && (customErrorFile === null || hasCustom404)) ||
+      (await pagesClassificationInfo().then(
+        (info) =>
+          !info.customAppGetInitialProps && (!info.nonStaticErrorPage || hasCustom404),
+      ));
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
+      if (!useStaticPages404) break;
       try {
         const search = new URLSearchParams({ router: "pages" });
         if (locale) search.set("locale", locale);
@@ -1753,7 +1799,7 @@ export async function prerenderPages({
         trailingSlash: config.trailingSlash,
       });
 
-    const pagesBuildInfo = await pagesBuildInfoRequest.answer;
+    const pagesBuildInfo = (await pagesBuildInfoRequest.answer) ?? undefined;
     return pagesBuildInfo ? { routes: results, pagesBuildInfo } : { routes: results };
   } finally {
     try {

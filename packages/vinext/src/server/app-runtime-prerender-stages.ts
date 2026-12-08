@@ -34,6 +34,11 @@ import {
   type AdvanceableRenderStage,
 } from "vinext/shims/internal/staged-rendering";
 import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
+import {
+  FlightWorkQueue,
+  isFlightSchedulerPatched,
+  runWithFlightWorkQueue,
+} from "vinext/shims/internal/flight-scheduler";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
 import {
   workUnitAsyncStorage,
@@ -126,8 +131,10 @@ export type StageStep = {
 };
 
 /**
- * Consecutive empty tasks after which Flight is taken to have written what a
- * stage released. The rule rests on the FIFO order of zero-delay timers:
+ * The fallback for a Flight build vinext:flight-scheduler didn't rewrite
+ * (React loaded outside vinext's pipeline, as unit tests do): consecutive
+ * empty tasks after which Flight is taken to have written what a stage
+ * released. The rule rests on the FIFO order of zero-delay timers:
  *
  * - Flight's edge build (react-server-dom-webpack-server.edge.production.js,
  *   19.3.1) pings a task whose data resolved with `setTimeout(performWork, 0)`
@@ -140,12 +147,9 @@ export type StageStep = {
  *
  * It's a bound, not an observation: the ping's timer is an anonymous closure
  * on the global `setTimeout`, indistinguishable from a user's zero-delay
- * timer, and vinext's server build minifies it. Next.js observes it instead:
- * its Node Flight build schedules on `setImmediate`, and its fast-immediate
- * patch drains those inside the stage's task
- * (node-environment-extensions/fast-set-immediate.external.ts). Porting that
- * for vinext's Node build of Flight (vinext:react-server-dom-node) is what
- * makes this exact; on the edge build Next.js doesn't stage at all.
+ * timer. A rewritten build makes it observable instead: both calls go
+ * through the FlightWorkQueue the steps run in (flight-scheduler.ts), and the
+ * stage drains it exactly.
  */
 const FLIGHT_QUIET_TASKS = 4;
 /** An upper bound on the tasks a stage waits for Flight to go quiet. */
@@ -164,9 +168,15 @@ function nextTask(): Promise<void> {
  *   Next.js's fast-immediate queue drains inside the stage's task, so the
  *   bytes it collects for a stage are the ones that stage released (see its
  *   comment before `finishAccumulatingVaryParams`, app-render.tsx:1997-2000).
- *   vinext's Flight (the edge build) flushes on `setTimeout(0)`, after the
- *   task, so before the next step the stage waits until Flight wrote nothing
- *   for a few tasks.
+ *   vinext's Flight (the edge build in dev and on workerd) pings and flushes
+ *   on `setTimeout(0)`, after the task. The steps run in a FlightWorkQueue,
+ *   so the render a step starts schedules into it, and before the next step
+ *   the stage drains it: React's pinged work and flushes run, and the ones
+ *   they queue, until none is left (FLIGHT_QUIET_TASKS for an unrewritten
+ *   build). The drain only waits on microtasks, so after the first step the
+ *   steps share one task, as a single-task timer group runs them
+ *   (sequential-tasks.ts): a user's timer or I/O started in a stage lands
+ *   after the last one, as in Next.js's timers phase.
  * - A pending cache fill is waited for too, for the same reason
  *   (RuntimePrerenderCacheTasks).
  *
@@ -187,7 +197,18 @@ export async function runStagesSettlingOutput(
     if (waitSignal.aborted) resolve();
     else waitSignal.addEventListener("abort", () => resolve(), { once: true });
   });
+  const flightWork = new FlightWorkQueue();
+  const settleExactly = async () => {
+    while (!waitSignal.aborted) {
+      await flightWork.drain();
+      if (!cacheTasks?.hasPending()) return;
+      // A fill's I/O takes as long as it takes; the shell's own cache
+      // timeout and its abort end it. What it resolves pings Flight again.
+      await Promise.race([cacheTasks.waitForSettled(), whenAborted]);
+    }
+  };
   const settle = async () => {
+    if (isFlightSchedulerPatched()) return settleExactly();
     let quietTasks = 0;
     for (let task = 0; task < FLIGHT_SETTLE_MAX_TASKS && !waitSignal.aborted; task++) {
       if (cacheTasks?.hasPending()) {
@@ -209,7 +230,7 @@ export async function runStagesSettlingOutput(
     if (index > 0) await settle();
     else await nextTask();
     if (signal.aborted && !step.runsAfterAbort) continue;
-    step.run();
+    runWithFlightWorkQueue(flightWork, step.run);
   }
 }
 

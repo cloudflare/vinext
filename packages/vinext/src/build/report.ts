@@ -1889,7 +1889,7 @@ export function formatBuildReport(
  * build/index.ts:2377-2387 and 2922-2924: an `_error` with its own
  * getInitialProps, or with getServerSideProps, isn't static.
  */
-function readPagesBuildInfoFromSource(
+export function readPagesBuildInfoFromSource(
   customApp: string | null,
   customError: string | null,
 ): PagesBuildInfo {
