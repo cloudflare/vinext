@@ -145,6 +145,11 @@ void [metadata, config, image, link, font];
       `
 import ErrorPage, { catchError, type ErrorInfo, type ErrorProps } from "next/error";
 import * as errorModule from "next/error";
+// next/client is vendored from Next.js's declarations (packages/next/client.d.ts).
+import { emitter, initialize, version } from "next/client";
+emitter.on("routeChangeStart", () => {});
+void initialize().then(({ assetPrefix }) => assetPrefix satisfies string);
+version satisfies string | undefined;
 interface Props { title: string }
 const Boundary = catchError((props: Props, info: ErrorInfo) => {
   info.retry();

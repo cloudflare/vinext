@@ -18,6 +18,23 @@
  * task. vinext doesn't patch `setImmediate`, so that step is left out: a
  * `setImmediate` callback scheduled from a stage task runs after the group,
  * as it would in plain Node.
+ *
+ * workerd has no equivalent of a timers phase. Its TimerQueue arms only the
+ * earliest timer and arms the next once that callback is done
+ * (src/workerd/io/timer-queue.c++:25-52, `armNextTimeout`), so each timer is a
+ * separate event-loop turn and an I/O completion (a fetch, a KV or cache
+ * read) can run between two zero-delay timers scheduled back to back. Next.js
+ * refuses to stage on edge for this reason. What workerd does guarantee is
+ * that a callback's microtasks all run before the event loop continues
+ * (io-context.c++, `IoContext::runImpl`: "Always clear out all pending V8
+ * events before leaving the scope"). So outside Node the group runs all its
+ * callbacks inside one timer callback, in order, with a microtask drain
+ * between them: no I/O can land between two stages, and I/O started in a
+ * stage lands after the group, as it does in Node, where the I/O poll phase
+ * only comes after the timers phase. The one approximation is the drain
+ * itself: Node drains the microtask queue fully between two timers, while
+ * here a cascade longer than MICROTASK_DRAIN_HOPS promise hops carries on into
+ * the next stage (JavaScript can't observe an empty microtask queue).
  */
 
 let shouldAttemptPatching = true
@@ -41,13 +58,71 @@ function warnAboutTimers(): void {
 type TimerHandle = ReturnType<typeof setTimeout>;
 
 /**
+ * How a group keeps other macrotasks out from between its callbacks:
+ * "timers-phase" lines its timers up in one Node timers phase,
+ * "single-task" runs them all in one task (workerd, see above).
+ */
+export type AtomicTimerGroupMode = "timers-phase" | "single-task";
+
+/**
+ * Promise hops between two callbacks of a single-task group. Each hop lets
+ * every microtask queued before it run, so a stage's pings and the user code
+ * they resume settle before the next stage, as long as the cascade is shorter
+ * than this. A hop costs one promise job.
+ */
+export const MICROTASK_DRAIN_HOPS = 1000;
+
+async function drainMicrotasks(): Promise<void> {
+  for (let hop = 0; hop < MICROTASK_DRAIN_HOPS; hop++) await undefined;
+}
+
+/**
+ * The group as one timer: every callback runs in its task. Each scheduled
+ * callback gets that timer's handle, so `clearTimeout` on it after the group
+ * started cancels nothing; callers stop later callbacks with a flag of their
+ * own (runInSequentialTasks, runStagesAfterCacheFills).
+ */
+function createSingleTaskTimerGroup(delayMs: number): (callback: () => void) => TimerHandle {
+  const callbacks: Array<() => void> = [];
+  let timer: TimerHandle | null = null;
+  let didRun = false;
+
+  async function runGroup(): Promise<void> {
+    for (let index = 0; index < callbacks.length; index++) {
+      if (index > 0) await drainMicrotasks();
+      try {
+        callbacks[index]!();
+      } catch (error) {
+        // A throwing timer callback is an uncaught exception, as in Node.
+        setTimeout(() => {
+          throw error;
+        }, 0);
+      }
+    }
+  }
+
+  return function scheduleTimeout(callback: () => void): TimerHandle {
+    if (didRun) {
+      throw new Error("Invariant: Cannot schedule more timers into a group that already executed");
+    }
+    callbacks.push(callback);
+    timer ??= setTimeout(() => {
+      didRun = true;
+      void runGroup();
+    }, delayMs);
+    return timer;
+  };
+}
+
+/**
  * Schedules timers (`setTimeout(cb, delayMs)`) that run in the same timers
  * phase of the event loop.
  */
-export function createAtomicTimerGroup(delayMs = 0): (callback: () => void) => TimerHandle {
-  // Outside Node there's no `_idleStart` and no timers phase to line up:
-  // workerd runs zero-delay timers in the order they were scheduled.
-  const canPatch = isNodeTimerRuntime();
+export function createAtomicTimerGroup(
+  delayMs = 0,
+  mode: AtomicTimerGroupMode = isNodeTimerRuntime() ? "timers-phase" : "single-task",
+): (callback: () => void) => TimerHandle {
+  if (mode === "single-task") return createSingleTaskTimerGroup(delayMs);
   let isFirstCallback = true;
   let firstTimerIdleStart: number | null = null;
   let didFirstTimerRun = false;
@@ -57,7 +132,7 @@ export function createAtomicTimerGroup(delayMs = 0): (callback: () => void) => T
   let didImmediateRun = false;
   function runFirstCallback(callback: () => void): void {
     didFirstTimerRun = true;
-    if (canPatch && shouldAttemptPatching && typeof setImmediate === "function") {
+    if (shouldAttemptPatching && typeof setImmediate === "function") {
       setImmediate(() => {
         didImmediateRun = true;
       });
@@ -66,7 +141,7 @@ export function createAtomicTimerGroup(delayMs = 0): (callback: () => void) => T
   }
 
   function runSubsequentCallback(callback: () => void): void {
-    if (canPatch && shouldAttemptPatching && didImmediateRun) {
+    if (shouldAttemptPatching && didImmediateRun) {
       shouldAttemptPatching = false;
       warnAboutTimers();
     }
@@ -85,7 +160,7 @@ export function createAtomicTimerGroup(delayMs = 0): (callback: () => void) => T
     );
     isFirstCallback = false;
 
-    if (!canPatch || !shouldAttemptPatching) return timer;
+    if (!shouldAttemptPatching) return timer;
 
     try {
       const nodeTimer = timer as unknown as { _idleStart?: unknown };
@@ -133,9 +208,21 @@ export function runInSequentialTasks<R>(
   first: () => R,
   ...rest: Array<() => void>
 ): Promise<Awaited<R>> {
+  return runInSequentialTasksWithMode(undefined, first, ...rest);
+}
+
+/** runInSequentialTasks with the group's mode chosen, for tests. */
+export function runInSequentialTasksWithMode<R>(
+  mode: AtomicTimerGroupMode | undefined,
+  first: () => R,
+  ...rest: Array<() => void>
+): Promise<Awaited<R>> {
   return new Promise((resolve, reject) => {
-    const scheduleTimeout = createAtomicTimerGroup();
+    const scheduleTimeout = createAtomicTimerGroup(0, mode);
     const ids: TimerHandle[] = [];
+    // A single-task group shares one handle, so a failure stops the rest
+    // with this flag as well as clearTimeout.
+    let stopped = false;
 
     let result: R;
     ids.push(
@@ -146,6 +233,7 @@ export function runInSequentialTasks<R>(
           // observes it through the returned promise.
           if (isThenable(result)) result.then(noop, noop);
         } catch (error) {
+          stopped = true;
           for (let i = 1; i < ids.length; i++) clearTimeout(ids[i]);
           reject(error);
         }
@@ -156,9 +244,11 @@ export function runInSequentialTasks<R>(
       let index = ids.length;
       ids.push(
         scheduleTimeout(() => {
+          if (stopped) return;
           try {
             fn();
           } catch (error) {
+            stopped = true;
             while (++index < ids.length) clearTimeout(ids[index]);
             reject(error);
           }
@@ -168,6 +258,7 @@ export function runInSequentialTasks<R>(
 
     ids.push(
       scheduleTimeout(() => {
+        if (stopped) return;
         resolve(result as Awaited<R>);
       }),
     );

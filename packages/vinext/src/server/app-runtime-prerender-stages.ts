@@ -211,25 +211,26 @@ function nextTask(): Promise<void> {
  * - A pending cache fill is waited for too, for the same reason
  *   (RuntimePrerenderCacheTasks).
  *
- * Once `signal` aborts, only `runsAfterAbort` steps run and nothing waits. A
- * step that throws rejects the run.
+ * Once `signal` aborts, only `runsAfterAbort` steps run and nothing waits;
+ * once `waitSignal` does, nothing waits. A step that throws rejects the run.
  */
 async function runStagesSettlingOutput(
   steps: StageStep[],
   options: {
     cacheTasks: RuntimePrerenderCacheTasks | null;
     signal: AbortSignal;
+    waitSignal: AbortSignal;
     bytesWritten: () => number;
   },
 ): Promise<void> {
-  const { cacheTasks, signal, bytesWritten } = options;
+  const { cacheTasks, signal, waitSignal, bytesWritten } = options;
   const whenAborted = new Promise<void>((resolve) => {
-    if (signal.aborted) resolve();
-    else signal.addEventListener("abort", () => resolve(), { once: true });
+    if (waitSignal.aborted) resolve();
+    else waitSignal.addEventListener("abort", () => resolve(), { once: true });
   });
   const settle = async () => {
     let quietTasks = 0;
-    for (let task = 0; task < FLIGHT_SETTLE_MAX_TASKS && !signal.aborted; task++) {
+    for (let task = 0; task < FLIGHT_SETTLE_MAX_TASKS && !waitSignal.aborted; task++) {
       if (cacheTasks?.hasPending()) {
         // A fill's I/O takes as long as it takes; the shell's own cache
         // timeout and its abort end it.
@@ -428,16 +429,17 @@ export function createRuntimePrerenderStages(
         // Only an unexpected abort skips the steps. The shell's own abort
         // waits for them (`done`), as Next.js's comes in the task after.
         signal: renderController.signal,
+        waitSignal: renderSignal,
         bytesWritten: () => bytesWritten,
       })
-        .finally(resolveDone)
         .catch((error: unknown) => {
-        // A failed stage fails the response: the render is aborted, so its
-        // stages and `w`/`a` never resolve and the shell ends, and the stream
-        // errors instead of passing for a complete one.
-        fail(error);
-        if (!renderController.signal.aborted) renderController.abort(error);
-      });
+          // A failed stage fails the response: the render is aborted, so its
+          // stages and `w`/`a` never resolve and the shell ends, and the
+          // stream errors instead of passing for a complete one.
+          fail(error);
+          if (!renderController.signal.aborted) renderController.abort(error);
+        })
+        .finally(resolveDone);
 
       return new ReadableStream<Uint8Array>({
         start(streamController) {
