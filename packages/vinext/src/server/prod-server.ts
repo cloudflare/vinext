@@ -44,6 +44,7 @@ import {
 import {
   handleImageOptimization,
   imageSourceErrorResponse,
+  internalImageUpstreamResponse,
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
   IMAGE_RESPONSE_CACHE_STATE,
@@ -58,6 +59,7 @@ import {
   IMAGE_DETECTION_LENGTH,
   sourceImageCacheControl,
   readImageOptimizationSignal,
+  readInternalImageSource,
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   type ImageConfig,
@@ -954,6 +956,64 @@ async function serveNodeRemoteImage(
   );
   if (imageRequest.signal.aborted) {
     cancelResponseBody(response, imageRequest.signal.reason);
+    return;
+  }
+  await sendWebResponse(response, req, res, false);
+}
+
+/**
+ * Answer an image request for a local source the application answered itself
+ * with a 2xx body instead of a public file: an external rewrite's proxied
+ * response, a route handler's or API route's image, or middleware's own
+ * response. Next.js' fetchInternalImage (packages/next/src/server/image-optimizer.ts)
+ * runs the whole router for a local source and optimizes whatever 2xx body it
+ * answers, read whole up to `images.maximumResponseBody`, with its
+ * Content-Type and Cache-Control. A source that fails to read (too large, or
+ * empty) goes to `sendError`, with the status Next.js answers.
+ */
+async function serveNodeInternalImage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  imageRequest: Request,
+  sourceResponse: Response,
+  allowedWidths: number[],
+  imageConfig: ImageConfig | undefined,
+  optimizerRoots: readonly string[],
+  imageCache: NodeImageCache,
+  sendError: (status: number, body: string) => void,
+): Promise<void> {
+  // Read before the image cache answers, so a cached variant never leaves
+  // the source unread and a background revalidation replays these bytes.
+  const upstream = await readInternalImageSource(
+    sourceResponse,
+    imageConfig?.maximumResponseBody ?? 50_000_000,
+  );
+  if (imageRequest.signal.aborted) return;
+  if (upstream instanceof Response) {
+    sendError(upstream.status, await upstream.text());
+    return;
+  }
+  const optimizer = await resolveNodeImageOptimizer(optimizerRoots);
+  const response = await imageCache.handle(imageRequest, imageConfig, () =>
+    handleImageOptimization(
+      imageRequest,
+      {
+        fetchAsset: async () => internalImageUpstreamResponse(upstream),
+        transformImage: optimizer
+          ? (body, options) => optimizer.transformImage(body, options)
+          : undefined,
+      },
+      allowedWidths,
+      imageConfig,
+    ),
+  );
+  if (imageRequest.signal.aborted) {
+    cancelResponseBody(response, imageRequest.signal.reason);
+    return;
+  }
+  if (response.status >= 400) {
+    // Like the endpoint's other errors, keep the staged Content-Type.
+    sendError(response.status, await response.text());
     return;
   }
   await sendWebResponse(response, req, res, false);
@@ -2280,6 +2340,10 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     };
     const isSafeSourcePath = (sourcePath: string) =>
       isSafeImageContentType(contentTypeForPath(sourcePath), imageConfig?.dangerouslyAllowSVG);
+    const hasStaticFile = (sourcePath: string) => {
+      const lookupPath = staticCacheLookupPath(sourcePath);
+      return lookupPath !== null && staticCache.lookup(lookupPath) !== undefined;
+    };
     // Serve the original image with CSP and security headers
     const imageSecurityHeaders: Record<string, string> = {
       "Content-Security-Policy":
@@ -2344,7 +2408,11 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     } catch {
       // A malformed source is never served.
     }
-    if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
+    // A file is checked by its name before its bytes. A source the
+    // application answers itself (an external rewrite, a route handler such
+    // as `/api/og`) names no file, so only its bytes decide, as Next.js
+    // types every source by its bytes.
+    if (sourcePathname === null && !isSafeSourcePath(params.imageUrl)) {
       sendUnsafeContentType();
       return;
     }
@@ -2352,11 +2420,18 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       sourcePathname !== null
         ? resolveAppRouterAssetPath(sourcePathname, appAssetPathPrefix, appRouterAssetPrefix)
         : null;
-    if (assetLookupPath && (await serveSource(assetLookupPath))) return;
+    if (assetLookupPath !== null && hasStaticFile(assetLookupPath)) {
+      if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
+        sendUnsafeContentType();
+        return;
+      }
+      if (await serveSource(assetLookupPath)) return;
+    }
 
     // Any other source goes through the application pipeline as a GET without
     // the caller's headers, like Next.js' fetchInternalImage, so middleware
-    // admits it. Only a public file that pipeline selects is served.
+    // admits it. A public file that pipeline selects is served from the
+    // static cache; any other 2xx body it answers is the source itself.
     let sourceStatus: number | null = null;
     if (sourcePathname !== null) {
       const sourceResponse = await rscHandler(
@@ -2368,6 +2443,25 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       const sourceSignal = isImageSourceBodyStatus(sourceResponse.status)
         ? readStaticFileSignal(sourceResponse)
         : null;
+      if (
+        sourceSignal === null &&
+        isImageSourceBodyStatus(sourceResponse.status) &&
+        sourceResponse.body !== null &&
+        !request.signal.aborted
+      ) {
+        await serveNodeInternalImage(
+          req,
+          res,
+          imageRequest,
+          sourceResponse,
+          appImageAllowedWidths,
+          imageConfig,
+          imageOptimizerRoots,
+          imageCache,
+          sendImageError,
+        );
+        return;
+      }
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
       sourceStatus = sourceResponse.status;
@@ -3081,13 +3175,18 @@ async function createPagesRouterRequestHandler(
           ? (request, _ctx, opts) => runMiddleware(request, middlewareCtx, opts)
           : null;
 
-      // The public file the pipeline serves for an anonymous GET of an image
-      // source, or null when middleware, a redirect, or a route answers it.
-      /** The public file a source resolves to, with the Cache-Control staged for it. */
+      // What the pipeline answers an anonymous GET of an image source with:
+      // the public file it serves, with the Cache-Control staged for it; its
+      // own 2xx response with a body (an external rewrite, an API route, or
+      // middleware's response), which Next.js' fetchInternalImage optimizes
+      // like a file; the status a direct request receives; or null.
       const resolvePublicImageSource = async (
         sourceUrl: URL,
       ): Promise<
-        { path: string; cacheControl: string | null } | { status: number | null } | null
+        | { path: string; cacheControl: string | null }
+        | { response: Response }
+        | { status: number | null }
+        | null
       > => {
         const rawSourcePathname = sourceUrl.pathname;
         if (
@@ -3124,8 +3223,9 @@ async function createPagesRouterRequestHandler(
             runMiddleware: runNodeMiddleware
               ? wrapMiddlewareWithBasePath(runNodeMiddleware, basePath, sourceHadBasePath)
               : null,
+            // A page renders no image, so it answers its status below. An
+            // API route runs, as Next.js runs whatever route owns the source.
             renderPage: null,
-            handleApi: null,
             serveFilesystemRoute: async (
               candidate,
               stagedHeaders,
@@ -3162,6 +3262,13 @@ async function createPagesRouterRequestHandler(
           },
         );
         if (result.type === "response") {
+          if (
+            source === null &&
+            isImageSourceBodyStatus(result.response.status) &&
+            result.response.body !== null
+          ) {
+            return { response: result.response };
+          }
           cancelResponseBody(result.response);
           if (isImageSourceBodyStatus(result.response.status) && source !== null) return source;
         }
@@ -3392,7 +3499,11 @@ async function createPagesRouterRequestHandler(
             } catch {
               // A malformed source is never served.
             }
-            if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
+            // A file is checked by its name before its bytes. A source the
+            // application answers itself (an external rewrite, an API route
+            // such as `/api/og`) names no file, so only its bytes decide, as
+            // Next.js types every source by its bytes.
+            if (sourcePathname === null && !isSafeSourcePath(params.imageUrl)) {
               sendUnsafeContentType();
               return true;
             }
@@ -3401,14 +3512,52 @@ async function createPagesRouterRequestHandler(
                 ? (resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
                   resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles))
                 : null;
-            if (assetLookupPath && (await serveSource(assetLookupPath))) return true;
+            const assetLookupKey =
+              assetLookupPath === null ? null : staticCacheLookupPath(assetLookupPath);
+            if (
+              assetLookupPath !== null &&
+              assetLookupKey !== null &&
+              staticCache.lookup(assetLookupKey) !== undefined
+            ) {
+              if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
+                sendUnsafeContentType();
+                return true;
+              }
+              if (await serveSource(assetLookupPath)) return true;
+            }
 
             // Any other source goes through the pipeline as a GET without the
             // caller's headers, like Next.js' fetchInternalImage, so middleware
-            // admits it. Only a public file that pipeline selects is served.
+            // admits it. A public file that pipeline selects is served from
+            // the static cache; any other 2xx body it answers is the source.
             const source =
               sourcePathname !== null ? await resolvePublicImageSource(sourceUrl) : null;
-            if (webRequest.signal.aborted) return true;
+            if (webRequest.signal.aborted) {
+              if (source !== null && "response" in source) {
+                cancelResponseBody(source.response, webRequest.signal.reason);
+              }
+              return true;
+            }
+            if (source !== null && "response" in source) {
+              await serveNodeInternalImage(
+                req,
+                res,
+                new Request(new URL(resolvedUrl, webRequest.url), {
+                  headers: filesystemRequest.headers,
+                  signal: webRequest.signal,
+                }),
+                source.response,
+                allowedImageWidths,
+                pagesImageConfig,
+                imageOptimizerRoots,
+                imageCache,
+                (status, body) => {
+                  res.writeHead(status);
+                  res.end(body);
+                },
+              );
+              return true;
+            }
             if (source !== null && "path" in source) {
               // Middleware can rewrite the source to a file of another type.
               if (!isSafeSourcePath(staticCacheLookupPath(source.path) ?? source.path)) {

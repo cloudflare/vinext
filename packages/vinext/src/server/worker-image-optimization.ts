@@ -13,6 +13,7 @@ import {
   isImageSourceBodyStatus,
   isImageSourceErrorResponse,
   markImageBuildAsset,
+  markInternalImageUpstream,
   type ImageConfig,
   type ImageOptimizationSignal,
 } from "./image-optimization.js";
@@ -30,8 +31,9 @@ export type WorkerImageSourceOptions = {
   /**
    * Run `sourceRequest`, a GET without the caller's headers, through the
    * application pipeline and return the public file it selects with a 2xx
-   * outcome, a response carrying the pipeline's status when it selects none,
-   * or null.
+   * outcome, the pipeline's own 2xx response marked with
+   * `markInternalImageUpstream` when it selects none, a response carrying the
+   * pipeline's status otherwise, or null.
    */
   fetchPublicFile(sourceRequest: Request): Promise<Response | null>;
 };
@@ -79,7 +81,8 @@ function resolveNextStaticFile(
 /**
  * Fetch a local image source. Build output is fetched from the asset binding,
  * which serves it before the Worker and its middleware. Any other source is
- * served only when the application pipeline selects a public file for it.
+ * what the application pipeline answers for it with a 2xx: the public file it
+ * selects, or its own response (an external rewrite, a route handler).
  */
 export async function fetchWorkerImageSource(
   imageUrl: string,
@@ -143,8 +146,11 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
  * Return the public file a framework static-file signal selects, provided the
  * pipeline answered with a body-bearing 2xx outcome. The file is fetched with middleware's
  * request header overrides, as resolveStaticAssetSignal fetches it, and keeps
- * the Cache-Control the pipeline staged. Without a file, return the image
- * endpoint's answer for the pipeline's status.
+ * the Cache-Control the pipeline staged. Any other 2xx outcome, such as an
+ * external rewrite's proxied response or a route handler's image, is the
+ * source itself, as Next.js' fetchInternalImage serves whatever 2xx body the
+ * router answers. Otherwise, return the image endpoint's answer for the
+ * pipeline's status.
  */
 export function fetchSignalledPublicFile(
   response: Response,
@@ -152,6 +158,12 @@ export function fetchSignalledPublicFile(
   assets: VinextAssetFetcher,
 ): Promise<Response> {
   const signal = isImageSourceBodyStatus(response.status) ? readStaticFileSignal(response) : null;
+  // A bodiless 2xx, such as the placeholder a split request stage answers for
+  // a source only the response stage renders, keeps the status answer below.
+  if (signal === null && isImageSourceBodyStatus(response.status) && response.body !== null) {
+    // The image handler reads it whole, up to images.maximumResponseBody.
+    return Promise.resolve(markInternalImageUpstream(response));
+  }
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);

@@ -308,7 +308,7 @@ export function isImageSourceBodyStatus(status: number): boolean {
 
 /**
  * Body Next.js answers, with a 400, for a local source that yields no image:
- * a missing file, or anything middleware or routing answers in its place.
+ * bytes of no image type, such as a page's HTML, or a source never routed.
  */
 export const INVALID_IMAGE_SOURCE_MESSAGE = "The requested resource isn't a valid image.";
 
@@ -361,6 +361,119 @@ export function imageSourceStatusResponse(status: number): Response {
       status: internalImageSourceErrorStatus(status),
     }),
   );
+}
+
+const INTERNAL_IMAGE_UPSTREAM = Symbol.for("vinext.internalImageUpstream");
+
+/**
+ * Mark a local source the application answered itself with a 2xx, rather than
+ * with a public file: an external rewrite's proxied response, a route
+ * handler's or API route's body, or middleware's own response. Next.js'
+ * fetchInternalImage (packages/next/src/server/image-optimizer.ts) runs the
+ * whole router for a local source and optimizes whatever 2xx body it answers,
+ * read whole up to `images.maximumResponseBody`. The image handler reads a
+ * marked source the same way, with {@link readInternalImageSource}.
+ */
+export function markInternalImageUpstream(response: Response): Response {
+  Reflect.set(response, INTERNAL_IMAGE_UPSTREAM, true);
+  return response;
+}
+
+function isInternalImageUpstream(response: Response): boolean {
+  return Reflect.get(response, INTERNAL_IMAGE_UPSTREAM) === true;
+}
+
+/** A source the application answered itself, read whole. */
+export type InternalImageUpstream = { bytes: Uint8Array<ArrayBuffer>; headers: Headers };
+
+/**
+ * Read a source the application answered itself whole, as Next.js'
+ * fetchInternalImage does: past `maximumResponseBody` bytes it answers 413,
+ * an empty body 400, and a body that fails to read 500. The source is kept
+ * as an image upstream: its bytes, Content-Type and Cache-Control (Next.js
+ * reads nothing else of the response). An error is returned as the image
+ * endpoint's answer.
+ */
+export async function readInternalImageSource(
+  source: Response,
+  maximumResponseBody: number,
+): Promise<InternalImageUpstream | Response> {
+  if (declaresMoreThan(source, maximumResponseBody)) {
+    source.body?.cancel().catch(() => {});
+    return imageSourceErrorResponse(413, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
+  }
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  if (source.body) {
+    const reader = source.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        length += value.byteLength;
+        if (length > maximumResponseBody) {
+          reader.cancel().catch(() => {});
+          return imageSourceErrorResponse(413, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      console.error("[vinext] Failed to read internal image source", error);
+      return imageSourceErrorResponse(
+        500,
+        '"url" parameter is valid but upstream response is invalid',
+      );
+    }
+  }
+  if (length === 0) {
+    return imageSourceErrorResponse(400, INVALID_INTERNAL_IMAGE_RESPONSE_MESSAGE);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const headers = new Headers();
+  // Next.js types the bytes alone, so a body labelled as no image (a route's
+  // JSON or text) is no valid image, rather than an image type not allowed.
+  // An image label still names a format the signatures here don't know.
+  const contentType = source.headers.get("Content-Type");
+  if (contentType !== null && imageMediaType(contentType).startsWith("image/")) {
+    headers.set("Content-Type", contentType);
+  }
+  const cacheControl = source.headers.get("Cache-Control");
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  return { bytes, headers };
+}
+
+/** A fresh response for a source read whole, to read it again. */
+export function internalImageUpstreamResponse(upstream: InternalImageUpstream): Response {
+  return new Response(upstream.bytes.slice(), { headers: upstream.headers });
+}
+
+/**
+ * Wrap a host's source fetch so a source the application answered itself
+ * ({@link markInternalImageUpstream}) is read whole once, as Next.js reads it,
+ * and replayed from memory when the handler reads the source again (an
+ * animated source too large to hold, or the fallback after a failed
+ * transform) instead of running the application twice.
+ */
+function bufferingInternalImageSources(
+  fetchAsset: ImageHandlers["fetchAsset"],
+  maximumResponseBody: number,
+): ImageHandlers["fetchAsset"] {
+  const buffered = new Map<string, InternalImageUpstream>();
+  return async (path, request) => {
+    const replay = buffered.get(path);
+    if (replay) return internalImageUpstreamResponse(replay);
+    const response = await fetchAsset(path, request);
+    if (!isInternalImageUpstream(response)) return response;
+    const upstream = await readInternalImageSource(response, maximumResponseBody);
+    if (upstream instanceof Response) return upstream;
+    buffered.set(path, upstream);
+    return internalImageUpstreamResponse(upstream);
+  };
 }
 
 /** The image endpoint's answer for a source fetch without an image body. */
@@ -1101,15 +1214,17 @@ export async function handleImageOptimization(
 
   const { imageUrl, width, quality } = params;
 
+  const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
+  const fetchAsset = bufferingInternalImageSources(handlers.fetchAsset, limit);
+
   // Fetch source image
   const fetchedSource = await fetchImageSourceFollowingRedirects(
-    handlers,
+    { allowRemote: handlers.allowRemote, fetchAsset },
     imageUrl,
     request,
     imageConfig?.maximumRedirects ?? DEFAULT_IMAGE_MAXIMUM_REDIRECTS,
   );
   const isBuildAsset = isImageBuildAsset(fetchedSource);
-  const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   const source = await withDetectedImageContentType(fetchedSource, limit);
   if (!source.ok || !source.body) {
     return failedImageSourceResponse(source);
@@ -1179,7 +1294,7 @@ export async function handleImageOptimization(
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await handlers.fetchAsset(imageUrl, request);
+          const refetched = await fetchAsset(imageUrl, request);
           if (!refetched.ok || !refetched.body) return failedImageSourceResponse(refetched);
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
@@ -1239,7 +1354,7 @@ export async function handleImageOptimization(
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
     const refetchedSource = await withDetectedImageContentType(
-      await handlers.fetchAsset(imageUrl, request),
+      await fetchAsset(imageUrl, request),
       limit,
     );
     if (!refetchedSource.ok || !refetchedSource.body) {

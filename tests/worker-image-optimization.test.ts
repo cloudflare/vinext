@@ -261,14 +261,15 @@ describe("fetchSignalledPublicFile", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("answers with the pipeline's status for a non-2xx or no-body signal or a response that is not a signal", async () => {
+  it("answers with the pipeline's status for a non-2xx or no-body signal or a bodiless response that is not a signal", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
     for (const [response, status, body] of [
       [createStaticFileSignal("/a.png", { headers: null, status: 404 }), 404, INTERNAL],
       [createStaticFileSignal("/a.png", { headers: null, status: 204 }), 400, INTERNAL],
-      [new Response("rendered by middleware"), 400, "The requested resource isn't a valid image."],
+      // A split request stage's placeholder for a source it does not render.
+      [new Response(null), 400, "The requested resource isn't a valid image."],
     ] as const) {
       const answer = await fetchSignalledPublicFile(response, sourceRequest, assets);
       expect(answer.status).toBe(status);

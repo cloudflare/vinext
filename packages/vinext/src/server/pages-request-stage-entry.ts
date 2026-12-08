@@ -19,6 +19,7 @@ import {
   imageSourceStatusResponse,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
+  markInternalImageUpstream,
 } from "./image-optimization.js";
 import type { ImageConfig } from "./image-optimization.js";
 import {
@@ -837,7 +838,9 @@ async function handleRequestImpl(
 
     // Run an image source through the pipeline as a direct request without the
     // caller's headers, like Next.js' fetchInternalImage, so middleware admits
-    // it. Only a public file the pipeline selects with a 2xx outcome is served.
+    // it. A public file the pipeline selects with a 2xx outcome is served, and
+    // so is any other 2xx body it answers. API routes run in the response
+    // stage, which this request stage does not dispatch for a source.
     const resolvePublicImageSource = async (
       sourceRequest: Request,
       sourceAssets: AssetFetcher,
@@ -903,6 +906,16 @@ async function handleRequestImpl(
         },
       );
       if (sourceResult.type === "response") {
+        // Any other 2xx body the pipeline answers (an external rewrite, or
+        // middleware's response) is the source itself, as Next.js'
+        // fetchInternalImage optimizes whatever 2xx body the router answers.
+        if (
+          sourceAsset === null &&
+          isImageSourceBodyStatus(sourceResult.response.status) &&
+          sourceResult.response.body !== null
+        ) {
+          return markInternalImageUpstream(sourceResult.response);
+        }
         await sourceResult.response.body?.cancel().catch(() => {});
         if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset !== null) {
           // The pipeline staged middleware and `headers()` values on its response.
