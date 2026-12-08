@@ -545,7 +545,7 @@ describe("getInitDeps", () => {
   it("returns vinext + vite + @vitejs/plugin-react + App Router deps for App Router", () => {
     const deps = getInitDeps(true, "cloudflare");
     expect(deps).toContain("vinext");
-    expect(deps).toContain("vite@8.3.0");
+    expect(deps).toContain("vite");
     expect(deps).toContain("@vitejs/plugin-react");
     expect(deps).toContain("@vitejs/plugin-rsc");
     expect(deps).toContain("react-server-dom-webpack");
@@ -554,7 +554,7 @@ describe("getInitDeps", () => {
   it("returns vinext + vite + @vitejs/plugin-react for Pages Router", () => {
     const deps = getInitDeps(false, "cloudflare");
     expect(deps).toContain("vinext");
-    expect(deps).toContain("vite@8.3.0");
+    expect(deps).toContain("vite");
     expect(deps).toContain("@vitejs/plugin-react");
     expect(deps).not.toContain("@vitejs/plugin-rsc");
     expect(deps).not.toContain("react-server-dom-webpack");
@@ -1486,7 +1486,7 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
       };
       expect(pkg.devDependencies.cf).toBe("latest");
       expect(pkg.devDependencies["@cloudflare/vite-plugin"]).toBe("^2");
-      expect(pkg.devDependencies.vite).toBe("8.3.0");
+      expect(pkg.devDependencies.vite).toBe("latest");
       expect(pkg.devDependencies.wrangler).toBeUndefined();
       expect(pkg.scripts["build:vinext"]).toBe("vite build");
       expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");

@@ -432,7 +432,6 @@ export function getInitDependencyGroups(
       dependencies.push("@cloudflare/workers-response-store");
     }
     if (!cloudflare?.legacyWrangler) {
-      devDependencies[0] = "vite@8.3.0";
       devDependencies.push("@cloudflare/vite-plugin@^2", "cf@latest");
     } else {
       devDependencies.push("@cloudflare/vite-plugin@1", "wrangler");
