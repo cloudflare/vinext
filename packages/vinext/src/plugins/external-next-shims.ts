@@ -1,0 +1,188 @@
+import fs from "node:fs";
+import MagicString from "magic-string";
+import path from "pathslash";
+import type { Plugin } from "vite";
+import { EXTERNAL_NEXT_SHIMS_MANIFEST } from "../server/external-next-shims.js";
+import { VIRTUAL_PREFIX } from "../utils/virtual-module.js";
+import { isServerEnvironment } from "./environment.js";
+
+const VIRTUAL_EXTERNAL_NEXT_SHIMS = "virtual:vinext-external-next-shims";
+const RESOLVED_EXTERNAL_NEXT_SHIMS = VIRTUAL_PREFIX + VIRTUAL_EXTERNAL_NEXT_SHIMS;
+
+// A `next/...` string literal, quoted as in `require("next/image")`,
+// `import ... from 'next/image'` or a compiled `import("next/image")`.
+const NEXT_SPECIFIER_RE = /["'](next(?:\/[^"'\s]+)?)["']/g;
+const SCANNED_EXTENSIONS = new Set([".js", ".cjs", ".mjs"]);
+// Larger files are bundles of something else (a WASM blob, a minified
+// browser build), not code that would require `next`.
+const MAX_SCANNED_FILE_BYTES = 4 * 1024 * 1024;
+
+type ExternalNextShimsPluginOptions = {
+  getRoot: () => string;
+  /** The app's `serverExternalPackages`: the packages Node loads natively. */
+  getExternalPackages: () => readonly string[];
+  /** Every specifier vinext's alias table sends to a shim. */
+  getShimSpecifiers: () => Iterable<string>;
+  /** Workers (Cloudflare, Nitro on workerd) bundle everything: no native externals. */
+  isWorkerRuntime: () => boolean;
+  /** The server entries that load the registry first. */
+  entryIds: readonly string[];
+  /** In dev, Pages Router modules load without an entry, so each loads it. */
+  getPagesDir: () => string | null;
+  /** server/external-next-shims, the runtime half. */
+  runtimeModule: string;
+};
+
+function findPackageDir(name: string, fromDir: string): string | null {
+  for (let dir = fromDir; ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, "node_modules", name);
+    if (fs.existsSync(path.join(candidate, "package.json"))) return fs.realpathSync(candidate);
+    if (path.dirname(dir) === dir) return null;
+  }
+}
+
+function readDependencyNames(packageDir: string): string[] {
+  const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
+    dependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+  };
+  return [
+    ...Object.keys(manifest.dependencies ?? {}),
+    ...Object.keys(manifest.optionalDependencies ?? {}),
+  ];
+}
+
+function scanFiles(dir: string, visit: (file: string) => void): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules") continue;
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) scanFiles(file, visit);
+    else if (entry.isFile() && SCANNED_EXTENSIONS.has(path.extname(entry.name))) visit(file);
+  }
+}
+
+/**
+ * The shimmed `next/*` specifiers that the app's server externals, and the
+ * packages they depend on (which Node loads natively too), reference. Only
+ * those are mapped, so the server bundle carries no shim the app doesn't
+ * otherwise reach.
+ */
+export function findExternalNextSpecifiers(
+  root: string,
+  externalPackages: readonly string[],
+  shimSpecifiers: ReadonlySet<string>,
+): string[] {
+  const found = new Set<string>();
+  const visited = new Set<string>();
+  const queue = externalPackages.map((name) => ({ name, fromDir: root }));
+  while (queue.length > 0) {
+    const { name, fromDir } = queue.shift()!;
+    // `next` keeps its own `next/*` imports; react has none.
+    if (name === "next" || name === "react" || name === "react-dom") continue;
+    const packageDir = findPackageDir(name, fromDir);
+    if (!packageDir || visited.has(packageDir)) continue;
+    visited.add(packageDir);
+    scanFiles(packageDir, (file) => {
+      if (fs.statSync(file).size > MAX_SCANNED_FILE_BYTES) return;
+      for (const match of fs.readFileSync(file, "utf8").matchAll(NEXT_SPECIFIER_RE)) {
+        if (shimSpecifiers.has(match[1]!)) found.add(match[1]!);
+      }
+    });
+    for (const dependency of readDependencyNames(packageDir)) {
+      queue.push({ name: dependency, fromDir: packageDir });
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * The registry module: imports each mapped specifier as this environment
+ * resolves it (to vinext's shim) and hands the modules to the runtime, which
+ * installs Node's resolution hooks (server/external-next-shims.ts).
+ */
+export function createExternalNextShimsRegistrySource(
+  runtimeModule: string,
+  environmentName: string,
+  specifiers: readonly string[],
+): string {
+  return [
+    `import { provideExternalNextShims } from ${JSON.stringify(runtimeModule)};`,
+    ...specifiers.map(
+      (specifier, index) => `import * as __vinext_shim_${index} from ${JSON.stringify(specifier)};`,
+    ),
+    `provideExternalNextShims(${JSON.stringify(environmentName)}, {`,
+    ...specifiers.map((specifier, index) => `  ${JSON.stringify(specifier)}: __vinext_shim_${index},`),
+    `});`,
+    "",
+  ].join("\n");
+}
+
+/**
+ * Sends a server external's `next/*` imports to vinext's shims: the build
+ * and dev half of server/external-next-shims.ts. Each Node server entry (and
+ * in dev each Pages Router module) imports a registry module first, and each
+ * server environment's build records the mapped specifiers and their export
+ * names, which the prod server registers before it imports the entry.
+ */
+export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOptions): Plugin {
+  let specifiers: string[] | undefined;
+  const getSpecifiers = (): string[] => {
+    if (options.isWorkerRuntime()) return [];
+    return (specifiers ??= findExternalNextSpecifiers(
+      options.getRoot(),
+      options.getExternalPackages(),
+      new Set(options.getShimSpecifiers()),
+    ));
+  };
+  // The shim each specifier resolved to, per environment, for the manifest.
+  const resolvedShims = new Map<string, Map<string, string>>();
+
+  return {
+    name: "vinext:external-next-shims",
+    applyToEnvironment: (environment) => isServerEnvironment(environment),
+    buildStart() {
+      specifiers = undefined;
+    },
+    resolveId(id) {
+      if (id === VIRTUAL_EXTERNAL_NEXT_SHIMS) return RESOLVED_EXTERNAL_NEXT_SHIMS;
+    },
+    async load(id) {
+      if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;
+      const mapped = getSpecifiers();
+      const resolved = new Map<string, string>();
+      for (const specifier of mapped) {
+        const shim = await this.resolve(specifier, RESOLVED_EXTERNAL_NEXT_SHIMS);
+        if (shim && !shim.external) resolved.set(specifier, shim.id);
+      }
+      resolvedShims.set(this.environment.name, resolved);
+      return createExternalNextShimsRegistrySource(
+        options.runtimeModule,
+        this.environment.name,
+        mapped,
+      );
+    },
+    transform(code, id) {
+      const pagesDir = this.environment.mode === "dev" ? options.getPagesDir() : null;
+      const loadsRegistry =
+        options.entryIds.includes(id) || (!!pagesDir && id.startsWith(`${pagesDir}/`));
+      if (!loadsRegistry || getSpecifiers().length === 0) return;
+      const output = new MagicString(code);
+      output.prepend(`import ${JSON.stringify(VIRTUAL_EXTERNAL_NEXT_SHIMS)};\n`);
+      return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };
+    },
+    generateBundle() {
+      const resolved = resolvedShims.get(this.environment.name);
+      if (!resolved || resolved.size === 0) return;
+      const manifest: Record<string, string[]> = {};
+      for (const [specifier, shimId] of resolved) {
+        const exports = this.getModuleInfo(shimId)?.exports;
+        if (exports) manifest[specifier] = [...exports].sort();
+      }
+      this.emitFile({
+        type: "asset",
+        fileName: EXTERNAL_NEXT_SHIMS_MANIFEST,
+        source: `${JSON.stringify(manifest, null, 2)}\n`,
+      });
+    },
+  };
+}

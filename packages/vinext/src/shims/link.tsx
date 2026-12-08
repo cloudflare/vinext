@@ -1954,10 +1954,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     [onTouchStart, schedulePrefetchOnIntent],
   );
 
-  const handleClick = async (
+  const handleClick = (
     e: MouseEvent<HTMLAnchorElement>,
     options: { skipLinkOnClick?: boolean } = {},
-  ) => {
+  ): Promise<void> | void => {
     pendingPagesIntentPrefetchRef.current?.();
     pendingPagesIntentPrefetchRef.current = null;
     // In legacyBehavior, the onClick prop on <Link> itself is ignored — the
@@ -2070,109 +2070,115 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // can yield.
     const clickTransitionTypes = transitionTypes ? [...transitionTypes] : undefined;
 
-    // Hybrid ownership check: when the App Router runtime is installed and
-    // the target URL is owned by the Pages Router, soft-navigating with RSC
-    // would either (a) hit the App catch-all, or (b) bounce off
-    // `renderPagesFallback` returning null for RSC requests. Either way the
-    // user lands on the wrong route. Pages only renders HTML documents or
-    // `_next/data` JSON, so the only correct path is a document navigation.
-    //
-    // We compare ownership here, not in `navigateClientSide`, because the
-    // document navigation is committed synchronously by the browser — there
-    // is no RSC stream to suspend on, so the soft-navigation bookkeeping
-    // (`setPending`, `setLinkForCurrentNavigation`) would be a no-op at best
-    // and a stale `useLinkStatus` indicator at worst.
-    const hybridOwnerModule =
-      HAS_PAGES_ROUTER && hasAppNavigationRuntime
-        ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
-        : null;
-    const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath);
-    if (
-      HAS_PAGES_ROUTER &&
-      hasAppNavigationRuntime &&
-      ["pages", "document"].includes(hybridOwner ?? "")
-    ) {
-      if (replace) {
+    // Next.js throws from the navigator inside the click handler, so the
+    // gate above runs before anything yields; what may wait on a module
+    // load runs after it, as a promise the caller can await.
+    const completeClickNavigation = async (): Promise<void> => {
+      // Hybrid ownership check: when the App Router runtime is installed and
+      // the target URL is owned by the Pages Router, soft-navigating with RSC
+      // would either (a) hit the App catch-all, or (b) bounce off
+      // `renderPagesFallback` returning null for RSC requests. Either way the
+      // user lands on the wrong route. Pages only renders HTML documents or
+      // `_next/data` JSON, so the only correct path is a document navigation.
+      //
+      // We compare ownership here, not in `navigateClientSide`, because the
+      // document navigation is committed synchronously by the browser — there
+      // is no RSC stream to suspend on, so the soft-navigation bookkeeping
+      // (`setPending`, `setLinkForCurrentNavigation`) would be a no-op at best
+      // and a stale `useLinkStatus` indicator at worst.
+      const hybridOwnerModule =
+        HAS_PAGES_ROUTER && hasAppNavigationRuntime
+          ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
+          : null;
+      const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath);
+      if (
+        HAS_PAGES_ROUTER &&
+        hasAppNavigationRuntime &&
+        ["pages", "document"].includes(hybridOwner ?? "")
+      ) {
+        if (replace) {
+          window.location.replace(absoluteFullHref);
+        } else {
+          window.location.assign(absoluteFullHref);
+        }
+        return;
+      }
+
+      // App Router: delegate to navigateClientSide which handles scroll save,
+      // hash-only changes, RSC fetch, and two-phase URL commit.
+      if (hasAppNavigationRuntime) {
+        const { navigateClientSide } = loadedNavigationModule ?? (await loadNavigationModule());
+        // Like Next.js in development with Cache Components, warn when a link
+        // that asks for more than the shell navigates to a route without
+        // Partial Prefetching: its prefetch is a legacy full one, with the
+        // route's dynamic data. It fires at navigation rather than prefetch
+        // time, so a page full of such links isn't one warning per link, and
+        // dev doesn't prefetch anyway (vercel/next.js#94672). A segment's
+        // `instant = false` opts the route out of the warning.
+        if (
+          process.env.NODE_ENV !== "production" &&
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          (prefetchMode === "full" || prefetchMode === "navigation") &&
+          readAppRoutePartialPrefetching(navigateHref) === false &&
+          !hasAppRouteInstantFalse(navigateHref)
+        ) {
+          console.error(
+            createLinkPrefetchPartialError(new URL(navigateHref, window.location.href).pathname),
+          );
+        }
+        const setter = setPendingRef.current;
+        // Register this link as the one driving the current navigation. This
+        // resets any previously-pending link (e.g. a different link clicked
+        // moments earlier) so only the last-clicked link shows a pending state.
+        if (setter) setLinkForCurrentNavigation(setter);
+        setPending(true);
+        React.startTransition(() => {
+          // Next.js adds the types inside the navigation's transition.
+          addNavigationTransitionTypes(clickTransitionTypes);
+          void navigateClientSide(
+            navigateHref,
+            replace ? "replace" : "push",
+            scroll,
+            false,
+            undefined,
+            clickTransitionTypes,
+            // Next.js reports the Link's prefetch prop as the transition's
+            // prefetch intent (client/app-dir/link.tsx).
+            prefetchProp === false ? "none" : prefetchProp === true ? "full" : "auto",
+          ).finally(() => {
+            setPending(false);
+            if (setter) clearLinkForCurrentNavigation(setter);
+          });
+        });
+        return;
+      } else if (HAS_PAGES_ROUTER) {
+        // Next.js only consumes onRouterTransitionStart in the App Router.
+        // Pages Router still executes instrumentation-client side effects
+        // during startup, but it does not invoke the named export on navigation.
+        // Pages Router: use the Router singleton
+        const Router = window.next?.appDir === true ? undefined : window.next?.router;
+        const pagesRouter = Router && "reload" in Router ? Router : undefined;
+        await navigatePagesRouterLinkWithFallback({
+          router: pagesRouter,
+          loadRouter: async () => (await import("next/router")).default,
+          navigation: {
+            href: pagesHrefForLink,
+            as: pagesAsForLink,
+            replace,
+            scroll,
+            shallow,
+            locale,
+            interpolateDynamicRoute: resolvedHref.startsWith("?"),
+          },
+          fallback: () => applyPagesNavigationFallback(absoluteFullHref, replace),
+        });
+      } else if (replace) {
         window.location.replace(absoluteFullHref);
       } else {
         window.location.assign(absoluteFullHref);
       }
-      return;
-    }
-
-    // App Router: delegate to navigateClientSide which handles scroll save,
-    // hash-only changes, RSC fetch, and two-phase URL commit.
-    if (hasAppNavigationRuntime) {
-      const { navigateClientSide } = loadedNavigationModule ?? (await loadNavigationModule());
-      // Like Next.js in development with Cache Components, warn when a link
-      // that asks for more than the shell navigates to a route without
-      // Partial Prefetching: its prefetch is a legacy full one, with the
-      // route's dynamic data. It fires at navigation rather than prefetch
-      // time, so a page full of such links isn't one warning per link, and
-      // dev doesn't prefetch anyway (vercel/next.js#94672). A segment's
-      // `instant = false` opts the route out of the warning.
-      if (
-        process.env.NODE_ENV !== "production" &&
-        String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
-        (prefetchMode === "full" || prefetchMode === "navigation") &&
-        readAppRoutePartialPrefetching(navigateHref) === false &&
-        !hasAppRouteInstantFalse(navigateHref)
-      ) {
-        console.error(
-          createLinkPrefetchPartialError(new URL(navigateHref, window.location.href).pathname),
-        );
-      }
-      const setter = setPendingRef.current;
-      // Register this link as the one driving the current navigation. This
-      // resets any previously-pending link (e.g. a different link clicked
-      // moments earlier) so only the last-clicked link shows a pending state.
-      if (setter) setLinkForCurrentNavigation(setter);
-      setPending(true);
-      React.startTransition(() => {
-        // Next.js adds the types inside the navigation's transition.
-        addNavigationTransitionTypes(clickTransitionTypes);
-        void navigateClientSide(
-          navigateHref,
-          replace ? "replace" : "push",
-          scroll,
-          false,
-          undefined,
-          clickTransitionTypes,
-          // Next.js reports the Link's prefetch prop as the transition's
-          // prefetch intent (client/app-dir/link.tsx).
-          prefetchProp === false ? "none" : prefetchProp === true ? "full" : "auto",
-        ).finally(() => {
-          setPending(false);
-          if (setter) clearLinkForCurrentNavigation(setter);
-        });
-      });
-      return;
-    } else if (HAS_PAGES_ROUTER) {
-      // Next.js only consumes onRouterTransitionStart in the App Router.
-      // Pages Router still executes instrumentation-client side effects
-      // during startup, but it does not invoke the named export on navigation.
-      // Pages Router: use the Router singleton
-      const Router = window.next?.appDir === true ? undefined : window.next?.router;
-      const pagesRouter = Router && "reload" in Router ? Router : undefined;
-      await navigatePagesRouterLinkWithFallback({
-        router: pagesRouter,
-        loadRouter: async () => (await import("next/router")).default,
-        navigation: {
-          href: pagesHrefForLink,
-          as: pagesAsForLink,
-          replace,
-          scroll,
-          shallow,
-          locale,
-          interpolateDynamicRoute: resolvedHref.startsWith("?"),
-        },
-        fallback: () => applyPagesNavigationFallback(absoluteFullHref, replace),
-      });
-    } else if (replace) {
-      window.location.replace(absoluteFullHref);
-    } else {
-      window.location.assign(absoluteFullHref);
-    }
+    };
+    return completeClickNavigation();
   };
 
   const linkStatusValue = React.useMemo(() => ({ pending }), [pending]);

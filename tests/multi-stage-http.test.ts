@@ -463,7 +463,10 @@ describe("generic HTTP multi-stage transport", () => {
     ]);
   });
 
-  it("resolves config header collisions with response-stage Route Handlers by runtime", async () => {
+  // The Node side is an App Route Handler; the edge side is a Pages API route,
+  // since Cache Components rejects an edge App Route Handler. Next.js sends
+  // both runtimes' responses through the same paths as here.
+  it("resolves config header collisions with response-stage handlers by runtime", async () => {
     const results = [];
     for (const pathname of ["/api/config-header-collision", "/api/config-header-collision/edge"]) {
       const res = await fetch(`${requestServer.origin}${pathname}`);

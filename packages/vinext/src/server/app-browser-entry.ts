@@ -275,6 +275,7 @@ import {
   getOptimisticPrefetchSourceKey,
   isOptimisticRoutePredictionMismatch,
   getOptimisticRouteTemplateKey,
+  predictSegmentCacheRouteEntry,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
   settleOptimisticRouteRows,
@@ -3305,15 +3306,42 @@ function bootstrapHydration(
         // partial assembly is read straight from the segment cache, as
         // Next.js's navigation reads cached segments (design §4.4). A client
         // rewrite's target isn't the URL the segments key on.
+        // Without the URL's own route entry, one learned for another URL of
+        // the same route stands in, as Next.js's optimistic routing predicts
+        // a known route; the page's render then proves it or retires the route.
+        const segmentCachePrediction: { current: { epoch: number; routeId: string } | null } = {
+          current: null,
+        };
         const readPartialSegmentCacheShell = (): CachedRscResponse | null => {
           if (additionalPrefetchRscUrls.length > 0) return null;
+          const manifest = routeManifest;
           const assembled = assembleSegmentCacheNavigation(
             currentHref,
             requestInterceptionContext,
+            undefined,
+            undefined,
+            manifest === null
+              ? undefined
+              : (key) => {
+                  const predicted = predictSegmentCacheRouteEntry({
+                    basePath: __basePath,
+                    isRetired: (routeId) => optimisticRouteTemplates.isRetired(routeId),
+                    key,
+                    routeManifest: manifest,
+                  });
+                  segmentCachePrediction.current =
+                    predicted === null
+                      ? null
+                      : {
+                          epoch: optimisticRouteTemplates.getRetirementEpoch(),
+                          routeId: predicted.routeId,
+                        };
+                  return predicted?.entry ?? null;
+                },
           );
-          return assembled !== null && !assembled.complete
-            ? createSegmentCacheSnapshotFields(assembled, rscUrl)
-            : null;
+          if (assembled === null || assembled.complete) return null;
+          if (!assembled.predicted) segmentCachePrediction.current = null;
+          return createSegmentCacheSnapshotFields(assembled, rscUrl);
         };
         const staticShell: CachedRscResponse | null =
           !navResponse && navigationKind === "navigate" && !shouldBypassNavigationCache
@@ -3328,6 +3356,7 @@ function bootstrapHydration(
           staticShell !== null && isRscResponseCompatible(staticShell.compatibilityIdHeader);
         if (committedStaticShell) {
           detachedNavigationCommits = true;
+          if (segmentCachePrediction.current !== null) prediction = segmentCachePrediction.current;
           const staticShellParams =
             parseEncodedJsonHeader<Record<string, string | string[]>>(staticShell.paramsHeader) ??
             {};

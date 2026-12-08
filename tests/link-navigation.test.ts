@@ -1013,6 +1013,8 @@ describe("Link onNavigate prop", () => {
       currentTarget: { hasAttribute(name: string): boolean; target: string };
     }>;
     locationOverrides?: Record<string, unknown>;
+    /** Calls the anchor's onClick; the default awaits what it returns. */
+    invokeClick?: (handler: (event: unknown) => unknown, event: unknown) => unknown;
   }) {
     vi.resetModules();
 
@@ -1079,7 +1081,10 @@ describe("Link onNavigate prop", () => {
       ...args.clickEvent,
     };
 
-    await onClickHandler(clickEvent);
+    await (args.invokeClick ?? ((handler, event) => handler(event)))(
+      onClickHandler as (event: unknown) => unknown,
+      clickEvent,
+    );
 
     return {
       clickEvent,
@@ -1091,6 +1096,41 @@ describe("Link onNavigate prop", () => {
       replaceState,
     };
   }
+
+  // Ported from Next.js: with `experimental.concurrentRouterQueue`, the
+  // navigator's stub throws inside the click handler (client/app-dir/link.tsx
+  // calls navigate() synchronously), not as an unhandled rejection.
+  it("throws the router queue gate synchronously from the click handler", async () => {
+    const gateError = new Error("concurrent router queue");
+    vi.doMock("../packages/vinext/src/shims/internal/app-router-queue.js", () => ({
+      callServerThroughRouterQueue: <T,>(run: () => Promise<T>) => run(),
+      enterNavigatorOperation: () => {
+        throw gateError;
+      },
+    }));
+    let thrownSynchronously: unknown = null;
+    let returned: unknown;
+    try {
+      const result = await renderLinkAndClick({
+        href: "/subpage",
+        clickEvent: {},
+        invokeClick: (handler, event) => {
+          try {
+            returned = handler(event);
+          } catch (error) {
+            thrownSynchronously = error;
+          }
+        },
+      });
+      expect(thrownSynchronously).toBe(gateError);
+      expect(returned).toBeUndefined();
+      // preventDefault runs before the gate, as in Next.js.
+      expect(result.clickEvent.defaultPrevented).toBe(true);
+      expect(result.navigate).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("../packages/vinext/src/shims/internal/app-router-queue.js");
+    }
+  });
 
   it("fires onClick and onNavigate for an internal click", async () => {
     const onClick = vi.fn();

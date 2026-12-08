@@ -360,6 +360,8 @@ import {
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createWebpackLoadersPlugin } from "./plugins/webpack-loaders.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createSwcPluginsPlugin } from "./plugins/swc-plugins.js";
+import { resolveVinextPackageRoot } from "./utils/vinext-root.js";
 import { createEmotionMdxPlugin, createEmotionPlugin } from "./plugins/emotion.js";
 import { createNextSwcLoader } from "./plugins/next-swc.js";
 import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-css.js";
@@ -419,6 +421,7 @@ import {
 import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
 import { createNitroRequiredExternalsPlugin } from "./plugins/nitro-required-externals.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
+import { createExternalNextShimsPlugin } from "./plugins/external-next-shims.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
 // oxlint-disable-next-line vinext-local/prefer-import-alias
@@ -3369,6 +3372,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
     // A `type: "asset"` module's file is emitted like a static image import's.
     onAsset: (id, file) => staticImageImportsByModule.set(id, new Set([file])),
+    getEmptyAliases: () => nextConfig?.emptyAliases ?? [],
   });
 
   const mdxProxyPlugin: Plugin = {
@@ -3871,6 +3875,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // through Next.js's SWC transform once, with both transforms.
     createEmotionPlugin(emotionPluginOptions),
     createStyledJsxPlugin(earlyBaseDir, { loader: nextSwcLoader }),
+    // `experimental.swcPlugins` after emotion and styled-jsx, which compile
+    // the modules they own first; SWC's automatic runtime honours the
+    // `@jsxImportSource` pragma the emotion plugin leaves on the others.
+    createSwcPluginsPlugin({
+      loader: nextSwcLoader,
+      getSwcPlugins: () => nextConfig?.swcPlugins ?? [],
+      getTranspilePackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+      // Next.js's JSX runtime: `@emotion/react` outside the RSC layer when
+      // `compiler.emotion` is on (build/swc/options.ts:156-160).
+      getImportSource: (environmentName) =>
+        nextConfig?.emotion && environmentName !== "rsc" ? "@emotion/react" : undefined,
+      vinextPackageRoot: resolveVinextPackageRoot(),
+    }),
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,
@@ -11259,6 +11276,19 @@ export const loadServerActionClient = ${
     createTransitiveExternalsPlugin({
       getRoot: () => root,
       getExternalPackages: () => resolvedServerExternalPackages,
+    }),
+    // A server external's `next/*` imports reach vinext's shims, not the
+    // `next` package: Node's resolution hooks, registered by each Node server
+    // entry and by the prod server. Workers have no native externals.
+    createExternalNextShimsPlugin({
+      getRoot: () => root,
+      getExternalPackages: () => nextConfig?.serverExternalPackages ?? [],
+      getShimSpecifiers: () => [...Object.keys(nextShimMap), ..._reactServerShims.keys()],
+      isWorkerRuntime: () =>
+        hasCloudflarePlugin || (hasNitroPlugin && nitroHostRuntime === "worker"),
+      entryIds: [RESOLVED_SERVER_ENTRY, RESOLVED_RSC_ENTRY, RESOLVED_APP_SSR_ENTRY],
+      getPagesDir: () => (hasPagesDir ? pagesDir : null),
+      runtimeModule: resolveRuntimeEntryModule("external-next-shims"),
     }),
     // Write image config JSON for the App Router production server.
     // The App Router RSC entry doesn't export vinextConfig (that's a Pages

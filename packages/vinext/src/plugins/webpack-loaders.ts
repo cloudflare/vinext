@@ -18,7 +18,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
-import { transformWithOxc, type Environment, type Plugin, type Rollup } from "vite";
+import {
+  transformWithOxc,
+  type Alias,
+  type Environment,
+  type Plugin,
+  type Rollup,
+} from "vite";
 import type { TurbopackRule } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { escapeRegExp } from "../utils/regex.js";
@@ -28,7 +34,10 @@ import {
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
 } from "./ast-utils.js";
-import { createLoaderRunner } from "./webpack-loader-runner.js";
+import { createEmptyAliasPlugin } from "./empty-alias.js";
+import { createWasmModuleImportPlugin } from "./wasm-module-import.js";
+import { createImportModuleEvaluator } from "./webpack-import-module.js";
+import { createLoaderRunner, type ImportModuleEvaluator } from "./webpack-loader-runner.js";
 import { matchWebpackRules, webpackRulesUseIssuer } from "./webpack-module-rules.js";
 
 /** The `webpack()` callback's `module.rules`, from the client and server probes. */
@@ -147,9 +156,56 @@ export function createWebpackLoadersPlugin(options: {
   getTranspiledPackages: () => readonly string[];
   /** Registers a `type: "asset"` module's file for the client build to emit. */
   onAsset: (id: string, file: string) => void;
+  /**
+   * Aliases set to `false` (`turbopack.resolveAlias`), for the modules a
+   * loader's `this.importModule` runs.
+   */
+  getEmptyAliases: () => readonly string[];
 }): Plugin & { api: WebpackLoadersApi } {
   // Modules a rule turned into another module type, by environment and id.
   const retypedModules = new Set<string>();
+  // `this.importModule` evaluates its request with the same rules (Turbopack
+  // runs it in the Node.js evaluation context with the project's module
+  // options; webpack in a child compilation of the server compiler). The
+  // evaluated modules' own loaders can import modules too, through the same
+  // evaluator.
+  let evaluateModule: ImportModuleEvaluator | undefined;
+  // The app's resolved aliases (next.config, tsconfig `paths`, the `next/*`
+  // shims), so the evaluated module resolves its imports like the app does.
+  let aliases: Alias[] = [];
+  const getEvaluator = (): ImportModuleEvaluator =>
+    (evaluateModule ??= createImportModuleEvaluator({
+      root: options.getRoot(),
+      getAliases: () => aliases,
+      getPlugins: () => {
+        const root = options.getRoot();
+        const turbopackRules = options.getTurbopackRules();
+        const rulePlugin =
+          turbopackRules.length > 0
+            ? createTurbopackLoadPlugin(
+                root,
+                turbopackRules,
+                options.getTranspiledPackages(),
+                new Set(),
+                // An asset module's URL is only served by the app's build.
+                () => {},
+                getEvaluator(),
+              )
+            : options.getWebpackRules().server.length > 0
+              ? createWebpackLoadPlugin(
+                  root,
+                  options.getWebpackRules().server,
+                  new Set(),
+                  getEvaluator(),
+                )
+              : null;
+        return [
+          ...(rulePlugin ? [rulePlugin] : []),
+          createWasmModuleImportPlugin(),
+          createEmptyAliasPlugin(options.getEmptyAliases),
+        ];
+      },
+    }));
   const webpackRulesFor = (environment: { config: { consumer: string } }) => {
     const rules = options.getWebpackRules();
     return environment.config.consumer === "client" ? rules.client : rules.server;
@@ -165,6 +221,9 @@ export function createWebpackLoadersPlugin(options: {
   return {
     name: "vinext:webpack-loaders",
     enforce: "pre",
+    configResolved(config) {
+      aliases = config.resolve.alias;
+    },
     api: {
       retypedModule: (environment, id) =>
         retypedModules.size > 0 && retypedModules.has(`${environment.name}\0${id}`),
@@ -204,11 +263,17 @@ export function createWebpackLoadersPlugin(options: {
           options.getTranspiledPackages(),
           retypedModules,
           options.onAsset,
+          getEvaluator(),
         );
       }
       const webpackRules = webpackRulesFor(environment);
       if (webpackRules.length === 0) return false;
-      return createWebpackLoadPlugin(options.getRoot(), webpackRules, retypedModules);
+      return createWebpackLoadPlugin(
+        options.getRoot(),
+        webpackRules,
+        retypedModules,
+        getEvaluator(),
+      );
     },
   };
 }
@@ -219,6 +284,7 @@ function createTurbopackLoadPlugin(
   transpiledPackages: readonly string[],
   retypedModules: Set<string>,
   onAsset: (id: string, file: string) => void,
+  evaluateModule: ImportModuleEvaluator,
 ): Plugin {
   for (const rule of rules) {
     if (rule.type !== null && !MODULE_TYPES.includes(rule.type)) {
@@ -227,7 +293,7 @@ function createTurbopackLoadPlugin(
       );
     }
   }
-  const runner = createLoaderRunner(root);
+  const runner = createLoaderRunner(root, { evaluateModule });
   // `data:` URL imports a rule applies to, by virtual id. Only rules with a
   // `contentType` condition can tell data URLs apart, so only they need it.
   const dataUris = rules.some((rule) => conditionUsesContentType(rule.condition))
@@ -487,8 +553,9 @@ function createWebpackLoadPlugin(
   root: string,
   rules: readonly unknown[],
   retypedModules: Set<string>,
+  evaluateModule: ImportModuleEvaluator,
 ): Plugin {
-  const runner = createLoaderRunner(root);
+  const runner = createLoaderRunner(root, { evaluateModule });
   // Importers by module path, for `issuer` conditions. Only tracked when a
   // rule has one, since it needs a resolve per import.
   const importers = webpackRulesUseIssuer(rules) ? new Map<string, Set<string>>() : null;

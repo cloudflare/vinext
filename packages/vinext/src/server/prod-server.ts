@@ -166,6 +166,7 @@ import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
+import { registerExternalNextShimsFromDirs } from "./external-next-shims.js";
 
 /**
  * mtime of the build each bare (query-less) server-entry URL was first
@@ -284,6 +285,12 @@ function createServerEntryRequire(entryPath: string): ServerEntryRequire {
 
 // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
 export async function importServerEntryModule(entryPath: string): Promise<any> {
+  // Before the entry links its static imports: a server external it imports
+  // that imports `next/image` must already resolve to the shim. The build
+  // records the mapped specifiers next to each server environment's output
+  // (the App Router SSR one in ./ssr). See server/external-next-shims.ts.
+  const entryDir = path.dirname(entryPath);
+  registerExternalNextShimsFromDirs([entryDir, path.join(entryDir, "ssr")]);
   const entryRequire = createServerEntryRequire(entryPath);
   return runWithServerEntryRequire(
     entryRequire,

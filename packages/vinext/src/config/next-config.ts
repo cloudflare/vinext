@@ -595,6 +595,8 @@ export type NextConfig = {
     useOffline?: boolean;
     /** Enables `with { type: "bytes" }` on ESM imports, as Turbopack does. */
     turbopackImportTypeBytes?: boolean;
+    /** SWC Wasm plugins as `[name, options]`, run on app code (config-shared.ts:717). */
+    swcPlugins?: Array<[string, Record<string, unknown>]>;
     /**
      * Enables App Router Segment Cache prefetch inlining. When provided as an
      * object, thresholds are resolved with Next.js defaults and non-finite
@@ -761,6 +763,12 @@ export type ResolvedNextConfig = {
   useOffline: boolean;
   /** `experimental.turbopackImportTypeBytes`: `import x from "./f" with { type: "bytes" }`. */
   turbopackImportTypeBytes: boolean;
+  /**
+   * `experimental.swcPlugins`, keeping only `[name, options]` pairs as
+   * Next.js's `getBaseSWCOptions` does (`filter(Array.isArray)`,
+   * build/swc/options.ts:118). Names are resolved when the transform runs.
+   */
+  swcPlugins: Array<[string, unknown]>;
   /**
    * Resolved `experimental.prefetchInlining` config. Next.js normalizes `true`
    * and partial object config into concrete thresholds.
@@ -2609,6 +2617,7 @@ export async function resolveNextConfig(
       parallelRouteMetadata: false,
       useOffline: false,
       turbopackImportTypeBytes: false,
+      swcPlugins: [],
       prefetchInlining: normalizePrefetchInliningConfig(undefined),
       staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
       useCacheTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT * 0.9,
@@ -3170,6 +3179,11 @@ export async function resolveNextConfig(
     parallelRouteMetadata: experimental?.parallelRouteMetadata === true,
     useOffline: experimental?.useOffline === true,
     turbopackImportTypeBytes: experimental?.turbopackImportTypeBytes === true,
+    swcPlugins: Array.isArray(experimental?.swcPlugins)
+      ? experimental.swcPlugins
+          .filter((entry): entry is [string, Record<string, unknown>] => Array.isArray(entry))
+          .map(([name, options]) => [name, options] as [string, unknown])
+      : [],
     prefetchInlining,
     ...resolveUseCacheTimeouts(config, experimental),
     redirects,

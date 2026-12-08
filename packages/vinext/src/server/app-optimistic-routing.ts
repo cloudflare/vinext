@@ -204,7 +204,7 @@ export function isOptimisticRoutePredictionMismatch(options: {
 /**
  * The segment cache's route entry for `key` predicted from a cached entry of
  * another URL the manifest matches to the same route, most recently used
- * first (design §4.4), as Next.js's `readRouteCacheEntry` falls back to
+ * first, with the route it predicts (design §4.4), as Next.js's `readRouteCacheEntry` falls back to
  * `matchKnownRoute`. `predictRouteEntry` refuses a source that can't stand
  * for the target; one whose payload names another route (a rewrite) is
  * refused here too.
@@ -217,7 +217,7 @@ export function predictSegmentCacheRouteEntry(options: {
   isRetired?: (routeId: string) => boolean;
   cache?: SegmentCache;
   now?: number;
-}): RouteEntry | null {
+}): { entry: RouteEntry; routeId: string } | null {
   const { basePath, key, routeManifest } = options;
   const target = matchOptimisticRouteManifestRoute({ basePath, href: key.pathname, routeManifest });
   if (target === null || options.isRetired?.(target.route.id) === true) return null;
@@ -246,7 +246,7 @@ export function predictSegmentCacheRouteEntry(options: {
       continue;
     }
     const predicted = predictRouteEntry(source, key);
-    if (predicted !== null) return predicted;
+    if (predicted !== null) return { entry: predicted, routeId: target.route.id };
   }
   return null;
 }

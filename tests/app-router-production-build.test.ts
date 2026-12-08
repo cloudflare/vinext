@@ -638,6 +638,72 @@ export default function Page() {
     }
   }, 30000);
 
+  // Ported from test/e2e/app-dir/client-reference-side-effects: a "use client"
+  // module the page imports only for its side effects never renders, so, as
+  // with Turbopack, it never runs, even when a reference the same routes reach
+  // renders. Grouped with that reference, it ran whenever the group loaded.
+  it("keeps a side-effect-only client module out of the group of a rendered reference", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-group-side-effect-only-"));
+
+    try {
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(tmpDir, "node_modules"),
+        "junction",
+      );
+      fs.mkdirSync(path.join(tmpDir, "app"));
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "layout.tsx"),
+        `export default function Root({ children }: { children: React.ReactNode }) {
+  return <html><body>{children}</body></html>;
+}
+`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "side-effect-only.ts"),
+        `"use client";\nif (typeof window !== "undefined") (window as any).SIDE_EFFECT_ONLY_MARKER = true;\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "a.tsx"),
+        `"use client";\nexport function A() { return <p>A_MARKER</p>; }\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "b.tsx"),
+        `"use client";\nexport function B() { return <p>B_MARKER</p>; }\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "page.tsx"),
+        `import "./side-effect-only";
+import { A } from "./a";
+import { B } from "./b";
+export default function Page() {
+  return <main><A /><B /></main>;
+}
+`,
+      );
+
+      const builder = await createBuilder({
+        root: tmpDir,
+        configFile: false,
+        plugins: [vinext({ appDir: tmpDir })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const group = clientChunkFileByName(path.join(tmpDir, "dist", "client"), (name) =>
+        name.includes("client-reference-group"),
+      );
+      // The rendered references still share their group.
+      expect(group).toBeDefined();
+      const groupSource = fs.readFileSync(group!, "utf-8");
+      expect(groupSource).toContain("A_MARKER");
+      expect(groupSource).toContain("B_MARKER");
+      expect(groupSource).not.toContain("SIDE_EFFECT_ONLY_MARKER");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30000);
+
   it("charges only the barrel re-exports a client reference imports when sideEffects lists files", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-group-barrel-side-effects-"));
 

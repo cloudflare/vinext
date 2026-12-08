@@ -143,6 +143,12 @@ export function nextSwcTransformOptions(options: {
   importSource?: string;
   /** Resolved `compiler.emotion` options (see `resolveEmotionSwcOptions`). */
   emotion?: Record<string, unknown> | null;
+  /**
+   * Resolved `experimental.swcPlugins` (see `resolveSwcPlugins` in
+   * plugins/swc-plugins.ts), passed as `jsc.experimental.plugins` like
+   * Next.js's `getBaseSWCOptions` (build/swc/options.ts:118-139).
+   */
+  plugins?: Array<[string, unknown]>;
 }): Record<string, unknown> {
   const filename = stripViteModuleQuery(options.id);
   const { compilerOptions } = options;
@@ -159,6 +165,12 @@ export function nextSwcTransformOptions(options: {
     // for server compiles; vinext's own strip-server-exports plugin already
     // owns client-side stripping.
     disableNextSsg: true,
+    // SWC hands Wasm plugins this as their `Env` context. SWC defaults it to
+    // NODE_ENV, which `next dev`/`next build` set; vinext states it, since a
+    // build can run in a process whose NODE_ENV says otherwise.
+    ...(options.plugins?.length
+      ? { envName: options.development ? "development" : "production" }
+      : {}),
     jsc: {
       // SWC lowers syntax to ES5 by default. Next.js compiles for its browser
       // and Node.js targets; here Vite's `build.target` lowers syntax after.
@@ -166,7 +178,10 @@ export function nextSwcTransformOptions(options: {
       parser: swcParserOptions(filename, decorators),
       // Next.js keeps import attributes too (`getBaseSWCOptions`), but emits
       // them as `assert`, which Node.js 22 no longer parses; keep `with`.
-      experimental: { keepImportAttributes: true },
+      experimental: {
+        keepImportAttributes: true,
+        ...(options.plugins?.length ? { plugins: options.plugins } : {}),
+      },
       transform: {
         legacyDecorator: decorators,
         decoratorMetadata: Boolean(compilerOptions.emitDecoratorMetadata),

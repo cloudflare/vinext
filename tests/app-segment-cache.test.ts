@@ -23,6 +23,7 @@ import {
 import {
   assembleFromSegmentCache,
   createParamValueRebind,
+  createRouteIdRename,
   rebindParamValues,
   resolveRoleElementId,
 } from "../packages/vinext/src/shims/internal/app-segment-assemble.js";
@@ -39,6 +40,8 @@ import {
 } from "../packages/vinext/src/shims/internal/app-segment-fetch.js";
 import { writeCommittedRouteTreeToHistory } from "../packages/vinext/src/shims/internal/app-history-route-tree.js";
 import { getStaticExportSegmentOutputPath } from "../packages/vinext/src/utils/prerender-output-paths.js";
+import { predictRouteEntry } from "../packages/vinext/src/shims/internal/app-segment-navigation.js";
+import { APP_ROUTE_HEAD_ID_PREFIX } from "../packages/vinext/src/server/app-elements.js";
 import {
   PREFETCH_HINT_IS_CLOSED_PARAM,
   PREFETCH_HINT_SUBTREE_HAS_CLOSED_PARAMS,
@@ -746,5 +749,90 @@ describe("ShouldAttemptStaticShell from the route tree", () => {
       getSegmentCache(),
     );
     expect(resolveAutoAppRoutePrefetch("/shop/b").prefetchesAtRuntime).toBeUndefined();
+  });
+});
+
+// Ported in spirit from Next.js's optimistic routing (segment-cache/
+// optimistic-routes.ts, matchKnownRoute and reifyRouteTree): a known route's
+// entry stands for another URL of the route, with the target's ids and values.
+describe("predicted route entries (optimistic routing)", () => {
+  const SOURCE_ROUTE_ID = "route:/acme/web";
+
+  function sourceEntry(overrides: Partial<RouteEntry> = {}, tree = teamTree): RouteEntry {
+    return routeEntry(
+      {
+        key: { nextUrl: null, pathname: "/acme/web", search: "" },
+        skeleton: {
+          __route: SOURCE_ROUTE_ID,
+          __layoutIds: ["layout:/$d$teamSlug"],
+          [SOURCE_ROUTE_ID]: createElement("div", {
+            id: "page:/acme/web",
+            segmentMap: { children: ["acme", "web"] },
+          }),
+          [`${APP_ROUTE_HEAD_ID_PREFIX}${SOURCE_ROUTE_ID}`]: null,
+        } as never,
+        ...overrides,
+      },
+      tree,
+    );
+  }
+
+  it("renames the concrete ids a skeleton names after its route id", () => {
+    const rename = createRouteIdRename("route:/a", "route:/b")!;
+    expect(rename("route:/a")).toBe("route:/b");
+    expect(rename("page:/a")).toBe("page:/b");
+    expect(rename(`${APP_ROUTE_HEAD_ID_PREFIX}route:/a`)).toBe(`${APP_ROUTE_HEAD_ID_PREFIX}route:/b`);
+    expect(rename("__vinext_route_fallback:404:page:route:/a")).toBe(
+      "__vinext_route_fallback:404:page:route:/b",
+    );
+    expect(rename("layout:/$d$teamSlug")).toBe("layout:/$d$teamSlug");
+    expect(rename("route:/ab")).toBe("route:/ab");
+    expect(createRouteIdRename("route:/a", "route:/a")).toBeNull();
+  });
+
+  it("predicts the target's entry with its ids and param values", () => {
+    const predicted = predictRouteEntry(sourceEntry(), {
+      nextUrl: null,
+      pathname: "/globex/web",
+      search: "",
+    });
+    expect(predicted?.key).toEqual({ nextUrl: null, pathname: "/globex/web", search: "" });
+    expect(predicted?.tree).toBe(teamTree);
+    const skeleton = predicted?.skeleton as Record<string, unknown>;
+    expect(skeleton.__route).toBe("route:/globex/web");
+    expect(skeleton.__layoutIds).toEqual(["layout:/$d$teamSlug"]);
+    expect(skeleton[SOURCE_ROUTE_ID]).toBeUndefined();
+    expect(`${APP_ROUTE_HEAD_ID_PREFIX}route:/globex/web` in skeleton).toBe(true);
+    const routeElement = skeleton["route:/globex/web"];
+    expect(isValidElement(routeElement)).toBe(true);
+    const props = (routeElement as { props: Record<string, unknown> }).props;
+    expect(props.id).toBe("page:/globex/web");
+    expect(props.segmentMap).toEqual({ children: ["globex", "web"] });
+  });
+
+  it("refuses a source whose closed param differs, an intercepted one and a rewritten one", () => {
+    const closedTree = node("", {
+      children: node(
+        "teamSlug",
+        { children: node("project", { children: node("__PAGE__") }, { type: "d" }) },
+        { type: "d" },
+        PREFETCH_HINT_IS_CLOSED_PARAM,
+      ),
+    });
+    const target = { nextUrl: null, pathname: "/globex/web", search: "" };
+    expect(predictRouteEntry(sourceEntry({}, closedTree), target)).toBeNull();
+    // The closed param agrees, so only the open one changes.
+    expect(
+      predictRouteEntry(sourceEntry({}, closedTree), { ...target, pathname: "/acme/api" }),
+    ).not.toBeNull();
+    expect(predictRouteEntry(sourceEntry({ couldBeIntercepted: true }), target)).toBeNull();
+    expect(predictRouteEntry(sourceEntry(), { ...target, nextUrl: "/feed" })).toBeNull();
+    // Middleware rewrote the source to another URL's render.
+    expect(
+      predictRouteEntry(
+        sourceEntry({ skeleton: { __route: "route:/elsewhere" } as never }),
+        target,
+      ),
+    ).toBeNull();
   });
 });
