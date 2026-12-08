@@ -59,7 +59,7 @@ import {
   getRequestContext,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import { isDraftModeEnabled, markDynamicUsage, peekDynamicUsage } from "./headers.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellRequestDataSuspensePromise,
@@ -85,6 +85,7 @@ import {
   recordRouteCacheabilityProbeBailout,
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { UseCacheTimeoutError } from "./internal/use-cache-errors.js";
 import {
   makeHangingPromise,
   suppressHangingPromiseAbortRejections,
@@ -368,17 +369,23 @@ function uint8ToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
 async function serializeCacheResult<TResult>(
   result: PromiseLike<TResult>,
   rsc: RscModule,
+  fillSignal?: AbortSignal,
 ): Promise<SerializedCacheResult<TResult>> {
   let serializationError: { value: unknown } | undefined;
+  // A fallback shell aborts its renders once caches are ready. A lazy
+  // component here can still be suspended on fallback params, and Flight
+  // re-pings a rejected suspension forever unless this render aborts too.
+  // A stalled fill aborts it as well (see `runCachedFunctionWithContext`).
+  const shellSignal = getPprFallbackShellState()?.reactAbortController.signal;
   const stream = rsc.renderToReadableStream(result, {
     onError(error) {
       serializationError ??= { value: error };
       return undefined;
     },
-    // A fallback shell aborts its renders once caches are ready. A lazy
-    // component here can still be suspended on fallback params, and Flight
-    // re-pings a rejected suspension forever unless this render aborts too.
-    signal: getPprFallbackShellState()?.reactAbortController.signal,
+    signal:
+      shellSignal && fillSignal
+        ? AbortSignal.any([shellSignal, fillSignal])
+        : (shellSignal ?? fillSignal),
   });
   const [returnStream, savedStream] = stream.tee();
 
@@ -1068,7 +1075,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             callFn,
             callArgs,
             cacheVariant,
-            (value) => serializeCacheResult(value, rsc),
+            (value, _context, signal) => serializeCacheResult(value, rsc, signal),
             propagate ? omitFromShell : undefined,
           );
 
@@ -1440,7 +1447,13 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   const { result, ctx, isOmittedFromShell, collectedResult } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
-  >(fn, args, variant, (value) => serializeCacheResult(value, rsc), omitFromShell);
+  >(
+    fn,
+    args,
+    variant,
+    (value, _context, signal) => serializeCacheResult(value, rsc, signal),
+    omitFromShell,
+  );
   // A cache left out of a shell doesn't count toward its lifetime (see
   // `runCachedFunctionWithContext`). Otherwise, as on the shared MISS path, the
   // scope's tags, its fetches' included, reach the request.
@@ -1451,6 +1464,91 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
     cacheable: collectedResult?.cacheEntry !== null,
     serialized: collectedResult?.cacheEntry,
   };
+}
+
+type UseCacheFillTimeout = {
+  ms: number;
+  /** Built where the cache is called, like Next.js, so its stack points there. */
+  error: UseCacheTimeoutError;
+};
+
+function readTimeoutSeconds(raw: string | undefined, fallback: number): number {
+  const seconds = raw === undefined ? Number.NaN : Number(raw);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : fallback;
+}
+
+/**
+ * How long a `"use cache"` fill may stay pending before it fails with
+ * `UseCacheTimeoutError`, ported from Next.js's `getUseCacheFillTimeoutMs`
+ * (use-cache-wrapper.ts). Without it a fill that never settles (a cache
+ * awaiting request data, or a module-scoped promise) hung the request, or
+ * the whole build.
+ *
+ * - A prerender (build, ISR regeneration, fallback shell, cacheability
+ *   probe) clamps `experimental.useCacheTimeout` to 90% of
+ *   `staticPageGenerationTimeout`, as Next.js does.
+ * - A dev request uses `useCacheTimeout` as configured. Next.js skips a read
+ *   made in its staged render's Dynamic stage, a legitimate dynamic hole
+ *   (such as a cache behind `await connection()`). vinext has no stages, so
+ *   it skips a read made after the request already used dynamic data.
+ * - Production requests, like Next.js's, have no fill timeout.
+ */
+function getUseCacheFillTimeout(
+  outerWorkUnit: ReturnType<typeof workUnitAsyncStorage.getStore>,
+): UseCacheFillTimeout | null {
+  const pageTimeout = readTimeoutSeconds(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT, 60);
+  const fillTimeout = readTimeoutSeconds(process.env.__VINEXT_USE_CACHE_TIMEOUT, pageTimeout * 0.9);
+  let seconds: number;
+  let route: string | undefined;
+  if (outerWorkUnit?.type === "prerender" || outerWorkUnit?.type === "prerender-runtime") {
+    seconds = Math.min(fillTimeout, pageTimeout * 0.9);
+    route = outerWorkUnit.route;
+  } else if (
+    process.env.NODE_ENV === "development" &&
+    (outerWorkUnit === undefined || outerWorkUnit.type === "request") &&
+    isInsideUnifiedScope() &&
+    !peekDynamicUsage()
+  ) {
+    seconds = fillTimeout;
+  } else {
+    return null;
+  }
+  const error = new UseCacheTimeoutError(route);
+  if (typeof Error.captureStackTrace === "function") {
+    Error.captureStackTrace(error, runCachedFunctionWithContext);
+  }
+  return { ms: seconds * 1000, error };
+}
+
+/**
+ * Settle with `fill`, or reject with the timeout error once the fill has been
+ * pending for `timeout.ms`. The abort also stops the fill's Flight render. Like
+ * Next.js's `workStore.invalidDynamicUsageError`, the error is recorded on the
+ * request so a user `try`/`catch` around the call can't hide it.
+ */
+function raceUseCacheFillTimeout<T>(
+  fill: Promise<T>,
+  timeout: UseCacheFillTimeout,
+  abortController: AbortController,
+): Promise<T> {
+  const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (requestContext) recordInvalidDynamicUsageError(requestContext, timeout.error);
+      abortController.abort(timeout.error);
+      reject(timeout.error);
+    }, timeout.ms);
+    fill.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -1503,6 +1601,7 @@ async function runCachedFunctionWithContext<
   collectResult?: (
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
+    fillSignal?: AbortSignal,
   ) => Promise<TCollected>,
   omitFromShell?: (life: CacheLifeConfig) => boolean,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
@@ -1548,11 +1647,15 @@ async function runCachedFunctionWithContext<
 
   let collectedResult: TCollected | undefined;
   const workUnitType: "cache" | "private-cache" = variant === "private" ? "private-cache" : "cache";
+  // Only the outermost fill is timed: a stalled nested cache stalls its parent,
+  // whose timer reports it.
+  const fillTimeout = parentCtx ? null : getUseCacheFillTimeout(workUnitAsyncStorage.getStore());
+  const fillAbortController = fillTimeout ? new AbortController() : undefined;
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
   let isOmittedFromShell = false;
   try {
-    result = await workUnitAsyncStorage.run({ type: workUnitType }, () =>
+    const fill = workUnitAsyncStorage.run({ type: workUnitType }, () =>
       cacheContextStorage.run(ctx, async () => {
         if (!collectResult) return await fn(...args);
         // Like Next.js's `createLazyResult`, the function only runs once the
@@ -1568,10 +1671,14 @@ async function runCachedFunctionWithContext<
               onRejected,
             ),
         };
-        collectedResult = await collectResult(lazyValue, ctx);
+        collectedResult = await collectResult(lazyValue, ctx, fillAbortController?.signal);
         return await lazyValue;
       }),
     );
+    result =
+      fillTimeout && fillAbortController
+        ? await raceUseCacheFillTimeout(fill, fillTimeout, fillAbortController)
+        : await fill;
   } finally {
     // Sequencing invariant: this must run after `fn(...args)` settles. By
     // then every nested cache has finished and pushed its own life into

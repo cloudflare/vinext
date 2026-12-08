@@ -4107,6 +4107,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_CACHE_LIFE_PROFILES"] = JSON.stringify(
           serializeCacheLifeProfiles(nextConfig.cacheLife),
         );
+        // Seconds before a "use cache" fill is reported as stalled, and the
+        // page generation ceiling a prerender clamps it to (Next.js's
+        // `experimental.useCacheTimeout` and `staticPageGenerationTimeout`).
+        defines["process.env.__VINEXT_USE_CACHE_TIMEOUT"] = JSON.stringify(
+          String(nextConfig.useCacheTimeout),
+        );
+        defines["process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT"] = JSON.stringify(
+          String(nextConfig.staticPageGenerationTimeout),
+        );
         // Expose image remote patterns for validation in next/image shim
         defines["process.env.__VINEXT_IMAGE_REMOTE_PATTERNS"] = JSON.stringify(
           JSON.stringify(nextConfig.images?.remotePatterns ?? []),

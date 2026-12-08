@@ -2383,6 +2383,33 @@ describe("resolveNextConfig scrollRestoration", () => {
   });
 });
 
+describe("resolveNextConfig use cache timeouts (#1126)", () => {
+  it("defaults useCacheTimeout to 90% of staticPageGenerationTimeout", async () => {
+    const defaults = await resolveNextConfig({});
+    expect(defaults.staticPageGenerationTimeout).toBe(60);
+    expect(defaults.useCacheTimeout).toBe(54);
+
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: 120 });
+    expect(derived.staticPageGenerationTimeout).toBe(120);
+    expect(derived.useCacheTimeout).toBe(108);
+  });
+
+  it("reads an explicit experimental.useCacheTimeout", async () => {
+    const explicit = await resolveNextConfig({ experimental: { useCacheTimeout: 5 } });
+    expect(explicit.useCacheTimeout).toBe(5);
+    expect(explicit.staticPageGenerationTimeout).toBe(60);
+  });
+
+  it("ignores a useCacheTimeout that is not a positive number", async () => {
+    for (const useCacheTimeout of [0, -1, "5", Number.NaN] as unknown[]) {
+      const resolved = await resolveNextConfig({
+        experimental: { useCacheTimeout } as Record<string, unknown>,
+      });
+      expect(resolved.useCacheTimeout).toBe(54);
+    }
+  });
+});
+
 describe("resolveNextConfig prefetchInlining", () => {
   it("reads experimental.prefetchInlining from next.config", async () => {
     const disabled = await resolveNextConfig({});
@@ -2863,6 +2890,8 @@ describe("detectNextIntlConfig", () => {
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
+      staticPageGenerationTimeout: 60,
+      useCacheTimeout: 54,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],

@@ -426,6 +426,8 @@ export type NextConfig = {
   reactStrictMode?: boolean | null;
   /** Build output mode: 'export' for full static export, 'standalone' for single server */
   output?: "export" | "standalone";
+  /** Seconds a static page may take to generate. Next.js defaults it to 60. */
+  staticPageGenerationTimeout?: number;
   /**
    * Next.js build directory (default `.next`). vinext builds into `dist/`, so
    * the option only matters with `output: "export"`, where a custom value names
@@ -529,6 +531,11 @@ export type NextConfig = {
      * values are clamped to Number.MAX_SAFE_INTEGER.
      */
     prefetchInlining?: boolean | { maxBundleSize?: number; maxSize?: number };
+    /**
+     * Seconds before a `"use cache"` fill is considered stalled. Defaults to
+     * 90% of `staticPageGenerationTimeout`. A prerender clamps it to that.
+     */
+    useCacheTimeout?: number;
     /** Header names forwarded by Pages Router `res.revalidate()` internal requests. */
     allowedRevalidateHeaderKeys?: string[];
     [key: string]: unknown;
@@ -659,6 +666,13 @@ export type ResolvedNextConfig = {
    * and partial object config into concrete thresholds.
    */
   prefetchInlining: PrefetchInliningConfig;
+  /** Seconds a static page may take to generate (`staticPageGenerationTimeout`). */
+  staticPageGenerationTimeout: number;
+  /**
+   * Seconds before a `"use cache"` fill is considered stalled
+   * (`experimental.useCacheTimeout`, else 90% of `staticPageGenerationTimeout`).
+   */
+  useCacheTimeout: number;
   redirects: NextRedirect[];
   rewrites: {
     beforeFiles: NextRewrite[];
@@ -879,6 +893,8 @@ const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
  * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/reactMaxHeadersLength
  */
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
+// Next.js's `staticPageGenerationTimeout` default (config-shared.ts).
+const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 
 /**
  * Check whether an error indicates a CJS module was loaded in an ESM context
@@ -2109,6 +2125,30 @@ function readInstalledReactVersion(root: string): string | null {
 }
 
 /**
+ * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`
+ * (seconds) like Next.js: the page timeout defaults to 60, and the cache-fill
+ * timeout to 90% of it, which leaves the fill error room to surface first.
+ * Next.js's schema takes any number for the first and a positive number for
+ * the second; other values fall back to the defaults.
+ */
+function resolveUseCacheTimeouts(
+  config: Pick<NextConfig, "staticPageGenerationTimeout">,
+  experimental: Record<string, unknown> | undefined,
+): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
+  const pageTimeout = config.staticPageGenerationTimeout;
+  const staticPageGenerationTimeout =
+    typeof pageTimeout === "number" && Number.isFinite(pageTimeout)
+      ? pageTimeout
+      : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  const fillTimeout = experimental?.useCacheTimeout;
+  const useCacheTimeout =
+    typeof fillTimeout === "number" && Number.isFinite(fillTimeout) && fillTimeout > 0
+      ? fillTimeout
+      : staticPageGenerationTimeout * 0.9;
+  return { staticPageGenerationTimeout, useCacheTimeout };
+}
+
+/**
  * Next.js resolves strict route matching from two settings
  * (server/config.ts): it is on unless `deprecated.looseRouteMatching` is
  * `true`, and the legacy implicit `children` slot
@@ -2164,6 +2204,8 @@ export async function resolveNextConfig(
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
+      staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+      useCacheTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT * 0.9,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
@@ -2637,6 +2679,7 @@ export async function resolveNextConfig(
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
+    ...resolveUseCacheTimeouts(config, experimental),
     redirects,
     rewrites,
     headers,

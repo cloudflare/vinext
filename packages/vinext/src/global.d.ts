@@ -444,6 +444,16 @@ declare global {
       __VINEXT_CACHE_LIFE_PROFILES?: string;
 
       /**
+       * Seconds before a `"use cache"` fill is reported as stalled:
+       * `experimental.useCacheTimeout`, else 90% of
+       * `staticPageGenerationTimeout`.
+       */
+      __VINEXT_USE_CACHE_TIMEOUT?: string;
+
+      /** `next.config.js` → `staticPageGenerationTimeout` in seconds (default 60). */
+      __VINEXT_STATIC_PAGE_GENERATION_TIMEOUT?: string;
+
+      /**
        * JSON-encoded array of `RemotePattern` objects from
        * `next.config.js` → `images.remotePatterns`.
        */
