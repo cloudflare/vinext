@@ -78,15 +78,14 @@ describe("Next.js compat: server action redirect targets run middleware", () => 
     expect(text).toBe("");
   });
 
-  // Route matching that decodes resolves /adm%69n to the /admin page, but
-  // middleware and a real navigation both see /adm%69n. Rendering the decoded
-  // route inline would serve a page neither of them reached.
+  // `%69` is an unreserved `i`, canonicalized at the request boundary, so
+  // middleware sees /adm%69n as /admin and blocks it like the literal target.
   it("does not render a percent-encoded alias of the blocked target", async () => {
     const { res, text } = await postAction(baseUrl, ENCODED_ACTION_ID);
 
     expect(res.headers.get("x-action-redirect")).toBe("/adm%69n");
-    expect(res.headers.get("content-type")).toContain("text/x-component");
     expect(text).not.toContain("Protected admin content");
-    expect(text).toContain("404 - Page Not Found");
+    expect(res.headers.get("content-type")).toBeNull();
+    expect(text).toBe("");
   });
 });

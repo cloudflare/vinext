@@ -34,6 +34,7 @@ import {
   staticFileCacheControl,
 } from "./static-file-cache.js";
 import { signalFromNodeResponse } from "./node-response-signal.js";
+import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
@@ -1346,7 +1347,9 @@ function nodeToWebRequest(
     headers.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
   }
 
-  const method = req.method ?? "GET";
+  // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in that
+  // route handler dispatch answers with 405.
+  const method = toFetchRequestMethod(req.method) ?? "GET";
   const hasBody = method !== "GET" && method !== "HEAD";
 
   const init: RequestInit & { duplex?: string } = {
@@ -2797,7 +2800,9 @@ async function createPagesRouterRequestHandler(
         ) {
           return null;
         }
-        const sourceRequestPathname = normalizePath(rawSourcePathname);
+        // Canonicalized like a direct request, so the pipeline's middleware and
+        // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+        const sourceRequestPathname = normalizePath(canonicalizeRequestPathname(rawSourcePathname));
         const sourceHadBasePath = !basePath || hasBasePath(sourceRequestPathname, basePath);
         const strippedSourcePathname = stripBasePath(sourceRequestPathname, basePath);
         if (isNextDataPathname(strippedSourcePathname)) return null;

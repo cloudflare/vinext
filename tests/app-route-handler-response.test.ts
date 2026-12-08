@@ -369,6 +369,28 @@ describe("app route handler response helpers", () => {
     await expect(result.text()).resolves.toBe("");
   });
 
+  it("cancels the GET body it drops for an auto-implemented HEAD", () => {
+    // Auto-HEAD runs GET, so the handler's stream producer has already
+    // started. Dropping the body without cancelling it leaves the producer
+    // running (and queueing) after the HEAD response has completed.
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(16).fill(65));
+      },
+      cancel,
+    });
+
+    const result = finalizeRouteHandlerResponse(new Response(body), {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: true,
+    });
+
+    expect(result.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it("drops a returned response's framing headers", async () => {
     // Node's fetch() decodes a gzip body but keeps the upstream framing headers.
     const response = new Response("decoded body", {

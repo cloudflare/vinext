@@ -49,8 +49,9 @@ function cloudflareNextIntlProject(useCase: string, port: number) {
  * When PLAYWRIGHT_PROJECT is set
  * (e.g. in CI matrix jobs), only that project and its server are configured,
  * so each CI runner only starts the one server it needs.
- * Specs matched by isolatedTestMatch run in a separate `<name>-isolated`
- * project after the rest of the project finishes, whether it passed or not.
+ * Specs matched by isolatedTestMatch run one at a time in a separate
+ * `<name>-isolated` project after the rest of the project finishes, whether it
+ * passed or not.
  */
 const projectServers = {
   "pages-router": {
@@ -84,7 +85,13 @@ const projectServers = {
     testMatch: ["**/app-router/**/*.spec.ts", "**/og-image.spec.ts"],
     // Each write to a server component broadcasts rsc:update, and every open
     // page refetches its route, so this spec must not run alongside others.
-    isolatedTestMatch: ["**/app-router/hmr-suspense-scroll.spec.ts"],
+    // The view transition types spec records every view transition its page
+    // starts, so a refetch triggered by another spec's write adds an untyped
+    // one and fails it.
+    isolatedTestMatch: [
+      "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/view-transition-types.spec.ts",
+    ],
     testIgnore: [
       appRouterBrowserSpecificTests,
       "**/app-router/nextjs-compat/client-cache.spec.ts",
@@ -893,6 +900,8 @@ export default defineConfig({
         name: isolatedName,
         testDir: p.testDir,
         testMatch: isolatedTestMatch,
+        // An isolated spec may write files that the others would see.
+        workers: 1,
         ...("use" in p ? { use: p.use } : {}),
       },
     ];

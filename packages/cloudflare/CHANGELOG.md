@@ -1,5 +1,15 @@
 # @vinext/cloudflare
 
+## 1.5.1
+
+### Bug Fixes
+
+#### Cloudflare
+
+- expire a Response Store data entry a newer build can't replay (#5003)
+- send Workers Cache MISS bodies from the cached entrypoint without reading them in JS (#4995)
+- send cached response bodies without reading them in JS (#4976)
+
 ## 1.5.0
 
 ### Features
