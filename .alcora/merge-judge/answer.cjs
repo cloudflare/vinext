@@ -56,6 +56,9 @@ const oneLine = (text, n) =>
     .slice(0, n)
     .replace(/@(?=[A-Za-z0-9])/g, "@\u2060");
 
+/** An id as words: `parity_gap_left` is "parity gap left". */
+const words = (id) => id.replaceAll("_", " ");
+
 /** The answer as the step's outputs: every value one the questions know, or the one that sends the fix to a person. */
 function normalize(answer) {
   const concerns = [];
@@ -107,7 +110,8 @@ function normalize(answer) {
     report: [
       report.replace(/@(?=[A-Za-z0-9])/g, "@\u2060") || "_The judge wrote no report._",
       "",
-      `_Kind \`${kind}\`, scope \`${scope}\`, ${answer.tested === true ? "tested" : "not tested"}, ${answer.next_reference === true ? "Next.js reference shown" : "no Next.js reference"}, ${concerns.length} concern(s)${concerns.length ? ` (${[...new Set(concerns.map((c) => `\`${c.id}\``))].join(", ")})` : ""}, confidence \`${confidence}\`. Judged by an AI agent from untrusted pull requests, so it may be wrong._`,
+      // Plain words, no italics or ids: an underscore in one can start emphasis in a renderer.
+      `Kind: ${words(kind)}. Scope: ${scope}. ${answer.tested === true ? "Tested" : "Not tested"}. ${answer.next_reference === true ? "Next.js reference shown" : "No Next.js reference"}. ${concerns.length} concern(s)${concerns.length ? `: ${[...new Set(concerns.map((c) => words(c.id)))].join(", ")}` : ""}. Confidence: ${confidence}. Judged by an AI agent from untrusted pull requests, so it may be wrong.`,
     ].join("\n"),
   };
 }

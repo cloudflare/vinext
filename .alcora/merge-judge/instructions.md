@@ -165,11 +165,14 @@ comment you can point to, isn't one: say so in the report instead.
 
 ## 5. Confidence
 
+Confidence is how well you could read the change, not how well it is
+proved. A gap in its proof, such as a path its tests don't reach, is
+`tested` or `parity_gap_left`, which the workflow asks about on their own.
+
 - `high`: you read the whole change and everything it touches that matters,
   and each answer above has evidence.
-- `medium`: one answer rests on something you couldn't check that the
-  passing checks don't cover either. A dependency you couldn't read, when a
-  passing test uses it, isn't that.
+- `medium`: one answer is a judgement call that could go either way on the
+  evidence you have.
 - `low`: the diff was cut over code that matters, the change is too spread
   out to follow, or you couldn't tell what kind it is.
 

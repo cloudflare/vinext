@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -464,7 +464,7 @@
     ],
     "dependencies": {
       "alcora/count-changes-by-path": "^1.0.0",
-      "vinext/merge-judge": "^0.4.1"
+      "vinext/merge-judge": "^0.4.2"
     }
   }
 }

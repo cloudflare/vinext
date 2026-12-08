@@ -46,9 +46,10 @@ void describe("The judge's answer", () => {
       [out.kind, out.scope, out.tested, out.next_reference, out.concern_count, out.confidence],
       ["parity_fix", "contained", true, true, 0, "high"],
     );
-    // Values in backticks, so an underscore in `parity_fix` doesn't end the italics.
-    assert.match(out.report, /^Fine\.\n\n_Kind `parity_fix`, scope `contained`, tested/);
-    assert.match(out.report, /0 concern\(s\), confidence `high`\./);
+    // Plain words, so no underscore can start emphasis where the report is shown.
+    assert.match(out.report, /^Fine\.\n\nKind: parity fix\. Scope: contained\. Tested\./);
+    assert.match(out.report, /0 concern\(s\)\. Confidence: high\./);
+    assert.doesNotMatch(out.report.split("\n").at(-1), /_/);
   });
 
   void it("reads anything else as the answer that sends the fix to a person", () => {
@@ -66,7 +67,7 @@ void describe("The judge's answer", () => {
     assert.equal(out.concern_count, 3);
     assert.ok(out.concerns.every((c) => c.id === "other"));
     assert.match(out.concerns[0].evidence, /^made_up: @⁠james look$/);
-    assert.match(out.report, /3 concern\(s\) \(`other`\), confidence `low`/);
+    assert.match(out.report, /3 concern\(s\): other\. Confidence: low\./);
   });
 
   void it("reads a missing or broken list of concerns as a concern", () => {
