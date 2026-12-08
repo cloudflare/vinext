@@ -225,6 +225,15 @@ describe("CloudflareCdnCacheAdapter", () => {
       }),
     );
     expect(pagesData.headers.get(VINEXT_CDN_BUILD_ID_HEADER)).toBe("build-a");
+
+    // An escaped unreserved character spells the same data route.
+    const encodedPagesData = applyCdnResponseIdentityHeaders(
+      Response.json({ notFound: true }),
+      new Request("https://example.com/_next/%64ata/build-a/source.json", {
+        headers: { Accept: "application/json" },
+      }),
+    );
+    expect(encodedPagesData.headers.get(VINEXT_CDN_BUILD_ID_HEADER)).toBe("build-a");
   });
 
   it("get returns null so the origin always renders fresh", async () => {

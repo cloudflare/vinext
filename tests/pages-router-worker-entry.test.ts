@@ -44,6 +44,8 @@ export function __ensureInstrumentation() {
 export const pageRoutes = [];
 export const getRuntimePageDataKind = () => "static";
 export async function renderPage(request, _resolvedUrl, _route, ctx) {
+  (globalThis.__vinextRenderedUrls ??= []).push(request.url);
+  if (request.method === "POST") (globalThis.__vinextRenderedBodies ??= []).push(await request.text());
   const state = ctx[CACHEABILITY_REQUEST_STATE];
   if (state) {
     state.route = { kind: "pages-page", pattern: "/page" };
@@ -68,6 +70,11 @@ export function registerConfiguredCacheAdapters() {
     async get() { return null; },
     async revalidateTag() {},
     async set() {},
+    validateRequest(request) {
+      (globalThis.__vinextValidatedUrls ??= []).push(request.url);
+      (globalThis.__vinextValidatedBodyUsed ??= []).push(request.bodyUsed);
+      return null;
+    },
   });
 }
 `,
@@ -197,6 +204,48 @@ describe("Pages Router production Worker readiness", () => {
       );
       expect(dynamic.headers.get("cache-control")).toContain("no-store");
       await expect(dynamic.text()).resolves.toBe("page");
+
+      // CDN validation receives the request as sent, while the pipeline
+      // renders the canonical pathname of an unreserved escape.
+      const globals = globalThis as {
+        __vinextRenderedBodies?: string[];
+        __vinextRenderedUrls?: string[];
+        __vinextValidatedBodyUsed?: boolean[];
+        __vinextValidatedUrls?: string[];
+      };
+      globals.__vinextRenderedUrls = [];
+      globals.__vinextValidatedUrls = [];
+      const encoded = await entry.default.fetch(
+        new Request("https://example.com/%70age", { headers: { Accept: "text/html" } }),
+        undefined,
+        { waitUntil() {} },
+      );
+      expect(encoded.headers.get("cache-control")).toBe("s-maxage=60");
+      await expect(encoded.text()).resolves.toBe("page");
+      expect(globals.__vinextValidatedUrls).toEqual(["https://example.com/%70age"]);
+      expect(globals.__vinextRenderedUrls).toEqual(["https://example.com/page"]);
+
+      // Admission and CDN validation leave the body to the request that is
+      // routed, which still reads it.
+      globals.__vinextRenderedUrls = [];
+      globals.__vinextValidatedUrls = [];
+      globals.__vinextValidatedBodyUsed = [];
+      globals.__vinextRenderedBodies = [];
+      const encodedPost = await entry.default.fetch(
+        new Request("https://example.com/%70age", {
+          body: "form=1",
+          headers: { Accept: "text/html" },
+          method: "POST",
+        }),
+        undefined,
+        { waitUntil() {} },
+      );
+      expect(encodedPost.status).toBe(200);
+      await expect(encodedPost.text()).resolves.toBe("page");
+      expect(globals.__vinextValidatedUrls).toEqual(["https://example.com/%70age"]);
+      expect(globals.__vinextValidatedBodyUsed).toEqual([false]);
+      expect(globals.__vinextRenderedUrls).toEqual(["https://example.com/page"]);
+      expect(globals.__vinextRenderedBodies).toEqual(["form=1"]);
 
       // Without an ASSETS binding a client build file falls through to
       // routing, so its response still passes through admission.

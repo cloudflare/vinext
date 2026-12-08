@@ -4,6 +4,7 @@ import {
   type CdnCacheableHeaderInput,
 } from "vinext/shims/cdn-cache";
 import { recordRouteCacheabilityCdnTags } from "vinext/shims/cacheability-classification";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 export { isNonCacheableCacheControl } from "vinext/shims/cdn-cache";
 
@@ -181,8 +182,9 @@ export function reconcileCdnResponseHeadersAfterOuterPolicy(
 /** Apply adapter-owned build identity to an HTML or RSC page response. */
 export function applyCdnResponseIdentityHeaders(response: Response, request: Request): Response {
   const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
+  // Classify the pathname routing sees, so `/_next/%64ata/...` is data too.
   const isPagesDataRequest = /(?:^|\/)_next\/data\/[^/]+\/.+\.json$/.test(
-    new URL(request.url).pathname,
+    decodePercentEncodedUnreserved(new URL(request.url).pathname),
   );
   if (request.headers.get("RSC") !== "1" && !accept.includes("text/html") && !isPagesDataRequest) {
     return response;

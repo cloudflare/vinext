@@ -2838,26 +2838,27 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain("About");
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61`, `%62` and `%6F` are RFC 3986 unreserved characters, decoded at the
+  // request boundary so an encoded alias cannot skip a rule its decoded
+  // spelling takes. Reserved escapes keep their raw identity.
 
-  it("does not match a percent-encoded redirect source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved redirect source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved header source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%61pi/hello`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-custom-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-custom-header")).toBe("vinext");
   });
 
-  it("does not match a percent-encoded rewrite source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%62efore-rewrite`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 
   // --- getStaticPaths ---
@@ -10493,26 +10494,27 @@ describe("Production server next.config.js features (Pages Router)", () => {
     expect(html).toContain("Hello, vinext!");
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61`, `%62` and `%6F` are RFC 3986 unreserved characters, decoded at the
+  // request boundary so an encoded alias cannot skip a rule its decoded
+  // spelling takes. Reserved escapes keep their raw identity.
 
-  it("does not match a percent-encoded redirect source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved redirect source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved header source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%61pi/hello`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-custom-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-custom-header")).toBe("vinext");
   });
 
-  it("does not match a percent-encoded rewrite source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%62efore-rewrite`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 });
 

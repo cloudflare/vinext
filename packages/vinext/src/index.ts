@@ -376,7 +376,12 @@ import {
   getBuildBundlerOptions,
   withBuildBundlerOptions,
 } from "./build/client-build-config.js";
-import { assertOutputDirIsSafe, resolveEnvironmentOutputDirs } from "./build/clean-output.js";
+import {
+  assertOutputDirIsSafe,
+  resolveEnvironmentOutputDirs,
+  type ProtectedSourceDirs,
+} from "./build/clean-output.js";
+import { copyFsDeny, getBuildOutputFsDeny } from "./build/fs-deny.js";
 import {
   collectClientReferenceChunks,
   collectClientReferenceSources,
@@ -2248,6 +2253,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nextConfig: ResolvedNextConfig;
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
+  // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
+  // sets in its config hook and extends in its configEnvironment hook.
+  let devFsDeny: string[] | undefined;
+  let devFsDenyProtectedDirs: ProtectedSourceDirs = {};
+  function addDevFsDeny(outputDirs: string[]): void {
+    if (!devFsDeny) return;
+    const globs = getBuildOutputFsDeny({ root, outputDirs, protectedDirs: devFsDenyProtectedDirs });
+    for (const glob of globs) if (!devFsDeny.includes(glob)) devFsDeny.push(glob);
+  }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
   // Set while the TypeScript version warning may still apply: Next's dev
   // server checks again when the first TypeScript file or tsconfig appears.
@@ -3102,6 +3116,67 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             assertOutputDirIsSafe(`${name} output directory`, outputDir, safety);
           }
         }
+      },
+    },
+    {
+      // Vite's dev server serves the files under the project root, so it
+      // would serve a previous build's output, such as /dist/server/index.js.
+      // Next's dev server serves nothing from a build: only /_next/static/*
+      // comes from its distDir, which is .next/dev in dev. Deny the output
+      // directories. Vite runs every configEnvironment hook after the config
+      // hooks and before it resolves the server options, so the post-ordered
+      // configEnvironment hook sees each environment's final output
+      // directories (with build.outDir inherited) and adds them to the list
+      // the config hook set. A later post-ordered config hook that sets its
+      // own server.fs.deny replaces that list with a copy, so only the
+      // directories known in the config hook reach it.
+      name: "vinext:dev-deny-build-output",
+      apply: (_config, env) => env.command === "serve" && env.isPreview !== true,
+      enforce: "post",
+      config: {
+        order: "post",
+        handler(config) {
+          devFsDenyProtectedDirs = {
+            app: appDir,
+            pages: pagesDir,
+            public: config.publicDir ?? "public",
+          };
+          const outputDirs = [
+            config.build?.outDir ?? "dist",
+            options.clientOutDir,
+            options.rscOutDir,
+            options.ssrOutDir,
+            // Nitro writes its build to its preset's output directory,
+            // `.output` by default, which its dev preset replaces.
+            nitroOptions ? path.join(root, ".output") : undefined,
+          ].filter((dir): dir is string => dir !== undefined);
+          // The environments' outDirs known now. A later config hook that sets
+          // its own server.fs.deny copies this list, so these stay in it.
+          for (const environment of Object.values(config.environments ?? {})) {
+            outputDirs.push(
+              ...resolveEnvironmentOutputDirs(root, {
+                outDir: environment?.build?.outDir ?? config.build?.outDir ?? "dist",
+                rolldownOptions:
+                  environment?.build?.rolldownOptions ?? config.build?.rolldownOptions,
+              }),
+            );
+          }
+          config.server ??= {};
+          config.server.fs ??= {};
+          devFsDeny = config.server.fs.deny = copyFsDeny(config.server.fs.deny);
+          addDevFsDeny(outputDirs);
+        },
+      },
+      configEnvironment: {
+        order: "post",
+        handler(_name, environment) {
+          addDevFsDeny(
+            resolveEnvironmentOutputDirs(root, {
+              outDir: environment.build?.outDir ?? "dist",
+              rolldownOptions: environment.build?.rolldownOptions,
+            }),
+          );
+        },
       },
     },
     {
@@ -6696,6 +6771,28 @@ export const loadServerActionClient = ${
         // Respect any explicit user/plugin minify choice (including `false`).
         if (config.build?.minify !== undefined) return null;
         return { build: { minify: true } };
+      },
+    },
+    {
+      // Emit the Cloudflare Worker build's Vite manifest
+      // (`<serverDir>/.vite/manifest.json`). `vinext-cloudflare deploy
+      // --warm-cache` walks it to check the Worker statically imports the
+      // cacheability manifest, and `resolveBuiltRscEntryPath` uses it to find
+      // the App handler when a custom Worker entry owns index.js.
+      // @cloudflare/vite-plugin 1.x and the 2.0 betas enabled it for the entry
+      // Worker; 2.0.0-rc.9 no longer does, so vinext sets it itself. Only the
+      // Worker environment gets it: `rsc` for the App Router, the Worker
+      // environment the Cloudflare plugin names for the Pages Router. An
+      // explicit user or plugin choice is kept.
+      name: "vinext:cloudflare-worker-manifest",
+      apply: "build",
+
+      configEnvironment(name, config) {
+        if (!hasCloudflarePlugin) return null;
+        if (name === "client" || config.consumer === "client") return null;
+        if (hasAppDir && name !== "rsc") return null;
+        if (config.build?.manifest !== undefined) return null;
+        return { build: { manifest: true } };
       },
     },
     {
